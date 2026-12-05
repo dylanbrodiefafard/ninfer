@@ -5,6 +5,8 @@
 // contracts register; this header selects the Flash-Next values and states the model-level ones
 // (docs/maintainer/qwen3.8-flash-next-plan.md, "Verified model facts").
 
+#include "targets/qwen4/impl/dflash_feature_tap.h"
+
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/moe_expert_record.h"
@@ -45,6 +47,7 @@ struct Geometry {
     static constexpr std::int32_t dflash_intermediate  = 7680;
     static constexpr float dflash_rope_theta           = 1.0e4F;
     static constexpr std::array<std::int32_t, 5> dflash_feature_layers{5, 15, 25, 35, 45};
+    static constexpr DflashFeatureTap dflash_feature_tap = DflashFeatureTap::StreamMean;
     // The drafter's mask token, which fills the unknown columns of a draft block.
     static constexpr std::int32_t dflash_mask_token = 248077;
 };

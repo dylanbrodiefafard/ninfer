@@ -119,11 +119,8 @@ std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
     if (!options.speculation_log_path.empty() && !speculative_enabled(options)) {
         throw std::invalid_argument("--speculation-log requires Flash-Next DFlash2 speculation");
     }
-    if ((speculative_enabled(options) && !model.view().dflash) ||
-        (options.forced_adaptive_k &&
-         (!options.speculative.adaptive_draft ||
-          *options.forced_adaptive_k > options.speculative.draft_tokens))) {
-        throw std::invalid_argument("qwen4 speculation requires companion weights and K in [0,7]");
+    if (speculative_enabled(options) && !model.view().dflash) {
+        throw std::invalid_argument("qwen4 speculation requires companion weights");
     }
     return options.lanes;
 }
@@ -677,7 +674,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       stream_(device.stream), copy_stream_(device.copy_stream),
       mask_staging_(static_cast<std::size_t>(options.lanes) * State::kAllowedTokenWordStride *
                     sizeof(std::uint32_t)),
-      speculative_options_(options.speculative), forced_adaptive_k_(options.forced_adaptive_k),
+      speculative_options_(options.speculative),
       expert_route_profile_path_(reserve_expert_route_profile(options.expert_route_profile_path)),
       speculation_log_(options.speculation_log_path.empty()
                            ? nullptr

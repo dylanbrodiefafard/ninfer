@@ -123,9 +123,9 @@ int main() {
         const auto qwen4_default =
             resolve_speculative_startup(qwen4.path, SpeculativeSelection::ArtifactDefault, {});
         if (qwen4_default.backend != SpeculativeBackend::DFlash ||
-            qwen4_default.draft_tokens != 3 || qwen4_default.proposal_head != ProposalHead::Full ||
+            qwen4_default.draft_tokens != 7 || qwen4_default.proposal_head != ProposalHead::Full ||
             !qwen4_default.adaptive_draft) {
-            throw std::runtime_error("Qwen4 companion did not select adaptive K3 defaults");
+            throw std::runtime_error("Qwen4 companion did not select adaptive K7 defaults");
         }
         directory["identity"] = {{"model_id", "qwen3.8-flash-next"},
                                  {"weights_id", "f3-fp8-nvfp4"}};

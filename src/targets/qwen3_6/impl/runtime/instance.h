@@ -8,7 +8,7 @@
 #endif
 
 #include <ninfer/targets/qwen3_6/runtime.h>
-#include "targets/qwen3_6/impl/runtime/adaptive_draft.h"
+#include "targets/qwen3_6/impl/runtime/adaptive_arms.h"
 
 #include <algorithm>
 #include <span>
@@ -108,7 +108,7 @@ dflash_round_shapes(std::span<const std::uint32_t> captured_ks, std::uint32_t dr
                 std::min(max_concurrency, kDFlashTreeVerifyMaxTokens / kDFlashTreeVerifyWidth);
             if (max_batch > 0) {
                 shapes.push_back({draft_window, kDFlashTreeVerifyWidth, max_batch,
-                                  qwen3_6::adaptive_tree_arm(draft_window)});
+                                  runtime::adaptive_tree_arm(draft_window)});
             }
         }
     }

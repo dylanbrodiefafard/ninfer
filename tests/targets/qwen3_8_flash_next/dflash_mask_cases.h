@@ -121,6 +121,8 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
     options.kv_capacity_tokens         = options.context_tokens;
     options.speculative.adaptive_draft = true;
     fn::Program program(model, options, device);
+    // The fixture replays one state at a known width; the picker's own choice is irrelevant here.
+    program.force_adaptive_arm(3);
     const auto prepared = frontend.prepare(mask_chat(false, true));
     auto history = frontend.make_output_session(prepared, {}, {.thinking_token_budget = 1024});
     fn::LaneSampling sampling;
@@ -153,9 +155,13 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
     require(close.has_value(), "clamp fixture prefill did not charge a reasoning token");
     const std::array lanes{lane};
     const std::array<std::uint32_t, 1> limits{4};
-    const auto same_policy = [](const auto& a, const auto& b) {
-        return a.reached == b.reached && a.accepted == b.accepted &&
-               a.low_windows == b.low_windows && a.width == b.width && a.ceiling == b.ceiling;
+    // The content factor's hazard sums are what an acceptance observation changes.
+    const auto same_content = [](const auto& a, const auto& b) {
+        return std::equal(std::begin(a.hazard_failures), std::end(a.hazard_failures),
+                          std::begin(b.hazard_failures)) &&
+               std::equal(std::begin(a.hazard_expected), std::end(a.hazard_expected),
+                          std::begin(b.hazard_expected)) &&
+               a.observed == b.observed;
     };
     for (const bool suppress_close : {false, true}) {
         if (suppress_close) { sampling.suppressed_tokens.push_back(close.value()); }
@@ -193,8 +199,8 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
             }
         }
         require(selected, "clamp fixture found no accepted reasoning draft in 16 probes");
-        const auto before_counts = mask_token_counts(program, lane, device);
-        const auto before_policy = program.state().dflash_lane(lane).policy;
+        const auto before_counts  = mask_token_counts(program, lane, device);
+        const auto before_content = program.state().dflash_lane(lane).adaptive;
         capped.fill_token_masks(root, root_parent, root_mask);
         program.set_allowed_tokens(lane, root_mask, &capped);
         const std::array anchors{published.back()};
@@ -234,7 +240,7 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
                     "root retry after hypothetical clamp changed token counts");
         }
         // Publishing the clamped prefix must not record an acceptance observation.
-        require(same_policy(before_policy, program.state().dflash_lane(lane).policy),
+        require(same_content(before_content, program.state().dflash_lane(lane).adaptive),
                 "rejected or matcher-clamped walk trained the adaptive policy");
     }
     program.close_lane(lane);

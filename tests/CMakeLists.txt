@@ -121,9 +121,6 @@ ninfer_add_test(ninfer_flash_next_ngram_table_test
 ninfer_add_test(ninfer_flash_next_ple_feeder_test
   SOURCES targets/qwen3_8_flash_next/test_ple_feeder.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
-ninfer_add_test(ninfer_flash_next_speculative_policy_test
-  SOURCES targets/qwen3_8_flash_next/test_speculative_policy.cpp
-  LIBRARIES ninfer_qwen3_8_flash_next)
 ninfer_add_test(ninfer_flash_next_flex_demand_test
   SOURCES targets/qwen3_8_flash_next/test_flex_demand.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
@@ -165,7 +162,7 @@ foreach(flash_next_test IN ITEMS
     ninfer_flash_next_speculation_log_test ninfer_flash_next_round_timing_test
     ninfer_flash_next_expert_side_table_test ninfer_flash_next_expert_directory_test
     ninfer_flash_next_expert_movement_policy_test ninfer_flash_next_ngram_table_test
-    ninfer_flash_next_ple_feeder_test ninfer_flash_next_speculative_policy_test
+    ninfer_flash_next_ple_feeder_test
     ninfer_flash_next_flex_demand_test ninfer_flash_next_state_test ninfer_flash_next_kv_tiers_test
     ninfer_flash_next_expert_record_source_test ninfer_flash_next_expert_residency_test
     ninfer_flash_next_kv_extents_test ninfer_qwen3_8_flash_next_engine_real_test)
@@ -183,7 +180,8 @@ set_tests_properties(ninfer_qwen4_35b_a3b_bind_real_test PROPERTIES SKIP_RETURN_
 # and F3 modes compile only for Flash-Next). Only the exact-parity, verification-floor and DFlash2
 # modes below are registered: the default suite's B1/B4 teacher-forcing bounds are Flash-Next
 # measurements. The DFlash2 modes need the companion artifact
-# (docs/maintainer/qwen4-35b-a3b-artifact.md, Section 11).
+# (docs/maintainer/qwen4-35b-a3b-artifact.md, Section 11); dflash-acceptance's threshold is this
+# leaf's drafter, so Flash-Next does not register it.
 ninfer_add_test(ninfer_qwen4_35b_a3b_engine_real_test NO_DEFAULT_TEST
   SOURCES targets/qwen3_8_flash_next/test_engine_real.cpp
   LIBRARIES ninfer_engine ninfer_qwen4_35b_a3b)
@@ -194,7 +192,7 @@ target_include_directories(ninfer_qwen4_35b_a3b_engine_real_test PRIVATE
 target_compile_definitions(ninfer_qwen4_35b_a3b_engine_real_test PRIVATE
   NINFER_REAL_TEST_ENV="NINFER_QWEN4_35B_A3B")
 foreach(mode IN ITEMS program-parity reuse-parity verify-parity dflash-program dflash-engine
-                     dflash-retained dflash-ram-tiers dflash-disk-tiers dflash-live-tiers)
+                     dflash-acceptance dflash-retained dflash-ram-tiers dflash-disk-tiers dflash-live-tiers)
   string(REPLACE "-" "_" test_mode "${mode}")
   add_test(NAME ninfer_qwen4_35b_a3b_${test_mode}_real_test
     COMMAND ${NINFER_TEST_LAUNCHER}
@@ -262,6 +260,7 @@ ninfer_add_test(ninfer_idle_lane_policy_test SOURCES test_idle_lane_policy.cpp)
 ninfer_add_test(ninfer_admission_policy_test SOURCES test_admission_policy.cpp)
 ninfer_add_test(ninfer_kv_capacity_test SOURCES test_kv_capacity.cpp)
 ninfer_add_test(ninfer_typical_cycle_test SOURCES test_typical_cycle.cpp)
+ninfer_add_test(ninfer_adaptive_draft_test SOURCES test_adaptive_draft.cpp)
 ninfer_add_test(ninfer_sampling_defaults_test
   SOURCES test_sampling_defaults.cpp
   LIBRARIES ninfer_engine)
@@ -374,9 +373,9 @@ ninfer_add_test(ninfer_qwen3_6_dflash_vision_capability_test
 target_include_directories(ninfer_qwen3_6_dflash_vision_capability_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_27b/export)
-ninfer_add_test(ninfer_qwen3_6_adaptive_draft_test
-  SOURCES targets/qwen3_6/test_adaptive_draft.cpp)
-target_include_directories(ninfer_qwen3_6_adaptive_draft_test PRIVATE
+ninfer_add_test(ninfer_qwen3_6_adaptive_arms_test
+  SOURCES targets/qwen3_6/test_adaptive_arms.cpp)
+target_include_directories(ninfer_qwen3_6_adaptive_arms_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/impl
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 ninfer_add_test(ninfer_qwen3_6_score_index_test

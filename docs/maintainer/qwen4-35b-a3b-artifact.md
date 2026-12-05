@@ -439,8 +439,13 @@ objects and 66 companion tensors (32 NVFP4 matrices and 34 BF16 tensors).
 The drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) has five causal sliding-attention layers, hidden
 width 2048, intermediate width 6144, 16 query heads, two KV heads, head width 128, sliding window
 2048, RoPE theta `1e7` over the whole head (NeoX order), RMSNorm epsilon `1e-6`, block width
-eight and mask token 248077. Its features are the plain four-stream means after the target's MoE
-inject at zero-based layers `[19,23,27,31,35]`, concatenated in that order. The target embedding
+eight and mask token 248077. Its feature for each zero-based target layer L in `[19,23,27,31,35]`
+is the output of layer L + 1's mixer hyper-connection read (the normalized, gated stream mix that
+layer's mixer consumes), the five concatenated in that order. The checkpoint names only the
+layers; no public source states the stream reduction, so it is established by measurement: on
+chat prompts this tap gives greedy K7 acceptance length 4.39 against 3.36 for the four-stream
+mean after layer L, consistent with the drafter card (`plans/qwen4-35b-a3b.md`, Section 9.7d).
+The `--dflash-acceptance` real-artifact test guards it. The target embedding
 and output head are shared. The converter checks these facts, and the selector, convolution and
 output-scaling fields of `dflash_config`, against the checkpoint config.
 

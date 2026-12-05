@@ -5,6 +5,8 @@
 // register; this header selects the Qwen4 values and states the model-level ones from the
 // checkpoint's config.json (plans/qwen4-35b-a3b.md, Section 2).
 
+#include "targets/qwen4/impl/dflash_feature_tap.h"
+
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/moe_expert_record.h"
@@ -41,11 +43,14 @@ struct Geometry {
     static constexpr float rope_theta = 1.0e7F;
 
     // The five-layer causal DFlash2 drafter: sliding-window attention of 16 query and 2 KV heads,
-    // intermediate width 6144, RoPE theta 1e7, and the target layers whose stream means feed it.
+    // intermediate width 6144, RoPE theta 1e7, and the target layers that feed it. Each feature
+    // is the mixer read of the layer after a listed one: a paired engine A/B against the stream
+    // mean raised greedy K7 acceptance length from 3.36 to 4.39 on chat prompts.
     static constexpr ops::SwaGeometry dflash_attention = ops::kQwen4DflashSwa;
     static constexpr std::int32_t dflash_intermediate  = 6144;
     static constexpr float dflash_rope_theta           = 1.0e7F;
     static constexpr std::array<std::int32_t, 5> dflash_feature_layers{19, 23, 27, 31, 35};
+    static constexpr DflashFeatureTap dflash_feature_tap = DflashFeatureTap::NextMixerRead;
     // The drafter's mask token, which fills the unknown columns of a draft block.
     static constexpr std::int32_t dflash_mask_token = 248077;
 };

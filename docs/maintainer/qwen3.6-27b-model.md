@@ -538,8 +538,12 @@ for every batch size whose packed verify extent fits the aggregated-verify limit
 would split into per-request weight passes. Which arm wins at a batch size is learned from
 measured round time and acceptance; on the RTX 5090 the tree wins in one-request rounds and is a
 wash in larger batches. After a few rounds, competitive captured widths have
-measured times. Each captured k within the cap is measured once per batch size, smallest first,
-before the argmax applies; an unmeasured `T(k)` is never extrapolated from other arms. Fallback
+measured times. Every round at a batch size discounts every arm's statistics in that batch
+size's table, so an arm's weight says how recent its evidence is. Each captured k within the cap
+without fresh evidence (never measured, or weight below one quarter, about 710 rounds after its
+last observation there) gets one measurement round, smallest first, before the argmax applies;
+that round replaces the expired time instead of averaging with it, and it does not make the
+measured arm the incumbent. An unmeasured `T(k)` is never extrapolated from other arms. Fallback
 rounds with draft extent 0 do not update T.
 
 The numerator is the prompt. A draft of k proposes a chain; hop i can succeed only if hops
@@ -583,12 +587,14 @@ which is also its best fixed k on most prompts, and counting unseen hops measure
 C=1.
 
 Then `k* = argmax_k E[Y(k)] / T(k,C,L)`. Switching charges that arm an extra 1 ms so a
-coin-flip lead does not thrash graphs. Ties keep the smaller k. At C≥2 the batch has one k:
+coin-flip lead does not thrash graphs; the margin is this Program's (the Qwen4 family uses
+none), and after a measurement round no arm is the incumbent. Ties keep the smaller k. At C≥2 the batch has one k:
 hops are observed per row; the next k is one number written onto every row.
 
 A mixing bandit would keep sampling 3, 4, and 5. Mixing k forks the greedy CUDA-graph path
 and, at C≥2, makes every row wait on the same k. T is engine-global per batch size, and each
-captured k is measured once per batch size before exploitation: shorter arms bound nothing,
+captured k is measured per batch size before exploitation, and again when its evidence expires:
+shorter arms bound nothing,
 because verify routes and tiles change with T=W×C (a C=4 k=4 round is cheaper than k=3 or k=5).
 After T is measured the policy takes the current argmax, except that DFlash spends one round in
 32 on a uniformly drawn k to learn `H`. That is sticky; it may still move if hops really change,

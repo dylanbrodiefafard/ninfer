@@ -19,6 +19,7 @@
 #include "targets/qwen4/impl/runtime/dflash.h"
 #include "ninfer/types.h"
 #include "targets/qwen4/impl/runtime/state.h"
+#include "runtime/generation/adaptive_draft.h"
 
 #include "core/device.h"
 #ifdef NINFER_QWEN4_EXPERT_HELPER
@@ -101,8 +102,6 @@ struct ProgramOptions {
     // Forward options; the Program sets forward.expert_window_bytes from expert_window_layers.
     ForwardOptions forward;
     SpeculativeOptions speculative;
-    // Qualification/benchmark control: exercise the adaptive path at a deterministic fixed arm.
-    std::optional<std::uint32_t> forced_adaptive_k;
     // Each of the two streaming windows holds this fraction of the largest layer's routed-expert
     // records (rounded down to 256 bytes); 0 disables streaming. In [0, 1].
     double expert_window_layers = 1.0;
@@ -403,6 +402,13 @@ public:
     // construction; destruction writes its report to stderr.
     [[nodiscard]] const RoundTimingLedger& round_timing() const noexcept { return round_timing_; }
 
+    // Qualification control: every later adaptive round runs `arm`, in [0, startup ceiling], in
+    // place of the picker's choice and exploration, until called with nullopt. Its acceptance and
+    // round time still train the picker, as measurements of that arm. Rows draft at most their
+    // room, and the round narrows to K0 only when no row has room, as at a fixed arm. Throws
+    // std::invalid_argument without adaptive DFlash2 or for an arm outside that range.
+    void force_adaptive_arm(std::optional<std::int32_t> arm);
+
     // Settled round boundary only; no prefill window may be active when allow is true. Copies
     // also require zero local demand misses in the latest decode/verification round. Completed
     // copies can publish while issuance is gated. Captured addresses and model state stay fixed.
@@ -474,7 +480,8 @@ private:
     PinnedHostBuffer mask_staging_;
     bool masks_staged_ = false;
     SpeculativeOptions speculative_options_;
-    std::optional<std::uint32_t> forced_adaptive_k_;
+    // The qualification arm of force_adaptive_arm, or nullopt for the picker.
+    std::optional<std::int32_t> forced_adaptive_arm_;
     std::filesystem::path expert_route_profile_path_; // per-start snapshot directory
     std::uint64_t route_profile_sequence_ = 0;
     std::unique_ptr<SpeculationLog> speculation_log_;
@@ -496,11 +503,36 @@ private:
     std::int32_t pending_k_   = 0;
     bool pending_batch_       = false;
     bool pending_speculative_ = false;
-    // The adaptive table's arm for a compact batch of `batch` requests: the widest arm its
-    // placement's row calibrated at or below min(startup ceiling, row default), so every round
-    // the table runs has a step-down reference.
-    [[nodiscard]] std::int32_t choose_k(std::int32_t batch) const;
-    [[nodiscard]] SpeculativePlacement placement() const noexcept;
+    // Adaptive DFlash2 width (runtime/generation/adaptive_draft.h): the Program-wide hop
+    // hazards, and per compact batch size (index batch - 1) the round-time model and the live
+    // arm. Every arm in [0, startup ceiling] is captured, so each is a candidate.
+    static constexpr std::array<std::uint32_t, kDflashWidth> kAdaptiveArms = [] {
+        std::array<std::uint32_t, kDflashWidth> arms{};
+        for (std::uint32_t k = 0; k < arms.size(); ++k) { arms[k] = k; }
+        return arms;
+    }();
+    // The picker's switch margin is zero: every arm has its own captured graphs, so changing arms
+    // costs only the new arm's own round time. A fixed margin is a large share of this family's
+    // short rounds; on Qwen4-35B-A3B at C1, the Qwen3.6 family's 1 ms (about 15% of a round) held
+    // an incumbent K7 against a 13% faster K4 (plans/qwen4-35b-a3b.md, Section 9.7e).
+    static constexpr float kAdaptiveSwitchSeconds = 0.0F;
+    runtime::AdaptiveHopRates adaptive_hops_{};
+    std::array<runtime::AdaptiveRoundTimeState, kMaxLanes> adaptive_time_{};
+    std::array<runtime::AdaptiveBatchKState, kMaxLanes> adaptive_batch_{};
+    // The pending round's longest committed context (the round-time model's length), set by
+    // decode_round on adaptive rounds, and whether its arm was an exploration override.
+    std::int32_t pending_length_ = 0;
+    bool pending_explored_       = false;
+    // Whether rounds train the adaptive picker: DFlash2 with adaptive width. The picker also
+    // chooses the arm unless force_adaptive_arm holds one.
+    [[nodiscard]] bool adaptive_width() const noexcept;
+    [[nodiscard]] static runtime::AdaptiveDraftLaw
+    draft_law(const ops::SamplingConfig& config) noexcept;
+    // The adaptive arm of a round over `lanes`, whose rows may draft at most room[row] tokens;
+    // decode_round has set each row's law and pending_length_. Sets pending_explored_.
+    [[nodiscard]] std::int32_t choose_arm(std::span<const Lane> lanes,
+                                          std::span<const std::int64_t> room);
+    [[nodiscard]] bool helper_placement() const noexcept;
     void initialize_speculative(Lane lane, RestorePhase phase = RestorePhase::Prompt);
 };
 

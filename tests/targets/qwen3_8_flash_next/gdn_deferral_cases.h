@@ -98,25 +98,23 @@ DeferralTrace gdn_deferral_script(fn::Program& program, ninfer::DeviceContext& d
         anchors[row] = prefill.next_token;
     }
     enum class Commit : std::uint8_t { Licensed, Mixed, Reject };
-    // One speculative round over rows `members` (indices into lanes) at width ceiling + 1.
-    const auto round = [&](std::span<const std::size_t> members, std::int32_t ceiling,
-                           Commit commit) {
+    // One speculative round over rows `members` (indices into lanes) at the forced arm, width
+    // arm + 1.
+    const auto round = [&](std::span<const std::size_t> members, std::int32_t arm, Commit commit) {
         std::array<fn::Lane, kMaxRequests> batch{};
         std::array<std::int32_t, kMaxRequests> inputs_now{};
         std::array<std::uint32_t, kMaxRequests> limits{};
         limits.fill(64);
         for (std::size_t i = 0; i < members.size(); ++i) {
-            batch[i]                                             = lanes[members[i]];
-            inputs_now[i]                                        = anchors[members[i]];
-            program.state().dflash_lane(batch[i]).policy.ceiling = ceiling;
+            batch[i]      = lanes[members[i]];
+            inputs_now[i] = anchors[members[i]];
         }
+        program.force_adaptive_arm(arm);
         const auto n = members.size();
         const auto result =
             program.decode_round(std::span(batch).first(n), std::span(inputs_now).first(n),
                                  std::span(limits).first(n), fn::RoundLogprobs::Skip);
-        // The adaptive table may cap the requested width at this batch size.
-        require(result.width >= 1 && result.width <= ceiling + 1,
-                "deferral round ran an unexpected width");
+        require(result.width == arm + 1, "deferral round ran an unexpected width");
         trace.widths.push_back(result.width);
         std::array<std::int32_t, kMaxRequests> counts{};
         for (std::size_t i = 0; i < n; ++i) {

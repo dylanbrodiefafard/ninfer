@@ -9,8 +9,6 @@
 //                               leaf's instantiation of every family type;
 //   NINFER_QWEN4_LEAF_GEOMETRY  the leaf's geometry header, which defines struct Geometry in that
 //                               namespace and the NINFER_QWEN4_LEAF_EXPERT_HELPER trait (0 or 1);
-//   NINFER_QWEN4_LEAF_SPECULATION  the leaf's measured per-batch DFlash2 speculation tables
-//                               (runtime/speculative_policy.h);
 //   NINFER_QWEN4_LEAF_MODEL     for a leaf with a binder, the header of its LoadedModel, the
 //                               resident model the Program reads;
 //   NINFER_QWEN4_LEAF_PACKAGE   for a registered leaf, its package header, which declares the

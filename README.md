@@ -385,9 +385,9 @@ Dense prefill, decode, and verification stay A16.
 Exact-prefix reuse retains complete QSA/GDN/PLE state and prefills only a new suffix. The shared
 RAM and inclusive SSD cache tiers preserve evicted continuations; RAM-on requests use funded
 output windows and may suspend under KV pressure. The optional DFlash2 artifact
-`qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer` enables adaptive chain drafting over the
-measured arms (K=0..3 on the primary alone, up to K5 with `--expert-helper-pci`) with the full
-shared head; base artifacts stay non-speculative. Use
+`qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer` enables adaptive chain drafting, with the 27B's
+online arm picker, over K=0..3 on the primary alone or up to K5 with `--expert-helper-pci`, with
+the full shared head; base artifacts stay non-speculative. Use
 `--spec none` to disable it, or `--spec dflash --draft-tokens K` for a fixed K in 0..7. Retention and host tiers preserve complete
 speculative continuation. Context checkpoints, the optimized proposal-head flag, explicit verify
 widths, Vision and INT8 KV are unsupported.

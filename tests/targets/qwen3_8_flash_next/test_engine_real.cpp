@@ -1915,6 +1915,7 @@ void cancellation(ninfer::Engine& engine, RepeatedRequests& repeated) {
 }
 
 #include "dflash_engine_cases.h"
+#include "dflash_acceptance_cases.h"
 #include "dflash_mask_cases.h"
 
 void engine_suite(const Inputs& inputs) {
@@ -2785,6 +2786,8 @@ int main(int argc, char** argv) {
             dflash_program_cases(inputs);
         } else if (mode == "--dflash-engine") {
             dflash_engine_cases(inputs);
+        } else if (mode == "--dflash-acceptance") {
+            dflash_acceptance_cases(inputs);
         } else if (mode == "--dflash-masks" || mode == "--dflash-mask-program") {
             if (mode == "--dflash-masks") {
                 dflash_mask_cases(inputs);
@@ -2827,7 +2830,8 @@ int main(int argc, char** argv) {
                 << "usage: " << argv[0]
                 << " [--with-helper] [--helper-smoke|--helper-mirrors|--program-parity|"
                    "--reuse-parity|--verify-parity|--gdn-deferral|--gdn-deferral-engine|"
-                   "--dflash-program|--dflash-engine|--dflash-masks|--dflash-mask-program|"
+                   "--dflash-program|--dflash-engine|--dflash-acceptance|--dflash-masks|--dflash-"
+                   "mask-program|"
                    "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"
                    "--live-tiers|--oversize-tiers|--dflash-ram-tiers|--dflash-disk-tiers|"
                    "--dflash-live-tiers|"

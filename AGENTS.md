@@ -108,8 +108,8 @@ preserve their source. Shared RAM and inclusive SSD tiers transport its complete
 continuation and QSA pages; a retained continuation larger than the RAM tier can hold is written
 directly from VRAM to SSD before its lane is released, and SSD restores never need RAM; RAM-on execution uses funded output windows and secured live suspension.
 Its optional DFlash2 companion enables chain-only K0–7 speculation with the full shared proposal
-head: the default adaptive ceiling and per-batch table use the measured arms of the running
-placement (K0–3 on the primary alone, up to K5 with the expert helper), and other arms run as
+head: the shared online picker chooses each round's arm up to the default adaptive ceiling of the
+running placement (K3 on the primary alone, K5 with the expert helper), and other arms run as
 explicit fixed arms. Complete retained, RAM and SSD continuations include its cyclic draft context,
 pending features and calibration; live suspension also preserves request statistics. It rejects
 context checkpoints, the optimized proposal head, explicit verify widths, Vision, INT8 KV and
@@ -153,7 +153,7 @@ with only a small RAM row cache by default and the same opt-in `--ngram-ram-capa
 Flash-Next. Its shared NVFP4 (or BF16) QSA pool is sized for 600K tokens across one to eight
 concurrent requests, with the Flash-Next scheduling, retention and RAM/SSD continuation contract.
 MTP execution stays disabled; its optional causal DFlash2 companion is the only drafter, chain-only
-K0–7 with the per-batch K table, and MTP enters the product only if the plan's DFlash2/MTP A/B
+K0–7 with the shared online picker, and MTP enters the product only if the plan's DFlash2/MTP A/B
 shows that it wins.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
 instance, and a startup-fixed one to twelve active

@@ -2,6 +2,7 @@
 #include "targets/qwen4/impl/runtime/dflash.h"
 
 #include "core/device.h"
+#include "core/device_copy.h"
 #include "core/layout.h"
 #include "core/startup_phase.h"
 #include "ninfer/ops/attn_input_proj.h"
@@ -1255,6 +1256,7 @@ void Forward::enqueue_layer_loop(std::span<const SubChunk> chunks, bool streamed
         Tensor write_scale = columns(chunk_.write_scale, ops::kHyperConnectionStreams, t);
         ops::hyper_connection_read(residual, weights.mixer_connection, block_input, write_scale,
                                    work_, stream_);
+        capture_mixer_read(layer, chunk, block_input);
         if (is_qsa_layer(layer)) {
             qsa_mixer(layer, chunk);
         } else {
@@ -2229,20 +2231,48 @@ Tensor Forward::dflash_features() const {
     return columns(chunk_.dflash_features, kDflashFeatures, feature_columns_);
 }
 
-void Forward::capture_features(std::int32_t layer, const SubChunk& chunk) {
-    if (options_.dflash_features != DflashExecution::Enabled || feature_columns_ == 0) { return; }
-    const auto found = std::find(kDflashFeatureLayers.begin(), kDflashFeatureLayers.end(), layer);
-    if (found == kDflashFeatureLayers.end()) { return; }
+Forward::FeatureSlot Forward::feature_slot(std::int32_t feature_layer, const SubChunk& chunk) {
+    if (options_.dflash_features != DflashExecution::Enabled || feature_columns_ == 0) {
+        return {};
+    }
+    const auto found =
+        std::find(kDflashFeatureLayers.begin(), kDflashFeatureLayers.end(), feature_layer);
+    if (found == kDflashFeatureLayers.end()) { return {}; }
     const auto first = std::max(chunk.offset, feature_offset_);
     const auto end   = std::min(chunk.offset + chunk.tokens(), feature_offset_ + feature_columns_);
-    if (first >= end) { return; }
-    const Tensor residual = residual_columns(chunk).slice(2, first - chunk.offset, end - first);
-    Tensor output =
-        columns(chunk_.dflash_features, kDflashFeatures, feature_columns_)
-            .slice(1, first - feature_offset_, end - first)
-            .slice(0, static_cast<std::int32_t>(found - kDflashFeatureLayers.begin()) * kHidden,
-                   kHidden);
-    ops::stream_mean(residual, output, stream_);
+    if (first >= end) { return {}; }
+    const auto slot = static_cast<std::int32_t>(found - kDflashFeatureLayers.begin());
+    return {.output = columns(chunk_.dflash_features, kDflashFeatures, feature_columns_)
+                          .slice(1, first - feature_offset_, end - first)
+                          .slice(0, slot * kHidden, kHidden),
+            .first  = first,
+            .end    = end};
+}
+
+void Forward::capture_features(std::int32_t layer, const SubChunk& chunk) {
+    if constexpr (kDflashFeatureTap == DflashFeatureTap::StreamMean) {
+        FeatureSlot slot = feature_slot(layer, chunk);
+        if (slot.first == slot.end) { return; }
+        const Tensor residual =
+            residual_columns(chunk).slice(2, slot.first - chunk.offset, slot.end - slot.first);
+        ops::stream_mean(residual, slot.output, stream_);
+    }
+}
+
+void Forward::capture_mixer_read(std::int32_t layer, const SubChunk& chunk,
+                                 const Tensor& block_input) {
+    if constexpr (kDflashFeatureTap == DflashFeatureTap::NextMixerRead) {
+        // block_input is layer `layer`'s mixer read over the chunk's columns, BF16 [kHidden, T]
+        // with contiguous columns; it feeds the slot of feature layer `layer - 1`.
+        const FeatureSlot slot = feature_slot(layer - 1, chunk);
+        if (slot.first == slot.end) { return; }
+        constexpr auto kColumnBytes = static_cast<std::size_t>(kHidden) * sizeof(std::uint16_t);
+        const Tensor read = block_input.slice(1, slot.first - chunk.offset, slot.end - slot.first);
+        copy_device_rows_async(slot.output.data,
+                               static_cast<std::size_t>(kDflashFeatures) * sizeof(std::uint16_t),
+                               read.data, kColumnBytes, kColumnBytes,
+                               static_cast<std::size_t>(slot.end - slot.first), stream_);
+    }
 }
 
 void Forward::head(std::int32_t first, std::int32_t width) {

@@ -9,9 +9,9 @@
 
 #include "targets/qwen4/impl/config.h"
 #include "targets/qwen4/impl/runtime/cuda_event.h"
-#include "targets/qwen4/impl/runtime/speculative_policy.h"
 
 #include "core/arena.h"
+#include "runtime/generation/adaptive_draft.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/gdn_replay_records.h"
 #include "core/linear_attention_state.h"
@@ -93,7 +93,9 @@ struct DflashLaneState {
     float draft_temperature = 0.4F;
     std::array<double, ops::kPLessProposalCalibrationTemperatureCount> calibration_sum{};
     std::array<std::uint64_t, ops::kPLessProposalCalibrationTemperatureCount> calibration_count{};
-    SpeculativeRequestPolicy policy;
+    // The request's adaptive-width content factors (runtime/generation/adaptive_draft.h). Only
+    // their hazard sums over hops [0, kDflashMaxK) predict; they travel with the continuation.
+    runtime::AdaptiveDraftState adaptive;
 };
 
 class State {

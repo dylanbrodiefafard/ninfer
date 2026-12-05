@@ -79,7 +79,7 @@ void dflash_program_cases(const Inputs& inputs) {
         options.lanes              = 3;
         options.context_tokens     = 128;
         options.kv_capacity_tokens = 384;
-        // The K7 ceiling captures every arm; the measured table still bounds the shared width.
+        // The K7 ceiling makes every arm K0..K7 a candidate of the adaptive picker.
         options.speculative.backend        = ninfer::SpeculativeBackend::DFlash;
         options.speculative.draft_tokens   = fn::kDflashMaxK;
         options.speculative.adaptive_draft = true;
@@ -87,21 +87,40 @@ void dflash_program_cases(const Inputs& inputs) {
         std::array<fn::Lane, 3> lanes{};
         std::array<std::int32_t, 3> anchors{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            lanes[row]        = program.open_lane(32, {}).value();
+            // The whole 128-token context keeps eight rounds' room above the widest chain.
+            lanes[row]        = program.open_lane(128, {}).value();
             const auto prompt = prompt_tokens(1, 73U + static_cast<std::uint32_t>(row));
             anchors[row]      = program.prefill_step(lanes[row], prompt).next_token;
         }
-        // The primary-only table arms (this Program has no helper) at three requests and at one
-        // (the leaf's measured table): the shared width of a round is the widest request ceiling
-        // within its batch's arm.
-        const std::int32_t k3 =
-            fn::speculative_batch_policy(fn::SpeculativePlacement::PrimaryOnly, 3).k;
-        const std::int32_t k1 =
-            fn::speculative_batch_policy(fn::SpeculativePlacement::PrimaryOnly, 1).k;
-        require(k3 >= 1 && k1 >= 1, "the step-down case needs drafting C1 and C3 table arms");
-        program.state().dflash_lane(lanes[0]).policy.ceiling = 0;
-        program.state().dflash_lane(lanes[2]).policy.ceiling = 0;
-        const std::array<std::uint32_t, 3> limits{4, 4, 4};
+        // Limits above the widest chain leave every row's cap at the ceiling.
+        const std::array<std::uint32_t, 3> limits{32, 32, 32};
+        const auto settle = [&](std::span<const fn::Lane> members, std::span<std::int32_t> tips,
+                                std::span<const std::uint32_t> member_limits) {
+            const auto round =
+                program.decode_round(members, tips, member_limits, fn::RoundLogprobs::Skip);
+            std::array<std::int32_t, 3> counts{};
+            for (std::size_t row = 0; row < members.size(); ++row) {
+                counts[row] = round.counts[row];
+                tips[row]   = round.tokens[row * static_cast<std::size_t>(round.width) +
+                                           static_cast<std::size_t>(counts[row] - 1)];
+            }
+            program.resolve_round(std::span<const std::int32_t>(counts).first(members.size()));
+            return round.width - 1;
+        };
+        // A cold batch size measures each arm's round time once, in ascending order, before the
+        // picker compares arms; exploration waits until every arm is measured.
+        for (std::int32_t arm = 0; arm <= fn::kDflashMaxK; ++arm) {
+            require(settle(lanes, anchors, limits) == arm,
+                    "a cold batch size did not measure its arms in order");
+        }
+        const auto chosen = settle(lanes, anchors, limits);
+        require(chosen >= 0 && chosen <= fn::kDflashMaxK, "the picker left the captured arms");
+        // Round time is per batch size, so a lone request starts measuring again at K0.
+        require(settle(std::span(lanes).first(1), std::span(anchors).first(1),
+                       std::span(limits).first(1)) == 0,
+                "a new batch size reused another batch size's round times");
+        // A rejected round is not an acceptance observation: the request's continuation, which
+        // carries its content factors, is unchanged.
         ninfer::PinnedHostBuffer before(program.state().continuation_bytes());
         ninfer::PinnedHostBuffer after(before.size());
         program.state().pack_continuation(lanes[1], before.data(), device.stream);
@@ -112,57 +131,7 @@ void dflash_program_cases(const Inputs& inputs) {
         program.state().pack_continuation(lanes[1], after.data(), device.stream);
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         require(std::memcmp(before.data(), after.data(), before.size()) == 0,
-                "rejected default round changed the request's table ceiling");
-        // Lane 1 drafts at its untouched kDflashMaxK ceiling first, then at ceilings 1 and 0.
-        std::array<std::uint64_t, fn::kDflashWidth> root_arms{}, drafting_arms{};
-        for (const auto ceiling : {fn::kDflashMaxK, 1, 0}) {
-            if (ceiling != fn::kDflashMaxK) {
-                program.state().dflash_lane(lanes[1]).policy.ceiling = ceiling;
-            }
-            const auto round =
-                program.decode_round(lanes, anchors, limits, fn::RoundLogprobs::Skip);
-            // Lane 1's ceiling, capped by the batch-of-three arm, sets the shared width; the
-            // stepped-down rows vote for nothing but still draft that full width.
-            const std::int32_t shared = std::min(ceiling, k3);
-            require(round.width == shared + 1 && round.counts[0] >= 1 &&
-                        round.counts[0] <= round.width,
-                    "request step-down did not bound the shared width");
-            ++root_arms.at(static_cast<std::size_t>(shared));
-            ++drafting_arms.at(static_cast<std::size_t>(shared));
-            std::array<std::int32_t, 3> counts{round.counts[0], round.counts[1], round.counts[2]};
-            for (std::size_t row = 0; row < lanes.size(); ++row) {
-                anchors[row] = round.tokens[row * static_cast<std::size_t>(round.width) +
-                                            static_cast<std::size_t>(counts[row] - 1)];
-            }
-            program.resolve_round(counts);
-            if (ceiling == fn::kDflashMaxK) {
-                const auto drain = program.decode_round(
-                    std::span(lanes).subspan(1, 1), std::span(anchors).subspan(1, 1),
-                    std::span(limits).subspan(1, 1), fn::RoundLogprobs::Skip);
-                // The batch-of-three table cap bounded the shared round only; the request's
-                // acceptance ceiling is untouched, so the lone request drafts the C1 table arm.
-                require(drain.width == k1 + 1, "a batch cap lowered the request's ceiling");
-                ++drafting_arms.at(static_cast<std::size_t>(k1));
-                const std::array committed{drain.counts[0]};
-                anchors[1] = drain.tokens[static_cast<std::size_t>(committed[0] - 1)];
-                program.resolve_round(committed);
-            }
-        }
-        const auto root     = program.speculative_stats(lanes[0]);
-        const auto drafting = program.speculative_stats(lanes[1]);
-        const auto history  = [](const auto& stats) {
-            std::array<std::uint64_t, fn::kDflashWidth> arms{};
-            std::copy_n(stats.rounds_per_draft.begin(),
-                        std::min(arms.size(), stats.rounds_per_draft.size()), arms.begin());
-            return arms;
-        };
-        // Lane 0 drafted the shared K3-arm, K1 and K0 widths of the three batch rounds.
-        require(root.drafted_tokens == static_cast<std::uint64_t>(k3) + 1 && root.rounds == 2 &&
-                    root.fallback_steps == 1 && history(root) == root_arms,
-                "a stepped-down row did not draft the shared width");
-        // Lane 1 also drafted the C1 arm alone in the drain round.
-        require(history(drafting) == drafting_arms,
-                "request-local step-down changed the other row's arm history");
+                "a rejected adaptive round changed the request's continuation");
         for (const auto lane : lanes) { program.close_lane(lane); }
     }
 
@@ -172,8 +141,8 @@ void dflash_program_cases(const Inputs& inputs) {
         bool p_less;
     };
 
-    // K4..K7 run only as fixed or forced arms; K7 greedy also crosses the 2048-slot cyclic wrap
-    // with eight-column pending appends.
+    // Forced arms equal fixed arms at every width; K7 greedy also crosses the 2048-slot cyclic
+    // wrap with eight-column pending appends.
     for (const auto test :
          {Case{1, 1, 0.0F, false}, Case{1, 3, 0.0F, false}, Case{1, 3, 0.6F, true},
           Case{2, 2, 0.7F, false}, Case{1, 0, 0.6F, true}, Case{1, 7, 0.0F, false},
@@ -188,10 +157,8 @@ void dflash_program_cases(const Inputs& inputs) {
             // Both arms share the ceiling, so they size identical verify storage and graphs.
             options.speculative.draft_tokens   = static_cast<std::uint32_t>(test.k);
             options.speculative.adaptive_draft = adaptive;
-            if (adaptive && force) {
-                options.forced_adaptive_k = static_cast<std::uint32_t>(test.k);
-            }
             fn::Program program(model, options, device);
+            if (adaptive && force) { program.force_adaptive_arm(test.k); }
             std::vector<fn::Lane> owners;
             std::vector<Tokens> output(static_cast<std::size_t>(test.lanes));
             for (std::int32_t row = 0; row < test.lanes; ++row) {

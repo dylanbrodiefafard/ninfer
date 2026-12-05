@@ -19,66 +19,27 @@ measurements of this target; a stage gate replaces each one with a measurement.
 | S4 family Program extraction | done; Flash-Next bitwise identical | §9.4 |
 | S5 artifact, converter, binder, n-gram table | done | §9.5 |
 | S6 text path and retrieval | done on the GPTQ artifact: parity, KL and the 262K retrieval gate pass with NVFP4 and BF16 KV, and passkey retrieval is 100% through 1M. A new conversion repeats §1.4 | §9.6 |
-| S7 causal DFlash2 companion | done to its gate; acceptance is suspect (step 1 below) | §9.7 |
+| S7 causal DFlash2 companion | done: acceptance fixed by the feature tap; adaptive width by the shared online picker | §9.7, §9.7d, §9.7e |
 | S7a DFlash2 against MTP | not started | |
 | S7b kernel tuning | first decode-round profile with bounds done; no tuning yet | §9.7b |
-| S7c drafter correctness oracle | in progress: the CPU oracle is written but has not been validated or run | §9.7c |
+| S7c drafter correctness oracle | superseded by the engine tap A/B: the drafter was trained on layer L+1's gated read (AL 3.36 → 4.39 in distribution); the engine uses that tap | §9.7c, §9.7d |
 | S8 memory, placement, speed | not started | |
 | S9 serving | partly done: the chat template landed in S6; the rest is open | §9.6 finding 4 |
 | Hard retrieval suite | never run (§1.4 c) | |
 
 Next steps, in order, after §1.1–§1.5 have produced and qualified an artifact on the new machine:
 
-1. **Check the drafter's correctness.**
-   - Acceptance is low and falls with depth: per-hop greedy at C1 is 0.69, 0.68, 0.57, and the
-     mean accepted length is 1.77 at K3 (§9.7). The model card reports an acceptance length of
-     4.35 at T=1 and 4.66 greedy, at width 8.
-   - The main lead is the feature tap (§9.7c). The engine feeds the drafter the plain mean of the
-     four residual streams after layers 19, 23, 27, 31 and 35, as Flash-Next does. Upstream ninfer
-     `edee54290` taps the input to layer L+1's attention instead, which is the learned, gated
-     stream mix.
-   - The CPU oracle `tools/reference/qwen4_35b_a3b/dflash2.py` scores both taps. It is unvalidated,
-     and its inputs must be regenerated (the original dumps stayed on the original machine):
-     1. `dflash2.py` takes the checkpoints as `--drafter $MODELS/qwen4-35b-a3b-dflash2` and
-        `--checkpoint $MODELS/qwen4-35b-a3b-bf16` (host paths; it runs on the host CPU).
-     2. Target-greedy panel: run the §1.5 lanes-bench command with `--sampler greedy
-        --temperature 0 --spec none --draft-tokens 0 --lanes 1 --decode 512` three times, with
-        `--prompt-offset 0`, `1` and `2` and `--out /src/out/qwen4/s7c/greedy_o0` (`_o1`,
-        `_o2`). Each run writes `tokens_c1.i32` (512 generated ids). Write `out/qwen4/s7c/panel.i32`, raw little-endian
-        int32 `[3,4608]`: row r is prompt r of `prompts.i32` (4096 ids) followed by the 512 ids of
-        the run with offset r.
-     3. Residual dump (GPU, about 30 s; about 3 GB per sequence):
-        ```bash
-        /build/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity \
-          --artifact /models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
-          --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
-          --tokens /src/out/qwen4/s7c/panel.i32 --sequences 3 --mode prefill --residuals \
-          --chunk 4096 --super-chunk 16384 --out /src/out/qwen4/s7c/dump
-        ```
-     4. Oracle (CPU, a few minutes per sequence at stride 8), from the repository root on the host:
-        ```bash
-        OMP_NUM_THREADS=8 $PY -m tools.reference.qwen4_35b_a3b.dflash2 \
-          --drafter $MODELS/qwen4-35b-a3b-dflash2 --checkpoint $MODELS/qwen4-35b-a3b-bf16 \
-          --dump out/qwen4/s7c/dump --tokens out/qwen4/s7c/panel.i32 --sequences 3 \
-          --first 4096 --K 7 --stride 8 --out out/qwen4/s7c/oracle.json
-        ```
-     5. Validate the oracle as a model of the engine. Run lanes-bench `--sampler greedy
-        --temperature 0 --spec dflash --draft-tokens 3` (and `7`) at `--lanes 1` with the same
-        three offsets. Greedy speculation reproduces plain greedy decode at C1 (§9.7), so its
-        rounds walk the same panel tokens. Convert the engine's `accepted_per_position` counts
-        (`lanes_bench.json`; read `tools/parity/qwen4/lanes_bench.h` for the exact field
-        semantics) to conditional per-hop rates, hop j over hop j−1 and hop 1 over the drafted
-        rounds (`rounds` − `fallback_steps`), and compare them with the oracle's
-        `stream-mean` conditional hops on the same three rows. Agreement within about 0.05 per
-        hop at K3 validates the oracle; a larger gap means the oracle and the engine compute
-        different drafters, so find which before trusting either tap. Then compare its
-        `hc-read` hops. If `hc-read` is clearly higher, it identifies the training taps: change
-        the tap in `Forward::capture_features` and the companion sentence of
-        `docs/maintainer/qwen4-35b-a3b-artifact.md` §11, add a regression test against the oracle,
-        then re-measure acceptance and the speculation table (§1.5).
-     6. If neither tap approaches the model card's acceptance, the next check is a per-hop engine
-        dump (a parity-driver mode capturing the drafter's top-16 per hop at fixed anchors).
-   - Other suspects: the causal mask offset, the sliding window and the convolution phases.
+1. **Drafter acceptance and adaptive width: done** (§9.7d, §9.7e).
+   - The drafter was trained on layer L+1's mixer hyper-connection read, not the four-stream
+     mean after layer L; with that tap, acceptance matches the model card (AL 3.36 → 4.39 in
+     distribution). No public source documents the reduction (searched 2026-12-05: the drafter's
+     card defers to an unpublished SGLang day-0 build), so the `dflash-acceptance` Engine test
+     guards it. Flash-Next keeps the stream mean until it is re-measured with its own artifact.
+   - The shared online picker replaces the static speculation tables for both Qwen4-family
+     identities and is within the best fixed arm's run-to-run spread on the docs panel at C1, C4
+     and C8, and +1.7% against fixed K7 on warm chat at C1.
+   - Open: the CPU oracle `tools/reference/qwen4_35b_a3b/dflash2.py` remains unvalidated and is
+     no longer needed to decide the tap.
 2. **S8.**
    - Make the empty-tail fixed-slot placement explicit (§9.6 finding 1) and fix the cold-start
      misses (§9.6 finding 6).
@@ -89,7 +50,8 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
    in the §9.7b order:
    1. fuse the MoE control chain (14–20% of a round, launch bound);
    2. the `hyper_connection` decode read (11–14%, about 36% of its bound);
-   3. QSA selection: it is 61% of a 1M prefill and grows in decode at long context;
+   3. QSA selection: it is 61% of a 1M prefill and grows in decode at long context (fused
+      score and top-k designs: AttnEx and LiteTopK, §11);
    4. `moe_experts` at C1–C4;
    5. the 16–20% of each round in host and between-graph gaps;
    6. the drafter feature projection (590 µs against a 51 µs bound at T=2048, §9.3);
@@ -470,16 +432,18 @@ Record pass/fail per mode. A `verify-parity` failure on the new artifact with ev
 passing is a precision finding (the floor was measured on the GPTQ artifact); record its KL
 distribution and investigate before widening anything.
 
-### 1.5 Speed table
+### 1.5 Speed and adaptive-width check
 
-The product's speculation table is measured with the parity driver's `lanes-bench` mode, which
-runs the public Engine, one fresh process per arm.
+Adaptive drafting uses the shared online picker (`src/runtime/generation/adaptive_draft.h`,
+`docs/cli.md` "Speculative decoding") over arms K0..K7; there is no static table to fill. The
+check is whether it matches the best fixed arm, measured with the parity driver's `lanes-bench`
+mode, which runs the public Engine, one fresh process per arm.
 
 **Prompts.** Write `out/qwen4/prompts.i32`: raw little-endian int32, at least 12 × 4096 ids (16
 × 4096 leaves room for `--prompt-offset`). Build it from the prose stream of §1.4 (a) (docs
 Markdown, tokenized the same way), consecutive 4096-token windows from the start of the stream.
-Row i of a run takes prompt i + `--prompt-offset`. Different text changes acceptance, so the new
-table is not comparable cell by cell with §9.7.
+Row i of a run takes prompt i + `--prompt-offset`. Different text changes acceptance, so these
+results are not comparable cell by cell with §9.7.
 
 **Arms.** For each arm run (GPU, about 1–2 minutes per arm):
 
@@ -487,35 +451,17 @@ table is not comparable cell by cell with §9.7.
 /build/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity \
   --artifact /models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
   --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
-  --tokens /src/out/qwen4/prompts.i32 --mode lanes-bench --lanes 1,4,8,12 \
+  --tokens /src/out/qwen4/prompts.i32 --mode lanes-bench --lanes 1,4,8 \
   --sampler p-less --temperature 1.5 --seed 7 --prompt-lengths 4096 --decode 512 \
   --context 8192 --spec dflash --draft-tokens 3 --out /src/out/qwen4/speed/k3
 ```
 
-- Arms: `none` (`--spec none --draft-tokens 0`) and K0–K5 (`--spec dflash --draft-tokens K`).
-  K6 and K7 are fixed arms only.
+- Arms: `none` (`--spec none --draft-tokens 0`), fixed K0–K7 (`--spec dflash --draft-tokens K`)
+  and adaptive (`--spec dflash --draft-tokens 7 --adaptive-draft`).
 - Each run writes `lanes_bench.json` (one object per concurrency: decode tok/s, rounds, drafted
-  and accepted tokens, `accepted_per_position`).
-- Repeat any two arms within 3% of each other at the same C, and add C2 and C6 if time allows
-  (§9.7 finding 4).
-
-**Table.** Write the measured rows into
-`src/targets/qwen4_35b_a3b/impl/speculation_tables.h` (read its header comment and
-`targets/qwen4/impl/runtime/speculative_batch_policy.h` for the row layout). `lanes_bench.json`
-is one array per run with one object per concurrency; read `tools/parity/qwen4/lanes_bench.h`
-for the field semantics. Per row (C1, C4, C8, C12):
-- the default arm: the fastest K arm by `decode_tok_s`. If `none` is fastest (C12 in §9.7), the
-  table cannot express it; enter the fastest K arm and leave the decision to S8 (§0 step 2);
-- each arm K1–K5's conditional per-hop acceptance: hop 1 is `accepted_per_position[0]` over the
-  drafted rounds (`rounds` − `fallback_steps`), hop j is `accepted_per_position[j−1]` over
-  `accepted_per_position[j−2]`;
-- each arm's root cost: its time per Engine round, `decode_seconds` / (`rounds` / C), over the
-  K0 arm's at the same C. `rounds` counts request rounds and `decode_seconds` includes the
-  drain, so this is approximate at C > 1; say so in the header comment.
-
-The header's `static_assert` requires the widest default to equal `kQwen4PrimaryDraftCeiling`;
-change that constant with the table if the widest default moves. Update the header comment and
-§9.7's table in the same change.
+  and accepted tokens, `accepted_per_position`, `rounds_per_draft`).
+- The adaptive arm should be within the run-to-run spread of the best fixed arm at every C;
+  repeat any two arms within 3% of each other at the same C.
 
 ## 2. Model facts
 
@@ -1102,9 +1048,8 @@ both leaves link into one binary. The helper code (placement, mirrors, residency
 `inject_joined`, `moe_experts_local_partial`) stays family code behind
 `NINFER_QWEN4_EXPERT_HELPER` (the trait in a HIP build); `config.h` rejects the trait for any
 geometry other than Flash-Next's. F3 flex refill is gated at compile time on
-`kMoe.f3_records`. The measured per-batch DFlash2 tables are leaf data
-(`impl/speculation_tables.h`); Qwen4 has none measured, so its adaptive path drafts nothing until
-S7/S8 measures them. The EngineProgram surface (`engine/engine_program_surface.inc`) is declared
+`kMoe.f3_records`. Adaptive DFlash2 width is the shared online picker
+(`runtime/generation/adaptive_draft.h`), so no leaf carries speculation data. The EngineProgram surface (`engine/engine_program_surface.inc`) is declared
 by each leaf's package header in the leaf namespace, and each leaf's registry entry
 (`construct_qwen3_8_flash_next` in `qwen3_8_flash_next/impl/registry_entry.cpp`) compiles with
 its leaf, so `registry.cpp` and every other Engine file include no family header.
@@ -1162,7 +1107,7 @@ idle checks queried the 5090 from inside the dual container.
    and inert on Qwen4.
 4. The residency planner still derives F3 flex slots from spare memory; S8 must give Qwen4
    all-NVFP4 fixed slots with an empty tail (Section 7).
-5. S7/S8 fill the Qwen4 speculation table with measured arms.
+5. S7/S8 check the online adaptive-width picker against every fixed arm (§1.5).
 
 ### 9.5 S5 results (2026-12-05)
 
@@ -1639,10 +1584,107 @@ the engine fix is to capture the layer-(L+1) attention read instead of the strea
 2. If hc-read wins: change the tap in `Forward::capture_features` (and the artifact contract
    sentence in `docs/maintainer/qwen4-35b-a3b-artifact.md`, Section on the companion), add a
    regression test against the oracle, review, then re-measure K3/K7 greedy and p-less 1.5 C1
-   acceptance with the S7 lanes-bench commands, and the speculation table if acceptance moves.
+   acceptance with the S7 lanes-bench commands, and the adaptive-width check if acceptance moves.
 3. If neither variant approaches the model card's acceptance, a per-hop engine logit dump
    (a parity-driver mode capturing drafter top-16 per hop at fixed anchors) is the next check.
 4. AGENTS.md: the `src/targets/qwen4` family row already exists; no change made.
+
+### 9.7d Tap A/B: the drafter was trained on the layer-(L+1) gated read (2026-12-05)
+
+Setup: RTX 5090, CUDA 13.1, `sm_120a`, Release; `--quant rtn` artifact of §1.3 (DFlash
+companion 21,943,792,640 bytes), NVFP4 KV, C1. Same binary; a temporary environment switch
+selected the tap: `stream-mean` (the four-stream mean after layer L, the committed
+`Forward::capture_features`) or `hc-read` (the output of layer L+1's mixer hyper-connection read,
+upstream's tap).
+
+**In distribution** (6 chat prompts: 3 math, 2 code, 1 explanation; chat template, thinking on,
+greedy, fixed K7, up to 1,024 outputs; `ninfer --speculation-log`). Control: the generated text
+is byte-identical between taps on all 6 prompts, so the comparison is paired on the same target
+text.
+
+| Tap | Rounds | Acceptance length | Conditional hops 1–7 |
+|---|---:|---:|---|
+| stream-mean | 1,262 | 3.36 | 0.74 0.70 0.72 0.71 0.72 0.76 0.79 |
+| hc-read | 965 | 4.39 | 0.80 0.80 0.83 0.83 0.86 0.86 0.88 |
+
+hc-read is higher on 6/6 prompts (per prompt 2.28→2.88 to 4.88→6.29). Its per-domain values
+match the drafter card's greedy values (math 6.3–6.7 against GSM8K 5.8, code 4.4–5.2 against
+HumanEval/MBPP 4.9/4.8, explanation 2.9 against MT-Bench 3.0); the card used a BF16 drafter
+and block verification, so this is a sanity reference, not an equivalence.
+
+**Docs panel** (§1.5 prompts, lanes-bench, greedy, K3, 512 outputs, offsets 0–2): stream-mean
+hops 0.554 / 0.476 / 0.466, AL 1.94, 337 tok/s mean; hc-read 0.772 / 0.718 / 0.649, AL 2.69,
+465 tok/s. Acceptance falls with depth on this panel for both taps but rises with depth in
+distribution, so the §9.7 depth profile is largely a workload effect. These prompts and this
+artifact differ from §9.7's, so the stream-mean values are not comparable cell by cell.
+
+**k-invariance (causal drafter).** Greedy K3 and K7 outputs diverge after 20–240 tokens per
+prompt (verification width changes the arithmetic, as at C4/C8 in §9.7; the §9.7 statement that
+every arm reproduces plain decode at C1 does not hold on these prompts). Before divergence,
+`min(accepted_K7, 3) == accepted_K3` at 64 of 67 shared anchors; the three mismatches go both
+ways. This is consistent with hop i being independent of K up to verification-width numerics.
+
+**Decision.** The engine tap is layer L+1's mixer read for Qwen4: the leaf geometry's
+`dflash_feature_tap` (`NextMixerRead`; Flash-Next keeps `StreamMean` until it is re-measured with
+its artifact), stated in the artifact contract §11 and guarded by the `dflash-acceptance` Engine
+test (pooled acceptance length at least 5.5 on three math prompts, greedy K7; stream-mean fails
+it).
+
+### 9.7e Adaptive width: the shared picker against fixed arms (2026-12-05)
+
+Setup as §9.7d, hc-read tap. §1.5 lanes-bench on the docs panel: p-less, temperature 1.5, 512
+outputs per row, prompt length 4096, a fresh Engine per concurrency (so every cell includes the
+picker's cold start: one measurement round of each arm K0..K7, then one exploration round in 32).
+Decode tok/s:
+
+| Arm | C1 (seeds 7 / 8 / 9) | C4 | C8 |
+|---|---|---|---|
+| none | 222.8 / – / – | 724.2 / – / – | 1179.8 / – / – |
+| K0 | 238.1 / – / – | 719.5 / – / – | 1151.9 / – / – |
+| K1 | 328.6 / 330.9 / 342.0 | 899.8 / 915.9 / 874.7 | **1398.2 / 1367.7 / 1360.8** |
+| K2 | 386.7 / 395.5 / 401.7 | 961.9 / 998.9 / 892.8 | 1376.1 / 1380.0 / 1344.9 |
+| K3 | 387.4 / 398.8 / 417.3 | **1031.2 / 931.4 / 980.2** | 1323.6 / 1441.4 / 1311.4 |
+| K4 | **452.7 / 420.9 / 433.1** | 923.5 / 902.4 / 845.8 | 1166.2 / 1154.4 / 1154.6 |
+| K5–K7 (seed 7) | 427.8, 405.8, 410.2 | 847.7, 849.9, 965.4 | 1070.7, 889.7, 851.4 |
+| adaptive, 1 ms margin (seed 7) | 392.8 | 943.8 | 1317.3 |
+| adaptive, no margin | 440.4 / 422.7 / 407.2 | 949.5 / 959.0 / 981.5 | 1349.6 / 1369.8 / 1364.2 |
+| adaptive, final picker | 370.0 / 385.7 / 448.9 | 948.6 / 944.8 / 996.1 | 1351.7 / 1346.8 / 1318.4 |
+
+C1, seeds 10–15 (final picker): K3 413.4 (SD 40.5), K4 413.1 (SD 33.0), adaptive 405.0 (SD 14.1).
+
+Conditional acceptance on this panel is flat, about 0.65 at every hop. The final picker is within
+the best fixed arm's run-to-run spread at every C: C1 −2.0% against K4 over seeds 10–15 (paired
+difference 8 ± 21 tok/s), −4% over all nine seeds; C4 −1.8% against K3; C8 −2.7% against K1. The
+remainder is consistent with the cold start inside a 512-token interval (one measurement round
+per arm, K0 and K1 included, then one exploration round in 32). Different arms sample different text, so one slow request's drain
+moves a C4 cell by several percent (seed 7's C4 gap was entirely a 49-round single-row tail; the
+full-batch phase matched fixed K3 within 1.3%).
+
+**The switch margin.** With the Qwen3.8-27B margin (1 ms added to every non-incumbent arm's T),
+C1 stayed on K7, the last arm of the cold-start pass, for 177 of 188 rounds (−13% against K4).
+Round-time estimates were right (T(4) 5.86 ms and T(7) 6.91 ms, matching the fixed runs within
+2%), and at r ≈ 0.65 the true E[Y] ratio K7/K4 is about 1.09 against a time ratio of 1.18; but
+1 ms is about 15% of a Qwen4 C1 round, so no lead below that could move the incumbent. Every
+Qwen4 arm has its own captured graphs, so changing arms costs nothing beyond the new arm's round
+time; the Qwen4 family runs with no margin, and Qwen3.8-27B keeps its 1 ms.
+
+**In distribution, and round-time expiry.** `ninfer-serve`, C1, the six §9.7d chat prompts
+(greedy, thinking on, at most 1,024 outputs), sent twice in sequence to one server; decode tok/s
+from the request log. Fixed K7 (second pass): 935.6, 1004.4, 942.5, 767.8, 644.9, 430.2. The
+picker without a margin held K5 on every prompt in both passes (812–864 tok/s on p0–p2, −8% to
+−15%). Cause, from the speculation log's per-round timing: the routed-expert cache starts empty
+and fills on demand (mean tail misses per round 64 in the first 20 rounds, 1.1 after 500, 0 after
+2,000), so the cold-start pass timed K7 once at 10.36 ms with 137 misses against a warm 6.9 ms,
+and K6 only within the cold window. Each arm's statistics then decayed only when that arm ran
+again, and exploration thins an arm whose stale rate looks dominated, so the samples never aged
+out (K5 had 2,169 samples at 6.12 ms; K7 one). The shared picker now discounts every arm each
+round at a batch size, measures an arm again once its weight falls below a quarter (about 710
+rounds after its last observation), replaces the expired time with that round's, and lets no
+measurement round make its arm the incumbent. Second pass with that picker: 965.4, 1016.7,
+948.6, 729.1, 690.3, 442.8 (mean +1.7% against fixed K7; p3 −5.0%, p4 +7.0%), mostly K7 on p0–p2
+and mixed K5–K7 on p3–p4. The first pass still holds K5 until the cold samples expire; the S8
+fixed slots, filled at startup, remove that transient for Qwen4 (Flash-Next keeps a real tail).
+
 
 ## 10. Risks
 
@@ -1666,3 +1708,23 @@ the engine fix is to capture the layer-(L+1) attention read instead of the strea
    0.7–2 ms to a C8 round [est]; S8 measures this before the tier default is fixed. Host memory
    stays small: the BF16 embedding (1.0 GB), the row cache (about 130 MB) and the pinned
    continuation slab (about 1 GB), plus any opt-in tier.
+
+## 11. Research references
+
+Papers that bear on open decisions, by arXiv ID. Markdown copies with a per-paper index of the
+sections worth reading are kept outside the repository: on the maintainer's machine in
+`~/docker/ninfer/references/papers/` (`README.md` is the index); elsewhere fetch them by ID. Read
+one when its question is live; they are context, not authorities.
+
+| arXiv | Paper | Decision it informs |
+|---|---|---|
+| 2606.26744 | HyperDFlash (DFlash on DeepSeek-V4 hyper-connections) | §0 step 1: the stream reduction is a design axis for HC drafters (separately trained drafters; it does not test a train/inference tap mismatch) |
+| 2602.06036 | DFlash: Block Diffusion for Flash Speculative Decoding | §0 step 1: tap layers, KV injection; the paper's drafters were trained on target-generated chat responses of at most 3,072 tokens |
+| 2503.01840 | EAGLE-3 | Multi-layer target feature fusion that DFlash inherits |
+| 2604.12989 | Block Diffusion Draft Trees | Tree verification over DFlash drafts |
+| 2610.20503 | ReaDy (drafting from recurrent state in hybrid linear attention) | Drafter conditioning for GDN/QSA hybrids |
+| 2409.19606, 2512.24880 | Hyper-Connections; mHC | Semantics and kernel cost of the gated stream read (§9.7b item 2) |
+| 2612.01233 | AttnEx (fused scoring and streaming top-k) | §0 step 3.3: QSA prefill selection and `kQsaScoreBytes` |
+| 2607.11976 | LiteTopK (fused indexer top-k) | §0 step 3.3, same |
+| 2607.24593, 2611.03768 | PIVOT; Multi-layer Indexer | Indexer scoring cost and selection/attention overlap |
+| 2601.07372 | Engram (conditional memory via n-gram lookup) | §7.1: the n-gram (PLE) table and its host residency |

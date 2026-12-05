@@ -303,8 +303,8 @@ and full FP8 head remain wholly CUDA. Preserve existing copied routes for padded
 compute their partition consistently; do not omit a helper contribution while local padded
 columns still execute. Identical source rows may be deduplicated only as a separately verified
 Op optimization, not an assumed capacity reduction. Rejected columns may perform helper work,
-but cannot commit state. Mixed request-local extents, batch compaction, lane IDs and adaptive
-step-down do not alter ownership or wire geometry.
+but cannot commit state. Mixed request-local extents, batch compaction, lane IDs and the adaptive
+width do not alter ownership or wire geometry.
 
 `SubChunk::lane < 0` identifies the packed round route in the current `Forward`; do not select
 helper execution merely because `streamed == false`, which also covers small prefill chunks.

@@ -826,7 +826,24 @@ private:
     void gdn_mixer(std::int32_t layer, const SubChunk& chunk);
     void qsa_mixer(std::int32_t layer, const SubChunk& chunk);
     void ple(const SubChunk& chunk);
+    // DFlash2 feature capture at the leaf's tap (kDflashFeatureTap): the stream mean after a
+    // feature layer's MoE (capture_features, called once the layer completes) or the mixer read of
+    // the layer after it (capture_mixer_read, called with that read's output). Each is a no-op for
+    // the other tap, without DFlash2 features, and for columns outside the captured window.
     void capture_features(std::int32_t layer, const SubChunk& chunk);
+    void capture_mixer_read(std::int32_t layer, const SubChunk& chunk, const Tensor& block_input);
+
+    // The feature slot of feature layer `feature_layer` over the captured window's part of
+    // `chunk`, BF16 [kHidden, end - first] with column stride kDflashFeatures; columns [first, end)
+    // of the super-chunk. Empty (first == end) when the layer is not a feature layer or the chunk
+    // lies outside the window.
+    struct FeatureSlot {
+        Tensor output;
+        std::int32_t first = 0;
+        std::int32_t end   = 0;
+    };
+
+    [[nodiscard]] FeatureSlot feature_slot(std::int32_t feature_layer, const SubChunk& chunk);
     // `streamed`: the super-chunk streams through the windows; `last`: chunk is its last sub-chunk.
     // `request`: with a helper, the round-local index of this prefill sub-chunk's helper request
     // (layer * sub-chunks + chunk.index); a prefill sub-chunk then ends after its local experts,

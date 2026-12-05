@@ -16,16 +16,15 @@ namespace ninfer::targets {
 
 inline constexpr std::int64_t kDefaultKvIdleHeadroomTokens = 200000;
 
-// Flash-Next's adaptive DFlash2 startup ceilings: the widest default arm of its per-batch table on
-// the primary alone and with the expert helper (qwen3_8_flash_next/impl/speculation_tables.h
-// checks both against its tables at compile time).
-// A wider ceiling costs verification records, graphs and helper mailbox width the table would never
-// use.
+// Adaptive DFlash2 startup ceilings: the widest arm the online picker
+// (runtime/generation/adaptive_draft.h) may select. Flash-Next keeps the arms its fixed-arm
+// measurements qualified, K3 on the primary alone and K5 with the expert helper; a primary-only
+// arm above three needs the qualification listed in docs/maintainer/qwen3.8-flash-next-plan.md
+// ("Defaults for K4..K7"). Qwen4-35B-A3B's causal drafter gains with depth on its own
+// distribution, so every arm up to K7 is a candidate (plans/qwen4-35b-a3b.md, Section 9.7d).
 inline constexpr std::int32_t kFlashNextPrimaryDraftCeiling = 3;
 inline constexpr std::int32_t kFlashNextHelperDraftCeiling  = 5;
-// Qwen4-35B-A3B's adaptive DFlash2 startup ceiling, the widest default arm of its primary-only
-// table (qwen4_35b_a3b/impl/speculation_tables.h checks it at compile time).
-inline constexpr std::int32_t kQwen4PrimaryDraftCeiling = 3;
+inline constexpr std::int32_t kQwen4DraftCeiling            = 7;
 
 // Resolves the KV tokens of lendable extents beyond the expert cache's flex demand below which
 // idle expiry continues (default 200000; 0 evicts only to cover the demand). An explicit value

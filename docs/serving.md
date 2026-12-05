@@ -923,7 +923,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
 | `--spec none\|dflash` | explicit backend override; MTP execution is disabled | DFlash2 if present, otherwise off |
 | `--draft-tokens N` | 27B DFlash2 `1..7`; Flash-Next `0..3` | automatic: `7` for 27B, ceiling `3` for Flash-Next; otherwise `0` |
-| `--adaptive-draft` | Flash-Next: measured seconds per published token over K0..N per batch size, bounded exploration. 27B: pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
+| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)`, one picker for Qwen3.8-27B and the Qwen4 family (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence gets one measurement round, which does not make it the incumbent; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family). Qwen4-family arms are K0 up to the startup ceiling. DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
 | `--dflash-verify-width N` | 27B only: pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | 27B optimized proposal head; unsupported on Flash-Next | on with automatic 27B DFlash2; otherwise off |
@@ -1365,10 +1365,8 @@ including saved rewrite/occupy boundaries. System-prefix anchors remain RAM-only
 source may migrate to RAM to make a disposable destination feasible; the branch itself does
 not persist. A complete DFlash2 companion enables chain-only adaptive drafting with a K3 ceiling (K5
 with the expert helper), with the full shared FP8 head. Fixed K in 0..7 is selected with `--spec dflash --draft-tokens K`;
-`--adaptive-draft` uses that value as the ceiling. The measured per-batch-size table of the running
-placement chooses only its measured arms (K1..K3 on the primary alone, up to K5 with the helper),
-with request-local acceptance step-down
-([CLI](cli.md#speculative-decoding)). Its cyclic KV, pending features and calibration accompany retained,
+`--adaptive-draft` uses that value as the ceiling, and the online arm picker shared with
+Qwen3.8-27B chooses each round's arm up to it ([CLI](cli.md#speculative-decoding)). Its cyclic KV, pending features and calibration accompany retained,
 RAM and SSD continuations; live resume preserves request counters and sampling history. K0 still
 maintains this context and defers publication. `--lm-head-draft`, `--dflash-verify-width` and context
 checkpoints are unsupported. Tools, constraints, reasoning budgets, logprobs and cancellation

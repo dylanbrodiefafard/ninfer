@@ -150,7 +150,9 @@ void exercise(const char* artifact) {
             // One decision in kAdaptiveExploreEvery overrides the live K for exploration; keep
             // this forced-K walk on ordinary decisions.
             auto& decisions = program.adaptive_hop_rates.decisions;
-            while (family::adaptive_explore_hash(decisions) % family::kAdaptiveExploreEvery == 0) {
+            while (ninfer::runtime::adaptive_explore_hash(decisions) %
+                       ninfer::runtime::kAdaptiveExploreEvery ==
+                   0) {
                 ++decisions;
             }
             const auto round = program.decode_batch(std::span(lanes).first(batch),

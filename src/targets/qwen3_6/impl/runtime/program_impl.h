@@ -120,7 +120,7 @@ void rollback_speculative_stats(RequestControl& request, const PendingCandidate&
         --stats.rounds_per_draft[pending.round_k];
     }
     request.adaptive        = pending.adaptive_before;
-    stats.live_draft_tokens = request.adaptive.live_k;
+    stats.live_draft_tokens = runtime::adaptive_reported_k(request.adaptive);
 }
 
 void arm_typical_exclude(RequestControl& request, const SequenceState& sequence) {
@@ -4518,12 +4518,13 @@ void ProgramImplCore::install_sampling(SequenceState& sequence, RequestControl& 
         .accepted_per_position = std::vector<std::uint64_t>(draft_window, 0),
         .rounds_per_draft      = std::vector<std::uint64_t>(draft_window + 1U, 0),
     };
-    qwen3_6::seed_adaptive_draft_state(
+    runtime::seed_adaptive_draft_state(
         request.adaptive,
-        adaptive_draft ? 0U : qwen3_6::adaptive_seed_k(captured_ks, speculative_backend),
-        config.temperature <= 0.0f ? qwen3_6::AdaptiveDraftLaw::Greedy
-        : config.p_less != 0       ? qwen3_6::AdaptiveDraftLaw::PLess
-                                   : qwen3_6::AdaptiveDraftLaw::Sampled);
+        adaptive_draft ? runtime::kAdaptiveNoArm
+                       : qwen3_6::adaptive_seed_k(captured_ks, speculative_backend),
+        config.temperature <= 0.0f ? runtime::AdaptiveDraftLaw::Greedy
+        : config.p_less != 0       ? runtime::AdaptiveDraftLaw::PLess
+                                   : runtime::AdaptiveDraftLaw::Sampled);
     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
                            request.sampling_host.frequency_penalty != 0.0F;
     request.sampling_host.token_counts =
@@ -5163,43 +5164,42 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                                 : 0;
         const std::uint32_t afford        = std::min(budget_extent, cap_extent);
         row_ks[row] = adaptive_draft ? afford : std::min({draft_window, budget_extent, cap_extent});
-        if (adaptive_draft && lanes.size() == 1 && request.adaptive.live_k != 0) {
+        if (adaptive_draft && lanes.size() == 1 &&
+            request.adaptive.live_k != runtime::kAdaptiveNoArm) {
             row_ks[row] = std::min(request.adaptive.live_k, afford);
         }
     }
-    std::array<const qwen3_6::AdaptiveDraftState*, kMaximumConcurrency> row_states{};
+    std::array<const runtime::AdaptiveDraftState*, kMaximumConcurrency> row_states{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         row_states[row] = &requests[lanes[row]].adaptive;
     }
     const std::uint32_t batch_idx = static_cast<std::uint32_t>(lanes.size()) - 1U;
-    std::uint32_t batch_k         = qwen3_6::adaptive_batch_k(
+    std::uint32_t batch_k         = runtime::adaptive_batch_k(
         std::span<const std::uint32_t>(row_ks.data(), lanes.size()), captured_ks);
     if (adaptive_draft) {
-        qwen3_6::AdaptiveRoundTimeState& t_state = adaptive_t_by_batch[batch_idx];
-        qwen3_6::AdaptiveBatchKState& batch_st   = adaptive_batch_k_by_c[batch_idx];
+        runtime::AdaptiveRoundTimeState& t_state = adaptive_t_by_batch[batch_idx];
+        runtime::AdaptiveBatchKState& batch_st   = adaptive_batch_k_by_c[batch_idx];
         const auto states =
-            std::span<const qwen3_6::AdaptiveDraftState* const>(row_states.data(), lanes.size());
+            std::span<const runtime::AdaptiveDraftState* const>(row_states.data(), lanes.size());
         const auto caps = std::span<const std::uint32_t>(row_ks.data(), lanes.size());
         if (lanes.size() == 1) {
-            qwen3_6::AdaptiveDraftState& ad = requests[lanes[0]].adaptive;
-            if (ad.live_k == 0) {
-                qwen3_6::AdaptiveDraftConfig cfg;
-                cfg.hop_rates                          = hop_rates();
-                cfg.captured_ks                        = captured_ks;
-                cfg.round_time                         = &t_state;
-                cfg.length_tokens                      = maximum_frontier;
-                const qwen3_6::AdaptiveDraftState* ptr = &ad;
-                const std::uint32_t row_cap[]          = {row_ks[0]};
-                ad.live_k                              = qwen3_6::adaptive_select_k(
-                    cfg, std::span<const qwen3_6::AdaptiveDraftState* const>(&ptr, 1),
-                    std::span<const std::uint32_t>(row_cap, 1), row_ks[0], 0);
+            runtime::AdaptiveDraftState& ad = requests[lanes[0]].adaptive;
+            if (ad.live_k == runtime::kAdaptiveNoArm) {
+                runtime::AdaptiveDraftConfig cfg;
+                cfg.hop_rates      = hop_rates();
+                cfg.captured_ks    = captured_ks;
+                cfg.round_time     = &t_state;
+                cfg.length_tokens  = maximum_frontier;
+                cfg.switch_seconds = kAdaptiveSwitchSeconds;
+                runtime::adaptive_seed_live_k(cfg, ad, row_ks[0]);
             }
             row_ks[0] = std::min(ad.live_k, row_ks[0]);
-            batch_k   = qwen3_6::adaptive_batch_k(
+            batch_k   = runtime::adaptive_batch_k(
                 std::span<const std::uint32_t>(row_ks.data(), lanes.size()), captured_ks);
-        } else if (batch_st.live_k == 0) {
-            batch_k = qwen3_6::adaptive_batch_next(batch_st, states, caps, captured_ks, &t_state,
-                                                   maximum_frontier, hop_rates());
+        } else if (batch_st.live_k == runtime::kAdaptiveNoArm) {
+            batch_k =
+                runtime::adaptive_batch_next(batch_st, states, caps, captured_ks, &t_state,
+                                             maximum_frontier, hop_rates(), kAdaptiveSwitchSeconds);
         } else {
             batch_k = std::min(batch_st.live_k, batch_k);
         }
@@ -5280,7 +5280,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         token_masks->rethrow_error();
         // Fallback (extent 0) is not a k-draft round; do not fit T(batch_k) from it.
         if (adaptive_draft && realized_extent > 0) {
-            qwen3_6::adaptive_observe_round_time(adaptive_t_by_batch[batch_idx], batch_k,
+            runtime::adaptive_observe_round_time(adaptive_t_by_batch[batch_idx], batch_k,
                                                  static_cast<float>(seconds), maximum_frontier);
         }
         std::array<std::uint32_t, kMaximumConcurrency> next_caps{};
@@ -5288,7 +5288,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence                           = sequences[lanes[row]];
             RequestControl& request                           = requests[lanes[row]];
-            const qwen3_6::AdaptiveDraftState adaptive_before = request.adaptive;
+            const runtime::AdaptiveDraftState adaptive_before = request.adaptive;
             const std::uint32_t base_E                        = sequence.execution_frontier;
             const std::uint32_t base_S                        = sequence.ledger_frontier;
             const std::int32_t count_i    = mtp_host_egress->licensed_counts[row];
@@ -5340,24 +5340,26 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 if (pcur > 0) {
                     if (lanes.size() == 1) {
                         if (budget_extent > 0) {
-                            qwen3_6::AdaptiveDraftConfig cfg;
-                            cfg.hop_rates     = hop_rates();
-                            cfg.captured_ks   = captured_ks;
-                            cfg.round_time    = &adaptive_t_by_batch[batch_idx];
-                            cfg.length_tokens = base_E + static_cast<std::uint32_t>(count_i);
-                            (void)qwen3_6::adaptive_draft_next(
+                            runtime::AdaptiveDraftConfig cfg;
+                            cfg.hop_rates      = hop_rates();
+                            cfg.captured_ks    = captured_ks;
+                            cfg.round_time     = &adaptive_t_by_batch[batch_idx];
+                            cfg.length_tokens  = base_E + static_cast<std::uint32_t>(count_i);
+                            cfg.switch_seconds = kAdaptiveSwitchSeconds;
+                            (void)runtime::adaptive_draft_next(
                                 cfg, request.adaptive, static_cast<std::uint32_t>(accepted_i), pcur,
                                 budget_extent, batch_k, false);
                         }
                     } else {
-                        qwen3_6::adaptive_record_round(request.adaptive,
+                        runtime::adaptive_record_round(request.adaptive,
                                                        static_cast<std::uint32_t>(accepted_i), pcur,
                                                        batch_k, hop_rates(), false);
                     }
                 }
             }
-            request.speculative_stats.live_draft_tokens = request.adaptive.live_k;
-            request.pending                             = PendingCandidate{
+            request.speculative_stats.live_draft_tokens =
+                runtime::adaptive_reported_k(request.adaptive);
+            request.pending = PendingCandidate{
                 .kind            = PendingKind::Speculative,
                 .base_E          = base_E,
                 .base_S          = base_S,
@@ -5373,19 +5375,20 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             request.timings.decode_seconds += seconds;
         }
         if (adaptive_draft && lanes.size() > 1) {
-            std::array<qwen3_6::AdaptiveDraftState*, kMaximumConcurrency> mut_states{};
+            std::array<runtime::AdaptiveDraftState*, kMaximumConcurrency> mut_states{};
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 mut_states[row] = &requests[lanes[row]].adaptive;
                 row_states[row] = mut_states[row];
             }
-            const std::uint32_t next = qwen3_6::adaptive_batch_next(
+            const std::uint32_t next = runtime::adaptive_batch_next(
                 adaptive_batch_k_by_c[batch_idx],
-                std::span<const qwen3_6::AdaptiveDraftState* const>(row_states.data(),
+                std::span<const runtime::AdaptiveDraftState* const>(row_states.data(),
                                                                     lanes.size()),
                 std::span<const std::uint32_t>(next_caps.data(), lanes.size()), captured_ks,
-                &adaptive_t_by_batch[batch_idx], next_length, hop_rates());
-            qwen3_6::adaptive_assign_live_k(
-                std::span<qwen3_6::AdaptiveDraftState*>(mut_states.data(), lanes.size()), next);
+                &adaptive_t_by_batch[batch_idx], next_length, hop_rates(), kAdaptiveSwitchSeconds);
+            runtime::adaptive_assign_live_k(
+                std::span<runtime::AdaptiveDraftState*>(mut_states.data(), lanes.size()),
+                adaptive_batch_k_by_c[batch_idx]);
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 requests[lanes[row]].speculative_stats.live_draft_tokens = next;
             }
@@ -5423,7 +5426,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
     std::uint32_t maximum_frontier = 0;
     std::array<std::uint32_t, kMaximumConcurrency> row_ks{};
     std::array<std::uint32_t, kMaximumConcurrency> row_affords{};
-    std::uint32_t explore_k = 0;
+    std::optional<std::uint32_t> explore_k;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const std::uint32_t lane = lanes[row];
         if (lane >= max_concurrency ||
@@ -5456,7 +5459,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         row_affords[row]                  = afford;
         row_ks[row] = adaptive_draft ? afford : std::min({draft_window, budget_extent, cap_extent});
     }
-    std::array<const qwen3_6::AdaptiveDraftState*, kMaximumConcurrency> dflash_row_states{};
+    std::array<const runtime::AdaptiveDraftState*, kMaximumConcurrency> dflash_row_states{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         dflash_row_states[row] = &requests[lanes[row]].adaptive;
     }
@@ -5466,45 +5469,43 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
     const std::span<const std::uint32_t> arms = dflash_arms_by_batch[batch_idx];
     const std::uint32_t cap_k                 = *std::max_element(
         row_ks.begin(), row_ks.begin() + static_cast<std::ptrdiff_t>(lanes.size()));
-    std::uint32_t batch_arm = qwen3_6::adaptive_batch_k(
+    std::uint32_t batch_arm = runtime::adaptive_batch_k(
         std::span<const std::uint32_t>(row_ks.data(), lanes.size()), arms);
     if (adaptive_draft) {
-        qwen3_6::AdaptiveRoundTimeState& t_state = adaptive_t_by_batch[batch_idx];
-        qwen3_6::AdaptiveBatchKState& batch_st   = adaptive_batch_k_by_c[batch_idx];
-        const auto states = std::span<const qwen3_6::AdaptiveDraftState* const>(
+        runtime::AdaptiveRoundTimeState& t_state = adaptive_t_by_batch[batch_idx];
+        runtime::AdaptiveBatchKState& batch_st   = adaptive_batch_k_by_c[batch_idx];
+        const auto states = std::span<const runtime::AdaptiveDraftState* const>(
             dflash_row_states.data(), lanes.size());
         const auto caps = std::span<const std::uint32_t>(row_ks.data(), lanes.size());
         if (lanes.size() == 1) {
-            qwen3_6::AdaptiveDraftState& ad = requests[lanes[0]].adaptive;
-            if (ad.live_k == 0) {
-                qwen3_6::AdaptiveDraftConfig cfg;
-                cfg.hop_rates                          = hop_rates();
-                cfg.captured_ks                        = arms;
-                cfg.round_time                         = &t_state;
-                cfg.length_tokens                      = maximum_frontier;
-                const qwen3_6::AdaptiveDraftState* ptr = &ad;
-                const std::uint32_t row_cap[]          = {row_ks[0]};
-                ad.live_k                              = qwen3_6::adaptive_select_k(
-                    cfg, std::span<const qwen3_6::AdaptiveDraftState* const>(&ptr, 1),
-                    std::span<const std::uint32_t>(row_cap, 1), row_ks[0], 0);
+            runtime::AdaptiveDraftState& ad = requests[lanes[0]].adaptive;
+            if (ad.live_k == runtime::kAdaptiveNoArm) {
+                runtime::AdaptiveDraftConfig cfg;
+                cfg.hop_rates      = hop_rates();
+                cfg.captured_ks    = arms;
+                cfg.round_time     = &t_state;
+                cfg.length_tokens  = maximum_frontier;
+                cfg.switch_seconds = kAdaptiveSwitchSeconds;
+                runtime::adaptive_seed_live_k(cfg, ad, row_ks[0]);
             }
-            batch_arm = qwen3_6::adaptive_clamp_arm(arms, ad.live_k, row_ks[0]);
-        } else if (batch_st.live_k == 0) {
-            batch_arm = qwen3_6::adaptive_batch_next(batch_st, states, caps, arms, &t_state,
-                                                     maximum_frontier, hop_rates());
+            batch_arm = runtime::adaptive_clamp_arm(arms, ad.live_k, row_ks[0]);
+        } else if (batch_st.live_k == runtime::kAdaptiveNoArm) {
+            batch_arm =
+                runtime::adaptive_batch_next(batch_st, states, caps, arms, &t_state,
+                                             maximum_frontier, hop_rates(), kAdaptiveSwitchSeconds);
         } else {
-            batch_arm = qwen3_6::adaptive_clamp_arm(arms, batch_st.live_k, cap_k);
+            batch_arm = runtime::adaptive_clamp_arm(arms, batch_st.live_k, cap_k);
         }
         // Exploration: a content-independent one-round override that leaves the incumbent arm.
-        std::array<qwen3_6::AdaptiveDraftLaw, kMaximumConcurrency> row_laws{};
+        std::array<runtime::AdaptiveDraftLaw, kMaximumConcurrency> row_laws{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             row_laws[row] = dflash_row_states[row]->law;
         }
-        explore_k = qwen3_6::adaptive_explore_k(
+        explore_k = runtime::adaptive_explore_k(
             adaptive_hop_rates, arms, t_state, cap_k,
-            std::span<const qwen3_6::AdaptiveDraftLaw>(row_laws.data(), lanes.size()), caps,
+            std::span<const runtime::AdaptiveDraftLaw>(row_laws.data(), lanes.size()), caps,
             maximum_frontier);
-        if (explore_k != 0) { batch_arm = explore_k; }
+        if (explore_k) { batch_arm = *explore_k; }
     }
     const DFlashRoundShape& round_shape = dflash_arm_shape(dflash_shapes, batch_arm);
     const std::uint32_t batch_k         = round_shape.k;
@@ -5610,7 +5611,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         // Fallback (extent 0) is not a k-draft round, and a mixed round's time includes its
         // owner's chunk; neither fits T(batch_k).
         if (adaptive_draft && realized_extent > 0 && owner == nullptr) {
-            qwen3_6::adaptive_observe_round_time(adaptive_t_by_batch[batch_idx], batch_arm,
+            runtime::adaptive_observe_round_time(adaptive_t_by_batch[batch_idx], batch_arm,
                                                  static_cast<float>(seconds), maximum_frontier);
         }
         if (ninfer::targets::qwen3_6::detail::dflash_candidate_stats_enabled() &&
@@ -5663,7 +5664,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence                           = sequences[lanes[row]];
             RequestControl& request                           = requests[lanes[row]];
-            const qwen3_6::AdaptiveDraftState adaptive_before = request.adaptive;
+            const runtime::AdaptiveDraftState adaptive_before = request.adaptive;
             const std::uint32_t base_E                        = sequence.execution_frontier;
             const std::uint32_t base_S                        = sequence.ledger_frontier;
             const std::int32_t count_i    = dflash_host_egress->licensed_counts[row];
@@ -5712,25 +5713,27 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                 if (extent > 0) {
                     if (lanes.size() == 1) {
                         if (budget_extent > 0) {
-                            qwen3_6::AdaptiveDraftConfig cfg;
-                            cfg.hop_rates     = hop_rates();
-                            cfg.captured_ks   = arms;
-                            cfg.round_time    = &adaptive_t_by_batch[batch_idx];
-                            cfg.length_tokens = base_E + static_cast<std::uint32_t>(count_i);
-                            (void)qwen3_6::adaptive_draft_next(
+                            runtime::AdaptiveDraftConfig cfg;
+                            cfg.hop_rates      = hop_rates();
+                            cfg.captured_ks    = arms;
+                            cfg.round_time     = &adaptive_t_by_batch[batch_idx];
+                            cfg.length_tokens  = base_E + static_cast<std::uint32_t>(count_i);
+                            cfg.switch_seconds = kAdaptiveSwitchSeconds;
+                            (void)runtime::adaptive_draft_next(
                                 cfg, request.adaptive, static_cast<std::uint32_t>(accepted_i),
-                                extent, budget_extent, batch_arm, explore_k != 0);
+                                extent, budget_extent, batch_arm, explore_k.has_value());
                         }
                     } else {
-                        qwen3_6::adaptive_record_round(
+                        runtime::adaptive_record_round(
                             request.adaptive, static_cast<std::uint32_t>(accepted_i), extent,
-                            batch_arm, hop_rates(), explore_k != 0);
+                            batch_arm, hop_rates(), explore_k.has_value());
                     }
                 }
             }
-            request.speculative_stats.live_draft_tokens = request.adaptive.live_k;
-            sequence.dflash_context_frontier            = base_E;
-            request.pending                             = PendingCandidate{
+            request.speculative_stats.live_draft_tokens =
+                runtime::adaptive_reported_k(request.adaptive);
+            sequence.dflash_context_frontier = base_E;
+            request.pending                  = PendingCandidate{
                 .kind            = PendingKind::Speculative,
                 .base_E          = base_E,
                 .base_S          = base_S,
@@ -5746,19 +5749,20 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             request.timings.decode_seconds += seconds;
         }
         if (adaptive_draft && lanes.size() > 1) {
-            std::array<qwen3_6::AdaptiveDraftState*, kMaximumConcurrency> mut_states{};
+            std::array<runtime::AdaptiveDraftState*, kMaximumConcurrency> mut_states{};
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 mut_states[row]        = &requests[lanes[row]].adaptive;
                 dflash_row_states[row] = mut_states[row];
             }
-            const std::uint32_t next = qwen3_6::adaptive_batch_next(
+            const std::uint32_t next = runtime::adaptive_batch_next(
                 adaptive_batch_k_by_c[batch_idx],
-                std::span<const qwen3_6::AdaptiveDraftState* const>(dflash_row_states.data(),
+                std::span<const runtime::AdaptiveDraftState* const>(dflash_row_states.data(),
                                                                     lanes.size()),
                 std::span<const std::uint32_t>(next_caps.data(), lanes.size()), arms,
-                &adaptive_t_by_batch[batch_idx], next_length, hop_rates());
-            qwen3_6::adaptive_assign_live_k(
-                std::span<qwen3_6::AdaptiveDraftState*>(mut_states.data(), lanes.size()), next);
+                &adaptive_t_by_batch[batch_idx], next_length, hop_rates(), kAdaptiveSwitchSeconds);
+            runtime::adaptive_assign_live_k(
+                std::span<runtime::AdaptiveDraftState*>(mut_states.data(), lanes.size()),
+                adaptive_batch_k_by_c[batch_idx]);
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 requests[lanes[row]].speculative_stats.live_draft_tokens = next;
             }

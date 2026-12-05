@@ -11,7 +11,7 @@
 #include "targets/qwen3_6/impl/runtime/linear_state_slots.h"
 #undef NINFER_QWEN36_RUNTIME_NS
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
-#include "targets/qwen3_6/impl/runtime/adaptive_draft.h"
+#include "targets/qwen3_6/impl/runtime/adaptive_arms.h"
 #include "targets/qwen3_6/impl/runtime/prefill_schedule.h"
 #include "targets/qwen3_6/impl/runtime/vision_prefill.h"
 

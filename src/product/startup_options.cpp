@@ -27,7 +27,7 @@ resolve_speculative_startup(const std::filesystem::path& artifact_path,
         reader.identity().weights_id == "nvfp4-fp8") {
         SpeculativeOptions resolved;
         resolved.backend        = SpeculativeBackend::DFlash;
-        resolved.draft_tokens   = targets::kQwen4PrimaryDraftCeiling;
+        resolved.draft_tokens   = targets::kQwen4DraftCeiling;
         resolved.adaptive_draft = true;
         return resolved;
     }

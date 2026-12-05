@@ -329,7 +329,7 @@ E5=2.94  E7=3.21                           # AIME tokens/round
 
 ## Policy (pure function)
 
-Header: `src/targets/qwen3_6/impl/runtime/adaptive_draft.h` (family, no Variant CUDA).
+Header: `src/runtime/generation/adaptive_draft.h` (family, no Variant CUDA).
 
 ```text
 next_k = adaptive_draft_next(
@@ -426,7 +426,7 @@ struct SpeculativeStats {
 - `include/ninfer/types.h` — flag + stats fields
 - `src/product/speculative_options.h` — validate
 - `apps/cli/options.cpp`, `src/serve/parse` / serve_options, bench support — `--adaptive-draft`
-- `src/targets/qwen3_6/impl/runtime/adaptive_draft.h` — policy
+- `src/runtime/generation/adaptive_draft.h` — policy
 - `src/targets/qwen3_6/impl/runtime/program.h` / `program_impl.h` — state, capture, select, decode
 - `src/targets/qwen3_6/impl/runtime/layouts_impl.h` — graph allowance from expanded profiles; SequencePlan stores `captured_ks`
 - `src/targets/qwen3_6_27b/impl/variant.cpp` — T(K) / E_campaign placeholders; `mtp_graph_profiles` already takes draft_window (call per k)

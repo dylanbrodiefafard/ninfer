@@ -1,7 +1,7 @@
 # Adaptive draft measurement log
 
 Do not commit until Jared says so. Inventory for the T(K) / E / tok/s sweep that fills
-`src/targets/qwen3_6/impl/runtime/adaptive_draft.h`.
+`src/runtime/generation/adaptive_draft.h`.
 
 Identity: Qwen3.8-27B, RTX 5090, `sm_120a`. Graphs on, `--lm-head-draft`, `--kv-dtype nvfp4`,
 `--no-prefix-reuse`. Seed `7632647173703958409`; C=2 adds `7968175640111700217`. Sampling:
@@ -186,7 +186,7 @@ best is 4; Python’s is 5).
 
 ## Retune 2 (slot-gated remove, first-remove 32, last-slot climb, p0 floor)
 
-Shipped in `adaptive_draft.h`. Host test `ninfer_qwen3_6_adaptive_draft_test` passed. Adaptive
+Shipped in `adaptive_draft.h`. Host test `ninfer_adaptive_draft_test` passed. Adaptive
 point JSON deleted; frozen jobs skipped. Same seeds / fixtures / artifacts.
 
 Policy deltas vs retune 1:
@@ -380,7 +380,7 @@ probe glues adaptive to 5 and loses. DFlash static best is 5; adaptive matches i
 ## Retune 5 (paired MTP 4/5 trial + seed 3)
 
 Shipped in `adaptive_draft.h` / MTP `program_impl.h`. Host test
-`ninfer_qwen3_6_adaptive_draft_test` passed. DFlash policy unchanged (not re-benched). C=2
+`ninfer_adaptive_draft_test` passed. DFlash policy unchanged (not re-benched). C=2
 aggregate `ΣE/T_B(K)` not in this drop.
 
 Policy deltas vs retune 4:

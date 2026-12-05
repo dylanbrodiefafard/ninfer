@@ -5431,12 +5431,10 @@ are excluded. These rates do not measure p-less acceptance or throughput.
 | 7 | 261.72 |
 | 8 | 265.29 |
 
-The default uses the [per-batch K table](maintainer/qwen3.8-flash-next-plan.md#per-batch-speculation-table-2026-11-16)
-with request-local acceptance step-down, not timed arm exploration. Initial K is 3 at C1–2,
-2 at C3–5 and 1 at C6–8; this pass ran the policy that capped a request's ceiling at the
-batch table's arm for its lifetime (a request's ceiling now follows acceptance evidence alone, and
-the table caps only the executed width). This pass does
-not measure fixed-arm alternatives or establish an optimal-K guarantee.
+This pass ran the [per-batch K table](maintainer/qwen3.8-flash-next-plan.md#per-batch-speculation-table-2026-11-16)
+with request-local acceptance step-down, which the online arm picker has since replaced: initial
+K 3 at C1–2, 2 at C3–5 and 1 at C6–8, with a request's ceiling capped at the batch table's arm for
+its lifetime. It does not measure fixed-arm alternatives or establish an optimal-K guarantee.
 
 Example, in the builder container under the GPU queue lock. It reproduces the greedy sweep; with
 a parity build that accepts `--sampler`, add `--sampler p-less --seed S` for the representative

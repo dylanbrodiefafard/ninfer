@@ -118,11 +118,11 @@ For Qwen3.8-27B, CLI startup inspects the artifact directory and enables adaptiv
 tokens and the optimized proposal head when its companion is present. Otherwise speculation stays
 off. `--spec none` explicitly disables it; explicit `--spec dflash` settings override the defaults.
 Qwen3.8-27B NVFP4 DFlash2 supports chain windows from one to seven. Flash-Next supports K=0..7,
-including root-only K0, automatic chain width K+1, and a measured per-batch-size default (K1..K3
-on the primary alone, up to K5 with the expert helper) with request-local acceptance step-down. Its full shared FP8 head is used; `--lm-head-draft` and `--dflash-verify-width` are rejected.
-Qwen4-35B-A3B runs its causal DFlash2 companion the same way: startup selects adaptive drafting
-with a K3 ceiling and the full shared head, with a measured primary-only per-batch default under p-less sampling (K3 at
-C1, K2 at C2–C4, K1 at C5–C12); K0..7 run as fixed arms.
+including root-only K0 and automatic chain width K+1; adaptive drafting uses the same online
+picker as the 27B over arms K0 up to a startup ceiling of K3 on the primary alone, or K5 with the
+expert helper. Its full shared FP8 head is used; `--lm-head-draft` and `--dflash-verify-width` are rejected.
+Qwen4-35B-A3B runs its causal DFlash2 companion the same way, with a K7 startup ceiling and the
+full shared head.
 MTP execution is disabled in the Engine,
 CLI, and server. Stored MTP tensors do not enable execution or affect the cache fingerprint.
 The companion is text-only internally, but a `--vision` Engine supplies it target hidden
@@ -178,7 +178,7 @@ The RTX 5090 tree investigation is in
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
 | `--spec none\|dflash` | explicit backend override; MTP execution is disabled | DFlash2 if present, otherwise off |
 | `--draft-tokens N` | DFlash2 `1..7` | `7` with automatic DFlash2; otherwise unset |
-| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
+| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence gets one measurement round, which does not make it the incumbent; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family, whose arms each have their own captured graphs). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
 | `--dflash-verify-width N` | pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | optimized proposal head | on with automatic DFlash2; otherwise off |
@@ -395,24 +395,23 @@ after the transfer completes. Serve prints both parts on its KV capacity line as
 `expert-cache=<own slots>+kv-lendable=<lendable pool bytes>`, the CLI as `gpu expert cache`. A prompt is processed in 16,384-token super-chunks of `--prefill-chunk`-token
 steps; the super-chunk is the unit between which other requests decode and a short prompt may
 start. A complete DFlash2 companion enables adaptive drafting automatically with a full shared
-proposal head and a K3 ceiling, or K5 with `--expert-helper-pci`. `--spec none` disables it; `--spec dflash --draft-tokens K` fixes K
+proposal head and a startup ceiling: K3 for Flash-Next on the primary alone, K5 with
+`--expert-helper-pci`, and K7 for Qwen4-35B-A3B. `--spec none` disables it; `--spec dflash --draft-tokens K` fixes K
 in [0,7] (the drafter's block of eight bounds it), and `--adaptive-draft` turns that value into
-the ceiling. On the primary alone the default table selects K3 at batch sizes 1–2, K2 at 3–5, and
-K1 at 6–12 (7 and 9–12 use the measured C8 policy), and has no K4..K7 entry, so a higher adaptive
-ceiling still selects at most K3. With the expert helper its own table selects K5 at 1–3, K3 at
-4–10 and K2 at 11–12. Each table runs only arms it measured; other arms run as fixed arms. Verification records, chain graphs and
-drafter transfer panels are sized for the configured ceiling, so a K7 ceiling costs more device
-memory (less expert cache) and startup capture than the K3 default. Only a request's own
-conditional per-hop acceptance drives additional step-down: two consecutive 32-observation windows
-below 55% of that width's calibration in the running placement's table trigger a step-down to the
-widest measured arm that omits the failing hop, including K0 when even perfect later hops cannot
-repay that placement's measured drafting cost. Acceptance moves in long stretches, so a lowered
-ceiling holds 256 published rounds and then probes the earlier ceiling with fresh windows; a probe
-that steps down again doubles the next hold (up to 4096 rounds), and one that survives as long as
-it waited restores the 256-round hold. There is no cross-request timed exploration. The request
-ceiling follows its own acceptance evidence alone; the running batch's table arm caps only the
-width each round executes, so a request that shared a large batch drafts at the wider arm again
-when the batch drains.
+the ceiling. Each round runs one shared arm in [K0, ceiling], chosen by the online picker the
+Qwen3.8-27B also uses: it maximizes the batch's expected published tokens per second, with the
+expected tokens from per-hop rejection hazards learned from exploration rounds (one round in 32
+runs a uniformly drawn arm, so the hazards carry no selection bias) scaled by each request's own
+content factor, and the seconds from each arm's device round time at the current batch size and
+context length. Round-time evidence ages with every round at its batch size; an arm without
+fresh evidence (never measured, or not run for about 710 rounds at that batch size) gets one
+measurement round, which replaces its old time and does not make it the incumbent, so a time
+taken while the expert cache was cold does not persist. Rows whose
+output limit or reservation allows fewer drafts use only that many hops of the shared arm.
+Verification records, chain graphs and drafter transfer panels are sized for the configured
+ceiling, so a higher ceiling costs more device memory (less expert cache) and startup capture.
+Rejected and partially published walks are not acceptance observations, and a request's content
+factor travels with its retained, RAM and SSD continuation.
 The shared width is the largest request policy window among rows eligible to draft, and every
 eligible row drafts that full width: a row's unverified columns would save only their
 routed-expert work, so a request's own lower ceiling only votes for the width. Output clipping

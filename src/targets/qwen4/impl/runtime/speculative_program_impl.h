@@ -28,20 +28,65 @@ void Program::flush_context(std::span<const Lane> lanes) {
     if (dflash_) { dflash_->flush(lanes); }
 }
 
-SpeculativePlacement Program::placement() const noexcept {
+bool Program::helper_placement() const noexcept {
 #ifdef NINFER_QWEN4_EXPERT_HELPER
-    if (helper_) { return SpeculativePlacement::ExpertHelper; }
+    return helper_ != nullptr;
+#else
+    return false;
 #endif
-    return SpeculativePlacement::PrimaryOnly;
 }
 
-std::int32_t Program::choose_k(std::int32_t batch) const {
-    if (!dflash_) { return 0; }
-    const auto ceiling = static_cast<std::int32_t>(speculative_options_.draft_tokens);
-    if (!speculative_options_.adaptive_draft) { return ceiling; }
-    if (forced_adaptive_k_) { return static_cast<std::int32_t>(*forced_adaptive_k_); }
-    const auto& policy = speculative_batch_policy(placement(), static_cast<std::size_t>(batch));
-    return policy.measured_arm_at_most(std::min(ceiling, policy.k));
+bool Program::adaptive_width() const noexcept {
+    return dflash_ != nullptr && speculative_options_.adaptive_draft;
+}
+
+void Program::force_adaptive_arm(std::optional<std::int32_t> arm) {
+    if (dflash_ == nullptr || !speculative_options_.adaptive_draft ||
+        (arm &&
+         (*arm < 0 || *arm > static_cast<std::int32_t>(speculative_options_.draft_tokens)))) {
+        throw std::invalid_argument(
+            "qwen4 forced adaptive arm requires adaptive DFlash2 and K in [0, ceiling]");
+    }
+    forced_adaptive_arm_ = arm;
+}
+
+runtime::AdaptiveDraftLaw Program::draft_law(const ops::SamplingConfig& config) noexcept {
+    if (config.temperature <= 0.0F) { return runtime::AdaptiveDraftLaw::Greedy; }
+    return config.p_less != 0 ? runtime::AdaptiveDraftLaw::PLess
+                              : runtime::AdaptiveDraftLaw::Sampled;
+}
+
+std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const std::int64_t> room) {
+    const auto batch = lanes.size();
+    // Every arm in [0, ceiling] has its graphs captured; a row drafts at most its room.
+    const auto arms = std::span<const std::uint32_t>(kAdaptiveArms)
+                          .first(static_cast<std::size_t>(speculative_options_.draft_tokens) + 1);
+    std::array<const runtime::AdaptiveDraftState*, kMaxLanes> states{};
+    std::array<std::uint32_t, kMaxLanes> caps{};
+    std::array<runtime::AdaptiveDraftLaw, kMaxLanes> laws{};
+    std::uint32_t cap_k = 0;
+    for (std::size_t row = 0; row < batch; ++row) {
+        const auto& adaptive = state_.dflash_lane(lanes[row]).adaptive;
+        states[row]          = &adaptive;
+        laws[row]            = adaptive.law;
+        caps[row]            = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+            room[row], 0, static_cast<std::int64_t>(speculative_options_.draft_tokens)));
+        cap_k                = std::max(cap_k, caps[row]);
+    }
+    const auto length      = static_cast<std::uint32_t>(pending_length_);
+    const auto batch_index = batch - 1;
+    auto& round_time       = adaptive_time_[batch_index];
+    const auto row_states =
+        std::span<const runtime::AdaptiveDraftState* const>(states).first(batch);
+    const auto row_caps = std::span<const std::uint32_t>(caps).first(batch);
+    const auto incumbent =
+        runtime::adaptive_batch_next(adaptive_batch_[batch_index], row_states, row_caps, arms,
+                                     &round_time, length, &adaptive_hops_, kAdaptiveSwitchSeconds);
+    const auto explored = runtime::adaptive_explore_k(
+        adaptive_hops_, arms, round_time, cap_k,
+        std::span<const runtime::AdaptiveDraftLaw>(laws).first(batch), row_caps, length);
+    pending_explored_ = explored.has_value();
+    return static_cast<std::int32_t>(explored.value_or(incumbent));
 }
 
 SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
@@ -53,10 +98,13 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
         output_limits.size() != lanes.size()) {
         throw std::invalid_argument("qwen4 decode round has invalid membership or pending state");
     }
-    const auto batch    = static_cast<std::int32_t>(lanes.size());
-    auto k              = choose_k(batch);
-    const auto& policy  = speculative_batch_policy(placement(), lanes.size());
-    std::int32_t live_k = 0;
+    // Fixed arms draft the startup width and forced arms their qualification width; the adaptive
+    // arm is chosen below, once every row's sampling and room are known.
+    auto k = dflash_ == nullptr     ? 0
+             : forced_adaptive_arm_ ? *forced_adaptive_arm_
+                                    : static_cast<std::int32_t>(speculative_options_.draft_tokens);
+    bool any_room               = false;
+    std::int32_t pending_length = 0;
     std::array<const qwen3_6::OutputSession*, kMaxLanes> outputs{};
     // Proposal tokens each row may verify within its output limit and funded slots, or 0 when a
     // raw one-shot bitset cannot describe future prefixes (session-backed masks are filled
@@ -81,32 +129,27 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
             config.allowed_token_words != nullptr && outputs[row] == nullptr
                 ? 0
                 : std::min(static_cast<std::int64_t>(output_limits[row]) - 1, room - 1);
-        // A request ceiling from another batch size's row may name an arm this row did not
-        // calibrate; the request then votes for this row's widest calibrated arm below it.
-        const auto request_k = dflash_ && speculative_options_.adaptive_draft && !forced_adaptive_k_
-                                   ? policy.measured_arm_at_most(
-                                         std::min(k, state_.dflash_lane(lanes[row]).policy.ceiling))
-                                   : k;
-        if (std::min<std::int64_t>(request_k, draft_room[row]) > 0) {
-            live_k = std::max(live_k, request_k);
-        }
+        any_room            = any_room || draft_room[row] > 0;
         pending_lanes_[row] = lanes[row];
+        if (adaptive_width()) {
+            state_.dflash_lane(lanes[row]).adaptive.law = draft_law(config);
+            pending_length = std::max(pending_length, state_.committed(lanes[row]));
+        }
     }
-    // Fixed and forced arms retain their proposal width until every row is root-only. The
-    // default table may shrink the shared width when every request has stepped down. Output
-    // clipping alone must not change a symmetric proposal's width.
-    if (speculative_options_.adaptive_draft && !forced_adaptive_k_) {
-        k = live_k;
-    } else if (live_k == 0) {
+    pending_length_   = pending_length;
+    pending_explored_ = false;
+    if (adaptive_width() && !forced_adaptive_arm_) {
+        // The picker (runtime/generation/adaptive_draft.h) maximizes the batch's expected
+        // published tokens per second of measured round time over arms [0, ceiling].
+        k = choose_arm(lanes, std::span<const std::int64_t>(draft_room).first(lanes.size()));
+    } else if (!any_room) {
+        // Fixed and forced arms retain their proposal width until every row is root-only;
+        // output clipping alone must not change a symmetric proposal's width.
         k = 0;
     }
-    // Every row drafts the full shared width its room allows. The drafter proposes K for every
-    // row and the round's dense and attention work covers K + 1 columns per row whatever a
-    // request's own ceiling; a row's unverified columns save only their routed-expert work,
-    // about 0.3 ms per column against a 35 ms C8 round at 100K-token contexts. A request below
-    // the width therefore only votes for it: holding back its columns would forfeit tokens the
-    // round already pays for. K0 remains each request's own root-cost step-down; the round
-    // narrows to it only when every request has stepped down.
+    // Every row drafts the shared width its room allows: the round's dense and attention work
+    // covers K + 1 columns per row regardless, and a row's unverified columns would save only
+    // their routed-expert work.
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         pending_extents_[row] =
             static_cast<std::int32_t>(std::min<std::int64_t>(k, draft_room[row]));
@@ -167,6 +210,12 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
                        .replay_ms      = forward_.last_replay_ms(),
                        .sides          = forward_.last_round_sides()};
         round_timing_.add(last_round_.sides);
+        if (adaptive_width()) {
+            // Device time of the round's graphs, which is within 1% of its wall time at C1.
+            runtime::adaptive_observe_round_time(
+                adaptive_time_[counts.size() - 1], static_cast<std::uint32_t>(pending_k_),
+                last_round_.replay_ms / 1000.0F, static_cast<std::uint32_t>(pending_length_));
+        }
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         if (movement_) { movement_->note_round(last_round_.sides); }
 #endif
@@ -188,18 +237,15 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
                 ++stats.accepted_per_position[static_cast<std::size_t>(hop)];
             }
         }
-        if (speculative_options_.adaptive_draft && !forced_adaptive_k_) {
-            // The request ceiling tracks acceptance evidence alone; the batch table's cap bounds
-            // only the width a round executes (decode_round), so a request that shared a large
-            // batch drafts at the wider arm again once the batch shrinks.
-            auto& policy = state_.dflash_lane(pending_lanes_[row]).policy;
-            // Matcher licensing can truncate a device walk even when every licensed
-            // token is published. Such a prefix is not an acceptance observation.
-            if (extent > 0 && counts[row] == pending_round_.raw_counts[row]) {
-                policy.observe(placement(), counts.size(), pending_k_, extent,
-                               pending_round_.accepted[row]);
-            }
-            policy.advance();
+        // Matcher licensing can truncate a device walk even when every licensed token is
+        // published; such a prefix is not an acceptance observation.
+        if (adaptive_width() && pending_speculative_ && extent > 0 &&
+            counts[row] == pending_round_.raw_counts[row]) {
+            runtime::adaptive_record_round(state_.dflash_lane(pending_lanes_[row]).adaptive,
+                                           static_cast<std::uint32_t>(pending_round_.accepted[row]),
+                                           static_cast<std::uint32_t>(extent),
+                                           static_cast<std::uint32_t>(pending_k_), &adaptive_hops_,
+                                           pending_explored_);
         }
         const auto& config = round_sampling_[row];
         if (pending_speculative_ && pending_k_ > 0 && extent > 0 && config.p_less != 0 &&
@@ -259,9 +305,9 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
         LoggedSpeculationRound item{.request     = request_ids[row],
                                     .batch       = batch,
                                     .concurrency = counts.size(),
-                                    .helper   = placement() == SpeculativePlacement::ExpertHelper,
-                                    .k        = k,
-                                    .extent   = pending_extents_[row],
+                                    .helper      = helper_placement(),
+                                    .k           = k,
+                                    .extent      = pending_extents_[row],
                                     .accepted = std::min(pending_round_.accepted[row], counts[row]),
                                     .published = counts[row],
                                     .full_walk = counts[row] == pending_round_.raw_counts[row],

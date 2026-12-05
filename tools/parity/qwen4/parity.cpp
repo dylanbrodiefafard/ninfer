@@ -134,7 +134,7 @@ Options:
   --spec none|dflash   lanes-bench/lanes-trace/pipeline-check: disabled (default) or native
                        DFlash2 (pipeline-check and lanes-time require it)
   --draft-tokens K     fixed K in [0,7]; lanes-bench also uses it as the adaptive ceiling
-  --adaptive-draft     lanes-bench: batch-size K table with request-local step-down
+  --adaptive-draft     lanes-bench: the online arm picker over K0..--draft-tokens
   --interleave N       lanes-check: interleave an N-token prefill with the B=2 decode rounds
   --interleave-tokens PATH  raw I32 tokens of the interleaved prompt (N + 1024 tokens)
   --prompt-offset K    lanes-bench, lanes-trace and lanes-time: row i takes prompt i + K (default 0)

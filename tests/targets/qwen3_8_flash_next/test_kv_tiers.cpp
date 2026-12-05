@@ -51,25 +51,17 @@ void fill(fn::State& state, std::int32_t lane, ninfer::PinnedHostBuffer& image, 
         }
         pattern(state.dflash_pending_features());
         auto& calibration = state.dflash_lane(lane);
-        // Each of the seven policy hops carries its own counters and the pending count spans the
-        // full eight-column range, so a truncated or shifted metadata field cannot round-trip.
+        // Each of the seven content-factor hops carries its own sums and the pending count spans
+        // the full eight-column range, so a truncated or shifted metadata field cannot round-trip.
         calibration.pending           = static_cast<std::int32_t>(seed % (fn::kDflashWidth + 1));
         calibration.draft_temperature = 0.6F;
         calibration.calibration_sum.fill(static_cast<double>(seed) / 16.0);
         calibration.calibration_count.fill(16);
-        for (std::size_t hop = 0; hop < calibration.policy.reached.size(); ++hop) {
-            const auto value                    = static_cast<std::uint32_t>(seed + hop);
-            calibration.policy.reached[hop]     = value % 32;
-            calibration.policy.accepted[hop]    = value % 8;
-            calibration.policy.low_windows[hop] = value % 2;
+        for (std::size_t hop = 0; hop < static_cast<std::size_t>(fn::kDflashMaxK); ++hop) {
+            const auto value                          = static_cast<float>(seed + hop);
+            calibration.adaptive.hazard_failures[hop] = value / 8.0F;
+            calibration.adaptive.hazard_expected[hop] = value / 4.0F + 0.5F;
         }
-        calibration.policy.width   = fn::kDflashMaxK;
-        calibration.policy.ceiling = static_cast<std::int32_t>(seed % fn::kDflashMaxK);
-        // The probe schedule travels with the windows: a restored request resumes its hold.
-        calibration.policy.restore      = fn::kDflashMaxK;
-        calibration.policy.held         = static_cast<std::uint32_t>(seed % 200);
-        calibration.policy.probe_rounds = 2 * fn::kSpeculativeProbeRounds;
-        calibration.policy.probing      = static_cast<std::uint32_t>(seed % 2);
     }
     state.pack_continuation(lane, image.data(), stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));

@@ -135,6 +135,17 @@ inline constexpr std::int32_t kDflashMaxK     = 7;
 inline constexpr std::int32_t kDflashWidth    = kDflashMaxK + 1;
 inline constexpr std::array<std::int32_t, kDflashLayers> kDflashFeatureLayers =
     Geometry::dflash_feature_layers;
+// The activation each feature slot holds for its layer (dflash_feature_tap.h).
+inline constexpr DflashFeatureTap kDflashFeatureTap = Geometry::dflash_feature_tap;
+static_assert(
+    kDflashFeatureTap != DflashFeatureTap::NextMixerRead ||
+        [] {
+            for (const std::int32_t layer : kDflashFeatureLayers) {
+                if (layer + 1 >= kLayers) { return false; }
+            }
+            return true;
+        }(),
+    "a NextMixerRead feature layer needs a following target layer");
 // Drafter attention heads of width 128 (kDflashSwa), MLP width, RoPE theta and mask token.
 inline constexpr std::int32_t kDflashHeadDim      = 128;
 inline constexpr std::int32_t kDflashQueryDim     = kDflashSwa.query_heads * kDflashHeadDim;

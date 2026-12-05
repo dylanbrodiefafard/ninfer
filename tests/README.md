@@ -495,7 +495,7 @@ full prefill chunks and partial tails up to 259744 tokens, then drives the produ
 through `K=3,4,5,4,5,3,5,4,3` at every batch size 1–4. The test sets the host adaptive selection at
 round boundaries to make width transitions deterministic; it checks actual executed K, token
 counts, workspace bounds, and device-memory stability. Adaptive policy selection itself is
-covered by `ninfer_qwen3_6_adaptive_draft_test`.
+covered by `ninfer_adaptive_draft_test`.
 
 `ninfer_qwen3_8_27b_verify_score_real_test` is the actual-Verify qualification seam described
 in [tools/ppl](../tools/ppl/README.md). With `NINFER_VERIFY_DECODE_CHECK=greedy`, `p-less`, or

@@ -11,7 +11,7 @@
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 #include <ninfer/targets/qwen3_6/generation_recovery.h>
 
-#include "targets/qwen3_6/impl/runtime/adaptive_draft.h"
+#include "targets/qwen3_6/impl/runtime/adaptive_arms.h"
 #include "targets/qwen3_6/impl/runtime/p_less_draft_calibration.h"
 #include "targets/qwen3_6/impl/runtime/context_checkpoint.h"
 #include "targets/qwen3_6/impl/runtime/context_checkpoint_image.h"
@@ -149,7 +149,7 @@ struct PendingCandidate {
     std::uint32_t round_k       = 0;
     std::uint32_t verify_width  = 0;
     bool tree_verify            = false;
-    qwen3_6::AdaptiveDraftState adaptive_before;
+    runtime::AdaptiveDraftState adaptive_before;
 };
 
 enum class Lifecycle : std::uint8_t {
@@ -304,7 +304,7 @@ struct RequestControl {
     };
 
     std::optional<Prefill> prefill;
-    qwen3_6::AdaptiveDraftState adaptive;
+    runtime::AdaptiveDraftState adaptive;
     bool typical_cycle_reasoning = false;
     // The occupying request reports token logprobs: its rounds set the frame's row flag.
     bool token_logprobs                   = false;
@@ -517,9 +517,9 @@ public:
     }
 
     // Engine-global adaptive DFlash hop hazards, learned from exploration rounds.
-    qwen3_6::AdaptiveHopRates adaptive_hop_rates{};
+    runtime::AdaptiveHopRates adaptive_hop_rates{};
 
-    [[nodiscard]] qwen3_6::AdaptiveHopRates* hop_rates() {
+    [[nodiscard]] runtime::AdaptiveHopRates* hop_rates() {
         return adaptive_draft && speculative_backend == SpeculativeBackend::DFlash
                    ? &adaptive_hop_rates
                    : nullptr;
@@ -529,8 +529,8 @@ public:
     const std::vector<DFlashRoundShape> dflash_shapes;
     // Adaptive DFlash arm ids runnable at each batch size (index B-1).
     const std::array<std::vector<std::uint32_t>, kMaximumConcurrency> dflash_arms_by_batch;
-    std::array<qwen3_6::AdaptiveRoundTimeState, kMaximumConcurrency> adaptive_t_by_batch{};
-    std::array<qwen3_6::AdaptiveBatchKState, kMaximumConcurrency> adaptive_batch_k_by_c{};
+    std::array<runtime::AdaptiveRoundTimeState, kMaximumConcurrency> adaptive_t_by_batch{};
+    std::array<runtime::AdaptiveBatchKState, kMaximumConcurrency> adaptive_batch_k_by_c{};
     const SpeculativeBackend speculative_backend;
     const std::vector<std::uint32_t> context_marks;
     const DType kv_dtype;
