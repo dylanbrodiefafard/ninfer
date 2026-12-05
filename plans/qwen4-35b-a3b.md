@@ -44,8 +44,8 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
         (better: replace them with `--drafter` and `--target` arguments) and commit that change.
      2. Target-greedy panel: run the §1.5 lanes-bench command with `--sampler greedy
         --temperature 0 --spec none --draft-tokens 0 --lanes 1 --decode 512` three times, with
-        `--prompt-offset 0`, `1` and `2` and a distinct `--out` each. Each run writes
-        `tokens_c1.i32` (512 generated ids). Write `out/qwen4/s7c/panel.i32`, raw little-endian
+        `--prompt-offset 0`, `1` and `2` and `--out /src/out/qwen4/s7c/greedy_o0` (`_o1`,
+        `_o2`). Each run writes `tokens_c1.i32` (512 generated ids). Write `out/qwen4/s7c/panel.i32`, raw little-endian
         int32 `[3,4608]`: row r is prompt r of `prompts.i32` (4096 ids) followed by the 512 ids of
         the run with offset r.
      3. Residual dump (GPU, about 30 s; about 3 GB per sequence):
@@ -62,10 +62,16 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
           --dump out/qwen4/s7c/dump --tokens out/qwen4/s7c/panel.i32 --sequences 3 \
           --first 4096 --K 7 --stride 8 --out out/qwen4/s7c/oracle.json
         ```
-     5. Validate the oracle as a model of the engine: its `stream-mean` hops must match the
-        engine's realized greedy hops on the same rows, from lanes-bench `--sampler greedy
+     5. Validate the oracle as a model of the engine. Run lanes-bench `--sampler greedy
         --temperature 0 --spec dflash --draft-tokens 3` (and `7`) at `--lanes 1` with the same
-        three offsets (`accepted_per_position` in `lanes_bench.json`). Then compare its
+        three offsets. Greedy speculation reproduces plain greedy decode at C1 (§9.7), so its
+        rounds walk the same panel tokens. Convert the engine's `accepted_per_position` counts
+        (`lanes_bench.json`; read `tools/parity/qwen4/lanes_bench.h` for the exact field
+        semantics) to conditional per-hop rates, hop j over hop j−1 and hop 1 over the drafted
+        rounds (`rounds` − `fallback_steps`), and compare them with the oracle's
+        `stream-mean` conditional hops on the same three rows. Agreement within about 0.05 per
+        hop at K3 validates the oracle; a larger gap means the oracle and the engine compute
+        different drafters, so find which before trusting either tap. Then compare its
         `hc-read` hops. If `hc-read` is clearly higher, it identifies the training taps: change
         the tap in `Forward::capture_features` and the companion sentence of
         `docs/maintainer/qwen4-35b-a3b-artifact.md` §11, add a regression test against the oracle,
@@ -89,7 +95,9 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
    6. the drafter feature projection (590 µs against a 51 µs bound at T=2048, §9.3);
    7. the PLE key projection's route threshold, which is wrong at C4/C8.
 
-   Re-profile first: `nsys profile --cuda-graph-trace=node` around the §1.5 lanes-bench command
+   Re-profile first: `nsys profile --cuda-graph-trace=node` (the builder image does not ship
+   Nsight Systems; check `nsys --version` in the container and install the CUDA 13.1 release if
+   it is missing) around the §1.5 lanes-bench command
    with `--spec none --draft-tokens 0`, at C1, C4 and C8, and rank Ops by their share of the
    full-width rounds after every prefill, as §9.7b describes.
 4. **S9:** `reasoning_effort` `high` and `medium`, Qwen4 tool-call parsing, and the OpenAI and
@@ -98,7 +106,7 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
 
 ## 1. Runbook for a new machine
 
-This section is complete for a machine with one RTX 5090 and no AMD GPU, starting from the git
+This section is complete for a machine with one RTX 5090, starting from the git
 repository and public Hugging Face downloads. Run the steps in order. Paths in §9 refer to the
 original development machine; do not look for them.
 
@@ -111,37 +119,49 @@ Conventions used below:
 - `$NGRAM_DIR=$MODELS/qwen4-35b-a3b-ngram`. It must lie inside `$MODELS`, because the builder
   container mounts only the checkout, `/build` and `$MODELS`.
 - `$PY` is a host Python 3.11 interpreter (§1.2).
+- `$MODELS` must be a real directory, not a symlink: `run-unit-tests.sh` maps host paths into
+  the container by comparing their `realpath` with the mount source.
 - Inside the container the checkout is `/src` and the build tree is `/build`. Write scratch
-  outputs under `out/qwen4/` (`/src/out/qwen4/` in the container); `out/` is not tracked.
+  outputs under `out/qwen4/` (`/src/out/qwen4/` in the container); `out/` is not tracked. The
+  container runs as root, so create every output directory on the host first, or host steps
+  cannot write into it later:
+  `mkdir -p models out/qwen4/kl out/qwen4/s7c out/qwen4/speed out/qwen4/niah`.
 
 Free disk under `$MODELS`: about 70 GB for the BF16 checkpoint, 4 GB for the drafter, about 22 GB
-for each artifact (base and DFlash) and 21.1 GB for the n-gram table, so about 140 GB. The KL
-check (§1.4 a) needs another 25–50 GB of scratch space for log-probability dumps.
+for each artifact (base and DFlash) and 21.1 GB for the n-gram table, so about 140 GB. Scratch
+under `$REPO/out/qwen4` needs at least 65 GB for the KL check (§1.4 a: per batch 8.1 GB of
+reference and 2 × 4.1 GB of engine log-probabilities, plus 10.7 GB of reference residuals that
+may be deleted after each batch; 110 GB if they are kept) and 9 GB for the drafter dump (§0).
 
-### 1.1 Downloads
+### 1.1 Host prerequisites and downloads
 
-```bash
-huggingface-cli download Qwen/Qwen4-35B-A3B --local-dir "$MODELS/qwen4-35b-a3b-bf16"
-huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir "$MODELS/qwen4-35b-a3b-dflash2"
-mkdir -p "$NGRAM_DIR"
-```
-
-Record the snapshot revision of each download (`huggingface-cli` prints it; it is also in
-`.cache/huggingface` under each directory). The upstream engine source is the remote `upstream`
-(Neroued/ninfer, branch `dev`); it is needed only for upstream-sync work.
+- Docker with the NVIDIA Container Toolkit, a generated CDI specification
+  (`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`) and the `/dev/char` links
+  (`sudo nvidia-ctk system create-dev-char-symlinks --create-all`): `dev-setup.sh` requests the
+  GPU through CDI. The first image build and configure need network access.
+- Python 3.11 with `venv` (on Debian/Ubuntu, `python3.11` and `python3.11-venv`). The host
+  environment runs the converters and reference tools on the CPU:
+  ```bash
+  python3.11 -m venv "$HOME/venvs/qwen4"
+  PY="$HOME/venvs/qwen4/bin/python"
+  $PY -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+  $PY -m pip install numpy tokenizers safetensors huggingface_hub "transformers>=5.26"
+  ```
+  `transformers>=5.26` (the first release with `qwen4_moe`) is needed only by `hf_forward.py`.
+- Downloads (if a repository is gated, accept its terms on the Hub and run
+  `"$HOME/venvs/qwen4/bin/hf" auth login` first):
+  ```bash
+  "$HOME/venvs/qwen4/bin/hf" download Qwen/Qwen4-35B-A3B --local-dir "$MODELS/qwen4-35b-a3b-bf16"
+  "$HOME/venvs/qwen4/bin/hf" download RadixArk/Qwen4-35B-A3B-Dflash2 \
+    --local-dir "$MODELS/qwen4-35b-a3b-dflash2"
+  mkdir -p "$NGRAM_DIR"
+  ```
+  Record each snapshot's commit hash (in `<dir>/.cache/huggingface/download/*.metadata`).
+- Upstream engine source, needed to inspect upstream commits such as `edee54290` and for
+  upstream-sync work: `git remote add upstream https://github.com/Neroued/ninfer.git && git fetch
+  upstream dev`.
 
 ### 1.2 Environment
-
-**Host Python** for the converters and reference tools (CPU only):
-
-```bash
-python3.11 -m venv "$HOME/venvs/qwen4"
-PY="$HOME/venvs/qwen4/bin/python"
-$PY -m pip install torch numpy tokenizers safetensors "transformers>=5.26"
-```
-
-A CPU build of PyTorch is enough. `transformers>=5.26` (the first release with `qwen4_moe`) is
-needed only by `hf_forward.py` (§1.4 a).
 
 **Builder container.** It is the Dockerfile `build` stage (CUDA 13.1, `sm_120a`); the script
 builds the image on first use, mounts the checkout at `/src`, a build volume at `/build` and
@@ -167,8 +187,10 @@ docker exec ninfer-builder cmake --build /build --parallel 8
 Binaries: `/build/apps/ninfer` (CLI), `/build/apps/ninfer-serve`,
 `/build/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity` (parity, retrieval and
 lanes-bench driver; `--help` lists every mode) and
-`/build/tests/ninfer_qwen4_35b_a3b_engine_real_test`. Run GPU commands as
-`docker exec -it ninfer-builder bash -lc '<command>'` or from a shell in the container. Then
+`/build/tests/ninfer_qwen4_35b_a3b_engine_real_test`. Run container commands as
+`docker exec ninfer-builder bash -lc '<command>'` (no `-it`: an agent has no TTY); the
+commands below written with `/build`, `/src` or `/models` paths run there, and the ones with
+`$PY` or `$MODELS` run on the host from `$REPO`. Then
 run `./scripts/run-unit-tests.sh --fast` on the host once; it must pass before any real-artifact
 step.
 
@@ -180,7 +202,7 @@ routed-expert and dense FP8 rounding differs from the original artifact.
 | Class | Format and rounding |
 |---|---|
 | routed experts | NVFP4, MSE block-scale search (upstream's `stored_scale_mse`), round to nearest |
-| shared expert, hyper-connection down/up and final mixer, GDN input and output, attention output, head, attention input `[q;k;v]` | FP8 row, round to nearest |
+| shared expert, hyper-connection down/up and final mixer, GDN input and output, attention output, head, attention input `query_key_gate_value` | FP8 row, round to nearest |
 | router and shared gate, GDN a/b gates, convolution and controls, QSA indexer, PLE projections, HC norms and inject, all norms | BF16, never quantized |
 | token embedding | BF16 (mapped host memory at run time) |
 
@@ -226,16 +248,10 @@ nice -n 10 $PY -I -c 'import runpy, sys; from pathlib import Path; sys.path.inse
   --model "$MODELS/qwen4-35b-a3b-bf16" --out "$NGRAM_DIR/ngram_table.int8.bin"
 ```
 
-**Real-test configuration.** Create `models/weights.env` in the checkout (untracked) with host
-paths; `run-unit-tests.sh` maps them into the container:
-
-```text
-NINFER_QWEN4_35B_A3B_WEIGHTS=<$MODELS>/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer
-NINFER_QWEN4_35B_A3B_NGRAM_TABLE=<$MODELS>/qwen4-35b-a3b-ngram/ngram_table.int8.bin
-```
-
-Write the expanded absolute path for `<$MODELS>`. Set the table variable explicitly: the file has
-the same name as Flash-Next's table and is never discovered by name.
+**Real-test paths.** Inside the container the artifacts and the table are
+`/models/qwen4-35b-a3b-nvfp4-fp8.ninfer`, `/models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer` and
+`/models/qwen4-35b-a3b-ngram/ngram_table.int8.bin`; §1.4 (d) passes them to the tests. Always
+name the table explicitly: it has the same file name as Flash-Next's table.
 
 **Smoke test** (GPU):
 
@@ -283,21 +299,30 @@ digests and the numbers named below. A check that fails its criterion stops the 
    ```
    If it is too slow, reduce the panel to rows 0–3 and 8–11 (batches 0 and 2) and say so in
    the record.
-3. *Engine* (GPU), for each batch: A16 prefill with BF16 KV (the S6 gate configuration), then A8
-   prefill with NVFP4 KV (the product):
+3. *Engine* (GPU, in the container): A16 prefill with BF16 KV (the S6 gate configuration) and
+   A8 prefill with NVFP4 KV (the product), for every batch:
    ```bash
-   /build/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity \
-     --artifact /models/qwen4-35b-a3b-nvfp4-fp8.ninfer \
-     --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
-     --tokens /src/out/qwen4/kl/panel_b$b.npy --mode prefill --logits all \
-     --prefill-activation A16 --kv-format bf16 --chunk 4096 --super-chunk 16384 \
-     --out /src/out/qwen4/kl/engine_a16_b$b
+   docker exec ninfer-builder bash -lc '
+   for b in 0 1 2 3; do
+     for cfg in "a16 A16 bf16" "a8 A8 nvfp4"; do
+       set -- $cfg
+       /build/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity \
+         --artifact /models/qwen4-35b-a3b-nvfp4-fp8.ninfer \
+         --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+         --tokens /src/out/qwen4/kl/panel_b$b.npy --mode prefill --logits all \
+         --prefill-activation $2 --kv-format $3 --chunk 4096 --super-chunk 16384 \
+         --out /src/out/qwen4/kl/engine_$1_b$b || exit 1
+     done
+   done'
    ```
-   For the product row use `--prefill-activation A8 --kv-format nvfp4` and `engine_a8_b$b`.
 4. *Compare* (host):
    ```bash
-   $PY tools/parity/qwen4/compare.py out/qwen4/kl/engine_a16_b$b/logprobs.npy \
-     out/qwen4/kl/hf_b$b/logprobs.npy
+   for b in 0 1 2 3; do
+     for cfg in a16 a8; do
+       $PY tools/parity/qwen4/compare.py out/qwen4/kl/engine_${cfg}_b$b/logprobs.npy \
+         out/qwen4/kl/hf_b$b/logprobs.npy
+     done
+   done
    ```
    The batches have equal size, so the panel mean KL and top-1 are the means of the four batch
    values. Report prose and code separately as well.
@@ -316,29 +341,37 @@ Criteria and references:
 
 **(b) Basic retrieval.** The NIAH tools in the repository are primary (`tools/bench/README.md`,
 "NIAH: position matrix" and "Hard structured-answer suites"). Fixtures for 8k–260k are committed
-in `examples/cli/messages/long_niah_*` (standard at 8k/32k/64k/100k/128k/150k/200k/240k/260k and
-`multikey_*` at 8k/32k/64k/128k/240k/260k, positions start/q25/mid/q75/end). The 262,144-token
-cells (the 260k fixtures) are the pass gate; 600K and 1M are capacity data.
+in `examples/cli/messages/long_niah_*` (standard at 8k/32k/64k/100k/128k/200k/240k/260k with all
+five positions start/q25/mid/q75/end, and 150k at mid only; and `multikey_*` at 8k/32k/64k/128k/240k/260k). The
+262,144-token cells (the 260k fixtures) are the pass gate; 600K and 1M are capacity data.
 
-1. Start the server (GPU) with the DFlash artifact and a context that holds the longest fixture
-   (the serve default is 8192 tokens). `run_niah_check.py` sends requests with thinking off and
-   resolves fixture paths relative to the repository root, so run it from `$REPO` on the host:
+The builder container has no published ports, so the server and the NIAH client both run in
+it (the client scripts need only the Python standard library):
+
+1. Start the server in the background with the DFlash artifact and a context that holds the
+   longest fixture (the serve default is 8192 tokens), then wait for `/health`:
    ```bash
-   /build/apps/ninfer-serve /models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+   docker exec -d ninfer-builder bash -lc '/build/apps/ninfer-serve \
+     /models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
      --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
      --host 127.0.0.1 --port 8080 --api-key local \
-     --max-context 262144 --max-concurrency 1 --kv-dtype nvfp4
+     --max-context 262144 --max-concurrency 1 --kv-dtype nvfp4 > /src/out/qwen4/niah/serve.log 2>&1'
+   docker exec ninfer-builder bash -lc \
+     'until curl -sf http://127.0.0.1:8080/health; do sleep 5; done'
    ```
-   Wait for `GET /health`. The served model id is `qwen4-35b-a3b`.
-2. Standard and multi-key matrices, greedy (the gate):
+   The served model id is `qwen4-35b-a3b`. Stop it with
+   `docker exec ninfer-builder pkill -f ninfer-serve` before restarting with other options.
+2. Standard and multi-key matrices, greedy (the gate); `run_niah_check.py` sends requests with
+   thinking off:
    ```bash
+   docker exec -w /src ninfer-builder bash -lc '
    N="--base http://127.0.0.1:8080 --key local --model qwen4-35b-a3b"
    python3 tools/bench/run_niah_check.py $N --exact-answer \
      --lengths 32k,128k,260k --positions start,q25,mid,q75,end \
      --output-dir out/qwen4/niah/nvfp4/standard
    python3 tools/bench/run_niah_check.py $N --exact-answer --multikey \
      --lengths 32k,128k,260k --positions start,q25,mid,q75,end \
-     --output-dir out/qwen4/niah/nvfp4/multikey
+     --output-dir out/qwen4/niah/nvfp4/multikey'
    ```
    Pass: every greedy cell retrieves its record (exit code 0) at 260k with NVFP4 KV and with BF16
    KV (restart the server with `--kv-dtype bf16` and repeat into `out/qwen4/niah/bf16/`).
@@ -346,22 +379,24 @@ cells (the 260k fixtures) are the pass gate; 600K and 1M are capacity data.
    `--temperature 1.5 --runs 6` (5 positions × 6 = 30 prompts per length), and report per length
    the failures with a 95% Wilson interval. A rate above a few percent at or below 260k is a
    finding to investigate before S8.
-4. Public-Engine checks at 600K and 1M need fixtures longer than the 256k master stream; build
-   them as in (c) "Longer fixtures", run the standard matrix at `start,mid,end` with
-   `--max-context 614400` and `--max-context 1048576`, NVFP4 KV, and record them as capacity
-   data. BF16 KV at 1M does not fit next to the expert slots (§9.6).
+4. Optional capacity data at 600K and 1M: these need fixtures longer than the 256k master stream
+   (see (c), "Longer fixtures"). Run the standard and multi-key matrices at `start,mid,end` with
+   `--max-context 614400` and `--max-context 1048576`, NVFP4 KV. BF16 KV at 1M does not fit next
+   to the expert slots (§9.6).
 
-The teacher-forced alternative is the parity driver's `--mode retrieval` (`--help`): a
-token file whose last K tokens are the answer, scored by exact greedy reproduction of all K
-tokens without sampling or the chat template. It reaches 1,048,576 tokens on one GPU and gives
-answer log-probabilities, which are useful to compare NVFP4 and BF16 KV pairwise (§9.6 used it
-with a 6-token answer: a space and five digits). Use it only when the serve-level result needs a
-numerical explanation.
+The teacher-forced alternative is the parity driver's `--mode retrieval` (`--help`): a token
+file whose last K tokens are the answer, scored by exact greedy reproduction of all K tokens
+without sampling or the chat template. It reaches 1,048,576 tokens on one GPU and gives answer
+log-probabilities, which compare NVFP4 and BF16 KV pairwise (§9.6 used it with a 6-token
+answer: a space and five digits). Use it only when a serve-level result needs a numerical
+explanation.
 
-**(c) The hard needle suite (never run).** Same tools and server. Generate the structured suites
-into an untracked directory, then score them:
+**(c) The hard needle suite (never run).** Same server. Generate the structured suites into an
+untracked directory, then score them (in the container, as above):
 
 ```bash
+docker exec -w /src ninfer-builder bash -lc '
+N="--base http://127.0.0.1:8080 --key local --model qwen4-35b-a3b"
 for suite in multi-value multi-query variable-tracking-1x3 variable-tracking-1x6 \
              variable-tracking-2x6 variable-tracking aggregation in-distribution; do
   for length in 32k 128k 260k; do
@@ -371,7 +406,7 @@ for suite in multi-value multi-query variable-tracking-1x3 variable-tracking-1x6
   python3 tools/bench/run_niah_check.py $N --suite "$suite" --lengths 32k,128k,260k \
     --positions start,q25,mid,q75,end --fixture-dir out/qwen4/niah/prompts \
     --output-dir out/qwen4/niah/nvfp4/$suite --max-tokens 192
-done
+done'
 ```
 
 - The multi-key matrix of (b) is the RULER-style key–value retrieval with 32 same-form
@@ -381,37 +416,45 @@ done
   intervals. Repeat the 260k cells with BF16 KV.
 - These tasks measure model capability as well as KV error: compare NVFP4 with BF16 KV per cell
   rather than reading an absolute failure as a defect.
-- **Longer fixtures (600K and 1M).** The fixtures are prefixes of one needle-free essay, the
-  clean stream of `examples/cli/messages/long_niah_256k.json` (about 260K tokens).
+- **Longer fixtures (600K and 1M, optional; needs network access to a public text source).** The
+  fixtures are prefixes of one needle-free essay, the clean stream of
+  `examples/cli/messages/long_niah_256k.json` (about 260K tokens).
   1. Build a longer master fixture with the same message structure (`<document>…</document>` in
-     the user message), whose document is the existing clean stream followed by more needle-free
-     public-domain prose, selected deterministically (for example, fixed Project Gutenberg ebook
-     numbers in a fixed order with their license headers and footers removed), to at least
-     4.4 million characters. Commit it as `examples/cli/messages/long_niah_1m.json`, with its
-     sources in a comment of the generator.
-  2. Add `600k` and `1m` entries to `LENGTH_CHARS` in `tools/bench/make_niah_positions.py`
-     (about 4.1 characters per token; tune each value so the templated prompt of the multi-key
-     fixture stays below 614,400 and 1,048,576 tokens, as the 260k entry does for 262,144), and
-     to the length choices of `run_niah_check.py` if it validates them.
+     the user message), whose document is the existing clean stream followed by more
+     needle-free public-domain English prose, at least 4.4 million characters in all. Choose the
+     sources deterministically and record them: for example a fixed, ordered list of Project
+     Gutenberg ebook numbers, each with its Project Gutenberg header and license footer removed.
+     Commit the fixture as `examples/cli/messages/long_niah_1m.json` and the source list in the
+     generator.
+  2. Add `600k` and `1m` to `LENGTH_CHARS` in `tools/bench/make_niah_positions.py` and to
+     `NIAH_LENGTHS` and `NIAH_MULTIKEY_LENGTHS` in `tools/bench/run_niah_check.py`. Tune each
+     character count with the Qwen4 `tokenizer.json` (the existing comments' characters per token
+     refer to the Qwen3.8 tokenizer) so the templated multi-key prompt stays below 614,400 and
+     1,048,576 tokens, as the 260k entry does for 262,144.
   3. Generate with `--master examples/cli/messages/long_niah_1m.json --length 600k` (and `1m`),
-     standard, `--multikey` and the structured suites, into `out/qwen4/niah/prompts`.
+     standard, `--multikey` and the structured suites, into `out/qwen4/niah/prompts`, and pass
+     `--fixture-dir out/qwen4/niah/prompts` to the runs.
   4. Run the multi-key matrix and three structured suites (`multi-value`, `multi-query`,
      `variable-tracking-1x6`) at 600k and 1m with NVFP4 KV, and at 600k with BF16 KV, 20–50
      prompts per cell. A 1M prefill takes about 2.5 minutes, so size `--runs` to the time
      available and say so in the record.
 
-**(d) Real-artifact Engine tests and the DFlash2 gate.** With `models/weights.env` set (§1.3):
+**(d) Real-artifact Engine tests and the DFlash2 gate.** `./scripts/run-unit-tests.sh --real`
+refuses to run without a Qwen3.8-27B artifact, so run the Qwen4 tests through CTest in the
+container (the disk-tier modes write to `TMPDIR`; keep it on the checkout's disk):
 
 ```bash
-./scripts/run-unit-tests.sh --real -R ninfer_qwen4_35b_a3b
+mkdir -p out/qwen4/tmp
+docker exec -e NINFER_QWEN4_35B_A3B_WEIGHTS=/models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+  -e NINFER_QWEN4_35B_A3B_NGRAM_TABLE=/models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+  -e TMPDIR=/src/out/qwen4/tmp ninfer-builder \
+  ctest --test-dir /build --output-on-failure -R ninfer_qwen4_35b_a3b
 ```
 
 This runs the bind test and the modes of `ninfer_qwen4_35b_a3b_engine_real_test` (§9.7):
 `program-parity`, `reuse-parity`, `verify-parity`, `dflash-program`, `dflash-engine`,
-`dflash-retained`, `dflash-ram-tiers`, `dflash-disk-tiers` and `dflash-live-tiers`. A single mode
-runs directly in the container as
-`/build/tests/ninfer_qwen4_35b_a3b_engine_real_test --<mode>` with the two variables exported
-as `/models/...` paths. The DFlash2 gate is:
+`dflash-retained`, `dflash-ram-tiers`, `dflash-disk-tiers` and `dflash-live-tiers`; one mode is
+`-R ninfer_qwen4_35b_a3b_<mode with underscores>_real_test`. The DFlash2 gate is:
 - `dflash-program`: fixed K produces output identical to forced-adaptive K at the same
   verification width, and rejected, partial and root-only rounds leave the complete state
   byte-identical;
@@ -447,18 +490,28 @@ table is not comparable cell by cell with §9.7.
 
 - Arms: `none` (`--spec none --draft-tokens 0`) and K0–K5 (`--spec dflash --draft-tokens K`).
   K6 and K7 are fixed arms only.
-- Each run writes `lanes_bench.json` per concurrency (decode tok/s, rounds, drafted and accepted
-  tokens, `accepted_per_position`).
+- Each run writes `lanes_bench.json` (one object per concurrency: decode tok/s, rounds, drafted
+  and accepted tokens, `accepted_per_position`).
 - Repeat any two arms within 3% of each other at the same C, and add C2 and C6 if time allows
   (§9.7 finding 4).
 
 **Table.** Write the measured rows into
-`src/targets/qwen4_35b_a3b/impl/speculation_tables.h`: per row (C1, C4, C8, C12) the default arm
-(the fastest), the conditional per-hop acceptance of each arm K1–K5 (`accepted_per_position`
-divided by the previous hop's count), and each arm's root cost (its mean round time, the wall interval
-over `rounds`, divided by the K0 arm's at the same C). The header's `static_assert` requires the widest default to equal
-`kQwen4PrimaryDraftCeiling`; change that constant with the table if the widest default moves.
-Update the header comment and §9.7's table in the same change.
+`src/targets/qwen4_35b_a3b/impl/speculation_tables.h` (read its header comment and
+`targets/qwen4/impl/runtime/speculative_batch_policy.h` for the row layout). `lanes_bench.json`
+is one array per run with one object per concurrency; read `tools/parity/qwen4/lanes_bench.h`
+for the field semantics. Per row (C1, C4, C8, C12):
+- the default arm: the fastest K arm by `decode_tok_s`. If `none` is fastest (C12 in §9.7), the
+  table cannot express it; enter the fastest K arm and leave the decision to S8 (§0 step 2);
+- each arm K1–K5's conditional per-hop acceptance: hop 1 is `accepted_per_position[0]` over the
+  drafted rounds (`rounds` − `fallback_steps`), hop j is `accepted_per_position[j−1]` over
+  `accepted_per_position[j−2]`;
+- each arm's root cost: its time per Engine round, `decode_seconds` / (`rounds` / C), over the
+  K0 arm's at the same C. `rounds` counts request rounds and `decode_seconds` includes the
+  drain, so this is approximate at C > 1; say so in the header comment.
+
+The header's `static_assert` requires the widest default to equal `kQwen4PrimaryDraftCeiling`;
+change that constant with the table if the widest default moves. Update the header comment and
+§9.7's table in the same change.
 
 ## 2. Model facts
 
