@@ -4173,8 +4173,39 @@ each to be confirmed by its kill test.
    three-edge implementation; the output projections stay ordered.** The two-block repeat
    used 16.6 minutes of locked GPU time.
 6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
-   projection depend only on `attention_input`. Start them beside `q_a|kv`. Estimate
-   0.03–0.1 ms. Hoisting beats fusing the index chain because slice dominates it.
+   projection do not need the query rank or SWA ring. Start them beside `q_a|kv`. Estimated
+   gain: 0.03–0.1 ms. **S16b stopped at the code P5 drift gate; keep the incumbent schedule.**
+
+**S16b, captured index hoist (2026-12-04, not landed).** Compared `8dbcc40f7` with the
+`93e364ab2` schedule on RTX 5090 + one static R9700, holding both GPU locks and the build lock
+per step. Code graph-node traces had 544 complete rounds per arm at T=1 and 32 at T=12.
+The index branch still finished after `q_b` at all eight index layers. Values below sum the
+eight index layers per round; join readiness is the later of the index merge and `q_b` ends.
+
+| T | Hoisted nodes overlapping `q_a\|kv` (µs/round, A → B) | `q_a\|kv` duration (µs/round, A → B) | `q_a\|kv` start to join readiness (µs/round, A → B) |
+|---:|---:|---:|---:|
+| 1 | 0 → 50.71 | 89.76 → 98.09 | 557.18 → 538.39 |
+| 12 | 0 → 34.36 | 131.67 → 141.35 | 640.94 → 598.24 |
+
+The trace demonstrates overlap and a shorter join span despite a slower `q_a|kv`; it is not
+an end-to-end speed measurement. Every P5 run verified 120 dense programmatic edges at T=1
+and T=12. For code and prose separately, all 1,905,070,080 dumped logit bytes per arm matched,
+including verification columns. Both arms used the same P5 harness and options.
+
+Untraced code P5 used 128 teacher-forced p-less 1.5 rounds per cell and static placement.
+Rates and drift are aggregate tok/s; drift is the larger within-arm leg difference.
+
+| Cell | A mean → B mean | Mean gain | Drift | Clears gate |
+|---|---:|---:|---:|---|
+| B1 | 115.8566 → 116.2614 | +0.4048 | 0.4813 | No |
+| B4 | 288.7596 → 289.2016 | +0.4420 | 0.4604 | No |
+| B8 | 408.0694 → 408.5457 | +0.4764 | 0.4453 | Yes |
+| B12 | 482.6080 → 483.3710 | +0.7630 | 0.5210 | Yes |
+| B16 | 576.1144 → 576.6138 | +0.4994 | 0.4585 | Yes |
+
+Both paired legs improved in every code cell, but B1 and B4 did not clear drift. The candidate
+failed the speed gate; do not merge. Prose timing and two-helper qualification were not run.
+Total locked GPU time: 19 min 32 s.
 
 **S15a, S8 second token tile (2026-12-03, not landed).** On the RTX 5090 (CUDA 13.1.115,
 `sm_120a`), the candidate assigned each eight-column tile its own warp at T = 9–16. The two
@@ -4233,7 +4264,8 @@ Ready for the next window:
 Ready for the second R9700:
 - S15e fused route select in `pair_mailbox_publish` (`deepseek-s15e`, `582966332` on S13e). It is reviewed. Run the pair Op oracle and sanitizers, then pair P5 ABBA against S13e at identical static placement, B1/B4/B8/B12/B16, code and prose.
 
-Remaining round-3 targets: item 4 (R9700 grouping fold) and item 6 (index hoist).
+At the close of this window, round-3 items 4 (R9700 grouping fold) and 6 (index hoist) remained
+open. S16b later tested item 6 and did not clear the speed gate (results above).
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
