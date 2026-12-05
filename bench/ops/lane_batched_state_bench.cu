@@ -7,7 +7,8 @@
 //   gdn_unfused    gdn_input_proj over W*B columns, then causal_conv1d_silu_snapshot (whose
 //                  unsplit [10240,W,B] output still needs a q/k/v split before the recurrence)
 //   gdn_recurrence gated_delta_net_snapshot, 16 q/k and 48 value heads, normalized q/k
-//   ple_inject / ple_inject_snapshot, also at verify widths 8 and 32 and a 4096-column prefill
+//   ple_inject / ple_inject_snapshot, also at one lane of W=8 (the widest verify), W=32 and a
+//   4096-column prefill
 //                  (snapshot only up to W=16); --geometry qwen4 runs only these, at the
 //                  Qwen4-35B-A3B geometry
 //
@@ -273,6 +274,7 @@ int main(int argc, char** argv) {
         }
         const ops::PleGeometry ple = qwen4 ? ops::kQwen4Ple : ops::kFlashNextPle;
         bench::print_device_caps("ninfer_lane_batched_state_bench");
+        std::printf("PLE geometry: %s\n", qwen4 ? "qwen4" : "flash-next");
         DeviceBuffer flush(std::size_t{256} << 20);
         const Stream stream;
         for (const std::int32_t width : {1, 4}) {
@@ -285,7 +287,7 @@ int main(int argc, char** argv) {
                 run_ple(ple, batch, width, flush, stream.get());
             }
         }
-        // Verify widths and a prefill chunk of one lane.
+        // One lane at the widest verify (W=8), W=32 and a 4096-column prefill.
         for (const std::int32_t width : {8, 32, 4096}) {
             run_ple(ple, 1, width, flush, stream.get());
         }
