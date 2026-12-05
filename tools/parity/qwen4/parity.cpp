@@ -163,12 +163,13 @@ Split mode compares the logits of positions T-K..T-1 from one teacher-forced pre
 by --chunk) with those of a prefill of T-K tokens followed by K single-token steps, and writes
 split_s<s>.json: per position the max and mean absolute logit difference, KL(prefill || steps)
 and top-1 agreement.
-Retrieval mode runs only the candidate side of split mode on a Program that keeps last-position
-logits (no all-column head buffer, so it reaches the leaf's native QSA capacity): a prefill of T-K
-tokens, then K teacher-forced single-token steps. It writes retrieval_s<s>.json: per position
-p in T-K..T-2 the next token tokens[p+1], the greedy (argmax) token and its log-probability, and
-the next token's log-probability, which a needle-in-a-haystack panel scores as exact greedy
-retrieval of its answer.
+Retrieval mode scores the last K tokens through the decode-order path on a Program that keeps
+last-position logits (no all-column head buffer, so it reaches the leaf's native QSA capacity): a
+prefill of T-K tokens, whose last logits predict token T-K, then K-1 teacher-forced single-token
+steps. It writes retrieval_s<s>.json: per position p in T-K-1..T-2 the next token tokens[p+1], the
+greedy token (argmax over the token domain) and its log-probability, and the next token's
+log-probability, which a needle-in-a-haystack panel with a K-token answer scores as exact greedy
+retrieval. --logits and --residuals do not apply.
 Decode-forced mode writes the prefill mode's logprobs.npy (float16 [S,T-1,248320], identical
 layout and log-softmax) but produces it through the decode path the Engine uses, so an expert
 helper participates: per sequence, position 0 comes from a one-token prefill (always local on
@@ -843,9 +844,8 @@ struct DecodeWindow {
         for (std::size_t codec = 0; codec < counts.lookups.size(); ++codec) {
             lookups += counts.lookups[codec];
             misses += counts.misses[codec];
-            miss_bytes +=
-                counts.misses[codec] * ninfer::ops::moe_expert_record_bytes(
-                                           static_cast<ninfer::ops::MoeExpertCodec>(codec));
+            miss_bytes += counts.misses[codec] *
+                          fn::expert_record_bytes(static_cast<ninfer::ops::MoeExpertCodec>(codec));
         }
         const double hit_rate =
             lookups == 0 ? 0.0 : 1.0 - static_cast<double>(misses) / static_cast<double>(lookups);
@@ -2249,23 +2249,25 @@ int run_decode_forced(const Options& options, std::span<const std::int32_t> all_
     return 0;
 }
 
-// Retrieval report: per position p in [first, T-1) of the stepped logits (row p - first, BF16
-// [K, vocabulary rows]), the next token tokens[p+1], the argmax row and its log-probability,
-// and the next token's log-probability under a full-row log-softmax in double precision.
+// Retrieval report: per position p in [first-1, T-1) (row p - first + 1 of `predicted`, BF16
+// [K, vocabulary rows]), the next token tokens[p+1], the greedy token (the argmax over the token
+// domain [0, kTokenDomain), the rows the Engine samples) with its log-probability, and the next
+// token's log-probability, under a log-softmax over the token domain in double precision.
 void write_retrieval_report(const std::filesystem::path& path, std::span<const std::int32_t> tokens,
-                            std::int32_t first, std::span<const std::uint16_t> stepped,
+                            std::int32_t first, std::span<const std::uint16_t> predicted,
                             double prefill_seconds) {
-    constexpr auto kVocab = static_cast<std::size_t>(fn::kVocabRows);
-    const auto length     = static_cast<std::int32_t>(tokens.size());
+    constexpr auto kVocab  = static_cast<std::size_t>(fn::kVocabRows);
+    constexpr auto kDomain = static_cast<std::size_t>(fn::kTokenDomain);
+    const auto length      = static_cast<std::int32_t>(tokens.size());
     std::ofstream report(path);
     report << std::setprecision(9) << "{\"prefill_tokens\": " << first
            << ", \"prefill_seconds\": " << prefill_seconds << ", \"positions\": [\n";
-    for (std::int32_t p = first; p + 1 < length; ++p) {
+    for (std::int32_t p = first - 1; p + 1 < length; ++p) {
         const std::span<const std::uint16_t> row =
-            stepped.subspan(static_cast<std::size_t>(p - first) * kVocab, kVocab);
+            predicted.subspan(static_cast<std::size_t>(p - first + 1) * kVocab, kDomain);
         std::size_t argmax = 0;
         double max_value   = bf16_value(row[0]);
-        for (std::size_t v = 1; v < kVocab; ++v) {
+        for (std::size_t v = 1; v < kDomain; ++v) {
             const double value = bf16_value(row[v]);
             if (value > max_value) {
                 max_value = value;
@@ -2276,8 +2278,8 @@ void write_retrieval_report(const std::filesystem::path& path, std::span<const s
         for (const std::uint16_t bits : row) { sum += std::exp(bf16_value(bits) - max_value); }
         const double log_normalizer = max_value + std::log(sum);
         const std::int32_t target   = tokens[static_cast<std::size_t>(p) + 1];
-        if (target < 0 || target >= fn::kVocabRows) {
-            throw std::invalid_argument("retrieval target token is outside the vocabulary rows");
+        if (target < 0 || target >= fn::kTokenDomain) {
+            throw std::invalid_argument("retrieval target token is outside the token domain");
         }
         report << "  {\"position\": " << p << ", \"target\": " << target
                << ", \"argmax\": " << argmax
@@ -2335,6 +2337,9 @@ int run(const Options& options) {
     }
     if (!prefill_mode && (options.split < 1 || options.split >= length)) {
         throw std::invalid_argument("--split must be in [1, T)");
+    }
+    if (options.retrieval_mode && (options.all_logits || options.residuals)) {
+        throw std::invalid_argument("--logits all and --residuals do not apply to retrieval mode");
     }
     std::filesystem::create_directories(options.out);
 
@@ -2406,6 +2411,36 @@ int run(const Options& options) {
         }
 
         const std::int32_t first = length - options.split;
+        if (options.retrieval_mode) {
+            // Rows hold the last-position logits of the T-K prefill (position T-K-1, row 0) and of
+            // the K-1 single-token steps at positions T-K..T-2: the K predictions of tokens
+            // T-K..T-1.
+            std::vector<std::uint16_t> predicted(static_cast<std::size_t>(options.split) * kVocab);
+            const fn::LogitsSink sink = [&](const ninfer::Tensor& logits, std::int32_t position) {
+                const std::int32_t last = position + static_cast<std::int32_t>(logits.ne[1]) - 1;
+                if (last < first - 1) { return; }
+                const std::vector<std::uint16_t> host = download_bf16(logits, device.stream);
+                std::copy_n(host.end() - static_cast<std::ptrdiff_t>(kVocab), kVocab,
+                            predicted.begin() +
+                                static_cast<std::ptrdiff_t>(last - (first - 1)) * kVocab);
+            };
+            const fn::Lane lane      = open_greedy(program, length);
+            const auto prefill_start = std::chrono::steady_clock::now();
+            forward.prefill(lane, tokens.first(static_cast<std::size_t>(first)), sink);
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            const double prefill_seconds = seconds_since(prefill_start);
+            for (std::int32_t p = first; p + 1 < length; ++p) {
+                forward.prefill(lane, tokens.subspan(static_cast<std::size_t>(p), 1), sink);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            program.close_lane(lane);
+            write_retrieval_report(options.out / ("retrieval_" + tag + ".json"), tokens, first,
+                                   predicted, prefill_seconds);
+            std::cerr << "sequence " << s << ": " << length << " tokens, prefill of " << first
+                      << " in " << prefill_seconds << " s\n";
+            continue;
+        }
+
         // Candidate: prefill of T-K tokens, then K single-token steps. Each call's sink receives
         // at least its last position's logits; only that column is kept.
         std::vector<std::uint16_t> stepped(static_cast<std::size_t>(options.split) * kVocab);
@@ -2416,23 +2451,6 @@ int run(const Options& options) {
             std::copy_n(host.end() - static_cast<std::ptrdiff_t>(kVocab), kVocab,
                         stepped.begin() + static_cast<std::ptrdiff_t>(last - first) * kVocab);
         };
-        if (options.retrieval_mode) {
-            const fn::Lane lane      = open_greedy(program, length);
-            const auto prefill_start = std::chrono::steady_clock::now();
-            forward.prefill(lane, tokens.first(static_cast<std::size_t>(first)), step_sink);
-            CUDA_CHECK(cudaStreamSynchronize(device.stream));
-            const double prefill_seconds = seconds_since(prefill_start);
-            for (std::int32_t p = first; p < length; ++p) {
-                forward.prefill(lane, tokens.subspan(static_cast<std::size_t>(p), 1), step_sink);
-            }
-            CUDA_CHECK(cudaStreamSynchronize(device.stream));
-            program.close_lane(lane);
-            write_retrieval_report(options.out / ("retrieval_" + tag + ".json"), tokens, first,
-                                   stepped, prefill_seconds);
-            std::cerr << "sequence " << s << ": " << length << " tokens, prefill of " << first
-                      << " in " << prefill_seconds << " s\n";
-            continue;
-        }
 
         // Reference: teacher-forced prefill of all T tokens, keeping positions T-K..T-1. Chunks
         // that end before T-K are not downloaded.

@@ -8,7 +8,7 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
             "lanes-bench uses production Engine planning, not private cache, "
             "streaming-window, staging, super-chunk or profiler controls");
     }
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
     if (options.helper_pipeline != fn::HelperPipeline::Enabled) {
         throw std::invalid_argument("lanes-bench runs the Engine's helper pipelining policy");
     }
@@ -53,10 +53,10 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
                 "lanes-bench concurrency is outside [1,12] or tokens are insufficient");
         }
         const auto context =
-            options.kv_capacity ? std::min<std::int64_t>(*options.kv_capacity / lanes,
-                                                         ninfer::ops::kFlashNextQsa.native_capacity)
-                                : std::max<std::int64_t>(reserve, options.context);
-        if (context < reserve || context > ninfer::ops::kFlashNextQsa.native_capacity) {
+            options.kv_capacity
+                ? std::min<std::int64_t>(*options.kv_capacity / lanes, fn::kQsa.native_capacity)
+                : std::max<std::int64_t>(reserve, options.context);
+        if (context < reserve || context > fn::kQsa.native_capacity) {
             throw std::invalid_argument("lanes-bench context cannot hold the requested lifetime");
         }
         ninfer::EngineOptions engine_options;

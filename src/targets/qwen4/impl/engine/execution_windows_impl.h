@@ -44,7 +44,7 @@ bool EngineProgram::shrink_window(std::uint32_t lane, const runtime::ExecutionWi
     const auto expected = plan_window(lane, window.output_tokens);
     if (expected.admission.main_kv_pages != window.admission.main_kv_pages ||
         window.admission.backend_kv_pages != 0) {
-        throw std::logic_error("invalid Flash-Next window shrink");
+        throw std::logic_error(leaf_message("window shrink is invalid"));
     }
     const auto extent = static_cast<std::uint32_t>(entry.prompt.size()) + window.output_tokens - 1U;
     impl_->program.extents().wait_tier_copy(entry.capture_done);
@@ -61,7 +61,7 @@ bool EngineProgram::grant_window(std::uint32_t lane, const runtime::ExecutionWin
     if (window.output_tokens < entry.window_output_tokens ||
         expected.admission.main_kv_pages != window.admission.main_kv_pages ||
         window.admission.backend_kv_pages != 0) {
-        throw std::logic_error("invalid Flash-Next window grant");
+        throw std::logic_error(leaf_message("window grant is invalid"));
     }
     const auto old_pages = pages_for_tokens(entry.reserve_tokens);
     if (window.admission.main_kv_pages >
@@ -93,7 +93,7 @@ bool EngineProgram::start_suspend(std::uint32_t lane, std::uint64_t owner) {
         throw std::logic_error("qwen4 suspension requires a settled active continuation");
     }
     const auto [position, inserted] = impl_->suspended.try_emplace(owner);
-    if (!inserted) { throw std::logic_error("duplicate Flash-Next suspension owner"); }
+    if (!inserted) { throw std::logic_error(leaf_message("suspension owner is duplicated")); }
     auto& saved         = position->second;
     saved.physical_lane = lane;
     saved.sampling_counts_offset =
@@ -145,7 +145,7 @@ bool EngineProgram::start_resume(std::uint32_t lane, std::uint64_t owner,
     const auto expected = plan_suspended_window(owner, window.output_tokens);
     if (entry.lane || expected.admission.main_kv_pages != window.admission.main_kv_pages ||
         window.admission.backend_kv_pages != 0) {
-        throw std::logic_error("invalid Flash-Next resume destination");
+        throw std::logic_error(leaf_message("resume destination is invalid"));
     }
     const auto extent       = static_cast<std::uint32_t>(saved.request.prompt.size()) +
                               std::max(window.output_tokens, 1U) - 1U;

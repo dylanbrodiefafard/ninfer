@@ -50,6 +50,8 @@ def main() -> None:
     if engine.shape != reference.shape:
         raise SystemExit(f"shape mismatch: engine {engine.shape}, reference {reference.shape}")
     sequences = args.sequences if args.sequences is not None else range(engine.shape[0])
+    if not sequences or any(s < 0 or s >= engine.shape[0] for s in sequences):
+        raise SystemExit(f"--sequences must name indices in [0, {engine.shape[0]})")
 
     all_kl: list[np.ndarray] = []
     all_top1: list[np.ndarray] = []
