@@ -3,7 +3,10 @@
 #include "core/device.h"
 #include "ninfer/ops/iq_expert_partition.h"
 #include "ninfer/ops/iq_expert_record.h"
+#include "ops/kernel/iq_pair_round_partition.h"
 #include "ops/kernel/moe_partition.cuh"
+
+#include <cub/block/block_radix_sort.cuh>
 
 #include <cstdint>
 
@@ -14,7 +17,98 @@ using IqPartition =
     MoePartitionGeometry<kIqExpertsPerLayer, kIqExpertRoutesPerToken, kIqPartitionMaxTokens>;
 static_assert(kMoePartitionInactiveExpert == kIqPartitionInactiveExpert);
 
-constexpr int kGroups = kIqExpertHidden / 32;
+constexpr int kGroups            = kIqExpertHidden / 32;
+constexpr int kPairThreads       = 128;
+constexpr int kPairKeysPerThread = 2;
+constexpr int kPairKeys          = kPairThreads * kPairKeysPerThread;
+// One thread per column, and one warp per 32-column reach word.
+static_assert(kPairThreads >= kIqPartitionMaxTokens && kPairThreads / 32 >= iq_pair::kColumnWords &&
+              kPairKeys >= kIqExpertsPerLayer);
+
+// One CTA per layer, at most 128 columns and 192 experts. A thread gathers one column's
+// routes into shared per-expert incidence masks, and warp ballots form each bank's column
+// reach. After a block barrier, threads rank active mirrored experts from those masks. The
+// block sorts both directions together; lane 0 walks the prefixes in shared memory and emits
+// the three 16-byte-aligned mask planes. No pass rereads the global route array.
+__global__ void __launch_bounds__(kPairThreads)
+    pair_round_partition(const std::int32_t* __restrict__ ids,
+                         const std::uint32_t* __restrict__ eligibility, IqPairRoundCost cost,
+                         std::uint32_t* __restrict__ partition, int tokens) {
+    namespace pair = iq_pair;
+    using Sort     = cub::BlockRadixSort<std::uint32_t, kPairThreads, kPairKeysPerThread>;
+    __shared__ Sort::TempStorage sort;
+    __shared__ pair::Round round;
+    __shared__ std::uint32_t sorted[kPairKeys];
+    __shared__ std::uint8_t remaining[kIqPartitionMaxTokens];
+    const int thread = static_cast<int>(threadIdx.x);
+    const int lane   = thread % 32;
+    const int warp   = thread / 32;
+    for (int i = thread; i < kIqExpertsPerLayer * pair::kColumnWords; i += kPairThreads) {
+        round.columns[i / pair::kColumnWords][i % pair::kColumnWords] = 0;
+    }
+    if (thread < 3) { round.active[thread] = 0; }
+    __syncthreads();
+    int degree[2]{};
+    if (thread < tokens) {
+        int visited[kIqExpertRoutesPerToken];
+#pragma unroll
+        for (int j = 0; j < kIqExpertRoutesPerToken; ++j) {
+            const int expert = pair::clamp_id(ids[thread * kIqExpertRoutesPerToken + j]);
+            bool fresh       = true;
+#pragma unroll
+            for (int p = 0; p < j; ++p) { fresh &= visited[p] != expert; }
+            visited[j] = expert;
+            if (fresh) {
+                atomicOr(&round.columns[expert][warp], std::uint32_t{1} << lane);
+                const int side = pair::owner(eligibility, expert);
+                if (side != 0) { ++degree[side - 1]; }
+            }
+        }
+        round.degree[0][thread] = static_cast<std::uint8_t>(degree[0]);
+        round.degree[1][thread] = static_cast<std::uint8_t>(degree[1]);
+    }
+    if (warp < pair::kColumnWords) {
+        for (int bank = 0; bank < 2; ++bank) {
+            const auto reached = __ballot_sync(0xffffffffU, degree[bank] != 0);
+            const auto single  = __ballot_sync(0xffffffffU, degree[bank] == 1);
+            if (lane == 0) {
+                round.reached[bank][warp] = reached;
+                round.single[bank][warp]  = single;
+            }
+        }
+    }
+    __syncthreads();
+    std::uint32_t keys[kPairKeysPerThread];
+    bool mirrored = false;
+#pragma unroll
+    for (int i = 0; i < kPairKeysPerThread; ++i) {
+        const auto expert = threadIdx.x * kPairKeysPerThread + static_cast<unsigned>(i);
+        int side          = -1;
+        keys[i]           = pair::kUnusedKey;
+        if (expert < kIqExpertsPerLayer && pair::any_column(round, static_cast<int>(expert))) {
+            const auto id = static_cast<int>(expert);
+            side          = pair::owner(eligibility, id);
+            keys[i]       = pair::candidate(round, eligibility, cost, id, side);
+        }
+        mirrored |= keys[i] != pair::kUnusedKey;
+        for (int bank = 0; bank < 3; ++bank) {
+            const auto active = __ballot_sync(0xffffffffU, side == bank);
+            if (lane == 0 && active != 0) { atomicAdd(&round.active[bank], __popc(active)); }
+        }
+    }
+    if (!__syncthreads_or(mirrored)) {
+        if (thread == 0) { pair::write_partition(eligibility, nullptr, {}, partition); }
+        return;
+    }
+    // The low bits preserve every valid key and keep unused keys last (iq_pair's key bound).
+    Sort(sort).SortBlockedToStriped(keys, 0, pair::kSortBits);
+    for (int i = 0; i < kPairKeysPerThread; ++i) { sorted[i * kPairThreads + thread] = keys[i]; }
+    __syncthreads();
+    if (thread == 0) {
+        const auto best = pair::choose(round, sorted, kPairKeys, cost, remaining, tokens);
+        pair::write_partition(eligibility, sorted, best, partition);
+    }
+}
 
 // A compact row is the token's A8 activation in the helper's row-major planes: for every group g,
 // the 32 codes (two 16-byte copies from the group-major I8G32 codes) at compact_codes[r][32 g]
@@ -51,6 +145,30 @@ struct I8G32RowPayload {
         }
     }
 };
+
+// Grid ceil(T/256), block 256: one thread owns all six routes of its token, so it can mark the
+// token's contribution without atomics, shared memory or synchronization. T <= 4096.
+__global__ void __launch_bounds__(kMoePrefillRoutesThreads)
+    prefill_routes_with_map(const std::int32_t* __restrict__ ids, const float* __restrict__ weights,
+                            const std::uint32_t* __restrict__ excluded,
+                            std::int32_t* __restrict__ helper_ids,
+                            float* __restrict__ helper_weights,
+                            std::int32_t* __restrict__ column_map, int tokens) {
+    const int token =
+        static_cast<int>(blockIdx.x) * kMoePrefillRoutesThreads + static_cast<int>(threadIdx.x);
+    if (token >= tokens) { return; }
+    bool present = false;
+#pragma unroll
+    for (int slot = 0; slot < kIqExpertRoutesPerToken; ++slot) {
+        const int i       = token * kIqExpertRoutesPerToken + slot;
+        const int expert  = moe_clamped_expert<kIqExpertsPerLayer>(ids[i]);
+        const bool owned  = !moe_bit_set(excluded, expert);
+        helper_ids[i]     = owned ? expert : kIqPartitionInactiveExpert;
+        helper_weights[i] = owned ? weights[i] : 0.0F;
+        present |= owned;
+    }
+    column_map[token] = present ? token : -1;
+}
 
 // iq_expert_prefill_activation: one thread per 16-byte unit. Units [0, T * 320) are the code
 // halves (unit u: token u / 320, group (u / 2) % 160, half u % 2), then units of four scales
@@ -89,6 +207,45 @@ __global__ void __launch_bounds__(kActivationThreads)
         value;
 }
 
+// iq_expert_join: grid (5120 / (8 x 128), T), block 128; thread i of block (b, t) owns hidden rows
+// [8 (128 b + i), +8) of token t: one 16-byte BF16 load and two FP32 float4 read-modify-writes.
+constexpr int kJoinThreads = 128;
+constexpr int kJoinBlocks  = kIqExpertHidden / (8 * kJoinThreads);
+static_assert(kJoinBlocks * 8 * kJoinThreads == kIqExpertHidden);
+
+__device__ inline float widen_low(std::uint32_t pair) { return __uint_as_float(pair << 16U); }
+
+__device__ inline float widen_high(std::uint32_t pair) {
+    return __uint_as_float(pair & 0xFFFF0000U);
+}
+
+__global__ void __launch_bounds__(kJoinThreads)
+    join_kernel(const std::uint16_t* __restrict__ remote, int columns,
+                const std::int32_t* __restrict__ compact_map, float* __restrict__ y) {
+    const int token = static_cast<int>(blockIdx.y);
+    const int c =
+        compact_map == nullptr ? token : max(-1, min(__ldg(compact_map + token), columns - 1));
+    if (c < 0) { return; }
+    const int row =
+        8 * (static_cast<int>(blockIdx.x) * kJoinThreads + static_cast<int>(threadIdx.x));
+    const uint4 bits = __ldg(reinterpret_cast<const uint4*>(
+        remote + static_cast<std::int64_t>(c) * kIqExpertHidden + row));
+    auto* out =
+        reinterpret_cast<float4*>(y + static_cast<std::int64_t>(token) * kIqExpertHidden + row);
+    float4 lo = out[0];
+    float4 hi = out[1];
+    lo.x += widen_low(bits.x);
+    lo.y += widen_high(bits.x);
+    lo.z += widen_low(bits.y);
+    lo.w += widen_high(bits.y);
+    hi.x += widen_low(bits.z);
+    hi.y += widen_high(bits.z);
+    hi.z += widen_low(bits.w);
+    hi.w += widen_high(bits.w);
+    out[0] = lo;
+    out[1] = hi;
+}
+
 } // namespace
 
 void iq_expert_partition_launch(const std::int8_t* x_codes, std::int64_t x_code_stride,
@@ -107,10 +264,28 @@ void iq_expert_partition_launch(const std::int8_t* x_codes, std::int64_t x_code_
     CUDA_CHECK(cudaGetLastError());
 }
 
+void iq_pair_round_partition_launch(const std::int32_t* expert_ids,
+                                    const std::uint32_t* eligibility, IqPairRoundCost cost,
+                                    std::uint32_t* partition, std::int32_t tokens,
+                                    cudaStream_t stream) {
+    pair_round_partition<<<1, kPairThreads, 0, stream>>>(expert_ids, eligibility, cost, partition,
+                                                         tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float* route_weights,
                                      const std::uint32_t* local_experts, std::int32_t* helper_ids,
-                                     float* helper_weights, std::int32_t tokens,
-                                     cudaStream_t stream) {
+                                     float* helper_weights, std::int32_t* column_map,
+                                     std::int32_t tokens, cudaStream_t stream) {
+    if (column_map != nullptr) {
+        prefill_routes_with_map<<<(tokens + kMoePrefillRoutesThreads - 1) /
+                                      kMoePrefillRoutesThreads,
+                                  kMoePrefillRoutesThreads, 0, stream>>>(
+            expert_ids, route_weights, local_experts, helper_ids, helper_weights, column_map,
+            tokens);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const int entries = tokens * kIqExpertRoutesPerToken;
     moe_prefill_routes_kernel<kIqExpertsPerLayer>
         <<<(entries + kMoePrefillRoutesThreads - 1) / kMoePrefillRoutesThreads,
@@ -164,6 +339,14 @@ void iq_expert_route_counts_launch(const std::int32_t* expert_ids, std::int64_t 
                                    cudaStream_t stream) {
     route_count_kernel<<<static_cast<unsigned>(layers), kRouteCountThreads, 0, stream>>>(
         expert_ids, layer_stride, kIqExpertRoutesPerToken * tokens, counts);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void iq_expert_join_launch(const std::uint16_t* remote, std::int32_t columns,
+                           const std::int32_t* compact_map, float* y, std::int32_t tokens,
+                           cudaStream_t stream) {
+    join_kernel<<<dim3(kJoinBlocks, static_cast<unsigned>(tokens)), kJoinThreads, 0, stream>>>(
+        remote, columns, compact_map, y);
     CUDA_CHECK(cudaGetLastError());
 }
 

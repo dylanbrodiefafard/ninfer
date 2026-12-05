@@ -1,6 +1,6 @@
-// iq_expert_partition, iq_expert_prefill_routes, iq_expert_prefill_activation and
+// iq_expert_partition, iq_expert_prefill_routes, iq_expert_prefill_activation, iq_expert_join and
 // iq_expert_route_counts: exact oracles at the DeepSeek-V4.1-Flash helper-split geometry (192
-// experts, six routes, rounds up to 96 columns, prefill up to 4096; route counts over 40 layers
+// experts, six routes, rounds up to 128 columns, prefill up to 4096; route counts over 40 layers
 // with the Forward's padded layer stride, repeated ids and out-of-range ids).
 // Every output byte is compared with the oracle's; compact columns past the participant count
 // must keep their sentinel bytes. Local sets cover all-local (no participant), none-local and
@@ -189,7 +189,7 @@ int check_partition(int tokens, int capacity, int local_mode, bool wild, std::mt
     return failures;
 }
 
-int check_prefill_routes(int tokens, bool wild, std::mt19937_64& rng) {
+int check_prefill_routes(int tokens, bool wild, bool mapped, std::mt19937_64& rng) {
     const Inputs in = make_inputs(tokens, 2, wild, rng);
     DeviceArena arena(16ULL << 20);
     Tensor ids        = arena.alloc(DType::I32, {kRoutes, tokens});
@@ -200,20 +200,27 @@ int check_prefill_routes(int tokens, bool wild, std::mt19937_64& rng) {
     upload(ids, in.ids);
     upload(weights, in.weights);
     upload(local, in.local);
-    ops::iq_expert_prefill_routes(ids, weights, local, helper_ids, helper_wts, nullptr);
+    Tensor map = arena.alloc(DType::I32, {tokens});
+    ops::iq_expert_prefill_routes(ids, weights, local, helper_ids, helper_wts, nullptr,
+                                  mapped ? &map : nullptr);
     test::cuda_synchronize();
+    std::vector<std::int32_t> want_map(static_cast<std::size_t>(tokens), -1);
     std::vector<std::int32_t> want_ids(in.ids.size());
     std::vector<float> want_wts(in.ids.size());
     for (std::size_t i = 0; i < in.ids.size(); ++i) {
         const bool helper = !local_bit(in.local, in.ids[i]);
         want_ids[i] =
             helper ? std::clamp(in.ids[i], 0, kExperts - 1) : ops::kIqPartitionInactiveExpert;
-        want_wts[i] = helper ? in.weights[i] : 0.0F;
+        want_wts[i]      = helper ? in.weights[i] : 0.0F;
+        const auto token = i / kRoutes;
+        if (helper) { want_map[token] = static_cast<std::int32_t>(token); }
     }
     const std::vector<float> got_wts = download<float>(helper_wts, want_wts.size());
     const bool ok = download<std::int32_t>(helper_ids, want_ids.size()) == want_ids &&
-                    std::memcmp(got_wts.data(), want_wts.data(), want_wts.size() * 4) == 0;
-    std::printf("  %s prefill routes T=%d%s\n", ok ? "PASS" : "FAIL", tokens, wild ? " wild" : "");
+                    std::memcmp(got_wts.data(), want_wts.data(), want_wts.size() * 4) == 0 &&
+                    (!mapped || download<std::int32_t>(map, want_map.size()) == want_map);
+    std::printf("  %s prefill routes T=%d%s%s\n", ok ? "PASS" : "FAIL", tokens, wild ? " wild" : "",
+                mapped ? " with-map" : "");
     return ok ? 0 : 1;
 }
 
@@ -244,6 +251,59 @@ int check_prefill_activation(int tokens, std::mt19937_64& rng) {
     const bool ok = download<std::int8_t>(codes, want_codes.size()) == want_codes &&
                     std::memcmp(got_scales.data(), want_scales.data(), want_scales.size() * 4) == 0;
     std::printf("  %s prefill activation T=%d\n", ok ? "PASS" : "FAIL", tokens);
+    return ok ? 0 : 1;
+}
+
+// BF16 bits of a finite value drawn from a wide range, and their exact FP32 widening.
+std::uint16_t bf16_bits(float value) {
+    std::uint32_t word = 0;
+    std::memcpy(&word, &value, 4);
+    return static_cast<std::uint16_t>(word >> 16U);
+}
+
+float widen(std::uint16_t bits) {
+    const std::uint32_t word = static_cast<std::uint32_t>(bits) << 16U;
+    float value              = 0.0F;
+    std::memcpy(&value, &word, 4);
+    return value;
+}
+
+// mapped: a decode round's compact map over `columns` remote columns (entries -1, in range and
+// past the panel, which clamp to its last column); otherwise the prefill identity.
+int check_join(int tokens, int columns, bool mapped, std::mt19937_64& rng) {
+    std::normal_distribution<float> value(0.0F, 3.0F);
+    std::vector<float> y(static_cast<std::size_t>(kHidden) * tokens);
+    for (auto& v : y) { v = value(rng); }
+    std::vector<std::uint16_t> remote(static_cast<std::size_t>(kHidden) * columns);
+    for (auto& r : remote) { r = bf16_bits(value(rng)); }
+    std::vector<std::int32_t> map(static_cast<std::size_t>(tokens));
+    std::uniform_int_distribution<int> pick(-1, columns);
+    for (auto& m : map) { m = pick(rng); }
+    // y FP32 and remote BF16 at T = 4096: 126 MB.
+    DeviceArena arena(160ULL << 20);
+    Tensor dy = arena.alloc(DType::FP32, {kHidden, tokens});
+    Tensor dr = arena.alloc(DType::BF16, {kHidden, columns});
+    Tensor dm = arena.alloc(DType::I32, {tokens});
+    upload(dy, y);
+    upload(dr, remote);
+    upload(dm, map);
+    ops::iq_expert_join(dr, mapped ? &dm : nullptr, dy, nullptr);
+    test::cuda_synchronize();
+    std::vector<float> want = y;
+    for (int t = 0; t < tokens; ++t) {
+        const int c = mapped ? std::clamp(map[static_cast<std::size_t>(t)], -1, columns - 1) : t;
+        if (c < 0) { continue; }
+        for (int d = 0; d < kHidden; ++d) {
+            const auto at = static_cast<std::size_t>(t) * kHidden + static_cast<std::size_t>(d);
+            want[at] =
+                y[at] +
+                widen(remote[static_cast<std::size_t>(c) * kHidden + static_cast<std::size_t>(d)]);
+        }
+    }
+    const std::vector<float> got = download<float>(dy, want.size());
+    const bool ok                = std::memcmp(got.data(), want.data(), want.size() * 4) == 0;
+    std::printf("  %s join T=%d C=%d%s\n", ok ? "PASS" : "FAIL", tokens, columns,
+                mapped ? " mapped" : "");
     return ok ? 0 : 1;
 }
 
@@ -310,11 +370,19 @@ int main() {
             failures += check_partition(tokens, tokens + 3, 2, true, rng);
         }
         for (const int tokens : {1, 300, 4096}) {
-            failures += check_prefill_routes(tokens, false, rng);
-            failures += check_prefill_routes(tokens, true, rng);
+            failures += check_prefill_routes(tokens, false, false, rng);
+            failures += check_prefill_routes(tokens, true, false, rng);
+            failures += check_prefill_routes(tokens, false, true, rng);
         }
         for (const int tokens : {1, 37, 4096}) {
             failures += check_prefill_activation(tokens, rng);
+        }
+        for (const int tokens : {1, 7, ops::kIqPartitionMaxTokens}) {
+            failures += check_join(tokens, tokens, true, rng);
+        }
+        failures += check_join(ops::kIqPartitionMaxTokens, 40, true, rng);
+        for (const int tokens : {1, 300, 4096}) {
+            failures += check_join(tokens, tokens, false, rng);
         }
         for (const int tokens : {1, 16, 72, ops::kIqPartitionMaxTokens, 4096}) {
             failures += check_route_counts(tokens, 40, 3, rng);

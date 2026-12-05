@@ -55,7 +55,7 @@ constexpr std::string_view kUsage =
   --temperature T         p-less temperature for --generate (default 1.5)
   --seed S                sampling seed (default 1)
   --max-context N         lane context bound (default 65536)
-  --expert-helper-pci A   split the routed experts with this R9700 expert helper
+  --expert-helper-pci A   select an R9700 by PCI address
   --expert-residency static|adaptive  move experts on decode boundaries (default static)
 
 Writes, per panel STEM and run tag TAG (prefill<chunk>, decode or gen):
@@ -270,11 +270,12 @@ int run(const Options& o) {
         .lanes            = 1,
         .kv_capacity_pages =
             static_cast<std::int32_t>(ds::pages_for(static_cast<std::uint32_t>(o.max_context))),
-        .max_context       = o.max_context,
-        .prefill_chunk     = o.chunk,
-        .head_columns      = all_logits ? std::min(o.chunk, 256) : 1,
-        .expert_helper_pci = o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front(),
-        .expert_residency  = o.residency,
+        .max_context         = o.max_context,
+        .prefill_chunk       = o.chunk,
+        .head_columns        = all_logits ? std::min(o.chunk, 256) : 1,
+        .expert_helper_pcis  = o.helper_pcis,
+        .expert_helper_roles = std::nullopt,
+        .expert_residency    = o.residency,
     };
     ds::Program program(model, program_options, device);
     const double load_seconds        = seconds_since(load_start);

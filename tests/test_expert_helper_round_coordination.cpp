@@ -162,12 +162,54 @@ void check_cancel_during_finish() {
             "the peer's benign host cancellation was not recovered during drain");
 }
 
+void check_prefill_settlement() {
+    Pair p;
+    p.start();
+    // Hot has no outstanding work. Cold's own deadline still fails the round and stays fatal.
+    p.cold.failure = ExpertWireError::Deadline;
+    expect_failure([&] { p.finish(); }, "deadline");
+    require(p.hot.joined && p.cold.joined && !p.hot.active && !p.cold.active &&
+                !p.hot.round_poisoned() && p.cold.round_poisoned(),
+            "one completed prefill path hid the cold watchdog fault");
+    expect_failure([&] { p.start(); }, "mailbox unavailable");
+    require(!p.hot.active && !p.cold.active, "a poisoned cold ring left a new hot round active");
+
+    Pair reverse;
+    reverse.start();
+    reverse.cold.failure = ExpertWireError::Deadline;
+    expect_failure(
+        [&] {
+            round::finish(reverse.helpers(), [&](std::size_t i) noexcept {
+                reverse.mailboxes[i]->joined = true;
+                if (i == 0) { reverse.hot.abort_round(ExpertHostAbort::Runtime); }
+                return i != 0;
+            });
+        },
+        "runtime fault");
+    require(reverse.cold.settled_error() == ExpertWireError::Deadline &&
+                reverse.hot.settled_error() == ExpertWireError::Runtime,
+            "cross-abort erased an independent wire deadline");
+}
+
 void check_joins_and_drain() {
     for (const std::size_t failed : {0U, 1U}) {
         Pair p;
         p.start();
         p.mailboxes[failed]->abort_round(ExpertHostAbort::Runtime);
-        expect_failure([&] { p.finish(); }, "runtime fault");
+        bool aborted_before_cold_join = false;
+        expect_failure(
+            [&] {
+                round::finish(p.helpers(), [&](std::size_t i) noexcept {
+                    if (i == 1) {
+                        aborted_before_cold_join = p.cold.failure == ExpertWireError::OtherHelper;
+                    }
+                    p.mailboxes[i]->joined = true;
+                    return i != failed;
+                });
+            },
+            "runtime fault");
+        require(failed != 0 || aborted_before_cold_join,
+                "hot join fault did not interrupt cold join");
         require(!p.hot.active && !p.cold.active &&
                     p.mailboxes[1 - failed]->failure == ExpertWireError::OtherHelper,
                 "a helper join failure did not abort the peer before the shared join");
@@ -195,6 +237,7 @@ int main() {
         check_start_failure();
         check_launch_failure();
         check_cancel_during_finish();
+        check_prefill_settlement();
         check_joins_and_drain();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Expert helper round coordination: %s\n", error.what());

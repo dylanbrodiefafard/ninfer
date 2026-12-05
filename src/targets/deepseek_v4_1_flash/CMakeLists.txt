@@ -33,9 +33,9 @@ add_library(ninfer_deepseek_v4_1_flash STATIC
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash)
 target_link_libraries(ninfer_deepseek_v4_1_flash
   PUBLIC ninfer_artifact ninfer_core ninfer_ops ninfer_deepseek_v4_1_flash_engram
-         ninfer_expert_offload)
-# The optional R9700 expert helper (one --expert-helper-pci) and the movement executor of adaptive
-# residency, from the shared expert-offload runtime.
+         ninfer_expert_offload
+  PRIVATE ninfer_target_startup)
+# R9700 expert helpers and legacy adaptive residency use the shared expert-offload runtime.
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_compile_definitions(ninfer_deepseek_v4_1_flash PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_sources(ninfer_deepseek_v4_1_flash PRIVATE

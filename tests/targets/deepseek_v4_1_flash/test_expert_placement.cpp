@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -97,6 +98,98 @@ std::uint64_t tier_digest(std::span<const Tier> tiers) {
     return digest;
 }
 
+void check_pair_ownership(const ds::PairExpertPlacement& pair, const Inventory& inventory) {
+    const auto plan  = ds::make_expert_placement_plan(pair);
+    const auto table = ds::expert_ownership(plan, 2);
+    std::array<std::uint64_t, 3> next_offset{}, durable_bytes{};
+    std::array<std::int32_t, 2> next_request{};
+    for (std::size_t layer = 0; layer < inventory.size(); ++layer) {
+        std::array<bool, 2> present{};
+        for (std::size_t expert = 0; expert < ds::kExperts; ++expert) {
+            const auto r     = layer * ds::kExperts + expert;
+            const auto owner = static_cast<std::size_t>(pair.tiers[r]);
+            const auto word  = layer * ds::ExpertOwnership::kMaskStrideWords + expert / 32;
+            const auto bit   = std::uint32_t{1} << (expert % 32);
+            require(table.offsets[r] == next_offset.at(owner),
+                    "each address must pack in its own bank");
+            next_offset[owner] += inventory[layer];
+            durable_bytes[owner] += inventory[layer];
+            require(((table.local[word] & bit) != 0) == (owner == 0), "wrong primary mask");
+            constexpr auto stride = static_cast<std::size_t>(ds::ExpertOwnership::kMaskStrideWords);
+            const auto eligible =
+                layer * stride * ninfer::ops::kIqPairEligibilityPlanes + expert / 32;
+            for (std::size_t bank = 0; bank < table.banks.size(); ++bank) {
+                const auto& b     = table.banks[bank];
+                const bool owned  = owner == bank + 1;
+                const bool mirror = !pair.mirrors[bank].empty() && pair.mirrors[bank][r];
+                require(!mirror || owner == 2 - bank, "mirror does not name the opposite owner");
+                if (mirror) { next_offset[bank + 1] += inventory[layer]; }
+                require(b.durable[r] == owned, "durable mask must exclude mirrors");
+                require(((b.excluded[word] & bit) == 0) == owned,
+                        "prefill mask must use durable owners only");
+                require(((table.eligibility[eligible + bank * stride] & bit) != 0) == owned &&
+                            ((table.eligibility[eligible + (bank + 2) * stride] & bit) != 0) ==
+                                mirror,
+                        "dispatch eligibility disagrees with durable owner or mirror");
+                present[bank] |= owned;
+            }
+        }
+        for (std::size_t bank = 0; bank < table.banks.size(); ++bank) {
+            const auto expected =
+                present[bank] ? next_request[bank]++ : ds::ExpertOwnership::kNoRequest;
+            require(table.banks[bank].requests[layer] == expected, "wrong per-bank prefill index");
+        }
+    }
+    require(durable_bytes == pair.bytes && next_offset[0] == pair.bytes[0] &&
+                next_offset[1] == pair.bytes[1] + pair.mirror_bytes[0] &&
+                next_offset[2] == pair.bytes[2] + pair.mirror_bytes[1],
+            "wrong packed durable or mirror byte extent");
+    for (std::size_t bank = 0; bank < table.banks.size(); ++bank) {
+        require(table.banks[bank].request_count == static_cast<std::uint32_t>(next_request[bank]),
+                "wrong prefill round size");
+    }
+}
+
+void check_sparse_pair_ownership(const Inventory& inventory) {
+    // Hot spans layers 0/2, cold spans 1/2/39. Layer 2 uses both banks, and neither has layer 3.
+    using Tier = ds::PairExpertTier;
+    ds::PairExpertPlacement pair{.tiers = std::vector(kRecords, Tier::Primary), .bytes = {}};
+    pair.tiers[31]                   = Tier::Hot;
+    pair.tiers[ds::kExperts + 32]    = Tier::Cold;
+    pair.tiers[2 * ds::kExperts]     = Tier::Cold;
+    pair.tiers[3 * ds::kExperts - 1] = Tier::Hot;
+    pair.tiers.back()                = Tier::Cold;
+    for (std::size_t r = 0; r < kRecords; ++r) {
+        pair.bytes.at(static_cast<std::size_t>(pair.tiers[r])) += inventory[r / ds::kExperts];
+    }
+    check_pair_ownership(pair, inventory);
+    const auto ownership = ds::expert_ownership(ds::make_expert_placement_plan(pair), 2);
+    // A mixed layer: repeated records across columns, a local-only column and one column
+    // reaching only the hot bank. Check packet selectors and absent-add inputs together.
+    constexpr std::size_t layer = 2;
+    constexpr std::array<std::array<std::uint32_t, ds::kRoutes>, 4> columns{
+        {{0, 191, 1, 2, 3, 4}, {1, 2, 3, 4, 5, 6}, {191, 1, 2, 3, 4, 5}, {0, 1, 2, 3, 4, 5}}};
+    constexpr std::array<std::array<bool, 2>, columns.size()> expected{
+        {{true, true}, {false, false}, {true, false}, {false, true}}};
+    for (std::size_t col = 0; col < columns.size(); ++col) {
+        std::array<bool, 2> joins{};
+        for (const auto expert : columns[col]) {
+            const auto word = layer * ds::ExpertOwnership::kMaskStrideWords + expert / 32;
+            const auto bit  = std::uint32_t{1} << (expert % 32);
+            const std::array selected{(ownership.local[word] & bit) != 0,
+                                      (ownership.banks[0].excluded[word] & bit) == 0,
+                                      (ownership.banks[1].excluded[word] & bit) == 0};
+            require(
+                std::ranges::count(selected, true) == 1 &&
+                    selected[static_cast<std::size_t>(pair.tiers[layer * ds::kExperts + expert])],
+                "routed column record must have exactly one serving side");
+            joins[0] |= selected[1];
+            joins[1] |= selected[2];
+        }
+        require(joins == expected[col], "partial presence must match each bank's column routes");
+    }
+}
+
 void check_pair(const Inventory& inventory, const std::array<std::uint64_t, 3>& budgets,
                 const std::array<std::uint64_t, 3>& expected, std::uint64_t expected_digest,
                 const ds::PairExpertPlacementModel& model = {}) {
@@ -113,6 +206,7 @@ void check_pair(const Inventory& inventory, const std::array<std::uint64_t, 3>& 
     }
     require(tier_digest(std::span(plan.tiers)) == expected_digest,
             "pair tier map differs from the exact oracle");
+    check_pair_ownership(plan, inventory);
 }
 
 void check_pairs(const Inventory& inventory) {
@@ -140,6 +234,58 @@ void check_pairs(const Inventory& inventory) {
     }
 }
 
+void check_interleaved_pair(const Inventory& inventory) {
+    using Mode = ds::ExpertPairPlacementMode;
+    using Tier = ds::PairExpertTier;
+    constexpr std::array<std::uint64_t, 3> budgets{15'530'000'000, 32'800'000'000, 32'800'000'000};
+    const auto band = ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets);
+    const auto interleave =
+        ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets, {}, Mode::Interleaved);
+    const auto mirrors =
+        ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets, {}, Mode::SymmetricMirrors);
+    require(interleave.tiers == mirrors.tiers && interleave.bytes == mirrors.bytes &&
+                interleave.mirrors[0].empty() && interleave.mirrors[1].empty(),
+            "the interleaved control differs in durable placement");
+    const auto ranks = weighted_hits({});
+    std::vector<std::size_t> sorted(kRecords);
+    std::iota(sorted.begin(), sorted.end(), std::size_t{0});
+    std::ranges::stable_sort(sorted, [&](auto a, auto b) { return ranks[a] > ranks[b]; });
+    std::array<std::uint64_t, 3> used{};
+    for (const auto r : sorted) {
+        const auto bytes = inventory[r / ds::kExperts];
+        if (band.tiers[r] == Tier::Primary) {
+            require(mirrors.tiers[r] == Tier::Primary, "interleave must preserve the primary set");
+            used[0] += bytes;
+            continue;
+        }
+        const auto bank = static_cast<std::size_t>(mirrors.tiers[r]);
+        require(bank != 0 && bytes <= budgets[bank] - used[bank], "invalid remote bank assignment");
+        const auto other = 3 - bank;
+        require(used[bank] < used[other] || (used[bank] == used[other] && bank == 1) ||
+                    bytes > budgets[other] - used[other],
+                "remote record did not choose the less occupied fitting bank");
+        used[bank] += bytes;
+    }
+    for (std::size_t bank = 0; bank < mirrors.mirrors.size(); ++bank) {
+        const auto slack    = budgets[bank + 1] - used[bank + 1];
+        std::uint64_t bytes = 0;
+        bool prefix         = true;
+        for (const auto r : sorted) {
+            const auto size = inventory[r / ds::kExperts];
+            const bool peer = static_cast<std::size_t>(mirrors.tiers[r]) == 2 - bank;
+            if (peer && size > slack - bytes) { prefix = false; }
+            const bool expected = peer && prefix;
+            require(mirrors.mirrors[bank][r] == expected,
+                    "mirrors must be the peer's fitting rank prefix");
+            if (expected) { bytes += size; }
+        }
+        require(bytes != 0 && bytes == mirrors.mirror_bytes[bank],
+                "mirrors must seed on both banks");
+    }
+    check_pair_ownership(interleave, inventory);
+    check_pair_ownership(mirrors, inventory);
+}
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 void check_link_rates() {
     using ninfer::targets::ExpertHelperRoleAssignment;
@@ -157,12 +303,41 @@ void check_link_rates() {
 }
 #endif
 
+void check_legacy_ownership(const ds::ExpertPlacementPlan& plan, std::size_t helper_count) {
+    const auto table = ds::expert_ownership(plan, helper_count);
+    std::array<std::uint64_t, 3> next_offset{};
+    for (std::size_t r = 0; r < kRecords; ++r) {
+        const auto expert = r % ds::kExperts;
+        const auto word   = r / ds::kExperts * ds::ExpertOwnership::kMaskStrideWords + expert / 32;
+        const auto bit    = std::uint32_t{1} << (expert % 32);
+        const bool remote = plan.tiers[r] == ds::ExpertTier::Helper;
+        require(((table.local[word] & bit) != 0) == !remote,
+                "one-helper or helper-off local mask changed");
+        const auto tier = static_cast<std::size_t>(plan.tiers[r]);
+        require(next_offset.at(tier) == table.offsets[r], "legacy packed offsets changed");
+        next_offset[tier] += bytes_of(r);
+        if (helper_count != 0) {
+            require(table.banks.front().durable[r] == remote,
+                    "one-helper upload selection changed");
+        }
+    }
+    if (helper_count != 0) {
+        const auto& bank = table.banks.front();
+        require(bank.request_count == ds::kLayers, "one-helper prefill must send every layer");
+        for (std::int32_t layer = 0; layer < ds::kLayers; ++layer) {
+            require(bank.requests[static_cast<std::size_t>(layer)] == layer,
+                    "one-helper prefill request index changed");
+        }
+    }
+}
+
 void check_helper_plan(std::uint64_t device_budget, std::uint64_t helper_budget,
                        std::uint64_t expected_digest = 0) {
     const ds::HelperPlacementModel model;
     const ds::ExpertPlacementPlan plan = ds::plan_helper_expert_placement(
         ds::kExpertRouteCounts, device_budget, helper_budget, model);
     require(plan.tiers.size() == kRecords, "plan covers every record");
+    check_legacy_ownership(plan, plan.helper_bytes != 0 ? 1 : 0);
     if (expected_digest != 0) {
         require(tier_digest(std::span(plan.tiers)) == expected_digest,
                 "one-helper tier bytes changed");
@@ -180,6 +355,8 @@ void check_helper_plan(std::uint64_t device_budget, std::uint64_t helper_budget,
         case ds::ExpertTier::Host:
             host += bytes_of(r);
             break;
+        case ds::ExpertTier::ColdHelper:
+            throw std::runtime_error("one-helper plan admitted a cold record");
         }
     }
     require(device == plan.device_bytes && helper == plan.helper_bytes && host == plan.host_bytes,
@@ -235,6 +412,7 @@ int main() {
                     std::none_of(bringup.tiers.begin(), bringup.tiers.end(),
                                  [](ds::ExpertTier t) { return t == ds::ExpertTier::Helper; }),
                 "bring-up plan has no helper records");
+        check_legacy_ownership(bringup, 0);
         // The S7b layout's 5090 budget with a full R9700 bank, a tight pair and no tail.
         // Exact tier maps from the one-helper path, with and without a tail.
         check_helper_plan(9'500'000'000ULL, 31'000'000'000ULL, 0x824642d704f31a95ULL);
@@ -246,7 +424,10 @@ int main() {
         // Zero budgets leave every record in the tail.
         require(ds::plan_helper_expert_placement(ds::kExpertRouteCounts, 0, 0).host_bytes > 0,
                 "an all-tail plan");
-        check_pairs(record_inventory());
+        const auto inventory = record_inventory();
+        check_pairs(inventory);
+        check_interleaved_pair(inventory);
+        check_sparse_pair_ownership(inventory);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         check_link_rates();
 #endif

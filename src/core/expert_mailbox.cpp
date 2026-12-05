@@ -6,13 +6,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cstring>
-#include <cstdio>
 #include <condition_variable>
 #include <cstdint>
-#include <mutex>
+#include <cstdio>
+#include <cstring>
 #include <exception>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -201,6 +202,7 @@ struct ExpertMailbox::Impl {
     std::size_t bytes;
     CudaMappedMemory storage;
     HipHostRegistration registration;
+    std::optional<HipBuffer> import_flags;
     // Indexed by ExpertDecodeRing; the split ring's entries are unused without a split ring.
     std::array<ExpertMailboxView, 2> host{}, cuda{}, hip{};
     ExpertPrefillView host_prefill, cuda_prefill, hip_prefill;
@@ -230,7 +232,7 @@ struct ExpertMailbox::Impl {
     std::uint64_t sequence = std::uint64_t{1} << 32;
 
     Impl(const ExpertMailboxGeometry& shape, std::uint32_t cap, std::uint32_t split,
-         std::uint32_t prefill)
+         std::uint32_t prefill, ExpertImportRoute route)
         : geometry(shape), capacity(cap), split_capacity(split), prefill_capacity(prefill),
           bytes(allocation_bytes(shape, cap, split, prefill)), storage(bytes),
           registration(storage.host, bytes),
@@ -238,15 +240,26 @@ struct ExpertMailbox::Impl {
               prefill_view_at(storage.host, shape, decode_bytes(shape, cap, split), prefill)),
           hip_prefill(prefill_view_at(registration.alias(), shape, decode_bytes(shape, cap, split),
                                       prefill)) {
+        if (route == ExpertImportRoute::Mapped) {
+            import_flags.emplace(sizeof(std::uint64_t) * shape.layers * (split == 0 ? 1 : 2));
+            const HipStream zero;
+            hip_zero(import_flags->data(), import_flags->size(), zero);
+            zero.synchronize();
+        }
         void* alias = nullptr;
         check(cudaHostGetDevicePointer(&alias, storage.host, 0), "CUDA alias");
         for (const auto ring : {ExpertDecodeRing::Primary, ExpertDecodeRing::Split}) {
             const auto r = static_cast<std::size_t>(ring);
             if (ring == ExpertDecodeRing::Split && split == 0) { continue; }
-            host[r]           = view_at(storage.host, shape, cap, split, prefill, ring);
-            cuda[r]           = view_at(alias, shape, cap, split, prefill, ring);
-            cuda[r].hip_times = nullptr;
-            hip[r]            = view_at(registration.alias(), shape, cap, split, prefill, ring);
+            host[r]              = view_at(storage.host, shape, cap, split, prefill, ring);
+            cuda[r]              = view_at(alias, shape, cap, split, prefill, ring);
+            cuda[r].hip_times    = nullptr;
+            hip[r]               = view_at(registration.alias(), shape, cap, split, prefill, ring);
+            host[r].import_route = cuda[r].import_route = hip[r].import_route = route;
+            if (import_flags) {
+                hip[r].import_flags =
+                    static_cast<std::uint64_t*>(import_flags->data()) + r * shape.layers;
+            }
             std::swap(hip[r].failure, hip[r].peer_failure);
             for (std::uint32_t i = 0; i < shape.layers; ++i) {
                 for (auto* view : {&cuda[r], &hip[r]}) {
@@ -457,8 +470,10 @@ std::size_t ExpertMailbox::allocation_bytes(const ExpertMailboxGeometry& geometr
 }
 
 ExpertMailbox::ExpertMailbox(const ExpertMailboxGeometry& geometry, std::uint32_t capacity,
-                             std::uint32_t split_capacity, std::uint32_t prefill_capacity)
-    : impl_(std::make_unique<Impl>(geometry, capacity, split_capacity, prefill_capacity)) {}
+                             std::uint32_t split_capacity, std::uint32_t prefill_capacity,
+                             ExpertImportRoute import_route)
+    : impl_(std::make_unique<Impl>(geometry, capacity, split_capacity, prefill_capacity,
+                                   import_route)) {}
 
 const ExpertMailboxGeometry& ExpertMailbox::geometry() const noexcept { return impl_->geometry; }
 

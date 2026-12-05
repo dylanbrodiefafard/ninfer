@@ -81,7 +81,8 @@ constexpr std::string_view kUsage =
   --steps S    decode steps per stream (default 32)
   --speed-rounds R  p-less decode rounds per speed cell including one warmup (default 64; 0 skips)
   --teacher-forced-speed  feed R panel continuation tokens per lane, ignoring sampled IDs
-  --expert-helper-pci ADDRESS  run the routed experts split with this R9700 expert helper
+  --expert-helper-pci ADDRESS  select an R9700 by PCI address
+  --pair-placement MODE        band (default), interleaved, or symmetric-mirrors
   --expert-residency adaptive  move records while serving (default static)
   --half-life LOOKUPS, --hysteresis RATIO  the adaptive policy's (default the identity's)
   --exchange-test  scripted exchanges and their byte and logit checks only (adaptive)
@@ -106,8 +107,9 @@ struct Options {
     std::int32_t speed_rounds = 64;
     SpeedInput speed_input    = SpeedInput::Sampled;
     std::vector<std::string> helper_pcis;
-    bool adaptive      = false;
-    bool exchange_test = false;
+    ds::ExpertPairPlacementMode pair_placement = ds::ExpertPairPlacementMode::RankedBand;
+    bool adaptive                              = false;
+    bool exchange_test                         = false;
     std::optional<double> half_life;
     std::optional<double> hysteresis;
     std::vector<fs::path> panels;
@@ -139,6 +141,18 @@ Options parse(int argc, char** argv) {
             o.speed_input = SpeedInput::TeacherForced;
         } else if (a == "--expert-helper-pci") {
             ninfer::append_helper_pci(o.helper_pcis, take());
+        } else if (a == "--pair-placement") {
+            const auto mode = take();
+            if (mode == "band") {
+                o.pair_placement = ds::ExpertPairPlacementMode::RankedBand;
+            } else if (mode == "interleaved") {
+                o.pair_placement = ds::ExpertPairPlacementMode::Interleaved;
+            } else if (mode == "symmetric-mirrors") {
+                o.pair_placement = ds::ExpertPairPlacementMode::SymmetricMirrors;
+            } else {
+                throw std::invalid_argument(
+                    "--pair-placement must be band, interleaved, or symmetric-mirrors");
+            }
         } else if (a == "--expert-residency") {
             const std::string mode = take();
             if (mode != "static" && mode != "adaptive") {
@@ -158,6 +172,11 @@ Options parse(int argc, char** argv) {
         }
     }
     if (o.exchange_test) { o.adaptive = true; }
+    if (o.pair_placement != ds::ExpertPairPlacementMode::RankedBand &&
+        (o.helper_pcis.size() != 2 || o.adaptive)) {
+        throw std::invalid_argument(
+            "interleaved placement requires two helpers and static residency");
+    }
     if ((!o.adaptive || o.exchange_test) && (o.half_life || o.hysteresis)) {
         throw std::invalid_argument(
             "--half-life and --hysteresis need policy-driven adaptive residency");
@@ -444,9 +463,9 @@ void held(ds::Program& program, F&& cells) {
 
 namespace eo = ninfer::runtime::expert_offload;
 
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // Teacher-forced decode of `stream` (one decode forward per input, AppendRoute::Decode) with
 // movement held: the logits after every input and how often each record was routed.
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 struct Forced {
     std::vector<Logits> logits;
     std::vector<std::int64_t> routed;
@@ -648,13 +667,15 @@ int run(const Options& o) {
     const ninfer::artifact::Reader reader(o.weights);
     const ds::LoadedModel model(reader, device);
     constexpr std::int32_t kMaxContext = 4096;
-    ds::ProgramOptions options{
-        .engram_tier       = o.tier,
-        .lanes             = o.lanes,
-        .kv_capacity_pages = o.lanes * static_cast<std::int32_t>(ds::pages_for(kMaxContext)),
-        .max_context       = kMaxContext,
-        .max_verify_width  = 8,
-        .expert_helper_pci = o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front()};
+    ds::ProgramOptions options{.engram_tier = o.tier,
+                               .lanes       = o.lanes,
+                               .kv_capacity_pages =
+                                   o.lanes * static_cast<std::int32_t>(ds::pages_for(kMaxContext)),
+                               .max_context         = kMaxContext,
+                               .max_verify_width    = 8,
+                               .expert_helper_pcis  = o.helper_pcis,
+                               .expert_helper_roles = std::nullopt,
+                               .pair_placement      = o.pair_placement};
     if (o.adaptive) {
         options.expert_residency = eo::ExpertResidencyMode::Adaptive;
         if (o.half_life) {
@@ -675,6 +696,9 @@ int run(const Options& o) {
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
                                         {"helper_bytes", memory.expert_helper_bytes},
                                         {"host_bytes", memory.expert_host_bytes}};
+    if (o.helper_pcis.size() == 2) {
+        summary["experts"]["mirror_bytes_by_bank"] = program.experts().plan().mirror_bytes;
+    }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (o.exchange_test) {
         const int status = exchange_test(program, streams, summary);

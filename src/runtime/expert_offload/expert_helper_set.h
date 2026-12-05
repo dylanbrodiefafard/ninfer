@@ -132,13 +132,17 @@ public:
     void place(const ExpertOffloadModel& model, const ExpertSlotPlan& fixed_primary,
                std::size_t primary_flex_slots, std::span<std::byte> upload_source,
                std::size_t upload_fences);
-    // The same, once, for another family, whose target planned the banks itself from the helpers'
-    // bank_budget: banks[i] names the records of the helper of role index i (one bank per helper,
-    // every record, disjoint; std::invalid_argument otherwise), and registration_bytes[i] the
-    // helper VRAM that helper reserves for the RAM pool's registration (ExpertHelper::
-    // registration_bytes; all 0 unless residency is adaptive, std::logic_error otherwise). No flex
-    // slots.
-    void place(const ExpertOffloadModel& model, std::span<const std::vector<bool>> banks,
+    // Custom pair placement may register and qualify the upload source before sampling its
+    // budgets. place must reuse the exact range; release_upload ends it, even if planning fails.
+    void prepare_upload(std::span<std::byte> upload_source);
+    // The same, once, for IQ banks planned by the target. `durable` supplies one full record
+    // mask per role; durable ownership is disjoint. `mirrors` has one mask per role (empty for
+    // none); a copy must name a peer-owned record on a static pair of distinct devices. The
+    // physical bank and upload checks cover the union. Invalid masks throw std::invalid_argument.
+    // Each registration reserve covers that role's RAM pool registration (zero unless adaptive);
+    // repeated placement or a wrong number of role entries throws std::logic_error. No flex slots.
+    void place(const ExpertOffloadModel& model, std::span<const std::vector<bool>> durable,
+               std::span<const std::vector<bool>> mirrors,
                std::span<const std::size_t> registration_bytes, std::span<std::byte> upload_source,
                std::size_t upload_fences);
     // MoE family only; require the MoE place.

@@ -80,8 +80,8 @@ __device__ inline bool aborted(const ExpertWireLines& view, std::uint64_t sequen
     return (host_abort == sequence) | own_fatal | peer_fatal;
 }
 
-// Leader only, request-DMA route (packets of at least kExpertMailboxDmaTokens columns), before
-// any mapped payload store: claims the slot's writer guard for `round`. Store -> system fence ->
+// Leader only, Split48 at or above kExpertMailboxDmaTokens (never Mapped). Before any payload
+// store, claims the slot's writer guard for `round`. Store -> system fence ->
 // peer load is the two-single-writer exclusion handshake: if HIP has already observed a failed
 // import and sealed the slot, CUDA observes that seal before any store; otherwise HIP's seal waits
 // for the guard to clear. Writability depends on the seal alone: a cancelled round's packet may be

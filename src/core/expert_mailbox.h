@@ -24,8 +24,10 @@ public:
     // split_capacity is the split ring's capacity. Both are bounded by kExpertMailboxMaxTokens
     // (split_capacity = 0: every round is unsplit and no split ring is allocated).
     // prefill_capacity is the token capacity of one prefill ring entry (0: no prefill ring).
+    // import_route is fixed for both decode rings; it does not affect prefill.
     ExpertMailbox(const ExpertMailboxGeometry& geometry, std::uint32_t capacity,
-                  std::uint32_t split_capacity, std::uint32_t prefill_capacity);
+                  std::uint32_t split_capacity, std::uint32_t prefill_capacity,
+                  ExpertImportRoute import_route = ExpertImportRoute::Split48);
     ~ExpertMailbox();
     ExpertMailbox(const ExpertMailbox&)            = delete;
     ExpertMailbox& operator=(const ExpertMailbox&) = delete;
@@ -136,21 +138,20 @@ void qualify_expert_host_alias(std::span<std::byte> host, const void* alias,
 // std::invalid_argument otherwise), which must equal expert_packet_tokens of the ingress line: a
 // mismatch, including a ring without a packet this round, or a count above tokens records Protocol
 // and publishes a Failed word. `scales` is the request's FP32 scale plane [N, scale_bytes / 4]
-// when the view's geometry has one (ignored otherwise). Packets of at least
-// kExpertMailboxDmaTokens columns take the writer-guard handshake that excludes the helper's
-// request DMA. Acquire spreads the response copy over ceil(capacity / 4) CTAs of four columns,
-// each acquiring the publication word before it reads; it skips N=0 without polling/reading a
-// response. Both aliases and `partial` hold BF16 [N, result_bytes / 2] bits. With a
-// non-null view.cuda_times, publish stamps the packet's publish_end after its release store and
-// the acquire's first CTA stamps acquire_start at entry and acquire_end once its wait ends (at
-// entry for N=0).
+// when the view's geometry has one (ignored otherwise). Fixed-width DMA packets
+// (expert_request_dma) take the writer-guard handshake that excludes the helper's request DMA.
+// Acquire spreads the response copy over ceil(capacity / 4) CTAs of four columns, each acquiring
+// the publication word before it reads; it skips N=0 without polling/reading a response. Both
+// aliases and `partial` hold BF16 [N, result_bytes / 2] bits. With a non-null view.cuda_times,
+// publish stamps the packet's publish_end after its release store and the acquire's first CTA
+// stamps acquire_start at entry and acquire_end once its wait ends (at entry for N=0).
 void expert_mailbox_cuda_publish(ExpertMailboxView view, std::uint32_t layer, const void* x,
                                  const void* scales, const void* ids, const void* weights,
                                  const std::uint32_t* count, std::uint32_t tokens, void* stream);
 void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
                                  const std::uint32_t* count, void* partial, void* stream);
 // Qualification only: expert_mailbox_cuda_publish whose writer, once it has read the ingress line
-// and, from kExpertMailboxDmaTokens columns on, claimed the writer guard, waits `hold` (1 to
+// and, for a fixed-width DMA packet, claimed the writer guard, waits `hold` (1 to
 // 1,000,000 us, std::invalid_argument otherwise) on the global timer before its first payload
 // store. On the request-DMA route the guard stays claimed meanwhile, so a helper import that stops
 // in that window (cancellation, deadline) seals the slot and waits for the writer to finish.
@@ -168,9 +169,9 @@ void expert_mailbox_cuda_publish_held(ExpertMailboxView view, std::uint32_t laye
 // or was cancelled). The helper Op then writes rows [0, count) of response L in place through the
 // slot's HIP partial alias and, as its completion signal, release-stores *publication into the
 // response word at system scope after its last payload store. count and publication are read by the
-// Op, rewritten by the next import. The import is ceil(T / 4) CTAs below kExpertMailboxDmaTokens
-// (each copying four compact tokens' activation rows) and one from there on, where DMA of all T
-// request rows, whatever the compact count, is ordered after the kernel. The Op's completion signal
+// Op, rewritten by the next import. Mapped packets use ceil(T / 4) activation CTAs and a route
+// CTA; each copies only populated rows. A fixed-width DMA packet uses one CTA followed by DMA of
+// all T request rows, whatever the compact count. The Op's completion signal
 // serves calls of at most ops::kMoeHelperPersistentMaxTokens; a wider round's helper call is
 // followed by expert_mailbox_hip_publish, which publishes response L the same way. The import's
 // request acquirer stamps import_start at entry and import_acquired when its wait ends.

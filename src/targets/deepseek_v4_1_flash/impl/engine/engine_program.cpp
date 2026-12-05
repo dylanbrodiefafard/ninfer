@@ -57,19 +57,19 @@ ProgramOptions program_options(const EngineOptions& options) {
         .engram_tier = options.ngram_table_path,
         .engram_ram_bytes =
             options.ngram_ram_capacity_bytes.value_or(ProgramOptions{}.engram_ram_bytes),
-        .lanes             = static_cast<std::int32_t>(options.max_concurrency),
-        .kv_capacity_pages = static_cast<std::int32_t>(kv_capacity_pages(options)),
-        .max_context       = static_cast<std::int32_t>(options.max_context),
-        .prefill_chunk     = static_cast<std::int32_t>(options.prefill_chunk),
-        .head_columns      = 1,
-        .max_verify_width  = 1,
-        .execution         = DecodeExecution::Graph,
-        .dspark            = options.speculative.backend == SpeculativeBackend::DSpark,
-        .expert_helper_pci =
-            options.expert_helper_pcis.empty() ? std::string() : options.expert_helper_pcis[0],
-        .expert_residency = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
-                                     : runtime::expert_offload::ExpertResidencyMode::Static,
-        .expert_movement  = resolve_expert_movement(options.expert_residency),
+        .lanes               = static_cast<std::int32_t>(options.max_concurrency),
+        .kv_capacity_pages   = static_cast<std::int32_t>(kv_capacity_pages(options)),
+        .max_context         = static_cast<std::int32_t>(options.max_context),
+        .prefill_chunk       = static_cast<std::int32_t>(options.prefill_chunk),
+        .head_columns        = 1,
+        .max_verify_width    = 1,
+        .execution           = DecodeExecution::Graph,
+        .dspark              = options.speculative.backend == SpeculativeBackend::DSpark,
+        .expert_helper_pcis  = options.expert_helper_pcis,
+        .expert_helper_roles = options.expert_helper_roles,
+        .expert_residency    = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
+                                        : runtime::expert_offload::ExpertResidencyMode::Static,
+        .expert_movement     = resolve_expert_movement(options.expert_residency),
     };
 }
 

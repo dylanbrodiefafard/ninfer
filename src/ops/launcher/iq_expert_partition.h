@@ -4,6 +4,10 @@
 
 #include <cstdint>
 
+namespace ninfer::ops {
+struct IqPairRoundCost;
+}
+
 namespace ninfer::ops::detail {
 
 // The launchers trust the wrapper's validation (ninfer/ops/iq_expert_partition.h): shapes,
@@ -19,10 +23,15 @@ void iq_expert_partition_launch(const std::int8_t* x_codes, std::int64_t x_code_
                                 std::int32_t* compact_ids, float* compact_weights,
                                 std::int32_t tokens, cudaStream_t stream);
 
+void iq_pair_round_partition_launch(const std::int32_t* expert_ids,
+                                    const std::uint32_t* eligibility, IqPairRoundCost cost,
+                                    std::uint32_t* partition, std::int32_t tokens,
+                                    cudaStream_t stream);
+
 void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float* route_weights,
                                      const std::uint32_t* local_experts, std::int32_t* helper_ids,
-                                     float* helper_weights, std::int32_t tokens,
-                                     cudaStream_t stream);
+                                     float* helper_weights, std::int32_t* column_map,
+                                     std::int32_t tokens, cudaStream_t stream);
 
 // The I8G32 activation's codes and group parameters with their group strides (bytes and floats)
 // into out_codes [T][5120] and out_scales [T][160].
@@ -30,6 +39,12 @@ void iq_expert_prefill_activation_launch(const std::int8_t* codes, std::int64_t 
                                          const float* params, std::int64_t param_stride,
                                          std::int8_t* out_codes, float* out_scales,
                                          std::int32_t tokens, cudaStream_t stream);
+
+// y FP32 [T][5120] (+=) the BF16 remote columns [C][5120] that compact_map (null: identity)
+// names.
+void iq_expert_join_launch(const std::uint16_t* remote, std::int32_t columns,
+                           const std::int32_t* compact_map, float* y, std::int32_t tokens,
+                           cudaStream_t stream);
 
 // counts I64 [L][192] (+= 1 per expert named in layer l's ids [T][6], read at
 // expert_ids + l * layer_stride elements).

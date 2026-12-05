@@ -394,6 +394,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     runtime/expert_offload/expert_helper.cpp
     runtime/expert_offload/expert_helper_placement.cpp
     runtime/expert_offload/expert_helper_set.cpp
+    runtime/expert_offload/expert_helper_custom_banks.cpp
     runtime/expert_offload/expert_helper_upload.cpp
     runtime/expert_offload/expert_movement.cpp
     runtime/expert_offload/expert_movement_cuda_hip.cpp)
