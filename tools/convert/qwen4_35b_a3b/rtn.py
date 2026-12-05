@@ -15,6 +15,10 @@ of the converter's `--quant rtn` mode. Its exact definition is the artifact cont
   smallest error wins, the smallest word on ties;
 - a code is the magnitude index with the sign bit (8) of `x`.
 
+Upstream sums each group's squared errors in a different order (a butterfly on CUDA, NumPy's
+pairwise sum on the CPU), so the two encodings can differ only where two scale words have nonzero
+errors that are equal up to that summation's rounding.
+
 The encoder is device-agnostic PyTorch: every operation is an IEEE FP64 elementwise operation, an
 exact comparison or an index gather, issued one at a time in a fixed order, so the CPU and CUDA
 results are identical. The production conversion runs it on CUDA, where the exhaustive 126-word
@@ -42,7 +46,7 @@ MATRIX_DIVIDEND = 2688.0  # 448 (largest E4M3FN) x 6 (largest E2M1)
 GROUP = 16
 SCALE_WORDS = range(1, 127)  # every positive finite E4M3FN word
 # Groups per device chunk: about 2.5 GB of FP64 temporaries on CUDA.
-_CHUNK_GROUPS = 1 << 22
+CHUNK_GROUPS = 1 << 22
 
 
 def _scale_values() -> list[float]:
@@ -116,13 +120,13 @@ def _encode_groups(values: torch.Tensor, divisors: torch.Tensor) -> tuple[torch.
 
 
 def nvfp4_mse_bank(
-    bank: torch.Tensor, device: torch.device
+    bank: torch.Tensor, device: torch.device, chunk_groups: int = CHUNK_GROUPS
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Encode a BF16 matrix bank `[E,N,K]` (one matrix per expert) with stored-scale MSE NVFP4.
 
     Returns natural-order signed E2M1 codes uint8 `[E,N,K]`, E4M3FN scale words uint8
     `[E,N,K/16]` and FP32 multipliers `[E]`, all on the CPU. Work runs on `device` in chunks of
-    whole groups.
+    `chunk_groups` whole groups, which may span matrices.
     """
 
     if bank.dtype != torch.bfloat16 or bank.dim() != 3 or bank.shape[-1] % GROUP:
@@ -137,8 +141,8 @@ def nvfp4_mse_bank(
     group_divisors = divisors.repeat_interleave(groups_per_matrix)
     codes = torch.empty(flat.shape, dtype=torch.uint8)
     scales = torch.empty(flat.shape[0], dtype=torch.uint8)
-    for begin in range(0, flat.shape[0], _CHUNK_GROUPS):
-        end = min(flat.shape[0], begin + _CHUNK_GROUPS)
+    for begin in range(0, flat.shape[0], chunk_groups):
+        end = min(flat.shape[0], begin + chunk_groups)
         chunk_codes, chunk_scales = _encode_groups(
             flat[begin:end].to(device), group_divisors[begin:end].to(device)
         )

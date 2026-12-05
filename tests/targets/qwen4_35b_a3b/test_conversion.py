@@ -105,6 +105,19 @@ def test_nvfp4_mse_matches_the_search_oracle_on_random_banks() -> None:
     _bank_against_oracle(bank.bfloat16())
 
 
+def test_nvfp4_mse_chunks_spanning_matrices_equal_one_chunk() -> None:
+    generator = torch.Generator().manual_seed(13)
+    bank = (
+        torch.randn((3, 4, 48), generator=generator) * torch.tensor([0.1, 5.0, 1e-4])[:, None, None]
+    ).bfloat16()
+    whole = nvfp4_mse_bank(bank, torch.device("cpu"))
+    # 3 x 4 x 48 / 16 = 36 groups; chunks of 5 cross every matrix boundary.
+    chunked = nvfp4_mse_bank(bank, torch.device("cpu"), chunk_groups=5)
+    for have, want in zip(chunked, whole, strict=True):
+        assert torch.equal(have, want)
+    _bank_against_oracle(bank)
+
+
 def test_nvfp4_mse_zero_matrix_has_unit_multiplier() -> None:
     codes, scales, multipliers = nvfp4_mse_bank(
         torch.zeros((1, 4, 32), dtype=torch.bfloat16), torch.device("cpu")

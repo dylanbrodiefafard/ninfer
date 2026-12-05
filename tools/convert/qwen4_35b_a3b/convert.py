@@ -60,7 +60,7 @@ from .inventory import (
     build_inventory,
 )
 from .materialize import encode_fp8_payload, encode_payload, materialize
-from .rtn import EncodedExperts, RtnExperts, expert_checkpoint_names
+from .rtn import EncodedExperts, RtnExperts, expert_checkpoint_names, expert_tensor_names
 from .study import ExpertLayer, Study
 from .validate import validate_artifact
 
@@ -71,7 +71,8 @@ RECIPE_IDS = {
 ENCODERS = {
     Quantization.RTN: {
         "fp8": "FP8 row round-to-nearest of every FP8 matrix",
-        "routed_experts": "stored-scale MSE NVFP4 (upstream stored_scale_mse) from the checkpoint",
+        "routed_experts": "stored-scale MSE NVFP4 (upstream stored_scale_mse selection, column-order "
+        "error sums) from the checkpoint",
     },
     Quantization.GPTQ: {
         "fp8": "exact copy of the S2 study fp8_gptq records; attention q/k rows FP8 RTN",
@@ -186,6 +187,13 @@ def preflight(plans: tuple[ObjectPlan, ...], reader: ShardReader, study: Study |
     if wrong:
         raise ValueError("unexpected source dtypes: " + ", ".join(wrong[:8]))
     if study is None:
+        shapes = reader.metadata(expert_checkpoint_names())
+        for layer in range(LAYERS):
+            gate_up, down = expert_tensor_names(layer)
+            if shapes[gate_up].shape != (EXPERTS, 2 * INTERMEDIATE, HIDDEN) or shapes[
+                down
+            ].shape != (EXPERTS, HIDDEN, INTERMEDIATE):
+                raise ValueError(f"layer {layer}: routed-expert tensors have unexpected shapes")
         return
     for plan in plans:
         if plan.transform is Transform.FP8_ROWS:
@@ -345,7 +353,6 @@ def main() -> None:
     parser.add_argument(
         "--device",
         type=torch.device,
-        default=torch.device("cuda"),
         help="device of the rtn expert encoder (default cuda; cpu takes hours)",
     )
     parser.add_argument("--out", type=Path, required=True, help="artifact path (create-only)")
@@ -356,8 +363,12 @@ def main() -> None:
     quantization = Quantization(args.quant)
     if (quantization is Quantization.GPTQ) != (args.study is not None):
         parser.error("--study is required by --quant gptq and rejected by --quant rtn")
+    if quantization is Quantization.GPTQ and args.device is not None:
+        parser.error("--device applies only to --quant rtn")
     # The gptq mode and validation encode nothing on a device.
-    device = args.device if quantization is Quantization.RTN else torch.device("cpu")
+    device = torch.device("cpu") if quantization is Quantization.GPTQ else args.device
+    if device is None:
+        device = torch.device("cuda")
     if not args.validate_only and device.type == "cuda" and not torch.cuda.is_available():
         parser.error("--device cuda: CUDA is not available to this PyTorch")
     torch.set_num_threads(_THREADS)
