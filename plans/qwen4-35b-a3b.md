@@ -21,18 +21,42 @@ measurements of this target; a stage gate replaces each one with a measurement.
 | S6 text path and retrieval | done; parity, KL and the 262K retrieval gate pass with NVFP4 and BF16 KV, and retrieval is 100% through 1M | §9.6 |
 | S7 causal DFlash2 companion | done to its gate; acceptance is suspect (below) | §9.7 |
 | S7a DFlash2 against MTP | not started | |
-| S7b kernel tuning | not started | |
+| S7b kernel tuning | first decode-round profile with bounds done; no tuning yet | §9.7b |
+| S7c drafter correctness oracle | in progress: the CPU oracle is written but has not been validated or run | §9.7c |
 | S8 memory, placement, speed | not started | |
 | S9 serving | partly done: the chat template landed in S6; the rest is open | §9.6 finding 4 |
 
 Next steps, in order:
-1. **Check the drafter's correctness.** Acceptance is low and falls with depth: per-hop greedy at C1 is 0.69, 0.68, 0.57, and the mean accepted length is 1.77 at K3 (§9.7). The needed check is an independent CPU drafter oracle on engine feature dumps (§9.7 open item 2). Its suspects are the feature taps, the causal mask offset, the sliding window, the convolution phases and the stream-mean input. Then re-measure the speculation table.
-2. **S8.**
+1. **Check the drafter's correctness.**
+   - Acceptance is low and falls with depth: per-hop greedy at C1 is 0.69, 0.68, 0.57, and the mean accepted length is 1.77 at K3 (§9.7). The model card reports an acceptance length of 4.35 at T=1 and 4.66 greedy, at width 8.
+   - The main lead is the feature tap (§9.7c). The engine feeds the drafter the plain mean of the four residual streams after layers 19, 23, 27, 31 and 35, as Flash-Next does. Upstream ninfer `edee54290` taps the input to layer L+1's attention instead, which is the learned, gated stream mix.
+   - The CPU oracle `tools/reference/qwen4_35b_a3b/dflash2.py` scores both taps. Its inputs are on local disk only: the residual dumps (about 9 GB) and the token panel in `out/worktrees/qwen4-s7c/out/s7c/`. §9.7c gives the command and the decision steps.
+   - Other suspects: the causal mask offset, the sliding window, and the convolution phases.
+   - After any fix, re-measure acceptance and the speculation table.
+2. **Hard retrieval suite.** It has not run. S6 and S7b ran passkey retrieval (one distinctive 5-digit key in natural text) and three clearly labelled keys per context, with 6–15 prompts per cell. Remaining:
+   - multi-key with many similar distractor keys, the RULER style where the haystack is itself key–value pairs; this is the case that stresses QSA block selection;
+   - multiple values per key, and multiple queries;
+   - variable tracking and aggregation;
+   - three-key panels at 600K and 1M, and with BF16 KV;
+   - 20–50 prompts per cell, so a failure rate of a few percent shows.
+
+   The panel scripts are `out/worktrees/qwen4-s7b/out/s7b/scripts/{s6,s7b}/` (`needle_panel.py`, `needle_multi.py`, `needle_score.py`).
+3. **S8.**
    - Make the empty-tail fixed-slot placement explicit (§9.6 finding 1) and fix the cold-start misses.
    - Let the adaptive policy turn the drafter off at high concurrency: it loses at C12, and K0 costs 2–9%.
    - Measure p-less speed at C1 to C12.
-3. **S7b.** Profile, then tune Ops to 80% of their `tools.kdev` bounds. Start with the drafter feature projection (590 µs against a 51 µs bound) and QSA prefill selection at long context (§9.3, §9.6).
-4. **S9:** `reasoning_effort` `high` and `medium`, Qwen4 tool-call parsing, and the schema tests.
+4. **S7b.** Tune Ops to 80% of their `tools.kdev` bounds, in the §9.7b order:
+   1. fuse the MoE control chain (14–20% of a round, launch-bound);
+   2. the `hyper_connection` decode read (11–14%, about 36% of its bound);
+   3. QSA selection: it is 61% of a 1M prefill and grows in decode at long context;
+   4. `moe_experts` at C1–C4;
+   5. the 16–20% of each round in host and between-graph gaps;
+   6. the drafter feature projection (590 µs against a 51 µs bound at T=2048, §9.3);
+   7. the PLE key projection's route threshold, which is wrong at C4/C8.
+
+   The profile scripts and rankings are in `out/worktrees/qwen4-s7b/out/s7b/scripts/s7b/`, and the traces in `out/worktrees/qwen4-s7b/out/s7b/nsys/`.
+5. **S9:** `reasoning_effort` `high` and `medium`, Qwen4 tool-call parsing, and the schema tests.
+6. **Optional, S7a:** the DFlash2 against MTP A/B.
 
 ## 1. Local prerequisites
 
@@ -65,6 +89,9 @@ in-repo tools, run from the repository root with the same interpreter.
      - every dense FP8 GPTQ record (damping chosen from {0.01, 0.1, 0.3} on the held-out 8 sequences) to `quant/dense/{layer}/{key}/fp8_gptq.npz`;
      - the report to `results/calibration.json`.
    - The script is resumable: existing records are kept, so an interrupted run continues.
+   - **Calibration-free option.** For the routed experts, which carry most of the recipe's KL, upstream's MSE round-to-nearest measured equal to GPTQ+MSE (§9.2 Q1: ΔKL +0.0005 [−0.0032, +0.0042] on EVAL). It needs no CALIB data.
+     - Not measured: FP8 GPTQ against FP8 round-to-nearest for the dense classes; S2 compared FP8 GPTQ only with NVFP4.
+     - Not built: the converter accepts only the study's `gptq_mse` and `fp8_gptq` records. A calibration-free build needs a round-to-nearest record writer, or a converter mode that quantizes from the checkpoint. Measure the dense FP8 round-to-nearest KL before adopting it.
    - Optional quality check: run `scripts/q4_eval.py` and then `q4_summary.py` (§9.2 gives the paired KL and top-1 method).
 3. **Artifact.** The converter copies the study payloads word for word, rounds the attention q/k rows to nearest, and validates the output (`docs/maintainer/qwen4-35b-a3b-artifact.md` §8):
    ```bash
