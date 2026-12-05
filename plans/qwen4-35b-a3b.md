@@ -39,9 +39,8 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
      stream mix.
    - The CPU oracle `tools/reference/qwen4_35b_a3b/dflash2.py` scores both taps. It is unvalidated,
      and its inputs must be regenerated (the original dumps stayed on the original machine):
-     1. `dflash2.py` hard-codes the checkpoint directories in its `DRAFTER` and `TARGET`
-        constants. Point them at `$MODELS/qwen4-35b-a3b-dflash2` and `$MODELS/qwen4-35b-a3b-bf16`
-        (better: replace them with `--drafter` and `--target` arguments) and commit that change.
+     1. `dflash2.py` takes the checkpoints as `--drafter $MODELS/qwen4-35b-a3b-dflash2` and
+        `--checkpoint $MODELS/qwen4-35b-a3b-bf16` (host paths; it runs on the host CPU).
      2. Target-greedy panel: run the §1.5 lanes-bench command with `--sampler greedy
         --temperature 0 --spec none --draft-tokens 0 --lanes 1 --decode 512` three times, with
         `--prompt-offset 0`, `1` and `2` and `--out /src/out/qwen4/s7c/greedy_o0` (`_o1`,
@@ -59,6 +58,7 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
      4. Oracle (CPU, a few minutes per sequence at stride 8), from the repository root on the host:
         ```bash
         OMP_NUM_THREADS=8 $PY -m tools.reference.qwen4_35b_a3b.dflash2 \
+          --drafter $MODELS/qwen4-35b-a3b-dflash2 --checkpoint $MODELS/qwen4-35b-a3b-bf16 \
           --dump out/qwen4/s7c/dump --tokens out/qwen4/s7c/panel.i32 --sequences 3 \
           --first 4096 --K 7 --stride 8 --out out/qwen4/s7c/oracle.json
         ```
@@ -183,6 +183,10 @@ docker exec ninfer-builder cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=R
   -DNINFER_BUILD_BENCHMARKS=OFF -DNINFER_ENABLE_HIP_EXPERT_HELPER=OFF -DNINFER_WARNINGS_AS_ERRORS=ON
 docker exec ninfer-builder cmake --build /build --parallel 8
 ```
+
+The configure step needs network access: `cmake/xgrammar.cmake` fetches xgrammar from GitHub.
+On the original machine this configure and build passed with no warnings in about 5 minutes
+(`qwen4-35b-a3b` at 533f4cd85).
 
 Binaries: `/build/apps/ninfer` (CLI), `/build/apps/ninfer-serve`,
 `/build/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity` (parity, retrieval and

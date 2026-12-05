@@ -12,8 +12,8 @@ codes; 130 bytes) packed 31 to a 4 KiB page behind a 4 KiB JSON header page:
 
     python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); \\
         runpy.run_module("tools.convert.qwen4_35b_a3b.ngram_table", run_name="__main__")' \\
-      --model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16 \\
-      --out /home/battlefront/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin
+      --model $MODELS/qwen4-35b-a3b-bf16 \\
+      --out $NGRAM_DIR/ngram_table.int8.bin
 
 The builder reads the shards straight from the safetensors files (header offsets, bounded row
 blocks), writes `<out>.partial`, fsyncs and renames it, then verifies the whole file. The verifier

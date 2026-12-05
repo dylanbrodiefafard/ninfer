@@ -1,7 +1,7 @@
 """Checked access to the Qwen4 S2 quantization study's payloads (target plan, Section 9.2).
 
-The study root (`/ssdpool2nvme/local_llm/qwen4-study`) holds, as `scripts/q4_calibrate.py` in
-`/home/battlefront/ai/study` writes them:
+Used only by `--quant gptq`. The study root, produced by the private S2 calibration study whose
+code is not in this repository (`scripts/q4_calibrate.py`), holds:
 
 - `results/calibration.json`: status `complete`, the calibration token digest, and per matrix
   `{layer}:{hf_key}` its shape and `selected_damping` per method;

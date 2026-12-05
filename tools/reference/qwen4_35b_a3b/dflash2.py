@@ -33,9 +33,10 @@ Target features come from engine residual dumps (`ninfer_qwen4_35b_a3b_parity --
 Greedy acceptance on a target-greedy token panel: at every frontier f in the decode region the
 anchor is tokens[f] and hop j is accepted when the first j proposals equal tokens[f+1..f+j].
 
-Run from the repository root with the study venv, e.g.
-  python -I -m tools.reference.qwen4_35b_a3b.dflash2 --dump DIR --tokens FILE --sequences 3 \
-      --first 4096 --K 7 --out report.json
+Run from the repository root with a Python that has torch, numpy and safetensors, e.g.
+  python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.reference.qwen4_35b_a3b.dflash2", run_name="__main__")' \
+      --drafter $MODELS/qwen4-35b-a3b-dflash2 --checkpoint $MODELS/qwen4-35b-a3b-bf16 \
+      --dump DIR --tokens FILE --sequences 3 --first 4096 --K 7 --out report.json
 """
 
 import argparse
@@ -48,8 +49,6 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-DRAFTER = Path("/ssdpool2nvme/local_llm/models/qwen4-35b-a3b-dflash2")
-TARGET = Path("/ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16")
 BF = torch.bfloat16
 HIDDEN, STREAMS, LAYERS = 2048, 4, 5
 QH, KVH, HD, WINDOW, GROUP = 16, 2, 128, 2048, 16
@@ -80,22 +79,22 @@ def rope(x, pos):
     return bf(torch.cat((a * co - b * si, b * co + a * si), -1))
 
 
-def load_drafter():
-    with safe_open(str(DRAFTER / "model.safetensors"), framework="pt") as f:
+def load_drafter(drafter_dir):
+    with safe_open(str(drafter_dir / "model.safetensors"), framework="pt") as f:
         return {k: f.get_tensor(k) for k in f.keys()}  # noqa: SIM118 -- safe_open is not a dict
 
 
-def load_target(names):
-    index = json.loads((TARGET / "model.safetensors.index.json").read_text())["weight_map"]
+def load_target(checkpoint_dir, names):
+    index = json.loads((checkpoint_dir / "model.safetensors.index.json").read_text())["weight_map"]
     out = {}
     for name in names:
-        with safe_open(str(TARGET / index[name]), framework="pt") as f:
+        with safe_open(str(checkpoint_dir / index[name]), framework="pt") as f:
             out[name] = f.get_tensor(name)
     return out
 
 
-def check_config():
-    c = json.loads((DRAFTER / "config.json").read_text())
+def check_config(drafter_dir):
+    c = json.loads((drafter_dir / "config.json").read_text())
     d = c["dflash_config"]
     assert c["is_causal"] and c["hidden_size"] == HIDDEN and c["num_hidden_layers"] == LAYERS
     assert (c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]) == (QH, KVH, HD)
@@ -126,10 +125,12 @@ def prepare(x, w, prefix):
 
 
 class Drafter:
-    def __init__(self):
-        check_config()
-        self.w = load_drafter()
-        t = load_target(["model.language_model.embed_tokens.weight", "lm_head.weight"])
+    def __init__(self, drafter_dir, checkpoint_dir):
+        check_config(drafter_dir)
+        self.w = load_drafter(drafter_dir)
+        t = load_target(
+            checkpoint_dir, ["model.language_model.embed_tokens.weight", "lm_head.weight"]
+        )
         self.embed = t["model.language_model.embed_tokens.weight"]
         self.head = t["lm_head.weight"][:DOMAIN].float()
 
@@ -235,6 +236,18 @@ def residual(dump, sequence, layer, T):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument(
+        "--drafter",
+        type=Path,
+        required=True,
+        help="RadixArk/Qwen4-35B-A3B-Dflash2 checkpoint directory",
+    )
+    ap.add_argument(
+        "--checkpoint",
+        type=Path,
+        required=True,
+        help="Qwen/Qwen4-35B-A3B BF16 checkpoint directory",
+    )
     ap.add_argument("--dump", type=Path, required=True, help="engine residual dump directory")
     ap.add_argument("--tokens", type=Path, required=True, help="raw I32 [S,T] target-greedy panel")
     ap.add_argument("--sequences", type=int, required=True, help="sequences in --tokens")
@@ -249,7 +262,7 @@ def main():
     torch.set_grad_enabled(False)
     tokens = np.fromfile(args.tokens, dtype="<i4").reshape(args.sequences, -1)
     T = tokens.shape[1]
-    drafter = Drafter()
+    drafter = Drafter(args.drafter, args.checkpoint)
     hc = None
     if "hc-read" in args.taps:
         names = [
@@ -257,7 +270,7 @@ def main():
             for L in TAPS
             for n in ("hc_norm", "input_mix_weight_down", "input_mix_weight_up")
         ]
-        hc = load_target(names)
+        hc = load_target(args.checkpoint, names)
     report = {"K": args.K, "first": args.first, "stride": args.stride, "variants": {}}
     saved = {}
     for tap in args.taps.split(","):

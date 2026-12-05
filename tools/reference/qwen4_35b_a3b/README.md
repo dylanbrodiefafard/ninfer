@@ -16,7 +16,8 @@ Target-private correctness tools for the `qwen4-35b-a3b` identity in development
 ## The study harness
 
 The teacher logits, residual dumps and calibration route counts come from the layer-streamed study
-harness `fnstudy` in `/home/battlefront/ai/study`, which serves both Qwen4-family checkpoints;
+harness `fnstudy` of the original S1/S2 study, which is not in this repository and is not needed
+to convert or qualify the model (plan Section 1.4 uses `hf_forward.py` directly). It serves both Qwen4-family checkpoints;
 `FN_TARGET=qwen4-35b-a3b` selects this geometry. The harness stays outside the repository because
 it is the quantization-study workspace that S2 extends: it owns the EVAL/CALIB/HOLDOUT panels,
 the variant, GPTQ and calibration machinery, the GGUF and DFlash study code and the Flash-Next
@@ -29,8 +30,7 @@ merges, and every EVAL, CALIB and parity sequence re-encodes to identical ids un
 
 ## Commands
 
-The harness side (`STUDY=/home/battlefront/ai/study`, outputs under
-`/ssdpool2nvme/local_llm/qwen4-study`):
+The harness side, on the original machine only (`STUDY` is the study tree, `OUT` its output root):
 
 ```bash
 export FN_TARGET=qwen4-35b-a3b FN_THREADS=12
@@ -42,8 +42,8 @@ python3.11 $STUDY/scripts/qwen4_teacher.py --panel calib   # teacher/, routes/ca
 The HF reference and the comparisons, from the repository root:
 
 ```bash
-OUT=/ssdpool2nvme/local_llm/qwen4-study
-CKPT=/ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16
+OUT=<reference output directory>
+CKPT=$MODELS/qwen4-35b-a3b-bf16
 for dtype in float32 bfloat16; do
   python3.11 -m tools.reference.qwen4_35b_a3b.hf_forward --checkpoint $CKPT \
     --tokens $OUT/parity/harness/tokens.npy --dtype $dtype --out $OUT/parity/hf-$dtype
