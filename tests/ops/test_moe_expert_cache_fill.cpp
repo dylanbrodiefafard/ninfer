@@ -2,7 +2,8 @@
 // their pending slots, only for the selected layer column, with every other slot byte untouched;
 // commit afterwards publishes the slots (tagged expert-table entries) and clears the fills; an
 // all-zero column copies nothing; and a captured graph replayed with changed fill entries copies
-// the records the entries name at each replay.
+// the records the entries name at each replay. Every case runs at both registered geometries
+// (Flash-Next: 512 experts, F3G32 and NVFP4G16 records; Qwen4: 256 experts, NVFP4G16 records).
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -22,6 +23,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -29,26 +31,30 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kExperts = ops::kMoeExperts;
-constexpr std::int32_t kLayers  = 3;
-constexpr std::int32_t kLayer   = 1;
-constexpr std::uint8_t kCanary  = 0xa5;
+using ops::MoeExpertCodec;
+using ops::MoeGeometry;
 
-std::size_t record_bytes(ops::MoeExpertCodec codec) {
-    return static_cast<std::size_t>(ops::moe_expert_record_bytes(codec));
+constexpr std::int32_t kLayers = 3;
+constexpr std::int32_t kLayer  = 1;
+constexpr std::uint8_t kCanary = 0xa5;
+
+// The F3G32 codec where the geometry has F3 records, else NVFP4G16 (Qwen4 records are NVFP4 only).
+MoeExpertCodec f3_or_nvfp4(const MoeGeometry& geometry) {
+    return geometry.f3_records ? MoeExpertCodec::F3G32 : MoeExpertCodec::Nvfp4G16;
 }
 
 // One pending fill: expert e of kLayer, its codec, and the slot index in the slot buffer.
 struct Pending {
     std::int32_t expert;
-    ops::MoeExpertCodec codec;
+    MoeExpertCodec codec;
 };
 
 // Host records (pinned, device-mapped) and device slots for a list of pending fills. Slot i is
 // separated from slot i+1 by a 256-byte canary gap, and the slot buffer starts and ends with one.
 class Fixture {
 public:
-    explicit Fixture(const std::vector<Pending>& pending, std::uint32_t seed) : pending_(pending) {
+    Fixture(const MoeGeometry& geometry, const std::vector<Pending>& pending, std::uint32_t seed)
+        : geometry_(geometry), experts_(geometry.experts), pending_(pending) {
         std::size_t host_bytes = 0;
         std::size_t slot_bytes = ops::kMoeRecordAlignment;
         for (const Pending& p : pending_) {
@@ -68,11 +74,11 @@ public:
 
         // Every entry names a host address: pending experts their record, the others a decoy
         // address that the Op must never read (the first record's).
-        host_table_.assign(static_cast<std::size_t>(kExperts) * kLayers,
+        host_table_.assign(static_cast<std::size_t>(experts_) * kLayers,
                            reinterpret_cast<std::uint64_t>(host_->data()));
         fill_table_.assign(host_table_.size(), 0);
         for (std::size_t i = 0; i < pending_.size(); ++i) {
-            const std::size_t entry = static_cast<std::size_t>(kLayer) * kExperts +
+            const std::size_t entry = static_cast<std::size_t>(kLayer) * experts_ +
                                       static_cast<std::size_t>(pending_[i].expert);
             host_table_[entry]      = reinterpret_cast<std::uint64_t>(bytes + host_offsets_[i]) |
                                       static_cast<std::uint64_t>(pending_[i].codec);
@@ -82,7 +88,7 @@ public:
         // a fill that read the wrong column would overwrite canary bytes.
         for (std::int32_t layer = 0; layer < kLayers; ++layer) {
             if (layer == kLayer) { continue; }
-            fill_table_[static_cast<std::size_t>(layer) * kExperts + 3] =
+            fill_table_[static_cast<std::size_t>(layer) * experts_ + 3] =
                 reinterpret_cast<std::uint64_t>(slots_.p);
         }
         host_device_ = DeviceBuffer(host_table_.size() * sizeof(std::uint64_t));
@@ -96,24 +102,28 @@ public:
 
     void reset_slots() { slots_.fill(kCanary); }
 
+    [[nodiscard]] std::size_t record_bytes(MoeExpertCodec codec) const {
+        return static_cast<std::size_t>(geometry_.record_bytes(codec));
+    }
+
     void upload_tables() {
         host_device_.copy_from_host(host_table_.data(), host_device_.bytes);
         fill_device_.copy_from_host(fill_table_.data(), fill_device_.bytes);
     }
 
     [[nodiscard]] Tensor host_tensor() const {
-        return Tensor(host_device_.p, DType::I64, {kExperts, kLayers});
+        return Tensor(host_device_.p, DType::I64, {experts_, kLayers});
     }
 
     [[nodiscard]] Tensor fill_tensor() const {
-        return Tensor(fill_device_.p, DType::I64, {kExperts, kLayers});
+        return Tensor(fill_device_.p, DType::I64, {experts_, kLayers});
     }
 
     // Keeps only pending fill `kept` in kLayer's column.
     void keep_only(std::size_t kept) {
         for (std::size_t i = 0; i < pending_.size(); ++i) {
             if (i == kept) { continue; }
-            fill_table_[static_cast<std::size_t>(kLayer) * kExperts +
+            fill_table_[static_cast<std::size_t>(kLayer) * experts_ +
                         static_cast<std::size_t>(pending_[i].expert)] = 0;
         }
         upload_tables();
@@ -121,7 +131,7 @@ public:
 
     // Clears kLayer's fill entries (no pending fill).
     void clear_column() {
-        std::fill_n(fill_table_.begin() + static_cast<std::ptrdiff_t>(kLayer) * kExperts, kExperts,
+        std::fill_n(fill_table_.begin() + static_cast<std::ptrdiff_t>(kLayer) * experts_, experts_,
                     0);
         upload_tables();
     }
@@ -176,7 +186,7 @@ public:
     [[nodiscard]] int check_commit(cudaStream_t stream, const std::string& label) {
         DeviceBuffer expert_device(host_device_.bytes);
         expert_device.copy_from_host(host_table_.data(), expert_device.bytes);
-        Tensor expert(expert_device.p, DType::I64, {kExperts, kLayers});
+        Tensor expert(expert_device.p, DType::I64, {experts_, kLayers});
         Tensor fill = fill_tensor();
         ops::moe_expert_cache_commit(expert, fill, kLayer, stream);
         cuda_synchronize(stream);
@@ -186,7 +196,7 @@ public:
         fill_device_.copy_to_host(fills.data(), fill_device_.bytes);
         int failures = 0;
         for (std::size_t entry = 0; entry < published.size(); ++entry) {
-            const bool column  = entry / kExperts == static_cast<std::size_t>(kLayer);
+            const bool column  = entry / experts_ == static_cast<std::size_t>(kLayer);
             const bool pending = column && fill_table_[entry] != 0;
             const std::uint64_t expected_expert =
                 pending ? fill_table_[entry] | (host_table_[entry] & 1U) : host_table_[entry];
@@ -202,6 +212,8 @@ public:
     }
 
 private:
+    MoeGeometry geometry_;
+    std::int32_t experts_;
     std::vector<Pending> pending_;
     std::vector<std::size_t> host_offsets_;
     std::vector<std::size_t> slot_offsets_;
@@ -213,9 +225,9 @@ private:
     DeviceBuffer fill_device_;
 };
 
-int run_eager(const std::vector<Pending>& pending, std::uint32_t seed, cudaStream_t stream,
-              const std::string& label) {
-    Fixture fixture(pending, seed);
+int run_eager(const MoeGeometry& geometry, const std::vector<Pending>& pending, std::uint32_t seed,
+              cudaStream_t stream, const std::string& label) {
+    Fixture fixture(geometry, pending, seed);
     int failures = 0;
     ops::moe_expert_cache_fill(fixture.host_tensor(), fixture.fill_tensor(), kLayer, stream);
     cuda_synchronize(stream);
@@ -233,11 +245,11 @@ int run_eager(const std::vector<Pending>& pending, std::uint32_t seed, cudaStrea
 }
 
 // A graph captured once copies, at each replay, the records the current fill entries name.
-int run_graph(cudaStream_t stream) {
-    const std::vector<Pending> pending = {{2, ops::MoeExpertCodec::F3G32},
-                                          {130, ops::MoeExpertCodec::Nvfp4G16},
-                                          {511, ops::MoeExpertCodec::F3G32}};
-    Fixture fixture(pending, 77);
+int run_graph(const MoeGeometry& geometry, const std::string& name, cudaStream_t stream) {
+    const std::vector<Pending> pending = {{2, f3_or_nvfp4(geometry)},
+                                          {130, MoeExpertCodec::Nvfp4G16},
+                                          {geometry.experts - 1, f3_or_nvfp4(geometry)}};
+    Fixture fixture(geometry, pending, 77);
     DecodeGraphDefinition definition;
     definition.capture(stream, [&] {
         ops::moe_expert_cache_fill(fixture.host_tensor(), fixture.fill_tensor(), kLayer, stream);
@@ -247,17 +259,17 @@ int run_graph(cudaStream_t stream) {
     int failures = 0;
     graph.launch(stream);
     cuda_synchronize(stream);
-    failures += fixture.check_slots({true, true, true}, "graph replay 0");
+    failures += fixture.check_slots({true, true, true}, name + " graph replay 0");
     fixture.reset_slots();
     fixture.keep_only(1);
     graph.launch(stream);
     cuda_synchronize(stream);
-    failures += fixture.check_slots({false, true, false}, "graph replay 1 (one pending)");
+    failures += fixture.check_slots({false, true, false}, name + " graph replay 1 (one pending)");
     fixture.reset_slots();
     fixture.clear_column();
     graph.launch(stream);
     cuda_synchronize(stream);
-    failures += fixture.check_slots({false, false, false}, "graph replay 2 (empty)");
+    failures += fixture.check_slots({false, false, false}, name + " graph replay 2 (empty)");
     return failures;
 }
 
@@ -268,27 +280,31 @@ int main(int argc, char** argv) {
     try {
         DeviceContext context;
         int failures = 0;
-        if (sanitizer_scope(argc, argv)) {
-            failures +=
-                run_eager({{5, ops::MoeExpertCodec::Nvfp4G16}, {6, ops::MoeExpertCodec::F3G32}}, 3,
-                          context.stream, "sanitizer");
-        } else {
+        for (const auto& [geometry, name] : {std::pair{ops::kFlashNextMoe, std::string("")},
+                                             std::pair{ops::kQwen4Moe, std::string("qwen4 ")}}) {
+            const MoeExpertCodec small = f3_or_nvfp4(geometry);
+            const std::int32_t last    = geometry.experts - 1;
+            if (sanitizer_scope(argc, argv)) {
+                failures += run_eager(geometry, {{5, MoeExpertCodec::Nvfp4G16}, {6, small}}, 3,
+                                      context.stream, name + "sanitizer");
+                continue;
+            }
             // A decode-sized miss set, a layer-wide set of both codecs (most of the column), and
             // the column's first and last entries.
             std::vector<Pending> wide;
-            for (std::int32_t e = 0; e < kExperts; e += 9) {
-                wide.push_back(
-                    {e, e % 4 == 0 ? ops::MoeExpertCodec::Nvfp4G16 : ops::MoeExpertCodec::F3G32});
+            for (std::int32_t e = 0; e < geometry.experts; e += 9) {
+                wide.push_back({e, e % 4 == 0 ? MoeExpertCodec::Nvfp4G16 : small});
             }
-            failures += run_eager({{17, ops::MoeExpertCodec::F3G32},
-                                   {64, ops::MoeExpertCodec::Nvfp4G16},
-                                   {400, ops::MoeExpertCodec::F3G32}},
-                                  1, context.stream, "decode");
-            failures += run_eager(wide, 2, context.stream, "wide");
-            failures += run_eager(
-                {{0, ops::MoeExpertCodec::Nvfp4G16}, {511, ops::MoeExpertCodec::Nvfp4G16}}, 4,
-                context.stream, "ends");
-            failures += run_graph(context.stream);
+            // Expert 25 E / 32: 400 at Flash-Next, 200 at Qwen4.
+            const std::int32_t late = geometry.experts * 25 / 32;
+            failures +=
+                run_eager(geometry, {{17, small}, {64, MoeExpertCodec::Nvfp4G16}, {late, small}}, 1,
+                          context.stream, name + "decode");
+            failures += run_eager(geometry, wide, 2, context.stream, name + "wide");
+            failures += run_eager(geometry,
+                                  {{0, MoeExpertCodec::Nvfp4G16}, {last, MoeExpertCodec::Nvfp4G16}},
+                                  4, context.stream, name + "ends");
+            failures += run_graph(geometry, name, context.stream);
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " moe_expert_cache_fill\n";
         return failures == 0 ? 0 : 1;

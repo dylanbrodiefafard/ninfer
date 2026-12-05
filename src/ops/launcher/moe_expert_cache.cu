@@ -3,20 +3,43 @@
 #include "core/device.h"
 #include "ninfer/ops/moe_expert_cache.h"
 #include "ops/common/warp.cuh"
+#include "ops/launcher/moe_geometry.h"
 
 #include <cstdint>
 
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr int kAdmitThreads    = 1024;
-constexpr int kAdmitWarps      = kAdmitThreads / kWarpSize;
-constexpr int kRoutedMaskWords = kMoeExperts / kWarpSize;
-constexpr int kExpertWarps     = kMoeExperts / kWarpSize;
-constexpr int kCommitThreads   = kMoeExperts;
-static_assert(kMoeExperts % kWarpSize == 0 && kMoeExperts <= kAdmitThreads);
+constexpr int kAdmitThreads = 1024;
+constexpr int kAdmitWarps   = kAdmitThreads / kWarpSize;
 static_assert(kAdmitWarps <= kWarpSize);
 static_assert(kMoeCacheCodecTags == 2);
+
+// Per-geometry constants of the kernels below, as class constants device code can read (it cannot
+// call MoeGeometry's host functions). E experts give E / 32 mask words and E / 32 expert warps;
+// kRecordBytes[c] is the record size of codec c, and kSmallestRecord the smallest record a table
+// of the geometry can name (Flash-Next F3G32, Qwen4 NVFP4G16).
+template <class Geometry>
+struct CacheShape {
+    static constexpr MoeGeometry G    = Geometry::kValue;
+    static constexpr int kExperts     = G.experts;
+    static constexpr int kMaskWords   = G.experts / kWarpSize;
+    static constexpr int kExpertWarps = G.experts / kWarpSize;
+    static constexpr std::uint64_t kNvfp4RecordBytes =
+        static_cast<std::uint64_t>(G.record_bytes(MoeExpertCodec::Nvfp4G16));
+    static constexpr std::uint64_t kF3RecordBytes =
+        static_cast<std::uint64_t>(G.record_bytes(MoeExpertCodec::F3G32));
+    static constexpr std::uint64_t kSmallestRecord =
+        G.f3_records ? kF3RecordBytes : kNvfp4RecordBytes;
+    static_assert(G.experts % kWarpSize == 0 && G.experts <= kAdmitThreads);
+    static_assert(kNvfp4RecordBytes % 16 == 0 && kF3RecordBytes % 16 == 0);
+
+    // Record bytes of the codec tag in bit 0 of a table entry; without F3 records every entry's
+    // tag is Nvfp4G16 (the Ops' precondition).
+    __device__ static std::uint64_t record_bytes(std::uint64_t entry) {
+        return G.f3_records && (entry & 1U) != 0 ? kF3RecordBytes : kNvfp4RecordBytes;
+    }
+};
 
 constexpr std::uint64_t kCodecTagMask = 1;
 
@@ -215,20 +238,22 @@ __global__ void moe_expert_cache_refill_release_mirror_kernel(MoeExpertSlotPoolA
     state[1] = -1;
 }
 
+template <class Geometry>
 struct AdmitShared {
-    // Bit e of the 512-bit set: expert e is routed by this call (after eligibility filtering,
+    using Shape = CacheShape<Geometry>;
+    // Bit e of the E-bit set: expert e is routed by this call (after eligibility filtering,
     // the call's routed set U).
-    unsigned routed[kRoutedMaskWords];
+    unsigned routed[Shape::kMaskWords];
     // Bit e: expert e is a routed mirror record (V of MoeCacheMirrors): protected, and counted
     // when the call counts mirror lookups.
-    unsigned mirror_routed[kRoutedMaskWords];
+    unsigned mirror_routed[Shape::kMaskWords];
     // Misses of each pool in ascending expert id, and their count.
-    int misses[kMoeCacheCodecTags][kMoeExperts];
+    int misses[kMoeCacheCodecTags][Shape::kExperts];
     int miss_count[kMoeCacheCodecTags];
     // Per-warp miss counts, turned into exclusive offsets, while the miss lists are built.
-    int miss_offset[kMoeCacheCodecTags][kExpertWarps];
+    int miss_offset[kMoeCacheCodecTags][Shape::kExpertWarps];
     // Per-warp counts of routed experts of each pool (the Lookups counter).
-    int lookups[kMoeCacheCodecTags][kExpertWarps];
+    int lookups[kMoeCacheCodecTags][Shape::kExpertWarps];
     // Block scan of one CLOCK window: per-warp exclusive offsets and the window total.
     int scan_offset[kAdmitWarps];
     int scan_total;
@@ -302,17 +327,20 @@ __global__ void __launch_bounds__(kResidencyThreads)
     }
 }
 
-__device__ __forceinline__ bool is_routed(const AdmitShared& shared, int expert) {
+template <class Geometry>
+__device__ __forceinline__ bool is_routed(const AdmitShared<Geometry>& shared, int expert) {
     return ((shared.routed[expert / kWarpSize] >> (expert % kWarpSize)) & 1U) != 0;
 }
 
-__device__ __forceinline__ bool is_mirror_routed(const AdmitShared& shared, int expert) {
+template <class Geometry>
+__device__ __forceinline__ bool is_mirror_routed(const AdmitShared<Geometry>& shared, int expert) {
     return ((shared.mirror_routed[expert / kWarpSize] >> (expert % kWarpSize)) & 1U) != 0;
 }
 
 // Exclusive rank of flag among the block's threads in thread order; the window total is left in
 // shared.scan_total. Contains two block barriers; every thread of the block calls it.
-__device__ int block_exclusive_rank(bool flag, AdmitShared& shared, int lane, int warp) {
+template <class Geometry>
+__device__ int block_exclusive_rank(bool flag, AdmitShared<Geometry>& shared, int lane, int warp) {
     const unsigned ballot = __ballot_sync(kFullWarpMask, flag);
     if (lane == 0) { shared.scan_offset[warp] = __popc(ballot); }
     __syncthreads();
@@ -353,11 +381,12 @@ __device__ int block_exclusive_rank(bool flag, AdmitShared& shared, int lane, in
 // __syncthreads_or that also tells every thread whether the window held an unprotected slot). The
 // slot_index entries a window writes are distinct: each evicted owner holds one victim slot of the
 // window, each admitted miss is a distinct non-resident expert, and the two sets are disjoint.
-__device__ void admit_pool(AdmitShared& shared, int tag, const MoeExpertSlotPoolArgs& pool,
-                           std::uint64_t* expert_ptr, const std::uint64_t* host_ptr,
-                           std::uint64_t* fill_ptr, std::int32_t* slot_index,
-                           std::int32_t* clock_hands, int layer, const MoeAdmitPolicyArgs& policy,
-                           const MoeAdmitMirrorArgs& mirrors) {
+template <class Geometry>
+__device__ void admit_pool(AdmitShared<Geometry>& shared, int tag,
+                           const MoeExpertSlotPoolArgs& pool, std::uint64_t* expert_ptr,
+                           const std::uint64_t* host_ptr, std::uint64_t* fill_ptr,
+                           std::int32_t* slot_index, std::int32_t* clock_hands, int layer,
+                           const MoeAdmitPolicyArgs& policy, const MoeAdmitMirrorArgs& mirrors) {
     const int misses = shared.miss_count[tag];
     const int first  = pool.clock_first;
     const int range  = pool.count - first;
@@ -366,7 +395,8 @@ __device__ void admit_pool(AdmitShared& shared, int tag, const MoeExpertSlotPool
     const int lane         = thread % kWarpSize;
     const int warp         = thread / kWarpSize;
     const int window       = range < kAdmitThreads ? range : kAdmitThreads;
-    const int layer_base   = layer * kMoeExperts;
+    constexpr int kExperts = CacheShape<Geometry>::kExperts;
+    const int layer_base   = layer * kExperts;
     const std::int64_t lap = static_cast<std::int64_t>(range);
     // The slot `steps` <= window positions after `slot` within the range: slot - first + steps <
     // 2 M, which needs 64 bits for M near 2^31, and one modulo wraps it.
@@ -391,9 +421,9 @@ __device__ void admit_pool(AdmitShared& shared, int tag, const MoeExpertSlotPool
             // A routed mirror is protected like a routed eligible expert: this layer's local
             // partial may read it. Other mirrors are ordinary candidates.
             unprotected = owner == kMoeCacheEmptySlot ||
-                          (owner >= 0 && (owner / kMoeExperts != layer ||
-                                          (!is_routed(shared, owner % kMoeExperts) &&
-                                           !is_mirror_routed(shared, owner % kMoeExperts))));
+                          (owner >= 0 && (owner / kExperts != layer ||
+                                          (!is_routed(shared, owner % kExperts) &&
+                                           !is_mirror_routed(shared, owner % kExperts))));
             reference   = pool.referenced[position];
         }
         const bool referenced = reference != 0;
@@ -453,15 +483,16 @@ __device__ void admit_pool(AdmitShared& shared, int tag, const MoeExpertSlotPool
     if (thread == 0) { clock_hands[tag] = hand; }
 }
 
-// Grid 1, block 1024. Every thread reads the mirror activity first (one uniform word pair): while
-// it is {0, 0} the call runs with the mirror arguments cleared, exactly as an admit without
-// mirrors. Phase 1 marks the routed set in a shared 512-bit mask (shared atomics, so
-// repeated ids need no ordering). Thread e < 512 increments route_counts[e,layer], when given,
-// from that full set. With an eligibility bitset, threads 0..15 intersect the mask word by word
+// Grid 1, block 1024, at a geometry of E experts (Flash-Next 512, Qwen4 256). Every thread reads
+// the mirror activity first (one uniform word pair): while it is {0, 0} the call runs with the
+// mirror arguments cleared, exactly as an admit without mirrors. Phase 1 marks the routed set in a
+// shared E-bit mask (shared atomics, so repeated ids need no ordering). Thread e < E increments
+// route_counts[e,layer], when given, from that full set. With an eligibility bitset, threads
+// 0..E/32-1 intersect the mask word by word
 // after its route-count readers finish (first keeping, with mirrors, the full set's intersection
 // with the layer's mirror row); every later phase, CLOCK protection included, reads only those
 // filtered masks.
-// Phase 2: thread e < 512 classifies a routed expert as a hit
+// Phase 2: thread e < E classifies a routed expert as a hit
 // (increments the reference counter of its slot, slot_index[e], up to the limit; distinct hits
 // own distinct slots) or a miss of its pool; warp ballots and per-warp offsets give the
 // ascending miss lists, and thread c < 2 sums pool c's per-warp
@@ -477,6 +508,7 @@ __device__ void admit_pool(AdmitShared& shared, int tag, const MoeExpertSlotPool
 // slots are protected, and each evicted mirror decrements the mirror slot count atomically (one
 // window may evict several). Barriers separate the phases; all global state lives in the
 // arguments.
+template <class Geometry>
 __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
     const std::int32_t* __restrict__ ids, int id_count, std::uint64_t* __restrict__ expert_ptr,
     const std::uint64_t* __restrict__ host_ptr, std::uint64_t* __restrict__ fill_ptr,
@@ -484,7 +516,11 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
     std::int32_t* clock_hands, int layer, MoeAdmitPolicyArgs policy, std::uint64_t* counters,
     const std::uint32_t* __restrict__ eligible, std::uint64_t* route_counts,
     MoeAdmitMirrorArgs mirror_args) {
-    __shared__ AdmitShared shared;
+    using Shape                    = CacheShape<Geometry>;
+    constexpr int kExperts         = Shape::kExperts;
+    constexpr int kRoutedMaskWords = Shape::kMaskWords;
+    constexpr int kExpertWarps     = Shape::kExpertWarps;
+    __shared__ AdmitShared<Geometry> shared;
     const int thread = static_cast<int>(threadIdx.x);
     const int lane   = thread % kWarpSize;
     const int warp   = thread / kWarpSize;
@@ -505,9 +541,9 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
         atomicOr(&shared.routed[expert / kWarpSize], 1U << (expert % kWarpSize));
     }
     __syncthreads();
-    if (route_counts != nullptr && thread < kMoeExperts && is_routed(shared, thread)) {
+    if (route_counts != nullptr && thread < kExperts && is_routed(shared, thread)) {
         // Thread e owns this layer's entry; calls sharing route_counts are stream ordered.
-        ++route_counts[layer * kMoeExperts + thread];
+        ++route_counts[layer * kExperts + thread];
     }
     if (eligible != nullptr) {
         // All full-set readers must finish before these threads overwrite the shared mask.
@@ -526,8 +562,8 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
 
     bool miss[kMoeCacheCodecTags]   = {false, false};
     bool lookup[kMoeCacheCodecTags] = {false, false};
-    if (thread < kMoeExperts && is_routed(shared, thread)) {
-        const int entry             = layer * kMoeExperts + thread;
+    if (thread < kExperts && is_routed(shared, thread)) {
+        const int entry             = layer * kExperts + thread;
         const std::uint64_t address = expert_ptr[entry];
         const std::uint64_t host    = host_ptr[entry];
         const int tag               = static_cast<int>(host & kCodecTagMask);
@@ -543,9 +579,9 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
         }
     }
     const bool mirror_lookup =
-        mirrors.counted && thread < kMoeExperts && is_mirror_routed(shared, thread);
-    const bool mirror_hit = mirror_lookup && expert_ptr[layer * kMoeExperts + thread] !=
-                                                 host_ptr[layer * kMoeExperts + thread];
+        mirrors.counted && thread < kExperts && is_mirror_routed(shared, thread);
+    const bool mirror_hit = mirror_lookup && expert_ptr[layer * kExperts + thread] !=
+                                                 host_ptr[layer * kExperts + thread];
     unsigned ballot[kMoeCacheCodecTags];
 #pragma unroll
     for (int tag = 0; tag < kMoeCacheCodecTags; ++tag) {
@@ -594,7 +630,7 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
         // when the lookups since the last halving reach the period (routed ones, plus mirror ones
         // only when they pace it). Thread e owns entry e of the layer here.
         if (lookup[0] || lookup[1] || mirror_lookup) {
-            std::int32_t& count = policy.counts[layer * kMoeExperts + thread];
+            std::int32_t& count = policy.counts[layer * kExperts + thread];
             if (count < 0x7fffffff) { ++count; }
         }
         if (thread == 0) {
@@ -606,7 +642,7 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
         }
         __syncthreads();
         if (shared.halve != 0) {
-            const int entries = policy.layers * kMoeExperts;
+            const int entries = policy.layers * kExperts;
             for (int entry = thread; entry < entries; entry += kAdmitThreads) {
                 policy.counts[entry] >>= 1;
             }
@@ -627,12 +663,13 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
                policy, mirrors);
 }
 
-// Grid 1, block 512: thread e publishes entry e of the layer's fill table, keeping the codec tag
+// Grid 1, block E: thread e publishes entry e of the layer's fill table, keeping the codec tag
 // of the host address the entry holds until then.
-__global__ void __launch_bounds__(kCommitThreads)
+template <class Geometry>
+__global__ void __launch_bounds__(Geometry::kValue.experts)
     moe_expert_cache_commit_kernel(std::uint64_t* __restrict__ expert_ptr,
                                    std::uint64_t* __restrict__ fill_ptr, int layer) {
-    const int entry          = layer * kMoeExperts + static_cast<int>(threadIdx.x);
+    const int entry          = layer * Geometry::kValue.experts + static_cast<int>(threadIdx.x);
     const std::uint64_t slot = fill_ptr[entry];
     if (slot != 0) {
         expert_ptr[entry] = slot | (expert_ptr[entry] & kCodecTagMask);
@@ -640,30 +677,34 @@ __global__ void __launch_bounds__(kCommitThreads)
     }
 }
 
-constexpr int kFillThreads          = 256;
-constexpr int kFillUnroll           = 4;
-constexpr int kFillEntriesPerThread = kMoeExperts / kFillThreads;
-static_assert(kMoeExperts % kFillThreads == 0 && kFillThreads / kWarpSize <= kWarpSize);
-static_assert(kMoeNvfp4RecordBytes % 16 == 0 && kMoeF3RecordBytes % 16 == 0);
+constexpr int kFillThreads = 256;
+constexpr int kFillUnroll  = 4;
+static_assert(kFillThreads / kWarpSize <= kWarpSize);
 
 // The tables hold record and slot addresses as integers by contract.
 __device__ __forceinline__ uint4* table_word(std::uint64_t bits) {
     return reinterpret_cast<uint4*>(bits); // NOLINT(performance-no-int-to-ptr)
 }
 
-// Grid `blocks` CTAs (one per SM, or a few for a staging fill), block 256. Thread t owns fill
-// entries 2t and 2t+1 of the layer's column; a warp scan and a scan of the eight warp totals give
-// word_prefix[e], the first 16-byte word of pending record e in the concatenation of pending
-// records (ascending e), with word_prefix[512] the total. After the barrier, global word index
+// Grid `blocks` CTAs (one per SM, or a few for a staging fill), block 256. With P = E / 256 fill
+// entries per thread (Flash-Next 2, Qwen4 1), thread t owns entries P t .. P t + P - 1 of the
+// layer's column; a warp scan and a scan of the eight warp totals give word_prefix[e], the first
+// 16-byte word of pending record e in the concatenation of pending records (ascending e), with
+// word_prefix[E] the total. After the barrier, global word index
 // w = (blockIdx * 256 + thread) + k * gridDim * 256 strides over the total, kFillUnroll words per
 // iteration with their loads issued before any store. The tables are only read, so CTAs never
 // synchronize with each other.
+template <class Geometry>
 __global__ void __launch_bounds__(kFillThreads)
     moe_expert_cache_fill_kernel(const std::uint64_t* __restrict__ source_ptr,
                                  const std::uint64_t* __restrict__ fill_ptr, int layer) {
-    __shared__ std::uint64_t word_prefix[kMoeExperts + 1];
-    __shared__ std::uint64_t source[kMoeExperts];
-    __shared__ std::uint64_t target[kMoeExperts];
+    using Shape                         = CacheShape<Geometry>;
+    constexpr int kExperts              = Shape::kExperts;
+    constexpr int kFillEntriesPerThread = kExperts / kFillThreads;
+    static_assert(kExperts % kFillThreads == 0);
+    __shared__ std::uint64_t word_prefix[kExperts + 1];
+    __shared__ std::uint64_t source[kExperts];
+    __shared__ std::uint64_t target[kExperts];
     __shared__ std::uint64_t warp_total[kFillThreads / kWarpSize];
     const int thread = static_cast<int>(threadIdx.x);
     const int lane   = thread % kWarpSize;
@@ -674,14 +715,13 @@ __global__ void __launch_bounds__(kFillThreads)
 #pragma unroll
     for (int i = 0; i < kFillEntriesPerThread; ++i) {
         const int expert                   = kFillEntriesPerThread * thread + i;
-        const int entry                    = layer * kMoeExperts + expert;
+        const int entry                    = layer * kExperts + expert;
         const std::uint64_t slot           = fill_ptr[entry];
         const std::uint64_t record_address = source_ptr[entry];
-        const std::uint64_t record =
-            (record_address & kCodecTagMask) == 0 ? kMoeNvfp4RecordBytes : kMoeF3RecordBytes;
-        words[i]       = slot != 0 ? record / 16 : 0;
-        source[expert] = record_address & ~kCodecTagMask;
-        target[expert] = slot;
+        const std::uint64_t record         = Shape::record_bytes(record_address);
+        words[i]                           = slot != 0 ? record / 16 : 0;
+        source[expert]                     = record_address & ~kCodecTagMask;
+        target[expert]                     = slot;
         mine += words[i];
     }
     std::uint64_t inclusive = mine;
@@ -699,10 +739,10 @@ __global__ void __launch_bounds__(kFillThreads)
         word_prefix[kFillEntriesPerThread * thread + i] = before;
         before += words[i];
     }
-    if (thread == kFillThreads - 1) { word_prefix[kMoeExperts] = before; }
+    if (thread == kFillThreads - 1) { word_prefix[kExperts] = before; }
     __syncthreads();
 
-    const std::uint64_t total  = word_prefix[kMoeExperts];
+    const std::uint64_t total  = word_prefix[kExperts];
     const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * kFillThreads;
     for (std::uint64_t first = static_cast<std::uint64_t>(blockIdx.x) * kFillThreads + thread;
          first < total; first += stride * kFillUnroll) {
@@ -716,7 +756,7 @@ __global__ void __launch_bounds__(kFillThreads)
                 // The record holding `word`: the last e with word_prefix[e] <= word. Records with
                 // no pending fill have equal prefixes, so the search lands on a pending record.
                 int low  = 0;
-                int high = kMoeExperts;
+                int high = kExperts;
                 while (high - low > 1) {
                     const int mid = (low + high) / 2;
                     if (word_prefix[mid] <= word) {
@@ -738,28 +778,25 @@ __global__ void __launch_bounds__(kFillThreads)
     }
 }
 
-constexpr int kWindowThreads = kMoeExperts;
-constexpr int kWindowWarps   = kWindowThreads / kWarpSize;
-static_assert(kWindowWarps <= kWarpSize);
-
-// Grid 1, block 512: thread e takes n_e (0 for a resident expert); a warp scan of the 64-bit
-// sizes and a scan of the 16 warp totals in shared memory give the exclusive prefix p_e. One
+// Grid 1, block E: thread e takes n_e (0 for a resident expert); a warp scan of the 64-bit
+// sizes and a scan of the E / 32 warp totals in shared memory give the exclusive prefix p_e. One
 // barrier separates the warp totals' writes from their reads.
-__global__ void __launch_bounds__(kWindowThreads)
+template <class Geometry>
+__global__ void __launch_bounds__(Geometry::kValue.experts)
     moe_expert_cache_window_kernel(const std::uint64_t* __restrict__ expert_ptr,
                                    const std::uint64_t* __restrict__ host_ptr,
                                    std::uint64_t window_base, std::uint64_t window_bytes,
                                    std::uint64_t* __restrict__ window_ptr) {
-    __shared__ std::uint64_t warp_total[kWindowWarps];
+    using Shape = CacheShape<Geometry>;
+    __shared__ std::uint64_t warp_total[Shape::kExpertWarps];
     const int expert = static_cast<int>(threadIdx.x);
     const int lane   = expert % kWarpSize;
     const int warp   = expert / kWarpSize;
 
-    const std::uint64_t host = host_ptr[expert];
-    const bool streamed      = expert_ptr[expert] == host;
-    const std::uint64_t bytes =
-        !streamed ? 0 : ((host & kCodecTagMask) == 0 ? kMoeNvfp4RecordBytes : kMoeF3RecordBytes);
-    std::uint64_t inclusive = bytes;
+    const std::uint64_t host  = host_ptr[expert];
+    const bool streamed       = expert_ptr[expert] == host;
+    const std::uint64_t bytes = !streamed ? 0 : Shape::record_bytes(host);
+    std::uint64_t inclusive   = bytes;
 #pragma unroll
     for (int offset = 1; offset < kWarpSize; offset *= 2) {
         const std::uint64_t below = __shfl_up_sync(kFullWarpMask, inclusive, offset);
@@ -773,8 +810,8 @@ __global__ void __launch_bounds__(kWindowThreads)
         streamed && prefix + bytes <= window_bytes ? window_base + prefix : std::uint64_t{0};
 }
 
-constexpr int kStageThreads = kMoeExperts;
-// W_j = kStageWeightScale / (4 + j): 1 / (4 + j) scaled by lcm(4..13), exact for j in [0,10).
+// W_j = kStageWeightScale / (4 + j): 1 / (4 + j) scaled by lcm(4..13), exact for j in [0,10), so
+// for every rank j < k of both geometries (k = 10 and 8).
 constexpr unsigned kStageWeightScale = 360360;
 // The largest score: kMoeStageMaxTokens tokens each giving one expert all ten weights.
 static_assert(static_cast<unsigned long long>(kMoeStageMaxTokens) *
@@ -786,7 +823,7 @@ static_assert(static_cast<unsigned long long>(kMoeStageMaxTokens) *
               "stage scores must fit U32");
 constexpr std::uint64_t kNotPlaced = ~std::uint64_t{0};
 
-// Grid 1, block 512; thread e owns expert e. Phases, separated by block barriers:
+// Grid 1, block E; thread e owns expert e. Phases, separated by block barriers:
 //   1. score[e] = 0;
 //   2. the block strides over the k T (token, rank) pairs, adding W_j to score[id] with shared
 //      U32 atomics (integer, so the sums are exact in any order);
@@ -794,22 +831,31 @@ constexpr std::uint64_t kNotPlaced = ~std::uint64_t{0};
 //      eligible) keeps its score as its key, any other expert
 //      writes key 0 (a candidate's score is positive). It sets offset[e] = kNotPlaced and, as a
 //      candidate, counts the keys ahead of it (larger, or equal at a lower expert): its rank r,
-//      where it writes order[r] = e and bytes[r] = n_e. Every thread reads all 512 keys in the same
+//      where it writes order[r] = e and bytes[r] = n_e. Every thread reads all E keys in the same
 //      order, so each read is a shared-memory broadcast;
-//   4. thread 0 walks order[0..count) while the remaining budget can hold an F3 record (the
-//      smallest), placing each record that fits at the running offset: offset[e] = used;
+//   4. thread 0 walks order[0..count) while the remaining budget can hold the geometry's smallest
+//      record, placing each record that fits at the running offset: offset[e] = used;
 //   5. thread e writes stage_ptr[e] and source[e].
 // key aliases score: thread e reads score[e] and writes key[e] = score[e] or 0 at the same index,
 // and the other threads read keys only after the next barrier.
-__global__ void __launch_bounds__(kStageThreads) moe_expert_cache_stage_kernel(
-    const std::int32_t* __restrict__ predicted, int tokens, int candidates,
-    const std::uint64_t* __restrict__ expert_ptr, const std::uint64_t* __restrict__ host_ptr,
-    std::uint64_t staging_base, std::uint64_t budget_bytes, std::uint64_t* __restrict__ stage_ptr,
-    std::uint64_t* __restrict__ source, const std::uint32_t* __restrict__ eligible) {
-    __shared__ unsigned key[kMoeExperts];
-    __shared__ int order[kMoeExperts];
-    __shared__ unsigned bytes[kMoeExperts];
-    __shared__ std::uint64_t offset[kMoeExperts];
+template <class Geometry>
+__global__ void __launch_bounds__(Geometry::kValue.experts)
+    moe_expert_cache_stage_kernel(const std::int32_t* __restrict__ predicted, int tokens,
+                                  int candidates, const std::uint64_t* __restrict__ expert_ptr,
+                                  const std::uint64_t* __restrict__ host_ptr,
+                                  std::uint64_t staging_base, std::uint64_t budget_bytes,
+                                  std::uint64_t* __restrict__ stage_ptr,
+                                  std::uint64_t* __restrict__ source,
+                                  const std::uint32_t* __restrict__ eligible) {
+    using Shape                 = CacheShape<Geometry>;
+    constexpr int kExperts      = Shape::kExperts;
+    constexpr int kStageThreads = kExperts;
+    constexpr int kTopK         = Shape::G.top_k;
+    static_assert(kTopK <= 10, "the stage weights are exact for ranks below 10");
+    __shared__ unsigned key[kExperts];
+    __shared__ int order[kExperts];
+    __shared__ unsigned bytes[kExperts];
+    __shared__ std::uint64_t offset[kExperts];
     const int expert = static_cast<int>(threadIdx.x);
 
     key[expert] = 0;
@@ -818,8 +864,8 @@ __global__ void __launch_bounds__(kStageThreads) moe_expert_cache_stage_kernel(
     for (int pair = expert; pair < pairs; pair += kStageThreads) {
         const int token = pair / candidates;
         const int rank  = pair - token * candidates;
-        const int id    = predicted[token * kMoeTopK + rank];
-        if (id >= 0 && id < kMoeExperts) {
+        const int id    = predicted[token * kTopK + rank];
+        if (id >= 0 && id < kExperts) {
             atomicAdd(&key[id], kStageWeightScale / static_cast<unsigned>(4 + rank));
         }
     }
@@ -836,18 +882,18 @@ __global__ void __launch_bounds__(kStageThreads) moe_expert_cache_stage_kernel(
     const int count      = __syncthreads_count(score != 0U ? 1 : 0);
     if (score != 0U) {
         int rank = 0;
-        for (int other = 0; other < kMoeExperts; ++other) {
+        for (int other = 0; other < kExperts; ++other) {
             const unsigned theirs = key[other];
             rank += theirs > score || (theirs == score && other < expert) ? 1 : 0;
         }
         order[rank] = expert;
-        bytes[rank] = (host & kCodecTagMask) == 0 ? kMoeNvfp4RecordBytes : kMoeF3RecordBytes;
+        bytes[rank] = static_cast<unsigned>(Shape::record_bytes(host));
     }
     __syncthreads();
 
     if (expert == 0) {
         std::uint64_t used = 0;
-        for (int rank = 0; rank < count && budget_bytes - used >= kMoeF3RecordBytes; ++rank) {
+        for (int rank = 0; rank < count && budget_bytes - used >= Shape::kSmallestRecord; ++rank) {
             if (used + bytes[rank] <= budget_bytes) {
                 offset[order[rank]] = used;
                 used += bytes[rank];
@@ -862,10 +908,9 @@ __global__ void __launch_bounds__(kStageThreads) moe_expert_cache_stage_kernel(
     source[expert]             = stage != 0 ? stage | (host & kCodecTagMask) : host;
 }
 
-constexpr int kDeferThreads = kMoeExperts;
-
-// Grid 1, block 512: thread e writes entry e. No shared memory or barriers.
-__global__ void __launch_bounds__(kDeferThreads)
+// Grid 1, block E: thread e writes entry e. No shared memory or barriers.
+template <class Geometry>
+__global__ void __launch_bounds__(Geometry::kValue.experts)
     moe_expert_cache_defer_kernel(const std::uint64_t* __restrict__ fill_ptr,
                                   const std::uint64_t* __restrict__ stage_ptr,
                                   std::uint64_t* __restrict__ deferred) {
@@ -907,43 +952,55 @@ __global__ void __launch_bounds__(kLendThreads)
 
 } // namespace
 
-void moe_expert_cache_window_launch(const std::uint64_t* expert_ptr, const std::uint64_t* host_ptr,
-                                    std::uint64_t window_base, std::uint64_t window_bytes,
-                                    std::uint64_t* window_ptr, cudaStream_t stream) {
-    moe_expert_cache_window_kernel<<<1, kWindowThreads, 0, stream>>>(
-        expert_ptr, host_ptr, window_base, window_bytes, window_ptr);
+void moe_expert_cache_window_launch(const MoeGeometry& geometry, const std::uint64_t* expert_ptr,
+                                    const std::uint64_t* host_ptr, std::uint64_t window_base,
+                                    std::uint64_t window_bytes, std::uint64_t* window_ptr,
+                                    cudaStream_t stream) {
+    dispatch_moe_geometry(geometry, "moe_expert_cache_window", [&]<class Geometry>() {
+        moe_expert_cache_window_kernel<Geometry><<<1, Geometry::kValue.experts, 0, stream>>>(
+            expert_ptr, host_ptr, window_base, window_bytes, window_ptr);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
-void moe_expert_cache_stage_launch(const std::int32_t* predicted, std::int32_t tokens,
-                                   std::int32_t candidates, const std::uint64_t* expert_ptr,
-                                   const std::uint64_t* host_ptr, std::uint64_t staging_base,
-                                   std::uint64_t budget_bytes, std::uint64_t* stage_ptr,
-                                   std::uint64_t* source, const std::uint32_t* eligible,
+void moe_expert_cache_stage_launch(const MoeGeometry& geometry, const std::int32_t* predicted,
+                                   std::int32_t tokens, std::int32_t candidates,
+                                   const std::uint64_t* expert_ptr, const std::uint64_t* host_ptr,
+                                   std::uint64_t staging_base, std::uint64_t budget_bytes,
+                                   std::uint64_t* stage_ptr, std::uint64_t* source,
+                                   const std::uint32_t* eligible, cudaStream_t stream) {
+    dispatch_moe_geometry(geometry, "moe_expert_cache_stage", [&]<class Geometry>() {
+        moe_expert_cache_stage_kernel<Geometry><<<1, Geometry::kValue.experts, 0, stream>>>(
+            predicted, tokens, candidates, expert_ptr, host_ptr, staging_base, budget_bytes,
+            stage_ptr, source, eligible);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_expert_cache_fill_launch(const MoeGeometry& geometry, const std::uint64_t* source_ptr,
+                                  const std::uint64_t* fill_ptr, std::int32_t layer,
+                                  std::int32_t blocks, cudaStream_t stream) {
+    dispatch_moe_geometry(geometry, "moe_expert_cache_fill", [&]<class Geometry>() {
+        moe_expert_cache_fill_kernel<Geometry>
+            <<<blocks, kFillThreads, 0, stream>>>(source_ptr, fill_ptr, layer);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_expert_cache_admit_launch(const MoeGeometry& geometry, const std::int32_t* ids,
+                                   std::int32_t id_count, std::uint64_t* expert_ptr,
+                                   const std::uint64_t* host_ptr, std::uint64_t* fill_ptr,
+                                   std::int32_t* slot_index, MoeExpertSlotPoolArgs pool0,
+                                   MoeExpertSlotPoolArgs pool1, std::int32_t* clock_hands,
+                                   std::int32_t layer, MoeAdmitPolicyArgs policy,
+                                   std::uint64_t* counters, const std::uint32_t* eligible,
+                                   std::uint64_t* route_counts, MoeAdmitMirrorArgs mirrors,
                                    cudaStream_t stream) {
-    moe_expert_cache_stage_kernel<<<1, kStageThreads, 0, stream>>>(
-        predicted, tokens, candidates, expert_ptr, host_ptr, staging_base, budget_bytes, stage_ptr,
-        source, eligible);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void moe_expert_cache_fill_launch(const std::uint64_t* source_ptr, const std::uint64_t* fill_ptr,
-                                  std::int32_t layer, std::int32_t blocks, cudaStream_t stream) {
-    moe_expert_cache_fill_kernel<<<blocks, kFillThreads, 0, stream>>>(source_ptr, fill_ptr, layer);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void moe_expert_cache_admit_launch(const std::int32_t* ids, std::int32_t id_count,
-                                   std::uint64_t* expert_ptr, const std::uint64_t* host_ptr,
-                                   std::uint64_t* fill_ptr, std::int32_t* slot_index,
-                                   MoeExpertSlotPoolArgs pool0, MoeExpertSlotPoolArgs pool1,
-                                   std::int32_t* clock_hands, std::int32_t layer,
-                                   MoeAdmitPolicyArgs policy, std::uint64_t* counters,
-                                   const std::uint32_t* eligible, std::uint64_t* route_counts,
-                                   MoeAdmitMirrorArgs mirrors, cudaStream_t stream) {
-    moe_expert_cache_admit_kernel<<<1, kAdmitThreads, 0, stream>>>(
-        ids, id_count, expert_ptr, host_ptr, fill_ptr, slot_index, pool0, pool1, clock_hands, layer,
-        policy, counters, eligible, route_counts, mirrors);
+    dispatch_moe_geometry(geometry, "moe_expert_cache_admit", [&]<class Geometry>() {
+        moe_expert_cache_admit_kernel<Geometry><<<1, kAdmitThreads, 0, stream>>>(
+            ids, id_count, expert_ptr, host_ptr, fill_ptr, slot_index, pool0, pool1, clock_hands,
+            layer, policy, counters, eligible, route_counts, mirrors);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -988,15 +1045,23 @@ void moe_expert_cache_lend_launch(MoeExpertSlotPoolArgs pool, std::uint64_t* exp
     CUDA_CHECK(cudaGetLastError());
 }
 
-void moe_expert_cache_defer_launch(const std::uint64_t* fill_ptr, const std::uint64_t* stage_ptr,
-                                   std::uint64_t* deferred, cudaStream_t stream) {
-    moe_expert_cache_defer_kernel<<<1, kDeferThreads, 0, stream>>>(fill_ptr, stage_ptr, deferred);
+void moe_expert_cache_defer_launch(const MoeGeometry& geometry, const std::uint64_t* fill_ptr,
+                                   const std::uint64_t* stage_ptr, std::uint64_t* deferred,
+                                   cudaStream_t stream) {
+    dispatch_moe_geometry(geometry, "moe_expert_cache_defer", [&]<class Geometry>() {
+        moe_expert_cache_defer_kernel<Geometry>
+            <<<1, Geometry::kValue.experts, 0, stream>>>(fill_ptr, stage_ptr, deferred);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
-void moe_expert_cache_commit_launch(std::uint64_t* expert_ptr, std::uint64_t* fill_ptr,
-                                    std::int32_t layer, cudaStream_t stream) {
-    moe_expert_cache_commit_kernel<<<1, kCommitThreads, 0, stream>>>(expert_ptr, fill_ptr, layer);
+void moe_expert_cache_commit_launch(const MoeGeometry& geometry, std::uint64_t* expert_ptr,
+                                    std::uint64_t* fill_ptr, std::int32_t layer,
+                                    cudaStream_t stream) {
+    dispatch_moe_geometry(geometry, "moe_expert_cache_commit", [&]<class Geometry>() {
+        moe_expert_cache_commit_kernel<Geometry>
+            <<<1, Geometry::kValue.experts, 0, stream>>>(expert_ptr, fill_ptr, layer);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 

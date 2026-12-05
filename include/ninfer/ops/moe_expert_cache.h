@@ -14,6 +14,17 @@
 
 namespace ninfer::ops {
 
+// Geometry. Every Op of this family runs at a registered MoeGeometry
+// (ninfer/ops/moe_expert_record.h) with E routed experts per layer and k per token: Flash-Next E =
+// 512, k = 10; Qwen4 E = 256, k = 8. The Op selects it from the row count E of its expert tables
+// (expert_ptr, host_ptr, fill_ptr, source_ptr; a column Op from its I64 [E] columns) and rejects
+// any other E. Owner codes are l * E + e, bitsets are I32 [E/32] per layer (Flash-Next 16, Qwen4 8
+// words), and a record of codec c has record_bytes(c) = geometry.record_bytes(c) bytes (Qwen4
+// records are NVFP4G16 only). The expert-helper machinery exists only at Flash-Next:
+// moe_expert_cache_refill_select, moe_expert_cache_refill_publish,
+// moe_expert_cache_refill_release_mirror, moe_expert_residency_commit and every MoeCacheMirrors /
+// MoeMirrorState argument require E = 512.
+
 // One slot pool per record codec, indexed by MoeExpertCodec (bit 0 of a record address).
 inline constexpr std::int32_t kMoeCacheCodecTags = 2;
 inline constexpr std::int32_t kMoeCacheEmptySlot = -1;
@@ -25,8 +36,9 @@ inline constexpr std::int32_t kMoeCacheBorrowedSlot = -2;
 inline constexpr std::int32_t kMoeCacheNoSlot = -1;
 // Largest reference_limit (the reference counters are U8).
 inline constexpr std::int32_t kMoeCacheMaxReferenceLimit = 255;
-// Largest MoeExpertFrequency::halving_lookups: lookups plus one call's routed set fits I32.
-inline constexpr std::int32_t kMoeCacheMaxHalvingLookups = 0x7fffffff - kMoeExperts;
+// Largest MoeExpertFrequency::halving_lookups: lookups plus one call's routed set (at most E <=
+// 512) fits I32.
+inline constexpr std::int32_t kMoeCacheMaxHalvingLookups = 0x7fffffff - kFlashNextMoe.experts;
 static_assert(static_cast<int>(MoeExpertCodec::Nvfp4G16) == 0 &&
               static_cast<int>(MoeExpertCodec::F3G32) == 1);
 
@@ -43,7 +55,7 @@ inline constexpr std::int32_t kMoeCacheCounterKinds = 2;
  *   flex slots s in [F, N): X = flex_address.ne[0] slots at address(s) = flex_address[s - F]
  *              (I64 [X] holding U64 device addresses), memory that another owner lends to the
  *              cache while it holds nothing of its own, such as paged-KV pages without live KV;
- *   owner      I32 [N]: the owner code l * 512 + e of the record (expert e of layer l) held in
+ *   owner      I32 [N]: the owner code l * E + e of the record (expert e of layer l) held in
  *              slot s, -1 (kMoeCacheEmptySlot) when the slot is empty, or -2
  *              (kMoeCacheBorrowedSlot) while moe_expert_cache_borrow lends it out, while a refill
  *              reserves it, or for as long as the cache's owner pins a record there (below);
@@ -67,7 +79,7 @@ inline constexpr std::int32_t kMoeCacheCounterKinds = 2;
  * host; a violation is undefined behavior). flex_address is read only, and only by admit for a
  * slot it assigns; its contents, X and the slot order stay fixed while the views are in use (a
  * captured graph bakes them in), and lending a flex slot changes its owner state, never its
- * address. moe_expert_cache_fill writes moe_expert_record_bytes(c) bytes into a slot of pool c,
+ * address. moe_expert_cache_fill writes record_bytes(c) bytes into a slot of pool c,
  * so a production pool uses at least that stride (exactly it in the target). A pool without slots
  * (N = 0) has null owner and referenced data, its record_bytes is ignored, and its records are
  * never admitted. N < 2^31. Non-owning views; this Op family never reads or writes the slot bytes
@@ -93,7 +105,7 @@ enum class MoeCacheSlotRegion : std::uint8_t {
 /**
  * Per-expert lookup frequencies for the admission filter, over L layers:
  *
- *   counts   I32 [512,L]: counts[e,l] is the number of admit calls of layer l whose routed set
+ *   counts   I32 [E,L]: counts[e,l] is the number of admit calls of layer l whose routed set
  *            held e since the counters were zeroed, halved (floor) at every halving;
  *   lookups  I32 [1]: lookups (routed-set elements, every layer) since the last halving.
  *
@@ -110,8 +122,8 @@ struct MoeExpertFrequency {
 
 /**
  * The complete device state of the expert cache, global across layers: pools[c] holds records
- * of codec c; slot_index I32 [512,L] (contiguous, column l = layer l) is the inverse of the
- * owners: slot_index[e,l] = s when slot s of pool tag(host_ptr[e,l]) has owner l * 512 + e, and
+ * of codec c; slot_index I32 [E,L] (contiguous, column l = layer l) is the inverse of the
+ * owners: slot_index[e,l] = s when slot s of pool tag(host_ptr[e,l]) has owner l * E + e, and
  * kMoeCacheNoSlot (-1) when no slot does; clock_hands I32 [2] is the next CLOCK position of each
  * pool, an absolute slot index in its CLOCK range [clock_first, N) when that range is nonempty
  * (admit neither reads nor writes the hand of a pool with an empty range); reference_limit in
@@ -152,7 +164,7 @@ inline constexpr std::int32_t kMoeMirrorActivityEntries = 3;
  * eviction, KV reclaims (moe_expert_cache_borrow), refill replacement and
  * moe_expert_residency_commit remove it.
  *
- *   domain   I32 [16,L] holding U32 bitsets: bit e % 32 of word e / 32 of row l set when record
+ *   domain   I32 [E/32,L] holding U32 bitsets: bit e % 32 of word e / 32 of row l set when record
  *            (l, e) is a mirror record. Contiguous; only the caller and
  *            moe_expert_residency_commit write it, between Op calls in stream order. No admit's
  *            eligible bitset of any layer intersects it (precondition), so every routed record
@@ -248,16 +260,16 @@ enum class MoeCacheAdmission : std::uint8_t {
  *
  * Math / indexing:
  *   Tables over L layers (I64 holding U64 bit patterns; column l is layer l):
- *     expert_ptr [512,L]  the record address moe_experts reads expert e of layer l from: the
+ *     expert_ptr [E,L]  the record address moe_experts reads expert e of layer l from: the
  *                         mapped host record host_ptr[e,l], or address(s) | c of the slot s of
  *                         pool c that holds it, with c = tag(host_ptr[e,l]) = host_ptr[e,l] & 1;
- *     host_ptr   [512,L]  the device-mapped host record of every expert, codec in bit 0; read
+ *     host_ptr   [E,L]  the device-mapped host record of every expert, codec in bit 0; read
  *                         only;
- *     fill_ptr   [512,L]  the untagged slot address moe_expert_cache_fill copies the record to,
+ *     fill_ptr   [E,L]  the untagged slot address moe_expert_cache_fill copies the record to,
  *                         or 0 for no fill.
- *   With R the set of ids in ids [10,T], U = R intersected with the eligible experts when
+ *   With R the set of ids in ids [k,T], U = R intersected with the eligible experts when
  *   eligible is given (otherwise U = R), and l = layer, a slot of a pool is "protected" when its
- *   owner is -2 (lent, reserved or pinned) or l * 512 + u for some u in U (slots taken below
+ *   owner is -2 (lent, reserved or pinned) or l * E + u for some u in U (slots taken below
  *   become protected), and K = cache.reference_limit. Then:
  *   1. Hit: each u in U with expert_ptr[u,l] != host_ptr[u,l] sets referenced[s] =
  *      min(referenced[s] + 1, K) for the slot s = slot_index[u,l] that holds it (1 when K = 1).
@@ -272,10 +284,10 @@ enum class MoeCacheAdmission : std::uint8_t {
  *      b = 0 this is CLOCK over the whole pool. A slot below b is never visited, so it is never a
  *      victim and its counter changes only through hits. With
  *      MoeCacheAdmission::FrequencyFilter, when owner[s] = o >= 0 and
- *      counts[u,l] <= counts[o mod 512, o / 512] (after step 2), u is not admitted and slot s is
+ *      counts[u,l] <= counts[o mod E, o / E] (after step 2), u is not admitted and slot s is
  *      left unchanged (the hand stays advanced). Otherwise, when owner[s] = o >= 0,
- *      expert_ptr[o mod 512, o / 512] = host_ptr[o mod 512, o / 512] and slot_index[o mod 512,
- *      o / 512] = -1; then owner[s] = l * 512 + u, referenced[s] = 1, slot_index[u,l] = s and
+ *      expert_ptr[o mod E, o / E] = host_ptr[o mod E, o / E] and slot_index[o mod E,
+ *      o / E] = -1; then owner[s] = l * E + u, referenced[s] = 1, slot_index[u,l] = s and
  *      fill_ptr[u,l] = address(s), a fixed or a flex slot alike.
  *   expert_ptr[u,l] of an admitted miss keeps its host address until moe_expert_cache_commit; a
  *   miss that is not admitted is read by moe_experts through its mapped host record.
@@ -300,19 +312,19 @@ enum class MoeCacheAdmission : std::uint8_t {
  *   counters; while they are inactive, none of this applies.
  *
  * Logical shapes:
- *   ids I32 [10,T], T >= 1 with 10 T < 2^31, every id in [0,512); expert_ptr, host_ptr and
- *   fill_ptr I64 [512,L], L >= 1 with 512 L < 2^31; 0 <= layer < L; counters, when not null,
- *   contiguous I64 [2,2] (kind, codec); frequency counts, when present, contiguous I32 [512,L]
- *   with lookups contiguous I32 [1]; cache.slot_index contiguous I32 [512,L]; eligible, when not
- *   null, contiguous I32 [16] holding U32 bit patterns (kMoeExpertMaskWords), read only;
- *   route_counts, when not null, contiguous I64 [512,L]. Both optional tensors are disjoint from
+ *   ids I32 [k,T], T >= 1 with k T < 2^31, every id in [0,E); expert_ptr, host_ptr and
+ *   fill_ptr I64 [E,L], L >= 1 with E L < 2^31; 0 <= layer < L; counters, when not null,
+ *   contiguous I64 [2,2] (kind, codec); frequency counts, when present, contiguous I32 [E,L]
+ *   with lookups contiguous I32 [1]; cache.slot_index contiguous I32 [E,L]; eligible, when not
+ *   null, contiguous I32 [E/32] holding U32 bit patterns (kMoeExpertMaskWords), read only;
+ *   route_counts, when not null, contiguous I64 [E,L]. Both optional tensors are disjoint from
  *   every other operand.
  *
  * Supported domain:
  *   Exact integer and address arithmetic. On entry the state is consistent: every fill_ptr entry
  *   is 0; every referenced value is in [0, K]; each hand lies in its pool's CLOCK range when that
  *   range is nonempty (the host checks only 0 <= clock_first <= N); every owner code occurs in at
- *   most one slot, of pool c = tag(host_ptr[e,l]) for owner code l * 512 + e, and slot_index is
+ *   most one slot, of pool c = tag(host_ptr[e,l]) for owner code l * E + e, and slot_index is
  *   the inverse of the owners (MoeExpertCache); expert_ptr[e,l] is address(slot_index[e,l]) | c
  *   when slot_index[e,l] >= 0 and host_ptr[e,l] otherwise, except for pinned records
  *   (MoeExpertSlotPool), which no call's eligible bitset includes; host records lie outside every
@@ -396,7 +408,7 @@ struct MoeRefillMirrors {
  * (its reservation counts as a mirror slot from here on). The selected record's own table and
  * slot_index entries do not change: demand may independently admit a primary record while the
  * copy is pending (never a mirror record, which is outside admit's domain). source and destination
- * are zeroed I64 [512] columns except entry 0, which holds host_ptr[code] and, for a mapped host
+ * are zeroed I64 [E] columns except entry 0, which holds host_ptr[code] and, for a mapped host
  * record, the selected slot's untagged address. moe_expert_cache_fill(source, destination, 0)
  * copies that record exactly. For a mirror whose host entry is only a codec tag, destination
  * stays zero (no mapped fill); the caller must copy bank record code into flex slot slot before
@@ -424,8 +436,8 @@ struct MoeRefillMirrors {
  * copy into the slot may be pending or follow it.
  *
  * Shapes/domain: expert_ptr, host_ptr, cache and its frequency state as for admit; state
- * contiguous I32 [2]; source, destination contiguous I64 [512]; optional eligible contiguous I32
- * [16,L] holding U32 bits; mirrors requires eligible. All operands and pool metadata are pairwise
+ * contiguous I32 [2]; source, destination contiguous I64 [E]; optional eligible contiguous I32
+ * [E/32,L] holding U32 bits; mirrors requires eligible. All operands and pool metadata are pairwise
  * disjoint. Select requires settled demand fills, no outstanding refill reservation, no pending
  * reader of any flex slot's record (an evicted owner's slot is rewritten by the copy), and
  * consistent cache state; publish requires the reservation still protected (owner -2) and its
@@ -454,8 +466,8 @@ void moe_expert_cache_refill_release_mirror(const MoeExpertCache& cache, Tensor&
  * 0 for MoeCacheSlotRegion::Fixed and s0 = F for MoeCacheSlotRegion::Flex: a fixed run's bytes,
  * slots.data + first * record_bytes onward, form one streaming window; a flex run goes back to the
  * owner of the memory behind its addresses. borrow evicts each slot's owner o >= 0
- * (expert_ptr[o mod 512, o / 512] = host_ptr[o mod 512, o / 512] and slot_index[o mod 512, o /
- * 512] = -1) and sets owner = kMoeCacheBorrowedSlot and referenced = 0. While borrowed a slot is
+ * (expert_ptr[o mod E, o / E] = host_ptr[o mod E, o / E] and slot_index[o mod E, o /
+ * E] = -1) and sets owner = kMoeCacheBorrowedSlot and referenced = 0. While borrowed a slot is
  * protected: no admit takes it, and nothing reads it through the tables. return gives the slots
  * back empty (owner = kMoeCacheEmptySlot, referenced = 0). With mirrors (the cache's
  * MoeMirrorState, required whenever the range can hold a mirror), every evicted owner in the
@@ -466,7 +478,7 @@ void moe_expert_cache_refill_release_mirror(const MoeExpertCache& cache, Tensor&
  * Preconditions: 1 <= count and first + count <= F (Fixed) or X (Flex) of the pool, which the host
  * checks; for borrow no slot of the range is borrowed, for return every slot of it is; the cache
  * state is consistent (admit's domain) and no fill is pending. expert_ptr and host_ptr are I64
- * [512,L] and cache.slot_index I32 [512,L] as for admit, pairwise disjoint and disjoint from the
+ * [E,L] and cache.slot_index I32 [E,L] as for admit, pairwise disjoint and disjoint from the
  * pool's owner and referenced arrays and from the mirror state. The caller orders every reader of
  * an evicted record before borrow and every other user of the lent bytes between borrow and return
  * (stream order or events). Grid-stride over the range; no workspace; asynchronous and graph-
@@ -485,7 +497,7 @@ void moe_expert_cache_return(const MoeExpertCache& cache, MoeExpertCodec codec,
 inline constexpr std::int32_t kMoeResidencyEntryWords = 8;
 // Index of each word of an entry.
 enum class MoeResidencyEntryWord : std::int32_t {
-    Code           = 0, // record code l * 512 + e
+    Code           = 0, // record code l * E + e
     ExpectedExpert = 1, // expert_ptr of the durable copy before the commit
     ExpectedHost   = 2, // host_ptr before the commit
     Expert         = 3, // expert_ptr after the commit
@@ -524,15 +536,15 @@ inline constexpr std::int32_t kMoeResidencyMaxEntries = 4096;
  * Every other value is unchanged. Entries with a failed check are skipped; the others commit.
  *
  * Preconditions (the host cannot check the device words): entry codes are distinct and in
- * [0, 512 L); Expert and Host carry the codec tag of the record and are consistent tables of the
+ * [0, E L); Expert and Host carry the codec tag of the record and are consistent tables of the
  * cache (expert_ptr == host_ptr for a mapped or helper-held record, a pinned fixed slot otherwise);
  * no demand fill is pending; a refill reservation of an entry's record is left untouched, for
  * publish or release to settle against the record's new residency; every reader of
  * the old addresses is ordered by the caller (stream order or events); after the commit no admit's
  * eligible set intersects the mirror domain. The Op never reads or writes record bytes.
  *
- * Shapes: expert_ptr and host_ptr I64 [512,L] and cache.slot_index I32 [512,L] as for admit;
- * local, eligible and mirrors.domain contiguous I32 [16,L]; mirrors.activity I32 [3]; entries
+ * Shapes: expert_ptr and host_ptr I64 [E,L] and cache.slot_index I32 [E,L] as for admit;
+ * local, eligible and mirrors.domain contiguous I32 [E/32,L]; mirrors.activity I32 [3]; entries
  * contiguous I64 [8,n] with 1 <= n <= kMoeResidencyMaxEntries; error contiguous I32 [1]. All
  * pairwise disjoint and disjoint from the pools' metadata. One CTA of 128 threads, entries
  * strided over threads (bit and count updates are atomic); asynchronous, graph-capturable, no
@@ -565,18 +577,18 @@ inline constexpr std::int32_t kMoeStagingFillBlocks = 12;
 /**
  * Op: moe_expert_cache_fill
  *
- * For every e in [0,512) with fill_ptr[e,layer] != 0, copies the moe_expert_record_bytes(c) bytes
+ * For every e in [0,E) with fill_ptr[e,layer] != 0, copies the record_bytes(c) bytes
  * of the source record at source_ptr[e,layer] with its codec tag c = source_ptr[e,layer] & 1
  * cleared, to the destination address fill_ptr[e,layer]. A source record is device-mapped pinned
  * host memory or device memory, read the same way: a host table, or the source column of
  * moe_expert_cache_stage, which names staged VRAM copies of host records. Writes only those
  * destination bytes; the tables are read only. The copy is exact.
  *
- * Shapes: source_ptr and fill_ptr are disjoint I64 [512,L] as for moe_expert_cache_admit's tables,
+ * Shapes: source_ptr and fill_ptr are disjoint I64 [E,L] as for moe_expert_cache_admit's tables,
  * 0 <= layer < L. Column layer of fill_ptr comes from moe_expert_cache_admit (fixed or flex slots
  * of the codec's pool), moe_expert_cache_window (window placements) or moe_expert_cache_stage
  * (staging placements), the last two passed with a source column as single-layer tables: every
- * nonzero entry is a 256-byte aligned destination holding at least moe_expert_record_bytes(c)
+ * nonzero entry is a 256-byte aligned destination holding at least record_bytes(c)
  * bytes, disjoint from every other entry's destination, from every source record read and from
  * every table, and no enqueued work reads or writes those destinations until this call completes;
  * every source record read stays unchanged until then. The schedule guarantees this: admit assigns
@@ -587,7 +599,7 @@ inline constexpr std::int32_t kMoeStagingFillBlocks = 12;
  * Grid: `blocks` CTAs of 256 threads (moe_expert_cache_fill_blocks(SM count) when not given, a
  * value in [1, 1024] otherwise), independent of how many fills are pending, so the launch is
  * graph-capturable and an empty column costs one table scan per CTA. Each CTA reads the column's
- * 512 fill entries and forms in shared memory the exclusive prefix of the pending records' 16-byte
+ * E fill entries and forms in shared memory the exclusive prefix of the pending records' 16-byte
  * words, the records concatenated in ascending e. The grid strides over that word range with four
  * independent 16-byte loads in flight per thread (consecutive threads take consecutive words, so a
  * warp reads 512 contiguous source bytes per load except where its words straddle two records),
@@ -606,30 +618,28 @@ void moe_expert_cache_fill(const Tensor& source_ptr, const Tensor& fill_ptr, std
  *
  * Places one layer's non-resident records in a streaming window, for a chunk that routes to nearly
  * every expert and admits none. With l = layer, let N be the experts e in ascending order whose
- * expert_ptr[e,l] == host_ptr[e,l] (not resident in a slot), n_e = moe_expert_record_bytes(c) for
+ * expert_ptr[e,l] == host_ptr[e,l] (not resident in a slot), n_e = record_bytes(c) for
  * c = tag(host_ptr[e,l]), and p_e = sum of n_e' over the e' in N below e. Then window_ptr[e] =
  * window.data + p_e for e in N with p_e + n_e <= window.bytes, and 0 for every other e (resident,
  * or past the window, which leaves the record on its mapped host address). The placed records
  * therefore pack the window from its start in ascending e, each 256-byte aligned (record sizes are
  * multiples of 256).
  *
- * Shapes: expert_ptr and host_ptr I64 [512,L] as for moe_expert_cache_admit, 0 <= layer < L;
- * window_ptr contiguous I64 [512], 8-byte aligned, disjoint from both tables; window.data
+ * Shapes: expert_ptr and host_ptr I64 [E,L] as for moe_expert_cache_admit, 0 <= layer < L;
+ * window_ptr contiguous I64 [E], 8-byte aligned, disjoint from both tables; window.data
  * 256-byte aligned, or null with window.bytes == 0 (every entry 0). The tables are read only.
  *
  * Consumers: window_ptr has the layout of a fill_ptr column, so moe_expert_cache_fill with
  * host_ptr's column l and window_ptr as single-layer tables copies the placed records, and
  * moe_experts reads them through a MoeExpertsDeferral of window_ptr after that fill.
  *
- * Grid: one CTA of 512 threads; thread e computes n_e for a non-resident e and the block scan of
- * the 512 sizes gives p_e. Exact; deterministic; asynchronous on stream and graph-capturable for
+ * Grid: one CTA of E threads; thread e computes n_e for a non-resident e and the block scan of
+ * the E sizes gives p_e. Exact; deterministic; asynchronous on stream and graph-capturable for
  * fixed views, layer and window. Invalid arguments throw std::invalid_argument.
  */
 void moe_expert_cache_window(const Tensor& expert_ptr, const Tensor& host_ptr, std::int32_t layer,
                              DeviceSpan window, Tensor& window_ptr, cudaStream_t stream);
 
-// Candidates per token moe_expert_cache_stage accepts: a prefix of moe_route's ten ranked ids.
-inline constexpr std::int32_t kMoeStageMaxCandidates = kMoeTopK;
 // Predicted tokens moe_expert_cache_stage accepts: its U32 expert scores cannot overflow up to
 // this extent, which covers every decode and verification round.
 inline constexpr std::int32_t kMoeStageMaxTokens = 8192;
@@ -638,16 +648,16 @@ inline constexpr std::int32_t kMoeStageMaxTokens = 8192;
  * Op: moe_expert_cache_stage
  *
  * Chooses which non-resident records of layer l = layer a staging fill copies into VRAM before the
- * layer routes, from a prediction of its routes. With k = candidates and the exact integer weights
+ * layer routes, from a prediction of its routes. With c = candidates and the exact integer weights
  * W_j = 360360 / (4 + j), j in [0,10) (that is, 1 / (4 + j) scaled by lcm(4..13) = 360360):
  *
- *   score[e]   = sum of W_j over every (j, t) with j < k, t < T and predicted[j,t] = e (ids outside
- *                [0,512) contribute nothing);
+ *   score[e]   = sum of W_j over every (j, t) with j < c, t < T and predicted[j,t] = e (ids outside
+ *                [0,E) contribute nothing);
  *   resident e : expert_ptr[e,l] != host_ptr[e,l];
  *   eligible e : the bit of e in eligible (bit e % 32 of word e / 32), or every e without it;
  *   candidates : every non-resident eligible e with score[e] > 0, in descending score, ties to the
  *                lower e;
- *   placement  : with used = 0, each candidate e in that order, of n_e = moe_expert_record_bytes(
+ *   placement  : with used = 0, each candidate e in that order, of n_e = record_bytes(
  *                tag(host_ptr[e,l])) bytes, is placed at offset used when used + n_e <=
  *                budget_bytes (then used += n_e) and is skipped otherwise;
  *   stage_ptr[e] = staging.data + the offset of a placed e, else 0;
@@ -673,15 +683,15 @@ inline constexpr std::int32_t kMoeStageMaxTokens = 8192;
  *   without staging. stage_ptr, source and the staging bytes stay unchanged until those consumers
  *   complete.
  *
- * Logical shapes: predicted I32 [10,T], 1 <= T <= 8192 (kMoeStageMaxTokens), contiguous;
- * 1 <= candidates <= kMoeStageMaxCandidates; expert_ptr and host_ptr I64 [512,L] as for
- * moe_expert_cache_admit, 0 <= layer < L; stage_ptr and source contiguous I64 [512], 8-byte
+ * Logical shapes: predicted I32 [k,T], 1 <= T <= 8192 (kMoeStageMaxTokens), contiguous;
+ * 1 <= candidates <= k; expert_ptr and host_ptr I64 [E,L] as for
+ * moe_expert_cache_admit, 0 <= layer < L; stage_ptr and source contiguous I64 [E], 8-byte
  * aligned; staging.data 256-byte aligned with budget_bytes <= staging.bytes, or null with
  * staging.bytes == budget_bytes == 0 (nothing is placed); eligible, when not null, contiguous I32
- * [16] holding layer l's U32 bitset as for moe_expert_cache_admit. Every tensor and the staging
+ * [E/32] holding layer l's U32 bitset as for moe_expert_cache_admit. Every tensor and the staging
  * span are pairwise disjoint; the tables, predicted and eligible are read only.
  *
- * Grid: one CTA of 512 threads. Integer shared-memory atomics accumulate the scores (exact and
+ * Grid: one CTA of E threads. Integer shared-memory atomics accumulate the scores (exact and
  * independent of order); thread e then ranks its candidate by counting the candidates ahead of it,
  * one thread walks the ranked candidates while a record still fits, and thread e writes entry e of
  * both outputs. Deterministic; no workspace; asynchronous on stream and graph-capturable for fixed
@@ -696,7 +706,7 @@ void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
  * Op: moe_expert_cache_defer
  *
  * The deferral slots of a staged layer's moe_experts (MoeExpertsDeferral::slots): for every e in
- * [0,512), deferred[e] = fill_ptr[e,layer] when it is nonzero (an admitted miss, read from the slot
+ * [0,E), deferred[e] = fill_ptr[e,layer] when it is nonzero (an admitted miss, read from the slot
  * its fill writes), else stage_ptr[e] (a staged record, or 0 for an expert read through the expert
  * table). moe_experts with expert_ptr's column layer as its table then reads every routed expert
  * from bytes equal to its host record: hits from their slots, admitted misses from their slots,
@@ -704,11 +714,11 @@ void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
  * equals the unstaged call's bit for bit (the deferral contract). The deferral's ready event
  * follows both the admitted fill and the staging fill.
  *
- * Shapes: fill_ptr I64 [512,L] as for moe_expert_cache_admit, 0 <= layer < L, its column final
+ * Shapes: fill_ptr I64 [E,L] as for moe_expert_cache_admit, 0 <= layer < L, its column final
  * (after the layer's admit); stage_ptr from moe_expert_cache_stage of the same layer, which
  * completes before this call (stream order or an event); stage_ptr and deferred stay unchanged
- * until the layer's moe_experts completes; deferred contiguous I64 [512]; the three pairwise
- * disjoint and 8-byte aligned. One CTA of 512 threads, thread e writing entry e. Exact; no
+ * until the layer's moe_experts completes; deferred contiguous I64 [E]; the three pairwise
+ * disjoint and 8-byte aligned. One CTA of E threads, thread e writing entry e. Exact; no
  * workspace; asynchronous and graph-capturable for fixed views and layer; invalid arguments throw
  * std::invalid_argument.
  */
@@ -718,9 +728,9 @@ void moe_expert_cache_defer(const Tensor& fill_ptr, std::int32_t layer, const Te
 /**
  * Op: moe_expert_cache_commit
  *
- * For every e in [0,512) with fill_ptr[e,layer] != 0: expert_ptr[e,layer] = fill_ptr[e,layer] |
+ * For every e in [0,E) with fill_ptr[e,layer] != 0: expert_ptr[e,layer] = fill_ptr[e,layer] |
  * (expert_ptr[e,layer] & 1) (the record's codec, carried by its host address until now) and
- * fill_ptr[e,layer] = 0. Nothing else changes. expert_ptr and fill_ptr are disjoint I64 [512,L]
+ * fill_ptr[e,layer] = 0. Nothing else changes. expert_ptr and fill_ptr are disjoint I64 [E,L]
  * as for moe_expert_cache_admit, 0 <= layer < L. Runs after the moe_expert_cache_fill that wrote
  * the slots completes (same stream, or ordered after it by an event), and after every read of
  * the fill column (a moe_experts deferral or moe_expert_cache_defer). No workspace; asynchronous
