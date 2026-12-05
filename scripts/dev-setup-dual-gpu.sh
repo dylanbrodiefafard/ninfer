@@ -106,13 +106,16 @@ hip_visible_list="$(IFS=,; echo "${hip_visible[*]}")"
 # NVIDIA devices come through CDI as in scripts/dev-setup.sh; the AMD helpers need the KFD compute
 # node and their own render nodes, which the render group may open. ROCR_VISIBLE_DEVICES leaves only
 # the helpers to the ROCm runtime, and HIP_VISIBLE_DEVICES (their indices in that filtered list)
-# overrides the HIP runtime's use of CUDA_VISIBLE_DEVICES as a device filter.
+# overrides the HIP runtime's use of CUDA_VISIBLE_DEVICES as a device filter. SYS_NICE lets the
+# server and benchmarks raise their own scheduling priority (for example `nice -n -10`), because
+# each decode round has host-side work on its critical path and the host is shared.
 create_args=(
   --name "$BUILDER"
   --device nvidia.com/gpu=all
   --device /dev/kfd
   "${helper_render_devices[@]}"
   --group-add "$render_gid"
+  --cap-add SYS_NICE
   --env "ROCR_VISIBLE_DEVICES=${HELPER_UUID}"
   --env "HIP_VISIBLE_DEVICES=${hip_visible_list}"
   --memory "${MEMORY_GIB}g"
