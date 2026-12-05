@@ -1,8 +1,9 @@
 """Source tensors and study payloads to stored payloads of `qwen4-35b-a3b` objects.
 
-Every transform is an exact move of source words, except the round-to-nearest FP8 encoding of the
-attention input's query and key rows (`fp8_rtn_rows`). The validator derives its expected values
-independently (`validate.py`).
+Every checkpoint transform is an exact move of source words. FP8 objects are the round-to-nearest
+encoding of their checkpoint rows (`fp8_rtn_rows`) or, in `gptq` mode, the study's records copied
+word for word with only the attention input's query and key rows round-to-nearest. The validator
+derives its expected values independently (`validate.py`).
 """
 
 from __future__ import annotations
@@ -99,9 +100,9 @@ def encode_payload(spec: TensorSpec, tensor: torch.Tensor) -> bytes:
 def fp8_rtn_rows(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Round-to-nearest FP8 row encoding of BF16 rows `[M,N]`: (E4M3FN codes uint8, BF16 scales).
 
-    The study's `fnstudy/dense.py` `encode(w, "fp8_rtn")`: multiplier `BF16(amax / 448)` from an
-    FP32 division, codes `E4M3FN_rne(clamp(x / s, -448, 448))` with `s` the multiplier in FP32
-    (1e-30 for an all-zero row), all in FP32 on the CPU.
+    Multiplier `BF16(amax / 448)` from an FP32 division, codes `E4M3FN_rne(clamp(x / s, -448,
+    448))` with `s` the multiplier in FP32 (1e-30 for an all-zero row), all in FP32 on the CPU
+    (contract, Section 3.2).
     """
 
     if weight.dtype != torch.bfloat16 or weight.dim() != 2:
@@ -127,39 +128,48 @@ def attention_input_rows() -> torch.Tensor:
     return torch.cat((query, key, gate, value))
 
 
-def encode_study_payload(plan: ObjectPlan, study: Study, reader: ShardReader) -> bytes:
-    """Stored payload of an FP8 study object; study codes and multipliers are copied exactly."""
+def encode_fp8_payload(plan: ObjectPlan, reader: ShardReader, study: Study | None) -> bytes:
+    """Stored payload of an FP8 object: round-to-nearest rows, or the study's records when given.
+
+    Study codes and multipliers are copied exactly; the attention input's query and key rows are
+    round-to-nearest in both modes.
+    """
 
     spec = plan.spec
     assert isinstance(spec, TensorSpec)
     columns = spec.shape[1]
-    if plan.transform is Transform.STUDY_FP8_ROWS:
+    if plan.transform is Transform.FP8_ROWS:
         words = []
         for key, name in zip(plan.sources, plan.reference, strict=True):
-            rows = reader.metadata([name])[name].shape[0]
-            words.append(study.fp8(key, (rows, columns)))
+            if study is None:
+                words.append(fp8_rtn_rows(source(reader, name, torch.bfloat16)))
+            else:
+                rows = reader.metadata([name])[name].shape[0]
+                words.append(study.fp8(key, (rows, columns)))
         codes = torch.cat([code for code, _ in words])
         scales = torch.cat([scale for _, scale in words])
         return encode_fp8_row_scaled(codes, scales, spec.shape)
-    if plan.transform is Transform.STUDY_ATTENTION_INPUT:
-        q_name, k_name, _ = plan.reference
+    if plan.transform is Transform.FP8_ATTENTION_INPUT:
+        q_name, k_name, v_name = plan.reference
         parts = [
             fp8_rtn_rows(source(reader, q_name, torch.bfloat16)),
             fp8_rtn_rows(source(reader, k_name, torch.bfloat16)),
-            study.fp8(plan.sources[0], (QSA_KV, columns)),
+            fp8_rtn_rows(source(reader, v_name, torch.bfloat16))
+            if study is None
+            else study.fp8(plan.sources[0], (QSA_KV, columns)),
         ]
         rows = attention_input_rows()
         codes = torch.cat([code for code, _ in parts])[rows]
         scales = torch.cat([scale for _, scale in parts])[rows]
         return encode_fp8_row_scaled(codes, scales, spec.shape)
-    raise ValueError(f"{spec.name}: transform {plan.transform} is not a study transform")
+    raise ValueError(f"{spec.name}: transform {plan.transform} is not an FP8 transform")
 
 
 __all__ = [
     "QK_KEYS",
     "attention_input_rows",
+    "encode_fp8_payload",
     "encode_payload",
-    "encode_study_payload",
     "fp8_rtn_rows",
     "materialize",
 ]

@@ -1,6 +1,7 @@
 """Qwen4-35B-A3B conversion: the FP8 round-to-nearest codec against its table oracle, the
-attention-input row map, MoE control packing, the inventory, study record checks on synthetic
-records in the study's NPZ format, and routed-record round trips."""
+stored-scale MSE NVFP4 expert codec against its exhaustive search oracle, the attention-input row
+map, MoE control packing, the inventory, study record checks on synthetic records in the study's
+NPZ format, and routed-record round trips."""
 
 from __future__ import annotations
 
@@ -16,6 +17,13 @@ from tools.convert.qwen4_35b_a3b.materialize import (
     attention_input_rows,
     fp8_rtn_rows,
     pack_moe_control,
+)
+from tools.convert.qwen4_35b_a3b.rtn import (
+    EncodedExperts,
+    matrix_divisors,
+    mse_oracle,
+    nvfp4_mse_bank,
+    reference_divisor,
 )
 from tools.convert.qwen4_35b_a3b.study import ExpertLayer, Study, StudyError
 from tools.convert.qwen4_35b_a3b.validate import rtn_oracle, source_row
@@ -52,6 +60,81 @@ def test_fp8_round_to_nearest_matches_the_oracle_on_random_rows() -> None:
     want_codes, want_scales = rtn_oracle(weight.float().numpy())
     assert np.array_equal(codes.numpy(), want_codes)
     assert np.array_equal(_words(scales), want_scales)
+
+
+def _bank_against_oracle(bank: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    codes, scales, multipliers = nvfp4_mse_bank(bank, torch.device("cpu"))
+    for expert in range(bank.shape[0]):
+        maximum = float(bank[expert].float().abs().max())
+        divisor, multiplier_word = reference_divisor(maximum)
+        assert int(multipliers[expert : expert + 1].view(torch.int32)) & 0xFFFFFFFF == (
+            multiplier_word
+        )
+        rows = bank[expert].float().numpy()
+        want_codes, want_scales = mse_oracle(rows, np.full(rows.shape[0], divisor, np.float32))
+        assert np.array_equal(codes[expert].numpy(), want_codes)
+        assert np.array_equal(scales[expert].numpy(), want_scales)
+    return codes, scales, multipliers
+
+
+def test_nvfp4_mse_matches_the_search_oracle_on_exact_ties() -> None:
+    # amax 2688 gives divisor 1, so the targets are the values themselves. Multiples of 1/8 sit
+    # exactly on E2M1 midpoints for many scale words and give equal errors for several words.
+    generator = torch.Generator().manual_seed(11)
+    steps = torch.randint(-48, 49, (2, 8, 64), generator=generator).float() / 8
+    steps[0, 0, 0] = 2688.0
+    steps[1, 0, 0] = -2688.0
+    steps[:, 1, :16] = 0.0  # an all-zero group
+    steps[:, 2, :16] = -0.0  # an all-negative-zero group stores positive codes
+    steps[:, 3, 16:32] = 1.0  # an equal-error tie between words; the smallest word wins
+    steps[:, 4, 32] = -0.0  # a negative zero in a nonzero group keeps its sign bit
+    codes, scales, multipliers = _bank_against_oracle(steps.bfloat16())
+    assert not codes[:, 1:3, :16].any() and not scales[:, 1:3, 0].any()
+    assert codes[0, 4, 32].item() == 8
+    # 1.0 is exact at magnitude 4 with scale 0.25 (word 0x28) and at every larger exact scale.
+    assert scales[0, 3, 1].item() == 0x28 and (codes[0, 3, 16:32] == 6).all()
+    assert int(multipliers[0:1].view(torch.int32)) == 0x3F800000
+
+
+def test_nvfp4_mse_matches_the_search_oracle_on_random_banks() -> None:
+    generator = torch.Generator().manual_seed(5)
+    magnitudes = torch.tensor([1e-3, 3e-2, 0.7, 40.0]).reshape(4, 1, 1)
+    bank = torch.randn((4, 16, 128), generator=generator) * magnitudes
+    bank[2] = torch.randn((16, 128), generator=generator).pow(3)  # heavy tails
+    bank[3, 5] = 0.0
+    _bank_against_oracle(bank.bfloat16())
+
+
+def test_nvfp4_mse_zero_matrix_has_unit_multiplier() -> None:
+    codes, scales, multipliers = nvfp4_mse_bank(
+        torch.zeros((1, 4, 32), dtype=torch.bfloat16), torch.device("cpu")
+    )
+    assert not codes.any() and not scales.any() and multipliers.item() == 1.0
+
+
+def test_matrix_divisors_match_the_independent_derivation() -> None:
+    generator = np.random.default_rng(9)
+    maxima = np.concatenate(
+        [np.exp(generator.uniform(-30, 30, 4000)), [0.0, 1.0, 2688.0, 3.0e38]]
+    ).astype(np.float32)
+    divisors, multipliers = matrix_divisors(torch.from_numpy(maxima))
+    for index, maximum in enumerate(maxima.tolist()):
+        divisor, multiplier_word = reference_divisor(maximum)
+        assert divisors[index].item() == float(divisor)
+        assert int(multipliers[index : index + 1].view(torch.int32)) & 0xFFFFFFFF == (
+            multiplier_word
+        )
+
+
+def test_encoded_experts_split_gate_and_up_and_share_their_multiplier() -> None:
+    gate_up = torch.arange(2 * 1024 * 4, dtype=torch.uint8).reshape(2, 1024, 4)
+    down = torch.zeros((2, 2048, 1), dtype=torch.uint8)
+    multipliers = torch.tensor([0.25, 0.5])
+    experts = EncodedExperts(gate_up, gate_up, multipliers, down, down, multipliers * 2)
+    words = experts.words(1)
+    assert torch.equal(words.gate.codes, gate_up[1, :512])
+    assert torch.equal(words.up.scales, gate_up[1, 512:])
+    assert experts.scale_words(1) == (0x3F000000, 0x3F000000, 0x3F800000)
 
 
 def test_attention_input_rows_de_interleave_query_and_gate() -> None:

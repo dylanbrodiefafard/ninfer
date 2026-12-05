@@ -1,11 +1,11 @@
 """The `qwen4-35b-a3b/nvfp4-fp8` object inventory and its source mapping.
 
 `docs/maintainer/qwen4-35b-a3b-artifact.md` is the authority for every name, shape, format, row
-order, and source transform defined here. Every FP8 matrix is a payload of the S2 quantization
-study, copied word for word, except the query and key rows of the attention input, which the
-converter rounds to nearest from the BF16 checkpoint exactly as the study's evaluation did. The
-routed experts are the study's NVFP4 GPTQ records. Every other tensor is an exact copy of its BF16
-checkpoint words.
+order, and source transform defined here. The FP8 matrices and the NVFP4 routed experts are
+quantized from the BF16 checkpoint by one of two conversion modes (`Quantization`): `rtn` encodes
+them directly (FP8 row round-to-nearest, stored-scale MSE NVFP4) and `gptq` copies the S2
+quantization study's GPTQ payloads, except the attention input's query and key rows, which are
+round-to-nearest in both modes. Every other tensor is an exact copy of its BF16 checkpoint words.
 """
 
 from __future__ import annotations
@@ -66,6 +66,13 @@ _LAYOUTS = {
 }
 
 
+class Quantization(enum.Enum):
+    """Conversion mode of the FP8 matrices and the routed experts (contract, Section 3.2)."""
+
+    RTN = "rtn"  # calibration-free: FP8 row round-to-nearest, stored-scale MSE NVFP4
+    GPTQ = "gptq"  # the S2 study's GPTQ payloads; attention q/k rows round-to-nearest
+
+
 class Family(enum.Enum):
     """Byte-accounting family of an object."""
 
@@ -98,14 +105,14 @@ class Transform(enum.Enum):
     WIDEN_FP32 = "widen_fp32"  # exact BF16 -> FP32
     INT64_WORDS = "int64_words"  # int64 [n] -> I32 [n,2] (low word, high word)
     RESOURCE = "resource"
-    ROUTED_RECORDS = "routed_records"  # study expert store -> moe-expert-tiles-v1 records
-    ROUTED_SCALES = "routed_scales"  # study expert store multipliers -> [layers, experts, 3]
-    STUDY_FP8_ROWS = "study_fp8_rows"  # study FP8 records, rows concatenated in order
-    # q/k rounded to nearest from the checkpoint, v the study record, rows de-interleaved.
-    STUDY_ATTENTION_INPUT = "study_attention_input"
+    ROUTED_RECORDS = "routed_records"  # NVFP4 expert words -> moe-expert-tiles-v1 records
+    ROUTED_SCALES = "routed_scales"  # expert matrix multipliers -> [layers, experts, 3]
+    FP8_ROWS = "fp8_rows"  # FP8 rows of the reference tensors, concatenated in order
+    # FP8 q/k/v rows (q and k always round-to-nearest), de-interleaved into [q, k, gate, v].
+    FP8_ATTENTION_INPUT = "fp8_attention_input"
 
 
-STUDY_TRANSFORMS = frozenset((Transform.STUDY_FP8_ROWS, Transform.STUDY_ATTENTION_INPUT))
+FP8_TRANSFORMS = frozenset((Transform.FP8_ROWS, Transform.FP8_ATTENTION_INPUT))
 ROUTED_TRANSFORMS = frozenset((Transform.ROUTED_RECORDS, Transform.ROUTED_SCALES))
 
 
@@ -113,11 +120,12 @@ ROUTED_TRANSFORMS = frozenset((Transform.ROUTED_RECORDS, Transform.ROUTED_SCALES
 class ObjectPlan:
     """One stored object: its spec, its source names, and how they become its words.
 
-    ``sources`` are checkpoint tensor names, frontend file names (relative to the checkpoint), or
-    study record keys `{layer}:{hf_key}` (`final` and `head` for the final hyper-connection and
-    the head). A study object also names the BF16 checkpoint tensors it quantizes
-    (``reference``, combined by ``reference_transform``); the attention input rounds its q and k
-    references itself, and the validator reports every study object's error against them.
+    ``sources`` are checkpoint tensor names, frontend file names (relative to the checkpoint), or,
+    for an FP8 object, the study record keys `{layer}:{hf_key}` of `gptq` mode (`final` and `head`
+    for the final hyper-connection and the head). An FP8 object also names the BF16 checkpoint
+    tensors it quantizes (``reference``, combined by ``reference_transform``): `rtn` mode encodes
+    them, `gptq` mode encodes the attention input's q and k references, and the validator reports
+    every FP8 object's error against them.
     """
 
     spec: TensorSpec | ResourceSpec
@@ -152,12 +160,12 @@ def _fp8(
     checkpoint_prefix: str,
     keys: tuple[str, ...],
 ) -> ObjectPlan:
-    """An FP8 parent from the study records of `keys`, rows concatenated in order."""
+    """An FP8 parent quantized from the checkpoint rows of `keys`, rows concatenated in order."""
 
     return ObjectPlan(
         TensorSpec(name, shape, FP8, _LAYOUTS[FP8]),
         family,
-        Transform.STUDY_FP8_ROWS,
+        Transform.FP8_ROWS,
         tuple(f"{layer}:{key}" for key in keys),
         tuple(checkpoint_prefix + key for key in keys),
         Transform.ROWS,
@@ -165,7 +173,7 @@ def _fp8(
 
 
 def _hyper_connection(prefix: str, source: str, layer: int | str, module: str) -> list[ObjectPlan]:
-    """One hyper-connection read: BF16 norm (and write for a block), FP8 study down and up."""
+    """One hyper-connection read: BF16 norm (and write for a block), FP8 down and up."""
 
     checkpoint = source + module
     plans = [
@@ -335,7 +343,7 @@ def _attention(prefix: str, source: str, layer: int) -> list[ObjectPlan]:
                 _LAYOUTS[FP8],
             ),
             Family.ATTENTION_INPUT,
-            Transform.STUDY_ATTENTION_INPUT,
+            Transform.FP8_ATTENTION_INPUT,
             (f"{layer}:{V_KEY}",),
             tuple(source + key for key in (*QK_KEYS, V_KEY)),
             Transform.QSA_QUERY_KEY_GATE_VALUE,
@@ -482,7 +490,7 @@ def build_inventory(frontend_bytes: dict[str, int]) -> tuple[ObjectPlan, ...]:
         ObjectPlan(
             TensorSpec("text/output_head", (VOCAB, HIDDEN), FP8, _LAYOUTS[FP8]),
             Family.VOCABULARY,
-            Transform.STUDY_FP8_ROWS,
+            Transform.FP8_ROWS,
             ("head:lm_head",),
             ("lm_head.weight",),
             Transform.ROWS,

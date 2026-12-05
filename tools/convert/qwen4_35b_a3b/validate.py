@@ -7,14 +7,20 @@ converter:
 - resources equal their source files byte for byte;
 - checkpoint-derived direct tensors equal their source words bit for bit, with row partitions and
   transposes addressed by explicit index formulas;
-- every FP8 study object decodes to exactly the words of its re-read records, and the attention
-  input's rows are addressed through an explicit artifact-row to source-row formula; its query
-  and key rows equal a NumPy round-to-nearest oracle that picks the nearest E4M3FN value from a
-  table of all of them (ties to the even code);
+- every FP8 row equals a NumPy round-to-nearest oracle that picks the nearest E4M3FN value from
+  a table of all of them (ties to the even code), except that in `gptq` mode only the attention
+  input's query and key rows do and every other FP8 row decodes to exactly the words of its re-read
+  study record; the attention input's rows are addressed through an explicit artifact-row to
+  source-row formula;
 - for three rows per FP8 object the decoded values also equal an independent FP64 bit-field
   decode, and their relative error against the BF16 checkpoint rows is reported;
-- every routed record decodes through the layout's index-formula decoder to exactly the study's
-  codes and scales, and the multiplier table equals the study's words.
+- every routed record decodes through the layout's index-formula decoder (which rejects invalid
+  scale words and nonzero padding). In `gptq` mode its codes and scales equal the study's and the
+  multiplier table equals the study's words. In `rtn` mode every multiplier word equals an
+  independent NumPy FP64 derivation from the checkpoint matrix maximum, and one sampled row of
+  each of gate, up and down of every expert equals the exhaustive NumPy search oracle
+  (`rtn.mse_oracle`) word for word; the sampled rows' relative error against the checkpoint is
+  reported.
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ from tools.convert.common.safetensors import ShardReader
 from .inventory import (
     E2M1,
     EXPERTS,
+    FP8_TRANSFORMS,
     HIDDEN,
     INTERMEDIATE,
     LAYERS,
@@ -55,6 +62,13 @@ from .inventory import (
     Transform,
     build_inventory,
 )
+from .rtn import (
+    E2M1_MAGNITUDES,
+    expert_tensor_names,
+    mse_oracle,
+    read_expert_bank,
+    reference_divisor,
+)
 from .study import Study
 
 _ROW_CHUNK = 4096
@@ -67,17 +81,21 @@ class ValidationError(ValueError):
 @dataclass
 class ValidationReport:
     objects: int = 0
-    study_cross_checks: list[dict[str, object]] = field(default_factory=list)
+    fp8_cross_checks: list[dict[str, object]] = field(default_factory=list)
     rtn_rows_checked: int = 0
     routed_experts: int = 0
+    routed_oracle_rows: int = 0
+    routed_relative_error: float | None = None
     seconds: float = 0.0
 
     def to_json(self) -> dict[str, object]:
         return {
             "objects_checked": self.objects,
-            "study_cross_checks": self.study_cross_checks,
+            "fp8_cross_checks": self.fp8_cross_checks,
             "round_to_nearest_rows_checked": self.rtn_rows_checked,
             "routed_experts_checked": self.routed_experts,
+            "routed_oracle_rows_checked": self.routed_oracle_rows,
+            "routed_sampled_relative_error_vs_bf16": self.routed_relative_error,
             "seconds": round(self.seconds, 1),
             "passed": True,
         }
@@ -269,42 +287,58 @@ def _cross_check(obj, plan, reader, rows, stored_codes, stored_scales) -> dict[s
     }
 
 
-def _check_study(plan, obj, payload, study: Study, reader: ShardReader, report) -> None:
+def _check_fp8(plan, obj, payload, study: Study | None, reader: ShardReader, report) -> None:
     codes, scales = decode_fp8_row_scaled_words(payload, obj.shape)
-    columns = obj.shape[1]
-    if plan.transform is Transform.STUDY_FP8_ROWS:
+    rows, columns = obj.shape
+    scale_words = scales.view(torch.int16).numpy().view(np.uint16)
+    loaded = [reader.get(name) for name in plan.reference]
+    stacked = loaded[0] if len(loaded) == 1 else torch.cat(loaded)
+    if plan.transform is Transform.FP8_ATTENTION_INPUT:
+        row_map = np.array([source_row(row) for row in range(rows)])
+        if sorted(row_map.tolist()) != list(range(rows)):
+            raise ValidationError(f"{obj.name}: row map is not a permutation")
+    else:
+        row_map = np.arange(rows)
+    if study is None:
+        # Every row is round-to-nearest.
+        for begin in range(0, rows, _ROW_CHUNK):
+            end = min(rows, begin + _ROW_CHUNK)
+            source = stacked[torch.from_numpy(row_map[begin:end])].float().numpy()
+            want_codes, want_scales = rtn_oracle(source)
+            if not np.array_equal(codes[begin:end].numpy(), want_codes):
+                raise ValidationError(f"{obj.name}: rows {begin}.. differ from the RTN oracle")
+            if not np.array_equal(scale_words[begin:end], want_scales):
+                raise ValidationError(f"{obj.name}: rows {begin}.. multipliers differ")
+        report.rtn_rows_checked += rows
+    elif plan.transform is Transform.FP8_ROWS:
         begin = 0
         for key, name in zip(plan.sources, plan.reference, strict=True):
-            rows = reader.metadata([name])[name].shape[0]
-            want_codes, want_scales = study.fp8(key, (rows, columns))
+            part_rows = reader.metadata([name])[name].shape[0]
+            want_codes, want_scales = study.fp8(key, (part_rows, columns))
             if not (
-                torch.equal(codes[begin : begin + rows], want_codes)
-                and torch.equal(_bits(scales[begin : begin + rows]), _bits(want_scales))
+                torch.equal(codes[begin : begin + part_rows], want_codes)
+                and torch.equal(_bits(scales[begin : begin + part_rows]), _bits(want_scales))
             ):
                 raise ValidationError(f"{obj.name}: rows {begin}.. differ from {key}")
-            begin += rows
-        if begin != obj.shape[0]:
+            begin += part_rows
+        if begin != rows:
             raise ValidationError(f"{obj.name}: records cover {begin} rows")
     else:
-        q_name, k_name, _ = plan.reference
-        qk = torch.cat([reader.get(q_name), reader.get(k_name)]).float().numpy()
-        want_qk_codes, want_qk_scales = rtn_oracle(qk)
+        query_key = 2 * QSA_QUERY + QSA_KV  # q_proj and k_proj rows of the stacked source
+        want_qk_codes, want_qk_scales = rtn_oracle(stacked[:query_key].float().numpy())
         want_v_codes, want_v_scales = study.fp8(plan.sources[0], (QSA_KV, columns))
         all_codes = np.concatenate([want_qk_codes, want_v_codes.numpy()])
         all_scales = np.concatenate(
             [want_qk_scales, want_v_scales.view(torch.int16).numpy().view(np.uint16)]
         )
-        source = np.array([source_row(row) for row in range(obj.shape[0])])
-        if sorted(source.tolist()) != list(range(obj.shape[0])):
-            raise ValidationError(f"{obj.name}: row map is not a permutation")
-        if not np.array_equal(codes.numpy(), all_codes[source]):
+        if not np.array_equal(codes.numpy(), all_codes[row_map]):
             raise ValidationError(f"{obj.name}: codes differ from the RTN oracle or the study")
-        if not np.array_equal(scales.view(torch.int16).numpy().view(np.uint16), all_scales[source]):
+        if not np.array_equal(scale_words, all_scales[row_map]):
             raise ValidationError(f"{obj.name}: row multipliers differ")
-        report.rtn_rows_checked += qk.shape[0]
-    rows = obj.shape[0]
+        report.rtn_rows_checked += query_key
+    del loaded, stacked
     sampled = sorted({0, rows // 2, rows - 1})
-    report.study_cross_checks.append(_cross_check(obj, plan, reader, sampled, codes, scales))
+    report.fp8_cross_checks.append(_cross_check(obj, plan, reader, sampled, codes, scales))
 
 
 def _check_routed(artifact: Artifact, payloads: _PayloadFile, study: Study, log) -> int:
@@ -335,10 +369,114 @@ def _check_routed(artifact: Artifact, payloads: _PayloadFile, study: Study, log)
     return checked
 
 
+_E2M1_SIGNED = np.array([*E2M1_MAGNITUDES, *(-value for value in E2M1_MAGNITUDES)])
+
+
+def _sampled_rows(layer: int, expert: int) -> tuple[int, int, int]:
+    """Deterministic gate, up and down rows of one expert checked against the search oracle."""
+
+    return (
+        (131 * expert + 17 * layer) % INTERMEDIATE,
+        (137 * expert + 19 * layer + 5) % INTERMEDIATE,
+        (139 * expert + 23 * layer + 11) % HIDDEN,
+    )
+
+
+def _check_routed_rtn(
+    artifact: Artifact, payloads: _PayloadFile, reader: ShardReader, report, log
+) -> None:
+    table = decode_direct(payloads.read(artifact.find(MATRIX_SCALES)), "FP32", (LAYERS, EXPERTS, 3))
+    table_words = table.view(torch.int32).numpy().view(np.uint32)
+    records = artifact.find(ROUTED_RECORDS)
+    geometry = expert_tiles_geometry(E2M1, records.shape)
+    error_squares = reference_squares = 0.0
+    started = time.perf_counter()
+    for layer in range(LAYERS):
+        gate_up_name, down_name = expert_tensor_names(layer)
+        gate_up = read_expert_bank(reader, gate_up_name, (EXPERTS, 2 * INTERMEDIATE, HIDDEN))
+        down = read_expert_bank(reader, down_name, (EXPERTS, HIDDEN, INTERMEDIATE))
+        maxima = [bank.float().abs().amax(dim=(1, 2)).tolist() for bank in (gate_up, down)]
+        # Sampled rows per expert: (gate|up source rows, divisors, stored words) and down alike.
+        wide: list[list] = [[], [], [], [], []]
+        narrow: list[list] = [[], [], [], [], []]
+        for expert in range(EXPERTS):
+            index = layer * EXPERTS + expert
+            raw = payloads.read(records, index * geometry.record_bytes, geometry.record_bytes)
+            stored = decode_expert_tiles_record(raw, E2M1, HIDDEN, INTERMEDIATE)
+            gate_up_divisor, gate_up_word = reference_divisor(maxima[0][expert])
+            down_divisor, down_word = reference_divisor(maxima[1][expert])
+            if tuple(int(word) for word in table_words[layer, expert]) != (
+                gate_up_word,
+                gate_up_word,
+                down_word,
+            ):
+                raise ValidationError(f"expert {layer}/{expert}: matrix scales differ")
+            gate_row, up_row, down_row = _sampled_rows(layer, expert)
+            for target, matrix, row, source_row_values, divisor, word in (
+                (
+                    wide,
+                    stored.gate,
+                    gate_row,
+                    gate_up[expert, gate_row],
+                    gate_up_divisor,
+                    gate_up_word,
+                ),
+                (
+                    wide,
+                    stored.up,
+                    up_row,
+                    gate_up[expert, INTERMEDIATE + up_row],
+                    gate_up_divisor,
+                    gate_up_word,
+                ),
+                (narrow, stored.down, down_row, down[expert, down_row], down_divisor, down_word),
+            ):
+                target[0].append(source_row_values.float().numpy())
+                target[1].append(divisor)
+                target[2].append(matrix.codes[row].numpy())
+                target[3].append(matrix.scales[row].numpy())
+                target[4].append(word)
+            report.routed_experts += 1
+        for name, (sources, divisors, codes, scales, words) in (
+            ("gate/up", wide),
+            ("down", narrow),
+        ):
+            source = np.stack(sources)
+            want_codes, want_scales = mse_oracle(source, np.array(divisors, dtype=np.float32))
+            have_codes, have_scales = np.stack(codes), np.stack(scales)
+            if not (
+                np.array_equal(have_codes, want_codes) and np.array_equal(have_scales, want_scales)
+            ):
+                bad = int(
+                    np.flatnonzero(
+                        (have_codes != want_codes).any(1) | (have_scales != want_scales).any(1)
+                    )[0]
+                )
+                raise ValidationError(
+                    f"layer {layer} {name}: sampled row {bad} differs from the oracle"
+                )
+            multipliers = np.array(words, dtype=np.uint32).view(np.float32).astype(np.float64)
+            decoded = (
+                _E2M1_SIGNED[have_codes]
+                * np.repeat(_E4M3_TABLE[have_scales], 16, axis=1)
+                * multipliers[:, None]
+            )
+            reference = source.astype(np.float64)
+            error_squares += float(np.square(decoded - reference).sum())
+            reference_squares += float(np.square(reference).sum())
+            report.routed_oracle_rows += len(sources)
+        del gate_up, down
+        log(f"routed experts: layer {layer} checked ({time.perf_counter() - started:.0f}s)")
+    report.routed_relative_error = (error_squares / reference_squares) ** 0.5
+
+
 def validate_artifact(
-    path: Path, model_dir: Path, study: Study, frontend_bytes: dict[str, int], log=print
+    path: Path, model_dir: Path, study: Study | None, frontend_bytes: dict[str, int], log=print
 ) -> ValidationReport:
-    """Validate one artifact against its sources; raises ValidationError on any difference."""
+    """Validate one artifact against its sources; raises ValidationError on any difference.
+
+    Without a study the artifact is validated as a `rtn` conversion.
+    """
 
     started = time.perf_counter()
     report = ValidationReport()
@@ -375,19 +513,19 @@ def validate_artifact(
                     if plan.transform is Transform.RESOURCE:
                         if bytes(payload) != (model_dir / plan.sources[0]).read_bytes():
                             raise ValidationError(f"{obj.name}: resource bytes differ")
-                    elif plan.transform in (
-                        Transform.STUDY_FP8_ROWS,
-                        Transform.STUDY_ATTENTION_INPUT,
-                    ):
-                        _check_study(plan, obj, payload, study, reader, report)
+                    elif plan.transform in FP8_TRANSFORMS:
+                        _check_fp8(plan, obj, payload, study, reader, report)
                     else:
                         loaded = [reader.get(name) for name in plan.sources]
                         _check_direct(plan, obj, payload, loaded)
                         del loaded
                     report.objects += 1
                     del payload
-            log(f"dense and resource objects: {report.objects} checked")
-            report.routed_experts = _check_routed(artifact, payloads, study, log)
+                log(f"dense and resource objects: {report.objects} checked")
+                if study is None:
+                    _check_routed_rtn(artifact, payloads, reader, report, log)
+                else:
+                    report.routed_experts = _check_routed(artifact, payloads, study, log)
             report.objects += len(ROUTED_TRANSFORMS)
         finally:
             payloads.close()

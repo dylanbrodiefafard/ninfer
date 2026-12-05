@@ -1,16 +1,20 @@
 """Convert Qwen4-35B-A3B into the `qwen4-35b-a3b/nvfp4-fp8` `.ninfer` artifact.
 
-Inputs are explicit paths: the BF16 Hugging Face checkpoint (dense tensors, config, frontend
-files; its routed-expert tensors are never read) and the S2 quantization study root. The study's
-FP8 GPTQ records and NVFP4 expert records are copied word for word; the attention input's query
-and key rows are rounded to nearest from the checkpoint as the study's evaluation did; every other
-tensor, including the BF16 token embedding, is an exact copy of its source words
-(`docs/maintainer/qwen4-35b-a3b-artifact.md`).
+The input is the BF16 Hugging Face checkpoint (`Qwen/Qwen4-35B-A3B`). `--quant` selects how the
+FP8 matrices and the NVFP4 routed experts are quantized
+(`docs/maintainer/qwen4-35b-a3b-artifact.md`, Section 3):
 
-    python3 -m tools.convert.qwen4_35b_a3b.convert \\
-      --model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16 \\
-      --study /ssdpool2nvme/local_llm/qwen4-study \\
-      --out models/qwen4-35b-a3b-nvfp4-fp8.ninfer
+- `rtn` (calibration-free): every FP8 matrix is row round-to-nearest and every routed expert is
+  stored-scale MSE NVFP4, both encoded from the checkpoint; the expert search runs on `--device`
+  (default `cuda`);
+- `gptq`: the S2 quantization study's FP8 GPTQ records and NVFP4 expert records under `--study`
+  are copied word for word, and the checkpoint's routed-expert tensors are never read.
+
+In both modes the attention input's query and key rows are round-to-nearest, and every other
+tensor, including the BF16 token embedding, is an exact copy of its source words.
+
+    python3 -m tools.convert.qwen4_35b_a3b.convert --quant rtn \\
+      --model $MODELS/qwen4-35b-a3b-bf16 --out models/qwen4-35b-a3b-nvfp4-fp8.ninfer
 
 The output must not exist. After writing, the converter re-reads the artifact and validates every
 object against its sources (`validate.py`), then writes `<out>.conversion.json`.
@@ -41,6 +45,7 @@ from tools.convert.qwen3_6.common import conversion as family_conversion
 from .inventory import (
     E2M1,
     EXPERTS,
+    FP8_TRANSFORMS,
     FRONTEND_RESOURCES,
     HIDDEN,
     INTERMEDIATE,
@@ -48,17 +53,31 @@ from .inventory import (
     MATRIX_SCALES,
     MODEL_ID,
     ROUTED_RECORDS,
-    STUDY_TRANSFORMS,
     WEIGHTS_ID,
     ObjectPlan,
+    Quantization,
     Transform,
     build_inventory,
 )
-from .materialize import encode_payload, encode_study_payload, materialize
-from .study import Study
+from .materialize import encode_fp8_payload, encode_payload, materialize
+from .rtn import EncodedExperts, RtnExperts, expert_checkpoint_names
+from .study import ExpertLayer, Study
 from .validate import validate_artifact
 
-RECIPE_ID = "qwen4_35b_a3b_nvfp4_fp8-v1"
+RECIPE_IDS = {
+    Quantization.RTN: "qwen4_35b_a3b_nvfp4_fp8-rtn-v1",
+    Quantization.GPTQ: "qwen4_35b_a3b_nvfp4_fp8-v1",
+}
+ENCODERS = {
+    Quantization.RTN: {
+        "fp8": "FP8 row round-to-nearest of every FP8 matrix",
+        "routed_experts": "stored-scale MSE NVFP4 (upstream stored_scale_mse) from the checkpoint",
+    },
+    Quantization.GPTQ: {
+        "fp8": "exact copy of the S2 study fp8_gptq records; attention q/k rows FP8 RTN",
+        "routed_experts": "exact repack of the S2 study gptq_mse expert store",
+    },
+}
 TOKEN_DOMAIN = 248077
 _THREADS = 8
 
@@ -139,8 +158,11 @@ _CHECKPOINT_TRANSFORMS = frozenset(
 )
 
 
-def preflight(plans: tuple[ObjectPlan, ...], reader: ShardReader, study: Study) -> None:
-    """Require every checkpoint tensor (with its dtype) and study record before any output."""
+def preflight(plans: tuple[ObjectPlan, ...], reader: ShardReader, study: Study | None) -> None:
+    """Require every checkpoint tensor (with its dtype) and study record before any output.
+
+    Without a study (`rtn` mode) the routed-expert tensors are checkpoint inputs too.
+    """
 
     names = sorted(
         {
@@ -150,6 +172,7 @@ def preflight(plans: tuple[ObjectPlan, ...], reader: ShardReader, study: Study) 
             for name in plan.sources
         }
         | {name for plan in plans for name in plan.reference}
+        | (set(expert_checkpoint_names()) if study is None else set())
     )
     missing = [name for name in names if not reader.has(name)]
     if missing:
@@ -162,26 +185,29 @@ def preflight(plans: tuple[ObjectPlan, ...], reader: ShardReader, study: Study) 
     ]
     if wrong:
         raise ValueError("unexpected source dtypes: " + ", ".join(wrong[:8]))
+    if study is None:
+        return
     for plan in plans:
-        if plan.transform is Transform.STUDY_FP8_ROWS:
+        if plan.transform is Transform.FP8_ROWS:
             for key, name in zip(plan.sources, plan.reference, strict=True):
                 study.fp8(key, tuple(reader.metadata([name])[name].shape))
-        elif plan.transform is Transform.STUDY_ATTENTION_INPUT:
+        elif plan.transform is Transform.FP8_ATTENTION_INPUT:
             name = plan.reference[2]
             study.fp8(plan.sources[0], tuple(reader.metadata([name])[name].shape))
 
 
-def _expert_records(study: Study, scale_words: np.ndarray) -> Iterator[memoryview]:
+def _expert_records(experts: Study | RtnExperts, scale_words: np.ndarray) -> Iterator[memoryview]:
     """Yield the records in (layer, expert) order and fill their multiplier words."""
 
     for layer in range(LAYERS):
-        source = study.expert_layer(layer)
+        started = time.perf_counter()
+        source: ExpertLayer | EncodedExperts = experts.expert_layer(layer)
         for expert in range(EXPERTS):
             scale_words[layer, expert] = source.scale_words(expert)
             record = encode_expert_tiles_record(source.words(expert), E2M1, HIDDEN, INTERMEDIATE)
             yield memoryview(record.numpy())
         del source
-        _log(f"  routed records: layer {layer} written")
+        _log(f"  routed records: layer {layer} written ({time.perf_counter() - started:.1f}s)")
 
 
 def _inventory_summary(plans: tuple[ObjectPlan, ...], objects) -> dict[str, object]:
@@ -205,17 +231,24 @@ def _peak_rss_bytes() -> int:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
 
 
-def convert(model: Path, study_root: Path, output: Path) -> Path:
+def convert(
+    model: Path,
+    quantization: Quantization,
+    study_root: Path | None,
+    device: torch.device,
+    output: Path,
+) -> Path:
     started = time.perf_counter()
     config = validate_config(model)
     frontend = frontend_bytes(model)
-    study = Study(study_root)
+    study = Study(study_root) if study_root is not None else None
     plans = build_inventory(frontend)
     with ShardReader(model) as reader:
         preflight(plans, reader, study)
+        experts = study if study is not None else RtnExperts(reader, device)
         # Create-only: claim the path before the writer truncates it.
         os.close(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
-        _log(f"preflight complete: {len(plans)} objects")
+        _log(f"preflight complete: {len(plans)} objects, quantization {quantization.value}")
         scale_words = np.zeros((LAYERS, EXPERTS, 3), dtype=np.uint32)
         identity = ArtifactIdentity(MODEL_ID, WEIGHTS_ID)
         with ArtifactWriter(output, identity, [plan.spec for plan in plans]) as writer:
@@ -224,14 +257,14 @@ def convert(model: Path, study_root: Path, output: Path) -> Path:
                 if plan.transform is Transform.RESOURCE:
                     payload: object = (model / plan.sources[0]).read_bytes()
                 elif name == ROUTED_RECORDS:
-                    payload = _expert_records(study, scale_words)
+                    payload = _expert_records(experts, scale_words)
                 elif name == MATRIX_SCALES:
                     # Written after the records, which filled every word.
                     payload = encode_direct(
                         torch.from_numpy(scale_words.view(np.float32).copy()), "FP32"
                     )
-                elif plan.transform in STUDY_TRANSFORMS:
-                    payload = encode_study_payload(plan, study, reader)
+                elif plan.transform in FP8_TRANSFORMS:
+                    payload = encode_fp8_payload(plan, reader, study)
                 else:
                     assert isinstance(plan.spec, TensorSpec)
                     payload = encode_payload(plan.spec, materialize(plan, reader))
@@ -241,27 +274,29 @@ def convert(model: Path, study_root: Path, output: Path) -> Path:
         objects = writer.objects
     write_seconds = time.perf_counter() - started
     _log(f"wrote {output} ({output.stat().st_size} bytes) in {write_seconds:.0f}s; validating")
-    validation = validate_artifact(output, model, Study(study_root), frontend, _log)
+    validation = validate_artifact(
+        output, model, Study(study_root) if study_root is not None else None, frontend, _log
+    )
+    source: dict[str, object] = {
+        "model": str(model.resolve()),
+        "safetensors_index_sha256": hashlib.sha256(
+            (model / "model.safetensors.index.json").read_bytes()
+        ).hexdigest(),
+    }
+    if study is not None and study_root is not None:
+        source["study"] = str(study_root.resolve())
+        source["study_files_sha256"] = dict(sorted(study.digests.items()))
     report = {
         "identity": {"model_id": MODEL_ID, "weights_id": WEIGHTS_ID},
         "target_key": "qwen4_35b_a3b",
-        "recipe_id": RECIPE_ID,
-        "encoders": {
-            "fp8": "exact copy of the S2 study fp8_gptq records; attention q/k rows FP8 RTN",
-            "routed_experts": "exact repack of the S2 study gptq_mse expert store",
-        },
-        "source": {
-            "model": str(model.resolve()),
-            "safetensors_index_sha256": hashlib.sha256(
-                (model / "model.safetensors.index.json").read_bytes()
-            ).hexdigest(),
-            "study": str(study_root.resolve()),
-            "study_files_sha256": dict(sorted(study.digests.items())),
-        },
+        "quantization": quantization.value,
+        "recipe_id": RECIPE_IDS[quantization],
+        "encoders": ENCODERS[quantization],
+        "source": source,
         "source_config": config,
         "converter": {
             "revision": family_conversion.converter_revision(Path(__file__).resolve().parents[3]),
-            "environment": family_conversion.environment(torch.device("cpu")),
+            "environment": family_conversion.environment(device),
             "torch_threads": torch.get_num_threads(),
         },
         "inventory": _inventory_summary(plans, objects),
@@ -277,11 +312,15 @@ def convert(model: Path, study_root: Path, output: Path) -> Path:
     return report_path
 
 
-def validate_only(model: Path, study_root: Path, artifact: Path) -> Path:
+def validate_only(
+    model: Path, quantization: Quantization, study_root: Path | None, artifact: Path
+) -> Path:
     validate_config(model)
-    validation = validate_artifact(artifact, model, Study(study_root), frontend_bytes(model), _log)
+    study = Study(study_root) if study_root is not None else None
+    validation = validate_artifact(artifact, model, study, frontend_bytes(model), _log)
     report = {
         "artifact": str(artifact.resolve()),
+        "quantization": quantization.value,
         "validation": validation.to_json(),
         "peak_rss_bytes": _peak_rss_bytes(),
     }
@@ -296,17 +335,36 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--model", type=Path, required=True, help="BF16 checkpoint directory")
-    parser.add_argument("--study", type=Path, required=True, help="S2 study root")
+    parser.add_argument(
+        "--quant",
+        choices=[mode.value for mode in Quantization],
+        required=True,
+        help="rtn (calibration-free) or gptq (S2 study payloads)",
+    )
+    parser.add_argument("--study", type=Path, help="S2 study root (required by --quant gptq)")
+    parser.add_argument(
+        "--device",
+        type=torch.device,
+        default=torch.device("cuda"),
+        help="device of the rtn expert encoder (default cuda; cpu takes hours)",
+    )
     parser.add_argument("--out", type=Path, required=True, help="artifact path (create-only)")
     parser.add_argument(
         "--validate-only", action="store_true", help="validate an existing --out artifact"
     )
     args = parser.parse_args()
+    quantization = Quantization(args.quant)
+    if (quantization is Quantization.GPTQ) != (args.study is not None):
+        parser.error("--study is required by --quant gptq and rejected by --quant rtn")
+    # The gptq mode and validation encode nothing on a device.
+    device = args.device if quantization is Quantization.RTN else torch.device("cpu")
+    if not args.validate_only and device.type == "cuda" and not torch.cuda.is_available():
+        parser.error("--device cuda: CUDA is not available to this PyTorch")
     torch.set_num_threads(_THREADS)
     if args.validate_only:
-        validate_only(args.model, args.study, args.out)
+        validate_only(args.model, quantization, args.study, args.out)
     else:
-        convert(args.model, args.study, args.out)
+        convert(args.model, quantization, args.study, device, args.out)
 
 
 if __name__ == "__main__":
