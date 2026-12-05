@@ -22,6 +22,9 @@
 #   NINFER_REBUILD_DUAL_BUILDER=1 rebuilds the image
 #   NINFER_MODELS_DIR           mounted read-only at /models when set
 #   NINFER_DATA_DIR             mounted read-only at /data when set (for example an n-gram table)
+#   NINFER_AI_DIR               mounted read-only at /ai when set (artifacts and tables referenced
+#                               by /ai paths)
+#   NINFER_DUAL_NO_START=1      create the container without starting it
 #   NINFER_BUILDER_MEMORY_GIB   container memory limit (default three quarters of host RAM)
 set -euo pipefail
 
@@ -124,12 +127,16 @@ fi
 if [[ -n "${NINFER_DATA_DIR:-}" ]]; then
   create_args+=(-v "${NINFER_DATA_DIR}:/data:ro")
 fi
+if [[ -n "${NINFER_AI_DIR:-}" ]]; then
+  create_args+=(-v "${NINFER_AI_DIR}:/ai:ro")
+fi
 
 if ! docker container inspect "$BUILDER" >/dev/null 2>&1; then
   echo "Creating dual-card builder container ${BUILDER}..."
   docker create "${create_args[@]}" "$IMAGE" sleep infinity >/dev/null
 fi
-if [[ "$(docker inspect -f '{{.State.Running}}' "$BUILDER")" != "true" ]]; then
+if [[ "${NINFER_DUAL_NO_START:-0}" != "1" &&
+  "$(docker inspect -f '{{.State.Running}}' "$BUILDER")" != "true" ]]; then
   docker start "$BUILDER" >/dev/null
 fi
 printf 'Dual-card builder: %s\nImage: %s\nBuild volume: %s -> /build\n' "$BUILDER" "$IMAGE" "$BUILD_VOL"
