@@ -216,7 +216,7 @@ mixer read; the head is a read-only HC read and the FP8 vocabulary head.
 
 First milestone (M1) reached 2026-11-14 on the interim artifact `qwen3.8-flash-next/f3-nvfp4`
 (NVFP4-RTN dense, NVFP4-RTN shared expert records, all experts in mapped host memory):
-teacher-forced prefill of 4 x 512 HOLDOUT tokens (`tools/parity/qwen3_8_flash_next`) against the
+teacher-forced prefill of 4 x 512 HOLDOUT tokens (`tools/parity/qwen4`) against the
 study harness running the same recipe (`study/scripts/parity_reference.py`): mean KL(reference ||
 engine) 0.0133 (p50 0.0008, p90 0.031, p99 0.20), top-1 agreement 96.8%, per sequence
 0.005-0.020, no non-finite values; the recipe itself is 0.101 from BF16 and the perturbation
@@ -228,7 +228,7 @@ same 4 x 512 tokens) is `study/results/parity_reference_final_4x512.npz`: the re
 BF16 (top-1 93.8%) against 0.101 for the interim recipe. Target code:
 `src/targets/qwen4/impl/{config.h,model_view.h,runtime/state.*,runtime/ple_feeder.*,
 runtime/forward.*}` with the leaf binder `src/targets/qwen3_8_flash_next/impl/load/binder.*`, driver
-`tools/parity/qwen3_8_flash_next/`.
+`tools/parity/qwen4/`.
 
 M1 scope: one request, eager, BF16 QSA state, no speculation, experts read
 through mapped host memory. Checked by teacher-forced logits on 4x512 tokens against the study
@@ -1770,7 +1770,7 @@ books.
 The target Program (`src/targets/qwen4/impl/runtime/`: eager chunks, B=1 decode
 graph, expert cache with admit, fill, commit and calibration warm start, BF16 paged QSA state of one
 lane) on `models/qwen3.8-flash-next-f3-fp8-nvfp4.ninfer`, measured with
-`ninfer_qwen3_8_flash_next_parity` (`tools/parity/qwen3_8_flash_next/`), RTX 5090, PCIe Gen4.
+`ninfer_qwen3_8_flash_next_parity` (`tools/parity/qwen4/`), RTX 5090, PCIe Gen4.
 
 - Teacher-forced parity on `data/parity_4x512.npy` against the study's same-recipe reference
   (`results/parity_reference_final_4x512.npz`; the recipe itself is KL 0.060 from BF16), 2044

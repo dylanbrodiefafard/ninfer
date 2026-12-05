@@ -1,8 +1,10 @@
-"""Compare ninfer_qwen3_8_flash_next_parity log-probabilities with the study's parity reference.
+"""Compare Qwen4-family parity driver log-probabilities with a study harness reference.
 
-Both inputs hold float16 log-softmax values [S, T-1, 248320] over every head row at positions
-0..T-2: the engine's `logprobs.npy` (parity driver, `--logits all`) and the reference `.npz`
-(`logprobs` key, produced by the study harness from the same tokens and artifact recipe). Prints
+Both inputs hold log-softmax values [S, T-1, vocabulary rows] over every head row at positions
+0..T-2: the engine's float16 `logprobs.npy` (ninfer_<leaf>_parity, `--logits all`) and the
+reference, a `.npz` with key `logprobs` or a `.npy` (the study harness's dump from the same tokens:
+the artifact recipe for parity, the BF16 teacher for quantization KL). `--sequences` restricts the
+summary to listed sequence indices, for example a panel's non-chat rows. Prints
 per-sequence and overall KL(reference || engine) mean, p50, p90, p99 and max and top-1 agreement. Differences
 come from implementation precision (BF16 residuals, kernel rounding, routing flips), so the
 result is a distribution, not an equality check.
@@ -29,18 +31,29 @@ def summary(kl: np.ndarray, top1: np.ndarray) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("engine", type=pathlib.Path, help="logprobs.npy from the parity driver")
-    parser.add_argument("reference", type=pathlib.Path, help="reference .npz with key logprobs")
+    parser.add_argument(
+        "reference", type=pathlib.Path, help="reference .npz with key logprobs, or a .npy"
+    )
+    parser.add_argument(
+        "--sequences",
+        type=lambda text: [int(index) for index in text.split(",")],
+        help="comma-separated sequence indices to compare (default: all)",
+    )
     args = parser.parse_args()
 
     engine = np.load(args.engine, mmap_mode="r")
-    with np.load(args.reference) as archive:
-        reference = archive["logprobs"]
+    if args.reference.suffix == ".npy":
+        reference = np.load(args.reference, mmap_mode="r")
+    else:
+        with np.load(args.reference) as archive:
+            reference = archive["logprobs"]
     if engine.shape != reference.shape:
         raise SystemExit(f"shape mismatch: engine {engine.shape}, reference {reference.shape}")
+    sequences = args.sequences if args.sequences is not None else range(engine.shape[0])
 
     all_kl: list[np.ndarray] = []
     all_top1: list[np.ndarray] = []
-    for s in range(engine.shape[0]):
+    for s in sequences:
         kl_rows: list[np.ndarray] = []
         top1_rows: list[np.ndarray] = []
         for p0 in range(0, engine.shape[1], POSITION_CHUNK):

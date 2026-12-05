@@ -1,5 +1,7 @@
-// Qwen3.8-Flash-Next teacher-forced parity driver (milestone M1 of
-// docs/maintainer/qwen3.8-flash-next-plan.md). It runs the target's Forward on token sequences and
+// Qwen4-family teacher-forced parity driver (Flash-Next milestone M1 of
+// docs/maintainer/qwen3.8-flash-next-plan.md; Qwen4-35B-A3B stage S6 of plans/qwen4-35b-a3b.md),
+// compiled once per leaf (targets/qwen4/impl/leaf.h). It runs the leaf's Forward on token
+// sequences and
 // writes raw dumps for comparison against the study harness (fnstudy/forward.py, Runner with
 // last_logits / keep_residual), checks chunked prefill against single-token steps, or
 // teacher-forces a token panel through the decode path (decode-forced mode).
@@ -8,7 +10,8 @@
 #include "ninfer/engine.h"
 #include "product/speculative_options.h"
 
-#include "targets/qwen3_8_flash_next/impl/load/binder.h"
+#include NINFER_QWEN4_LEAF_MODEL
+#include NINFER_QWEN4_LEAF_PACKAGE
 #include "artifact/reader.h"
 #include "targets/qwen4/impl/runtime/forward.h"
 #include "targets/qwen4/impl/runtime/program.h"
@@ -50,16 +53,19 @@
 
 namespace {
 
-namespace fn  = ninfer::targets::qwen3_8_flash_next;
-namespace fnt = ninfer::tools::flash_next;
+namespace fn  = ninfer::targets::NINFER_QWEN4_LEAF_NS;
+namespace fnt = ninfer::tools::qwen4;
 
-constexpr std::string_view kUsage = R"(usage: ninfer_qwen3_8_flash_next_parity [options]
+// Printed after "usage: <program>".
+constexpr std::string_view kUsage = R"( [options]
 
 Required:
-  --artifact PATH      qwen3.8-flash-next .ninfer artifact
+  --artifact PATH      .ninfer artifact of this build's leaf (qwen3.8-flash-next or
+                       qwen4-35b-a3b)
   --ngram-table PATH   int8_row n-gram table (ngram_table.int8.bin)
   --expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION
-                      optional gfx1201 decode helper; requires HIP-enabled build
+                      optional gfx1201 decode helper; requires the Flash-Next leaf in a
+                      HIP-enabled build
                       experimental: helper inference qualification remains pending
   --tokens PATH        token ids: a C-order int32 .npy [S,T], or raw little-endian I32 with
                        --sequences S sequences of equal length T
@@ -67,11 +73,13 @@ Required:
 
 Options:
   --sequences S        sequences in a raw token file (default 1)
-  --mode MODE          prefill (default), split, decode-forced, bench, trace, lanes-check,
-                       lanes-bench, lanes-trace, lanes-time, dflash-acceptance or pipeline-check
+  --mode MODE          prefill (default), split, retrieval, decode-forced, bench, trace,
+                       lanes-check, lanes-bench, lanes-trace, lanes-time, dflash-acceptance or
+                       pipeline-check
   --logits WHICH       last (default) or all (prefill mode)
   --residuals          also dump the residual after every layer (prefill mode)
-  --split K            split mode: prefill T-K tokens, then K single-token steps (default 8)
+  --split K            split and retrieval modes: prefill T-K tokens, then K single-token steps
+                       (default 8)
   --chunk N            widest prefill sub-chunk (default 512)
   --super-chunk N      widest layer-major prefill super-chunk, at least --chunk (default --chunk)
   --context N          QSA state capacity in tokens (default T; bench and trace modes: at least
@@ -97,7 +105,7 @@ Options:
                        product default); with --expert-helper-pci it also sets the link form (A8
                        sends E4M3 codes and row scales). Decode and verification stay A16.
                        lanes-bench passes it as the Engine's --expert-prefill-activation
-  --calib-counts PATH  CUDA-only cache warm-start '<i8' .npy [48,512] counts
+  --calib-counts PATH  CUDA-only cache warm-start '<i8' .npy [layers,experts] counts
                       helper mode uses its compiled profile; trace modes are CUDA-only
   --helper-pipeline on|off
                       with a helper, pipeline the rounds its policy admits as two lane halves
@@ -149,11 +157,18 @@ Prefill mode prefills every sequence independently from an empty state and write
   logprobs.npy               --logits all: float16 [S,T-1,248320], the log-softmax over all
                              248320 head rows at positions 0..T-2 (each predicting the next
                              token), the study harness's parity-reference layout
-  residual_s<s>_l<L>.bf16    BF16 [T,4,2560] after layer L (--residuals), token, stream, feature
+  residual_s<s>_l<L>.bf16    BF16 [T,4,hidden] after layer L (--residuals), token, stream,
+                             feature
 Split mode compares the logits of positions T-K..T-1 from one teacher-forced prefill (chunked
 by --chunk) with those of a prefill of T-K tokens followed by K single-token steps, and writes
 split_s<s>.json: per position the max and mean absolute logit difference, KL(prefill || steps)
 and top-1 agreement.
+Retrieval mode runs only the candidate side of split mode on a Program that keeps last-position
+logits (no all-column head buffer, so it reaches the leaf's native QSA capacity): a prefill of T-K
+tokens, then K teacher-forced single-token steps. It writes retrieval_s<s>.json: per position
+p in T-K..T-2 the next token tokens[p+1], the greedy (argmax) token and its log-probability, and
+the next token's log-probability, which a needle-in-a-haystack panel scores as exact greedy
+retrieval of its answer.
 Decode-forced mode writes the prefill mode's logprobs.npy (float16 [S,T-1,248320], identical
 layout and log-softmax) but produces it through the decode path the Engine uses, so an expert
 helper participates: per sequence, position 0 comes from a one-token prefill (always local on
@@ -217,9 +232,11 @@ conditional accept-walk counts to dflash_acceptance.json, not integrated accepta
 Trace mode prefills the first --prompt-lengths prompt, saves the expert cache's post-prefill
 state, then runs --decode eager single-token steps (the decode graph's kernels and cache
 transitions) on greedy tokens, or with --teacher on the tokens that follow the prompt, and writes:
-  routes.npy                 int32 [N,48,10]: the routed expert ids of every step and layer
-  codecs.npy                 uint8 [48,512]: each expert's record codec (0 NVFP4, 1 F3)
-  owner_p<c>.npy             int32 [slots]: post-prefill owner (l * 512 + e, or -1) of each slot
+  routes.npy                 int32 [N,layers,top-k]: the routed expert ids of every step and
+                             layer
+  codecs.npy                 uint8 [layers,experts]: each expert's record codec (0 NVFP4, 1 F3)
+  owner_p<c>.npy             int32 [slots]: post-prefill owner (l * experts + e, or -1) of each
+                             slot
                              of pool c (0 NVFP4, 1 F3)
   referenced_p<c>.npy        uint8 [slots]: post-prefill CLOCK reference bits of pool c
   clock_hands.npy            int32 [2]: post-prefill CLOCK hands
@@ -238,6 +255,7 @@ struct Options {
     std::filesystem::path out;
     std::int64_t sequences      = 1;
     bool split_mode             = false;
+    bool retrieval_mode         = false;
     bool bench_mode             = false;
     bool trace_mode             = false;
     bool decode_forced_mode     = false;
@@ -279,7 +297,7 @@ struct Options {
     std::filesystem::path interleave_file;
     // lanes-bench: lane i's prompt is prompt index i + prompt_offset of the token stream.
     std::int32_t prompt_offset = 0;
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
     fn::HelperPipeline helper_pipeline = fn::HelperPipeline::Enabled;
     fn::ExpertSideTable expert_sides;
     bool expert_adaptive = false;
@@ -345,15 +363,17 @@ Options parse(std::span<char*> args) {
             options.sequences = parse_int(value(), flag);
         } else if (flag == "--mode") {
             const std::string_view mode = value();
-            if (mode != "prefill" && mode != "split" && mode != "decode-forced" &&
-                mode != "bench" && mode != "trace" && mode != "lanes-check" &&
-                mode != "lanes-bench" && mode != "lanes-trace" && mode != "lanes-time" &&
-                mode != "dflash-acceptance" && mode != "pipeline-check") {
-                throw std::invalid_argument("--mode: prefill, split, bench, trace, lanes-check, "
+            if (mode != "prefill" && mode != "split" && mode != "retrieval" &&
+                mode != "decode-forced" && mode != "bench" && mode != "trace" &&
+                mode != "lanes-check" && mode != "lanes-bench" && mode != "lanes-trace" &&
+                mode != "lanes-time" && mode != "dflash-acceptance" && mode != "pipeline-check") {
+                throw std::invalid_argument("--mode: prefill, split, retrieval, decode-forced, "
+                                            "bench, trace, lanes-check, "
                                             "lanes-bench, lanes-trace, lanes-time, "
                                             "dflash-acceptance or pipeline-check");
             }
             options.split_mode             = mode == "split";
+            options.retrieval_mode         = mode == "retrieval";
             options.decode_forced_mode     = mode == "decode-forced";
             options.bench_mode             = mode == "bench";
             options.trace_mode             = mode == "trace";
@@ -394,30 +414,30 @@ Options parse(std::span<char*> args) {
             if (which != "on" && which != "off") {
                 throw std::invalid_argument("--helper-pipeline: on or off");
             }
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
             options.helper_pipeline =
                 which == "on" ? fn::HelperPipeline::Enabled : fn::HelperPipeline::Disabled;
 #else
-            throw std::invalid_argument(
-                "--helper-pipeline requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+            throw std::invalid_argument("--helper-pipeline requires a helper leaf built with "
+                                        "NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
 #endif
         } else if (flag == "--expert-side-table") {
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
             options.expert_sides = fn::read_expert_side_table(std::filesystem::path(value()));
 #else
-            throw std::invalid_argument(
-                "--expert-side-table requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+            throw std::invalid_argument("--expert-side-table requires a helper leaf built with "
+                                        "NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
 #endif
         } else if (flag == "--expert-residency") {
             const std::string_view which = value();
             if (which != "static" && which != "adaptive") {
                 throw std::invalid_argument("--expert-residency: static or adaptive");
             }
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
             options.expert_adaptive = which == "adaptive";
 #else
-            throw std::invalid_argument(
-                "--expert-residency requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+            throw std::invalid_argument("--expert-residency requires a helper leaf built with "
+                                        "NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
 #endif
         } else if (flag == "--expert-route-profile") {
             options.expert_route_profile = std::filesystem::path(value());
@@ -522,7 +542,8 @@ Options parse(std::span<char*> args) {
         options.out.empty()) {
         throw std::invalid_argument("--artifact, --ngram-table, --tokens and --out are required");
     }
-    ninfer::targets::validate_expert_helper_option(options.expert_helper_pci, "qwen3.8-flash-next");
+    ninfer::targets::validate_expert_helper_option(options.expert_helper_pci,
+                                                   fn::Package::model_id);
     if (options.expert_helper_pci &&
         (!options.calib_counts.empty() || options.trace_mode || options.lanes_trace_mode)) {
         throw std::invalid_argument(
@@ -539,7 +560,7 @@ Options parse(std::span<char*> args) {
         throw std::invalid_argument("--spec applies only to lanes-bench, lanes-trace, lanes-time "
                                     "and pipeline-check; dflash-acceptance fixes K=3");
     }
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
     if (options.expert_adaptive && (!options.lanes_time_mode || !options.expert_helper_pci)) {
         throw std::invalid_argument("--expert-residency adaptive needs lanes-time mode and "
                                     "--expert-helper-pci");
@@ -613,11 +634,12 @@ TokenFile read_tokens(const std::filesystem::path& path, std::int64_t raw_sequen
     return out;
 }
 
-// Calibration routing counts: a C-order '<i8' .npy [48,512] of nonnegative counts.
+// Calibration routing counts: a C-order '<i8' .npy [layers,experts] of nonnegative counts.
 std::vector<std::uint64_t> read_counts(const std::filesystem::path& path) {
     const fnt::NpyArray array = fnt::read_npy(path, "<i8", sizeof(std::int64_t));
-    if (array.shape != std::vector<std::int64_t>{fn::kLayers, ninfer::ops::kMoeExperts}) {
-        throw std::runtime_error(path.string() + " must hold [48,512] counts");
+    if (array.shape != std::vector<std::int64_t>{fn::kLayers, fn::kMoeExperts}) {
+        throw std::runtime_error(path.string() + " must hold [" + std::to_string(fn::kLayers) +
+                                 "," + std::to_string(fn::kMoeExperts) + "] counts");
     }
     std::vector<std::int64_t> counts(array.data.size() / sizeof(std::int64_t));
     std::memcpy(counts.data(), array.data.data(), array.data.size());
@@ -761,7 +783,7 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
         .expert_cache_bytes   = std::nullopt,
         .calib_counts         = calib_counts,
         .expert_helper_pci    = options.expert_helper_pci,
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
         .helper_pipeline  = options.helper_pipeline,
         .expert_sides     = options.expert_sides,
         .expert_residency = options.expert_adaptive ? fn::ExpertResidencyMode::Adaptive
@@ -933,7 +955,7 @@ int run_bench(const Options& options, std::span<const std::int32_t> stream_token
     // The prompt, one warm-up round and the timed rounds, or --context when larger.
     const std::int64_t context =
         std::max<std::int64_t>(std::int64_t{longest} + 1 + options.decode_tokens, options.context);
-    if (context > ninfer::ops::kFlashNextQsa.native_capacity) {
+    if (context > fn::kQsa.native_capacity) {
         throw std::invalid_argument("prompt plus decode steps exceed the context capacity");
     }
     fn::Program program(model,
@@ -1049,7 +1071,7 @@ void dump_cache_state(fn::Program& program, const std::filesystem::path& dir,
     const auto frequency = download<std::int32_t>(cache.frequency.counts, device.stream);
     const auto lookups   = download<std::int32_t>(cache.frequency.lookups, device.stream);
     write_npy(dir / "frequency.npy", "<i4",
-              std::array<std::int64_t, 2>{fn::kLayers, ninfer::ops::kMoeExperts},
+              std::array<std::int64_t, 2>{fn::kLayers, fn::kMoeExperts},
               std::span<const std::int32_t>(frequency));
     write_npy(dir / "frequency_lookups.npy", "<i4", std::array<std::int64_t, 1>{1},
               std::span<const std::int32_t>(lookups));
@@ -1065,9 +1087,8 @@ void dump_cache_state(fn::Program& program, const std::filesystem::path& dir,
         return static_cast<std::uint8_t>(address & 1U);
     });
     write_npy(dir / "codecs.npy", "|u1",
-              std::array<std::int64_t, 2>{static_cast<std::int64_t>(codecs.size()) /
-                                              ninfer::ops::kMoeExperts,
-                                          ninfer::ops::kMoeExperts},
+              std::array<std::int64_t, 2>{
+                  static_cast<std::int64_t>(codecs.size()) / fn::kMoeExperts, fn::kMoeExperts},
               std::span<const std::uint8_t>(codecs));
 }
 
@@ -1089,7 +1110,7 @@ int run_trace(const Options& options, std::span<const std::int32_t> stream_token
                                                         : read_counts(options.calib_counts);
     const std::int64_t context =
         std::max<std::int64_t>(std::int64_t{length} + options.decode_tokens, options.context);
-    if (context > ninfer::ops::kFlashNextQsa.native_capacity) {
+    if (context > fn::kQsa.native_capacity) {
         throw std::invalid_argument("prompt plus decode steps exceed the context capacity");
     }
     fn::Program program(model,
@@ -1108,14 +1129,13 @@ int run_trace(const Options& options, std::span<const std::int32_t> stream_token
     // T = 1, with the routes observable after each layer's moe_route.
     fnt::NpyWriter routes(
         options.out / "routes.npy", "<i4",
-        std::array<std::int64_t, 3>{options.decode_tokens, fn::kLayers, ninfer::ops::kMoeTopK});
-    std::vector<std::int32_t> step_routes(static_cast<std::size_t>(fn::kLayers) *
-                                          ninfer::ops::kMoeTopK);
+        std::array<std::int64_t, 3>{options.decode_tokens, fn::kLayers, fn::kMoeTopK});
+    std::vector<std::int32_t> step_routes(static_cast<std::size_t>(fn::kLayers) * fn::kMoeTopK);
     fn::ForwardObserver observer;
     observer.after_route = [&](std::int32_t layer, const ninfer::Tensor& ids) {
         const std::vector<std::int32_t> routed = download<std::int32_t>(ids, device.stream);
-        std::ranges::copy(routed, step_routes.begin() +
-                                      static_cast<std::ptrdiff_t>(layer) * ninfer::ops::kMoeTopK);
+        std::ranges::copy(routed,
+                          step_routes.begin() + static_cast<std::ptrdiff_t>(layer) * fn::kMoeTopK);
     };
     std::ofstream report(options.out / "trace.json");
     const fn::ExpertSlotPlan& plan = program.experts().plan();
@@ -1221,7 +1241,7 @@ std::uint64_t image_digest(std::span<const std::byte> bytes) {
     return (hash ^ tail) * kPrime;
 }
 
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
 // Digests of one lane's continuation image (State::continuation_tail_logits): the state before
 // the tail logits (GDN convolution and recurrent slots, PLE history), the tail logits (the head's
 // output), and the state after them (DFlash2 context, pending features and metadata).
@@ -1234,9 +1254,9 @@ struct ImageDigest {
 // One verification's results: logits, features and routes read before its commit, and one image
 // digest per row after it.
 struct PipelineObservation {
-    std::vector<std::uint16_t> logits;   // BF16 [248320, T]; empty for a speculative round
+    std::vector<std::uint16_t> logits;   // BF16 [vocabulary rows, T]; empty for a speculative round
     std::vector<std::uint16_t> features; // BF16 [features, T], DFlash2 target features
-    std::vector<std::int32_t> routes;    // I32 [48][10, T], each layer's routed experts
+    std::vector<std::int32_t> routes;    // I32 [layers][top-k, T], each layer's routed experts
     std::vector<ImageDigest> images;
 };
 
@@ -1269,7 +1289,7 @@ struct ExactComparison {
                     std::size_t first_row, std::size_t rows, std::size_t width, bool drafter) {
         const std::size_t columns       = rows * width;
         const std::size_t first         = first_row * width;
-        const std::size_t whole_columns = whole.routes.size() / fn::kLayers / ninfer::ops::kMoeTopK;
+        const std::size_t whole_columns = whole.routes.size() / fn::kLayers / fn::kMoeTopK;
         const std::size_t per_feature   = whole.features.size() / whole_columns;
         feature_columns =
             differing_columns(std::span<const std::uint16_t>(whole.features), first,
@@ -1278,12 +1298,11 @@ struct ExactComparison {
             const auto l = static_cast<std::size_t>(layer);
             route_columns += differing_columns(
                 std::span<const std::int32_t>(whole.routes)
-                    .subspan(l * whole_columns * ninfer::ops::kMoeTopK,
-                             whole_columns * ninfer::ops::kMoeTopK),
+                    .subspan(l * whole_columns * fn::kMoeTopK, whole_columns * fn::kMoeTopK),
                 first,
                 std::span<const std::int32_t>(part.routes)
-                    .subspan(l * columns * ninfer::ops::kMoeTopK, columns * ninfer::ops::kMoeTopK),
-                columns, ninfer::ops::kMoeTopK);
+                    .subspan(l * columns * fn::kMoeTopK, columns * fn::kMoeTopK),
+                columns, fn::kMoeTopK);
         }
         for (std::size_t row = 0; row < rows; ++row) {
             const ImageDigest& w = whole.images[first_row + row];
@@ -1339,7 +1358,7 @@ struct ExactComparison {
 // Writes pipeline_check.json; returns 1 when any exact comparison of a shape with a fixed mirror
 // set differs or no pipelined shape kept its mirror set, and 0 otherwise.
 int run_pipeline_check(const Options& options, std::span<const std::int32_t> stream_tokens) {
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
     if (!options.expert_helper_pci) {
         throw std::invalid_argument("pipeline-check needs --expert-helper-pci");
     }
@@ -1561,7 +1580,7 @@ int run_pipeline_check(const Options& options, std::span<const std::int32_t> str
     static_cast<void>(options);
     static_cast<void>(stream_tokens);
     throw std::invalid_argument(
-        "pipeline-check requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+        "pipeline-check requires a helper leaf built with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
 #endif
 }
 
@@ -1828,7 +1847,7 @@ int run_lanes_check(const Options& options, std::span<const std::int32_t> stream
 // i + --prompt-offset, then --decode greedy rounds run through eager plain decode or captured
 // fixed-K native verification, writing into <out>/c<C>/:
 //   owner_p<c>.npy, referenced_p<c>.npy, clock_hands.npy, codecs.npy  post-prefill cache state
-//   routes.npy   int32 [rounds,48,C,W,10]: routed expert ids per layer, lane and column
+//   routes.npy   int32 [rounds,layers,C,W,top-k]: routed expert ids per layer, lane and column
 //   frequency.npy, frequency_lookups.npy  exact post-prefill admission-filter state
 //   trace.json   slot counts and, per bucket of --bucket rounds, the device counters' lookups and
 //                misses per codec
@@ -1858,9 +1877,9 @@ int run_lanes_trace(const Options& options, std::span<const std::int32_t> stream
                                         "prompt tokens");
         }
         const std::int64_t context =
-            options.kv_capacity ? std::min<std::int64_t>(*options.kv_capacity / lanes,
-                                                         ninfer::ops::kFlashNextQsa.native_capacity)
-                                : std::max<std::int64_t>(reserve, options.context);
+            options.kv_capacity
+                ? std::min<std::int64_t>(*options.kv_capacity / lanes, fn::kQsa.native_capacity)
+                : std::max<std::int64_t>(reserve, options.context);
         if (context < reserve) {
             throw std::invalid_argument("lanes-trace: the lane context is below the prompt and "
                                         "the decode rounds");
@@ -1886,11 +1905,11 @@ int run_lanes_trace(const Options& options, std::span<const std::int32_t> stream
         }
         dump_cache_state(program, dir, device);
 
-        const auto per_layer = static_cast<std::size_t>(lanes) * static_cast<std::size_t>(width) *
-                               ninfer::ops::kMoeTopK;
+        const auto per_layer =
+            static_cast<std::size_t>(lanes) * static_cast<std::size_t>(width) * fn::kMoeTopK;
         fnt::NpyWriter routes(
             dir / "routes.npy", "<i4",
-            std::array<std::int64_t, 5>{rounds, fn::kLayers, lanes, width, ninfer::ops::kMoeTopK});
+            std::array<std::int64_t, 5>{rounds, fn::kLayers, lanes, width, fn::kMoeTopK});
         std::vector<std::int32_t> round_routes(static_cast<std::size_t>(fn::kLayers) * per_layer);
         fn::ForwardObserver observer;
         observer.after_route = [&](std::int32_t layer, const ninfer::Tensor& ids) {
@@ -1994,9 +2013,9 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
                                         "prompt and anchor tokens");
         }
         const std::int64_t context =
-            options.kv_capacity ? std::min<std::int64_t>(*options.kv_capacity / lanes,
-                                                         ninfer::ops::kFlashNextQsa.native_capacity)
-                                : std::max<std::int64_t>(reserve, options.context);
+            options.kv_capacity
+                ? std::min<std::int64_t>(*options.kv_capacity / lanes, fn::kQsa.native_capacity)
+                : std::max<std::int64_t>(reserve, options.context);
         if (context < reserve) {
             throw std::invalid_argument("lanes-time: the lane context is below the prompt and "
                                         "the decode rounds");
@@ -2070,7 +2089,7 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
             round_sides.push_back(program.last_round().sides);
             if (round >= options.warmup) { steady.add(round_sides.back()); }
             // The Engine's settled boundary: movement and refill service between rounds.
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
             const bool service = options.expert_adaptive || !options.expert_route_profile.empty();
 #else
             const bool service = !options.expert_route_profile.empty();
@@ -2230,6 +2249,46 @@ int run_decode_forced(const Options& options, std::span<const std::int32_t> all_
     return 0;
 }
 
+// Retrieval report: per position p in [first, T-1) of the stepped logits (row p - first, BF16
+// [K, vocabulary rows]), the next token tokens[p+1], the argmax row and its log-probability,
+// and the next token's log-probability under a full-row log-softmax in double precision.
+void write_retrieval_report(const std::filesystem::path& path, std::span<const std::int32_t> tokens,
+                            std::int32_t first, std::span<const std::uint16_t> stepped,
+                            double prefill_seconds) {
+    constexpr auto kVocab = static_cast<std::size_t>(fn::kVocabRows);
+    const auto length     = static_cast<std::int32_t>(tokens.size());
+    std::ofstream report(path);
+    report << std::setprecision(9) << "{\"prefill_tokens\": " << first
+           << ", \"prefill_seconds\": " << prefill_seconds << ", \"positions\": [\n";
+    for (std::int32_t p = first; p + 1 < length; ++p) {
+        const std::span<const std::uint16_t> row =
+            stepped.subspan(static_cast<std::size_t>(p - first) * kVocab, kVocab);
+        std::size_t argmax = 0;
+        double max_value   = bf16_value(row[0]);
+        for (std::size_t v = 1; v < kVocab; ++v) {
+            const double value = bf16_value(row[v]);
+            if (value > max_value) {
+                max_value = value;
+                argmax    = v;
+            }
+        }
+        double sum = 0.0;
+        for (const std::uint16_t bits : row) { sum += std::exp(bf16_value(bits) - max_value); }
+        const double log_normalizer = max_value + std::log(sum);
+        const std::int32_t target   = tokens[static_cast<std::size_t>(p) + 1];
+        if (target < 0 || target >= fn::kVocabRows) {
+            throw std::invalid_argument("retrieval target token is outside the vocabulary rows");
+        }
+        report << "  {\"position\": " << p << ", \"target\": " << target
+               << ", \"argmax\": " << argmax
+               << ", \"argmax_logprob\": " << max_value - log_normalizer << ", \"target_logprob\": "
+               << bf16_value(row[static_cast<std::size_t>(target)]) - log_normalizer << "}"
+               << (p + 2 < length ? ",\n" : "\n");
+    }
+    report << "]}\n";
+    if (!report) { throw std::runtime_error("cannot write the retrieval report"); }
+}
+
 int run(const Options& options) {
     const TokenFile token_file                  = read_tokens(options.tokens, options.sequences);
     const std::vector<std::int32_t>& all_tokens = token_file.tokens;
@@ -2240,7 +2299,7 @@ int run(const Options& options) {
     if (options.decode_forced_mode) { return run_decode_forced(options, all_tokens, sequences); }
     if (options.bench_mode) { return run_bench(options, all_tokens); }
     if (options.lanes_check_mode) {
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
         // Each batched lane is compared with its solo (one-row) run, so a table whose side
         // depends on the row count would add a side change to the compared numerics.
         const std::int32_t helper_classes = options.expert_sides.helper_classes();
@@ -2256,7 +2315,7 @@ int run(const Options& options) {
     if (options.lanes_trace_mode) { return run_lanes_trace(options, all_tokens); }
     if (options.lanes_time_mode) { return run_lanes_time(options, all_tokens); }
     if (options.pipeline_check_mode) {
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
         // A pipelined half (class rows, W, Halves) is compared exactly with that half run alone
         // (its own rows, W, Whole), so both must route mirrors to the same card.
         const std::int32_t helper_classes = options.expert_sides.helper_classes();
@@ -2270,10 +2329,11 @@ int run(const Options& options) {
     if (options.trace_mode) { return run_trace(options, all_tokens); }
     const auto length =
         static_cast<std::int32_t>(all_tokens.size() / static_cast<std::size_t>(sequences));
-    if (!options.split_mode && options.all_logits && length < 2) {
+    const bool prefill_mode = !options.split_mode && !options.retrieval_mode;
+    if (prefill_mode && options.all_logits && length < 2) {
         throw std::invalid_argument("--logits all needs sequences of at least two tokens");
     }
-    if (options.split_mode && (options.split < 1 || options.split >= length)) {
+    if (!prefill_mode && (options.split < 1 || options.split >= length)) {
         throw std::invalid_argument("--split must be in [1, T)");
     }
     std::filesystem::create_directories(options.out);
@@ -2284,19 +2344,20 @@ int run(const Options& options) {
     const std::vector<std::uint64_t> calib_counts = options.calib_counts.empty()
                                                         ? std::vector<std::uint64_t>{}
                                                         : read_counts(options.calib_counts);
-    fn::Program program(model,
-                        program_options_for(options, options.context > 0 ? options.context : length,
-                                            options.split_mode || options.all_logits
-                                                ? fn::LogitColumns::All
-                                                : fn::LogitColumns::Last,
-                                            calib_counts),
-                        device);
+    fn::Program program(
+        model,
+        program_options_for(options, options.context > 0 ? options.context : length,
+                            options.split_mode || (prefill_mode && options.all_logits)
+                                ? fn::LogitColumns::All
+                                : fn::LogitColumns::Last,
+                            calib_counts),
+        device);
     print_plan(program);
     fn::Forward& forward = program.forward();
 
     constexpr auto kVocab = static_cast<std::size_t>(fn::kVocabRows);
     std::unique_ptr<fnt::NpyWriter> logprobs;
-    if (!options.split_mode && options.all_logits) {
+    if (prefill_mode && options.all_logits) {
         const std::array<std::int64_t, 3> shape{sequences, length - 1, fn::kVocabRows};
         logprobs = std::make_unique<fnt::NpyWriter>(options.out / "logprobs.npy", "<f2", shape);
     }
@@ -2305,7 +2366,7 @@ int run(const Options& options) {
             all_tokens.data() + static_cast<std::size_t>(s) * static_cast<std::size_t>(length),
             static_cast<std::size_t>(length));
         const std::string tag = "s" + std::to_string(s);
-        if (!options.split_mode) {
+        if (prefill_mode) {
             const auto logits_path = options.out / ("logits_" + tag + ".bf16");
             std::filesystem::remove(logits_path);
             const fn::LogitsSink sink = [&](const ninfer::Tensor& logits, std::int32_t position) {
@@ -2344,23 +2405,9 @@ int run(const Options& options) {
             continue;
         }
 
-        // Reference: teacher-forced prefill of all T tokens, keeping positions T-K..T-1.
         const std::int32_t first = length - options.split;
-        std::vector<std::uint16_t> reference(static_cast<std::size_t>(options.split) * kVocab);
-        const fn::Lane reference_lane = open_greedy(program, length);
-        forward.prefill(
-            reference_lane, tokens, [&](const ninfer::Tensor& logits, std::int32_t position) {
-                const std::vector<std::uint16_t> host = download_bf16(logits, device.stream);
-                const auto columns                    = static_cast<std::int32_t>(logits.ne[1]);
-                for (std::int32_t c = 0; c < columns; ++c) {
-                    const std::int32_t p = position + c;
-                    if (p < first) { continue; }
-                    std::copy_n(host.begin() + static_cast<std::ptrdiff_t>(c) * kVocab, kVocab,
-                                reference.begin() +
-                                    static_cast<std::ptrdiff_t>(p - first) * kVocab);
-                }
-            });
-        // Candidate: prefill of T-K tokens, then K single-token steps.
+        // Candidate: prefill of T-K tokens, then K single-token steps. Each call's sink receives
+        // at least its last position's logits; only that column is kept.
         std::vector<std::uint16_t> stepped(static_cast<std::size_t>(options.split) * kVocab);
         const fn::LogitsSink step_sink = [&](const ninfer::Tensor& logits, std::int32_t position) {
             const std::int32_t last = position + static_cast<std::int32_t>(logits.ne[1]) - 1;
@@ -2369,6 +2416,41 @@ int run(const Options& options) {
             std::copy_n(host.end() - static_cast<std::ptrdiff_t>(kVocab), kVocab,
                         stepped.begin() + static_cast<std::ptrdiff_t>(last - first) * kVocab);
         };
+        if (options.retrieval_mode) {
+            const fn::Lane lane      = open_greedy(program, length);
+            const auto prefill_start = std::chrono::steady_clock::now();
+            forward.prefill(lane, tokens.first(static_cast<std::size_t>(first)), step_sink);
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            const double prefill_seconds = seconds_since(prefill_start);
+            for (std::int32_t p = first; p < length; ++p) {
+                forward.prefill(lane, tokens.subspan(static_cast<std::size_t>(p), 1), step_sink);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            program.close_lane(lane);
+            write_retrieval_report(options.out / ("retrieval_" + tag + ".json"), tokens, first,
+                                   stepped, prefill_seconds);
+            std::cerr << "sequence " << s << ": " << length << " tokens, prefill of " << first
+                      << " in " << prefill_seconds << " s\n";
+            continue;
+        }
+
+        // Reference: teacher-forced prefill of all T tokens, keeping positions T-K..T-1. Chunks
+        // that end before T-K are not downloaded.
+        std::vector<std::uint16_t> reference(static_cast<std::size_t>(options.split) * kVocab);
+        const fn::Lane reference_lane = open_greedy(program, length);
+        forward.prefill(
+            reference_lane, tokens, [&](const ninfer::Tensor& logits, std::int32_t position) {
+                const auto columns = static_cast<std::int32_t>(logits.ne[1]);
+                if (position + columns <= first) { return; }
+                const std::vector<std::uint16_t> host = download_bf16(logits, device.stream);
+                for (std::int32_t c = 0; c < columns; ++c) {
+                    const std::int32_t p = position + c;
+                    if (p < first) { continue; }
+                    std::copy_n(host.begin() + static_cast<std::ptrdiff_t>(c) * kVocab, kVocab,
+                                reference.begin() +
+                                    static_cast<std::ptrdiff_t>(p - first) * kVocab);
+                }
+            });
         program.close_lane(reference_lane);
         const fn::Lane lane = open_greedy(program, length);
         forward.prefill(lane, tokens.first(static_cast<std::size_t>(first)), step_sink);
@@ -2406,12 +2488,12 @@ int main(int argc, char** argv) {
     try {
         const std::span<char*> args(argv + 1, static_cast<std::size_t>(argc - 1));
         if (args.empty() || std::string_view(args[0]) == "--help") {
-            std::cout << kUsage;
+            std::cout << "usage: " << argv[0] << kUsage;
             return args.empty() ? 2 : 0;
         }
         return run(parse(args));
     } catch (const std::exception& error) {
-        std::cerr << "qwen3_8_flash_next parity failed: " << error.what() << '\n';
+        std::cerr << "parity failed: " << error.what() << '\n';
         return 1;
     }
 }

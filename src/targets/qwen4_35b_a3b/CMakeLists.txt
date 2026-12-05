@@ -28,3 +28,17 @@ set_source_files_properties(${qwen4_35b_a3b_engine_sources} TARGET_DIRECTORY nin
   PROPERTIES COMPILE_DEFINITIONS "${qwen4_35b_a3b_definitions}")
 target_include_directories(ninfer_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/export)
 target_link_libraries(ninfer_engine PRIVATE ninfer_qwen4_35b_a3b)
+
+if(BUILD_TESTING)
+  # The Qwen4-family teacher-forced parity, chunking and retrieval driver (tools/parity/qwen4) as
+  # this leaf.
+  add_executable(ninfer_qwen4_35b_a3b_parity
+    ${PROJECT_SOURCE_DIR}/tools/parity/qwen4/parity.cpp
+    ${PROJECT_SOURCE_DIR}/tools/parity/qwen4/npy.cpp)
+  ninfer_qwen4_leaf(ninfer_qwen4_35b_a3b_parity qwen4_35b_a3b MODEL PACKAGE)
+  target_link_libraries(ninfer_qwen4_35b_a3b_parity PRIVATE ninfer_qwen4_35b_a3b ninfer_engine)
+  target_include_directories(ninfer_qwen4_35b_a3b_parity PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
+    ${CMAKE_CURRENT_SOURCE_DIR}/export)
+  ninfer_internal_includes(ninfer_qwen4_35b_a3b_parity)
+endif()

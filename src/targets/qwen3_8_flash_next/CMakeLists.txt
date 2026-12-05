@@ -44,10 +44,11 @@ target_include_directories(ninfer_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/exp
 target_link_libraries(ninfer_engine PRIVATE ninfer_qwen3_8_flash_next)
 
 if(BUILD_TESTING)
-  # Teacher-forced parity and chunking self-consistency driver; tools/parity/qwen3_8_flash_next.
+  # The Qwen4-family teacher-forced parity, chunking and timing driver (tools/parity/qwen4) as
+  # this leaf.
   add_executable(ninfer_qwen3_8_flash_next_parity
-    ${PROJECT_SOURCE_DIR}/tools/parity/qwen3_8_flash_next/parity.cpp
-    ${PROJECT_SOURCE_DIR}/tools/parity/qwen3_8_flash_next/npy.cpp)
+    ${PROJECT_SOURCE_DIR}/tools/parity/qwen4/parity.cpp
+    ${PROJECT_SOURCE_DIR}/tools/parity/qwen4/npy.cpp)
   ninfer_qwen4_leaf(ninfer_qwen3_8_flash_next_parity qwen3_8_flash_next MODEL PACKAGE)
   target_link_libraries(ninfer_qwen3_8_flash_next_parity PRIVATE ninfer_qwen3_8_flash_next ninfer_engine)
   target_include_directories(ninfer_qwen3_8_flash_next_parity PRIVATE

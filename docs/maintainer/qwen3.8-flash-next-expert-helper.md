@@ -643,7 +643,7 @@ relative error, never choose a tolerance just to pass the observed maximum. Stab
 finite results, route-slot association and both BF16 rounding boundaries (helper export and
 join output) are separately checked; the local partial enters the join unrounded.
 
-Program qualification extends `tools/parity/qwen3_8_flash_next/{parity.cpp,compare.py}` with the
+Program qualification extends `tools/parity/qwen4/{parity.cpp,compare.py}` with the
 helper option and matched teacher forcing. Run the existing 4×512 study-reference panel,
 split-prefill/decode checks and long decode continuations, with NVFP4 KV as default; add BF16 KV
 only to isolate the arithmetic change. Compare helper-on against CUDA-only at **identical C,
