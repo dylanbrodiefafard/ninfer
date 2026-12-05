@@ -1,7 +1,7 @@
 #pragma once
 
-// The routed-expert records of a qwen3.8-flash-next artifact, read once at startup and delivered
-// to whichever destination the Program's placement gives each record
+// The routed-expert records of a Qwen4-family artifact (qwen3.8-flash-next, qwen4-35b-a3b), read
+// once at startup and delivered to whichever destination the Program's placement gives each record
 // (docs/maintainer/qwen3.8-flash-next-expert-helper.md, "Streaming load").
 
 #include "targets/qwen4/impl/config.h"
@@ -22,7 +22,8 @@
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 
-// One record of the artifact: its layer-major index (layer * 512 + expert) and exact bytes.
+// One record of the artifact: its layer-major index (layer * kMoeExperts + expert) and exact
+// bytes.
 struct ExpertRecordView {
     std::int32_t index = 0;
     std::span<const std::byte> bytes;
@@ -31,10 +32,11 @@ struct ExpertRecordView {
 /**
  * Where the artifact keeps its routed-expert records, and the one pass that reads them.
  *
- * The object holds the codec map (layer-major [layers * 512]) and the two record tensors' file
- * ranges, not the records: a record is read from the file when stream() runs, so the caller can
- * choose each record's destination from the finished placement and no host copy of a record that
- * lives elsewhere ever exists. It stores the artifact path and opens its own artifact::Reader
+ * The object holds the codec map (layer-major [layers * kMoeExperts]) and the two record
+ * tensors' file ranges (an empty range for a codec the artifact does not store), not the records:
+ * a record is read from the file when stream() runs, so the caller can choose each record's
+ * destination from the finished placement and no host copy of a record that lives elsewhere ever
+ * exists. It stores the artifact path and opens its own artifact::Reader
  * for stream(), so it outlives the Reader that built it; the artifact must stay unchanged.
  */
 class ExpertRecordSource {
@@ -45,8 +47,8 @@ public:
     using Sink =
         std::function<artifact::Reader::Completion(std::span<const ExpertRecordView>, std::size_t)>;
 
-    // codecs holds layers * 512 entries; the tensors' record counts must equal the codec counts
-    // and their ranges lie inside the artifact (checked by stream()).
+    // codecs holds layers * kMoeExperts entries; the tensors' record counts must equal the codec
+    // counts and their ranges lie inside the artifact (checked by stream()).
     ExpertRecordSource(std::filesystem::path artifact, std::vector<ops::MoeExpertCodec> codecs,
                        artifact::FileRange nvfp4_records, artifact::FileRange f3_records);
 

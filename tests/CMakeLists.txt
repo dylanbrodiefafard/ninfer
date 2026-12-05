@@ -165,6 +165,20 @@ foreach(flash_next_test IN ITEMS
     ninfer_flash_next_kv_extents_test ninfer_qwen3_8_flash_next_engine_real_test)
   ninfer_qwen4_leaf(${flash_next_test} qwen3_8_flash_next MODEL PACKAGE)
 endforeach()
+# Binds the real Qwen4-35B-A3B artifact (about 19 GiB of device weights) and checks every view.
+ninfer_add_test(ninfer_qwen4_35b_a3b_bind_real_test
+  SOURCES targets/qwen4_35b_a3b/test_bind_real.cpp
+  LIBRARIES ninfer_qwen4_35b_a3b ninfer_engine)
+ninfer_qwen4_leaf(ninfer_qwen4_35b_a3b_bind_real_test qwen4_35b_a3b MODEL)
+target_include_directories(ninfer_qwen4_35b_a3b_bind_real_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
+set_tests_properties(ninfer_qwen4_35b_a3b_bind_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# The n-gram reader test again as the Qwen4-35B-A3B leaf: 130-byte records, 31 per page.
+ninfer_add_test(ninfer_qwen4_ngram_table_test
+  SOURCES targets/qwen3_8_flash_next/test_ngram_table.cpp
+  LIBRARIES ninfer_qwen4_35b_a3b)
+ninfer_qwen4_leaf(ninfer_qwen4_ngram_table_test qwen4_35b_a3b)
+set_tests_properties(ninfer_qwen4_ngram_table_test PROPERTIES LABELS cpu)
 add_test(NAME ninfer_qwen3_8_flash_next_program_parity_real_test
   COMMAND ${NINFER_TEST_LAUNCHER}
     $<TARGET_FILE:ninfer_qwen3_8_flash_next_engine_real_test> --program-parity)

@@ -42,6 +42,7 @@ WEIGHT_VARS=(
   NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS
   NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS
   NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE
+  NINFER_QWEN4_35B_A3B_WEIGHTS
 )
 
 while [[ $# -gt 0 ]]; do
@@ -104,6 +105,9 @@ weight_filenames() {
     NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE)
       printf '%s\n' ngram_table.int8.bin
       ;;
+    NINFER_QWEN4_35B_A3B_WEIGHTS)
+      printf '%s\n' qwen4-35b-a3b-nvfp4-fp8.ninfer
+      ;;
   esac
 }
 
@@ -115,6 +119,9 @@ weight_tests() {
     NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS|NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE)
       echo "ninfer_qwen3_8_flash_next_engine_real_test, program-parity, helper (HIP builds);" \
         "ninfer_artifact_direct_stream_real_test (weights only)"
+      ;;
+    NINFER_QWEN4_35B_A3B_WEIGHTS)
+      echo "ninfer_qwen4_35b_a3b_bind_real_test"
       ;;
   esac
 }
@@ -461,6 +468,7 @@ run_python_suite() {
     tests/artifact \
     tests/targets/qwen3_6_27b \
     tests/targets/qwen3_8_flash_next \
+    tests/targets/qwen4_35b_a3b \
     tests/test_bench_matrix.py \
     tests/test_serve_corpus.py)
 }

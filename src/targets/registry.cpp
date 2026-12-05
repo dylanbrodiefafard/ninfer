@@ -254,6 +254,9 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     if (identity.model_id == Qwen3_8FlashNext::model_id) {
         return construct_qwen3_8_flash_next(options, device, reader, load_start);
     }
+    if (identity.model_id == Qwen4_35BA3B::model_id) {
+        return construct_qwen4_35b_a3b(options, device, reader, load_start);
+    }
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' has no registered target for this device");
 }

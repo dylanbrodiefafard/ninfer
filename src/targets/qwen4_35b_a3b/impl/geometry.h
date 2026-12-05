@@ -31,8 +31,8 @@ struct Geometry {
     static constexpr std::int32_t layers = 40;
     // Rows of the untied embedding and vocabulary head; token ids [0, token_domain) are the
     // tokenizer's, the remaining head rows are padding. The tokenizer is the Qwen3.8 one, whose
-    // first padding id is also the drafter's mask token; the S5 binder checks the domain against
-    // the artifact's tokenizer.
+    // first padding id is also the drafter's mask token; the shared Qwen3.6 frontend built from the
+    // artifact's tokenizer rejects any other domain (impl/package.cpp).
     static constexpr std::int32_t vocab_rows   = 248320;
     static constexpr std::int32_t token_domain = 248077;
     // The n-gram table's start-of-history token: the checkpoint's bos/eos id.

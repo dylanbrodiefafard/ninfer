@@ -74,8 +74,9 @@ or will be changed, proportionately and without performative apology or praise.
 NInfer is a from-scratch C++/CUDA inference engine for maximum inference performance on one
 NVIDIA primary GPU, compiled for `sm_120a` and tuned on an NVIDIA GeForce RTX 5090. Flash-Next
 alone may use one optional startup-selected gfx1201 expert-compute helper, as described below;
-this is not a general ROCm port or multi-GPU Engine. Two identities are supported, and a third is
-in development (planned, not yet delivered). The
+this is not a general ROCm port or multi-GPU Engine. Two identities are supported, and a third,
+`qwen4-35b-a3b/nvfp4-fp8`, is in development: it is registered and binds but is unqualified
+(`plans/qwen4-35b-a3b.md`). The
 recommended one is `qwen3.8-27b/nvfp4`; its recommended artifact is the DFlash2 variant (NVFP4
 matrices, BF16 selector codebook) over the base Ostfralla NVFP4 shell. CLI/server default to
 automatic KV capacity and enable adaptive DFlash2 K7 with the optimized proposal head when that
@@ -196,6 +197,8 @@ routing map, not a mandatory reading list:
   27B model mathematics, dimensions, and state semantics;
 - `docs/maintainer/qwen3.8-flash-next-artifact.md` and `qwen3.8-flash-next-plan.md`: the
   Flash-Next artifact, model facts, Program design, measurements, and Engine integration;
+- `docs/maintainer/qwen4-35b-a3b-artifact.md`: the Qwen4-35B-A3B artifact and external n-gram
+  table: inventory, formats, conversion, validation and binding;
 - `plans/qwen4-35b-a3b.md`: the in-development Qwen4-35B-A3B identity's model facts, shared
   Qwen4-family runtime design, formats, memory budget, residency, and stage gates, until its
   artifact contract replaces it;
@@ -232,7 +235,7 @@ them, updating the corresponding authorities and implementation together.
 | `src/targets/<package>` | registered checkpoint identities, storage profiles, binder, `LoadedModel`, configuration, populated family model-view values and private leaf payloads, diagnostics, graph frontier values, and exactly three execution-leaf families (attention projection, GDN projection/control, post-mixer); aliases and instantiates the family runtime types | a copied Program, Text/Vision/speculative schedule, workspace composition, state transaction, or graph-capture algorithm; leaf Ops remain in `src/ops` |
 | `src/targets/qwen4` | the Qwen4-family runtime: Program (Forward, State, expert residency, optional gfx1201 helper placement/round scheduling behind the leaf's helper trait, the n-gram row codec, hash and resident-tier policy over the core row store, and the PLE row feeder), the model view, and `EngineProgram`, the adapter that maps the ConcurrentExecutor's Program surface onto that Program; compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers, and it reuses the shared Qwen3.6 frontend | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
 | `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its geometry with the expert-helper trait, the package, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code, the Engine scheduler; Ops remain in `src/ops` |
-| `src/targets/qwen4_35b_a3b` | the Qwen4-35B-A3B geometry (no helper) and its instantiation of the Qwen4-family runtime; identity, binder and package arrive with its artifact contract (`plans/qwen4-35b-a3b.md`) | a copied Program or any family runtime code; Ops remain in `src/ops` |
+| `src/targets/qwen4_35b_a3b` | the Qwen4-35B-A3B identity, binder and `LoadedModel` (`docs/maintainer/qwen4-35b-a3b-artifact.md`), its geometry (no helper), the package and its registry entry, and its instantiation of the Qwen4-family runtime (`plans/qwen4-35b-a3b.md`) | a copied Program or any family runtime code; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL | model mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |
 | `src/product/prompt_input` | the shared product-side JSON/message-to-owning-input adapter | |

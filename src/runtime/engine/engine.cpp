@@ -160,8 +160,9 @@ public:
     };
 
     using ActiveRuntime = std::variant<TargetRuntime<targets::Qwen3_6_27BInstance>,
-                                       TargetRuntime<targets::Qwen3_8FlashNextInstance>>;
-    static_assert(std::variant_size_v<ActiveRuntime> == 2);
+                                       TargetRuntime<targets::Qwen3_8FlashNextInstance>,
+                                       TargetRuntime<targets::Qwen4_35BA3BInstance>>;
+    static_assert(std::variant_size_v<ActiveRuntime> == 3);
 
     explicit Impl(EngineOptions engine_options)
         : options(checked_startup_options(std::move(engine_options))),
@@ -186,7 +187,7 @@ public:
     Impl(Impl&&)                 = delete;
     Impl& operator=(Impl&&)      = delete;
 
-    // Calls fn(instance, executor) for the active target. Both targets share the Qwen3.6
+    // Calls fn(instance, executor) for the active target. Every target shares the Qwen3.6
     // frontend types, so callers see one prompt and output vocabulary.
     template <class Fn>
     decltype(auto) visit(Fn&& fn) const {
@@ -216,6 +217,7 @@ public:
     void for_each_runtime(Fn&& fn) noexcept {
         if (auto* target = std::get_if<0>(&active)) { fn(*target); }
         if (auto* target = std::get_if<1>(&active)) { fn(*target); }
+        if (auto* target = std::get_if<2>(&active)) { fn(*target); }
     }
 
     [[nodiscard]] bool available() const {

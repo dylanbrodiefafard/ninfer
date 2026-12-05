@@ -1,5 +1,6 @@
-// Qwen3.8-Flash-Next n-gram table over the core paged row store: exact row addressing against
-// vectors produced by the study's validated reference (study/fnstudy/ngram.py), on the
+// Qwen4-family n-gram table over the core paged row store, compiled once per leaf (the Flash-Next
+// and the Qwen4-35B-A3B record width and page geometry): exact row addressing against vectors
+// produced by the study's validated reference (study/fnstudy/ngram.py), on the Flash-Next
 // checkpoint's constants and on multipliers whose products wrap and set the sign bit; direct-I/O
 // gathering against synthetic tables whose records encode their row, with page reads checked
 // against an independent LRU model, immediate and deferred replay (including a freed caller
@@ -33,7 +34,9 @@
 
 #include <unistd.h>
 
-namespace fn = ninfer::targets::qwen3_8_flash_next;
+// The leaf under test (NINFER_QWEN4_LEAF_NS); the hash cases pass their constants explicitly, so
+// both leaves check the same vectors, and the synthetic tables follow the leaf's record geometry.
+namespace fn = ninfer::targets::NINFER_QWEN4_LEAF_NS;
 
 namespace {
 
@@ -165,20 +168,25 @@ private:
     const fn::NgramTable& table_;
 };
 
-// Record of row r: FP16 bits r & 0xffff as "scale" (magnitude r & 0x7fff), then code
-// j = (r * 7 + j) mod 256.
+// The "scale" magnitude of row r: (r * 40503) mod 2^15. Multiplying by an odd constant permutes
+// each 2^15-row block, so magnitudes stay uniform over the table, and the rows of one page spread
+// over the whole range. The threshold sample reads only about twenty pages of the large table;
+// with r mod 2^15 each sampled page would contribute one narrow band of consecutive magnitudes,
+// too coarse an estimate for the fill tolerance at the 31-row pages of the Qwen4 leaf.
+std::uint32_t synthetic_magnitude(std::int64_t row) {
+    return static_cast<std::uint32_t>((row * 40503) & 0x7fff);
+}
+
+// Record of row r: FP16 bits synthetic_magnitude(r) | (r & 0x8000) as "scale" (a bijection of
+// r mod 2^16), then code j = (r * 7 + j) mod 256.
 std::vector<std::uint8_t> synthetic_record(std::int64_t row) {
     std::vector<std::uint8_t> record(fn::kNgramRecordBytes);
-    const auto bits = static_cast<std::uint16_t>(row & 0xffff);
+    const auto bits = static_cast<std::uint16_t>(synthetic_magnitude(row) | (row & 0x8000));
     std::memcpy(record.data(), &bits, sizeof(bits));
     for (std::int32_t j = 0; j < fn::kNgramRowWidth; ++j) {
         record[2 + static_cast<std::size_t>(j)] = static_cast<std::uint8_t>((row * 7 + j) & 0xff);
     }
     return record;
-}
-
-std::uint32_t synthetic_magnitude(std::int64_t row) {
-    return static_cast<std::uint32_t>(row & 0x7fff);
 }
 
 struct SyntheticTable {
@@ -663,10 +671,11 @@ int main() {
         int failures = check_row_ids("checkpoint", kTokens, kExpectedRows, kCheckpointConstants);
         failures += check_row_ids("wrapping", kWrappingTokens, kWrappingRows, wrapping_constants());
         failures += check_gather(std::filesystem::temp_directory_path());
-        std::cout << (failures == 0 ? "OK" : "FAIL") << " flash_next ngram_table\n";
+        std::cout << (failures == 0 ? "OK" : "FAIL") << " ngram_table, " << fn::kNgramRowWidth
+                  << "-wide rows\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
-        std::cerr << "flash_next ngram_table: " << error.what() << '\n';
+        std::cerr << "ngram_table: " << error.what() << '\n';
         return 1;
     }
 }

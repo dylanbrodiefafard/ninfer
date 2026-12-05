@@ -13,12 +13,13 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 namespace {
 
 // Resident tier selection. The bigram share of the slots comes from replaying the hash over a
-// 110K-token document against the table's scales: at 24 GiB any share in [0.2, 0.4] left
+// 110K-token document against the Flash-Next table's scales (Qwen4 inherits it unmeasured): at
+// 24 GiB any share in [0.2, 0.4] left
 // 2.74-2.86 device row reads per token (8.22 without a tier), and 0 reproduced a trigram-only tier
 // at 3.51 (plans/flash-next-ngram-gather.md).
 constexpr std::uint64_t kBigramShareNumerator   = 3;
 constexpr std::uint64_t kBigramShareDenominator = 10;
-// Threshold sample: one body page in 512 (about 25K pages, 625K rows of the real table).
+// Threshold sample: one body page in 512 (about 25K pages of the Flash-Next table, 10K of Qwen4's).
 constexpr std::int64_t kSampleStridePages = 512;
 // FP16 scale magnitudes (sign bit cleared) order as unsigned integers; 0x8000 admits nothing.
 constexpr std::uint32_t kScaleBins = 0x8000;
