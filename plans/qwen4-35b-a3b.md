@@ -783,6 +783,7 @@ teacher is S1's.
 | Same, A8 prefill (product) | all sequences 0.1138, top-1 90.52%; non-chat 0.0534 |
 | Chunked prefill against single steps (split, K = 64) | parity panel, A16: KL mean 0.0068, top-1 96.6%. EVAL, A16: KL mean 0.044 (non-chat about 0.01, chat 0.07–0.27), top-1 96.6%; A8: 0.072, top-1 93.2% |
 | Decode path against BF16, EVAL (decode-forced, every position a B=1 graph step) | all 0.1099, non-chat 0.0503 (prefill 0.0505), top-1 90.73% |
+| Fast unit tests (`ctest -E _real_test$ -LE slow`), frontend test with the Qwen4 goldens and the Qwen3.8 tokenizer, `run-clang-tidy --changed 9b7e42820` (38 TUs) | 181/181 pass; frontend pass; 0 diagnostics |
 | Public Engine (`ninfer --greedy`, chat template, NVFP4 KV) | correct answers with thinking on (reasoning split, then answer) and off; three 262K needle prompts (`--messages`, thinking off) return the exact key |
 
 The split distance is consistent with precision; no defect was found. The evidence, paired
@@ -852,7 +853,8 @@ give identical split results at T = 2048.
 - **Frontend:** reviewed by its implementer's own reviewer (an empty tool result merged two
   newlines; fixed) and by an independent reviewer, who found no defect.
 
-**GPU time.** About 65 minutes of locked 5090 time over 12 steps, including two that failed in seconds. The
+**GPU time.** About 83 minutes of locked 5090 time over 13 steps, including two that failed in seconds. The
+fast unit tests took 18 minutes. The
 1M rows took 24 minutes and the 262K rows 9 minutes. The parity reference
 ran on the CPU.
 
