@@ -11,10 +11,10 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kHidden  = ops::kStreamMeanHidden;
 constexpr std::int32_t kStreams = ops::kStreamMeanStreams;
-// The five Flash-Next DFlash2 target layers share one feature matrix of 5 * 2560 rows.
-constexpr std::int32_t kFeatureRows = 5 * kHidden;
+// The five DFlash2 target layers of either registered target share one feature matrix of five
+// hidden-width slots.
+constexpr std::int32_t kFeatureSlots = 5;
 
 // One BF16 rounding of the mean: half an ulp (2^-9) relative, with margin to the 3.95e-3 BF16
 // criterion. Fixtures keep the four-term FP32 sum exact, so cancellation to zero is exact too.
@@ -28,33 +28,35 @@ std::vector<std::uint16_t> encode_bf16(const std::vector<float>& values) {
     return bits;
 }
 
-// Writes the mean into feature rows [slot * 2560, (slot + 1) * 2560) of a [12800,T] matrix
-// (column stride 25600 bytes) and checks every other feature byte is untouched; slot < 0 uses a
-// contiguous [2560,T] output.
-int run_case(std::int32_t tokens, std::int32_t slot, std::uint32_t seed, bool cancel) {
-    const std::size_t residual_count = static_cast<std::size_t>(kHidden) * kStreams * tokens;
+// Writes the mean into feature rows [slot * D, (slot + 1) * D) of a [5D,T] matrix (column stride
+// 10D bytes) and checks every other feature byte is untouched; slot < 0 uses a contiguous [D,T]
+// output.
+int run_case(std::int32_t hidden, std::int32_t tokens, std::int32_t slot, std::uint32_t seed,
+             bool cancel) {
+    const std::size_t residual_count = static_cast<std::size_t>(hidden) * kStreams * tokens;
     std::vector<float> residual(residual_count);
     fill_uniform(residual, seed, -8.0f, 8.0f);
     round_to_bf16(residual);
     if (cancel) {
         // Streams 2 and 3 negate streams 0 and 1 in every even channel: the mean is exactly zero.
+        const auto stream_elems = static_cast<std::size_t>(hidden);
         for (std::int32_t t = 0; t < tokens; ++t) {
-            for (std::int32_t d = 0; d < kHidden; d += 2) {
-                const std::size_t base       = static_cast<std::size_t>(t) * kStreams * kHidden + d;
-                residual[base + 2 * kHidden] = -residual[base];
-                residual[base + 3 * kHidden] = -residual[base + kHidden];
+            for (std::int32_t d = 0; d < hidden; d += 2) {
+                const std::size_t base = static_cast<std::size_t>(t) * kStreams * stream_elems + d;
+                residual[base + 2 * stream_elems] = -residual[base];
+                residual[base + 3 * stream_elems] = -residual[base + stream_elems];
             }
         }
     }
-    std::vector<double> expected(static_cast<std::size_t>(kHidden) * tokens);
+    std::vector<double> expected(static_cast<std::size_t>(hidden) * tokens);
     for (std::int32_t t = 0; t < tokens; ++t) {
-        for (std::int32_t d = 0; d < kHidden; ++d) {
+        for (std::int32_t d = 0; d < hidden; ++d) {
             double sum = 0.0;
             for (std::int32_t i = 0; i < kStreams; ++i) {
                 sum += static_cast<double>(
-                    residual[(static_cast<std::size_t>(t) * kStreams + i) * kHidden + d]);
+                    residual[(static_cast<std::size_t>(t) * kStreams + i) * hidden + d]);
             }
-            expected[static_cast<std::size_t>(t) * kHidden + d] = sum / kStreams;
+            expected[static_cast<std::size_t>(t) * hidden + d] = sum / kStreams;
         }
     }
 
@@ -62,13 +64,13 @@ int run_case(std::int32_t tokens, std::int32_t slot, std::uint32_t seed, bool ca
     GuardedDeviceBuffer device_residual(residual_bits.size() * sizeof(std::uint16_t));
     device_residual.copy_from_host(residual_bits.data(), device_residual.bytes());
     const bool strided          = slot >= 0;
-    const std::int32_t out_rows = strided ? kFeatureRows : kHidden;
+    const std::int32_t out_rows = strided ? kFeatureSlots * hidden : hidden;
     const std::size_t out_count = static_cast<std::size_t>(out_rows) * tokens;
     GuardedDeviceBuffer device_out(out_count * sizeof(std::uint16_t));
     device_out.fill(0xcd);
-    Tensor residual_t(device_residual.data(), DType::BF16, {kHidden, kStreams, tokens});
+    Tensor residual_t(device_residual.data(), DType::BF16, {hidden, kStreams, tokens});
     Tensor matrix(device_out.data(), DType::BF16, {out_rows, tokens});
-    Tensor out_t = strided ? matrix.slice(0, slot * kHidden, kHidden) : matrix;
+    Tensor out_t = strided ? matrix.slice(0, slot * hidden, hidden) : matrix;
     ops::stream_mean(residual_t, out_t, nullptr);
     cuda_synchronize();
 
@@ -78,16 +80,17 @@ int run_case(std::int32_t tokens, std::int32_t slot, std::uint32_t seed, bool ca
     for (std::int32_t t = 0; t < tokens; ++t) {
         for (std::int32_t row = 0; row < out_rows; ++row) {
             const std::uint16_t bits = out_bits[static_cast<std::size_t>(t) * out_rows + row];
-            const std::int32_t local = strided ? row - slot * kHidden : row;
-            if (local >= 0 && local < kHidden) {
-                got[static_cast<std::size_t>(t) * kHidden + local] = bf16_to_f32(bits);
+            const std::int32_t local = strided ? row - slot * hidden : row;
+            if (local >= 0 && local < hidden) {
+                got[static_cast<std::size_t>(t) * hidden + local] = bf16_to_f32(bits);
             } else if (bits != 0xcdcd) {
                 ++untouched_failures;
             }
         }
     }
-    const std::string label = "stream_mean T=" + std::to_string(tokens) +
-                              " slot=" + std::to_string(slot) + (cancel ? " cancel" : "");
+    const std::string label = "stream_mean D=" + std::to_string(hidden) +
+                              " T=" + std::to_string(tokens) + " slot=" + std::to_string(slot) +
+                              (cancel ? " cancel" : "");
     int failures            = verify_pointwise(label, got, expected, stream_mean_criterion());
     if (untouched_failures != 0) {
         std::cerr << label << ": " << untouched_failures << " bytes outside out changed\n";
@@ -102,6 +105,7 @@ int run_case(std::int32_t tokens, std::int32_t slot, std::uint32_t seed, bool ca
 }
 
 int run_invalid_cases() {
+    constexpr std::int32_t kHidden = ops::kFlashNextStreamMeanHidden;
     GuardedDeviceBuffer residual(static_cast<std::size_t>(kHidden) * kStreams * 2 * 2);
     GuardedDeviceBuffer out(static_cast<std::size_t>(kHidden) * 3 * 2);
     Tensor residual_t(residual.data(), DType::BF16, {kHidden, kStreams, 2});
@@ -118,6 +122,13 @@ int run_invalid_cases() {
             ops::stream_mean(residual_t, overlap, nullptr);
         },
         "stream_mean accepted out overlapping residual");
+    failures += expect_invalid_argument(
+        [&] {
+            Tensor wide(residual.data(), DType::BF16, {3072, kStreams, 1});
+            Tensor wide_out(out.data(), DType::BF16, {3072, 1});
+            ops::stream_mean(wide, wide_out, nullptr);
+        },
+        "stream_mean accepted an unregistered hidden width");
     return failures;
 }
 
@@ -128,13 +139,21 @@ int main() {
         std::cerr << "FAIL: no usable CUDA device\n";
         return 1;
     }
-    int failures = 0;
-    failures += run_case(1, -1, 11u, false);
-    failures += run_case(48, -1, 13u, true);
-    failures += run_case(1, 0, 17u, false);
-    failures += run_case(8, 4, 19u, false);
-    failures += run_case(48, 2, 23u, true);
-    failures += run_case(4096, 3, 29u, false);
+    constexpr std::int32_t kFlashNext = ops::kFlashNextStreamMeanHidden;
+    constexpr std::int32_t kQwen4     = ops::kQwen4StreamMeanHidden;
+    int failures                      = 0;
+    failures += run_case(kFlashNext, 1, -1, 11u, false);
+    failures += run_case(kFlashNext, 48, -1, 13u, true);
+    failures += run_case(kFlashNext, 1, 0, 17u, false);
+    failures += run_case(kFlashNext, 8, 4, 19u, false);
+    failures += run_case(kFlashNext, 48, 2, 23u, true);
+    failures += run_case(kFlashNext, 4096, 3, 29u, false);
+    failures += run_case(kQwen4, 1, -1, 31u, false);
+    failures += run_case(kQwen4, 48, -1, 37u, true);
+    failures += run_case(kQwen4, 1, 0, 41u, false);
+    failures += run_case(kQwen4, 8, 4, 43u, false);
+    failures += run_case(kQwen4, 48, 2, 47u, true);
+    failures += run_case(kQwen4, 4096, 3, 53u, false);
     failures += run_invalid_cases();
     std::cout << (failures ? "FAIL" : "OK") << " stream_mean\n";
     return failures ? 1 : 0;

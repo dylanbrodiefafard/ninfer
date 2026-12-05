@@ -270,8 +270,9 @@ std::size_t plan_work_bytes(const ModelView& model, const ForwardOptions& option
     {
         auto scope = builder.scope();
         // The head reads groups of logit_columns columns (score) besides every batch width.
-        reserve(builder, ops::hyper_connection_read_workspace_bytes(
-                             std::max(max_tokens, logit_columns(options))));
+        reserve(builder,
+                ops::hyper_connection_read_workspace_bytes(
+                    ops::kFlashNextHyperConnection, std::max(max_tokens, logit_columns(options))));
     }
     {
         auto scope = builder.scope();

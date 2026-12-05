@@ -15,7 +15,7 @@
 
 namespace ninfer::targets::qwen3_8_flash_next {
 
-inline constexpr std::int32_t kHidden = ops::kHyperConnectionHidden;
+inline constexpr std::int32_t kHidden = ops::kFlashNextHyperConnection.hidden;
 inline constexpr std::int32_t kLayers = 48;
 // Concurrent requests (lanes) one Program serves at most: the batched GDN, PLE and QSA Ops'
 // row limit.

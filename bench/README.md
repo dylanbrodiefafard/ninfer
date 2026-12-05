@@ -178,14 +178,16 @@ cmake --build build --parallel 4 --target ninfer_grouped_dynamic_conv_bench
 
 ## Stream-mean Op benchmark
 
-`ninfer_stream_mean_bench` measures `stream_mean` writing one 2560-row slot of a
-`[12800,T]` DFlash2 feature matrix from a `[2560,4,T]` hyper-connection residual. It reports
+`ninfer_stream_mean_bench` measures `stream_mean` writing one D-row slot of a `[5D,T]` DFlash2
+feature matrix from a `[D,4,T]` hyper-connection residual, with D = 2560 (`--geometry
+flash-next`, the default) or D = 2048 (`--geometry qwen4`). It reports
 warm-L2 and flushed-L2 graph timings and the model-byte roof (four stream reads and one write
 per channel and token at 1674.5 GB/s).
 
 ```bash
 cmake --build build --parallel 4 --target ninfer_stream_mean_bench
 ./build/bench/ninfer_stream_mean_bench --tokens 8 --repeat 300
+./build/bench/ninfer_stream_mean_bench --geometry qwen4 --tokens 8 --repeat 300
 ```
 
 ## QSA sparse-attention Op benchmark
@@ -238,14 +240,15 @@ cmake --build build --parallel 4 --target ninfer_moe_experts_bench
 
 ## Hyper-connection read Op benchmark
 
-`ninfer_hyper_connection_bench` measures `hyper_connection_read` at the Qwen3.8-Flash-Next
-geometry: residual BF16 `[2560,4,T]`, BF16 norm and write projection, and FP8_E4M3FN_ROW_BF16S
-down `[320,10240]` and up `[10240,320]`; `--final` drops the write projection, as the model's
-final read does. One captured graph chains `--layers` reads (default 16), each over its own weight
-set, and is replayed cold (an L2 flush precedes every replay); the reported time is the replay
-median over the chain length. The chain resolves decode times below the event timer's granularity,
-but adjacent reads may overlap at their launch boundary, so `--layers 1` gives the isolated-call
-figure. Bandwidth counts the compulsory bytes once per read (every weight plane, the residual read,
+`ninfer_hyper_connection_bench` measures `hyper_connection_read` at a registered geometry:
+residual BF16 `[H,4,T]`, BF16 norm and write projection, and FP8_E4M3FN_ROW_BF16S down
+`[rank,4H]` and up `[4H,rank]`, with H = 2560 and rank 320 for Qwen3.8-Flash-Next (`--geometry
+flash-next`, the default) or H = 2048 and rank 256 for Qwen4-35B-A3B (`--geometry qwen4`);
+`--final` drops the write projection, as the model's final read does. One captured graph chains
+`--layers` reads (default 16), each over its own weight set, and is replayed cold (an L2 flush
+precedes every replay); the reported time is the replay median over the chain length. The chain
+resolves decode times below the event timer's granularity, but adjacent reads may overlap at their
+launch boundary, so `--layers 1` gives the isolated-call figure. Bandwidth counts the compulsory bytes once per read (every weight plane, the residual read,
 x and the write scales written) against the `1674.5 GB/s` read roof; the private FP32 workspace is
 not counted. `--inject` follows every read with an in-place inject of a fixed independent BF16
 block output. Its latency is microseconds per read/inject pair, including the next-read dependency
@@ -258,6 +261,7 @@ cmake --build build --parallel 4 --target ninfer_hyper_connection_bench
 ./build/bench/ninfer_hyper_connection_bench --tokens 1,12 --final
 ./build/bench/ninfer_hyper_connection_bench --tokens 1,12,512,4096 --layers 1
 ./build/bench/ninfer_hyper_connection_bench --tokens 1,2,4,8,12,16,20,24,32 --inject
+./build/bench/ninfer_hyper_connection_bench --geometry qwen4 --tokens 1,8,32,4096
 ```
 
 ## BF16 projection Op benchmark
