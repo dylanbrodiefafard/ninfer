@@ -22,10 +22,20 @@ constexpr int kRowWarpsPerCta = 8;
 // Attention CTAs a decode-width call aims for: one per SM (a CTA's registers, 160 per thread,
 // leave room for one per SM).
 constexpr int kAttentionCtaTarget = 170;
-// Widest call that may take the Launch merge (attention_plan). It bounds the route to the widths
-// its Op ABBA measured (plans/deepseek-v4.1-flash.md Section 8.4, S18a); above 16 columns at most
-// 2 splits are wanted (170 / (4 x 17)).
-constexpr std::int32_t kLaunchMergeMaxColumns = 16;
+
+// Call widths that take the Launch merge when the device cuts their cluster size (attention_plan).
+// Each width is chosen from its own RTX 5090 evidence (plans/deepseek-v4.1-flash.md Section 8.4,
+// S18a; public-Op times per call at 1,024 and 4,096 tokens, cold = L2 flushed before each call):
+// - T = 8 (5 wanted splits, 4 clustered): 3.6-4.6 us faster cold, 3.5 us warm; P5 B8 gains on
+//   the code and prose panels.
+// - T = 14 (3, 2): 6.1-6.2 us faster cold, 4.4 us warm, the largest gain of any width.
+// - T = 6 and 7 (7, 5 and 6, 5): 1.6-2.4 us faster cold, 1.2-1.6 us slower warm, where the cluster
+//   route already holds two chunks per CTA and the gain is load parallelism; no P5 cell runs them.
+// The other cut widths keep the cluster merge: T = 3 and 4 (10, 8) win the Op, but P5 B4 lost a
+// prose pair beyond its drift; T = 5 (8, 7) ties cold and is 1.2 us slower warm.
+constexpr bool launch_merge_width(std::int32_t columns) {
+    return (columns >= 6 && columns <= 8) || columns == 14;
+}
 
 template <class Kernel>
 void allow_dynamic_smem(Kernel kernel, std::size_t bytes) {
@@ -358,11 +368,9 @@ namespace {
 // plus the selection entries). The wanted split count per (column, head group) is the largest
 // that keeps the call in one wave at one CTA per SM, at most one split per 64-slot chunk. When the
 // device holds that many clusters of the wanted size at once, the splits merge in their cluster;
-// otherwise the cluster size falls until they fit. A call of at most kLaunchMergeMaxColumns
-// columns for which that cut drops at least a sixth of the wanted splits keeps the wanted count as
-// independent CTAs with the Launch merge instead: on the RTX 5090 the merge launch costs 1-2 us,
-// which a smaller cut (7 of 8 wanted splits at T = 5) does not repay (cold Op ABBA,
-// plans/deepseek-v4.1-flash.md Section 8.4, S18a).
+// otherwise the cluster size falls until they fit. A cut call at a launch_merge_width keeps the
+// wanted count as independent CTAs with the Launch merge instead. An uncut call never takes it:
+// the merge launch costs 1-2 us, which only restored splits repay.
 // A function of the shapes and the device only, so a captured graph replays it unchanged.
 struct AttentionPlan {
     int splits       = 1;
@@ -403,9 +411,7 @@ AttentionPlan attention_plan(std::int32_t columns, std::int32_t slots) {
                                                                  std::min(chunks, kAttnMaxSplits)));
     int clustered    = wanted;
     while (clustered > 1 && groups > resident[static_cast<std::size_t>(clustered)]) { --clustered; }
-    if (5 * wanted >= 6 * clustered && columns <= kLaunchMergeMaxColumns) {
-        return {wanted, SplitMerge::Launch};
-    }
+    if (clustered < wanted && launch_merge_width(columns)) { return {wanted, SplitMerge::Launch}; }
     return {clustered, SplitMerge::Cluster};
 }
 

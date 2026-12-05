@@ -296,8 +296,8 @@ struct SparseMqaSelection {
  *
  * Workspace: sparse_mqa_attention_workspace_bytes(T, n) bytes of `workspace` (n = 0 without a
  * selection), released on return: the split CTAs' FP32 merge states, which the merging CTAs (or,
- * at up to 16 columns where the cluster capacity would cut the splits by at least a sixth, a
- * second merge kernel) read through L2; zero when the call does not split. Execution:
+ * at T = 6..8 and 14 when the cluster capacity would cut the splits, a second merge kernel) read
+ * through L2; zero when the call does not split. Execution:
  * asynchronous on `stream`, graph-capturable for fixed shapes and addresses; each kernel is a
  * programmatic dependent of the preceding kernel. Invalid shapes throw.
  */

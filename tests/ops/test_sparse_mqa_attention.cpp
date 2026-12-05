@@ -1,7 +1,7 @@
 // sparse_mqa_attention: FP64 oracle of the sink attention over the decoded window and selected
 // compressed rows (forward.py _attention), at the 64 x 512 geometry, through the split decode
-// band (T <= 64; on the RTX 5090 the selected T = 3, 4, 6..8 and 14 calls take the merge launch,
-// the others the cluster merge) and the one-CTA band, with ring or staged window rows, BF16 and
+// band (T <= 64; on the RTX 5090 the selected T = 6..8 and 14 calls take the merge launch, the
+// others the cluster merge) and the one-CTA band, with ring or staged window rows, BF16 and
 // I8G32 outputs; and sparse_mqa_block_attention, the DSpark drafter's 133-row block window
 // (inference/model.py DSparkAttention: the 128 committed rows and the five block rows, each block
 // column rotated at its own position), at one to twelve lanes of five-column blocks.
@@ -352,9 +352,9 @@ int main(int argc, char** argv) {
             window_only.yarn    = false;
             window_only.columns = {{0, 0}, {1, 126}, {1, 127}, {0, 40000}};
             failures += run_scenario(window_only, false, 14U, "sparse_mqa_attention window only");
-            // The plan edges: T = 14, the widest call with the merge launch on the RTX 5090, and
-            // T = 17, just past the merge launch's column bound, both over full selections.
-            for (const int width : {14, 17}) {
+            // The plan edges on the RTX 5090, both over full selections: T = 5, a cut call that
+            // keeps the cluster merge, and T = 14, the widest call with the merge launch.
+            for (const int width : {5, 14}) {
                 Scenario edge;
                 edge.lanes = width;
                 for (int j = 0; j < width; ++j) { edge.columns.push_back({j, 1500 + 61 * j}); }
