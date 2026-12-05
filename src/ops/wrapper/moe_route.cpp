@@ -28,15 +28,19 @@ void moe_route(const Tensor& logits, Tensor& expert_ids, Tensor& route_weights,
                Tensor& shared_scale, const Tensor& valid_columns, std::int32_t packed_width,
                cudaStream_t stream) {
     const std::int32_t tokens = logits.ne[1];
-    if (tokens < 1 || !valid(logits, DType::FP32, kMoeControlRows, tokens)) {
+    const MoeGeometry& geometry =
+        logits.ne[0] == kQwen4Moe.control_rows ? kQwen4Moe : kFlashNextMoe;
+    if (tokens < 1 || !valid(logits, DType::FP32, geometry.control_rows, tokens)) {
         throw std::invalid_argument(
-            "moe_route: logits must be aligned contiguous FP32 [544,T], T>0");
+            "moe_route: logits must be aligned contiguous FP32 [544,T] (Flash-Next) or [288,T] "
+            "(Qwen4), T>0");
     }
-    if (!valid(expert_ids, DType::I32, kMoeTopK, tokens) ||
-        !valid(route_weights, DType::FP32, kMoeTopK, tokens) ||
+    if (!valid(expert_ids, DType::I32, geometry.top_k, tokens) ||
+        !valid(route_weights, DType::FP32, geometry.top_k, tokens) ||
         !valid(shared_scale, DType::FP32, tokens, 1)) {
         throw std::invalid_argument(
-            "moe_route: outputs must be aligned contiguous I32 [10,T], FP32 [10,T], FP32 [T]");
+            "moe_route: outputs must be aligned contiguous I32 [k,T], FP32 [k,T], FP32 [T] with "
+            "k = 10 (Flash-Next) or 8 (Qwen4)");
     }
     if (overlaps(expert_ids, logits) || overlaps(route_weights, logits) ||
         overlaps(shared_scale, logits) || overlaps(expert_ids, route_weights) ||
@@ -56,8 +60,9 @@ void moe_route(const Tensor& logits, Tensor& expert_ids, Tensor& route_weights,
         throw std::invalid_argument("moe_route: valid_columns must be disjoint from other tensors");
     }
     detail::moe_route_launch(
-        static_cast<const float*>(logits.data), static_cast<std::int32_t*>(expert_ids.data),
-        static_cast<float*>(route_weights.data), static_cast<float*>(shared_scale.data), tokens,
+        geometry, static_cast<const float*>(logits.data),
+        static_cast<std::int32_t*>(expert_ids.data), static_cast<float*>(route_weights.data),
+        static_cast<float*>(shared_scale.data), tokens,
         static_cast<const std::int32_t*>(valid_columns.data), packed_width, stream);
 }
 

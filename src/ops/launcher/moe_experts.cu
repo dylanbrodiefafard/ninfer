@@ -1,10 +1,12 @@
 #include "ops/launcher/moe_experts.h"
 
 #include "core/device.h"
+#include "ops/launcher/moe_geometry.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/linear/fp8/fp8_a16_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_w4a8_mma.cuh"
 
@@ -23,8 +25,11 @@ namespace {
 //
 // Both projections run the same tile computation: a work item is one job (up to C assignments of
 // one expert) and RW tiles of 32 weight rows, multiplied over the full K with FP32 accumulators.
-// K is processed in chunks of 128, the unit of the record layout (ninfer/ops/moe_experts.h). In
-// each chunk, lane L = 4 g + c of a warp loads the record bytes of weight rows rho_k = g + 8 k
+// K is processed in chunks of 128, the unit of the record layout (ninfer/ops/moe_experts.h). Every
+// kernel is instantiated per registered MoeGeometry G (hidden width H, intermediate width I, E
+// experts, k per token); only the chunk and tile counts below and the table sizes depend on it.
+// Device functions take G as a value; kernels take its type (moe_geometry.h) and forward the value.
+// In each chunk, lane L = 4 g + c of a warp loads the record bytes of weight rows rho_k = g + 8 k
 // (k = 0..3; MMA fragment f covers units 2f and 2f+1, i.e. rows 16f + g and 16f + g + 8) and K
 // offsets 32 c .. 32 c + 31. The two activation profiles consume them differently:
 //
@@ -38,50 +43,56 @@ namespace {
 //        come from all four), so each chunk's codes are first transposed across the quad
 //        (quad_transpose); see F3A8Codec and Nvfp4A8Codec for the step-to-K maps.
 
-constexpr int kChunkK        = 128;
+constexpr int kChunkK        = static_cast<int>(kMoeChunkK);
 constexpr int kStepsPerChunk = 8; // A16 m16n8k16 steps of one lane's 32 K offsets
-constexpr int kTileRows      = 32;
-constexpr int kGateUpRows    = 2 * kMoeIntermediate;
+constexpr int kTileRows      = static_cast<int>(kMoeChunkRows);
 constexpr auto kA16          = MoeActivationProfile::A16;
 constexpr auto kA8           = MoeActivationProfile::A8;
 
 enum class Matrix : std::uint8_t {
-    GateUp, // gated = SiLU(G x) * U x, K = 2560
-    Down,   // contribution = weight * D gated, K = 640
+    GateUp, // gated = SiLU(G x) * U x, K = H
+    Down,   // contribution = weight * D gated, K = I
 };
 
-template <Matrix M>
+template <MoeGeometry G, Matrix M>
 struct MatrixShape;
 
-template <>
-struct MatrixShape<Matrix::GateUp> {
-    static constexpr int kK          = kMoeHidden;
-    static constexpr int kChunks     = kMoeHidden / kChunkK;    // 20
-    static constexpr int kTiles      = kGateUpRows / kTileRows; // 40
+// The assignment slots per token (k routed, then the shared expert) and the shared expert's job
+// id, as class constants device code can read (it cannot call MoeGeometry's host functions).
+template <MoeGeometry G>
+struct SlotShape {
+    static constexpr int kSlots        = moe_experts_slots(G);
+    static constexpr int kSharedExpert = moe_experts_shared_expert(G);
+};
+
+// Flash-Next: K = 2560 in 20 chunks over 40 tiles; Qwen4: K = 2048 in 16 chunks over 32 tiles.
+template <MoeGeometry G>
+struct MatrixShape<G, Matrix::GateUp> {
+    static constexpr int kK          = G.hidden;
+    static constexpr int kChunks     = static_cast<int>(G.gate_up_k_chunks());
+    static constexpr int kTiles      = static_cast<int>(G.gate_up_tiles());
     static constexpr int kFirstChunk = 0;
 };
 
-template <>
-struct MatrixShape<Matrix::Down> {
-    static constexpr int kK          = kMoeIntermediate;
-    static constexpr int kChunks     = kMoeIntermediate / kChunkK; // 5
-    static constexpr int kTiles      = kMoeHidden / kTileRows;     // 80
-    static constexpr int kFirstChunk = static_cast<int>(kMoeGateUpChunks);
+// Flash-Next: K = 640 in 5 chunks over 80 tiles; Qwen4: K = 512 in 4 chunks over 64 tiles.
+template <MoeGeometry G>
+struct MatrixShape<G, Matrix::Down> {
+    static constexpr int kK          = G.intermediate;
+    static constexpr int kChunks     = static_cast<int>(G.down_k_chunks());
+    static constexpr int kTiles      = static_cast<int>(G.down_tiles());
+    static constexpr int kFirstChunk = static_cast<int>(G.gate_up_chunks());
 };
-
-static_assert(MatrixShape<Matrix::GateUp>::kTiles * MatrixShape<Matrix::GateUp>::kChunks ==
-              kMoeGateUpChunks);
-static_assert(MatrixShape<Matrix::Down>::kTiles * MatrixShape<Matrix::Down>::kChunks ==
-              kMoeDownChunks);
 
 // Warp arrangement of one CTA: KW warps split each stage's KW chunks of K (their partial sums are
 // added in ascending warp order), RW warps own distinct 32-row tiles and share the staged
 // activations. Stages counts the activation buffers of the cp.async pipeline. Small token tiles
-// split K so a single token still spreads one expert over 40 (gate|up) or 80 (down) CTAs of
-// enough warps; wide tiles give each warp whole tiles so a staged activation feeds four warps.
-// MinCtas is the CTAs per SM the register budget must admit (__launch_bounds__): the down
-// projection at C = 16 has a single unbuffered stage per CTA and hides its latency with three.
-template <Matrix M, int C>
+// split K so a single token still spreads one expert over 2I/32 (gate|up: Flash-Next 40, Qwen4 32)
+// or H/32 (down: 80, 64) CTAs of enough warps; wide tiles give each warp whole tiles so a staged
+// activation feeds four warps. MinCtas is the CTAs per SM the register budget must admit
+// (__launch_bounds__): the down projection at C = 16 gives each of its I/128 chunks (Flash-Next 5,
+// Qwen4 4) its own warp, so it has a single unbuffered stage per CTA and hides its latency with
+// three. The gate|up projection at C = 16 splits its H/128 chunks (20, 16) over four warps.
+template <MoeGeometry G, Matrix M, int C>
 struct Schedule;
 
 template <int KW, int RW, int Stages, int MinCtas = 1>
@@ -92,23 +103,24 @@ struct ScheduleShape {
     static constexpr int kMinCtas   = MinCtas;
 };
 
-template <>
-struct Schedule<Matrix::GateUp, 16> : ScheduleShape<4, 1, 3> {};
+template <MoeGeometry G>
+struct Schedule<G, Matrix::GateUp, 16> : ScheduleShape<4, 1, 3> {};
 
-template <>
-struct Schedule<Matrix::GateUp, 32> : ScheduleShape<1, 4, 4> {};
+template <MoeGeometry G>
+struct Schedule<G, Matrix::GateUp, 32> : ScheduleShape<1, 4, 4> {};
 
-template <>
-struct Schedule<Matrix::GateUp, 64> : ScheduleShape<1, 4, 3> {};
+template <MoeGeometry G>
+struct Schedule<G, Matrix::GateUp, 64> : ScheduleShape<1, 4, 3> {};
 
-template <>
-struct Schedule<Matrix::Down, 16> : ScheduleShape<5, 1, 1, 3> {};
+template <MoeGeometry G>
+struct Schedule<G, Matrix::Down, 16>
+    : ScheduleShape<MatrixShape<G, Matrix::Down>::kChunks, 1, 1, 3> {};
 
-template <>
-struct Schedule<Matrix::Down, 32> : ScheduleShape<1, 4, 3> {};
+template <MoeGeometry G>
+struct Schedule<G, Matrix::Down, 32> : ScheduleShape<1, 4, 3> {};
 
-template <>
-struct Schedule<Matrix::Down, 64> : ScheduleShape<1, 4, 3> {};
+template <MoeGeometry G>
+struct Schedule<G, Matrix::Down, 64> : ScheduleShape<1, 4, 3> {};
 
 // The A8 profile's only token tile, C = 64: whole 32-row tiles per warp sharing staged E4M3
 // activations, four stages deep (an E4M3 chunk stage is half the bytes of a BF16 one, and an F3
@@ -116,17 +128,17 @@ struct Schedule<Matrix::Down, 64> : ScheduleShape<1, 4, 3> {};
 template <Matrix M>
 struct A8Schedule : ScheduleShape<1, 4, 4> {};
 
-// Derived launch facts of one (matrix, token tile, activation profile) instantiation.
-template <Matrix M, int C, MoeActivationProfile A>
+// Derived launch facts of one (geometry, matrix, token tile, activation profile) instantiation.
+template <MoeGeometry G, Matrix M, int C, MoeActivationProfile A>
 struct Plan {
-    using Shape                     = MatrixShape<M>;
-    using Sched                     = std::conditional_t<A == kA8, A8Schedule<M>, Schedule<M, C>>;
-    static constexpr int kWarpsK    = Sched::kWarpsK;
-    static constexpr int kWarpsRows = Sched::kWarpsRows;
-    static constexpr int kMinCtas   = Sched::kMinCtas;
-    static constexpr int kThreads   = kWarpsK * kWarpsRows * kWarpSize;
-    static constexpr int kStages    = Shape::kChunks / kWarpsK;
-    static constexpr int kBuffers   = std::min(Sched::kStages, kStages);
+    using Shape                  = MatrixShape<G, M>;
+    using Sched                  = std::conditional_t<A == kA8, A8Schedule<M>, Schedule<G, M, C>>;
+    static constexpr int kWarpsK = Sched::kWarpsK;
+    static constexpr int kWarpsRows       = Sched::kWarpsRows;
+    static constexpr int kMinCtas         = Sched::kMinCtas;
+    static constexpr int kThreads         = kWarpsK * kWarpsRows * kWarpSize;
+    static constexpr int kStages          = Shape::kChunks / kWarpsK;
+    static constexpr int kBuffers         = std::min(Sched::kStages, kStages);
     static constexpr int kChunkRowBytes   = kChunkK * (A == kA8 ? 1 : 2); // one token, one chunk
     static constexpr int kChunkUnits      = kChunkRowBytes / 16;          // 16-byte copy units
     static constexpr int kRowBytes        = kWarpsK * kChunkRowBytes;     // one token's staged K
@@ -147,6 +159,8 @@ struct Plan {
     static constexpr int kSharedBytes = kStagingBytes + kColumnBytes;
 
     static_assert(Shape::kChunks % kWarpsK == 0 && Shape::kTiles % kWarpsRows == 0);
+    static_assert(Shape::kTiles * Shape::kChunks ==
+                  (M == Matrix::GateUp ? G.gate_up_chunks() : G.down_chunks()));
     static_assert(kStages == 1 || kBuffers >= 2);
     static_assert(C % 8 == 0 && C <= kThreads && kSharedBytes <= 99 * 1024);
     static_assert(A == kA16 || C == 64);
@@ -518,6 +532,102 @@ struct Nvfp4A8Codec {
     }
 };
 
+// FP8_E4M3FN_ROW_BF16S row-major matrices (a MoeSharedCodec::Fp8RowScale shared expert). Chunk
+// (r, q) of the record layout is read from the matrices themselves: the lane's local rows rho_k =
+// g + 8 k are the matrix rows fp8_shared_rows names, K offsets 128 q + kappa. Expanded A values
+// are the exact E4M3 codes (widened exactly to BF16 for A16); the BF16 row multipliers stay
+// outside the MMAs and scale each row's FP32 sum in matmul_item's epilogue.
+
+// A16: as the record codecs, lane c supplies K 32 c .. 32 c + 31 of each of its rows; step s takes
+// bytes 4 s .. 4 s + 3 (K 32 c + 4 s + {0,1} for a0/a1, + {2,3} for a2/a3).
+struct Fp8RowCodec {
+    const std::uint8_t* rows[4]{}; // row rho_k at K offset 32 c of chunk 0
+
+    struct Chunk {
+        uint4 words[4][2]; // [row k][half]: K 32 c + 16 half .. + 15
+    };
+
+    __device__ __forceinline__ void load(Chunk& chunk, int q) const {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const auto* source = reinterpret_cast<const uint4*>(rows[k] + kChunkK * q);
+            chunk.words[k][0]  = __ldcg(source);
+            chunk.words[k][1]  = __ldcg(source + 1);
+        }
+    }
+
+    using Prepared = Chunk;
+
+    __device__ __forceinline__ void prepare(const Chunk& loaded, Prepared& chunk) const {
+        chunk = loaded;
+    }
+
+    __device__ __forceinline__ void fragment(const Chunk& chunk, int step, int frag,
+                                             unsigned (&a)[4]) const {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            unsigned words[4];
+            unpack(chunk.words[2 * frag + r][step / 4], words);
+            const unsigned word = words[step % 4];
+            a[r]                = fp8_e4m3x2_to_bf16x2_bits(word);
+            a[r + 2]            = fp8_e4m3x2_to_bf16x2_bits(word >> 16);
+        }
+    }
+};
+
+// A8: one m16n8k32 step per 32 K as F3A8Codec (lane c supplies chunk K 32 s + 8 c .. + 7, slots
+// 4c..4c+3 then 16+4c..16+4c+3); the codes are the A operand unchanged and every block scale is 1.
+struct Fp8RowA8Codec {
+    static constexpr int kSteps = 4;
+    static constexpr int kARegs = 4;
+    const std::uint8_t* rows[4]{}; // row rho_k at K offset 8 c of chunk 0
+    int lane = 0;
+
+    struct Chunk {
+        uint2 codes[4][kSteps]; // [row k][step s]
+    };
+
+    __device__ __forceinline__ void load(Chunk& chunk, int q) const {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+#pragma unroll
+            for (int step = 0; step < kSteps; ++step) {
+                chunk.codes[k][step] =
+                    __ldcg(reinterpret_cast<const uint2*>(rows[k] + kChunkK * q + 32 * step));
+            }
+        }
+    }
+
+    using Prepared = Chunk;
+
+    __device__ __forceinline__ void prepare(const Chunk& loaded, Prepared& chunk) const {
+        chunk = loaded;
+    }
+
+    __device__ __forceinline__ void fragment(const Prepared& chunk, int step, int frag,
+                                             unsigned (&a)[kARegs], float (&scale)[2]) const {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            a[r]     = chunk.codes[2 * frag + r][step].x;
+            a[r + 2] = chunk.codes[2 * frag + r][step].y;
+            scale[r] = 1.0F;
+        }
+    }
+
+    using Activation = uint2;
+
+    __device__ __forceinline__ Activation activation(const std::uint8_t* row, int step,
+                                                     int slot) const {
+        const int c = lane % 4;
+        return load_vec<uint2>(row + staged_unit_a8(2 * step + c / 2, slot) * 16 + 8 * (c % 2));
+    }
+
+    __device__ __forceinline__ static void mma(float (&d)[4], const unsigned (&a)[kARegs],
+                                               const Activation& b) {
+        mma_fp8_e4m3(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b.x, b.y);
+    }
+};
+
 // The expert table holds record addresses as integers by contract.
 __device__ __forceinline__ std::uint8_t* table_address(std::uint64_t bits) {
     return reinterpret_cast<std::uint8_t*>(bits); // NOLINT(performance-no-int-to-ptr)
@@ -533,7 +643,7 @@ enum class JobRange : std::uint8_t { All, Resident, Deferred };
 // layout) and `activation_scales` (one FP32 per row): GateUp x_codes/x_scales, Down
 // gated_codes/gated_scales.
 struct MatmulParams {
-    const std::uint16_t* activations     = nullptr; // GateUp: x [T][2560]; Down: gated [11T][640]
+    const std::uint16_t* activations     = nullptr; // GateUp: x [T][H]; Down: gated [(k+1)T][I]
     const std::uint8_t* activation_codes = nullptr;
     const float* activation_scales       = nullptr;
     const std::uint8_t* shared_record    = nullptr; // NVFP4G16 record, 256-byte aligned
@@ -548,15 +658,36 @@ struct MatmulParams {
     int launch                    = 0;       // index of this launch's next_item counter
     const float* route_weights    = nullptr; // GateUp only
     const float* shared_scale     = nullptr; // GateUp only
-    float* weights                = nullptr; // [11T] by sorted position: GateUp output, Down input
-    std::uint16_t* gated          = nullptr; // GateUp output
+    float* weights       = nullptr; // [(k+1)T] by sorted position: GateUp output, Down input
+    std::uint16_t* gated = nullptr; // GateUp output
     // Down output, exactly one non-null: FP32 rows for calls of at most 48 tokens, else BF16 rows
     // (moe_bf16_contributions).
     float* contributions              = nullptr;
     std::uint16_t* contributions_bf16 = nullptr;
     F3Lut books[2]{};        // A16 GateUp: gate, up; Down: down twice
     F3Fp8Lut fp8_books[2]{}; // A8, as books
+    // MoeSharedCodec::Fp8RowScale shared expert: gate, up, down.
+    MoeSharedFp8Matrix shared_fp8[3]{};
 };
+
+// The matrix rows of the lane's local rows rho_k = g + 8 k (k in [0,4)) of 32-row tile `tile` of
+// an Fp8RowScale shared expert, and their BF16 row multipliers as FP32. GateUp: rho < 16 (k < 2) is
+// gate row 16 tile + rho, rho >= 16 up row 16 tile + rho - 16; Down: down row 32 tile + rho. The
+// row offsets are I64 (rows x K stays below 2^31 at registered shapes, but costs nothing).
+template <MoeGeometry G, Matrix M>
+__device__ __forceinline__ void fp8_shared_rows(const MatmulParams& p, int tile, int g,
+                                                const std::uint8_t* (&rows)[4],
+                                                float (&multipliers)[4]) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int rho = g + 8 * k;
+        const MoeSharedFp8Matrix matrix =
+            M == Matrix::Down ? p.shared_fp8[2] : p.shared_fp8[rho < 16 ? 0 : 1];
+        const int row  = M == Matrix::Down ? kTileRows * tile + rho : 16 * tile + rho % 16;
+        rows[k]        = matrix.codes + static_cast<std::int64_t>(row) * MatrixShape<G, M>::kK;
+        multipliers[k] = __bfloat162float(__ushort_as_bfloat16(__ldg(matrix.multipliers + row)));
+    }
+}
 
 // Activation unit u (8 BF16 at chunk K offset 8u) of token slot n is stored at unit position
 // u ^ ((u >> 2) & 2) ^ (n & 1) of its chunk row. A B-fragment load (below) has the eight lanes of
@@ -644,11 +775,11 @@ multiply_chunk(const Codec& codec, const typename Codec::Prepared& chunk,
 // last stage (moe_expert_matmul_kernel), so the atomic's latency overlaps that stage's MMAs; a
 // single-stage plan claims after the K loop instead, so that a CTA stalled on a slow record does
 // not hold its next item.
-template <Matrix M, int C, MoeActivationProfile A, int Blocks, class Codec>
+template <MoeGeometry G, Matrix M, int C, MoeActivationProfile A, int Blocks, class Codec>
 __device__ __forceinline__ void accumulate(const Codec& codec, const MatmulParams& p,
                                            std::uint8_t* stages, const int* columns,
                                            float (&acc)[2][C / 8][4], int& ticket) {
-    using P       = Plan<M, C, A>;
+    using P       = Plan<G, M, C, A>;
     const int tid = static_cast<int>(threadIdx.x);
     const int kw  = (tid / kWarpSize) % P::kWarpsK;
     static_assert(Blocks >= 1 && Blocks <= C / 8);
@@ -787,10 +918,11 @@ __device__ __forceinline__ void with_column_blocks(int count, Body&& body) {
 //
 // Thread 0 claims the CTA's next work item in the K loop's last stage and stores it to *claimed
 // before the slot-table barrier, which publishes it.
-template <Matrix M, int C, MoeActivationProfile A>
+template <MoeGeometry G, Matrix M, int C, MoeActivationProfile A>
 __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index, int tile_group,
                                             std::uint8_t* shared, int* claimed) {
-    using P              = Plan<M, C, A>;
+    using P              = Plan<G, M, C, A>;
+    constexpr int kSlots = SlotShape<G>::kSlots;
     const MoeJob job     = p.jobs[job_index];
     std::uint8_t* stages = shared;
     int* columns         = reinterpret_cast<int*>(shared + P::kStagingBytes);
@@ -815,13 +947,13 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
             const int position = job.begin + tid;
             if constexpr (M == Matrix::GateUp) {
                 const int assignment = p.sorted[position];
-                const int token      = assignment / kMoeSlots;
-                const int token_slot = assignment % kMoeSlots;
+                const int token      = assignment / kSlots;
+                const int token_slot = assignment % kSlots;
                 column               = token;
                 if (tile_group == 0) {
-                    slot_weight = token_slot == kMoeTopK
+                    slot_weight = token_slot == G.top_k
                                       ? p.shared_scale[token]
-                                      : p.route_weights[token * kMoeTopK + token_slot];
+                                      : p.route_weights[token * G.top_k + token_slot];
                 }
             } else {
                 column          = position;
@@ -836,33 +968,62 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
 
     float acc[2][C / 8][4] = {};
     int ticket             = 0; // thread 0's claim
-    // The shared expert is an NVFP4G16 record outside the table; a deferred record keeps the codec
-    // tag of its table entry.
-    const bool shared_expert = job.expert == kMoeSharedExpert;
-    std::uint64_t entry      = reinterpret_cast<std::uintptr_t>(p.shared_record);
+    // An Nvfp4Record shared expert is an NVFP4G16 record outside the table; a deferred record keeps
+    // the codec tag of its table entry. Without F3 records in the geometry every record is read as
+    // NVFP4G16. An Fp8RowScale shared expert is read by the FP8 row codecs; its row multipliers
+    // (1 for routed jobs) scale the sums in the epilogue.
+    const bool shared_expert  = job.expert == SlotShape<G>::kSharedExpert;
+    constexpr bool kFp8Shared = G.shared_codec == MoeSharedCodec::Fp8RowScale;
+    float row_multipliers[4]  = {1.0F, 1.0F, 1.0F, 1.0F}; // rows rho_k, Fp8RowScale only
+    std::uint64_t entry       = reinterpret_cast<std::uintptr_t>(p.shared_record);
     if (!shared_expert) {
         entry = p.expert_table[job.expert];
         if (p.range == JobRange::Deferred) { entry = p.deferred[job.expert] | (entry & 1U); }
     }
-    const bool f3            = (entry & 1U) != 0;
+    const bool f3            = G.f3_records && (entry & 1U) != 0;
     const std::int64_t chunk = f3 ? kMoeF3ChunkBytes : kMoeNvfp4ChunkBytes;
     const std::int64_t first =
         (P::Shape::kFirstChunk + static_cast<std::int64_t>(tile) * P::Shape::kChunks) * chunk;
-    const std::uint8_t* source = table_address(entry & ~std::uint64_t{1}) + first;
-    const auto run_codec       = [&](const auto& codec) {
+    // Integer address arithmetic: an Fp8RowScale shared job has no record (entry 0) and never
+    // reads source.
+    const std::uint8_t* source =
+        table_address((entry & ~std::uint64_t{1}) + static_cast<std::uint64_t>(first));
+    const auto run_codec = [&](const auto& codec) {
         with_column_blocks<C>(job.count, [&]<int Blocks>() {
-            accumulate<M, C, A, Blocks>(codec, p, stages, columns, acc, ticket);
+            accumulate<G, M, C, A, Blocks>(codec, p, stages, columns, acc, ticket);
         });
     };
-    if constexpr (A == kA16) {
-        if (f3) {
-            run_codec(F3Codec{source, lane, {p.books[0], p.books[1]}});
+    if constexpr (kFp8Shared) {
+        if (shared_expert) {
+            const std::uint8_t* rows[4];
+            fp8_shared_rows<G, M>(p, tile, g, rows, row_multipliers);
+            if constexpr (A == kA16) {
+                run_codec(Fp8RowCodec{
+                    {rows[0] + 32 * c, rows[1] + 32 * c, rows[2] + 32 * c, rows[3] + 32 * c}});
+            } else {
+                run_codec(Fp8RowA8Codec{
+                    {rows[0] + 8 * c, rows[1] + 8 * c, rows[2] + 8 * c, rows[3] + 8 * c}, lane});
+            }
+        } else {
+            run_codec(std::conditional_t<A == kA16, Nvfp4Codec, Nvfp4A8Codec>{source, lane});
+        }
+    } else if constexpr (A == kA16) {
+        if constexpr (G.f3_records) {
+            if (f3) {
+                run_codec(F3Codec{source, lane, {p.books[0], p.books[1]}});
+            } else {
+                run_codec(Nvfp4Codec{source, lane});
+            }
         } else {
             run_codec(Nvfp4Codec{source, lane});
         }
     } else {
-        if (f3) {
-            run_codec(F3A8Codec{source, lane, {p.fp8_books[0], p.fp8_books[1]}});
+        if constexpr (G.f3_records) {
+            if (f3) {
+                run_codec(F3A8Codec{source, lane, {p.fp8_books[0], p.fp8_books[1]}});
+            } else {
+                run_codec(Nvfp4A8Codec{source, lane});
+            }
         } else {
             run_codec(Nvfp4A8Codec{source, lane});
         }
@@ -884,9 +1045,11 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
     const float* scales = shared_expert
                               ? p.shared_matrix_scales
                               : p.matrix_scales + static_cast<std::int64_t>(job.expert) * 3;
-    // Thread (g, c) holds rows 16 frag + g (+8 for j >= 2) and slots 8 n + 2 c (+1 for odd j).
+    // Thread (g, c) holds rows 16 frag + g (+8 for j >= 2), i.e. rho_k for k = 2 frag + j / 2, and
+    // slots 8 n + 2 c (+1 for odd j).
     const auto scaled_sum = [&](int frag, int n, int j) {
-        const float sum = acc[frag][n][j];
+        float sum = acc[frag][n][j];
+        if constexpr (kFp8Shared) { sum *= row_multipliers[2 * frag + j / 2]; }
         return A == kA8 ? sum * row_scales[8 * n + 2 * c + (j & 1)] : sum;
     };
     if constexpr (P::kDirectStore) {
@@ -923,7 +1086,7 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
                     if (slot < job.count) {
                         std::uint16_t* out =
                             p.contributions_bf16 +
-                            static_cast<std::int64_t>(assignments[slot]) * kMoeHidden +
+                            static_cast<std::int64_t>(assignments[slot]) * G.hidden +
                             tile * kTileRows + first_row;
                         store_vec(out, odd ? low | (bits[0][1] << 16) : bits[0][0] | (low << 16));
                         store_vec(out + 16,
@@ -939,7 +1102,7 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
                     const int slot = 8 * n + 2 * c + h;
                     if (slot < job.count) {
                         float* out = p.contributions +
-                                     static_cast<std::int64_t>(assignments[slot]) * kMoeHidden +
+                                     static_cast<std::int64_t>(assignments[slot]) * G.hidden +
                                      tile * kTileRows;
                         const float weight = weights[slot];
 #pragma unroll
@@ -992,7 +1155,7 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
                 const int local_row = (row / 16) * kTileRows + row % 16;
                 const float gate    = reduced(slot, local_row) * gate_scale;
                 const float up      = reduced(slot, local_row + 16) * up_scale;
-                p.gated[static_cast<std::int64_t>(job.begin + slot) * kMoeIntermediate +
+                p.gated[static_cast<std::int64_t>(job.begin + slot) * G.intermediate +
                         tile_group * kRows + row] =
                     __bfloat16_as_ushort(__float2bfloat16_rn(silu(gate) * up));
             }
@@ -1008,7 +1171,7 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
                     const int row      = 2 * (task % kPairs);
                     const float weight = weights[slot];
                     store_vec(p.contributions_bf16 +
-                                  static_cast<std::int64_t>(assignments[slot]) * kMoeHidden +
+                                  static_cast<std::int64_t>(assignments[slot]) * G.hidden +
                                   tile_group * kRows + row,
                               __floats2bfloat162_rn(reduced(slot, row) * down_scale * weight,
                                                     reduced(slot, row + 1) * down_scale * weight));
@@ -1018,7 +1181,7 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
                     const int slot = task / kRows;
                     if (slot >= job.count) { break; }
                     const int row = task % kRows;
-                    p.contributions[static_cast<std::int64_t>(assignments[slot]) * kMoeHidden +
+                    p.contributions[static_cast<std::int64_t>(assignments[slot]) * G.hidden +
                                     tile_group * kRows + row] =
                         reduced(slot, row) * down_scale * weights[slot];
                 }
@@ -1039,10 +1202,12 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
 // the hardware scheduler balances a grid of one CTA per item. The claim is broadcast through the
 // shared `claimed`: thread 0 writes it before a barrier that precedes every thread's read, and the
 // next write follows the next item's column-table barrier, after every thread's read.
-template <Matrix M, int C, MoeActivationProfile A>
-__global__ void __launch_bounds__(Plan<M, C, A>::kThreads, Plan<M, C, A>::kMinCtas)
+template <class Geometry, Matrix M, int C, MoeActivationProfile A>
+__global__ void __launch_bounds__(Plan<Geometry::kValue, M, C, A>::kThreads,
+                                  Plan<Geometry::kValue, M, C, A>::kMinCtas)
     moe_expert_matmul_kernel(const __grid_constant__ MatmulParams p) {
-    using P                       = Plan<M, C, A>;
+    constexpr MoeGeometry G       = Geometry::kValue;
+    using P                       = Plan<G, M, C, A>;
     const std::int32_t* job_count = p.schedule->job_count;
     const int first_job           = p.range == JobRange::Deferred ? job_count[0] : 0;
     const int end_job             = p.range == JobRange::Resident ? job_count[0] : job_count[1];
@@ -1053,19 +1218,19 @@ __global__ void __launch_bounds__(Plan<M, C, A>::kThreads, Plan<M, C, A>::kMinCt
     if (threadIdx.x == 0) { claimed = atomicAdd(&p.schedule->next_item[p.launch], 1); }
     __syncthreads();
     for (int item = claimed; item < items; item = claimed) {
-        matmul_item<M, C, A>(p, first_job + item / P::kTileGroups, item % P::kTileGroups,
-                             moe_shared, &claimed);
+        matmul_item<G, M, C, A>(p, first_job + item / P::kTileGroups, item % P::kTileGroups,
+                                moe_shared, &claimed);
     }
 }
 
 // --- Grouping kernel ---------------------------------------------------------------------------
 
-constexpr int kGroupThreads = kMoeExperts; // thread e owns routed expert e in the plan phase
-constexpr int kGroupWarps   = kGroupThreads / kWarpSize;
-
-// Exclusive prefix sum over the 512 threads of the block; total receives the block sum. Contains
-// three block barriers; every thread must call it.
+// Exclusive prefix sum over the Warps * 32 threads of the block (Warps <= 32); total receives the
+// block sum. scratch holds Warps + 1 ints. Contains three block barriers; every thread must call
+// it.
+template <int Warps>
 __device__ int block_exclusive_sum(int value, int* scratch, int& total) {
+    static_assert(Warps >= 1 && Warps <= kWarpSize);
     const int lane = static_cast<int>(threadIdx.x) % kWarpSize;
     const int warp = static_cast<int>(threadIdx.x) / kWarpSize;
     int inclusive  = value;
@@ -1077,19 +1242,19 @@ __device__ int block_exclusive_sum(int value, int* scratch, int& total) {
     if (lane == kWarpSize - 1) { scratch[warp] = inclusive; }
     __syncthreads();
     if (warp == 0) {
-        const int warp_total = lane < kGroupWarps ? scratch[lane] : 0;
+        const int warp_total = lane < Warps ? scratch[lane] : 0;
         int prefix           = warp_total;
 #pragma unroll
         for (int offset = 1; offset < kWarpSize; offset *= 2) {
             const int lower = __shfl_up_sync(kFullWarpMask, prefix, offset);
             if (lane >= offset) { prefix += lower; }
         }
-        if (lane < kGroupWarps) { scratch[lane] = prefix - warp_total; }
-        if (lane == kGroupWarps - 1) { scratch[kGroupWarps] = prefix; }
+        if (lane < Warps) { scratch[lane] = prefix - warp_total; }
+        if (lane == Warps - 1) { scratch[Warps] = prefix; }
     }
     __syncthreads();
     const int exclusive = scratch[warp] + inclusive - value;
-    total               = scratch[kGroupWarps];
+    total               = scratch[Warps];
     __syncthreads();
     return exclusive;
 }
@@ -1099,28 +1264,35 @@ __device__ __forceinline__ bool is_local(const std::uint32_t* local_experts, int
     return local_experts == nullptr || ((local_experts[expert / 32] >> (expert % 32)) & 1U) != 0;
 }
 
-// Grid: one CTA of 512 threads. Builds the stable expert grouping and the job table.
+// Grid: one CTA of E threads (Flash-Next 512, Qwen4 256), W = E / 32 warps. Builds the stable
+// expert grouping and the job table; with S = k + 1 slots, assignment ids are a = S t + slot.
 //
-// Warp w walks the routed assignments r = 10 t + j of tokens [w * ceil(T/16), (w+1) * ceil(T/16))
-// in ascending r, 32 at a time; __match_any_sync groups the lanes holding one expert, so a lane's
+// Warp w walks the routed assignments r = k t + j of tokens [w * ceil(T/W), (w+1) * ceil(T/W)) in
+// ascending r, 32 at a time; __match_any_sync groups the lanes holding one expert, so a lane's
 // rank among earlier assignments of its expert in the warp is the running count plus the number of
-// lower matching lanes. Shared memory counts[16][512] (32 KiB) holds per-warp counts after the
-// first walk and per-warp bases (exclusive over warps) after the plan phase; the second walk
-// scatters assignment 11 t + j to sorted[T + offset_e + base_{w,e} + rank]. The shared expert's
-// assignments 11 t + 10 occupy sorted[0, T) in token order. Jobs: the shared expert's ceil(T/C)
-// first, then each routed expert's ceil(n_e/C) in ascending expert order, those of deferred
-// experts (deferred non-null and deferred[e] != 0) after all others; job_count[0] counts the jobs
-// before the deferred ones and job_count[1] all jobs. The matmul launches' next_item counters are
-// zeroed. With a local-expert bitset, routed assignments of non-local experts are not walked:
-// they get no sorted position, job or contribution.
-__global__ void __launch_bounds__(kGroupThreads)
+// lower matching lanes. Shared memory counts[W][E] (Flash-Next 32 KiB, Qwen4 8 KiB) holds
+// per-warp counts after the first walk and per-warp bases (exclusive over warps) after the plan
+// phase, in which thread e owns routed expert e; the second walk scatters assignment S t + j to
+// sorted[T + offset_e + base_{w,e} + rank]. The shared expert's assignments S t + k occupy
+// sorted[0, T) in token order. Jobs: the shared expert's ceil(T/C) first, then each routed
+// expert's ceil(n_e/C) in ascending expert order, those of deferred experts (deferred non-null and
+// deferred[e] != 0) after all others; job_count[0] counts the jobs before the deferred ones and
+// job_count[1] all jobs. The matmul launches' next_item counters are zeroed. With a local-expert
+// bitset, routed assignments of non-local experts are not walked: they get no sorted position,
+// job or contribution. The sorted order is a function of the ids alone, whatever W.
+template <class Geometry>
+__global__ void __launch_bounds__(Geometry::kValue.experts)
     moe_group_kernel(const std::int32_t* __restrict__ expert_ids,
                      const std::uint64_t* __restrict__ deferred,
                      const std::uint32_t* __restrict__ local_experts, int tokens, int token_tile,
                      std::int32_t* __restrict__ sorted, MoeJob* __restrict__ jobs,
                      MoeJobSchedule* __restrict__ schedule) {
-    __shared__ int counts[kGroupWarps][kMoeExperts];
-    __shared__ int routed_offset[kMoeExperts];
+    constexpr MoeGeometry G     = Geometry::kValue;
+    constexpr int kGroupThreads = G.experts;
+    constexpr int kGroupWarps   = kGroupThreads / kWarpSize;
+    constexpr int kSlots        = SlotShape<G>::kSlots;
+    __shared__ int counts[kGroupWarps][G.experts];
+    __shared__ int routed_offset[G.experts];
     __shared__ int scratch[kGroupWarps + 1];
     const int tid  = static_cast<int>(threadIdx.x);
     const int lane = tid % kWarpSize;
@@ -1130,21 +1302,21 @@ __global__ void __launch_bounds__(kGroupThreads)
     __syncthreads();
 
     const int warp_tokens = (tokens + kGroupWarps - 1) / kGroupWarps;
-    const int first       = min(tokens, warp * warp_tokens) * kMoeTopK;
-    const int last        = min(tokens, (warp + 1) * warp_tokens) * kMoeTopK;
+    const int first       = min(tokens, warp * warp_tokens) * G.top_k;
+    const int last        = min(tokens, (warp + 1) * warp_tokens) * G.top_k;
     const unsigned lower  = (1U << lane) - 1U;
     const auto walk       = [&](bool scatter) {
         for (int base = first; base < last; base += kWarpSize) {
             const int r = base + lane;
-            // Ids are promised in [0,512); the clamp only keeps a violation inside the tables.
-            const int id         = r < last ? min(max(expert_ids[r], 0), kMoeExperts - 1) : -1;
+            // Ids are promised in [0,E); the clamp only keeps a violation inside the tables.
+            const int id         = r < last ? min(max(expert_ids[r], 0), G.experts - 1) : -1;
             const bool valid     = id >= 0 && is_local(local_experts, id);
             const int expert     = valid ? id : -1;
             const unsigned peers = __match_any_sync(kFullWarpMask, expert);
             if (valid && scatter) {
                 const int rank = counts[warp][expert] + __popc(peers & lower);
                 sorted[tokens + routed_offset[expert] + rank] =
-                    (r / kMoeTopK) * kMoeSlots + r % kMoeTopK;
+                    (r / G.top_k) * kSlots + r % G.top_k;
             }
             __syncwarp();
             if (valid && lane == kWarpSize - 1 - __clz(peers)) {
@@ -1163,25 +1335,27 @@ __global__ void __launch_bounds__(kGroupThreads)
         counts[w][tid]  = assignments;
         assignments += count;
     }
-    int unused                = 0;
-    routed_offset[tid]        = block_exclusive_sum(assignments, scratch, unused);
-    const int expert_jobs     = (assignments + token_tile - 1) / token_tile;
-    const int shared_jobs     = (tokens + token_tile - 1) / token_tile;
-    const bool late           = deferred != nullptr && expert_jobs > 0 && deferred[tid] != 0;
-    int resident_jobs         = 0;
-    int late_jobs             = 0;
-    const int resident_offset = block_exclusive_sum(late ? 0 : expert_jobs, scratch, resident_jobs);
-    const int late_offset     = block_exclusive_sum(late ? expert_jobs : 0, scratch, late_jobs);
+    int unused            = 0;
+    routed_offset[tid]    = block_exclusive_sum<kGroupWarps>(assignments, scratch, unused);
+    const int expert_jobs = (assignments + token_tile - 1) / token_tile;
+    const int shared_jobs = (tokens + token_tile - 1) / token_tile;
+    const bool late       = deferred != nullptr && expert_jobs > 0 && deferred[tid] != 0;
+    int resident_jobs     = 0;
+    int late_jobs         = 0;
+    const int resident_offset =
+        block_exclusive_sum<kGroupWarps>(late ? 0 : expert_jobs, scratch, resident_jobs);
+    const int late_offset =
+        block_exclusive_sum<kGroupWarps>(late ? expert_jobs : 0, scratch, late_jobs);
     const int job_base = shared_jobs + (late ? resident_jobs + late_offset : resident_offset);
     for (int i = 0; i < expert_jobs; ++i) {
         jobs[job_base + i] = MoeJob{tid, tokens + routed_offset[tid] + i * token_tile,
                                     min(token_tile, assignments - i * token_tile)};
     }
     for (int i = tid; i < shared_jobs; i += kGroupThreads) {
-        jobs[i] =
-            MoeJob{kMoeSharedExpert, i * token_tile, min(token_tile, tokens - i * token_tile)};
+        jobs[i] = MoeJob{SlotShape<G>::kSharedExpert, i * token_tile,
+                         min(token_tile, tokens - i * token_tile)};
     }
-    for (int t = tid; t < tokens; t += kGroupThreads) { sorted[t] = t * kMoeSlots + kMoeTopK; }
+    for (int t = tid; t < tokens; t += kGroupThreads) { sorted[t] = t * kSlots + G.top_k; }
     if (tid == 0) {
         schedule->job_count[0] = shared_jobs + resident_jobs;
         schedule->job_count[1] = shared_jobs + resident_jobs + late_jobs;
@@ -1240,7 +1414,9 @@ __device__ __forceinline__ void quantize_row_a8(const std::uint16_t* row, std::u
     if (lane == 0) { *scale = ratio; }
 }
 
-// Grid ceil(T / 8), block 256: warp w of block b encodes x row 8 b + w (rows past T are skipped).
+// Grid ceil(T / 8), block 256: warp w of block b encodes x row 8 b + w of K = H values (rows past T
+// are skipped).
+template <int K>
 __global__ void __launch_bounds__(kQuantizeThreads)
     moe_activation_quantize_kernel(const std::uint16_t* __restrict__ x,
                                    std::uint8_t* __restrict__ codes, float* __restrict__ scales,
@@ -1248,14 +1424,15 @@ __global__ void __launch_bounds__(kQuantizeThreads)
     const int row =
         static_cast<int>(blockIdx.x) * kQuantizeWarps + static_cast<int>(threadIdx.x) / kWarpSize;
     if (row >= tokens) { return; }
-    const auto offset = static_cast<std::int64_t>(row) * kMoeHidden;
-    quantize_row_a8<kMoeHidden>(x + offset, codes + offset, scales + row);
+    const auto offset = static_cast<std::int64_t>(row) * K;
+    quantize_row_a8<K>(x + offset, codes + offset, scales + row);
 }
 
 // Grid: the range's job bound (launch_gated_quantize), block 256. Block b encodes the gated rows
-// of job first + b of the range (as moe_expert_matmul_kernel resolves it) when that job exists:
-// warp w takes the job's positions begin + w, begin + w + 8, ... Runs after the range's gate|up
-// launch, so exactly the rows the range's down launch reads are encoded.
+// (K = I values each) of job first + b of the range (as moe_expert_matmul_kernel resolves it) when
+// that job exists: warp w takes the job's positions begin + w, begin + w + 8, ... Runs after the
+// range's gate|up launch, so exactly the rows the range's down launch reads are encoded.
+template <int K>
 __global__ void __launch_bounds__(kQuantizeThreads)
     moe_gated_quantize_kernel(const MoeJob* __restrict__ jobs,
                               const MoeJobSchedule* __restrict__ schedule, JobRange range,
@@ -1270,8 +1447,7 @@ __global__ void __launch_bounds__(kQuantizeThreads)
     for (int slot = static_cast<int>(threadIdx.x) / kWarpSize; slot < job.count;
          slot += kQuantizeWarps) {
         const auto position = static_cast<std::int64_t>(job.begin + slot);
-        quantize_row_a8<kMoeIntermediate>(gated + position * kMoeIntermediate,
-                                          codes + position * kMoeIntermediate, scales + position);
+        quantize_row_a8<K>(gated + position * K, codes + position * K, scales + position);
     }
 }
 
@@ -1293,27 +1469,29 @@ __device__ __forceinline__ float4 load_contribution_rows(const std::uint16_t* ro
     return make_float4(low.x, low.y, high.x, high.y);
 }
 
-// Grid: (2560 / 512, T); block 128. Thread i of block (b, t) sums rows 512 b + 4 i .. +3 of the
-// contributions of token t (Contribution float or BF16 bits, the call's store) in FP32 in slot
-// order: every routed slot, or with a local-expert bitset only the slots of local experts, then
-// the shared slot. An ordinary call rounds each sum once to BF16 into y; a local-partial call
-// stores it as FP32.
-template <class Contribution>
+// Grid: (H / 512, T) (Flash-Next 5, Qwen4 4 row blocks); block 128. Thread i of block (b, t) sums
+// rows 512 b + 4 i .. +3 of the contributions of token t (Contribution float or BF16 bits, the
+// call's store) in FP32 in slot order: every routed slot, or with a local-expert bitset only the
+// slots of local experts, then the shared slot. An ordinary call rounds each sum once to BF16 into
+// y; a local-partial call stores it as FP32.
+template <class Geometry, class Contribution>
 __global__ void __launch_bounds__(kMergeThreads)
     moe_merge_kernel(const Contribution* __restrict__ contributions,
                      const std::int32_t* __restrict__ expert_ids,
                      const std::uint32_t* __restrict__ local_experts, std::uint16_t* __restrict__ y,
                      float* __restrict__ partial) {
+    constexpr MoeGeometry G = Geometry::kValue;
+    static_assert(G.hidden % kMergeRowsPerBlock == 0);
     const int token = static_cast<int>(blockIdx.y);
     const int row =
         static_cast<int>(blockIdx.x) * kMergeRowsPerBlock + static_cast<int>(threadIdx.x) * 4;
     const Contribution* source =
-        contributions + static_cast<std::int64_t>(token) * kMoeSlots * kMoeHidden + row;
+        contributions + static_cast<std::int64_t>(token) * SlotShape<G>::kSlots * G.hidden + row;
     // The sum starts as the first added contribution (not 0 + it, which would turn a -0 sum +0).
     float4 sum     = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
     bool started   = false;
     const auto add = [&](int slot) {
-        const float4 value = load_contribution_rows(source + slot * kMoeHidden);
+        const float4 value = load_contribution_rows(source + slot * G.hidden);
         if (!started) {
             sum     = value;
             started = true;
@@ -1325,28 +1503,26 @@ __global__ void __launch_bounds__(kMergeThreads)
         sum.w += value.w;
     };
 #pragma unroll
-    for (int slot = 0; slot < kMoeTopK; ++slot) {
+    for (int slot = 0; slot < G.top_k; ++slot) {
         if (local_experts == nullptr) {
             add(slot);
         } else {
             // The same clamp as moe_group_kernel, so a slot is added exactly when it was computed.
-            const int id = min(max(expert_ids[token * kMoeTopK + slot], 0), kMoeExperts - 1);
+            const int id = min(max(expert_ids[token * G.top_k + slot], 0), G.experts - 1);
             if (is_local(local_experts, id)) { add(slot); }
         }
     }
-    add(kMoeTopK);
+    add(G.top_k);
     if (partial != nullptr) {
-        store_vec(partial + static_cast<std::int64_t>(token) * kMoeHidden + row, sum);
+        store_vec(partial + static_cast<std::int64_t>(token) * G.hidden + row, sum);
         return;
     }
     const __nv_bfloat162 low  = __floats2bfloat162_rn(sum.x, sum.y);
     const __nv_bfloat162 high = __floats2bfloat162_rn(sum.z, sum.w);
-    store_vec(y + static_cast<std::int64_t>(token) * kMoeHidden + row,
+    store_vec(y + static_cast<std::int64_t>(token) * G.hidden + row,
               make_uint2(*reinterpret_cast<const unsigned*>(&low),
                          *reinterpret_cast<const unsigned*>(&high)));
 }
-
-static_assert(kMoeHidden % kMergeRowsPerBlock == 0);
 
 // --- Launch ------------------------------------------------------------------------------------
 
@@ -1380,10 +1556,10 @@ F3Fp8Lut make_f3_fp8_lut(std::uint32_t book) {
 // CTAs of one instantiation resident on the device at once, queried once (after raising its
 // dynamic shared-memory limit where it needs more than the default 48 KiB). The product runs on one
 // device, the current one at the first call.
-template <Matrix M, int C, MoeActivationProfile A>
+template <class Geometry, Matrix M, int C, MoeActivationProfile A>
 std::int64_t one_wave_ctas() {
-    using P                        = Plan<M, C, A>;
-    constexpr auto kernel          = moe_expert_matmul_kernel<M, C, A>;
+    using P                        = Plan<Geometry::kValue, M, C, A>;
+    constexpr auto kernel          = moe_expert_matmul_kernel<Geometry, M, C, A>;
     static const std::int64_t ctas = [] {
         if constexpr (P::kSharedBytes > 48 * 1024) {
             CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -1407,31 +1583,32 @@ std::int64_t one_wave_ctas() {
 // or one wave of resident CTAs, whichever is smaller: CTAs find no item past the range's real
 // ones and exit, and finished CTAs claim the items past the grid (moe_expert_matmul_kernel), so
 // the cost follows the real job count rather than the bound.
-template <Matrix M, int C, MoeActivationProfile A>
+template <class Geometry, Matrix M, int C, MoeActivationProfile A>
 void launch_matmul(const MatmulParams& params, std::int32_t max_jobs, cudaStream_t stream) {
-    using P                  = Plan<M, C, A>;
+    using P                  = Plan<Geometry::kValue, M, C, A>;
     const std::int64_t bound = static_cast<std::int64_t>(max_jobs) * P::kTileGroups;
-    const auto blocks        = static_cast<unsigned>(std::min(bound, one_wave_ctas<M, C, A>()));
-    moe_expert_matmul_kernel<M, C, A><<<blocks, P::kThreads, P::kSharedBytes, stream>>>(params);
+    const auto blocks = static_cast<unsigned>(std::min(bound, one_wave_ctas<Geometry, M, C, A>()));
+    moe_expert_matmul_kernel<Geometry, M, C, A>
+        <<<blocks, P::kThreads, P::kSharedBytes, stream>>>(params);
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <Matrix M>
+template <class Geometry, Matrix M>
 void launch_matmul(const MatmulParams& params, MoeActivationProfile profile,
                    std::int32_t token_tile, std::int32_t max_jobs, cudaStream_t stream) {
     if (profile == kA8) {
-        launch_matmul<M, 64, kA8>(params, max_jobs, stream);
+        launch_matmul<Geometry, M, 64, kA8>(params, max_jobs, stream);
         return;
     }
     switch (token_tile) {
     case 16:
-        launch_matmul<M, 16, kA16>(params, max_jobs, stream);
+        launch_matmul<Geometry, M, 16, kA16>(params, max_jobs, stream);
         return;
     case 32:
-        launch_matmul<M, 32, kA16>(params, max_jobs, stream);
+        launch_matmul<Geometry, M, 32, kA16>(params, max_jobs, stream);
         return;
     case 64:
-        launch_matmul<M, 64, kA16>(params, max_jobs, stream);
+        launch_matmul<Geometry, M, 64, kA16>(params, max_jobs, stream);
         return;
     default:
         throw std::logic_error("moe_experts: unsupported token tile");
@@ -1439,45 +1616,49 @@ void launch_matmul(const MatmulParams& params, MoeActivationProfile profile,
 }
 
 // Encodes the gated rows of a range's jobs, at most max_jobs of them (moe_gated_quantize_kernel).
+template <class Geometry>
 void launch_gated_quantize(const MoeExpertsWorkspace& workspace, JobRange range,
                            std::int32_t max_jobs, cudaStream_t stream) {
-    moe_gated_quantize_kernel<<<static_cast<unsigned>(max_jobs), kQuantizeThreads, 0, stream>>>(
-        workspace.jobs, workspace.schedule, range, workspace.gated, workspace.gated_codes,
-        workspace.gated_scales);
+    moe_gated_quantize_kernel<Geometry::kValue.intermediate>
+        <<<static_cast<unsigned>(max_jobs), kQuantizeThreads, 0, stream>>>(
+            workspace.jobs, workspace.schedule, range, workspace.gated, workspace.gated_codes,
+            workspace.gated_scales);
     CUDA_CHECK(cudaGetLastError());
 }
 
-} // namespace
-
-void moe_activation_quantize_launch(const std::uint16_t* x, std::uint8_t* codes, float* scales,
-                                    std::int32_t tokens, cudaStream_t stream) {
+template <int K>
+void launch_activation_quantize(const std::uint16_t* x, std::uint8_t* codes, float* scales,
+                                std::int32_t tokens, cudaStream_t stream) {
     const auto blocks = static_cast<unsigned>((tokens + kQuantizeWarps - 1) / kQuantizeWarps);
-    moe_activation_quantize_kernel<<<blocks, kQuantizeThreads, 0, stream>>>(x, codes, scales,
-                                                                            tokens);
+    moe_activation_quantize_kernel<K>
+        <<<blocks, kQuantizeThreads, 0, stream>>>(x, codes, scales, tokens);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWorkspace& workspace,
-                        cudaStream_t stream) {
+template <class Geometry>
+void launch_experts(const MoeExpertsOperands& operands, const MoeExpertsWorkspace& workspace,
+                    cudaStream_t stream) {
+    constexpr MoeGeometry G       = Geometry::kValue;
     const std::int32_t tokens     = operands.tokens;
     const MoeActivationProfile a  = operands.profile;
     const std::int32_t token_tile = moe_experts_token_tile(tokens, a);
-    const std::int32_t max_jobs   = moe_experts_max_jobs(tokens, token_tile);
+    const std::int32_t max_jobs   = moe_experts_max_jobs(G, tokens, token_tile);
 
-    moe_group_kernel<<<1, kGroupThreads, 0, stream>>>(
+    moe_group_kernel<Geometry><<<1, G.experts, 0, stream>>>(
         operands.expert_ids, operands.deferred_slots, operands.local_experts, tokens, token_tile,
         workspace.sorted, workspace.jobs, workspace.schedule);
     CUDA_CHECK(cudaGetLastError());
     if (a == kA8) {
-        moe_activation_quantize_launch(operands.x, workspace.x_codes, workspace.x_scales, tokens,
-                                       stream);
+        launch_activation_quantize<G.hidden>(operands.x, workspace.x_codes, workspace.x_scales,
+                                             tokens, stream);
     }
 
     MatmulParams params;
-    params.expert_table         = operands.expert_table;
-    params.deferred             = operands.deferred_slots;
-    params.matrix_scales        = operands.matrix_scales;
-    params.shared_record        = operands.shared_record;
+    params.expert_table  = operands.expert_table;
+    params.deferred      = operands.deferred_slots;
+    params.matrix_scales = operands.matrix_scales;
+    params.shared_record = operands.shared_record;
+    std::copy(operands.shared_fp8.begin(), operands.shared_fp8.end(), params.shared_fp8);
     params.shared_matrix_scales = operands.shared_matrix_scales;
     params.sorted               = workspace.sorted;
     params.jobs                 = workspace.jobs;
@@ -1493,7 +1674,7 @@ void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWork
     // resident experts' jobs run first, overlapping the copies that fill the deferred records on
     // the caller's other stream; the stream then waits for `deferred_ready` and runs the deferred
     // jobs, which are at most the routed jobs. A8 encodes each range's gated rows between its
-    // gate|up and down launches.
+    // gate|up and down launches. The F3 books are read only by geometries with F3 records.
     const F3Lut gate_up_books[2]        = {make_f3_lut(operands.f3_books[0]),
                                            make_f3_lut(operands.f3_books[1])};
     const F3Lut down_book               = make_f3_lut(operands.f3_books[2]);
@@ -1512,8 +1693,8 @@ void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWork
         params.fp8_books[0]      = gate_up_fp8_books[0];
         params.fp8_books[1]      = gate_up_fp8_books[1];
         params.launch            = launch;
-        launch_matmul<Matrix::GateUp>(params, a, token_tile, jobs_bound, stream);
-        if (a == kA8) { launch_gated_quantize(workspace, range, jobs_bound, stream); }
+        launch_matmul<Geometry, Matrix::GateUp>(params, a, token_tile, jobs_bound, stream);
+        if (a == kA8) { launch_gated_quantize<Geometry>(workspace, range, jobs_bound, stream); }
         params.activations       = workspace.gated;
         params.activation_codes  = workspace.gated_codes;
         params.activation_scales = workspace.gated_scales;
@@ -1522,7 +1703,7 @@ void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWork
         params.fp8_books[0]      = down_fp8_book;
         params.fp8_books[1]      = down_fp8_book;
         params.launch            = launch + 1;
-        launch_matmul<Matrix::Down>(params, a, token_tile, jobs_bound, stream);
+        launch_matmul<Geometry, Matrix::Down>(params, a, token_tile, jobs_bound, stream);
     };
     if (operands.deferred_slots == nullptr) {
         run_range(JobRange::All, max_jobs);
@@ -1532,17 +1713,34 @@ void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWork
         run_range(JobRange::Deferred, max_jobs - (tokens + token_tile - 1) / token_tile);
     }
 
-    const dim3 merge_grid(kMoeHidden / kMergeRowsPerBlock, static_cast<unsigned>(tokens));
+    const dim3 merge_grid(G.hidden / kMergeRowsPerBlock, static_cast<unsigned>(tokens));
     if (workspace.contributions_bf16 != nullptr) {
-        moe_merge_kernel<<<merge_grid, kMergeThreads, 0, stream>>>(
+        moe_merge_kernel<Geometry><<<merge_grid, kMergeThreads, 0, stream>>>(
             workspace.contributions_bf16, operands.expert_ids, operands.local_experts, operands.y,
             operands.partial);
     } else {
-        moe_merge_kernel<<<merge_grid, kMergeThreads, 0, stream>>>(
+        moe_merge_kernel<Geometry><<<merge_grid, kMergeThreads, 0, stream>>>(
             workspace.contributions, operands.expert_ids, operands.local_experts, operands.y,
             operands.partial);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void moe_activation_quantize_launch(const MoeGeometry& geometry, const std::uint16_t* x,
+                                    std::uint8_t* codes, float* scales, std::int32_t tokens,
+                                    cudaStream_t stream) {
+    dispatch_moe_geometry(geometry, "moe_activation_quantize", [&]<class Geometry>() {
+        launch_activation_quantize<Geometry::kValue.hidden>(x, codes, scales, tokens, stream);
+    });
+}
+
+void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWorkspace& workspace,
+                        cudaStream_t stream) {
+    dispatch_moe_geometry(operands.geometry, "moe_experts", [&]<class Geometry>() {
+        launch_experts<Geometry>(operands, workspace, stream);
+    });
 }
 
 } // namespace ninfer::ops::detail

@@ -296,10 +296,11 @@ std::size_t plan_work_bytes(const ModelView& model, const ForwardOptions& option
     {
         auto scope = builder.scope();
         static_cast<void>(allocate_moe(builder, max_tokens));
-        reserve(builder, std::max(ops::moe_experts_workspace_capacity_bytes(
-                                      max_tokens, ops::MoeActivationProfile::A16),
-                                  ops::moe_experts_workspace_capacity_bytes(
-                                      max_tokens, options.prefill_activation)));
+        reserve(builder,
+                std::max(ops::moe_experts_workspace_capacity_bytes(ops::kFlashNextMoe, max_tokens,
+                                                                   ops::MoeActivationProfile::A16),
+                         ops::moe_experts_workspace_capacity_bytes(ops::kFlashNextMoe, max_tokens,
+                                                                   options.prefill_activation)));
     }
     {
         auto scope = builder.scope();

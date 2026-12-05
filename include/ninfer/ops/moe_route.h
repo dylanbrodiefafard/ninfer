@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "ninfer/ops/moe_expert_record.h"
 
 #include <cuda_runtime.h> // cudaStream_t
 
@@ -8,32 +9,34 @@
 
 namespace ninfer::ops {
 
-// Qwen3.8-Flash-Next routing: 512 routed experts, ten per token, plus one shared expert.
-inline constexpr std::int32_t kMoeExperts = 512;
-inline constexpr std::int32_t kMoeTopK    = 10;
-// Rows of the packed control projection whose FP32 output moe_route consumes: the 512 router
-// rows, the shared-expert gate row, and zero rows padding the matrix to a 32-row tile multiple.
-inline constexpr std::int32_t kMoeSharedGateRow = kMoeExperts;
-inline constexpr std::int32_t kMoeControlRows   = 544;
+// The Flash-Next routing geometry (kFlashNextMoe) as flat constants, the spelling of the
+// Flash-Next Program: 512 routed experts, ten per token, and the 544-row control projection (the
+// 512 router rows, the shared-expert gate row 512, and 31 zero rows of padding).
+inline constexpr std::int32_t kMoeExperts       = kFlashNextMoe.experts;
+inline constexpr std::int32_t kMoeTopK          = kFlashNextMoe.top_k;
+inline constexpr std::int32_t kMoeSharedGateRow = kFlashNextMoe.shared_gate_row();
+inline constexpr std::int32_t kMoeControlRows   = kFlashNextMoe.control_rows;
 
 /**
  * Op: moe_route
  *
- * For each token t, with r = logits[0..511, t] (router logits) and s = logits[512, t] (the
- * shared-expert gate logit):
+ * For a registered MoeGeometry with E experts, k per token and R control rows (Flash-Next: E =
+ * 512, k = 10, R = 544; Qwen4: E = 256, k = 8, R = 288), and for each token t with r =
+ * logits[0..E-1, t] (router logits) and s = logits[E, t] (the shared-expert gate logit):
  *
- *   p             = softmax(r)                                   over all 512 experts
- *   expert_ids    = the ten experts of largest p in descending order; equal FP32 logits keep
+ *   p             = softmax(r)                                   over all E experts
+ *   expert_ids    = the k experts of largest p in descending order; equal FP32 logits keep
  *                   the lower expert id first (a stable descending sort)
- *   route_weights = p[expert_ids] / sum(p[expert_ids])           (renormalized over the ten)
+ *   route_weights = p[expert_ids] / sum(p[expert_ids])           (renormalized over the k)
  *   shared_scale  = sigmoid(s)
  *
- * logits is FP32 [544,T] (rows 513..543 are ignored); expert_ids is I32 [10,T]; route_weights is
- * FP32 [10,T]; shared_scale is FP32 [T]. All are contiguous, 16-byte aligned and pairwise
- * disjoint; T >= 1; logits are finite. The oracle evaluates p in FP64 from the represented FP32
- * logits. Ids are exact. The implementation evaluates the weights as exp(r_i - r_max) normalized
- * over the selected ten in FP32, which equals the renormalized full softmax mathematically. No
- * workspace.
+ * logits is FP32 [R,T] (rows E+1..R-1 are ignored); expert_ids is I32 [k,T]; route_weights is
+ * FP32 [k,T]; shared_scale is FP32 [T]. The geometry is selected by logits.ne[0] (R) and must
+ * agree with the outputs' k; any other shape throws. All are contiguous, 16-byte aligned and
+ * pairwise disjoint; T >= 1; logits are finite. The oracle evaluates p in FP64 from the
+ * represented FP32 logits. Ids are exact. The implementation evaluates the weights as
+ * exp(r_i - r_max) normalized over the selected k in FP32, which equals the renormalized full
+ * softmax mathematically. No workspace.
  *
  * With nonempty valid_columns, tokens are packed as t = b * packed_width + c, T = B *
  * packed_width. valid_columns is device I32 [B], contiguous, 16-byte aligned, disjoint from

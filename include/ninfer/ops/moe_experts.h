@@ -13,8 +13,8 @@
 
 namespace ninfer::ops {
 
-// The token extent one moe_experts call admits (the expert geometry and record sizes are in
-// ninfer/ops/moe_expert_record.h): a whole 16,384-token prefill super-chunk.
+// The token extent one moe_experts call admits at either registered geometry (MoeGeometry and the
+// record sizes are in ninfer/ops/moe_expert_record.h): a whole 16,384-token prefill super-chunk.
 inline constexpr std::int32_t kMoeMaxTokens = 16384;
 
 /**
@@ -35,15 +35,17 @@ enum class MoeActivationProfile : std::uint8_t { A16, A8 };
 /**
  * Routed-expert record
  *
- * One routed expert e holds three matrices: gate G and up U, each [640,2560] (row = intermediate
- * index, K = hidden index), and down D [2560,640] (row = hidden index, K = intermediate index). Its
- * record is a 256-byte aligned byte string of moe_expert_record_bytes(codec) bytes (F3G32
- * 1,996,800, NVFP4G16 2,764,800) made of chunk records of B = moe_expert_chunk_bytes(codec) bytes
- * (F3G32 1664, NVFP4G16 2304). Offsets are bytes from the record address; multi-byte words are
- * little-endian.
+ * For a MoeGeometry with hidden width H and intermediate width I (Flash-Next H = 2560, I = 640;
+ * Qwen4 H = 2048, I = 512), one routed expert e holds three matrices: gate G and up U, each [I,H]
+ * (row = intermediate index, K = hidden index), and down D [H,I] (row = hidden index, K =
+ * intermediate index). Its record is a 256-byte aligned byte string of geometry.record_bytes(codec)
+ * bytes (Flash-Next F3G32 1,996,800 and NVFP4G16 2,764,800; Qwen4 NVFP4G16 1,769,472) made of chunk
+ * records of B = moe_expert_chunk_bytes(codec) bytes (F3G32 1664, NVFP4G16 2304). With QH = H / 128
+ * and QI = I / 128 K chunks and P = (2I / 32) QH gate|up chunks (Flash-Next 20, 5 and 800; Qwen4
+ * 16, 4 and 512), offsets are bytes from the record address; multi-byte words are little-endian.
  *
- *   gate|up plane  chunk (r, q) at (20 r + q) B,         r in [0,40), q in [0,20)
- *   down plane     chunk (r, q) at (800 + 5 r + q) B,    r in [0,80), q in [0,5)
+ *   gate|up plane  chunk (r, q) at (QH r + q) B,         r in [0,2I/32), q in [0,QH)
+ *   down plane     chunk (r, q) at (P + QI r + q) B,     r in [0,H/32), q in [0,QI)
  *
  * Chunk (r, q) covers 32 local rows rho in [0,32) and K = 128 q + kappa, kappa in [0,128). In the
  * gate|up plane local row rho < 16 is gate row 16 r + rho and rho >= 16 is up row 16 r + rho - 16;
@@ -73,27 +75,43 @@ enum class MoeActivationProfile : std::uint8_t { A16, A8 };
  */
 
 /**
- * Weights of one layer's experts. The routed records are addressed through a device table; the
- * shared expert is one NVFP4G16 record in the routed record layout, always in device memory.
+ * Weights of one layer's experts at a MoeGeometry with E experts. The routed records are addressed
+ * through a device table. The shared expert (intermediate width I, always in device memory) has
+ * the geometry's MoeSharedCodec: at Flash-Next one NVFP4G16 record in the routed record layout
+ * (shared_record), at Qwen4 three FP8_E4M3FN_ROW_BF16S RowScale weights (shared_gate, shared_up,
+ * shared_down); the fields of the other codec are empty (null data).
  *
- *   expert_table    I64 [512] on the device, the U64 bit pattern addr | codec: the 256-byte
+ *   expert_table    I64 [E] on the device, the U64 bit pattern addr | codec: the 256-byte
  *                   aligned address of expert e's record (device memory or device-mapped pinned
  *                   host memory, read the same way) with its MoeExpertCodec in bit 0. Entries of
- *                   experts no token routes to are not read.
- *   matrix_scales   FP32 [512,3] (Tensor ne {3,512}): element 3 e + m is expert e's scale of
+ *                   experts no token routes to are not read. Without geometry.f3_records (Qwen4)
+ *                   every entry's codec is Nvfp4G16.
+ *   matrix_scales   FP32 [E,3] (Tensor ne {3,E}): element 3 e + m is expert e's scale of
  *                   matrix m (0 gate, 1 up, 2 down).
  *   f3_books        the layer's F3G32 codebooks of gate, up and down: eight E2M1 nibbles each,
- *                   passed by value (a captured CUDA Graph keeps the books of its capture).
- *   shared_record   U8 [2764800] (kMoeNvfp4RecordBytes), 256-byte aligned device memory: the
- *                   shared expert's NVFP4G16 record, laid out exactly as a routed NVFP4G16 record.
+ *                   passed by value (a captured CUDA Graph keeps the books of its capture); not
+ *                   read without geometry.f3_records.
+ *   shared_record   Nvfp4Record: U8 [2764800] (kMoeNvfp4RecordBytes), 256-byte aligned device
+ *                   memory: the shared expert's NVFP4G16 record, laid out exactly as a routed
+ *                   NVFP4G16 record.
+ *   shared_gate, shared_up, shared_down
+ *                   Fp8RowScale: FP8_E4M3FN_ROW_BF16S RowScale Weights (n = rows, k = inputs) gate
+ *                   and up [I,H] and down [H,I] in the FP8 Linear payload format (codes plane,
+ *                   then the BF16 multiplier plane at the next 256-byte boundary): the decoded
+ *                   value of row r, input k is code[r,k] * multiplier[r], exact in FP32.
  *   shared_matrix_scales
- *                   FP32 [3]: the shared expert's scales of gate, up and down.
+ *                   FP32 [3]: the shared expert's scales of gate, up and down, multiplying every
+ *                   decoded value of either codec (1 for an FP8 expert whose multipliers carry
+ *                   the whole scale).
  */
 struct MoeExpertBank {
     Tensor expert_table;
     Tensor matrix_scales;
     std::array<std::uint32_t, 3> f3_books{};
     Tensor shared_record;
+    Weight shared_gate;
+    Weight shared_up;
+    Weight shared_down;
     Tensor shared_matrix_scales;
 };
 
@@ -101,7 +119,7 @@ struct MoeExpertBank {
  * Routed records still being written when moe_experts is enqueued, typically by
  * moe_expert_cache_fill on a second stream:
  *
- *   slots  I64 [512] on the device: for expert e, 0 when its record is read through the expert
+ *   slots  I64 [E] on the device: for expert e, 0 when its record is read through the expert
  *          table, else the untagged 256-byte aligned VRAM address its record is copied to. The
  *          record keeps the codec of expert_table[e] (bit 0), and slots[e] is disjoint from every
  *          input, output and workspace of the call.
@@ -120,10 +138,12 @@ struct MoeExpertsDeferral {
 };
 
 /**
- * Workspace bytes of moe_experts and moe_experts_local_partial under `profile` for every T in
- * [1, max_tokens]; max_tokens in [1,16384], else std::invalid_argument.
+ * Workspace bytes of moe_experts and moe_experts_local_partial at `geometry` under `profile` for
+ * every T in [1, max_tokens]; geometry is kFlashNextMoe or kQwen4Moe and max_tokens in [1,16384],
+ * else std::invalid_argument.
  */
-[[nodiscard]] std::size_t moe_experts_workspace_capacity_bytes(std::int32_t max_tokens,
+[[nodiscard]] std::size_t moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry,
+                                                               std::int32_t max_tokens,
                                                                MoeActivationProfile profile);
 
 /**
@@ -131,7 +151,8 @@ struct MoeExpertsDeferral {
  *
  * The A8 activation codec of moe_experts (MoeActivationProfile::A8) and of the R9700 expert
  * helper's prefill, one row at a time. For each token t with the represented BF16 row x[:,t] of
- * K = 2560 values (all in FP32, IEEE round-to-nearest-even):
+ * K = H values, H the hidden width of a registered MoeGeometry (2560 or 2048), all in FP32 with
+ * IEEE round-to-nearest-even:
  *
  *   scale[t]   = max_k |x[k,t]| / 448                  (a single FP32 division)
  *   codes[k,t] = E4M3FN_satfinite_rn(x[k,t] / scale[t]) (FP32 division, then round to nearest
@@ -144,7 +165,7 @@ struct MoeExpertsDeferral {
  * A8Activation's codec (ninfer/ops/a8_activation.h), which multiplies by the FP32 reciprocal of the
  * scale and so can round differently.
  *
- * Shapes: x BF16 [2560,T], codes FP8_E4M3FN [2560,T], scales FP32 [T], 1 <= T <= 16384; all
+ * Shapes: x BF16 [H,T], codes FP8_E4M3FN [H,T], scales FP32 [T], 1 <= T <= 16384; all
  * contiguous and 16-byte aligned, the outputs disjoint from x and from each other. x must be
  * finite. Asynchronous on stream, one warp per row, graph-capturable for fixed views, no workspace.
  * Invalid shapes, dtypes, alignment or aliasing throw std::invalid_argument before any work is
@@ -155,25 +176,28 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
 /**
  * Op: moe_experts
  *
- * Math, for each token t with x_t = x[:,t] and e_j = expert_ids[j,t]:
+ * At a registered MoeGeometry (E experts, k per token, hidden width H, intermediate width I), for
+ * each token t with x_t = x[:,t] and e_j = expert_ids[j,t]:
  *
  *   E(x)    = D (SiLU(G x) * U x)                     (SiLU(z) = z / (1 + exp(-z)), * elementwise)
- *   y[:,t]  = sum_{j<10} route_weights[j,t] E_{e_j}(x_t) + shared_scale[t] E_shared(x_t)
+ *   y[:,t]  = sum_{j<k} route_weights[j,t] E_{e_j}(x_t) + shared_scale[t] E_shared(x_t)
  *
- * where E_e uses routed expert e's decoded matrices and E_shared the shared record's, both as
- * "Routed-expert record" describes (the shared expert with shared_matrix_scales).
+ * where E_e uses routed expert e's decoded matrices as "Routed-expert record" describes and
+ * E_shared the shared expert's (MoeExpertBank), each with its matrix scales.
  *
- * Logical shapes: x BF16 [2560,T]; expert_ids I32 [10,T] and route_weights FP32 [10,T] (moe_route's
- * outputs); shared_scale FP32 [T]; y BF16 [2560,T]; 1 <= T <= 16384. All are contiguous, 16-byte
- * aligned, and y is disjoint from every input. The ten ids of a token are distinct and in [0,512),
- * as moe_route produces them; violating this is a precondition violation whose result is
- * unspecified (an id outside [0,512) is clamped, so the Op still touches only its documented
+ * Logical shapes: x BF16 [H,T]; expert_ids I32 [k,T] and route_weights FP32 [k,T] (moe_route's
+ * outputs); shared_scale FP32 [T]; y BF16 [H,T]; 1 <= T <= 16384. The geometry is selected by
+ * x.ne[0] (H) and every other operand must match it; any other shape throws. All are contiguous,
+ * 16-byte aligned, and y is disjoint from every input. The k ids of a token are distinct and in
+ * [0,E), as moe_route produces them; violating this is a precondition violation whose result is
+ * unspecified (an id outside [0,E) is clamped, so the Op still touches only its documented
  * buffers).
  *
  * Numeric: the oracle evaluates the formula in FP64 from the represented BF16 x, the decoded
- * weights (codes through the book or E2M1 code, exact E4M3 and FP32 scales) and the FP32 route
- * weights and shared scale. The two implementation profiles (`profile`) share every step except
- * how activations enter the products:
+ * weights (codes through the book or E2M1 code, exact E4M3 and FP32 scales; an FP8 shared
+ * expert's E4M3 code times its BF16 row multiplier) and the FP32 route weights and shared scale.
+ * The two implementation profiles (`profile`) share every step except how activations enter the
+ * products:
  *
  *   A16  decoded code times E4M3 scale is exact in BF16 and feeds BF16 tensor-core products of BF16
  *        activations with FP32 accumulation.
@@ -187,12 +211,16 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
  *        activation row scale multiplies the accumulated sum. Block scales are never folded into
  *        codes.
  *
+ * An Fp8RowScale shared expert's E4M3 codes enter the products unchanged (widened exactly to BF16
+ * for A16; as m16n8k32 steps of 32 K with unit block scale for A8), and its BF16 row multiplier
+ * multiplies each row's FP32 sum before the matrix scale.
+ *
  * In both, the matrix scales, SiLU and the gate/up product are FP32; that product enters the down
  * projection rounded once to BF16; each per-route contribution (the scaled down output times its
  * route weight or shared scale) is computed in FP32 and stored by the shared contribution storage
  * profile (ninfer/ops/moe_expert_record.h): FP32 for T <= 48 (decode and narrow verification
  * rounds), rounded once to BF16 for larger T (verification rounds of 49 to 96 columns and
- * prefill). The eleven per-token contributions are summed in FP32 in slot order (j = 0..9, then
+ * prefill). The k + 1 per-token contributions are summed in FP32 in slot order (j = 0..k-1, then
  * the shared expert) and the sum is rounded once to BF16. No float atomics: y is bit-identical
  * for identical inputs, profile and T, and a token's column depends only on its own inputs, so
  * permuting the tokens permutes y; the accumulation association and the contribution storage may
@@ -206,8 +234,8 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
  * computes the deferred experts. y is bit-identical to the call without a deferral on the same
  * record bytes, since every assignment's contribution and the merge order are unchanged.
  *
- * Workspace: moe_experts_workspace_capacity_bytes(T, profile) bytes from a 256-byte aligned arena
- * cursor; the allocations are released on return.
+ * Workspace: moe_experts_workspace_capacity_bytes(geometry, T, profile) bytes from a 256-byte
+ * aligned arena cursor; the allocations are released on return.
  *
  * Execution: asynchronous on stream with no host synchronization or readback. The tables, scales
  * and records are read on the device at execution, so a captured CUDA Graph is valid for a fixed T
@@ -226,8 +254,10 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
  *
  * The RTX 5090 side of the expert-helper split
  * (docs/maintainer/qwen3.8-flash-next-expert-helper.md): moe_experts restricted to the local
- * experts, without output rounding. With L the experts whose bit is set in local_experts (I32 [16]
- * holding U32 bit patterns, bit e % 32 of word e / 32; see ninfer/ops/moe_helper_contract.h):
+ * experts, without output rounding. The split exists only at the Flash-Next geometry
+ * (kFlashNextMoe); any other geometry throws std::invalid_argument. With L the experts whose bit
+ * is set in local_experts (I32 [16] holding U32 bit patterns, bit e % 32 of word e / 32; see
+ * ninfer/ops/moe_helper_contract.h):
  *
  *   partial[:,t] = sum_{j<10, expert_ids[j,t] in L} route_weights[j,t] E_{expert_ids[j,t]}(x_t)
  *                  + shared_scale[t] E_shared(x_t)

@@ -17,9 +17,16 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kRows    = ops::kMoeControlRows;
-constexpr std::int32_t kExperts = ops::kMoeExperts;
-constexpr std::int32_t kTopK    = ops::kMoeTopK;
+// One registered routing geometry and the id stride of its tied maxima, chosen so that more than
+// k of them fall below E: Flash-Next 3 + 41 i (13 ids below 512), Qwen4 3 + 23 i (11 below 256).
+struct Geometry {
+    const char* name;
+    ops::MoeGeometry moe;
+    std::int32_t tie_stride;
+};
+
+constexpr Geometry kGeometries[] = {{"flash-next", ops::kFlashNextMoe, 41},
+                                    {"qwen4", ops::kQwen4Moe, 23}};
 
 // Weights are ratios of FP32 exponentials of differences of FP32 logits (a few ulps); the shared
 // scale is one FP32 sigmoid.
@@ -27,40 +34,43 @@ constexpr PointwiseCriterion weight_criterion() {
     return {/*absolute*/ 1.0e-7, /*relative*/ 2.0e-6};
 }
 
-int run_case(std::int32_t tokens, std::uint32_t seed, cudaStream_t stream,
+int run_case(const Geometry& geometry, std::int32_t tokens, std::uint32_t seed, cudaStream_t stream,
              std::int32_t packed_width = 1, std::int32_t rows = 0) {
-    std::vector<float> logits(static_cast<std::size_t>(kRows) * tokens);
+    const std::int32_t control_rows = geometry.moe.control_rows;
+    const std::int32_t experts      = geometry.moe.experts;
+    const std::int32_t top_k        = geometry.moe.top_k;
+    std::vector<float> logits(static_cast<std::size_t>(control_rows) * tokens);
     fill_uniform(logits, seed, -6.0F, 6.0F);
-    // Exact ties: some tokens repeat values across experts, including at the top-10 boundary.
+    // Exact ties: some tokens repeat values across experts, including at the top-k boundary.
     for (std::int32_t t = 0; t < tokens; t += 3) {
-        float* row = logits.data() + static_cast<std::size_t>(t) * kRows;
-        for (std::int32_t e = 0; e < kExperts; e += 7) { row[e] = 5.5F; }
+        float* row = logits.data() + static_cast<std::size_t>(t) * control_rows;
+        for (std::int32_t e = 0; e < experts; e += 7) { row[e] = 5.5F; }
     }
-    // More than ten tied maxima, spread over lanes and slots: the lowest ten ids win, each 0.1.
-    for (std::int32_t e = 3; e < kExperts; e += 41) { logits[e] = 7.0F; }
-    std::vector<std::int32_t> expected_ids(static_cast<std::size_t>(kTopK) * tokens);
+    // More than k tied maxima, spread over lanes and slots: the lowest k ids win, each 1/k.
+    for (std::int32_t e = 3; e < experts; e += geometry.tie_stride) { logits[e] = 7.0F; }
+    std::vector<std::int32_t> expected_ids(static_cast<std::size_t>(top_k) * tokens);
     std::vector<double> expected_weights(expected_ids.size()), expected_scale(tokens);
     for (std::int32_t t = 0; t < tokens; ++t) {
-        const float* row = logits.data() + static_cast<std::size_t>(t) * kRows;
+        const float* row = logits.data() + static_cast<std::size_t>(t) * control_rows;
         double maximum   = row[0];
-        for (std::int32_t e = 1; e < kExperts; ++e) { maximum = std::max(maximum, double(row[e])); }
-        std::vector<double> p(kExperts);
+        for (std::int32_t e = 1; e < experts; ++e) { maximum = std::max(maximum, double(row[e])); }
+        std::vector<double> p(experts);
         double sum = 0.0;
-        for (std::int32_t e = 0; e < kExperts; ++e) {
+        for (std::int32_t e = 0; e < experts; ++e) {
             sum += p[e] = std::exp(double(row[e]) - maximum);
         }
         for (auto& value : p) { value /= sum; }
-        std::vector<std::int32_t> order(kExperts);
+        std::vector<std::int32_t> order(experts);
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(),
                          [&](std::int32_t a, std::int32_t b) { return p[a] > p[b]; });
         double selected = 0.0;
-        for (std::int32_t k = 0; k < kTopK; ++k) { selected += p[order[k]]; }
-        for (std::int32_t k = 0; k < kTopK; ++k) {
-            expected_ids[std::size_t(t) * kTopK + k]     = order[k];
-            expected_weights[std::size_t(t) * kTopK + k] = p[order[k]] / selected;
+        for (std::int32_t k = 0; k < top_k; ++k) { selected += p[order[k]]; }
+        for (std::int32_t k = 0; k < top_k; ++k) {
+            expected_ids[std::size_t(t) * top_k + k]     = order[k];
+            expected_weights[std::size_t(t) * top_k + k] = p[order[k]] / selected;
         }
-        expected_scale[t] = 1.0 / (1.0 + std::exp(-double(row[ops::kMoeSharedGateRow])));
+        expected_scale[t] = 1.0 / (1.0 + std::exp(-double(row[geometry.moe.shared_gate_row()])));
     }
 
     GuardedDeviceBuffer device_logits(logits.size() * sizeof(float));
@@ -68,14 +78,15 @@ int run_case(std::int32_t tokens, std::uint32_t seed, cudaStream_t stream,
     GuardedDeviceBuffer device_weights(expected_weights.size() * sizeof(float));
     GuardedDeviceBuffer device_scale(static_cast<std::size_t>(tokens) * sizeof(float));
     device_logits.copy_from_host(logits.data(), device_logits.bytes());
-    Tensor logits_tensor(device_logits.data(), DType::FP32, {kRows, tokens});
-    Tensor ids_tensor(device_ids.data(), DType::I32, {kTopK, tokens});
-    Tensor weights_tensor(device_weights.data(), DType::FP32, {kTopK, tokens});
+    Tensor logits_tensor(device_logits.data(), DType::FP32, {control_rows, tokens});
+    Tensor ids_tensor(device_ids.data(), DType::I32, {top_k, tokens});
+    Tensor weights_tensor(device_weights.data(), DType::FP32, {top_k, tokens});
     Tensor scale_tensor(device_scale.data(), DType::FP32, {tokens});
     ops::moe_route(logits_tensor, ids_tensor, weights_tensor, scale_tensor, {}, 1, stream);
     cuda_synchronize(stream);
 
-    const std::string label = "moe_route T=" + std::to_string(tokens);
+    const std::string label =
+        std::string("moe_route ") + geometry.name + " T=" + std::to_string(tokens);
     int failures = verify_exact((label + " ids").c_str(),
                                 from_device<std::int32_t>(device_ids.data(), expected_ids.size()),
                                 expected_ids);
@@ -114,9 +125,9 @@ int run_case(std::int32_t tokens, std::uint32_t seed, cudaStream_t stream,
                 const auto b      = t / packed_width;
                 const auto c      = t % packed_width;
                 const auto source = b * packed_width + std::min(c, valid[b] - 1);
-                for (std::int32_t k = 0; k < kTopK; ++k) {
-                    const auto dst      = static_cast<std::size_t>(t) * kTopK + k;
-                    const auto src      = static_cast<std::size_t>(source) * kTopK + k;
+                for (std::int32_t k = 0; k < top_k; ++k) {
+                    const auto dst      = static_cast<std::size_t>(t) * top_k + k;
+                    const auto src      = static_cast<std::size_t>(source) * top_k + k;
                     exact_ids[dst]      = expected_ids[src];
                     exact_weights[dst]  = weights[src];
                     oracle_weights[dst] = expected_weights[src];
@@ -157,12 +168,15 @@ int main() {
     try {
         DeviceContext context;
         int failures = 0;
-        for (const std::int32_t tokens : {1, 5, 4099}) {
-            failures += run_case(tokens, 77U + static_cast<std::uint32_t>(tokens), context.stream);
-        }
-        for (const std::int32_t width : {1, 2, 3, 4}) {
-            for (const std::int32_t rows : {1, 5, 12}) {
-                failures += run_case(width * rows, 143U, context.stream, width, rows);
+        for (const Geometry& geometry : kGeometries) {
+            for (const std::int32_t tokens : {1, 5, 4099}) {
+                failures += run_case(geometry, tokens, 77U + static_cast<std::uint32_t>(tokens),
+                                     context.stream);
+            }
+            for (const std::int32_t width : {1, 2, 3, 4, 8}) {
+                for (const std::int32_t rows : {1, 5, 12}) {
+                    failures += run_case(geometry, width * rows, 143U, context.stream, width, rows);
+                }
             }
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " moe_route\n";

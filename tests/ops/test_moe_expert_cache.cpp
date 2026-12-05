@@ -25,7 +25,10 @@
 // compared exactly after every admit that takes them (they accumulate from a random start; admits
 // without them must leave them alone). After each exact comparison the model, and so the device
 // state, is checked against the cache's consistency invariant; the host checks of the lend regions
-// are exercised as well.
+// are exercised as well. The eager scenarios without the expert helper, the captured graph and the
+// region checks also run at the Qwen4 geometry (256 experts, eight per token, NVFP4G16 records
+// only, so every record is in pool 0); refill, pinned and mirror cases are Flash-Next only, like
+// the machinery they cover.
 
 #include "core/decode_graph.h"
 #include "core/device.h"
@@ -54,8 +57,9 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kExperts = ops::kMoeExperts;
-constexpr std::int32_t kTopK    = ops::kMoeTopK;
+// The Flash-Next geometry of the expert-helper cases (refill, pinned, mirrors).
+constexpr std::int32_t kExperts = ops::kFlashNextMoe.experts;
+constexpr std::int32_t kTopK    = ops::kFlashNextMoe.top_k;
 constexpr std::int32_t kPools   = ops::kMoeCacheCodecTags;
 constexpr std::size_t kCounters = static_cast<std::size_t>(ops::kMoeCacheCounterKinds) * kPools;
 // Synthetic mapped-host record addresses: never dereferenced by these Ops, far from any device
@@ -80,9 +84,12 @@ struct PoolModel {
     }
 };
 
-// The complete cache state as the contract defines it (tables are layer-major [512,L]).
+// The complete cache state as the contract defines it (tables are layer-major [E,L]) at a geometry
+// of E experts and k per token.
 struct CacheModel {
-    std::int32_t layers = 0;
+    std::int32_t experts = kExperts;
+    std::int32_t top_k   = kTopK;
+    std::int32_t layers  = 0;
     std::vector<std::uint64_t> expert, host, fill, route_counts;
     std::array<PoolModel, kPools> pools;
     std::array<std::int32_t, kPools> hands{};
@@ -127,11 +134,11 @@ std::size_t counter_index(ops::MoeCacheCounter kind, std::size_t tag) {
 void model_admit(CacheModel& m, const std::vector<std::int32_t>& ids, std::int32_t layer,
                  bool count_events, bool filter, const std::vector<bool>* eligible = nullptr,
                  MirrorModel* mirrors = nullptr) {
-    std::vector<bool> routed(kExperts, false);
+    std::vector<bool> routed(m.experts, false);
     for (const std::int32_t id : ids) { routed[static_cast<std::size_t>(id)] = true; }
-    std::vector<bool> mirror_routed(kExperts, false);
-    for (std::int32_t e = 0; e < kExperts; ++e) {
-        const auto entry = static_cast<std::size_t>(layer) * kExperts + e;
+    std::vector<bool> mirror_routed(m.experts, false);
+    for (std::int32_t e = 0; e < m.experts; ++e) {
+        const auto entry = static_cast<std::size_t>(layer) * m.experts + e;
         if (count_events && routed[e]) { ++m.route_counts[entry]; }
         if (mirrors != nullptr && routed[e] && mirrors->domain[entry]) {
             mirror_routed[e] = true;
@@ -143,8 +150,8 @@ void model_admit(CacheModel& m, const std::vector<std::int32_t>& ids, std::int32
         if (eligible != nullptr && !(*eligible)[e]) { routed[e] = false; }
     }
     if (count_events) {
-        for (std::int32_t e = 0; e < kExperts; ++e) {
-            const auto entry = static_cast<std::size_t>(layer) * kExperts + e;
+        for (std::int32_t e = 0; e < m.experts; ++e) {
+            const auto entry = static_cast<std::size_t>(layer) * m.experts + e;
             if (!routed[e]) { continue; }
             const std::size_t tag = m.host[entry] & 1U;
             ++m.counters[counter_index(ops::MoeCacheCounter::Lookups, tag)];
@@ -155,11 +162,11 @@ void model_admit(CacheModel& m, const std::vector<std::int32_t>& ids, std::int32
     }
     const auto is_protected = [&](std::int32_t owner) {
         return owner == ops::kMoeCacheBorrowedSlot ||
-               (owner >= 0 && owner / kExperts == layer &&
-                (routed[owner % kExperts] || mirror_routed[owner % kExperts]));
+               (owner >= 0 && owner / m.experts == layer &&
+                (routed[owner % m.experts] || mirror_routed[owner % m.experts]));
     };
-    for (std::int32_t e = 0; e < kExperts; ++e) {
-        const auto entry = static_cast<std::size_t>(layer) * kExperts + e;
+    for (std::int32_t e = 0; e < m.experts; ++e) {
+        const auto entry = static_cast<std::size_t>(layer) * m.experts + e;
         if (!routed[e] || m.expert[entry] == m.host[entry]) { continue; }
         PoolModel& pool = m.pools[m.host[entry] & 1U];
         const auto it =
@@ -174,12 +181,12 @@ void model_admit(CacheModel& m, const std::vector<std::int32_t>& ids, std::int32
     }
     if (!m.counts.empty()) {
         std::int32_t routed_count = 0;
-        for (std::int32_t e = 0; e < kExperts; ++e) {
+        for (std::int32_t e = 0; e < m.experts; ++e) {
             const bool counted_mirror = mirror_routed[e] && mirrors->counted;
             if (!routed[e] && !counted_mirror) { continue; }
             // Mirror lookups count but advance the halving period only when they pace it.
             if (routed[e] || (counted_mirror && mirrors->paces)) { ++routed_count; }
-            std::int32_t& count = m.counts[static_cast<std::size_t>(layer) * kExperts + e];
+            std::int32_t& count = m.counts[static_cast<std::size_t>(layer) * m.experts + e];
             if (count < 0x7fffffff) { ++count; }
         }
         m.lookups += routed_count;
@@ -188,8 +195,8 @@ void model_admit(CacheModel& m, const std::vector<std::int32_t>& ids, std::int32
             m.lookups = 0;
         }
     }
-    for (std::int32_t e = 0; e < kExperts; ++e) {
-        const auto entry = static_cast<std::size_t>(layer) * kExperts + e;
+    for (std::int32_t e = 0; e < m.experts; ++e) {
+        const auto entry = static_cast<std::size_t>(layer) * m.experts + e;
         if (!routed[e] || m.expert[entry] != m.host[entry]) { continue; }
         const std::size_t tag    = m.host[entry] & 1U;
         PoolModel& pool          = m.pools[tag];
@@ -262,8 +269,8 @@ void model_lend(CacheModel& m, std::int32_t pool_index, ops::MoeCacheSlotRegion 
 }
 
 void model_commit(CacheModel& m, std::int32_t layer) {
-    for (std::int32_t e = 0; e < kExperts; ++e) {
-        const auto entry = static_cast<std::size_t>(layer) * kExperts + e;
+    for (std::int32_t e = 0; e < m.experts; ++e) {
+        const auto entry = static_cast<std::size_t>(layer) * m.experts + e;
         if (m.fill[entry] != 0) {
             m.expert[entry] = m.fill[entry] | (m.expert[entry] & 1U);
             m.fill[entry]   = 0;
@@ -295,11 +302,12 @@ public:
     // Flex slots sit in one separate allocation at a random permutation of its record-sized
     // chunks, so their addresses follow neither slot order nor the fixed array.
     DeviceCache(CacheModel& model, const std::array<PoolConfig, kPools>& config, std::mt19937& rng)
-        : expert_(table_bytes(model)), host_(table_bytes(model)), fill_(table_bytes(model)),
-          slot_index_(table_bytes(model) / 2), hands_(kPools * sizeof(std::int32_t)),
-          counters_(kCounters * sizeof(std::int64_t)), counts_(table_bytes(model) / 2),
-          lookups_(sizeof(std::int32_t)), route_counts_(table_bytes(model)) {
-        model.route_counts.resize(static_cast<std::size_t>(model.layers) * kExperts);
+        : experts_(model.experts), expert_(table_bytes(model)), host_(table_bytes(model)),
+          fill_(table_bytes(model)), slot_index_(table_bytes(model) / 2),
+          hands_(kPools * sizeof(std::int32_t)), counters_(kCounters * sizeof(std::int64_t)),
+          counts_(table_bytes(model) / 2), lookups_(sizeof(std::int32_t)),
+          route_counts_(table_bytes(model)) {
+        model.route_counts.resize(static_cast<std::size_t>(model.layers) * experts_);
         for (std::int32_t p = 0; p < kPools; ++p) {
             const auto fixed  = static_cast<std::size_t>(config[p].slots);
             const auto flex   = static_cast<std::size_t>(config[p].flex);
@@ -341,21 +349,21 @@ public:
             view.owner      = Tensor(device.owner.data(), DType::I32, {slots});
             view.referenced = Tensor(device.referenced.data(), DType::U8, {slots});
         }
-        cache_.slot_index      = Tensor(slot_index_.data(), DType::I32, {kExperts, model.layers});
+        cache_.slot_index      = Tensor(slot_index_.data(), DType::I32, {experts_, model.layers});
         cache_.clock_hands     = Tensor(hands_.data(), DType::I32, {kPools});
         cache_.reference_limit = model.reference_limit;
         if (model.halving_lookups > 0) {
             cache_.frequency = ops::MoeExpertFrequency{
-                .counts          = Tensor(counts_.data(), DType::I32, {kExperts, model.layers}),
+                .counts          = Tensor(counts_.data(), DType::I32, {experts_, model.layers}),
                 .lookups         = Tensor(lookups_.data(), DType::I32, {1}),
                 .halving_lookups = model.halving_lookups,
             };
         }
-        route_counts_view_ = Tensor(route_counts_.data(), DType::I64, {kExperts, model.layers});
+        route_counts_view_ = Tensor(route_counts_.data(), DType::I64, {experts_, model.layers});
         counters_view_ = Tensor(counters_.data(), DType::I64, {ops::kMoeCacheCounterKinds, kPools});
-        expert_view_   = Tensor(expert_.data(), DType::I64, {kExperts, model.layers});
-        host_view_     = Tensor(host_.data(), DType::I64, {kExperts, model.layers});
-        fill_view_     = Tensor(fill_.data(), DType::I64, {kExperts, model.layers});
+        expert_view_   = Tensor(expert_.data(), DType::I64, {experts_, model.layers});
+        host_view_     = Tensor(host_.data(), DType::I64, {experts_, model.layers});
+        fill_view_     = Tensor(fill_.data(), DType::I64, {experts_, model.layers});
     }
 
     void upload(const CacheModel& m) {
@@ -486,9 +494,10 @@ public:
 
 private:
     static std::size_t table_bytes(const CacheModel& m) {
-        return static_cast<std::size_t>(m.layers) * kExperts * sizeof(std::uint64_t);
+        return static_cast<std::size_t>(m.layers) * m.experts * sizeof(std::uint64_t);
     }
 
+    std::int32_t experts_;
     GuardedDeviceBuffer expert_, host_, fill_, slot_index_, hands_, counters_, counts_, lookups_,
         route_counts_;
     std::array<std::unique_ptr<DevicePool>, kPools> pools_;
@@ -503,7 +512,7 @@ private:
 void randomize_state(CacheModel& m, double nvfp4_share, double occupancy, double referenced,
                      std::mt19937& rng) {
     std::uniform_real_distribution<double> unit(0.0, 1.0);
-    const std::size_t entries = static_cast<std::size_t>(m.layers) * kExperts;
+    const std::size_t entries = static_cast<std::size_t>(m.layers) * m.experts;
     m.host.resize(entries);
     std::array<std::vector<std::int32_t>, kPools> by_codec;
     for (std::size_t entry = 0; entry < entries; ++entry) {
@@ -552,24 +561,28 @@ void randomize_state(CacheModel& m, double nvfp4_share, double occupancy, double
     }
 }
 
-// Skewed routes: expert ranks drawn as 512 u^3 through a per-layer permutation, so a few experts
-// dominate (hits) and tokens repeat experts; every 7th token repeats one id within the token.
-std::vector<std::int32_t> random_ids(std::int32_t tokens, std::int32_t layer, std::mt19937& rng) {
-    std::vector<std::int32_t> permutation(kExperts);
+// Skewed routes of a model's geometry: expert ranks drawn as E u^3 through a per-layer
+// permutation, so a few experts dominate (hits) and tokens repeat experts; every 7th token repeats
+// its first id in its last slot.
+std::vector<std::int32_t> random_ids(const CacheModel& m, std::int32_t tokens, std::int32_t layer,
+                                     std::mt19937& rng) {
+    const std::int32_t experts = m.experts;
+    const std::int32_t top_k   = m.top_k;
+    std::vector<std::int32_t> permutation(experts);
     std::iota(permutation.begin(), permutation.end(), 0);
     std::mt19937 layer_rng(1000U + static_cast<std::uint32_t>(layer));
     std::shuffle(permutation.begin(), permutation.end(), layer_rng);
     std::uniform_real_distribution<double> unit(0.0, 1.0);
-    std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens) * kTopK);
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens) * top_k);
     for (std::int32_t t = 0; t < tokens; ++t) {
-        for (std::int32_t k = 0; k < kTopK; ++k) {
+        for (std::int32_t k = 0; k < top_k; ++k) {
             const double u  = unit(rng);
-            const auto rank = static_cast<std::int32_t>(std::floor(kExperts * u * u * u));
-            ids[static_cast<std::size_t>(t) * kTopK + k] =
-                permutation[std::min(rank, kExperts - 1)];
+            const auto rank = static_cast<std::int32_t>(std::floor(experts * u * u * u));
+            ids[static_cast<std::size_t>(t) * top_k + k] = permutation[std::min(rank, experts - 1)];
         }
         if (t % 7 == 3) {
-            ids[static_cast<std::size_t>(t) * kTopK + 9] = ids[static_cast<std::size_t>(t) * kTopK];
+            ids[static_cast<std::size_t>(t) * top_k + static_cast<std::size_t>(top_k - 1)] =
+                ids[static_cast<std::size_t>(t) * top_k];
         }
     }
     return ids;
@@ -682,16 +695,23 @@ private:
 // three steps and, with frequency state, filter on half of them. With lending, a fixed run of
 // pool 1 or a flex extent is borrowed or returned before a quarter of the layer calls, so admits
 // meet lent slots of both regions at once.
-int run_eager(const Scenario& scenario, std::uint32_t seed, cudaStream_t stream) {
+// At a geometry without F3 records (Qwen4) every record is NVFP4G16 (pool 0); pool 1 still lends.
+int run_eager(const ops::MoeGeometry& geometry, const Scenario& scenario, std::uint32_t seed,
+              cudaStream_t stream) {
+    const std::string name =
+        std::string(geometry == ops::kFlashNextMoe ? "" : "qwen4 ") + scenario.name;
     std::mt19937 rng(seed);
     CacheModel model;
+    model.experts         = geometry.experts;
+    model.top_k           = geometry.top_k;
     model.layers          = scenario.layers;
     model.reference_limit = scenario.reference_limit;
     model.halving_lookups = scenario.halving_lookups;
     DeviceCache device(model, scenario.pools, rng);
-    randomize_state(model, scenario.nvfp4_share, scenario.occupancy, scenario.referenced, rng);
+    randomize_state(model, geometry.f3_records ? scenario.nvfp4_share : 1.0, scenario.occupancy,
+                    scenario.referenced, rng);
     device.upload(model);
-    int failures = check_consistency(model, std::string(scenario.name) + " initial");
+    int failures = check_consistency(model, name + " initial");
     constexpr std::array<std::int32_t, 8> kTokens{1, 1, 2, 3, 4, 8, 16, 64};
     std::int32_t step = 0;
     Lender lender(scenario.pools);
@@ -699,16 +719,16 @@ int run_eager(const Scenario& scenario, std::uint32_t seed, cudaStream_t stream)
     for (std::int32_t round = 0; round < scenario.rounds && failures == 0; ++round) {
         for (std::int32_t layer = 0; layer < scenario.layers && failures == 0; ++layer) {
             if (scenario.lend && lender.can_lend() && unit(rng) < 0.25) {
-                const std::string label =
-                    std::string(scenario.name) + " round " + std::to_string(round) + " layer " +
-                    std::to_string(layer) + lender.step(device, model, rng, stream);
+                const std::string label = name + " round " + std::to_string(round) + " layer " +
+                                          std::to_string(layer) +
+                                          lender.step(device, model, rng, stream);
                 cuda_synchronize(stream);
                 failures += device.compare(model, label);
                 failures += check_consistency(model, label);
             }
             const std::int32_t tokens =
                 kTokens[std::uniform_int_distribution<std::size_t>(0, kTokens.size() - 1)(rng)];
-            auto ids = random_ids(tokens, layer, rng);
+            auto ids = random_ids(model, tokens, layer, rng);
             if (scenario.eligibility) {
                 // Every restricted round routes both an eligible and an ineligible expert.
                 ids[0] = 0;
@@ -716,15 +736,14 @@ int run_eager(const Scenario& scenario, std::uint32_t seed, cudaStream_t stream)
             }
             GuardedDeviceBuffer ids_storage(ids.size() * sizeof(std::int32_t));
             ids_storage.copy_from_host(ids.data(), ids_storage.bytes());
-            const Tensor ids_view(ids_storage.data(), DType::I32, {kTopK, tokens});
-            const std::string label = std::string(scenario.name) + " round " +
-                                      std::to_string(round) + " layer " + std::to_string(layer) +
-                                      " T=" + std::to_string(tokens);
+            const Tensor ids_view(ids_storage.data(), DType::I32, {model.top_k, tokens});
+            const std::string label = name + " round " + std::to_string(round) + " layer " +
+                                      std::to_string(layer) + " T=" + std::to_string(tokens);
             const bool count_events = step++ % 3 != 2;
             const bool filter       = !model.counts.empty() && unit(rng) < 0.5;
             const bool restricted   = scenario.eligibility && step % 3 != 0;
-            std::vector<bool> eligible(kExperts, true);
-            std::vector<std::uint32_t> words(ops::kMoeExpertMaskWords, 0);
+            std::vector<bool> eligible(model.experts, true);
+            std::vector<std::uint32_t> words(static_cast<std::size_t>(model.experts / 32), 0);
             std::unique_ptr<GuardedDeviceBuffer> eligible_storage;
             std::optional<Tensor> eligible_view;
             if (restricted) {
@@ -738,8 +757,7 @@ int run_eager(const Scenario& scenario, std::uint32_t seed, cudaStream_t stream)
                 eligible_storage =
                     std::make_unique<GuardedDeviceBuffer>(words.size() * sizeof(std::uint32_t));
                 eligible_storage->copy_from_host(words.data(), eligible_storage->bytes());
-                eligible_view =
-                    Tensor(eligible_storage->data(), DType::I32, {ops::kMoeExpertMaskWords});
+                eligible_view = Tensor(eligible_storage->data(), DType::I32, {model.experts / 32});
             }
             device.admit(ids_view, layer, count_events, filter, stream,
                          eligible_view ? &*eligible_view : nullptr);
@@ -763,40 +781,50 @@ int run_eager(const Scenario& scenario, std::uint32_t seed, cudaStream_t stream)
 // a flex extent of pool 1 borrowed after layer 1 and returned after the last layer, while another
 // extent stays lent from before the capture; each replay uploads fresh routes into the captured
 // ids buffers and is compared against the model.
-int run_graph(std::uint32_t seed, cudaStream_t stream) {
+int run_graph(const ops::MoeGeometry& geometry, std::uint32_t seed, cudaStream_t stream) {
+    const std::string name         = geometry == ops::kFlashNextMoe ? "graph" : "qwen4 graph";
     constexpr std::int32_t kLayers = 4;
     constexpr std::int32_t kTokens = 4;
     constexpr std::int32_t kExtent = 36;
     constexpr auto kFlex           = ops::MoeCacheSlotRegion::Flex;
+    // The lent pool: pool 1 at Flash-Next; pool 0 at Qwen4, which holds every (NVFP4G16) record.
+    const std::int32_t pool       = geometry.f3_records ? 1 : 0;
+    const PoolConfig lent_config  = {1500, 256, 3 * kExtent, kExtent};
+    const PoolConfig other_config = {96, 512, 24, 12};
+    std::array<PoolConfig, kPools> pools{};
+    pools[static_cast<std::size_t>(pool)]     = lent_config;
+    pools[static_cast<std::size_t>(1 - pool)] = other_config;
     // GCLOCK counters and the frequency filter, so the captured kernels carry the full policy.
-    const Scenario scenario{
-        "graph", kLayers, {{{96, 512, 24, 12}, {1500, 256, 3 * kExtent, kExtent}}},
-        0.1,     0.6,     0.5,
-        0,       4,       300};
+    const Scenario scenario{"graph", kLayers, pools, 0.1, 0.6, 0.5, 0, 4, 300};
     std::mt19937 rng(seed);
     CacheModel model;
+    model.experts         = geometry.experts;
+    model.top_k           = geometry.top_k;
     model.layers          = kLayers;
     model.reference_limit = scenario.reference_limit;
     model.halving_lookups = scenario.halving_lookups;
     DeviceCache device(model, scenario.pools, rng);
-    randomize_state(model, scenario.nvfp4_share, scenario.occupancy, scenario.referenced, rng);
-    // Pool 1's hand starts just before its flex slots, so the replays admit into them.
-    model.hands[1] = model.pools[1].fixed - 8;
+    randomize_state(model, geometry.f3_records ? scenario.nvfp4_share : 1.0, scenario.occupancy,
+                    scenario.referenced, rng);
+    // The lent pool's hand starts just before its flex slots, so the replays admit into them.
+    PoolModel& lent_pool                        = model.pools[static_cast<std::size_t>(pool)];
+    model.hands[static_cast<std::size_t>(pool)] = lent_pool.fixed - 8;
     device.upload(model);
-    device.lend(1, kFlex, 2 * kExtent, kExtent, true, stream);
-    const std::vector<std::uint64_t>& flex = model.pools[1].flex;
+    device.lend(pool, kFlex, 2 * kExtent, kExtent, true, stream);
+    const std::vector<std::uint64_t>& flex = lent_pool.flex;
     std::int32_t flex_fills                = 0;
-    model_lend(model, 1, kFlex, 2 * kExtent, kExtent, true);
+    model_lend(model, pool, kFlex, 2 * kExtent, kExtent, true);
     std::vector<GuardedDeviceBuffer> ids_storage;
     std::vector<Tensor> ids_views;
     ids_storage.reserve(kLayers);
     ids_views.reserve(kLayers);
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
-        ids_storage.emplace_back(static_cast<std::size_t>(kTokens) * kTopK * sizeof(std::int32_t));
+        ids_storage.emplace_back(static_cast<std::size_t>(kTokens) * geometry.top_k *
+                                 sizeof(std::int32_t));
     }
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         ids_views.emplace_back(ids_storage[layer].data(), DType::I32,
-                               std::initializer_list<std::int32_t>{kTopK, kTokens});
+                               std::initializer_list<std::int32_t>{geometry.top_k, kTokens});
     }
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
@@ -804,16 +832,16 @@ int run_graph(std::uint32_t seed, cudaStream_t stream) {
         for (std::int32_t layer = 0; layer < kLayers; ++layer) {
             device.admit(ids_views[layer], layer, true, true, stream);
             device.commit(layer, stream);
-            if (layer == 1) { device.lend(1, kFlex, 0, kExtent, true, stream); }
+            if (layer == 1) { device.lend(pool, kFlex, 0, kExtent, true, stream); }
         }
-        device.lend(1, kFlex, 0, kExtent, false, stream);
+        device.lend(pool, kFlex, 0, kExtent, false, stream);
     });
     graph.instantiate(definition);
     int failures = 0;
     for (std::int32_t replay = 0; replay < 40 && failures == 0; ++replay) {
         std::vector<std::vector<std::int32_t>> routes;
         for (std::int32_t layer = 0; layer < kLayers; ++layer) {
-            routes.push_back(random_ids(kTokens, layer, rng));
+            routes.push_back(random_ids(model, kTokens, layer, rng));
             ids_storage[layer].copy_from_host(routes.back().data(), ids_storage[layer].bytes());
         }
         graph.launch(stream);
@@ -825,15 +853,15 @@ int run_graph(std::uint32_t seed, cudaStream_t stream) {
                     return std::find(flex.begin(), flex.end(), address) != flex.end();
                 }));
             model_commit(model, layer);
-            if (layer == 1) { model_lend(model, 1, kFlex, 0, kExtent, true); }
+            if (layer == 1) { model_lend(model, pool, kFlex, 0, kExtent, true); }
         }
-        model_lend(model, 1, kFlex, 0, kExtent, false);
-        const std::string label = "graph replay " + std::to_string(replay);
+        model_lend(model, pool, kFlex, 0, kExtent, false);
+        const std::string label = name + " replay " + std::to_string(replay);
         failures += device.compare(model, label);
         failures += check_consistency(model, label);
     }
     if (failures == 0 && flex_fills == 0) {
-        std::cerr << "graph: no replay admitted into a flex slot\n";
+        std::cerr << name << ": no replay admitted into a flex slot\n";
         ++failures;
     }
     return failures;
@@ -841,12 +869,14 @@ int run_graph(std::uint32_t seed, cudaStream_t stream) {
 
 // The host checks of the lend regions: a run must lie inside the region it names, so a window
 // cannot reach flex slots and an extent cannot reach fixed ones.
-int run_region_checks(std::uint32_t seed, cudaStream_t stream) {
+int run_region_checks(const ops::MoeGeometry& geometry, std::uint32_t seed, cudaStream_t stream) {
     std::mt19937 rng(seed);
     CacheModel model;
-    model.layers = 1;
+    model.experts = geometry.experts;
+    model.top_k   = geometry.top_k;
+    model.layers  = 1;
     DeviceCache device(model, {{{4, 256}, {8, 256, 6, 3}}}, rng);
-    randomize_state(model, 0.5, 0.5, 0.5, rng);
+    randomize_state(model, geometry.f3_records ? 0.5 : 1.0, 0.5, 0.5, rng);
     device.upload(model);
     int failures       = 0;
     const auto refused = [&](const char* label, std::int32_t pool, ops::MoeCacheSlotRegion region,
@@ -1048,7 +1078,7 @@ int run_pinned(std::uint32_t seed, cudaStream_t stream) {
         const std::int32_t layer = step % kLayers;
         const bool filter        = !every_miss && step % 2 == 1;
         ++step;
-        const auto ids = random_ids(tokens, layer, rng);
+        const auto ids = random_ids(model, tokens, layer, rng);
         GuardedDeviceBuffer ids_storage(ids.size() * sizeof(std::int32_t));
         ids_storage.copy_from_host(ids.data(), ids_storage.bytes());
         const std::string label          = "pinned " + phase + " step " + std::to_string(step);
@@ -1272,7 +1302,7 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         mirrors.counted    = counted;
         mirrors.paces      = paces;
         const auto ids =
-            random_ids(std::uniform_int_distribution<std::int32_t>(1, 48)(rng), layer, rng);
+            random_ids(model, std::uniform_int_distribution<std::int32_t>(1, 48)(rng), layer, rng);
         const auto tokens = static_cast<std::int32_t>(ids.size()) / kTopK;
         GuardedDeviceBuffer ids_storage(ids.size() * sizeof(std::int32_t));
         ids_storage.copy_from_host(ids.data(), ids_storage.bytes());
@@ -1671,10 +1701,18 @@ int main(int argc, char** argv) {
         int failures       = 0;
         std::uint32_t seed = 11;
         for (const Scenario& scenario : scenarios) {
-            failures += run_eager(scenario, seed++, context.stream);
+            failures += run_eager(ops::kFlashNextMoe, scenario, seed++, context.stream);
         }
-        failures += run_graph(seed++, context.stream);
-        failures += run_region_checks(seed, context.stream);
+        failures += run_graph(ops::kFlashNextMoe, seed++, context.stream);
+        failures += run_region_checks(ops::kFlashNextMoe, seed, context.stream);
+        // Qwen4: every scenario without the eligibility bitset of the expert-helper split.
+        std::uint32_t qwen4_seed = 211;
+        for (const Scenario& scenario : scenarios) {
+            if (scenario.eligibility) { continue; }
+            failures += run_eager(ops::kQwen4Moe, scenario, qwen4_seed++, context.stream);
+        }
+        failures += run_graph(ops::kQwen4Moe, qwen4_seed++, context.stream);
+        failures += run_region_checks(ops::kQwen4Moe, qwen4_seed, context.stream);
         failures += run_refill(context.stream);
         failures += run_pinned(seed + 1, context.stream);
         failures += run_mirrors(seed + 2, context.stream);

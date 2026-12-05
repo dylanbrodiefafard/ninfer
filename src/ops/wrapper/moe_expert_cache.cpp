@@ -49,23 +49,41 @@ void require_disjoint(const std::vector<ByteRange>& ranges, const char* message)
     }
 }
 
-static_assert(kMoeExpertMaskWords * 32 == kMoeExperts);
+static_assert(kMoeExpertMaskWords * 32 == kFlashNextMoe.experts);
 
-// Validates an optional eligibility bitset (contiguous I32 [16], 4-byte aligned), appends its
+// The registered geometry whose expert count is `experts` (a table's row count), or null.
+const MoeGeometry* geometry_of_experts(std::int32_t experts) {
+    if (experts == kFlashNextMoe.experts) { return &kFlashNextMoe; }
+    if (experts == kQwen4Moe.experts) { return &kQwen4Moe; }
+    return nullptr;
+}
+
+// Words of a per-layer expert bitset at a geometry: E / 32.
+std::int32_t mask_words(const MoeGeometry& geometry) { return geometry.experts / 32; }
+
+// The expert-helper machinery (refill, residency commit, mirrors) exists only at Flash-Next.
+void require_flash_next(const MoeGeometry& geometry, const std::string& op, const char* what) {
+    if (geometry != kFlashNextMoe) {
+        throw std::invalid_argument(op + ": " + what + " exist only at the Flash-Next geometry");
+    }
+}
+
+// Validates an optional eligibility bitset (contiguous I32 [E/32], 4-byte aligned), appends its
 // range for the disjointness check, and returns its words, or null when absent.
-const std::uint32_t* validate_eligible(const Tensor* eligible, const char* op,
-                                       std::vector<ByteRange>& ranges) {
+const std::uint32_t* validate_eligible(const Tensor* eligible, const MoeGeometry& geometry,
+                                       const char* op, std::vector<ByteRange>& ranges) {
     if (eligible == nullptr) { return nullptr; }
     if (!contiguous_2d(*eligible, DType::I32, sizeof(std::int32_t)) ||
-        eligible->ne[0] != kMoeExpertMaskWords || eligible->ne[1] != 1) {
-        throw std::invalid_argument(std::string(op) + ": eligible must be contiguous I32 [16]");
+        eligible->ne[0] != mask_words(geometry) || eligible->ne[1] != 1) {
+        throw std::invalid_argument(std::string(op) + ": eligible must be contiguous I32 [E/32]");
     }
     ranges.push_back(range_of(*eligible));
     return static_cast<const std::uint32_t*>(eligible->data);
 }
 
-// Validates a mirror state (MoeMirrorState): the domain contiguous I32 [16,L] and the activity
-// contiguous I32 [3], both 4-byte aligned. Appends both ranges for the disjointness check.
+// Validates a mirror state (MoeMirrorState, Flash-Next only, so its callers have checked the
+// geometry): the domain contiguous I32 [16,L] and the activity contiguous I32 [3], both 4-byte
+// aligned. Appends both ranges for the disjointness check.
 detail::MoeMirrorStateArgs validate_mirror_state(const MoeMirrorState& state, std::int32_t layers,
                                                  const std::string& op,
                                                  std::vector<ByteRange>& ranges) {
@@ -85,46 +103,59 @@ detail::MoeMirrorStateArgs validate_mirror_state(const MoeMirrorState& state, st
             .activity = static_cast<std::int32_t*>(activity.data)};
 }
 
-bool table_of(const Tensor& t, DType dtype, std::int32_t layers) {
-    return contiguous_2d(t, dtype, dtype_size(dtype)) && t.ne[0] == kMoeExperts &&
+bool table_of(const Tensor& t, DType dtype, const MoeGeometry& geometry, std::int32_t layers) {
+    return contiguous_2d(t, dtype, dtype_size(dtype)) && t.ne[0] == geometry.experts &&
            t.ne[1] == layers;
 }
 
-bool table(const Tensor& t, std::int32_t layers) { return table_of(t, DType::I64, layers); }
+bool table(const Tensor& t, const MoeGeometry& geometry, std::int32_t layers) {
+    return table_of(t, DType::I64, geometry, layers);
+}
 
-// Validates an I64 [512,L] table and 0 <= layer < L, and returns L.
-std::int32_t validate_table(const Tensor& table_view, std::int32_t layer, const std::string& op,
-                            const std::string& name) {
-    const std::int32_t layers = table_view.ne[1];
-    if (!table(table_view, layers)) {
-        throw std::invalid_argument(op + ": " + name + " must be contiguous I64 [512,L]");
+// A validated table's registered geometry (selected by its row count E; never null) and layer
+// count L.
+struct TableShape {
+    const MoeGeometry* geometry;
+    std::int32_t layers;
+};
+
+// Validates an I64 [E,L] table at a registered E and 0 <= layer < L.
+TableShape validate_table(const Tensor& table_view, std::int32_t layer, const std::string& op,
+                          const std::string& name) {
+    const MoeGeometry* geometry = geometry_of_experts(table_view.ne[0]);
+    const std::int32_t layers   = table_view.ne[1];
+    if (geometry == nullptr || !table(table_view, *geometry, layers)) {
+        throw std::invalid_argument(op + ": " + name +
+                                    " must be contiguous I64 [E,L], E = 512 (Flash-Next) or 256 "
+                                    "(Qwen4)");
     }
-    if (layers > std::numeric_limits<std::int32_t>::max() / kMoeExperts) {
-        throw std::invalid_argument(op + ": 512 L must fit int32");
+    if (layers > std::numeric_limits<std::int32_t>::max() / geometry->experts) {
+        throw std::invalid_argument(op + ": E L must fit int32");
     }
     if (layer < 0 || layer >= layers) {
         throw std::invalid_argument(op + ": layer must lie in [0,L)");
     }
-    return layers;
+    return {geometry, layers};
 }
 
-// Validates two tables of equal L (named `first` and `second`) and the layer index; returns L.
-std::int32_t validate_tables(const Tensor& first_table, const Tensor& second_table,
-                             std::int32_t layer, const std::string& op, const char* first,
-                             const char* second) {
-    const std::int32_t layers = validate_table(first_table, layer, op, first);
-    if (!table(second_table, layers)) {
+// Validates two tables of equal E and L (named `first` and `second`) and the layer index.
+TableShape validate_tables(const Tensor& first_table, const Tensor& second_table,
+                           std::int32_t layer, const std::string& op, const char* first,
+                           const char* second) {
+    const TableShape shape = validate_table(first_table, layer, op, first);
+    if (!table(second_table, *shape.geometry, shape.layers)) {
         throw std::invalid_argument(op + ": " + first + " and " + second +
-                                    " must be contiguous I64 [512,L]");
+                                    " must be contiguous I64 [E,L] of equal E and L");
     }
-    return layers;
+    return shape;
 }
 
-// Validates a contiguous I64 [512] column.
-void validate_column(const Tensor& column, const std::string& op, const char* name) {
-    if (!contiguous_2d(column, DType::I64, sizeof(std::uint64_t)) || column.ne[0] != kMoeExperts ||
-        column.ne[1] != 1) {
-        throw std::invalid_argument(op + ": " + name + " must be contiguous I64 [512]");
+// Validates a contiguous I64 [E] column.
+void validate_column(const Tensor& column, const MoeGeometry& geometry, const std::string& op,
+                     const char* name) {
+    if (!contiguous_2d(column, DType::I64, sizeof(std::uint64_t)) ||
+        column.ne[0] != geometry.experts || column.ne[1] != 1) {
+        throw std::invalid_argument(op + ": " + name + " must be contiguous I64 [E]");
     }
 }
 
@@ -201,18 +232,18 @@ void append_pool_ranges(const MoeExpertSlotPool& pool, std::vector<ByteRange>& r
     ranges.push_back(range_of(pool.referenced));
 }
 
-std::int32_t* validate_slot_index(const MoeExpertCache& cache, std::int32_t layers,
-                                  const std::string& op) {
-    if (!table_of(cache.slot_index, DType::I32, layers)) {
-        throw std::invalid_argument(op + ": slot_index must be contiguous I32 [512,L]");
+std::int32_t* validate_slot_index(const MoeExpertCache& cache, const MoeGeometry& geometry,
+                                  std::int32_t layers, const std::string& op) {
+    if (!table_of(cache.slot_index, DType::I32, geometry, layers)) {
+        throw std::invalid_argument(op + ": slot_index must be contiguous I32 [E,L]");
     }
     return static_cast<std::int32_t*>(cache.slot_index.data);
 }
 
 // The replacement policy of an admit over L layers, after validating the cache's reference limit
 // and frequency state.
-detail::MoeAdmitPolicyArgs validate_policy(const MoeExpertCache& cache, std::int32_t layers,
-                                           MoeCacheAdmission admission) {
+detail::MoeAdmitPolicyArgs validate_policy(const MoeExpertCache& cache, const MoeGeometry& geometry,
+                                           std::int32_t layers, MoeCacheAdmission admission) {
     if (cache.reference_limit < 1 || cache.reference_limit > kMoeCacheMaxReferenceLimit) {
         throw std::invalid_argument("moe_expert_cache_admit: reference_limit must lie in [1, " +
                                     std::to_string(kMoeCacheMaxReferenceLimit) + "]");
@@ -221,12 +252,12 @@ detail::MoeAdmitPolicyArgs validate_policy(const MoeExpertCache& cache, std::int
     policy.reference_limit         = cache.reference_limit;
     const MoeExpertFrequency& freq = cache.frequency;
     if (freq.counts.data != nullptr) {
-        if (!table_of(freq.counts, DType::I32, layers) ||
+        if (!table_of(freq.counts, DType::I32, geometry, layers) ||
             !contiguous_2d(freq.lookups, DType::I32, sizeof(std::int32_t)) ||
             freq.lookups.ne[0] != 1 || freq.lookups.ne[1] != 1 || freq.halving_lookups < 1 ||
             freq.halving_lookups > kMoeCacheMaxHalvingLookups) {
             throw std::invalid_argument(
-                "moe_expert_cache_admit: frequency counts must be contiguous I32 [512,L], "
+                "moe_expert_cache_admit: frequency counts must be contiguous I32 [E,L], "
                 "lookups I32 [1] and halving_lookups in [1, 2^31 - 513]");
         }
         policy.counts          = static_cast<std::int32_t*>(freq.counts.data);
@@ -242,12 +273,13 @@ detail::MoeAdmitPolicyArgs validate_policy(const MoeExpertCache& cache, std::int
     return policy;
 }
 
-// Shared checked refill views. Selection reads the live frequency table, and both phases mutate
-// only the F3 pool and the explicitly named reservation/table state.
+// Shared checked refill views (Flash-Next only). Selection reads the live frequency table, and both
+// phases mutate only the F3 pool and the explicitly named reservation/table state.
 detail::MoeExpertSlotPoolArgs validate_refill(const Tensor& host, const MoeExpertCache& cache,
                                               const Tensor& state, std::vector<ByteRange>& ranges) {
-    const auto layers = validate_table(host, 0, "moe_expert_cache_refill", "host_ptr");
-    (void)validate_slot_index(cache, layers, "moe_expert_cache_refill");
+    const TableShape shape = validate_table(host, 0, "moe_expert_cache_refill", "host_ptr");
+    require_flash_next(*shape.geometry, "moe_expert_cache_refill", "refills");
+    (void)validate_slot_index(cache, *shape.geometry, shape.layers, "moe_expert_cache_refill");
     if (!contiguous_2d(state, DType::I32, sizeof(std::int32_t)) || state.ne[0] != 2 ||
         state.ne[1] != 1) {
         throw std::invalid_argument("moe_expert_cache_refill: state must be contiguous I32 [2]");
@@ -270,9 +302,10 @@ void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
     (void)validate_tables(expert_ptr, host_ptr, 0, "moe_expert_cache_refill", "expert_ptr",
                           "host_ptr");
     ranges.push_back(range_of(expert_ptr));
-    const auto policy = validate_policy(cache, layers, MoeCacheAdmission::FrequencyFilter);
-    validate_column(source, "moe_expert_cache_refill", "source");
-    validate_column(destination, "moe_expert_cache_refill", "destination");
+    const auto policy =
+        validate_policy(cache, kFlashNextMoe, layers, MoeCacheAdmission::FrequencyFilter);
+    validate_column(source, kFlashNextMoe, "moe_expert_cache_refill", "source");
+    validate_column(destination, kFlashNextMoe, "moe_expert_cache_refill", "destination");
     ranges.push_back(range_of(source));
     ranges.push_back(range_of(destination));
     ranges.push_back(range_of(cache.frequency.counts));
@@ -316,8 +349,9 @@ void moe_expert_cache_refill_publish(Tensor& expert_ptr, const Tensor& host_ptr,
     std::vector<ByteRange> ranges;
     const auto pool           = validate_refill(host_ptr, cache, state, ranges);
     const std::int32_t layers = validate_tables(expert_ptr, host_ptr, 0, "moe_expert_cache_refill",
-                                                "expert_ptr", "host_ptr");
-    validate_column(source, "moe_expert_cache_refill", "source");
+                                                "expert_ptr", "host_ptr")
+                                    .layers;
+    validate_column(source, kFlashNextMoe, "moe_expert_cache_refill", "source");
     ranges.push_back(range_of(expert_ptr));
     ranges.push_back(range_of(source));
     detail::MoeMirrorStateArgs mirror_state;
@@ -340,12 +374,12 @@ void moe_expert_cache_refill_release_mirror(const MoeExpertCache& cache, Tensor&
     // The slot index fixes L for the mirror domain; the Op reads no table.
     const std::int32_t layers = cache.slot_index.ne[1];
     if (layers < 1) { throw std::invalid_argument(op + ": slot_index must be I32 [512,L]"); }
-    (void)validate_slot_index(cache, layers, op);
+    (void)validate_slot_index(cache, kFlashNextMoe, layers, op);
     if (!contiguous_2d(state, DType::I32, sizeof(std::int32_t)) || state.ne[0] != 2 ||
         state.ne[1] != 1) {
         throw std::invalid_argument(op + ": state must be contiguous I32 [2]");
     }
-    validate_column(source, op, "source");
+    validate_column(source, kFlashNextMoe, op, "source");
     std::vector<ByteRange> ranges{range_of(state), range_of(source)};
     for (const auto& pool : cache.pools) { append_pool_ranges(pool, ranges); }
     const auto pool = validate_pool(cache.pools[static_cast<int>(MoeExpertCodec::F3G32)], op);
@@ -361,18 +395,20 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
                             MoeCacheAdmission admission, cudaStream_t stream, Tensor* counters,
                             const Tensor* eligible, Tensor* route_counts,
                             const MoeCacheMirrors* mirrors) {
-    const std::int32_t layers = validate_tables(expert_ptr, fill_ptr, layer,
-                                                "moe_expert_cache_admit", "expert_ptr", "fill_ptr");
-    if (!contiguous_2d(ids, DType::I32, sizeof(std::int32_t)) || ids.ne[0] != kMoeTopK) {
-        throw std::invalid_argument("moe_expert_cache_admit: ids must be contiguous I32 [10,T]");
+    const TableShape shape = validate_tables(expert_ptr, fill_ptr, layer, "moe_expert_cache_admit",
+                                             "expert_ptr", "fill_ptr");
+    const MoeGeometry& geometry = *shape.geometry;
+    const std::int32_t layers   = shape.layers;
+    if (!contiguous_2d(ids, DType::I32, sizeof(std::int32_t)) || ids.ne[0] != geometry.top_k) {
+        throw std::invalid_argument("moe_expert_cache_admit: ids must be contiguous I32 [k,T]");
     }
     const std::int64_t id_count = ids.numel();
     if (id_count > std::numeric_limits<std::int32_t>::max()) {
-        throw std::invalid_argument("moe_expert_cache_admit: 10 * T must fit int32");
+        throw std::invalid_argument("moe_expert_cache_admit: k * T must fit int32");
     }
-    if (!table(host_ptr, layers)) {
+    if (!table(host_ptr, geometry, layers)) {
         throw std::invalid_argument(
-            "moe_expert_cache_admit: host_ptr must be contiguous I64 [512,L]");
+            "moe_expert_cache_admit: host_ptr must be contiguous I64 [E,L]");
     }
     const detail::MoeExpertSlotPoolArgs pool0 =
         validate_pool(cache.pools[0], "moe_expert_cache_admit");
@@ -385,8 +421,9 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
         throw std::invalid_argument("moe_expert_cache_admit: clock_hands must be I32 [2]");
     }
 
-    const detail::MoeAdmitPolicyArgs policy = validate_policy(cache, layers, admission);
-    std::int32_t* const slot_index = validate_slot_index(cache, layers, "moe_expert_cache_admit");
+    const detail::MoeAdmitPolicyArgs policy = validate_policy(cache, geometry, layers, admission);
+    std::int32_t* const slot_index =
+        validate_slot_index(cache, geometry, layers, "moe_expert_cache_admit");
 
     std::vector<ByteRange> ranges{range_of(ids),      range_of(expert_ptr),
                                   range_of(host_ptr), range_of(fill_ptr),
@@ -403,18 +440,19 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
         ranges.push_back(range_of(*counters));
     }
     const std::uint32_t* const eligible_bits =
-        validate_eligible(eligible, "moe_expert_cache_admit", ranges);
+        validate_eligible(eligible, geometry, "moe_expert_cache_admit", ranges);
     if (route_counts != nullptr) {
-        if (!table(*route_counts, layers)) {
+        if (!table(*route_counts, geometry, layers)) {
             throw std::invalid_argument(
-                "moe_expert_cache_admit: route_counts must be contiguous I64 [512,L]");
+                "moe_expert_cache_admit: route_counts must be contiguous I64 [E,L]");
         }
         ranges.push_back(range_of(*route_counts));
     }
     detail::MoeAdmitMirrorArgs mirror_args;
     if (mirrors != nullptr) {
         constexpr const char* kOp = "moe_expert_cache_admit";
-        const bool counted        = mirrors->lookups == MoeMirrorLookups::Counted;
+        require_flash_next(geometry, kOp, "mirrors");
+        const bool counted = mirrors->lookups == MoeMirrorLookups::Counted;
         if (eligible == nullptr || (mirrors->counters.data != nullptr && !counted)) {
             throw std::invalid_argument(std::string(kOp) +
                                         ": mirrors need eligible, and mirror counters need "
@@ -446,7 +484,7 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
                 "eligibility bitset and the mirror state must be disjoint");
 
     detail::moe_expert_cache_admit_launch(
-        static_cast<const std::int32_t*>(ids.data), static_cast<std::int32_t>(id_count),
+        geometry, static_cast<const std::int32_t*>(ids.data), static_cast<std::int32_t>(id_count),
         static_cast<std::uint64_t*>(expert_ptr.data),
         static_cast<const std::uint64_t*>(host_ptr.data),
         static_cast<std::uint64_t*>(fill_ptr.data), slot_index, pool0, pool1,
@@ -479,16 +517,20 @@ void lend(Tensor* expert_ptr, const Tensor* host_ptr, const MoeMirrorState* mirr
     std::int32_t* slot_index = nullptr;
     detail::MoeMirrorStateArgs mirror_state;
     if (borrow) {
-        const std::int32_t layers = expert_ptr->ne[1];
-        if (!table(*expert_ptr, layers) || !table(*host_ptr, layers)) {
-            throw std::invalid_argument(op +
-                                        ": expert_ptr and host_ptr must be contiguous I64 [512,L]");
+        const MoeGeometry* geometry = geometry_of_experts(expert_ptr->ne[0]);
+        const std::int32_t layers   = expert_ptr->ne[1];
+        if (geometry == nullptr || !table(*expert_ptr, *geometry, layers) ||
+            !table(*host_ptr, *geometry, layers)) {
+            throw std::invalid_argument(
+                op + ": expert_ptr and host_ptr must be contiguous I64 [E,L] of equal E and L, "
+                     "E = 512 (Flash-Next) or 256 (Qwen4)");
         }
-        slot_index = validate_slot_index(cache, layers, op);
+        slot_index = validate_slot_index(cache, *geometry, layers, op);
         ranges.push_back(range_of(*expert_ptr));
         ranges.push_back(range_of(*host_ptr));
         ranges.push_back(range_of(cache.slot_index));
         if (mirrors != nullptr) {
+            require_flash_next(*geometry, op, "mirrors");
             mirror_state = validate_mirror_state(*mirrors, layers, op, ranges);
         }
     }
@@ -519,7 +561,8 @@ void moe_expert_cache_return(const MoeExpertCache& cache, MoeExpertCodec codec,
 
 void moe_expert_cache_fill(const Tensor& source_ptr, const Tensor& fill_ptr, std::int32_t layer,
                            cudaStream_t stream, std::optional<std::int32_t> blocks) {
-    validate_tables(source_ptr, fill_ptr, layer, "moe_expert_cache_fill", "source_ptr", "fill_ptr");
+    const TableShape shape = validate_tables(source_ptr, fill_ptr, layer, "moe_expert_cache_fill",
+                                             "source_ptr", "fill_ptr");
     require_disjoint({range_of(source_ptr), range_of(fill_ptr)},
                      "moe_expert_cache_fill: source_ptr and fill_ptr must be disjoint");
     constexpr std::int32_t kMaxFillBlocks = 1024;
@@ -537,19 +580,18 @@ void moe_expert_cache_fill(const Tensor& source_ptr, const Tensor& fill_ptr, std
             cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device_id));
         grid = moe_expert_cache_fill_blocks(multiprocessors);
     }
-    detail::moe_expert_cache_fill_launch(static_cast<const std::uint64_t*>(source_ptr.data),
-                                         static_cast<const std::uint64_t*>(fill_ptr.data), layer,
-                                         grid, stream);
+    detail::moe_expert_cache_fill_launch(
+        *shape.geometry, static_cast<const std::uint64_t*>(source_ptr.data),
+        static_cast<const std::uint64_t*>(fill_ptr.data), layer, grid, stream);
 }
 
 void moe_expert_cache_window(const Tensor& expert_ptr, const Tensor& host_ptr, std::int32_t layer,
                              DeviceSpan window, Tensor& window_ptr, cudaStream_t stream) {
-    validate_tables(expert_ptr, host_ptr, layer, "moe_expert_cache_window", "expert_ptr",
-                    "host_ptr");
-    if (!contiguous_2d(window_ptr, DType::I64, sizeof(std::uint64_t)) ||
-        window_ptr.ne[0] != kMoeExperts || window_ptr.ne[1] != 1) {
-        throw std::invalid_argument("moe_expert_cache_window: window_ptr must be I64 [512]");
-    }
+    const MoeGeometry& geometry =
+        *validate_tables(expert_ptr, host_ptr, layer, "moe_expert_cache_window", "expert_ptr",
+                         "host_ptr")
+             .geometry;
+    validate_column(window_ptr, geometry, "moe_expert_cache_window", "window_ptr");
     const bool empty = window.data == nullptr && window.bytes == 0;
     if (!empty && (window.data == nullptr ||
                    reinterpret_cast<std::uintptr_t>(window.data) % kMoeRecordAlignment != 0)) {
@@ -560,9 +602,10 @@ void moe_expert_cache_window(const Tensor& expert_ptr, const Tensor& host_ptr, s
     if (!empty) { ranges.push_back({reinterpret_cast<std::uintptr_t>(window.data), window.bytes}); }
     require_disjoint(ranges, "moe_expert_cache_window: tables, window_ptr and window must be "
                              "disjoint");
-    const std::size_t column = static_cast<std::size_t>(layer) * kMoeExperts;
+    const std::size_t column =
+        static_cast<std::size_t>(layer) * static_cast<std::size_t>(geometry.experts);
     detail::moe_expert_cache_window_launch(
-        static_cast<const std::uint64_t*>(expert_ptr.data) + column,
+        geometry, static_cast<const std::uint64_t*>(expert_ptr.data) + column,
         static_cast<const std::uint64_t*>(host_ptr.data) + column,
         reinterpret_cast<std::uint64_t>(window.data), window.bytes,
         static_cast<std::uint64_t*>(window_ptr.data), stream);
@@ -573,17 +616,18 @@ void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
                             DeviceSpan staging, std::size_t budget_bytes, Tensor& stage_ptr,
                             Tensor& source, cudaStream_t stream, const Tensor* eligible) {
     const std::string op("moe_expert_cache_stage");
-    validate_tables(expert_ptr, host_ptr, layer, op, "expert_ptr", "host_ptr");
+    const MoeGeometry& geometry =
+        *validate_tables(expert_ptr, host_ptr, layer, op, "expert_ptr", "host_ptr").geometry;
     if (!contiguous_2d(predicted, DType::I32, sizeof(std::int32_t)) ||
-        predicted.ne[0] != kMoeTopK || predicted.ne[1] > kMoeStageMaxTokens) {
-        throw std::invalid_argument(op + ": predicted must be contiguous I32 [10,T], 1 <= T <= " +
+        predicted.ne[0] != geometry.top_k || predicted.ne[1] > kMoeStageMaxTokens) {
+        throw std::invalid_argument(op + ": predicted must be contiguous I32 [k,T], 1 <= T <= " +
                                     std::to_string(kMoeStageMaxTokens));
     }
-    if (candidates < 1 || candidates > kMoeStageMaxCandidates) {
-        throw std::invalid_argument(op + ": candidates must lie in [1,10]");
+    if (candidates < 1 || candidates > geometry.top_k) {
+        throw std::invalid_argument(op + ": candidates must lie in [1,k]");
     }
-    validate_column(stage_ptr, op, "stage_ptr");
-    validate_column(source, op, "source");
+    validate_column(stage_ptr, geometry, op, "stage_ptr");
+    validate_column(source, geometry, op, "source");
     const bool empty = staging.data == nullptr;
     if (empty ? staging.bytes != 0 || budget_bytes != 0
               : reinterpret_cast<std::uintptr_t>(staging.data) % kMoeRecordAlignment != 0 ||
@@ -596,11 +640,13 @@ void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
     if (!empty) {
         ranges.push_back({reinterpret_cast<std::uintptr_t>(staging.data), staging.bytes});
     }
-    const std::uint32_t* const eligible_bits = validate_eligible(eligible, op.c_str(), ranges);
+    const std::uint32_t* const eligible_bits =
+        validate_eligible(eligible, geometry, op.c_str(), ranges);
     require_disjoint(ranges, (op + ": tensors and the staging span must be disjoint").c_str());
-    const std::size_t column = static_cast<std::size_t>(layer) * kMoeExperts;
+    const std::size_t column =
+        static_cast<std::size_t>(layer) * static_cast<std::size_t>(geometry.experts);
     detail::moe_expert_cache_stage_launch(
-        static_cast<const std::int32_t*>(predicted.data), predicted.ne[1], candidates,
+        geometry, static_cast<const std::int32_t*>(predicted.data), predicted.ne[1], candidates,
         static_cast<const std::uint64_t*>(expert_ptr.data) + column,
         static_cast<const std::uint64_t*>(host_ptr.data) + column,
         reinterpret_cast<std::uint64_t>(staging.data), budget_bytes,
@@ -611,24 +657,28 @@ void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
 void moe_expert_cache_defer(const Tensor& fill_ptr, std::int32_t layer, const Tensor& stage_ptr,
                             Tensor& deferred, cudaStream_t stream) {
     const std::string op("moe_expert_cache_defer");
-    validate_table(fill_ptr, layer, op, "fill_ptr");
-    validate_column(stage_ptr, op, "stage_ptr");
-    validate_column(deferred, op, "deferred");
+    const MoeGeometry& geometry = *validate_table(fill_ptr, layer, op, "fill_ptr").geometry;
+    validate_column(stage_ptr, geometry, op, "stage_ptr");
+    validate_column(deferred, geometry, op, "deferred");
     require_disjoint({range_of(fill_ptr), range_of(stage_ptr), range_of(deferred)},
                      (op + ": fill_ptr, stage_ptr and deferred must be disjoint").c_str());
-    detail::moe_expert_cache_defer_launch(static_cast<const std::uint64_t*>(fill_ptr.data) +
-                                              static_cast<std::size_t>(layer) * kMoeExperts,
+    detail::moe_expert_cache_defer_launch(geometry,
+                                          static_cast<const std::uint64_t*>(fill_ptr.data) +
+                                              static_cast<std::size_t>(layer) *
+                                                  static_cast<std::size_t>(geometry.experts),
                                           static_cast<const std::uint64_t*>(stage_ptr.data),
                                           static_cast<std::uint64_t*>(deferred.data), stream);
 }
 
 void moe_expert_cache_commit(Tensor& expert_ptr, Tensor& fill_ptr, std::int32_t layer,
                              cudaStream_t stream) {
-    validate_tables(expert_ptr, fill_ptr, layer, "moe_expert_cache_commit", "expert_ptr",
-                    "fill_ptr");
+    const MoeGeometry& geometry =
+        *validate_tables(expert_ptr, fill_ptr, layer, "moe_expert_cache_commit", "expert_ptr",
+                         "fill_ptr")
+             .geometry;
     require_disjoint({range_of(expert_ptr), range_of(fill_ptr)},
                      "moe_expert_cache_commit: expert_ptr and fill_ptr must be disjoint");
-    detail::moe_expert_cache_commit_launch(static_cast<std::uint64_t*>(expert_ptr.data),
+    detail::moe_expert_cache_commit_launch(geometry, static_cast<std::uint64_t*>(expert_ptr.data),
                                            static_cast<std::uint64_t*>(fill_ptr.data), layer,
                                            stream);
 }
@@ -636,10 +686,11 @@ void moe_expert_cache_commit(Tensor& expert_ptr, Tensor& fill_ptr, std::int32_t 
 void moe_expert_residency_commit(Tensor& expert_ptr, Tensor& host_ptr, const MoeExpertCache& cache,
                                  const MoeMirrorState& mirrors, Tensor& local, Tensor& eligible,
                                  const Tensor& entries, Tensor& error, cudaStream_t stream) {
-    const std::string op = "moe_expert_residency_commit";
-    const std::int32_t layers =
-        validate_tables(expert_ptr, host_ptr, 0, op, "expert_ptr", "host_ptr");
-    std::int32_t* const slot_index = validate_slot_index(cache, layers, op);
+    const std::string op   = "moe_expert_residency_commit";
+    const TableShape shape = validate_tables(expert_ptr, host_ptr, 0, op, "expert_ptr", "host_ptr");
+    require_flash_next(*shape.geometry, op, "residency commits");
+    const std::int32_t layers      = shape.layers;
+    std::int32_t* const slot_index = validate_slot_index(cache, kFlashNextMoe, layers, op);
     std::vector<ByteRange> ranges{range_of(expert_ptr), range_of(host_ptr),
                                   range_of(cache.slot_index)};
     detail::MoeExpertSlotPoolArgs pools[kMoeCacheCodecTags];
