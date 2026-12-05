@@ -152,6 +152,8 @@ target_include_directories(ninfer_qwen3_8_flash_next_engine_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/export)
 set_tests_properties(ninfer_qwen3_8_flash_next_engine_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
+target_compile_definitions(ninfer_qwen3_8_flash_next_engine_real_test PRIVATE
+  NINFER_REAL_TEST_ENV="NINFER_QWEN3_8_FLASH_NEXT")
 # The Flash-Next tests include the Qwen4 family runtime as that leaf
 # (src/targets/qwen4/impl/leaf.h).
 foreach(flash_next_test IN ITEMS
@@ -173,6 +175,29 @@ ninfer_qwen4_leaf(ninfer_qwen4_35b_a3b_bind_real_test qwen4_35b_a3b MODEL)
 target_include_directories(ninfer_qwen4_35b_a3b_bind_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 set_tests_properties(ninfer_qwen4_35b_a3b_bind_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# The real-artifact Engine and Program suite again as the Qwen4-35B-A3B leaf (its helper, mirror
+# and F3 modes compile only for Flash-Next). The DFlash2 modes need the companion artifact
+# (docs/maintainer/qwen4-35b-a3b-artifact.md, Section 11).
+ninfer_add_test(ninfer_qwen4_35b_a3b_engine_real_test
+  SOURCES targets/qwen3_8_flash_next/test_engine_real.cpp
+  LIBRARIES ninfer_engine ninfer_qwen4_35b_a3b)
+ninfer_qwen4_leaf(ninfer_qwen4_35b_a3b_engine_real_test qwen4_35b_a3b MODEL PACKAGE)
+target_include_directories(ninfer_qwen4_35b_a3b_engine_real_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+target_compile_definitions(ninfer_qwen4_35b_a3b_engine_real_test PRIVATE
+  NINFER_REAL_TEST_ENV="NINFER_QWEN4_35B_A3B")
+set_tests_properties(ninfer_qwen4_35b_a3b_engine_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+foreach(mode IN ITEMS dflash-program dflash-engine dflash-retained dflash-ram-tiers
+                     dflash-disk-tiers dflash-live-tiers)
+  string(REPLACE "-" "_" test_mode "${mode}")
+  add_test(NAME ninfer_qwen4_35b_a3b_${test_mode}_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER}
+      $<TARGET_FILE:ninfer_qwen4_35b_a3b_engine_real_test> --${mode})
+  set_tests_properties(ninfer_qwen4_35b_a3b_${test_mode}_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 1800)
+endforeach()
 # The n-gram reader test again as the Qwen4-35B-A3B leaf: 130-byte records, 31 per page.
 ninfer_add_test(ninfer_qwen4_ngram_table_test
   SOURCES targets/qwen3_8_flash_next/test_ngram_table.cpp

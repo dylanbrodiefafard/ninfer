@@ -106,7 +106,7 @@ weight_filenames() {
       printf '%s\n' ngram_table.int8.bin
       ;;
     NINFER_QWEN4_35B_A3B_WEIGHTS)
-      printf '%s\n' qwen4-35b-a3b-nvfp4-fp8.ninfer
+      printf '%s\n' qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer qwen4-35b-a3b-nvfp4-fp8.ninfer
       ;;
   esac
 }
@@ -121,7 +121,8 @@ weight_tests() {
         "ninfer_artifact_direct_stream_real_test (weights only)"
       ;;
     NINFER_QWEN4_35B_A3B_WEIGHTS)
-      echo "ninfer_qwen4_35b_a3b_bind_real_test"
+      echo "ninfer_qwen4_35b_a3b_bind_real_test; ninfer_qwen4_35b_a3b_engine_real_test and its" \
+        "DFlash2 modes (also need NINFER_QWEN4_35B_A3B_NGRAM_TABLE)"
       ;;
   esac
 }

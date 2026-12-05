@@ -1,4 +1,7 @@
-// qwen3.8-flash-next through the public Engine on the real artifact and n-gram table.
+// A Qwen4-family leaf (qwen3.8-flash-next or qwen4-35b-a3b, NINFER_QWEN4_LEAF_NS) through the
+// public Engine on the real artifact and n-gram table. The build compiles this file once per leaf;
+// NINFER_REAL_TEST_ENV names the leaf's environment prefix (`<prefix>_WEIGHTS`, `_NGRAM_TABLE`,
+// `_HELPER_PCI`). Helper, mirror and F3 modes exist only for a leaf with the expert-helper trait.
 //
 //   --program-parity  raw greedy Engine output equals the target Program's own prefill and decode
 //                     on the same prompt and capacity (a two-super-chunk prompt);
@@ -23,18 +26,18 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#include "targets/qwen4/impl/runtime/program.h"
+#ifdef NINFER_QWEN4_EXPERT_HELPER
 #    include "core/hip_device.h"
 #    include "targets/qwen4/impl/runtime/expert_helper.h"
 #endif
-#include "targets/qwen3_8_flash_next/impl/load/binder.h"
-#include "targets/qwen4/impl/runtime/program.h"
+#include NINFER_QWEN4_LEAF_MODEL
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/moe_helper_contract.h"
 #include "ninfer/ops/qsa.h"
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
-#include <ninfer/targets/qwen3_8_flash_next/package.h>
+#include NINFER_QWEN4_LEAF_PACKAGE
 
 #include <nlohmann/json.hpp>
 
@@ -66,9 +69,13 @@
 
 namespace {
 
-namespace fn = ninfer::targets::qwen3_8_flash_next;
+namespace fn = ninfer::targets::NINFER_QWEN4_LEAF_NS;
 using Tokens = std::vector<ninfer::TokenId>;
-using Clock  = std::chrono::steady_clock;
+
+constexpr const char* kWeightsEnv    = NINFER_REAL_TEST_ENV "_WEIGHTS";
+constexpr const char* kNgramTableEnv = NINFER_REAL_TEST_ENV "_NGRAM_TABLE";
+constexpr const char* kHelperPciEnv  = NINFER_REAL_TEST_ENV "_HELPER_PCI";
+using Clock                          = std::chrono::steady_clock;
 
 struct Inputs {
     const char* artifact    = nullptr;
@@ -81,7 +88,7 @@ struct Inputs {
 
 // The residency `inputs` selects, on Program options (helper builds only).
 void apply_residency(fn::ProgramOptions& options, const Inputs& inputs) {
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
     if (inputs.expert_residency == ninfer::ExpertResidency::Adaptive) {
         // §17.6 test 10: parameters that move records within a suite's traffic.
         options.expert_residency                  = fn::ExpertResidencyMode::Adaptive;
@@ -468,8 +475,8 @@ void verify_parity(const Inputs& inputs) {
     ninfer::DeviceBuffer prefill_hidden(std::size_t{widest} * fn::kHidden * sizeof(std::uint16_t));
     ninfer::DeviceBuffer prefill_logits(std::size_t{widest} * fn::kVocabRows *
                                         sizeof(std::uint16_t));
-    ninfer::WorkspaceArena prefill_work(ninfer::ops::hyper_connection_read_workspace_bytes(
-        ninfer::ops::kFlashNextHyperConnection, widest));
+    ninfer::WorkspaceArena prefill_work(
+        ninfer::ops::hyper_connection_read_workspace_bytes(fn::kHyperConnection, widest));
     for (const std::uint32_t seed : {73U, 901U}) {
         const Tokens prompt = prompt_tokens(seed == 73U ? 1024U : 4097U, seed);
         const auto open     = [&] {
@@ -1928,7 +1935,7 @@ void engine_suite(const Inputs& inputs) {
     cross_batch_teacher_forcing(inputs, observations, repeated.histories());
 }
 
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#ifdef NINFER_QWEN4_EXPERT_HELPER
 // The production serving shape with adaptive residency: twelve lanes over a 1,000,000-token KV
 // pool, so the helper bank takes the whole budget beside a host tail. Startup must fit the bank and
 // the RAM pool's HIP registration; two short requests then run through the Engine.
@@ -2670,13 +2677,12 @@ void helper_smoke(const Inputs& inputs, std::string_view pci) {
 } // namespace
 
 int main(int argc, char** argv) {
-    Inputs inputs{.artifact    = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS"),
-                  .ngram_table = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE")};
+    Inputs inputs{.artifact = std::getenv(kWeightsEnv), .ngram_table = std::getenv(kNgramTableEnv)};
     // Explicit opt-in keeps existing suites helper-off by default, including on dual test hosts.
     if (argc >= 2 && std::string_view(argv[1]) == "--with-helper") {
-        const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+        const char* pci = std::getenv(kHelperPciEnv);
         if (pci == nullptr || *pci == '\0') {
-            std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+            std::cout << "skip: set " << kHelperPciEnv << '\n';
             return 77;
         }
         inputs.expert_helper_pci = ninfer::normalize_helper_pci(pci);
@@ -2690,18 +2696,23 @@ int main(int argc, char** argv) {
     }
     if (inputs.artifact == nullptr || *inputs.artifact == '\0' || inputs.ngram_table == nullptr ||
         *inputs.ngram_table == '\0') {
-        std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS and "
-                     "NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE\n";
+        std::cout << "skip: set " << kWeightsEnv << " and " << kNgramTableEnv << '\n';
         return 77;
     }
     try {
         const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (mode.starts_with("--dflash") &&
+            ninfer::artifact::Reader(inputs.artifact).find("dflash/feature_projection") ==
+                nullptr) {
+            std::cout << "skip: " << mode << " requires the DFlash2 companion\n";
+            return 77;
+        }
+#ifdef NINFER_QWEN4_EXPERT_HELPER
         if (mode == "--helper-residency-fault-expiry" ||
             mode == "--helper-residency-fault-failure") {
-            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            const char* pci = std::getenv(kHelperPciEnv);
             if (pci == nullptr || *pci == '\0') {
-                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                std::cout << "skip: set " << kHelperPciEnv << '\n';
                 return 77;
             }
             helper_residency_fault(inputs, pci,
@@ -2711,36 +2722,36 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (mode == "--helper-residency-schedule") {
-            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            const char* pci = std::getenv(kHelperPciEnv);
             if (pci == nullptr || *pci == '\0') {
-                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                std::cout << "skip: set " << kHelperPciEnv << '\n';
                 return 77;
             }
             helper_residency_schedule(inputs, pci);
             return 0;
         }
         if (mode == "--helper-residency-startup") {
-            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            const char* pci = std::getenv(kHelperPciEnv);
             if (pci == nullptr || *pci == '\0') {
-                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                std::cout << "skip: set " << kHelperPciEnv << '\n';
                 return 77;
             }
             helper_residency_startup(inputs, pci);
             return 0;
         }
         if (mode == "--helper-residency" || mode == "--helper-residency-policy") {
-            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            const char* pci = std::getenv(kHelperPciEnv);
             if (pci == nullptr || *pci == '\0') {
-                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                std::cout << "skip: set " << kHelperPciEnv << '\n';
                 return 77;
             }
             helper_residency(inputs, pci, mode == "--helper-residency");
             return 0;
         }
         if (mode == "--helper-mirrors") {
-            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            const char* pci = std::getenv(kHelperPciEnv);
             if (pci == nullptr || *pci == '\0') {
-                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                std::cout << "skip: set " << kHelperPciEnv << '\n';
                 return 77;
             }
             helper_mirrors(inputs, pci);
@@ -2748,9 +2759,9 @@ int main(int argc, char** argv) {
         }
 #endif
         if (mode == "--helper-smoke") {
-            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            const char* pci = std::getenv(kHelperPciEnv);
             if (pci == nullptr || *pci == '\0') {
-                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                std::cout << "skip: set " << kHelperPciEnv << '\n';
                 return 77;
             }
             helper_smoke(inputs, pci);
@@ -2775,11 +2786,6 @@ int main(int argc, char** argv) {
         } else if (mode == "--dflash-engine") {
             dflash_engine_cases(inputs);
         } else if (mode == "--dflash-masks" || mode == "--dflash-mask-program") {
-            const ninfer::artifact::Reader reader(inputs.artifact);
-            if (reader.find("dflash/feature_projection") == nullptr) {
-                std::cout << "skip: masked speculation requires the Flash-Next DFlash2 companion\n";
-                return 77;
-            }
             if (mode == "--dflash-masks") {
                 dflash_mask_cases(inputs);
             } else {
