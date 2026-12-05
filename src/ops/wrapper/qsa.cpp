@@ -68,7 +68,7 @@ bool plane_shaped(const Tensor& t, DType dtype, std::int32_t lead, std::int32_t 
 // Validates every plane and the block tables of the paged state and returns its raw planes.
 detail::QsaStatePlanes state_planes(const QsaPagedState& state, const char* op) {
     const std::int32_t pages = state.index_keys.ne[3];
-    require(pages >= 1, op, "state must hold at least one page");
+    require(pages >= 1 && pages <= kQsaMaximumPages, op, "state must hold 1 to 2^24 pages");
     require(plane_shaped(state.index_keys, DType::BF16, kQsaIndexHeadDim, 1, pages), op,
             "state index_keys must be aligned contiguous BF16 [128,64,1,P]");
     require(plane_shaped(state.positions, DType::I32, 1, 3, pages), op,
@@ -81,7 +81,7 @@ detail::QsaStatePlanes state_planes(const QsaPagedState& state, const char* op) 
                 tables.ne[0] <= kQsaMaximumCapacity / kQsaPageTokens && tables.ne[1] >= 1 &&
                 tables.ne[2] == 1 && tables.ne[3] == 1 && tables.is_contiguous() &&
                 tables.data != nullptr && aligned16(tables.data),
-            op, "block_tables must be aligned contiguous I32 [L,rows] with 64 L <= 262144");
+            op, "block_tables must be aligned contiguous I32 [L,rows] with 64 L <= 1048576");
     detail::QsaStatePlanes planes{state.k.data,
                                   state.v.data,
                                   nullptr,
@@ -170,14 +170,20 @@ constexpr std::size_t score_bytes(const SelectLayout& layout) {
            sizeof(float);
 }
 
-std::size_t attention_accumulator_bytes(std::int32_t width, std::int32_t splits) {
-    return static_cast<std::size_t>(width) * kQsaQueryHeads * static_cast<std::size_t>(splits) *
-           kQsaHeadDim * sizeof(float);
+bool is_registered(const QsaGeometry& geometry) {
+    return geometry == kFlashNextQsa || geometry == kQwen4Qsa;
 }
 
-std::size_t attention_stats_bytes(std::int32_t width, std::int32_t splits) {
-    return static_cast<std::size_t>(width) * kQsaQueryHeads * static_cast<std::size_t>(splits) * 2 *
-           sizeof(float);
+std::size_t attention_accumulator_bytes(const QsaGeometry& geometry, std::int32_t width,
+                                        std::int32_t splits) {
+    return static_cast<std::size_t>(width) * static_cast<std::size_t>(geometry.query_heads) *
+           static_cast<std::size_t>(splits) * kQsaHeadDim * sizeof(float);
+}
+
+std::size_t attention_stats_bytes(const QsaGeometry& geometry, std::int32_t width,
+                                  std::int32_t splits) {
+    return static_cast<std::size_t>(width) * static_cast<std::size_t>(geometry.query_heads) *
+           static_cast<std::size_t>(splits) * 2 * sizeof(float);
 }
 
 } // namespace
@@ -236,7 +242,7 @@ std::size_t qsa_index_select_workspace_bytes(std::int32_t queries, std::int32_t 
     constexpr const char* kOp = "qsa_index_select_workspace_bytes";
     require(queries >= 1 && queries <= kMaximumWidth, kOp, "W*B must be in [1,65535]");
     require(max_visible_tokens >= 1 && max_visible_tokens <= kQsaMaximumCapacity, kOp,
-            "max_visible_tokens must be in [1,262144]");
+            "max_visible_tokens must be in [1,1048576]");
     require(is_budget(budget), kOp, "unknown selection budget");
     const SelectLayout layout = select_layout(queries, max_visible_tokens);
     if (layout.blocks <= static_cast<std::int32_t>(budget)) { return 0; }
@@ -295,17 +301,19 @@ void qsa_index_select(const Tensor& index_query, const QsaPagedState& state, con
         static_cast<std::int32_t*>(selected_count.data), scratch, stream);
 }
 
-std::size_t qsa_selected_attention_workspace_bytes(std::int32_t queries,
+std::size_t qsa_selected_attention_workspace_bytes(const QsaGeometry& geometry,
+                                                   std::int32_t queries,
                                                    std::int32_t selected_slots) {
     constexpr const char* kOp = "qsa_selected_attention_workspace_bytes";
+    require(is_registered(geometry), kOp, "geometry must be kFlashNextQsa or kQwen4Qsa");
     require(queries >= 1 && queries <= kMaximumWidth, kOp, "W*B must be in [1,65535]");
     require(selected_slots >= 1 &&
                 selected_slots <= qsa_selected_capacity(QsaSelectBudget::Blocks2048),
             kOp, "S must be in [1,8195]");
     const std::int32_t splits = detail::qsa_attention_splits(queries, selected_slots);
     if (splits == 1) { return 0; }
-    return align_up(attention_accumulator_bytes(queries, splits)) +
-           align_up(attention_stats_bytes(queries, splits));
+    return align_up(attention_accumulator_bytes(geometry, queries, splits)) +
+           align_up(attention_stats_bytes(geometry, queries, splits));
 }
 
 void qsa_selected_attention(const Tensor& q, const Tensor& selected_ids,
@@ -323,13 +331,16 @@ void qsa_selected_attention(const Tensor& q, const Tensor& selected_ids,
                 selected_slots <= qsa_selected_capacity(QsaSelectBudget::Blocks2048),
             kOp, "S must be in [1,8195]");
     const detail::QsaStatePlanes planes = state_planes(state, kOp);
-    const auto attention_shaped         = [&](const Tensor& t) {
-        return t.dtype == DType::BF16 && t.ne[0] == kQsaHeadDim && t.ne[1] == kQsaQueryHeads &&
-               t.ne[2] == width && t.ne[3] == rows && t.is_contiguous() && t.data != nullptr &&
-               aligned16(t.data);
+    // The registered geometry is selected by q's head count.
+    const QsaGeometry geometry  = q.ne[1] == kQwen4Qsa.query_heads ? kQwen4Qsa : kFlashNextQsa;
+    const auto attention_shaped = [&](const Tensor& t) {
+        return t.dtype == DType::BF16 && t.ne[0] == kQsaHeadDim &&
+               t.ne[1] == geometry.query_heads && t.ne[2] == width && t.ne[3] == rows &&
+               t.is_contiguous() && t.data != nullptr && aligned16(t.data);
     };
-    require(attention_shaped(q), kOp, "q must be aligned contiguous BF16 [256,24,W,B]");
-    require(attention_shaped(out), kOp, "out must be aligned contiguous BF16 [256,24,W,B]");
+    require(attention_shaped(q), kOp,
+            "q must be aligned contiguous BF16 [256,H,W,B] with H = 24 (Flash-Next) or 16 (Qwen4)");
+    require(attention_shaped(out), kOp, "out must be aligned contiguous BF16 [256,H,W,B] like q");
     require_tensor(selected_ids, DType::I32, selected_slots, width, rows, kOp,
                    "selected_ids must be aligned contiguous I32 [S,W,B]");
     for (const Tensor* tensor :
@@ -345,14 +356,18 @@ void qsa_selected_attention(const Tensor& q, const Tensor& selected_ids,
     const std::int32_t splits = detail::qsa_attention_splits(queries, selected_slots);
     if (splits > 1) {
         scratch.accumulators = static_cast<float*>(
-            workspace.alloc_bytes(attention_accumulator_bytes(queries, splits), kWorkspaceAlign)
+            workspace
+                .alloc_bytes(attention_accumulator_bytes(geometry, queries, splits),
+                             kWorkspaceAlign)
                 .data);
         scratch.stats = static_cast<float*>(
-            workspace.alloc_bytes(attention_stats_bytes(queries, splits), kWorkspaceAlign).data);
+            workspace.alloc_bytes(attention_stats_bytes(geometry, queries, splits), kWorkspaceAlign)
+                .data);
     }
-    detail::qsa_selected_attention_launch(
-        bf16_data(q), i32_data(selected_ids), i32_data(selected_count), columns, state.format,
-        planes, selected_slots, static_cast<std::uint16_t*>(out.data), scratch, stream);
+    detail::qsa_selected_attention_launch(geometry, bf16_data(q), i32_data(selected_ids),
+                                          i32_data(selected_count), columns, state.format, planes,
+                                          selected_slots, static_cast<std::uint16_t*>(out.data),
+                                          scratch, stream);
 }
 
 } // namespace ninfer::ops

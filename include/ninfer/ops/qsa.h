@@ -12,17 +12,40 @@
 
 namespace ninfer::ops {
 
-// Qwen3.8-Flash-Next Qwen Sparse Attention (QSA) geometry. Core attention has 24 query heads of
-// width 256 over two KV heads (query head h reads KV head h / 12). The indexer has four 128-wide
-// query heads and one shared 128-wide key head and scores blocks of four consecutive tokens.
+// Qwen Sparse Attention (QSA) geometry common to every registered target. Core attention reads two
+// KV heads of width 256; the indexer has four 128-wide query heads and one shared 128-wide key head
+// and scores blocks of four consecutive tokens. The query-head count and the native capacity differ
+// per target (QsaGeometry).
 inline constexpr std::int32_t kQsaHeadDim         = 256;
-inline constexpr std::int32_t kQsaQueryHeads      = 24;
 inline constexpr std::int32_t kQsaKvHeads         = 2;
 inline constexpr std::int32_t kQsaIndexHeadDim    = 128;
 inline constexpr std::int32_t kQsaIndexQueryHeads = 4;
 inline constexpr std::int32_t kQsaBlockTokens     = 4;
-// The checkpoint's native position capacity, and therefore the largest state capacity.
-inline constexpr std::int32_t kQsaMaximumCapacity = 262144;
+
+/**
+ * A registered core-attention geometry: query_heads query heads of width 256 over the two KV heads
+ * (query head h reads KV head h / group_heads()), and the source checkpoint's native position
+ * capacity, the largest lane capacity its target uses.
+ */
+struct QsaGeometry {
+    std::int32_t query_heads;
+    std::int32_t native_capacity;
+
+    [[nodiscard]] constexpr std::int32_t group_heads() const { return query_heads / kQsaKvHeads; }
+
+    friend constexpr bool operator==(const QsaGeometry&, const QsaGeometry&) = default;
+};
+
+// Qwen3.8-Flash-Next: 24 query heads (group 12), 262,144 native positions.
+inline constexpr QsaGeometry kFlashNextQsa{24, 262144};
+// Qwen4-35B-A3B: 16 query heads (group 8), 1,048,576 native positions.
+inline constexpr QsaGeometry kQwen4Qsa{16, 1048576};
+
+// The largest lane capacity the QSA Ops accept: the larger registered native capacity. A target
+// bounds its own lanes by its geometry's native_capacity.
+inline constexpr std::int32_t kQsaMaximumCapacity = 1048576;
+static_assert(kQsaMaximumCapacity == kQwen4Qsa.native_capacity &&
+              kFlashNextQsa.native_capacity <= kQsaMaximumCapacity);
 
 /** Explicit storage format of the core K/V state planes; never inferred from nullable scales. */
 enum class QsaKvFormat : std::uint8_t {
@@ -52,12 +75,16 @@ enum class QsaSelectBudget : std::int32_t {
 // blocks, so a block never crosses a page. Equal to the paged KV pool's page size.
 inline constexpr std::int32_t kQsaPageTokens = 64;
 inline constexpr std::int32_t kQsaPageBlocks = kQsaPageTokens / kQsaBlockTokens;
+// The most physical pages a state may hold: every physical K/V row index (page * 2 + head) * 64 +
+// slot stays below 2^31, so the kernels address rows in 32 bits.
+inline constexpr std::int32_t kQsaMaximumPages = std::int32_t{1} << 24;
 
 /**
  * Persistent paged QSA state of one layer for every lane: the planes of a PageMajor paged pool
  * (one physical page id addresses the same page of every plane) plus its block-table matrix.
- * With P physical pages, every plane is a contiguous, 16-byte aligned [lead, 64, heads, P]
- * tensor (lead fastest, then the token's slot within the page, then the head, then the page):
+ * With P <= kQsaMaximumPages physical pages, every plane is a contiguous, 16-byte aligned [lead,
+ * 64, heads, P] tensor (lead fastest, then the token's slot within the page, then the head, then
+ * the page):
  *
  *   k, v        BF16 [256,64,2,P] for QsaKvFormat::BF16, or U8 [128,64,2,P] NVFP4 codes (feature
  *               2i in the low nibble of byte i) for QsaKvFormat::NVFP4G16.
@@ -210,23 +237,29 @@ void qsa_index_select(const Tensor& index_query, const QsaPagedState& state, con
                       WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
- * Workspace bytes of qsa_selected_attention for `queries` = W*B packed query columns and S
- * selected-id slots per query.
+ * Workspace bytes of qsa_selected_attention at a registered geometry (kFlashNextQsa or kQwen4Qsa)
+ * for `queries` = W*B packed query columns and S selected-id slots per query. Throws
+ * std::invalid_argument for an unregistered geometry. The geometry must be the one whose
+ * query_heads equals the head count of the q passed to qsa_selected_attention; an arena sized for
+ * another geometry may be too small, and then the Op's workspace allocation throws.
  */
-[[nodiscard]] std::size_t qsa_selected_attention_workspace_bytes(std::int32_t queries,
+[[nodiscard]] std::size_t qsa_selected_attention_workspace_bytes(const QsaGeometry& geometry,
+                                                                 std::int32_t queries,
                                                                  std::int32_t selected_slots);
 
 /**
  * Op: qsa_selected_attention
  *
- * For query column t (row b, lane r = lanes[b]) and query head h, with KV head g = h / 12 and the
- * selected logical slots J = selected_ids[0 .. selected_count[t]-1, t] of lane r:
+ * At the registered geometry of H = q.ne[1] query heads (kFlashNextQsa: H = 24, group G = 12;
+ * kQwen4Qsa: H = 16, G = 8; any other H throws), for query column t (row b, lane r = lanes[b]) and
+ * query head h, with KV head g = h / G and the selected logical slots J = selected_ids[0 ..
+ * selected_count[t]-1, t] of lane r:
  *
  *   logit[j] = dot(q[:, h, t], K[:, j, g]) / 16                    (1/sqrt(256))
  *   out[:, h, t] = sum_{j in J} softmax(logit)[j] * V[:, j, g]
  *
  * K and V are read from the BF16 state exactly, or decoded from the NVFP4G16 state (E2M1 code
- * times its E4M3 scale). q and out are BF16 [256,24,W,B]; q is the normalized, rotated query.
+ * times its E4M3 scale). q and out are BF16 [256,H,W,B]; q is the normalized, rotated query.
  * selected_ids is I32 [S,W,B] with 1 <= S <= qsa_selected_capacity(QsaSelectBudget::Blocks2048),
  * selected_count I32 [W,B]. The caller promises that each listed prefix holds distinct slots; a
  * listed slot outside [0,C) or in an unmapped page is skipped rather than read. A count of zero, a
@@ -241,7 +274,7 @@ void qsa_index_select(const Tensor& index_query, const QsaPagedState& state, con
  * only on W*B and S, so a column's output is bit-identical to a call of the same packed width in
  * which the other columns are padding.
  *
- * workspace must hold qsa_selected_attention_workspace_bytes(W*B, S); its allocations are
+ * workspace must hold qsa_selected_attention_workspace_bytes(geometry, W*B, S); its allocations are
  * released on return. 1 <= W*B <= 65535. Every tensor is contiguous and 16-byte aligned; inputs,
  * state and out are pairwise disjoint and state is not mutated. Invalid arguments throw
  * std::invalid_argument before any work is queued. Asynchronous on stream and graph-capturable

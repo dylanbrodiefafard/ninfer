@@ -933,7 +933,7 @@ int run_bench(const Options& options, std::span<const std::int32_t> stream_token
     // The prompt, one warm-up round and the timed rounds, or --context when larger.
     const std::int64_t context =
         std::max<std::int64_t>(std::int64_t{longest} + 1 + options.decode_tokens, options.context);
-    if (context > ninfer::ops::kQsaMaximumCapacity) {
+    if (context > ninfer::ops::kFlashNextQsa.native_capacity) {
         throw std::invalid_argument("prompt plus decode steps exceed the context capacity");
     }
     fn::Program program(model,
@@ -1089,7 +1089,7 @@ int run_trace(const Options& options, std::span<const std::int32_t> stream_token
                                                         : read_counts(options.calib_counts);
     const std::int64_t context =
         std::max<std::int64_t>(std::int64_t{length} + options.decode_tokens, options.context);
-    if (context > ninfer::ops::kQsaMaximumCapacity) {
+    if (context > ninfer::ops::kFlashNextQsa.native_capacity) {
         throw std::invalid_argument("prompt plus decode steps exceed the context capacity");
     }
     fn::Program program(model,
@@ -1857,10 +1857,10 @@ int run_lanes_trace(const Options& options, std::span<const std::int32_t> stream
             throw std::invalid_argument("lanes-trace: concurrency outside [1, 12] or too few "
                                         "prompt tokens");
         }
-        const std::int64_t context = options.kv_capacity
-                                         ? std::min<std::int64_t>(*options.kv_capacity / lanes,
-                                                                  ninfer::ops::kQsaMaximumCapacity)
-                                         : std::max<std::int64_t>(reserve, options.context);
+        const std::int64_t context =
+            options.kv_capacity ? std::min<std::int64_t>(*options.kv_capacity / lanes,
+                                                         ninfer::ops::kFlashNextQsa.native_capacity)
+                                : std::max<std::int64_t>(reserve, options.context);
         if (context < reserve) {
             throw std::invalid_argument("lanes-trace: the lane context is below the prompt and "
                                         "the decode rounds");
@@ -1993,10 +1993,10 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
             throw std::invalid_argument("lanes-time: concurrency outside [1, 12] or too few "
                                         "prompt and anchor tokens");
         }
-        const std::int64_t context = options.kv_capacity
-                                         ? std::min<std::int64_t>(*options.kv_capacity / lanes,
-                                                                  ninfer::ops::kQsaMaximumCapacity)
-                                         : std::max<std::int64_t>(reserve, options.context);
+        const std::int64_t context =
+            options.kv_capacity ? std::min<std::int64_t>(*options.kv_capacity / lanes,
+                                                         ninfer::ops::kFlashNextQsa.native_capacity)
+                                : std::max<std::int64_t>(reserve, options.context);
         if (context < reserve) {
             throw std::invalid_argument("lanes-time: the lane context is below the prompt and "
                                         "the decode rounds");

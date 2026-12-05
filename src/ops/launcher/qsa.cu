@@ -17,8 +17,6 @@ namespace {
 
 constexpr int kHeadDim       = kQsaHeadDim;
 constexpr int kKvHeads       = kQsaKvHeads;
-constexpr int kQueryHeads    = kQsaQueryHeads;
-constexpr int kGroupHeads    = kQueryHeads / kKvHeads;
 constexpr int kCodeBytes     = kHeadDim / 2;  // NVFP4 code bytes of one token's KV head
 constexpr int kScaleGroups   = kHeadDim / 16; // NVFP4 scales of one token's KV head
 constexpr int kIndexDim      = kQsaIndexHeadDim;
@@ -28,7 +26,6 @@ constexpr float kNormEpsilon = 1.0e-6F;
 constexpr int kLaneFeatures  = kIndexDim / kWarpSize; // 4: lane l holds features l + 32i
 constexpr int kPageTokens    = kQsaPageTokens;
 constexpr int kPageBlocks    = kQsaPageBlocks;
-static_assert(kQueryHeads % kKvHeads == 0);
 static_assert(kPageTokens % kBlockTokens == 0);
 static_assert(kIndexDim == 4 * kWarpSize);
 
@@ -117,7 +114,7 @@ __device__ __forceinline__ std::int64_t block_key_offset(int page, int in_page_b
 // Sine and cosine of rotary pair `pair` at the MRoPE position of one state slot, whose axis a
 // coordinate is position[a * 64]; the pair's axis is pair % 3 (temporal, height, width
 // interleaved). The angle is formed and reduced modulo 2*pi in FP64, so its error stays at FP32
-// rounding of the reduced angle for every position up to the 262144-token capacity instead of
+// rounding of the reduced angle for every position up to the 1,048,576-token Op capacity instead of
 // growing with the position.
 __device__ __forceinline__ void index_rope_sincos(const std::int32_t* position, int pair,
                                                   float* sine, float* cosine) {
@@ -835,7 +832,8 @@ __global__ void __launch_bounds__(kSelectThreads)
         above_count += key > prefix ? 1 : 0;
         tie_count += key == prefix ? 1 : 0;
     }
-    // Separate sums: a range may hold up to 65536 ties (fewer than `budget` blocks are above).
+    // Separate sums: a range may hold up to kQsaMaximumCapacity / 4 ties (fewer than `budget`
+    // blocks are above).
     int above_total = 0;
     int tie_total   = 0;
     (void)block_exclusive_scan(above_count, warp_totals, &above_total);
@@ -903,10 +901,11 @@ __global__ void __launch_bounds__(kSelectThreads)
 
 // --- qsa_selected_attention --------------------------------------------------------------------
 
-// One attention CTA serves one token, one KV group (its 12 query heads as the rows of a 16-row MMA
-// tile, rows 12..15 zero) and one split of the selected ranks, in tiles of 64 ranks: warp w forms
-// the logits of ranks [16w, 16w+16) of the tile and accumulates features [64w, 64w+64) of the
-// output over all 64 ranks.
+// One attention CTA serves one token, one KV group (its G = H / 2 query heads as the rows of a
+// 16-row MMA tile, rows G..15 zero: G = 12 for kFlashNextQsa, 8 for kQwen4Qsa) and one split of the
+// selected ranks, in tiles of 64 ranks: warp w forms the logits of ranks [16w, 16w+16) of the tile
+// and accumulates features [64w, 64w+64) of the output over all 64 ranks. Rows G..15 compute
+// finite values from zero queries that are never stored.
 constexpr int kAttentionWarps   = 4;
 constexpr int kAttentionThreads = kAttentionWarps * kWarpSize;
 constexpr int kKeyTile          = kQsaAttentionKeyTile;
@@ -921,7 +920,15 @@ constexpr int kValueTiles   = kWarpFeatures / 8;
 // Logits are kept in the base-2 domain: dot / 16 * log2(e), so exp2 of their differences is the
 // softmax weight.
 constexpr float kLogitScaleLog2 = 0.0625F * 1.44269504088896341F;
-static_assert(kWarpKeys == 16 && kWarpFeatures == 64 && kGroupHeads <= kHeadRows);
+static_assert(kWarpKeys == 16 && kWarpFeatures == 64);
+
+// The registered query-head counts, and the group size G = H / 2 of each, which must fit the MMA
+// tile's 16 rows.
+template <int QueryHeads>
+constexpr bool kRegisteredQueryHeads =
+    QueryHeads == kFlashNextQsa.query_heads || QueryHeads == kQwen4Qsa.query_heads;
+static_assert(kFlashNextQsa.group_heads() <= kHeadRows && kQwen4Qsa.group_heads() <= kHeadRows);
+static_assert(kFlashNextQsa.query_heads % kKvHeads == 0 && kQwen4Qsa.query_heads % kKvHeads == 0);
 static_assert(kQsaAttentionMinSplitSlots % kKeyTile == 0);
 
 struct AttentionShared {
@@ -1056,11 +1063,12 @@ __device__ __forceinline__ void decode_value_run(const ValueRun<Format>& run, fl
     }
 }
 
-// Grid (splits, 2 KV heads, W*B), block 128 (4 warps). The CTA owns selected ranks
-// [split * split_slots, min(count, (split + 1) * split_slots)) of packed column blockIdx.z and KV
-// head g = blockIdx.y; its MMA rows are query heads 12g + r (r < 12; rows 12..15 are zero). Lane
-// (g' = lane/4, c = lane%4) holds accumulator rows g' and g'+8 throughout. Each listed logical
-// slot is translated once, when its tile is staged, to its physical K/V row in the column's lane.
+// Grid (splits, 2 KV heads, W*B), block 128 (4 warps), for H = QueryHeads query heads of group
+// G = H / 2. The CTA owns selected ranks [split * split_slots, min(count, (split + 1) *
+// split_slots)) of packed column blockIdx.z and KV head g = blockIdx.y; its MMA rows are query
+// heads Gg + r (r < G; rows G..15 are zero). Lane (g' = lane/4, c = lane%4) holds accumulator rows
+// g' and g'+8 throughout. Each listed logical slot is translated once, when its tile is staged, to
+// its physical K/V row in the column's lane.
 //
 // Shared memory (AttentionShared, about 23 KiB): the query rows in the permuted logit order (after
 // the rank loop, the output rows [16][258] FP32), the tile's weights p = hi + lo as BF16 [16][72]
@@ -1086,7 +1094,7 @@ __device__ __forceinline__ void decode_value_run(const ValueRun<Format>& run, fl
 // shared memory: with one split the normalized BF16 output (exact zero when nothing is listed),
 // otherwise the unnormalized accumulators[t][h][split][256] and stats[t][h][split] = (m, l) in the
 // base-2 domain for merge_kernel.
-template <QsaKvFormat Format>
+template <QsaKvFormat Format, int QueryHeads>
 __global__ void __launch_bounds__(kAttentionThreads)
     attention_kernel(const std::uint16_t* __restrict__ q,
                      const std::int32_t* __restrict__ selected_ids,
@@ -1094,6 +1102,8 @@ __global__ void __launch_bounds__(kAttentionThreads)
                      QsaStatePlanes state, int selected_slots, int split_slots,
                      std::uint16_t* __restrict__ out, float* __restrict__ accumulators,
                      float* __restrict__ stats) {
+    static_assert(kRegisteredQueryHeads<QueryHeads>);
+    constexpr int kGroupHeads = QueryHeads / kKvHeads;
     __shared__ __align__(16) AttentionShared shared;
     const int split   = static_cast<int>(blockIdx.x);
     const int kv_head = static_cast<int>(blockIdx.y);
@@ -1112,7 +1122,7 @@ __global__ void __launch_bounds__(kAttentionThreads)
     const std::int32_t* ids = selected_ids + static_cast<std::int64_t>(token) * selected_slots;
     const int capacity      = kPageTokens * state.logical_pages;
     const std::uint16_t* query =
-        q + (static_cast<std::int64_t>(token) * kQueryHeads + kv_head * kGroupHeads) * kHeadDim;
+        q + (static_cast<std::int64_t>(token) * QueryHeads + kv_head * kGroupHeads) * kHeadDim;
 
     for (int index = thread; index < kHeadRows * kHeadDim / 2; index += kAttentionThreads) {
         const int row     = index / (kHeadDim / 2);
@@ -1124,7 +1134,7 @@ __global__ void __launch_bounds__(kAttentionThreads)
         *reinterpret_cast<std::uint32_t*>(&shared.q[row][logical_query_column(feature)]) = pair;
     }
     // The physical K/V row of rank `rank`'s listed slot, or -1 when it is unlisted, out of range,
-    // or unmapped.
+    // or unmapped. The row fits an int: at most 128 * kQsaMaximumPages - 1 = 2^31 - 1.
     const auto listed_slot = [&](int rank) {
         const int id = rank < end ? ids[rank] : -1;
         if (id < 0 || id >= capacity) { return -1; }
@@ -1295,7 +1305,7 @@ __global__ void __launch_bounds__(kAttentionThreads)
     __syncthreads();
 
     const std::int64_t first_head =
-        static_cast<std::int64_t>(token) * kQueryHeads + kv_head * kGroupHeads;
+        static_cast<std::int64_t>(token) * QueryHeads + kv_head * kGroupHeads;
     if (single) {
         for (int index = thread; index < kGroupHeads * kHeadDim / 2; index += kAttentionThreads) {
             const int row     = index / (kHeadDim / 2);
@@ -1330,22 +1340,24 @@ constexpr int kMergeThreads = kHeadDim;
 static_assert(qsa_attention_splits(1, qsa_selected_capacity(QsaSelectBudget::Blocks2048)) <=
               kMergeThreads);
 
-// Grid (24 query heads, W), block 256: merges one query head's split partial softmax states. With M
-// the largest split maximum (base 2), split s weighs w_s = 2^(m_s - M); thread s < splits stages
-// (m_s, l_s) (maxima, sums [256]), then forms w_s once into weights [256], and thread d writes
-// feature d: out = sum_s w_s acc_s[d] / sum_s w_s l_s, its independent accumulator loads unrolled
-// eight deep. A split without listed slots has m = -inf and weight zero; when every split is empty
-// the output is exact zero. Barriers: stats staged, weights published.
+// Grid (H = QueryHeads query heads, W), block 256: merges one query head's split partial softmax
+// states. With M the largest split maximum (base 2), split s weighs w_s = 2^(m_s - M); thread
+// s < splits stages (m_s, l_s) (maxima, sums [256]), then forms w_s once into weights [256], and
+// thread d writes feature d: out = sum_s w_s acc_s[d] / sum_s w_s l_s, its independent accumulator
+// loads unrolled eight deep. A split without listed slots has m = -inf and weight zero; when every
+// split is empty the output is exact zero. Barriers: stats staged, weights published.
+template <int QueryHeads>
 __global__ void __launch_bounds__(kMergeThreads)
     merge_kernel(const float* __restrict__ accumulators, const float* __restrict__ stats,
                  int splits, std::uint16_t* __restrict__ out) {
+    static_assert(kRegisteredQueryHeads<QueryHeads>);
     __shared__ float maxima[kMergeThreads];
     __shared__ float sums[kMergeThreads];
     __shared__ float weights[kMergeThreads];
     const int head   = static_cast<int>(blockIdx.x);
     const int token  = static_cast<int>(blockIdx.y);
     const int d      = static_cast<int>(threadIdx.x);
-    const auto first = (static_cast<std::int64_t>(token) * kQueryHeads + head) * splits;
+    const auto first = (static_cast<std::int64_t>(token) * QueryHeads + head) * splits;
     if (d < splits) {
         const float2 stat = *reinterpret_cast<const float2*>(stats + 2 * (first + d));
         maxima[d]         = stat.x;
@@ -1364,11 +1376,11 @@ __global__ void __launch_bounds__(kMergeThreads)
         denominator        = fmaf(weight, sums[split], denominator);
         value              = fmaf(weight, accumulators[(first + split) * kHeadDim + d], value);
     }
-    out[(static_cast<std::int64_t>(token) * kQueryHeads + head) * kHeadDim + d] =
+    out[(static_cast<std::int64_t>(token) * QueryHeads + head) * kHeadDim + d] =
         __bfloat16_as_ushort(__float2bfloat16_rn(denominator > 0.0F ? value / denominator : 0.0F));
 }
 
-template <QsaKvFormat Format>
+template <QsaKvFormat Format, int QueryHeads>
 void launch_attention(const std::uint16_t* q, const std::int32_t* selected_ids,
                       const std::int32_t* selected_count, const QsaColumns& columns,
                       const QsaStatePlanes& state, std::int32_t selected_slots, std::uint16_t* out,
@@ -1376,12 +1388,13 @@ void launch_attention(const std::uint16_t* q, const std::int32_t* selected_ids,
     const std::int32_t width       = columns.width * columns.rows;
     const std::int32_t split_slots = qsa_attention_split_slots(width, selected_slots);
     const std::int32_t splits      = qsa_attention_splits(width, selected_slots);
-    attention_kernel<Format><<<dim3(splits, kKvHeads, width), kAttentionThreads, 0, stream>>>(
-        q, selected_ids, selected_count, columns, state, selected_slots, split_slots, out,
-        workspace.accumulators, workspace.stats);
+    attention_kernel<Format, QueryHeads>
+        <<<dim3(splits, kKvHeads, width), kAttentionThreads, 0, stream>>>(
+            q, selected_ids, selected_count, columns, state, selected_slots, split_slots, out,
+            workspace.accumulators, workspace.stats);
     CUDA_CHECK(cudaGetLastError());
     if (splits > 1) {
-        merge_kernel<<<dim3(kQueryHeads, width), kMergeThreads, 0, stream>>>(
+        merge_kernel<QueryHeads><<<dim3(QueryHeads, width), kMergeThreads, 0, stream>>>(
             workspace.accumulators, workspace.stats, splits, out);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -1507,18 +1520,21 @@ void qsa_index_select_launch(const std::uint16_t* index_query, const QsaStatePla
     });
 }
 
-void qsa_selected_attention_launch(const std::uint16_t* q, const std::int32_t* selected_ids,
+void qsa_selected_attention_launch(const QsaGeometry& geometry, const std::uint16_t* q,
+                                   const std::int32_t* selected_ids,
                                    const std::int32_t* selected_count, const QsaColumns& columns,
                                    QsaKvFormat format, const QsaStatePlanes& state,
                                    std::int32_t selected_slots, std::uint16_t* out,
                                    const QsaAttentionWorkspace& workspace, cudaStream_t stream) {
-    if (format == QsaKvFormat::BF16) {
-        launch_attention<QsaKvFormat::BF16>(q, selected_ids, selected_count, columns, state,
-                                            selected_slots, out, workspace, stream);
-    } else {
-        launch_attention<QsaKvFormat::NVFP4G16>(q, selected_ids, selected_count, columns, state,
-                                                selected_slots, out, workspace, stream);
-    }
+    // The wrapper admits only the two registered geometries.
+    const bool bf16 = format == QsaKvFormat::BF16;
+    const auto launch =
+        geometry == kFlashNextQsa
+            ? (bf16 ? launch_attention<QsaKvFormat::BF16, kFlashNextQsa.query_heads>
+                    : launch_attention<QsaKvFormat::NVFP4G16, kFlashNextQsa.query_heads>)
+            : (bf16 ? launch_attention<QsaKvFormat::BF16, kQwen4Qsa.query_heads>
+                    : launch_attention<QsaKvFormat::NVFP4G16, kQwen4Qsa.query_heads>);
+    launch(q, selected_ids, selected_count, columns, state, selected_slots, out, workspace, stream);
 }
 
 } // namespace ninfer::ops::detail

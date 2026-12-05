@@ -1,6 +1,7 @@
-// Public-Op benchmark for qsa_index_select and qsa_selected_attention at the Qwen3.8-Flash-Next
-// QSA geometry (24 query heads of width 256 over 2 KV heads, a 4x128 indexer over blocks of 4
-// tokens). A paged state of B lanes of capacity C = context each, its 64-token pages in a
+// Public-Op benchmark for qsa_index_select and qsa_selected_attention at a registered QSA geometry
+// (--geometry flash-next: 24 query heads of width 256 over 2 KV heads, contexts up to 262,144;
+// --geometry qwen4: 16 query heads, contexts up to 1,048,576; both with a 4x128 indexer over blocks
+// of 4 tokens). A paged state of B lanes of capacity C = context each, its 64-token pages in a
 // shuffled physical order, is filled through lane-batched qsa_state_append calls; every lane's W
 // queries occupy its last W slots [C-W, C), so every query sees a prefix of at least C-W+1 tokens
 // (decode W=1 and W=12, prefill chunks W=512 and W=4096 at B=1; lane-batched decode and verify
@@ -46,7 +47,6 @@ using ops::QsaPagedState;
 
 constexpr std::int32_t kHeadDim      = ops::kQsaHeadDim;
 constexpr std::int32_t kKvHeads      = ops::kQsaKvHeads;
-constexpr std::int32_t kQueryHeads   = ops::kQsaQueryHeads;
 constexpr std::int32_t kIndexDim     = ops::kQsaIndexHeadDim;
 constexpr std::int32_t kIndexHeads   = ops::kQsaIndexQueryHeads;
 constexpr std::int32_t kBlockTokens  = ops::kQsaBlockTokens;
@@ -63,11 +63,12 @@ struct Options {
     std::vector<std::int32_t> widths{1, 12, 512, 4096};
     std::vector<std::int32_t> budgets{2048, 512};
     std::vector<std::int32_t> lanes{1};
-    QsaKvFormat format = QsaKvFormat::NVFP4G16;
-    bool select        = true;
-    bool attention     = true;
-    int warmup         = 2;
-    int repeat         = 0; // 0: as many replays as fit kAutoRepeatBudgetUs, within [3,50]
+    QsaKvFormat format        = QsaKvFormat::NVFP4G16;
+    ops::QsaGeometry geometry = ops::kFlashNextQsa;
+    bool select               = true;
+    bool attention            = true;
+    int warmup                = 2;
+    int repeat                = 0; // 0: as many replays as fit kAutoRepeatBudgetUs, within [3,50]
 };
 
 [[noreturn]] void usage(const char* message) {
@@ -75,7 +76,8 @@ struct Options {
         stderr,
         "error: %s\n"
         "usage: ninfer_qsa_bench [--context L,...] [--width W,...] [--budget 512|1024|2048,...]"
-        " [--lanes B,...] [--kv nvfp4|bf16] [--op select|attention|all] [--warmup N]"
+        " [--lanes B,...] [--kv nvfp4|bf16] [--geometry flash-next|qwen4]"
+        " [--op select|attention|all] [--warmup N]"
         " [--repeat N]\n",
         message);
     std::exit(2);
@@ -118,6 +120,15 @@ Options parse_options(int argc, char** argv) {
             } else {
                 usage("--kv expects nvfp4 or bf16");
             }
+        } else if (argument == "--geometry") {
+            const std::string_view value = next("--geometry requires a value");
+            if (value == "flash-next") {
+                options.geometry = ops::kFlashNextQsa;
+            } else if (value == "qwen4") {
+                options.geometry = ops::kQwen4Qsa;
+            } else {
+                usage("--geometry expects flash-next or qwen4");
+            }
         } else if (argument == "--op") {
             const std::string_view value = next("--op requires a value");
             options.select               = value == "select" || value == "all";
@@ -136,9 +147,10 @@ Options parse_options(int argc, char** argv) {
         }
     }
     for (const std::int32_t context : options.contexts) {
-        if (context < kPageTokens || context > ops::kQsaMaximumCapacity ||
+        if (context < kPageTokens || context > options.geometry.native_capacity ||
             context % kPageTokens != 0) {
-            usage("--context values must be multiples of 64 in [64,262144]");
+            usage("--context values must be multiples of 64 in [64, the geometry's native "
+                  "capacity]");
         }
     }
     for (const std::int32_t width : options.widths) {
@@ -351,15 +363,15 @@ int auto_repeat(const Options& options, const bench::TimedGraph& graph, DeviceBu
     return std::clamp(fit, kAutoRepeatMinimum, kAutoRepeatMaximum);
 }
 
-void print_row(const char* op, const State& state, std::int32_t budget, std::int32_t width,
-               const Measurement& m) {
+void print_row(const char* op, const ops::QsaGeometry& geometry, const State& state,
+               std::int32_t budget, std::int32_t width, const Measurement& m) {
     const double seconds = m.timing.median_us * 1.0e-6;
     const double gbs     = m.bytes / seconds / 1.0e9;
-    std::printf("%-9s %-5s budget=%4d C=%6d B=%2d W=%4d  median=%10.2f us  min=%10.2f  "
+    std::printf("%-9s H=%2d %-5s budget=%4d C=%7d B=%2d W=%4d  median=%10.2f us  min=%10.2f  "
                 "p95=%10.2f  %7.1f GB/s (%5.1f%% roof)  %6.2f TFLOP/s\n",
-                op, state.format == QsaKvFormat::BF16 ? "bf16" : "nvfp4", budget, state.capacity,
-                state.lanes, width, m.timing.median_us, m.timing.min_us, m.timing.p95_us, gbs,
-                100.0 * gbs / kDramRoofGBs, m.flops / seconds / 1.0e12);
+                op, geometry.query_heads, state.format == QsaKvFormat::BF16 ? "bf16" : "nvfp4",
+                budget, state.capacity, state.lanes, width, m.timing.median_us, m.timing.min_us,
+                m.timing.p95_us, gbs, 100.0 * gbs / kDramRoofGBs, m.flops / seconds / 1.0e12);
 }
 
 void run_case(const Options& options, const State& state, std::int32_t budget_blocks,
@@ -371,6 +383,7 @@ void run_case(const Options& options, const State& state, std::int32_t budget_bl
     const std::int32_t rows    = state.lanes;
     const std::int32_t queries = width * rows;
     const auto queries_c       = static_cast<std::size_t>(queries);
+    const std::int32_t heads   = options.geometry.query_heads;
 
     std::vector<std::int32_t> host_slots(queries_c);
     std::vector<std::int32_t> host_lanes(static_cast<std::size_t>(rows));
@@ -384,10 +397,10 @@ void run_case(const Options& options, const State& state, std::int32_t budget_bl
     const DeviceBuffer dslots = upload(host_slots);
     const DeviceBuffer dlanes = upload(host_lanes);
     const DeviceBuffer dindex = upload(generator.bf16(queries_c * kIndexHeads * kIndexDim));
-    const DeviceBuffer dq     = upload(generator.bf16(queries_c * kQueryHeads * kHeadDim));
+    const DeviceBuffer dq     = upload(generator.bf16(queries_c * heads * kHeadDim));
     DeviceBuffer dselected(static_cast<std::size_t>(slots) * queries_c * sizeof(std::int32_t));
     DeviceBuffer dcount(queries_c * sizeof(std::int32_t));
-    DeviceBuffer dout(queries_c * kQueryHeads * kHeadDim * 2);
+    DeviceBuffer dout(queries_c * heads * kHeadDim * 2);
 
     const Tensor index_t(dindex.p, DType::BF16, {kIndexDim, kIndexHeads, width, rows});
     const Tensor slots_t(dslots.p, DType::I32, {width, rows});
@@ -395,13 +408,14 @@ void run_case(const Options& options, const State& state, std::int32_t budget_bl
     const Tensor qnorm_t(query_norm.p, DType::BF16, {kIndexDim});
     Tensor selected_t(dselected.p, DType::I32, {slots, width, rows});
     Tensor count_t(dcount.p, DType::I32, {width, rows});
-    const Tensor q_t(dq.p, DType::BF16, {kHeadDim, kQueryHeads, width, rows});
-    Tensor out_t(dout.p, DType::BF16, {kHeadDim, kQueryHeads, width, rows});
+    const Tensor q_t(dq.p, DType::BF16, {kHeadDim, heads, width, rows});
+    Tensor out_t(dout.p, DType::BF16, {kHeadDim, heads, width, rows});
     const QsaPagedState view = state.view();
 
     WorkspaceArena workspace(std::max<std::size_t>(
         {ops::qsa_index_select_workspace_bytes(queries, context, budget),
-         ops::qsa_selected_attention_workspace_bytes(queries, slots), std::size_t{256}}));
+         ops::qsa_selected_attention_workspace_bytes(options.geometry, queries, slots),
+         std::size_t{256}}));
     const auto select = [&](cudaStream_t target) {
         ops::qsa_index_select(index_t, view, slots_t, lanes_t, qnorm_t, budget, context, selected_t,
                               count_t, workspace, target);
@@ -435,7 +449,7 @@ void run_case(const Options& options, const State& state, std::int32_t budget_bl
             static_cast<double>(rows) * static_cast<double>(ranked_blocks) * kSelectBytesPerBlock +
             static_cast<double>(queries_c) *
                 (kIndexHeads * kIndexDim * 2.0 + 4.0 + static_cast<double>(slots) * 4.0 + 4.0);
-        print_row("select", state, budget_blocks, width, m);
+        print_row("select", options.geometry, state, budget_blocks, width, m);
     }
     if (options.attention) {
         bench::TimedGraph graph;
@@ -447,9 +461,9 @@ void run_case(const Options& options, const State& state, std::int32_t budget_bl
         for (const std::int32_t count : counts) { listed += static_cast<double>(count); }
         m.bytes = listed * kKvHeads * state.kv_row_bytes() +
                   static_cast<double>(queries_c) *
-                      (2.0 * kQueryHeads * kHeadDim * 2.0 + static_cast<double>(slots) * 4.0 + 4.0);
-        m.flops = listed * kQueryHeads * 4.0 * kHeadDim;
-        print_row("attention", state, budget_blocks, width, m);
+                      (2.0 * heads * kHeadDim * 2.0 + static_cast<double>(slots) * 4.0 + 4.0);
+        m.flops = listed * heads * 4.0 * kHeadDim;
+        print_row("attention", options.geometry, state, budget_blocks, width, m);
     }
 }
 

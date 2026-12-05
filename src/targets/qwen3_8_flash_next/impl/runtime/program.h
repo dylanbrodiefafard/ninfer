@@ -82,7 +82,7 @@ struct ProgramOptions {
     std::filesystem::path expert_route_profile_path;
     std::filesystem::path speculation_log_path;
     // Longest context one request may reach (prompt plus output), in [1,
-    // ops::kQsaMaximumCapacity].
+    // ops::kFlashNextQsa.native_capacity].
     std::int32_t context_tokens = 4096;
     // Concurrent requests, in [1, kMaxLanes]: lanes 0 .. lanes - 1, each with its own GDN, PLE and
     // n-gram history; decode graphs are captured for every batch size 1 .. lanes.

@@ -1,4 +1,7 @@
-// QSA Op tests against independent FP64 and exact oracles at the Qwen3.8-Flash-Next geometry.
+// QSA Op tests against independent FP64 and exact oracles at both registered geometries:
+// Qwen3.8-Flash-Next (24 query heads, capacity 262,144) and Qwen4-35B-A3B (16 query heads,
+// capacity 1,048,576). Selection and append do not depend on the query-head count; attention runs
+// every case at both head counts.
 //
 // The selection oracle follows qwen4:tools/reference/qwen4/qsa.py (`_select` with
 // `source_grouped_rmsnorm` and `partial_rope`): FP32 mean of the four raw keys cast to BF16,
@@ -46,7 +49,6 @@ using ops::QsaSelectBudget;
 
 constexpr int kHeadDim    = ops::kQsaHeadDim;
 constexpr int kKvHeads    = ops::kQsaKvHeads;
-constexpr int kQueryHeads = ops::kQsaQueryHeads;
 constexpr int kIndexDim   = ops::kQsaIndexHeadDim;
 constexpr int kIndexHeads = ops::kQsaIndexQueryHeads;
 constexpr int kBlock      = ops::kQsaBlockTokens;
@@ -881,9 +883,10 @@ int select_tie_case(QsaSelectBudget budget, const std::vector<std::int32_t>& slo
 
 // --- qsa_selected_attention --------------------------------------------------------------------
 
-// One lane-batched attention call: q [B][W][24][256], selected [B][W][S], counts [B][W], lanes
-// [B]. Returns the BF16 output bits [B][W][24][256].
-std::vector<std::uint16_t> run_attention_rows(State& state, const std::vector<std::uint16_t>& q,
+// One lane-batched attention call at the geometry's H query heads: q [B][W][H][256], selected
+// [B][W][S], counts [B][W], lanes [B]. Returns the BF16 output bits [B][W][H][256].
+std::vector<std::uint16_t> run_attention_rows(const ops::QsaGeometry& geometry, State& state,
+                                              const std::vector<std::uint16_t>& q,
                                               const std::vector<std::int32_t>& selected,
                                               const std::vector<std::int32_t>& counts,
                                               const std::vector<std::int32_t>& lanes,
@@ -891,17 +894,18 @@ std::vector<std::uint16_t> run_attention_rows(State& state, const std::vector<st
     const int rows    = static_cast<int>(lanes.size());
     const int width   = static_cast<int>(counts.size()) / rows;
     const int queries = width * rows;
+    const int heads   = geometry.query_heads;
     const Upload dq(q), dselected(selected), dcounts(counts), dlanes(lanes);
-    GuardedDeviceBuffer out(static_cast<std::size_t>(kHeadDim) * kQueryHeads * queries *
+    GuardedDeviceBuffer out(static_cast<std::size_t>(kHeadDim) * heads * queries *
                             sizeof(std::uint16_t));
     out.fill(0xff);
-    Tensor q_t(dq.data(), DType::BF16, {kHeadDim, kQueryHeads, width, rows});
+    Tensor q_t(dq.data(), DType::BF16, {kHeadDim, heads, width, rows});
     Tensor selected_t(dselected.data(), DType::I32, {selected_slots, width, rows});
     Tensor counts_t(dcounts.data(), DType::I32, {width, rows});
     Tensor lanes_t(dlanes.data(), DType::I32, {rows});
-    Tensor out_t(out.data(), DType::BF16, {kHeadDim, kQueryHeads, width, rows});
+    Tensor out_t(out.data(), DType::BF16, {kHeadDim, heads, width, rows});
     WorkspaceArena workspace(std::max<std::size_t>(
-        ops::qsa_selected_attention_workspace_bytes(queries, selected_slots), 256));
+        ops::qsa_selected_attention_workspace_bytes(geometry, queries, selected_slots), 256));
     ops::qsa_selected_attention(q_t, selected_t, counts_t, lanes_t, state.view(), out_t, workspace,
                                 nullptr);
     cuda_synchronize();
@@ -909,10 +913,11 @@ std::vector<std::uint16_t> run_attention_rows(State& state, const std::vector<st
         throw std::runtime_error("qsa_selected_attention wrote outside its output");
     }
     return from_device<std::uint16_t>(out.data(),
-                                      static_cast<std::size_t>(kHeadDim) * kQueryHeads * queries);
+                                      static_cast<std::size_t>(kHeadDim) * heads * queries);
 }
 
 struct AttentionCase {
+    ops::QsaGeometry geometry;
     QsaKvFormat format;
     int capacity;
     int selected_slots;
@@ -925,8 +930,9 @@ struct AttentionCase {
 
 int attention_case(const AttentionCase& c) {
     const int width = static_cast<int>(c.counts.size());
+    const int heads = c.geometry.query_heads;
     const std::string label =
-        std::string("qsa_selected_attention ") +
+        std::string("qsa_selected_attention H=") + std::to_string(heads) + " " +
         (c.format == QsaKvFormat::BF16 ? "BF16" : "NVFP4") + " C=" + std::to_string(c.capacity) +
         " S=" + std::to_string(c.selected_slots) + " W=" + std::to_string(width);
 
@@ -975,9 +981,8 @@ int attention_case(const AttentionCase& c) {
     const std::vector<double> keys_decoded   = decode(k_bytes, k_scales);
     const std::vector<double> values_decoded = decode(v_bytes, v_scales);
 
-    const std::vector<float> q =
-        random_bf16(static_cast<std::size_t>(kHeadDim) * kQueryHeads * width, c.seed + 3,
-                    -c.query_range, c.query_range);
+    const std::vector<float> q = random_bf16(static_cast<std::size_t>(kHeadDim) * heads * width,
+                                             c.seed + 3, -c.query_range, c.query_range);
     std::vector<std::int32_t> selected(static_cast<std::size_t>(c.selected_slots) * width, -1);
     std::vector<std::int32_t> counts(c.counts.begin(), c.counts.end());
     std::mt19937 generator(c.seed + 4);
@@ -990,17 +995,16 @@ int attention_case(const AttentionCase& c) {
                     selected.begin() + static_cast<std::ptrdiff_t>(t) * c.selected_slots);
     }
 
-    std::vector<double> expected(static_cast<std::size_t>(kHeadDim) * kQueryHeads * width, 0.0);
+    std::vector<double> expected(static_cast<std::size_t>(kHeadDim) * heads * width, 0.0);
     for (int t = 0; t < width; ++t) {
         const int count = c.counts[static_cast<std::size_t>(t)];
         if (count <= 0 || count > c.selected_slots) { continue; }
         const std::int32_t* ids = selected.data() + static_cast<std::size_t>(t) * c.selected_slots;
         std::vector<double> logits(static_cast<std::size_t>(count));
-        for (int h = 0; h < kQueryHeads; ++h) {
-            const int g = h / (kQueryHeads / kKvHeads);
-            const float* query =
-                q.data() + (static_cast<std::size_t>(t) * kQueryHeads + h) * kHeadDim;
-            double maximum = -INFINITY;
+        for (int h = 0; h < heads; ++h) {
+            const int g        = h / (heads / kKvHeads);
+            const float* query = q.data() + (static_cast<std::size_t>(t) * heads + h) * kHeadDim;
+            double maximum     = -INFINITY;
             for (int j = 0; j < count; ++j) {
                 const double* key = keys_decoded.data() +
                                     (static_cast<std::size_t>(g) * c.capacity + ids[j]) * kHeadDim;
@@ -1014,8 +1018,7 @@ int attention_case(const AttentionCase& c) {
                 logit = std::exp(logit - maximum);
                 denominator += logit;
             }
-            double* out =
-                expected.data() + (static_cast<std::size_t>(t) * kQueryHeads + h) * kHeadDim;
+            double* out = expected.data() + (static_cast<std::size_t>(t) * heads + h) * kHeadDim;
             for (int j = 0; j < count; ++j) {
                 const double* value =
                     values_decoded.data() +
@@ -1026,8 +1029,8 @@ int attention_case(const AttentionCase& c) {
         }
     }
 
-    const auto actual_bits =
-        run_attention_rows(state, encode_bf16(q), selected, counts, {kTestLane}, c.selected_slots);
+    const auto actual_bits = run_attention_rows(c.geometry, state, encode_bf16(q), selected, counts,
+                                                {kTestLane}, c.selected_slots);
     std::vector<double> actual(actual_bits.size());
     for (std::size_t i = 0; i < actual.size(); ++i) { actual[i] = bf16_to_f32(actual_bits[i]); }
     int failures = verify_pointwise(label, actual, expected, attention_criterion());
@@ -1035,9 +1038,9 @@ int attention_case(const AttentionCase& c) {
     for (int t = 0; t < width; ++t) {
         const int count = c.counts[static_cast<std::size_t>(t)];
         if (count > 0 && count <= c.selected_slots) { continue; }
-        const auto begin =
-            actual_bits.begin() + static_cast<std::ptrdiff_t>(t) * kQueryHeads * kHeadDim;
-        if (!std::all_of(begin, begin + kQueryHeads * kHeadDim,
+        const auto column_elems = static_cast<std::ptrdiff_t>(heads) * kHeadDim;
+        const auto begin        = actual_bits.begin() + t * column_elems;
+        if (!std::all_of(begin, begin + column_elems,
                          [](std::uint16_t bits) { return bits == 0; })) {
             std::cerr << label << ": empty query " << t << " is not exact zero\n";
             ++failures;
@@ -1056,8 +1059,10 @@ int attention_case(const AttentionCase& c) {
 // Each lane's columns are checked against the FP64 oracles, and every row bit for bit against a
 // one-row call (for attention, a one-row call of the same packed width whose other columns are
 // padding).
-int lanes_case(QsaKvFormat format, QsaSelectBudget budget, std::uint32_t seed) {
-    const std::string label = std::string("qsa lanes ") +
+int lanes_case(const ops::QsaGeometry& geometry, QsaKvFormat format, QsaSelectBudget budget,
+               std::uint32_t seed) {
+    const int heads         = geometry.query_heads;
+    const std::string label = std::string("qsa lanes H=") + std::to_string(heads) + " " +
                               (format == QsaKvFormat::BF16 ? "BF16" : "NVFP4") +
                               " budget=" + std::to_string(static_cast<int>(budget));
     constexpr int kLanes    = 3;
@@ -1192,10 +1197,10 @@ int lanes_case(QsaKvFormat format, QsaSelectBudget budget, std::uint32_t seed) {
 
     // Attention over the selection.
     const std::vector<float> q =
-        random_bf16(slots.size() * kQueryHeads * kHeadDim, seed + 4, -1.5F, 1.5F);
+        random_bf16(slots.size() * heads * kHeadDim, seed + 4, -1.5F, 1.5F);
     const auto q_bits = encode_bf16(q);
-    const auto actual =
-        run_attention_rows(state, q_bits, batched.ids, batched.count, lane_rows, selected_slots);
+    const auto actual = run_attention_rows(geometry, state, q_bits, batched.ids, batched.count,
+                                           lane_rows, selected_slots);
     const int queries = static_cast<int>(slots.size());
     for (int row = 0; row < 4; ++row) {
         const int lane              = row_lanes[static_cast<std::size_t>(row)];
@@ -1210,21 +1215,22 @@ int lanes_case(QsaKvFormat format, QsaSelectBudget budget, std::uint32_t seed) {
                         static_cast<std::ptrdiff_t>(row) * kWidth * selected_slots,
                     kWidth * selected_slots, padded_ids.begin());
         std::vector<std::uint16_t> padded_q(q_bits.size(), 0);
-        constexpr std::size_t kColumn = static_cast<std::size_t>(kQueryHeads) * kHeadDim;
+        const std::size_t column_elems = static_cast<std::size_t>(heads) * kHeadDim;
         std::copy_n(q_bits.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(row) *
-                                                                 kWidth * kColumn),
-                    kWidth * kColumn, padded_q.begin());
-        const auto single =
-            run_attention_rows(state, padded_q, padded_ids, padded_counts, {lane}, selected_slots);
+                                                                 kWidth * column_elems),
+                    kWidth * column_elems, padded_q.begin());
+        const auto single = run_attention_rows(geometry, state, padded_q, padded_ids, padded_counts,
+                                               {lane}, selected_slots);
         const std::vector<std::uint16_t> batched_row(
             actual.begin() +
-                static_cast<std::ptrdiff_t>(static_cast<std::size_t>(row) * kWidth * kColumn),
-            actual.begin() +
-                static_cast<std::ptrdiff_t>(static_cast<std::size_t>(row + 1) * kWidth * kColumn));
-        failures += verify_exact(
-            (row_label + " vs one-row call").c_str(), batched_row,
-            std::vector<std::uint16_t>(
-                single.begin(), single.begin() + static_cast<std::ptrdiff_t>(kWidth * kColumn)));
+                static_cast<std::ptrdiff_t>(static_cast<std::size_t>(row) * kWidth * column_elems),
+            actual.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(row + 1) *
+                                                         kWidth * column_elems));
+        failures +=
+            verify_exact((row_label + " vs one-row call").c_str(), batched_row,
+                         std::vector<std::uint16_t>(
+                             single.begin(),
+                             single.begin() + static_cast<std::ptrdiff_t>(kWidth * column_elems)));
         if (lane >= kLanes) {
             if (!std::all_of(batched_row.begin(), batched_row.end(),
                              [](std::uint16_t bits) { return bits == 0; })) {
@@ -1252,16 +1258,15 @@ int lanes_case(QsaKvFormat format, QsaSelectBudget budget, std::uint32_t seed) {
             return quantized_weight::detail::decode_e2m1(code) *
                    quantized_weight::detail::decode_e4m3fn(scales[i / 16]);
         };
-        std::vector<double> expected(static_cast<std::size_t>(kWidth) * kColumn, 0.0);
+        std::vector<double> expected(static_cast<std::size_t>(kWidth) * column_elems, 0.0);
         for (int j = 0; j < kWidth; ++j) {
             const int t     = row * kWidth + j;
             const int count = batched.count[static_cast<std::size_t>(t)];
             const std::int32_t* ids =
                 batched.ids.data() + static_cast<std::size_t>(t) * selected_slots;
-            for (int h = 0; h < kQueryHeads && count > 0; ++h) {
-                const int g = h / (kQueryHeads / kKvHeads);
-                const float* qh =
-                    q.data() + (static_cast<std::size_t>(t) * kQueryHeads + h) * kHeadDim;
+            for (int h = 0; h < heads && count > 0; ++h) {
+                const int g     = h / (heads / kKvHeads);
+                const float* qh = q.data() + (static_cast<std::size_t>(t) * heads + h) * kHeadDim;
                 std::vector<double> logits(static_cast<std::size_t>(count));
                 double maximum = -INFINITY;
                 for (int r = 0; r < count; ++r) {
@@ -1280,7 +1285,7 @@ int lanes_case(QsaKvFormat format, QsaSelectBudget budget, std::uint32_t seed) {
                     denominator += logit;
                 }
                 double* out =
-                    expected.data() + (static_cast<std::size_t>(j) * kQueryHeads + h) * kHeadDim;
+                    expected.data() + (static_cast<std::size_t>(j) * heads + h) * kHeadDim;
                 for (int r = 0; r < count; ++r) {
                     const std::size_t row_base =
                         (static_cast<std::size_t>(g) * kCapacity + ids[r]) * kHeadDim;
@@ -1345,7 +1350,7 @@ int run_full() {
     // first scored register-tiled and selected with one CTA per query, the second scored by the
     // streaming route and selected with a CTA cluster per query.
     {
-        constexpr int kCapacity = ops::kQsaMaximumCapacity;
+        constexpr int kCapacity = ops::kFlashNextQsa.native_capacity;
         std::vector<std::int32_t> slots(130);
         for (int i = 0; i < 130; ++i) {
             slots[static_cast<std::size_t>(i)] = kCapacity - 1 - 1999 * i;
@@ -1354,22 +1359,55 @@ int run_full() {
                                        false, 307U);
     }
 
-    failures += lanes_case(QsaKvFormat::NVFP4G16, QsaSelectBudget::Blocks512, 601U);
-    failures += lanes_case(QsaKvFormat::BF16, QsaSelectBudget::Blocks1024, 607U);
-    for (const QsaKvFormat format : {QsaKvFormat::BF16, QsaKvFormat::NVFP4G16}) {
-        // Few queries split each query's slots across CTAs; 171 queries fill the GPU unsplit.
-        failures += attention_case({format, 9024, 8195, {8195, 1, 0, 2051, 8196, 37}, 401U});
-        failures += attention_case({format, 9024, 8195, {8195}, 431U}); // single-query decode
-        // Counts around the 64-rank tile and the 128-rank split of S = 520 (five splits).
-        failures += attention_case({format, 640, 520, {520, 64, 65, 127, 128, 129, 1}, 437U});
-        // A softmax concentrated on a few slots, split and unsplit.
-        failures += attention_case({format, 9024, 8195, {8195, 300, 2}, 443U, 12.0F});
+    // Qwen4 lane capacity: 40 decode-like queries at the end of a 1,048,576-token lane (262,144
+    // complete blocks, positions up to 2^20 - 1), at the checkpoint budget. The score chunk holds
+    // 32 queries, so the row splits into a register-tiled chunk selected with one CTA per query and
+    // an eight-query streaming chunk selected with a CTA cluster per query.
+    {
+        constexpr int kCapacity = ops::kQwen4Qsa.native_capacity;
+        std::vector<std::int32_t> slots(40);
+        for (int i = 0; i < 40; ++i) {
+            slots[static_cast<std::size_t>(i)] = kCapacity - 1 - 4099 * i;
+        }
+        failures += select_random_case(QsaSelectBudget::Blocks512, kCapacity, kCapacity, slots,
+                                       false, 313U);
+    }
+
+    for (const ops::QsaGeometry& geometry : {ops::kFlashNextQsa, ops::kQwen4Qsa}) {
+        // Qwen4 rows use other seeds, so their geometry-independent selection adds coverage.
+        const std::uint32_t seed = geometry == ops::kFlashNextQsa ? 0U : 1000U;
         failures +=
-            attention_case({format, 3008, 2051, random_counts(171, 1, 2051, 449U), 457U, 12.0F});
-        std::vector<int> counts = random_counts(171, 1, 600, 409U);
-        counts[3]               = 2051;
-        counts[17]              = 0;
-        failures += attention_case({format, 3008, 2051, counts, 419U});
+            lanes_case(geometry, QsaKvFormat::NVFP4G16, QsaSelectBudget::Blocks512, 601U + seed);
+        failures +=
+            lanes_case(geometry, QsaKvFormat::BF16, QsaSelectBudget::Blocks1024, 607U + seed);
+    }
+    for (const ops::QsaGeometry& geometry : {ops::kFlashNextQsa, ops::kQwen4Qsa}) {
+        for (const QsaKvFormat format : {QsaKvFormat::BF16, QsaKvFormat::NVFP4G16}) {
+            // Few queries split each query's slots across CTAs; 171 queries fill the GPU unsplit.
+            failures +=
+                attention_case({geometry, format, 9024, 8195, {8195, 1, 0, 2051, 8196, 37}, 401U});
+            // Single-query decode.
+            failures += attention_case({geometry, format, 9024, 8195, {8195}, 431U});
+            // Counts around the 64-rank tile and the 128-rank split of S = 520 (five splits).
+            failures +=
+                attention_case({geometry, format, 640, 520, {520, 64, 65, 127, 128, 129, 1}, 437U});
+            // A softmax concentrated on a few slots, split and unsplit.
+            failures += attention_case({geometry, format, 9024, 8195, {8195, 300, 2}, 443U, 12.0F});
+            failures += attention_case(
+                {geometry, format, 3008, 2051, random_counts(171, 1, 2051, 449U), 457U, 12.0F});
+            std::vector<int> counts = random_counts(171, 1, 600, 409U);
+            counts[3]               = 2051;
+            counts[17]              = 0;
+            failures += attention_case({geometry, format, 3008, 2051, counts, 419U});
+        }
+    }
+    // Qwen4 verify widths at its checkpoint budget (S = 2051): 8 queries (17 splits) and 32
+    // queries (six splits).
+    for (const QsaKvFormat format : {QsaKvFormat::BF16, QsaKvFormat::NVFP4G16}) {
+        failures += attention_case(
+            {ops::kQwen4Qsa, format, 3008, 2051, random_counts(8, 1, 2051, 461U), 463U});
+        failures += attention_case(
+            {ops::kQwen4Qsa, format, 3008, 2051, random_counts(32, 1, 2051, 467U), 479U});
     }
     return failures;
 }
@@ -1389,10 +1427,15 @@ int run_sanitizer() {
         for (int i = 0; i < 33; ++i) { slots[static_cast<std::size_t>(i)] = 2200 + 50 * i; }
         failures += select_tie_case(QsaSelectBudget::Blocks512, slots, 507U);
     }
-    failures += lanes_case(QsaKvFormat::NVFP4G16, QsaSelectBudget::Blocks512, 513U);
-    for (const QsaKvFormat format : {QsaKvFormat::BF16, QsaKvFormat::NVFP4G16}) {
-        failures += attention_case({format, 640, 520, {520, 0, 33}, 509U});
-        failures += attention_case({format, 320, 64, random_counts(171, 0, 64, 511U), 521U});
+    for (const ops::QsaGeometry& geometry : {ops::kFlashNextQsa, ops::kQwen4Qsa}) {
+        const std::uint32_t seed = geometry == ops::kFlashNextQsa ? 0U : 1000U;
+        failures +=
+            lanes_case(geometry, QsaKvFormat::NVFP4G16, QsaSelectBudget::Blocks512, 513U + seed);
+        for (const QsaKvFormat format : {QsaKvFormat::BF16, QsaKvFormat::NVFP4G16}) {
+            failures += attention_case({geometry, format, 640, 520, {520, 0, 33}, 509U});
+            failures +=
+                attention_case({geometry, format, 320, 64, random_counts(171, 0, 64, 511U), 521U});
+        }
     }
     return failures;
 }

@@ -81,9 +81,9 @@ void Package::validate_options(const EngineOptions& options) {
         throw std::invalid_argument("qwen3.8-flash-next --prefill-chunk must be in [1, " +
                                     std::to_string(super_chunk) + "]");
     }
-    if (options.max_context > static_cast<std::uint32_t>(ops::kQsaMaximumCapacity)) {
+    if (options.max_context > static_cast<std::uint32_t>(ops::kFlashNextQsa.native_capacity)) {
         throw std::invalid_argument("qwen3.8-flash-next max_context must be at most " +
-                                    std::to_string(ops::kQsaMaximumCapacity));
+                                    std::to_string(ops::kFlashNextQsa.native_capacity));
     }
 }
 
