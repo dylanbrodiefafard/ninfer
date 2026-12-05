@@ -37,6 +37,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <unordered_map>
@@ -46,6 +47,11 @@ namespace {
 
 using Clock    = std::chrono::steady_clock;
 namespace tier = qwen3_6::detail;
+
+// Error text prefixed with the leaf's model identity.
+[[nodiscard]] std::string leaf_message(std::string_view text) {
+    return std::string(Package::model_id) + ' ' + std::string(text);
+}
 
 // The external table is immutable while the Engine runs. Disk reuse binds its complete contents,
 // not a pathname or timestamps, because any changed row changes the represented model inputs.
@@ -120,7 +126,7 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     case KvCacheStorage::Int8Group64:
         break;
     }
-    throw std::invalid_argument("qwen3.8-flash-next stores QSA state only as nvfp4 or bf16");
+    throw std::invalid_argument(leaf_message("stores QSA state only as nvfp4 or bf16"));
 }
 
 [[nodiscard]] ops::QsaSelectBudget qsa_select_budget(std::optional<QsaSelectBudget> budget) {
@@ -199,7 +205,7 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
 }
 
 [[noreturn]] void unsupported(const char* operation) {
-    throw std::logic_error(std::string("qwen3.8-flash-next has no ") + operation);
+    throw std::logic_error(leaf_message("has no ") + operation);
 }
 
 } // namespace
@@ -225,7 +231,7 @@ public:
                                        options.kv_ram_capacity_bytes, Package::model_id)),
           idle_headroom_extents(0) {
         if (program.lanes() != static_cast<std::int32_t>(options.max_concurrency)) {
-            throw std::logic_error("qwen3.8-flash-next Program lanes differ from the Engine's");
+            throw std::logic_error(leaf_message("Program lanes differ from the Engine's"));
         }
         std::clog << "qwen4 routed-expert prefill activation: "
                   << (program_options.forward.prefill_activation == ops::MoeActivationProfile::A8
@@ -417,14 +423,14 @@ public:
 
     [[nodiscard]] LaneRecord& record(std::uint32_t lane) {
         if (lane >= static_cast<std::uint32_t>(program.lanes())) {
-            throw std::invalid_argument("qwen3.8-flash-next lane is out of range");
+            throw std::invalid_argument(leaf_message("lane is out of range"));
         }
         return records.at(lane);
     }
 
     [[nodiscard]] const LaneRecord& record(std::uint32_t lane) const {
         if (lane >= static_cast<std::uint32_t>(program.lanes())) {
-            throw std::invalid_argument("qwen3.8-flash-next lane is out of range");
+            throw std::invalid_argument(leaf_message("lane is out of range"));
         }
         return records.at(lane);
     }
@@ -827,7 +833,7 @@ public:
 
     [[nodiscard]] runtime::PrefillStepResult run_prefill_step(LaneRecord& entry) {
         if (entry.phase != Phase::Prefill || !entry.lane || entry.appended > entry.prompt.size()) {
-            throw std::logic_error("qwen3.8-flash-next lane has no prompt left to prefill");
+            throw std::logic_error(leaf_message("lane has no prompt left to prefill"));
         }
         const std::size_t begin = entry.appended;
         const std::size_t end   = std::min(entry.prompt.size(), begin + super_chunk_tokens());
@@ -883,7 +889,7 @@ public:
         if (!final) { return result; }
 
         if (step.next_token < 0 || step.next_token >= kTokenDomain) {
-            throw std::logic_error("qwen3.8-flash-next prefill sampled outside the token domain");
+            throw std::logic_error(leaf_message("prefill sampled outside the token domain"));
         }
         entry.phase                 = Phase::Sampled;
         entry.sampled               = step.next_token;
@@ -1026,7 +1032,7 @@ RequestBasePlan EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     }
     validate_sampling(options.sampling);
     if (options.capture_context_checkpoint) {
-        throw std::invalid_argument("qwen3.8-flash-next has no context checkpoints");
+        throw std::invalid_argument(leaf_message("has no context checkpoints"));
     }
     if (options.suppressed_token_count > ops::SamplingConfig::kMaximumSuppressedTokens) {
         throw std::invalid_argument("too many suppressed sampling tokens");
@@ -1247,17 +1253,17 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     const RequestPlan owned = std::move(plan);
     const auto reuse        = owned.summary().reusable_prompt_tokens;
     if (entry.phase != Impl::Phase::Idle && entry.phase != Impl::Phase::Retained) {
-        throw std::logic_error("qwen3.8-flash-next prefill lane is occupied");
+        throw std::logic_error(leaf_message("prefill lane is occupied"));
     }
     const bool host_reuse = owned.summary().reuse_source == PrefixReuseSource::HostRam ||
                             owned.summary().reuse_source == PrefixReuseSource::HostDisk;
     if ((!host_reuse && owned.base_.cache_write_ && owned.lane_ != lane) || transient) {
-        throw std::logic_error("qwen3.8-flash-next prefill plan does not match its lane");
+        throw std::logic_error(leaf_message("prefill plan does not match its lane"));
     }
     qwen3_6::PreparedPromptData data = qwen3_6::PreparedPromptAccess::take(std::move(prompt));
     const RequestBasePlan& base      = owned.base_;
     if (data.token_ids.size() != base.summary_.prompt_tokens) {
-        throw std::logic_error("qwen3.8-flash-next prefill prompt differs from its plan");
+        throw std::logic_error(leaf_message("prefill prompt differs from its plan"));
     }
 
     LaneSampling sampling;
@@ -1357,7 +1363,7 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     }
     if (!entry.lane) {
         impl_->close(entry);
-        throw std::logic_error("qwen3.8-flash-next admitted a lane the Program cannot open");
+        throw std::logic_error(leaf_message("admitted a lane the Program cannot open"));
     }
     entry.sampling = std::move(sampling);
     impl_->lane_activity(lane);
@@ -1380,7 +1386,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     if (lanes.empty() || lanes.size() > static_cast<std::size_t>(self.program.lanes()) ||
         budgets.size() != lanes.size() ||
         (!request_ids.empty() && request_ids.size() != lanes.size())) {
-        throw std::invalid_argument("qwen3.8-flash-next decode membership is invalid");
+        throw std::invalid_argument(leaf_message("decode membership is invalid"));
     }
     if (self.pending_size != 0) { throw std::logic_error("qwen4 decode packet is unresolved"); }
     runtime::BatchedGeneratedRound round;
@@ -1393,13 +1399,13 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         Impl::LaneRecord& entry = self.record(lanes[row]);
         if (std::find(lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(row),
                       lanes[row]) != lanes.begin() + static_cast<std::ptrdiff_t>(row)) {
-            throw std::invalid_argument("qwen3.8-flash-next decode repeats a lane");
+            throw std::invalid_argument(leaf_message("decode repeats a lane"));
         }
         if (entry.phase != Impl::Phase::Ready || !entry.lane || entry.generated.empty() ||
             budgets[row].generated_tokens_remaining == 0 ||
             self.program.committed(*entry.lane) >=
                 static_cast<std::int32_t>(entry.reserve_tokens)) {
-            throw std::logic_error("qwen3.8-flash-next decode row is not decode-ready");
+            throw std::logic_error(leaf_message("decode row is not decode-ready"));
         }
         self.arm_typical_exclude(entry);
         try {
@@ -1538,7 +1544,7 @@ bool EngineProgram::prefill_suspendable(std::uint32_t lane) const {
 
 void EngineProgram::resume_prefill_lane(std::uint32_t lane) const {
     if (impl_->record(lane).phase != Impl::Phase::Prefill) {
-        throw std::logic_error("qwen3.8-flash-next resumed a lane that is not prefilling");
+        throw std::logic_error(leaf_message("resumed a lane that is not prefilling"));
     }
 }
 
@@ -1552,7 +1558,7 @@ EngineProgram::decode_batch_with_prefill(std::span<const std::uint32_t> /*lanes*
 void EngineProgram::set_suppressed_tokens_lane(std::uint32_t lane,
                                                std::span<const TokenId> tokens) {
     Impl::LaneRecord& entry = impl_->record(lane);
-    if (!entry.lane) { throw std::logic_error("qwen3.8-flash-next lane is not open"); }
+    if (!entry.lane) { throw std::logic_error(leaf_message("lane is not open")); }
     if (tokens.size() > static_cast<std::size_t>(ops::SamplingConfig::kMaximumSuppressedTokens)) {
         throw std::invalid_argument("too many suppressed sampling tokens");
     }
@@ -1576,7 +1582,7 @@ void EngineProgram::set_typical_cycle_reasoning_lane(std::uint32_t lane, bool en
 void EngineProgram::resolve_prefill_lane(std::uint32_t lane, bool terminal) {
     Impl::LaneRecord& entry = impl_->record(lane);
     if (entry.phase != Impl::Phase::Sampled) {
-        throw std::logic_error("qwen3.8-flash-next prefill lane has no sampled token");
+        throw std::logic_error(leaf_message("prefill lane has no sampled token"));
     }
     entry.generated.push_back(entry.sampled);
     entry.speculative = impl_->program.speculative_stats(entry.lane.value());
@@ -1929,15 +1935,15 @@ MemorySummary EngineProgram::memory_summary() const noexcept {
 ScoreResult EngineProgram::score(PreparedPrompt&& prompt, RequestPlan&& plan,
                                  runtime::TransientRegion transient, ScoreOptions options) {
     const RequestPlan owned = std::move(plan);
-    if (transient) { throw std::logic_error("qwen3.8-flash-next score has no transient region"); }
+    if (transient) { throw std::logic_error(leaf_message("score has no transient region")); }
     if (options.schedule != ScoreSchedule::Prefill) {
-        throw std::invalid_argument("qwen3.8-flash-next scores only with the prefill schedule");
+        throw std::invalid_argument(leaf_message("scores only with the prefill schedule"));
     }
     const auto started                     = Clock::now();
     const qwen3_6::PreparedPromptData data = qwen3_6::PreparedPromptAccess::take(std::move(prompt));
     const auto prompt_tokens               = static_cast<std::uint32_t>(data.token_ids.size());
     if (prompt_tokens != owned.summary().prompt_tokens) {
-        throw std::logic_error("qwen3.8-flash-next score prompt differs from its plan");
+        throw std::logic_error(leaf_message("score prompt differs from its plan"));
     }
     const std::uint32_t skip = resolve_score_skip(prompt_tokens, options.skip_tokens);
 
@@ -1948,7 +1954,7 @@ ScoreResult EngineProgram::score(PreparedPrompt&& prompt, RequestPlan&& plan,
     // logprobs[i - 1] = log p(token i | tokens [0, i)); position p scores token p + 1.
     const std::vector<float> logprobs = impl_->program.score(data.token_ids);
     if (logprobs.size() + 1 != data.token_ids.size()) {
-        throw std::logic_error("qwen3.8-flash-next score returned the wrong number of positions");
+        throw std::logic_error(leaf_message("score returned the wrong number of positions"));
     }
     result.token_nlls.reserve(prompt_tokens - skip - 1U);
     for (std::uint32_t position = skip; position + 1 < prompt_tokens; ++position) {
