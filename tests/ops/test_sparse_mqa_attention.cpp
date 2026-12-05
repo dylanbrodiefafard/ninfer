@@ -1,6 +1,7 @@
 // sparse_mqa_attention: FP64 oracle of the sink attention over the decoded window and selected
-// compressed rows (forward.py _attention), at the 64 x 512 geometry, through the cluster-split
-// decode band (T <= 64) and the one-CTA band, with ring or staged window rows, BF16 and I8G32
+// compressed rows (forward.py _attention), at the 64 x 512 geometry, through the split decode
+// band (T <= 64; on the RTX 5090 the selected T = 3..8 and 14 calls take the merge launch, the
+// others the cluster merge) and the one-CTA band, with ring or staged window rows, BF16 and I8G32
 // outputs; and sparse_mqa_block_attention, the DSpark drafter's 133-row block window
 // (inference/model.py DSparkAttention: the 128 committed rows and the five block rows, each block
 // column rotated at its own position), at one to twelve lanes of five-column blocks.
@@ -327,7 +328,7 @@ int main(int argc, char** argv) {
     int failures = 0;
     try {
         const bool sanitizer = sanitizer_scope(argc, argv);
-        // Decode band (cluster split): mixed lanes, a window clipped at the sequence start, a
+        // Decode band (split keys): mixed lanes, a window clipped at the sequence start, a
         // padding column and an invalid lane.
         Scenario decode;
         decode.lanes   = 3;

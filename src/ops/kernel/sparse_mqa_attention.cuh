@@ -4,13 +4,13 @@
 // (sparse_mqa_attention, include/ninfer/ops/sparse_mqa.h).
 //
 // Mapping. Grid x = S * 4 * T: CTA (s, g, t) = blockIdx.x as s + S (g + 4 t) handles heads
-// [16 g, 16 g + 16) of column t over key split s; with S > 1 the S CTAs of one (g, t) form a
-// thread block cluster (S <= 10, chosen by the launcher from T, W + n and the device's cluster
-// capacity; attention_splits). Block: 8 warps. A column has
-// W + n key slots: slot j < W is window position e - (W - 1) + j, where e is the column's window
-// end (its position, or window_ends[t] for the block window) and W = 128 (133 for the block
-// window), slot W + i is selection entry i; the slots form C = ceil((W + n) / 64) chunks of 64
-// and split s owns chunks [C s / S, C (s + 1) / S) (S <= C, so every split owns at least one).
+// [16 g, 16 g + 16) of column t over key split s (S <= 10, chosen by the launcher from T and W + n,
+// and for the Cluster merge also from the device's cluster capacity; attention_plan). Block: 8
+// warps. A column has W + n key slots: slot j < W is window position e - (W - 1) + j, where e is
+// the column's window end (its position, or window_ends[t] for the block window) and W = 128 (133
+// for the block window), slot W + i is selection entry i; the slots form C = ceil((W + n) / 64)
+// chunks of 64 and split s owns chunks [C s / S, C (s + 1) / S) (S <= C, so every split owns at
+// least one).
 //
 // Per 64-slot chunk: the CTA decodes the 64 rows exactly into BF16 (k_tile) from raw bytes it
 // fetched into registers during the previous chunk (warp w decodes keys w, w + 8, ..., lane l its
@@ -28,14 +28,19 @@
 //
 // Finalization. Each warp stores its unnormalized O and the CTA its row maxima and sums: with
 // S > 1 into the CTA's slot of the workspace partials ([16][512] O, then [2][16]), otherwise into
-// shared memory over the dead key tile (o_state). With S > 1 a cluster barrier (release/acquire)
-// publishes the partials and CTA s merges the 32-dimension groups [256 s / S, 256 (s + 1) / S) of
-// the 16 heads x 16 groups from all S partials, read through L2 (the partials go through global
-// memory because distributed shared-memory loads proved far slower on this part); with S = 1 the
-// CTA merges all 256 groups from shared memory. An aligned quad of threads handles one group (8
-// consecutive dimensions each, the layout of i8g32_quantize_quad); every split's state is loaded
-// before any is consumed; the merge adds the sink to the denominator, applies the inverse rotation
-// to the tail (dimensions 448..511) and writes BF16 or the I8G32 codec.
+// shared memory over the dead key tile (o_state). The split merge (SplitMerge) is one of:
+//   Cluster: the S CTAs of one (g, t) form a thread block cluster. With S > 1 a cluster barrier
+//     (release/acquire) publishes the partials and CTA s merges the 32-dimension groups
+//     [256 s / S, 256 (s + 1) / S) of the 16 heads x 16 groups from all S partials, read through
+//     L2 (the partials go through global memory because distributed shared-memory loads proved
+//     far slower on this part); with S = 1 the CTA merges all 256 groups from shared memory.
+//   Launch: the S > 1 CTAs are independent, so the grid is not limited by how many clusters of S
+//     the device holds at once; they only store their partials, and sparse_mqa_merge_kernel
+//     merges them in a second, programmatically dependent launch.
+// An aligned quad of threads merges one group (merge_unit: 8 consecutive dimensions each, the
+// layout of i8g32_quantize_quad); every split's state is loaded before any is consumed; the merge
+// adds the sink to the denominator, applies the inverse rotation to the tail (dimensions
+// 448..511) and writes BF16 or the I8G32 codec.
 //
 // Shared memory: q_tile BF16 [16][520] and k_tile BF16 [64][520] (rows padded by 16 bytes so
 // ldmatrix row addresses fall in distinct banks), p_hi and p_lo BF16 [16][72] (likewise),
@@ -48,7 +53,7 @@
 // PDL: the kernel is a programmatic dependent of the preceding kernel and waits for it before its
 // first global access; it lets its own dependents launch once its key loop is done, so it still
 // reads sinks, writes and reads the workspace partials and writes the output after the trigger:
-// a dependent must wait before touching any of them.
+// a dependent must wait before touching any of them. The Launch merge kernel is such a dependent.
 
 #include "core/pdl.cuh"
 #include "ops/common/cluster.cuh"
@@ -86,6 +91,14 @@ inline constexpr int kAttnSmemBytes   = kAttnQBytes + kAttnKBytes + 2 * kAttnPBy
 inline constexpr int kAttnPartialFloats = kAttnStateFloats + 2 * kAttnHeadsPerCta;
 static_assert(kAttnPartialFloats * 4 <= kAttnKBytes && kAttnPartialFloats % 4 == 0);
 static_assert(kAttnWarpKeys == 8);
+// CTAs of sparse_mqa_merge_kernel per (column, head group): one thread per 8-dimension quarter of
+// a 32-dimension group.
+inline constexpr int kAttnMergeCtas = 4 * kAttnGroups / kAttnThreads;
+static_assert(kAttnMergeCtas * kAttnThreads == 4 * kAttnGroups);
+
+// How the key splits of a (column, head group) merge their partial softmax states (see the
+// Finalization notes above).
+enum class SplitMerge : std::uint8_t { Cluster, Launch };
 
 struct SparseMqaArgs {
     const __nv_bfloat16* q;
@@ -114,7 +127,7 @@ struct SparseMqaArgs {
     std::int32_t ratio;
     const float* sinks;
     detail::TailRopeFreqs freqs;
-    std::int32_t splits; // CTAs per (column, head group): the cluster size
+    std::int32_t splits; // key-split CTAs per (column, head group)
     float* partials;     // S > 1: [grid][kAttnPartialFloats] merge states, else null
     // Output: BF16 [512, 64, T] or I8G32 [32768, T].
     __nv_bfloat16* out_bf16;
@@ -210,7 +223,91 @@ __device__ __forceinline__ void rotate_tail_from_table(float (&values)[8], int f
     }
 }
 
-template <bool QuantizedOut>
+// Merges quad unit `unit` of one (column, head group): dimensions [8 (unit % 64), + 8) of head
+// head0 + unit / 64. Split s's row maximum and sum of a head come from load_row(s, index) and its
+// slice of O from load_slice(s, index) (float4, indices into a kAttnPartialFloats state). A
+// thread with `owned` false computes but stores nothing, and every lane of the warp must call this
+// (the I8G32 quad quantizer shuffles within quads). A column that is not live writes zeros.
+template <bool QuantizedOut, class LoadRow, class LoadSlice>
+__device__ __forceinline__ void merge_unit(const SparseMqaArgs& a, int column, int head0, int unit,
+                                           bool owned, bool live, int splits, const float2* rope,
+                                           const LoadRow& load_row, const LoadSlice& load_slice) {
+    const int head  = unit / (4 * kSparseMqaHeadDim / 32);
+    const int first = 8 * (unit % (4 * kSparseMqaHeadDim / 32));
+    float o[8]      = {};
+    if (live && owned) {
+        const float sink = a.sinks[head0 + head];
+        // Every split's row state and slice are loaded before any is consumed (the loop is
+        // unrolled to the split bound and predicated), so the L2 latencies overlap instead of
+        // adding up once per split.
+        float maxima[kAttnMaxSplits];
+        float sums[kAttnMaxSplits];
+        float4 parts[kAttnMaxSplits][2];
+#pragma unroll
+        for (int s = 0; s < kAttnMaxSplits; ++s) {
+            maxima[s]   = -INFINITY;
+            sums[s]     = 0.0F;
+            parts[s][0] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+            parts[s][1] = parts[s][0];
+            if (s < splits) {
+                const int o = head * kSparseMqaHeadDim + first;
+                maxima[s]   = load_row(s, kAttnStateFloats + head);
+                sums[s]     = load_row(s, kAttnStateFloats + kAttnHeadsPerCta + head);
+                parts[s][0] = load_slice(s, o);
+                parts[s][1] = load_slice(s, o + 4);
+            }
+        }
+        float merged_max = sink;
+#pragma unroll
+        for (int s = 0; s < kAttnMaxSplits; ++s) { merged_max = fmaxf(merged_max, maxima[s]); }
+        float denominator = expf(sink - merged_max);
+#pragma unroll
+        for (int s = 0; s < kAttnMaxSplits; ++s) {
+            // A split past `splits` (or one with no valid key) has maximum -inf: weight 0.
+            const float weight = expf(maxima[s] - merged_max);
+            denominator        = fmaf(weight, sums[s], denominator);
+            o[0]               = fmaf(weight, parts[s][0].x, o[0]);
+            o[1]               = fmaf(weight, parts[s][0].y, o[1]);
+            o[2]               = fmaf(weight, parts[s][0].z, o[2]);
+            o[3]               = fmaf(weight, parts[s][0].w, o[3]);
+            o[4]               = fmaf(weight, parts[s][1].x, o[4]);
+            o[5]               = fmaf(weight, parts[s][1].y, o[5]);
+            o[6]               = fmaf(weight, parts[s][1].z, o[6]);
+            o[7]               = fmaf(weight, parts[s][1].w, o[7]);
+        }
+        const float inverse = 1.0F / denominator;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { o[i] *= inverse; }
+        rotate_tail_from_table(o, first, rope, true);
+    }
+    const std::int64_t flat =
+        static_cast<std::int64_t>(head0 + head) * kSparseMqaHeadDim + first; // row of [32768]
+    if constexpr (QuantizedOut) {
+        const detail::I8G32QuadGroup q = detail::i8g32_quantize_quad(o);
+        if (owned) {
+            const std::int64_t group_index = flat / detail::kI8G32GroupRows;
+            const std::int64_t slot        = group_index * a.out_capacity + column;
+            reinterpret_cast<uint2*>(a.out_codes)[slot * 4 + (unit & 3)] =
+                make_uint2(q.codes[0], q.codes[1]);
+            if ((unit & 3) == 0) { a.out_params[slot] = make_float2(q.scale, q.scaled_sum); }
+        }
+    } else if (owned) {
+        uint4 packed;
+        auto* out = reinterpret_cast<__nv_bfloat162*>(&packed);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { out[i] = __floats2bfloat162_rn(o[2 * i], o[2 * i + 1]); }
+        *reinterpret_cast<uint4*>(
+            a.out_bf16 + static_cast<std::int64_t>(column) * kSparseMqaHeads * kSparseMqaHeadDim +
+            flat) = packed;
+    }
+}
+
+// A live column: a real position on a lane the ring holds.
+__device__ __forceinline__ bool live_column(const SparseMqaArgs& a, int position, int lane) {
+    return position >= 0 && lane >= 0 && lane < a.ring_lanes;
+}
+
+template <bool QuantizedOut, SplitMerge Merge>
 __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(SparseMqaArgs a) {
     extern __shared__ __align__(16) unsigned char smem[];
     auto* q_tile = reinterpret_cast<__nv_bfloat16*>(smem);
@@ -237,7 +334,7 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
     const int position   = a.positions[column];
     const int window_end = a.window_ends != nullptr ? a.window_ends[column] : position;
     const int lane       = a.lanes[column];
-    const bool live      = position >= 0 && lane >= 0 && lane < a.ring_lanes;
+    const bool live      = live_column(a, position, lane);
     const int head0      = kAttnHeadsPerCta * group;
     const int window     = a.window;
 
@@ -492,107 +589,85 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
         rows[kAttnHeadsPerCta + g]     = row_sum[0];
         rows[kAttnHeadsPerCta + g + 8] = row_sum[1];
     }
-    // The cluster barrier's release and acquire order the partial stores before every cluster
-    // CTA's loads below.
-    if (splits > 1) {
-        detail::cluster_sync();
-    } else {
-        __syncthreads();
-    }
-    // Split s's state of this column and head group: global partials (read through L2, so no
-    // stale L1 line of an earlier call is observed) or this CTA's shared memory.
-    const float* const partials =
-        splits > 1 ? a.partials + static_cast<std::int64_t>(blockIdx.x - split) * kAttnPartialFloats
-                   : nullptr;
-    const auto load1 = [&](int s, int index) {
-        return splits > 1
-                   ? __ldcg(partials + static_cast<std::int64_t>(s) * kAttnPartialFloats + index)
-                   : o_state[index];
-    };
-    const auto load4 = [&](int s, int index) {
-        return splits > 1
-                   ? __ldcg(reinterpret_cast<const float4*>(
-                         partials + static_cast<std::int64_t>(s) * kAttnPartialFloats + index))
-                   : *reinterpret_cast<const float4*>(o_state + index);
-    };
+    // With the Launch merge the CTA is done: the merge kernel reads the partials after its grid
+    // dependency wait, which observes every store of this grid.
+    if constexpr (Merge == SplitMerge::Cluster) {
+        // The cluster barrier's release and acquire order the partial stores before every cluster
+        // CTA's loads below.
+        if (splits > 1) {
+            detail::cluster_sync();
+        } else {
+            __syncthreads();
+        }
+        // Split s's state of this column and head group: global partials (read through L2, so no
+        // stale L1 line of an earlier call is observed) or this CTA's shared memory.
+        const float* const partials =
+            splits > 1
+                ? a.partials + static_cast<std::int64_t>(blockIdx.x - split) * kAttnPartialFloats
+                : nullptr;
+        const auto load_row = [&](int s, int index) {
+            return splits > 1 ? __ldcg(partials +
+                                       static_cast<std::int64_t>(s) * kAttnPartialFloats + index)
+                              : o_state[index];
+        };
+        const auto load_slice = [&](int s, int index) {
+            return splits > 1
+                       ? __ldcg(reinterpret_cast<const float4*>(
+                             partials + static_cast<std::int64_t>(s) * kAttnPartialFloats + index))
+                       : *reinterpret_cast<const float4*>(o_state + index);
+        };
 
-    // This CTA's groups; unit u = 4 group + j holds dimensions 8 j .. 8 j + 7 of the group. The
-    // loop bound is uniform, so every warp calls the quad quantizer convergently.
-    const int unit_first = 4 * (kAttnGroups * split / splits);
-    const int unit_last  = 4 * (kAttnGroups * (split + 1) / splits);
-    for (int base = unit_first; base < unit_last; base += kAttnThreads) {
-        const int unit   = base + thread;
-        const bool owned = unit < unit_last;
-        const int head   = unit / (4 * kSparseMqaHeadDim / 32);
-        const int first  = 8 * (unit % (4 * kSparseMqaHeadDim / 32));
-        float o[8]       = {};
-        if (live && owned) {
-            const float sink = a.sinks[head0 + head];
-            // Every split's row state and slice are loaded before any is consumed (the loop is
-            // unrolled to the split bound and predicated), so the L2 latencies overlap instead of
-            // adding up once per split.
-            float maxima[kAttnMaxSplits];
-            float sums[kAttnMaxSplits];
-            float4 parts[kAttnMaxSplits][2];
-#pragma unroll
-            for (int s = 0; s < kAttnMaxSplits; ++s) {
-                maxima[s]   = -INFINITY;
-                sums[s]     = 0.0F;
-                parts[s][0] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-                parts[s][1] = parts[s][0];
-                if (s < splits) {
-                    const int o = head * kSparseMqaHeadDim + first;
-                    maxima[s]   = load1(s, kAttnStateFloats + head);
-                    sums[s]     = load1(s, kAttnStateFloats + kAttnHeadsPerCta + head);
-                    parts[s][0] = load4(s, o);
-                    parts[s][1] = load4(s, o + 4);
-                }
-            }
-            float merged_max = sink;
-#pragma unroll
-            for (int s = 0; s < kAttnMaxSplits; ++s) { merged_max = fmaxf(merged_max, maxima[s]); }
-            float denominator = expf(sink - merged_max);
-#pragma unroll
-            for (int s = 0; s < kAttnMaxSplits; ++s) {
-                // A split past `splits` (or one with no valid key) has maximum -inf: weight 0.
-                const float weight = expf(maxima[s] - merged_max);
-                denominator        = fmaf(weight, sums[s], denominator);
-                o[0]               = fmaf(weight, parts[s][0].x, o[0]);
-                o[1]               = fmaf(weight, parts[s][0].y, o[1]);
-                o[2]               = fmaf(weight, parts[s][0].z, o[2]);
-                o[3]               = fmaf(weight, parts[s][0].w, o[3]);
-                o[4]               = fmaf(weight, parts[s][1].x, o[4]);
-                o[5]               = fmaf(weight, parts[s][1].y, o[5]);
-                o[6]               = fmaf(weight, parts[s][1].z, o[6]);
-                o[7]               = fmaf(weight, parts[s][1].w, o[7]);
-            }
-            const float inverse = 1.0F / denominator;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) { o[i] *= inverse; }
-            rotate_tail_from_table(o, first, rope, true);
-        }
-        const std::int64_t flat =
-            static_cast<std::int64_t>(head0 + head) * kSparseMqaHeadDim + first; // row of [32768]
-        if constexpr (QuantizedOut) {
-            const detail::I8G32QuadGroup q = detail::i8g32_quantize_quad(o);
-            if (owned) {
-                const std::int64_t group_index = flat / detail::kI8G32GroupRows;
-                const std::int64_t slot        = group_index * a.out_capacity + column;
-                reinterpret_cast<uint2*>(a.out_codes)[slot * 4 + (unit & 3)] =
-                    make_uint2(q.codes[0], q.codes[1]);
-                if ((unit & 3) == 0) { a.out_params[slot] = make_float2(q.scale, q.scaled_sum); }
-            }
-        } else if (owned) {
-            uint4 packed;
-            auto* out = reinterpret_cast<__nv_bfloat162*>(&packed);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) { out[i] = __floats2bfloat162_rn(o[2 * i], o[2 * i + 1]); }
-            *reinterpret_cast<uint4*>(
-                a.out_bf16 +
-                static_cast<std::int64_t>(column) * kSparseMqaHeads * kSparseMqaHeadDim + flat) =
-                packed;
+        // This CTA's groups; unit u = 4 group + j holds dimensions 8 j .. 8 j + 7 of the group. The
+        // loop bound is uniform, so every warp calls the quad quantizer convergently.
+        const int unit_first = 4 * (kAttnGroups * split / splits);
+        const int unit_last  = 4 * (kAttnGroups * (split + 1) / splits);
+        for (int base = unit_first; base < unit_last; base += kAttnThreads) {
+            const int unit = base + thread;
+            merge_unit<QuantizedOut>(a, column, head0, unit, unit < unit_last, live, splits, rope,
+                                     load_row, load_slice);
         }
     }
+}
+
+// The Launch merge of sparse_mqa_attention_kernel<QuantizedOut, SplitMerge::Launch> (a.splits > 1).
+// Grid x = kAttnMergeCtas * 4 * T: CTA (m, g, t) = blockIdx.x as m + kAttnMergeCtas (g + 4 t)
+// merges heads [16 g + 4 m, 16 g + 4 m + 4) of column t, thread i the quad unit 256 m + i
+// (merge_unit), from the S partials of (g, t) in the workspace. Shared memory: the column's 32
+// tail (cos, sin) pairs, published by one barrier.
+//
+// PDL: a programmatic dependent of the attention kernel; it waits for it before its first global
+// access (positions and lanes included), and lets its own dependents launch right away, so a
+// dependent must wait before reading the output.
+template <bool QuantizedOut>
+__global__ void __launch_bounds__(kAttnThreads) sparse_mqa_merge_kernel(SparseMqaArgs a) {
+    __shared__ float2 rope[detail::kTailRopePairs];
+    pdl::wait_for_dependencies();
+    const int thread = static_cast<int>(threadIdx.x);
+    if (thread == 0) { pdl::trigger_dependents(); }
+    const int part     = static_cast<int>(blockIdx.x) % kAttnMergeCtas;
+    const int pair     = static_cast<int>(blockIdx.x) / kAttnMergeCtas; // column * 4 + group
+    const int group    = pair % kAttnHeadGroups;
+    const int column   = pair / kAttnHeadGroups;
+    const int position = a.positions[column];
+    const bool live    = live_column(a, position, a.lanes[column]);
+    if (thread < detail::kTailRopePairs) {
+        float cosine = 1.0F;
+        float sine   = 0.0F;
+        if (live) { detail::tail_rope_cos_sin(a.freqs, position, thread, cosine, sine); }
+        rope[thread] = make_float2(cosine, sine);
+    }
+    __syncthreads();
+    const float* const partials =
+        a.partials + static_cast<std::int64_t>(pair) * a.splits * kAttnPartialFloats;
+    const auto load_row = [&](int s, int index) {
+        return __ldcg(partials + static_cast<std::int64_t>(s) * kAttnPartialFloats + index);
+    };
+    const auto load_slice = [&](int s, int index) {
+        return __ldcg(reinterpret_cast<const float4*>(
+            partials + static_cast<std::int64_t>(s) * kAttnPartialFloats + index));
+    };
+    merge_unit<QuantizedOut>(a, column, kAttnHeadsPerCta * group, kAttnThreads * part + thread,
+                             true, live, a.splits, rope, load_row, load_slice);
 }
 
 } // namespace ninfer::ops

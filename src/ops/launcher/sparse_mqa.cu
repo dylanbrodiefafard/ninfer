@@ -22,6 +22,9 @@ constexpr int kRowWarpsPerCta = 8;
 // Attention CTAs a decode-width call aims for: one per SM (a CTA's registers, 160 per thread,
 // leave room for one per SM).
 constexpr int kAttentionCtaTarget = 170;
+// Widest call that takes the Launch merge when the device cannot hold the clusters of the wanted
+// split count at once (attention_plan).
+constexpr std::int32_t kLaunchMergeMaxColumns = 16;
 
 template <class Kernel>
 void allow_dynamic_smem(Kernel kernel, std::size_t bytes) {
@@ -29,38 +32,50 @@ void allow_dynamic_smem(Kernel kernel, std::size_t bytes) {
                                     static_cast<int>(bytes)));
 }
 
-template <bool QuantizedOut>
+template <bool QuantizedOut, SplitMerge Merge>
 void configure_attention() {
     static const bool configured = [] {
-        constexpr auto kernel = sparse_mqa_attention_kernel<QuantizedOut>;
+        constexpr auto kernel = sparse_mqa_attention_kernel<QuantizedOut, Merge>;
         allow_dynamic_smem(kernel, kAttnSmemBytes);
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        if constexpr (Merge == SplitMerge::Cluster) {
+            CUDA_CHECK(
+                cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        }
         return true;
     }();
     (void)configured;
 }
 
-// Launches the attention kernel as a programmatic dependent with clusters of args.splits CTAs
-// along x (more than 8 is a non-portable cluster size).
-template <bool QuantizedOut>
+// Launches the attention kernel as a programmatic dependent: with the Cluster merge in clusters of
+// args.splits CTAs along x (more than 8 is a non-portable cluster size); with the Launch merge as
+// independent CTAs followed by the merge kernel, a programmatic dependent of the attention kernel.
+template <bool QuantizedOut, SplitMerge Merge>
 void launch_attention(const SparseMqaArgs& args, cudaStream_t stream) {
-    configure_attention<QuantizedOut>();
+    configure_attention<QuantizedOut, Merge>();
+    const bool clustered = Merge == SplitMerge::Cluster && args.splits > 1;
     cudaLaunchAttribute attributes[2]{};
     attributes[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attributes[0].val.programmaticStreamSerializationAllowed = 1;
-    attributes[1].id                                         = cudaLaunchAttributeClusterDimension;
-    attributes[1].val.clusterDim.x                           = static_cast<unsigned>(args.splits);
-    attributes[1].val.clusterDim.y                           = 1;
-    attributes[1].val.clusterDim.z                           = 1;
+    if (clustered) {
+        attributes[1].id               = cudaLaunchAttributeClusterDimension;
+        attributes[1].val.clusterDim.x = static_cast<unsigned>(args.splits);
+        attributes[1].val.clusterDim.y = 1;
+        attributes[1].val.clusterDim.z = 1;
+    }
+    const unsigned pairs = static_cast<unsigned>(args.columns) * kAttnHeadGroups;
     cudaLaunchConfig_t config{};
-    config.gridDim          = dim3(static_cast<unsigned>(args.columns) * kAttnHeadGroups *
-                                   static_cast<unsigned>(args.splits));
+    config.gridDim          = dim3(pairs * static_cast<unsigned>(args.splits));
     config.blockDim         = dim3(kAttnThreads);
     config.dynamicSmemBytes = kAttnSmemBytes;
     config.stream           = stream;
     config.attrs            = attributes;
-    config.numAttrs         = args.splits > 1 ? 2 : 1;
-    CUDA_CHECK(cudaLaunchKernelEx(&config, sparse_mqa_attention_kernel<QuantizedOut>, args));
+    config.numAttrs         = clustered ? 2 : 1;
+    CUDA_CHECK(cudaLaunchKernelEx(&config, sparse_mqa_attention_kernel<QuantizedOut, Merge>, args));
+    if constexpr (Merge == SplitMerge::Launch) {
+        CUDA_CHECK(pdl::launch_dependent(
+            pdl::LaunchConfig{dim3(pairs * kAttnMergeCtas), dim3(kAttnThreads), 0, stream},
+            sparse_mqa_merge_kernel<QuantizedOut>, args));
+    }
 }
 
 const std::uint8_t* bytes_of(const Tensor& t) { return static_cast<const std::uint8_t*>(t.data); }
@@ -336,6 +351,58 @@ void index_select_launch(const Tensor& index_query, const Tensor& head_weights,
     }
 }
 
+namespace {
+
+// The launch shape of sparse_mqa_attention for `columns` columns of `slots` key slots (the window's
+// plus the selection entries). The wanted split count per (column, head group) is the largest
+// that keeps the call in one wave at one CTA per SM, at most one split per 64-slot chunk. When the
+// device holds that many clusters of the wanted size at once, the splits merge in their cluster;
+// otherwise the cluster size falls until they fit, except that calls of at most
+// kLaunchMergeMaxColumns columns keep the wanted count as independent CTAs with the Launch merge.
+// A function of the shapes and the device only, so a captured graph replays it unchanged.
+struct AttentionPlan {
+    int splits       = 1;
+    SplitMerge merge = SplitMerge::Cluster;
+};
+
+AttentionPlan attention_plan(std::int32_t columns, std::int32_t slots) {
+    // resident[s]: clusters of s CTAs the device runs at once (both Cluster instantiations share
+    // their launch shape and resources).
+    static const std::array<int, kAttnMaxSplits + 1> resident = [] {
+        configure_attention<true, SplitMerge::Cluster>();
+        std::array<int, kAttnMaxSplits + 1> counts{};
+        for (int splits = 1; splits <= kAttnMaxSplits; ++splits) {
+            cudaLaunchAttribute cluster{};
+            cluster.id               = cudaLaunchAttributeClusterDimension;
+            cluster.val.clusterDim.x = static_cast<unsigned>(splits);
+            cluster.val.clusterDim.y = 1;
+            cluster.val.clusterDim.z = 1;
+            cudaLaunchConfig_t config{};
+            config.gridDim          = dim3(static_cast<unsigned>(splits));
+            config.blockDim         = dim3(kAttnThreads);
+            config.dynamicSmemBytes = kAttnSmemBytes;
+            config.attrs            = &cluster;
+            config.numAttrs         = 1;
+            CUDA_CHECK(cudaOccupancyMaxActiveClusters(
+                &counts[static_cast<std::size_t>(splits)],
+                sparse_mqa_attention_kernel<true, SplitMerge::Cluster>, &config));
+        }
+        return counts;
+    }();
+    const std::int64_t groups = static_cast<std::int64_t>(columns) * kAttnHeadGroups;
+    const int chunks          = div_up(slots, kAttnChunk);
+    const int wanted = static_cast<int>(std::clamp<std::int64_t>(kAttentionCtaTarget / groups, 1,
+                                                                 std::min(chunks, kAttnMaxSplits)));
+    int clustered    = wanted;
+    while (clustered > 1 && groups > resident[static_cast<std::size_t>(clustered)]) { --clustered; }
+    if (clustered < wanted && columns <= kLaunchMergeMaxColumns) {
+        return {wanted, SplitMerge::Launch};
+    }
+    return {clustered, SplitMerge::Cluster};
+}
+
+} // namespace
+
 void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions,
                                  const Tensor* window_ends, const Tensor& lanes,
                                  const SwaRing& ring, const SwaStaging* staging,
@@ -384,48 +451,25 @@ void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions,
     } else {
         args.out_bf16 = static_cast<__nv_bfloat16*>(out_bf16->data);
     }
-    args.splits   = attention_splits(args.columns, args.window + args.selected);
-    args.partials = partials;
-    if (out_i8g32 != nullptr) {
-        launch_attention<true>(args, stream);
+    const AttentionPlan plan = attention_plan(args.columns, args.window + args.selected);
+    args.splits              = plan.splits;
+    args.partials            = partials;
+    const bool quantized     = out_i8g32 != nullptr;
+    if (plan.merge == SplitMerge::Launch) {
+        if (quantized) {
+            launch_attention<true, SplitMerge::Launch>(args, stream);
+        } else {
+            launch_attention<false, SplitMerge::Launch>(args, stream);
+        }
+    } else if (quantized) {
+        launch_attention<true, SplitMerge::Cluster>(args, stream);
     } else {
-        launch_attention<false>(args, stream);
+        launch_attention<false, SplitMerge::Cluster>(args, stream);
     }
 }
 
-int attention_splits(std::int32_t columns, std::int32_t slots) {
-    // resident[s]: clusters of s CTAs the device runs at once (both instantiations share their
-    // launch shape and resources).
-    static const std::array<int, kAttnMaxSplits + 1> resident = [] {
-        configure_attention<true>();
-        std::array<int, kAttnMaxSplits + 1> counts{};
-        for (int splits = 1; splits <= kAttnMaxSplits; ++splits) {
-            cudaLaunchAttribute cluster{};
-            cluster.id               = cudaLaunchAttributeClusterDimension;
-            cluster.val.clusterDim.x = static_cast<unsigned>(splits);
-            cluster.val.clusterDim.y = 1;
-            cluster.val.clusterDim.z = 1;
-            cudaLaunchConfig_t config{};
-            config.gridDim          = dim3(static_cast<unsigned>(splits));
-            config.blockDim         = dim3(kAttnThreads);
-            config.dynamicSmemBytes = kAttnSmemBytes;
-            config.attrs            = &cluster;
-            config.numAttrs         = 1;
-            CUDA_CHECK(cudaOccupancyMaxActiveClusters(&counts[static_cast<std::size_t>(splits)],
-                                                      sparse_mqa_attention_kernel<true>, &config));
-        }
-        return counts;
-    }();
-    const std::int64_t groups = static_cast<std::int64_t>(columns) * kAttnHeadGroups;
-    const int chunks          = div_up(slots, kAttnChunk);
-    int splits = static_cast<int>(std::clamp<std::int64_t>(kAttentionCtaTarget / groups, 1,
-                                                           std::min(chunks, kAttnMaxSplits)));
-    while (splits > 1 && groups > resident[static_cast<std::size_t>(splits)]) { --splits; }
-    return splits;
-}
-
 std::size_t attention_workspace_bytes(std::int32_t columns, std::int32_t slots) {
-    const int splits = attention_splits(columns, slots);
+    const int splits = attention_plan(columns, slots).splits;
     if (splits == 1) { return 0; }
     return static_cast<std::size_t>(columns) * kAttnHeadGroups * static_cast<std::size_t>(splits) *
            kAttnPartialFloats * sizeof(float);
