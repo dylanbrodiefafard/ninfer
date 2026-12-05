@@ -2,7 +2,8 @@
 
 This document defines the `qwen4-35b-a3b/nvfp4-fp8` artifact and its external n-gram table:
 identity, object names, order, shapes, numeric formats, storage layouts, fused row order, source
-transforms, the routed-expert records, the study payloads, conversion, validation, and binding.
+transforms, the routed-expert records, the two quantization modes, conversion, validation, and
+binding.
 Common framing is defined in [`artifact-container.md`](artifact-container.md), numeric semantics
 in [`tensor-formats.md`](tensor-formats.md), and byte layouts in
 [`storage-layouts.md`](storage-layouts.md). The target's design, stages and qualification status
@@ -21,7 +22,9 @@ The artifact contains the Text model only: six frontend resources, the token emb
 decoder layers, the final hyper-connection, the output head, and the routed experts. Vision and
 MTP tensors are not stored. The 20.5B-parameter n-gram (PLE) table stays outside the artifact
 (Section 9); the artifact carries its hash constants (Section 5.2) so they can be checked against
-the table header. Every format is fixed by the weights profile. An optional complete DFlash2
+the table header. Every format is fixed by the weights profile; the conversion's quantization mode (Section 3.2)
+changes stored words, not formats, and is recorded only in the conversion receipt, since the
+directory is a closed schema. An optional complete DFlash2
 companion may be appended under `dflash/` (Section 11).
 
 ## 2. Fixed target facts
@@ -50,7 +53,7 @@ Layer numbers in object names are unpadded zero-based decimal integers.
 
 ### 3.1 Format assignment
 
-The recipe is the S2 quantization study's selection (target plan, Section 9.2).
+The format assignment is the S2 quantization study's selection (target plan, Section 9.2).
 
 | Role | Format | Layout |
 |---|---|---|
@@ -73,14 +76,22 @@ QSA query/key norms, indexer projections and indexer norms, and the MoE control 
 and shared-expert gate). Norm weights keep their stored values: every norm is zero-centered
 (`1 + w`) except the GDN output norm, a plain gamma; the consumers apply the offset.
 
-### 3.2 Quantized payloads
+### 3.2 Quantization modes and FP8 payloads
 
-Every FP8 matrix decodes to `E4M3FN(code[r,k]) * BF16(multiplier[r])`. All of them except the
-query and key rows of the attention input are payloads of the S2 study, copied word for word
-(Section 3.4): GPTQ codes with the row multiplier `BF16(amax_r / 448)`. The query and key rows are
-round-to-nearest, computed by the converter from the BF16 checkpoint exactly as the study's
-evaluation computed them (`fnstudy/dense.py`, `encode(w, "fp8_rtn")`): for row `r` with FP32
-values `x`,
+The converter's `--quant` selects how the FP8 matrices and the routed experts are quantized:
+
+| Mode | FP8 matrices | Routed experts | Inputs |
+|---|---|---|---|
+| `rtn` (calibration-free) | row round-to-nearest, every row | stored-scale MSE NVFP4 (Section 3.5) | the BF16 checkpoint |
+| `gptq` (the S2 recipe) | the study's GPTQ records (Section 3.4), except the attention input's query and key rows, which are round-to-nearest | the study's GPTQ records with MSE block scales (Section 3.4) | the BF16 checkpoint and the S2 study payloads |
+
+The S2 study measured upstream's MSE round-to-nearest experts equal to GPTQ+MSE (target plan,
+Section 9.2, Q1); it did not measure dense FP8 round-to-nearest against FP8 GPTQ. `gptq` needs
+calibration panels that cannot be published, so `rtn` is the reproducible mode.
+
+Every FP8 matrix decodes to `E4M3FN(code[r,k]) * BF16(multiplier[r])`, with the row multiplier
+`BF16(amax_r / 448)` in both modes. Round-to-nearest rows are computed from the BF16 checkpoint
+(the S2 study's `encode(w, "fp8_rtn")`): for row `r` with FP32 values `x`,
 
 ```text
 multiplier[r] = BF16_rne(FP32(max_k |x[r,k]|) / 448)               (FP32 division)
@@ -88,8 +99,9 @@ code[r,k]     = E4M3FN_rne(clamp(FP32(x[r,k] / s), -448, 448))      (FP32 divisi
 s             = FP32(multiplier[r]), or 1e-30 for an all-zero row
 ```
 
-E4M3FN rounding is to nearest, ties to even. The study kept q and k off GPTQ because GPTQ on q/k
-broke long-context retrieval on Qwen3.8-27B.
+E4M3FN rounding is to nearest, ties to even. The query and key rows are round-to-nearest in both
+modes: GPTQ on q/k broke long-context retrieval on Qwen3.8-27B while short-panel KL did not show
+it, so no mode may apply GPTQ to them.
 
 ### 3.3 Fused row order
 
@@ -108,11 +120,11 @@ broke long-context retrieval on Qwen3.8-27B.
 - GDN convolution: tap-major `[4,8192]` (`causal_conv1d_silu` reads `weight[tap * C + c]`).
 - PLE convolution: taps fastest `[8192,4]` (`ple_inject` reads `conv[c * 4 + tap]`).
 
-### 3.4 Study payloads
+### 3.4 Study payloads (`gptq` mode)
 
-The converter copies the S2 study's payloads without requantization. The study lives under
-`/ssdpool2nvme/local_llm/qwen4-study` (code `fnstudy/q4quant.py` and `scripts/q4_calibrate.py` in
-`/home/battlefront/ai/study`):
+In `gptq` mode the converter copies the S2 study's payloads without requantization. The study
+(its calibration code and panels) is not part of this repository, and its chat panels are
+private; the layout below is what `--study` must hold:
 
 - **Dense records**, one non-pickle NPZ per matrix and method at
   `quant/dense/{layer}/{hf_key}/fp8_gptq.npz` (`final/` for the final hyper-connection,
@@ -132,6 +144,32 @@ The converter copies the S2 study's payloads without requantization. The study l
   `E2M1 * E4M3FN * multiplier`. Gate and up share one multiplier (`gu_g`).
 
 The receipt `<out>.conversion.json` records the SHA-256 of every consumed study file.
+
+### 3.5 Stored-scale MSE NVFP4 experts (`rtn` mode)
+
+`rtn` mode encodes each routed expert from the checkpoint's `mlp.experts.gate_up_proj`
+`[256,1024,2048]` (gate rows `[0,512)`, then up) and `mlp.experts.down_proj` `[256,2048,512]`
+with upstream ninfer's stored-scale MSE search (`stored_scale_mse`,
+`tools/convert/qwen4_35b_a3b/rtn.py`). A matrix is one expert's fused gate|up, so gate and up
+share one multiplier, or its down. For a matrix with FP32 values `x` and `amax = max |x|`:
+
+```text
+d          = FP32_rne(FP64(2688) / FP64(amax))        (1 for an all-zero matrix)
+multiplier = FP32_rne(FP64(1) / FP64(d))              (stored in matrix_scales)
+```
+
+For each group of 16 consecutive columns, `t_j = |x_j * d|` in FP64 (exact). An all-zero group
+stores scale word 0 and codes 0. Otherwise, for every E4M3FN word `w` in `1..126` with value `s`,
+each `t_j` takes the nearest E2M1 magnitude `m(c_j)` of `t_j / s`, decided by exact FP64
+comparison of `t_j` with the midpoints between magnitudes times `s`, ties to the even code; the
+error is `sum_j (t_j - m(c_j) * s)^2` in FP64, accumulated in column order `j = 0..15`. The group
+stores the word with the smallest error, the smallest word on ties, and codes `c_j | 8` when
+`x_j` has its sign bit set. A decoded value is `E2M1(code) * E4M3FN(word) * multiplier`.
+Upstream sums the 16 errors in another order, so its words can differ only where two words have
+nonzero errors equal up to that rounding.
+
+The encoder issues only IEEE FP64 elementwise operations, exact comparisons and gathers, in a
+fixed order, so CPU and CUDA give identical words. `--device` selects where it runs.
 
 ## 4. Object order and frontend resources
 
@@ -238,9 +276,11 @@ store.
 
 - Record `256 l + e` is expert `e` of layer `l`, 1,769,472 bytes in the `moe-expert-tiles-v1`
   byte order `include/ninfer/ops/moe_experts.h` reads; gate is study rows `gu[0,512)`, up
-  `gu[512,1024)`, down `dn`. Every code and scale word is the study's.
+  `gu[512,1024)`, down `dn`. Every code and scale word is the study's (`gptq`) or the Section 3.5
+  encoding of the checkpoint's `gate_up_proj` and `down_proj` (`rtn`).
 - `matrix_scales[l,e,m]` is the FP32 multiplier of matrix `m` (0 gate, 1 up, 2 down) of expert
-  `(l,e)`: `gu_g`, `gu_g`, `dn_g` word for word, so gate and up are always equal. A layer's
+  `(l,e)`: the study's `gu_g`, `gu_g`, `dn_g` word for word (`gptq`) or the Section 3.5
+  multipliers (`rtn`), so gate and up are always equal. A layer's
   `[256,3]` view starts at a 3,072-byte (16-byte aligned) offset; it is `moe_experts`'
   `matrix_scales` without a copy.
 - There is no codec map and no F3 record: every record is NVFP4G16.
@@ -261,46 +301,69 @@ store.
 
 ## 8. Conversion and validation
 
+Run the converter from the repository root with a Python 3.11 or 3.12 interpreter that has
+PyTorch, NumPy and `safetensors`; `rtn` mode on CUDA needs a CUDA build of PyTorch that sees the
+GPU. `$MODELS` is the directory holding the downloaded checkpoint.
+
 ```bash
+# Calibration-free (the reproducible mode): about 8-10 minutes of expert search on an RTX 5090
+# (estimated, not yet measured) plus the CPU work and validation.
 python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.convert", run_name="__main__")' \
-  --model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16 \
-  --study /ssdpool2nvme/local_llm/qwen4-study \
+  --quant rtn --model $MODELS/qwen4-35b-a3b-bf16 \
+  --out models/qwen4-35b-a3b-nvfp4-fp8.ninfer
+
+# The S2 GPTQ recipe, from a study root laid out as Section 3.4 describes.
+python3 -I -c '...same runpy prefix...' \
+  --quant gptq --study <study-root> --model $MODELS/qwen4-35b-a3b-bf16 \
   --out models/qwen4-35b-a3b-nvfp4-fp8.ninfer
 ```
 
-Run it from the repository root with an interpreter that has PyTorch and NumPy. Inputs are
-explicit paths; the output must not exist (an interrupted run leaves a partial file to delete).
-The converter checks the checkpoint config, every source tensor's presence and dtype, the
-calibration and expert manifests, and every study record's method, damping and shape before
-creating the output. It streams one tensor or one expert layer at a time on the CPU. The
-checkpoint's routed-expert tensors are never read.
+`--quant` is required. `--study` is required by `gptq` and rejected by `rtn`. `--device`
+(`rtn` only, default `cuda`) selects the expert encoder's device; `cpu` gives the same words but
+takes about 5 hours. Inputs are explicit paths; the output must not exist (an interrupted run
+leaves a partial file to delete). The converter checks the checkpoint config, every source
+tensor's presence and dtype (in `rtn` mode also the routed-expert tensors and their shapes) and,
+in `gptq` mode, the calibration and expert manifests and every study record's method, damping and
+shape, before creating the output. It streams one tensor or one expert layer at a time; host
+memory peaks at about 6 GB in `rtn` mode, and the CUDA encoder uses about 3 GB of device memory.
+In `gptq` mode the checkpoint's routed-expert tensors are never read.
 
-After writing, the converter re-reads the artifact and validates it; `--validate-only` runs the
-same validation on an existing `--out` and writes `<out>.validation.json`. Validation rebuilds the
-expected inventory and requires an exact directory match, then checks every object:
+After writing, the converter re-reads the artifact and validates it; `--validate-only` (with the
+same `--quant`, and `--study` for `gptq`) runs the same validation on an existing `--out` and
+writes `<out>.validation.json`. Validation rebuilds the expected inventory and requires an exact
+directory match, then checks every object:
 
 - resources and BF16/FP32/I32 tensors equal their sources bit for bit, with row partitions and
   transposes addressed by explicit index formulas;
-- every routed-expert record decodes through the layout's index-formula decoder to exactly the
-  study's codes and scales, and the multipliers equal the study's words;
-- every FP8 object decodes to exactly the words of its study records, permuted where Section 3.3
-  says so, and the query and key rows of the attention input equal an independent
-  round-to-nearest oracle evaluated in NumPy against a table of all E4M3FN values;
+- every round-to-nearest FP8 row (every row in `rtn` mode, the attention input's query and key
+  rows in `gptq` mode) equals an independent round-to-nearest oracle evaluated in NumPy against a
+  table of all E4M3FN values; in `gptq` mode every other FP8 row decodes to exactly the words of
+  its study record; rows are permuted where Section 3.3 says so;
 - for three rows per FP8 object, an independent FP64 decode of the stored words is compared with
-  the BF16 checkpoint and its relative error reported.
+  the BF16 checkpoint and its relative error reported;
+- every routed-expert record decodes through the layout's index-formula decoder. In `gptq` mode
+  its codes and scales equal the study's and the multipliers equal the study's words. In `rtn`
+  mode every multiplier word equals an independent NumPy derivation from the checkpoint matrix's
+  maximum, and one deterministic row of each of gate, up and down of every expert equals an
+  independent exhaustive NumPy search (argmin over all eight magnitudes per element) word for
+  word; the sampled rows' relative error against the checkpoint is reported.
 
-The receipt `<out>.conversion.json` holds the source paths and digests, the converter revision,
-the inventory and byte summaries, elapsed time, peak RSS and the validation result.
+The receipt `<out>.conversion.json` holds the quantization mode and recipe id, the source paths
+and digests (study files in `gptq` mode), the converter revision and environment, the inventory
+and byte summaries, elapsed time, peak RSS and the validation result.
+`tests/targets/qwen4_35b_a3b/test_conversion.py` checks both encoders against their oracles on
+the CPU, including exact ties, signed zeros, zero groups and chunks that span matrices.
 
 ## 9. N-gram table
 
 The n-gram table is an external file of `int8_row` records, read by
 `src/targets/qwen4/impl/ngram_table.*` over the core paged row store
 (`src/core/paged_row_store.*`), optionally with a RAM-resident subset of rows (target plan,
-Section 7.1). It lives on the ext4 boot disk:
+Section 7.1). Keep it on a fast local NVMe file system (ext4 or XFS; a ZFS pool is slower for its
+O_DIRECT 4 KiB random reads), in a directory `$NGRAM_DIR`:
 
 ```text
-/home/battlefront/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin
+$NGRAM_DIR/ngram_table.int8.bin
 ```
 
 Layout, little-endian:
@@ -329,8 +392,8 @@ checkpoint's row count to a multiple of 512 and are never addressed by the hash.
 
 ```bash
 python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.ngram_table", run_name="__main__")' \
-  --model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16 \
-  --out /home/battlefront/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin
+  --model $MODELS/qwen4-35b-a3b-bf16 \
+  --out $NGRAM_DIR/ngram_table.int8.bin
 ```
 
 The builder writes `<out>.partial`, renames it on completion, and then verifies the whole file:
@@ -405,7 +468,7 @@ From the trusted repository root, with a Python 3.11 interpreter that has PyTorc
 ```bash
 python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.dflash", run_name="__main__")' \
   --base-artifact models/qwen4-35b-a3b-nvfp4-fp8.ninfer \
-  --dflash-model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-dflash2 \
+  --dflash-model $MODELS/qwen4-35b-a3b-dflash2 \
   --out models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer
 ```
 
