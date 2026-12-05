@@ -117,7 +117,8 @@ std::size_t plan_work_bytes(const ModelView& model, const State& state, std::int
             auto scope = builder.scope();
             static_cast<void>(draft_scratch(builder, width, batch));
             std::size_t child = ops::swa_workspace_capacity_bytes(
-                {0, static_cast<std::uint32_t>(state.lane_capacity())}, width, width, batch);
+                ops::kQwen38DflashSwa, {0, static_cast<std::uint32_t>(state.lane_capacity())},
+                width, width, batch);
             child = std::max(child, ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
                                         QType::NVFP4, kHidden, width, width, batch));
             child = std::max(child, ops::dflash2_path_select_workspace_capacity_bytes(
@@ -372,8 +373,9 @@ void Dflash::propose(std::int32_t width, const Tensor& anchors, const Tensor& fr
                      stream_);
         ops::rope(s.positions.view({columns}), 128, kTheta, s.query, s.key, stream_);
         Tensor attention = s.attention.view({128, 32, width, batch});
-        ops::swa(s.query.view({128, 32, width, batch}), s.key.view({128, 8, width, batch}),
-                 s.value.view({128, 8, width, batch}), s.positions, valid_columns, lanes, kScale,
+        ops::swa(ops::kQwen38DflashSwa, s.query.view({128, 32, width, batch}),
+                 s.key.view({128, 8, width, batch}), s.value.view({128, 8, width, batch}),
+                 s.positions, valid_columns, lanes, kScale,
                  state_.dflash_cache().layer_view(static_cast<std::uint32_t>(layer)),
                  {0, static_cast<std::uint32_t>(state_.lane_capacity())}, work_, attention,
                  stream_);

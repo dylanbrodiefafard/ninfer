@@ -15,9 +15,10 @@ inline constexpr std::int32_t kGroupedDynamicConvKernel              = 2;
 inline constexpr std::int32_t kGroupedDynamicConvMaxBatch            = 12;
 inline constexpr std::int32_t kGroupedDynamicConvMaxWidthWhenBatched = 16;
 
-// Registered hidden widths D: 5120 (Qwen3.8-27B DFlash2) and 2560 (Qwen3.8-Flash-Next DFlash2).
+// Registered hidden widths D: 5120 (Qwen3.8-27B DFlash2), 2560 (Qwen3.8-Flash-Next DFlash2) and
+// 2048 (Qwen4-35B-A3B DFlash2).
 [[nodiscard]] constexpr bool grouped_dynamic_conv_hidden_registered(std::int32_t hidden) noexcept {
-    return hidden == 5120 || hidden == 2560;
+    return hidden == 5120 || hidden == 2560 || hidden == 2048;
 }
 
 // G = D / 16 groups of one hidden width.
@@ -63,10 +64,11 @@ grouped_dynamic_conv_projection_rows(std::int32_t hidden) noexcept {
  *
  * Supported domain:
  *   Activations and base_kernel are BF16. kernel_projection is BF16_CTRL Contiguous [P,D] at
- *   either width, or a Linear-registered problem of the same logical shape: Q4G64_F16S /
- *   W8G32_F16S RowSplit or NVFP4 BlockScale at D=5120, NVFP4 BlockScale at D=2560. The
- *   quantized route uses Linear packed sequences to preserve the C=1 reduction, including the
- *   qualified NVFP4 aggregates (D=5120 conv-projection passes, the D=2560 A16 MMA).
+ *   every registered width, or a Linear-registered problem of the same logical shape: Q4G64_F16S /
+ *   W8G32_F16S RowSplit or NVFP4 BlockScale at D=5120, NVFP4 BlockScale at D=2560 and D=2048.
+ *   The quantized route uses Linear packed sequences to preserve the C=1 reduction, including
+ *   the qualified NVFP4 aggregates (D=5120 conv-projection passes, the D=2560 and D=2048 A16
+ *   MMA).
  *
  * Numeric:
  *   The oracle evaluates the complete formula in FP64 from the represented BF16 activations and

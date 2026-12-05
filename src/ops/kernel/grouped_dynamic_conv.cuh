@@ -1,7 +1,7 @@
 #pragma once
 
 // Implements: include/ninfer/ops/grouped_dynamic_conv.h
-// Match: D in {5120,2560}, G=D/16, group_size=16, kernel=2, contiguous BF16 activations.
+// Match: D in {5120,2560,2048}, G=D/16, group_size=16, kernel=2, contiguous BF16 activations.
 
 #include "ops/common/math.h"
 #include "ops/common/warp.cuh"

@@ -27,7 +27,7 @@ void grouped_dynamic_conv_bf16_gemv_launch(const Tensor& x, const Weight& weight
 
 namespace {
 
-// The wrapper admits D in {5120,2560}; each width compiles its own channel geometry.
+// The wrapper admits D in {5120,2560,2048}; each width compiles its own channel geometry.
 template <bool kPrepare>
 void launch_conv(const Tensor& hidden, const Tensor& base_kernel, const Tensor& dynamic_src,
                  Tensor& out, __nv_bfloat16* finish_dynamic, cudaStream_t stream) {
@@ -51,6 +51,9 @@ void launch_conv(const Tensor& hidden, const Tensor& base_kernel, const Tensor& 
         break;
     case 2560:
         run.template operator()<2560>();
+        break;
+    case 2048:
+        run.template operator()<2048>();
         break;
     default:
         throw std::invalid_argument("grouped_dynamic_conv: unregistered hidden width");
@@ -96,7 +99,8 @@ void launch_finish_residual_rmsnorm(const Tensor& hidden, const Tensor& base_ker
 void grouped_dynamic_conv_finish_residual_rmsnorm_launch(
     const Tensor& hidden, const Tensor& base_kernel, const Tensor& finish_dynamic, Tensor& residual,
     const Tensor& weight, float epsilon, Tensor& out, cudaStream_t stream) {
-    // Both widths keep five BF16 pairs per thread.
+    // D=5120 and D=2560 keep five BF16 pairs per thread; D=2048 keeps the 256-thread CTA of
+    // D=2560 at four pairs per thread.
     switch (hidden.ne[0]) {
     case 5120:
         launch_finish_residual_rmsnorm<5120, 512>(hidden, base_kernel, finish_dynamic, residual,
@@ -104,6 +108,10 @@ void grouped_dynamic_conv_finish_residual_rmsnorm_launch(
         return;
     case 2560:
         launch_finish_residual_rmsnorm<2560, 256>(hidden, base_kernel, finish_dynamic, residual,
+                                                  weight, epsilon, out, stream);
+        return;
+    case 2048:
+        launch_finish_residual_rmsnorm<2048, 256>(hidden, base_kernel, finish_dynamic, residual,
                                                   weight, epsilon, out, stream);
         return;
     default:

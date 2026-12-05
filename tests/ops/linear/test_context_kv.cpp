@@ -23,19 +23,20 @@ constexpr test::ReductionCriterion kA16Criterion{1.0 / 256, 1.0 / 256, 2.0 / 256
 
 int check_admission(DeviceContext& device, const Weight& weight) {
     const std::int32_t hidden = weight.k;
+    const std::int32_t rows   = oracle::kv_rows(hidden);
     DeviceBuffer input(static_cast<std::size_t>(hidden) * 3 * 2);
-    DeviceBuffer key_storage(1024 * 3 * 2);
-    DeviceBuffer value_storage(1024 * 3 * 2);
+    DeviceBuffer key_storage(static_cast<std::size_t>(rows) * 3 * 2);
+    DeviceBuffer value_storage(static_cast<std::size_t>(rows) * 3 * 2);
     Tensor x(input.p, DType::BF16, {hidden, 3});
-    Tensor key(key_storage.p, DType::BF16, {1024, 3});
-    Tensor value(value_storage.p, DType::BF16, {1024, 3});
+    Tensor key(key_storage.p, DType::BF16, {rows, 3});
+    Tensor value(value_storage.p, DType::BF16, {rows, 3});
     int failures = test::expect_invalid_argument(
         [&] { ops::linear_kv_projection(x, weight, key, key, device.stream, 3); },
         "context KV accepted overlapping K/V outputs");
     Weight forged          = weight;
-    forged.n               = 2048;
-    forged.shape[0]        = 2048;
-    forged.padded_shape[0] = 2048;
+    forged.n               = oracle::selected_rows(hidden);
+    forged.shape[0]        = forged.n;
+    forged.padded_shape[0] = forged.n;
     failures += test::expect_invalid_argument(
         [&] { ops::linear_kv_projection(x, forged, key, value, device.stream, 3); },
         "context KV accepted a fabricated subset Weight");
@@ -53,8 +54,10 @@ int check_admission(DeviceContext& device, const Weight& weight) {
 int run_case(DeviceContext& device, const Weight& weight, const std::vector<double>& logical,
              std::int32_t width, std::int32_t batch) {
     const std::int32_t hidden = weight.k;
+    const std::int32_t rows   = oracle::kv_rows(hidden);
+    const auto row_count      = static_cast<std::size_t>(rows);
     const auto tokens         = width * batch;
-    const auto words          = static_cast<std::size_t>(1024) * tokens;
+    const auto words          = row_count * tokens;
     const char* format        = weight.qtype == QType::NVFP4        ? "NVFP4"
                                 : weight.qtype == QType::W8G32_F16S ? "W8"
                                                                     : "Q4";
@@ -67,8 +70,8 @@ int run_case(DeviceContext& device, const Weight& weight, const std::vector<doub
     test::GuardedDeviceBuffer key_storage(words * 2);
     test::GuardedDeviceBuffer value_storage(words * 2);
     Tensor x(input.p, DType::BF16, {hidden, tokens});
-    Tensor key(key_storage.data(), DType::BF16, {1024, tokens});
-    Tensor value(value_storage.data(), DType::BF16, {1024, tokens});
+    Tensor key(key_storage.data(), DType::BF16, {rows, tokens});
+    Tensor value(value_storage.data(), DType::BF16, {rows, tokens});
     const auto launch = [&] {
         ops::linear_kv_projection(x, weight, key, value, device.stream, width);
     };
@@ -120,10 +123,10 @@ int run_case(DeviceContext& device, const Weight& weight, const std::vector<doub
         failures += value_storage.verify_guards(label + " value");
         const auto key_bits   = test::from_device<std::uint16_t>(key.data, words);
         const auto value_bits = test::from_device<std::uint16_t>(value.data, words);
-        std::vector<double> actual_key(columns.size() * 1024);
-        std::vector<double> actual_value(columns.size() * 1024);
-        std::vector<double> reference_key(columns.size() * 1024);
-        std::vector<double> reference_value(columns.size() * 1024);
+        std::vector<double> actual_key(columns.size() * row_count);
+        std::vector<double> actual_value(columns.size() * row_count);
+        std::vector<double> reference_key(columns.size() * row_count);
+        std::vector<double> reference_value(columns.size() * row_count);
         for (std::size_t index = 0; index < words; ++index) {
             if (!std::isfinite(test::bf16_to_f32(key_bits[index])) ||
                 !std::isfinite(test::bf16_to_f32(value_bits[index]))) {
@@ -132,15 +135,15 @@ int run_case(DeviceContext& device, const Weight& weight, const std::vector<doub
         }
         for (std::size_t selected = 0; selected < columns.size(); ++selected) {
             const auto column = static_cast<std::size_t>(columns[selected]);
-            for (std::size_t row = 0; row < 1024; ++row) {
-                actual_key[selected * 1024 + row] =
-                    test::bf16_to_f32(key_bits[column * 1024 + row]);
-                actual_value[selected * 1024 + row] =
-                    test::bf16_to_f32(value_bits[column * 1024 + row]);
-                reference_key[selected * 1024 + row] =
-                    reference[selected * oracle::kSelectedRows + row];
-                reference_value[selected * 1024 + row] =
-                    reference[selected * oracle::kSelectedRows + row + 1024];
+            for (std::size_t row = 0; row < row_count; ++row) {
+                actual_key[selected * row_count + row] =
+                    test::bf16_to_f32(key_bits[column * row_count + row]);
+                actual_value[selected * row_count + row] =
+                    test::bf16_to_f32(value_bits[column * row_count + row]);
+                reference_key[selected * row_count + row] =
+                    reference[selected * 2 * row_count + row];
+                reference_value[selected * row_count + row] =
+                    reference[selected * 2 * row_count + row + row_count];
             }
         }
         failures +=
@@ -215,7 +218,7 @@ int main(int argc, char** argv) {
         if (!test::sanitizer_scope(argc, argv)) {
             for (const auto qtype : {QType::W8G32_F16S, QType::Q4G64_F16S}) {
                 auto row_split = test::quantized_weight::make_patterned_weight(
-                    qtype, oracle::kParentRows, 5120, kSeed + 2,
+                    qtype, oracle::parent_rows(5120), 5120, kSeed + 2,
                     {test::quantized_weight::RowSplitScalePattern::Small,
                      test::quantized_weight::RowSplitCodePattern::Hashed});
                 const auto row_split_logical = oracle::decode_selected_row_split(row_split);
@@ -256,6 +259,28 @@ int main(int argc, char** argv) {
             if (test::from_device<std::uint8_t>(narrow_payload, narrow_packed.payload.size()) !=
                 narrow_packed.payload) {
                 throw std::runtime_error("context KV: H=2560 persistent weight modified");
+            }
+        }
+        {
+            // Qwen4 drafter [2560,2048] (K|V rows [2048,2560)): the same routes and widths.
+            auto qwen4_packed        = oracle::make_weight(2048, kSeed + 4, 48.0F);
+            const auto qwen4_logical = oracle::decode_selected(qwen4_packed);
+            oracle::verify_exact_codec(2048, qwen4_logical, kSeed + 4, 48.0F);
+            auto qwen4_payload      = test::to_device(qwen4_packed.payload);
+            const auto qwen4_weight = qwen4_packed.device_weight(qwen4_payload.p);
+            failures += check_admission(device, qwen4_weight);
+            const bool sanitizer = test::sanitizer_scope(argc, argv);
+            const auto shapes =
+                sanitizer ? std::vector<std::array<int, 2>>{{1, 1}, {3, 12}, {8, 6}, {100, 1}}
+                          : std::vector<std::array<int, 2>>{{1, 1},  {1, 12},  {2, 1},   {2, 12},
+                                                            {3, 12}, {4, 12},  {8, 1},   {8, 6},
+                                                            {16, 3}, {100, 1}, {1000, 1}};
+            for (const auto& shape : shapes) {
+                failures += run_case(device, qwen4_weight, qwen4_logical, shape[0], shape[1]);
+            }
+            if (test::from_device<std::uint8_t>(qwen4_payload, qwen4_packed.payload.size()) !=
+                qwen4_packed.payload) {
+                throw std::runtime_error("context KV: H=2048 persistent weight modified");
             }
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " A16 context KV projection\n";

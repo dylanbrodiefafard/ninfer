@@ -150,17 +150,33 @@ using Nvfp4FlashNextDflashGateUpGeometry   = Nvfp4GemvGeometry<15360, 2560>;
 using Nvfp4FlashNextDflashDownGeometry     = Nvfp4GemvGeometry<2560, 7680>;
 using Nvfp4FlashNextDflashConvProjGeometry = Nvfp4GemvGeometry<640, 2560>;
 using Nvfp4FlashNextDflashSelectorGeometry = Nvfp4GemvGeometry<256, 2560>;
+// Qwen4-35B-A3B DFlash2 drafter (hidden 2048, 16 query and 2 KV heads of width 128, intermediate
+// 6144, five target feature layers): the same seven projections at its shapes.
+using Nvfp4Qwen4DflashFeatureGeometry  = Nvfp4GemvGeometry<2048, 10240>;
+using Nvfp4Qwen4DflashQkvGeometry      = Nvfp4GemvGeometry<2560, 2048>;
+using Nvfp4Qwen4DflashAttnOutGeometry  = Nvfp4GemvGeometry<2048, 2048>;
+using Nvfp4Qwen4DflashGateUpGeometry   = Nvfp4GemvGeometry<12288, 2048>;
+using Nvfp4Qwen4DflashDownGeometry     = Nvfp4GemvGeometry<2048, 6144>;
+using Nvfp4Qwen4DflashConvProjGeometry = Nvfp4GemvGeometry<512, 2048>;
+using Nvfp4Qwen4DflashSelectorGeometry = Nvfp4GemvGeometry<256, 2048>;
 
 inline constexpr std::int32_t kNvfp4A16KSplitLastTokens = 16;
 
 // These narrow projections use one eight-warp K reduction through sixteen columns. Packed
-// sequences stay within this token band so their reduction matches independent C=1 calls.
+// sequences stay within this token band so their reduction matches independent C=1 calls. They
+// are the Flash-Next drafter's feature, attention-output, down, QKV and conv projections and the
+// Qwen4 drafter's projections of the same roles; both drafters' wide MLP gate/up keeps the
+// streaming MMA.
 [[nodiscard]] constexpr bool nvfp4_a16_k_split_problem(std::int32_t output_rows,
                                                        std::int32_t input_rows) {
     return (output_rows == 2560 &&
             (input_rows == 12800 || input_rows == 4096 || input_rows == 7680)) ||
            (output_rows == 6144 && input_rows == 2560) ||
-           (output_rows == 640 && input_rows == 2560);
+           (output_rows == 640 && input_rows == 2560) ||
+           (output_rows == 2048 &&
+            (input_rows == 10240 || input_rows == 2048 || input_rows == 6144)) ||
+           (output_rows == 2560 && input_rows == 2048) ||
+           (output_rows == 512 && input_rows == 2048);
 }
 
 using Nvfp4Activation5120Geometry  = Nvfp4ActivationGeometry<5120>;
@@ -188,6 +204,13 @@ enum class Nvfp4Problem : std::uint8_t {
     FlashNextDflashDown,
     FlashNextDflashConvProj,
     FlashNextDflashSelector,
+    Qwen4DflashFeature,
+    Qwen4DflashQkv,
+    Qwen4DflashAttnOut,
+    Qwen4DflashGateUp,
+    Qwen4DflashDown,
+    Qwen4DflashConvProj,
+    Qwen4DflashSelector,
 };
 
 inline constexpr bool is_nvfp4_linear_problem(std::int32_t output_rows, std::int32_t input_rows) {
@@ -228,7 +251,21 @@ inline constexpr bool is_nvfp4_linear_problem(std::int32_t output_rows, std::int
            (output_rows == Nvfp4FlashNextDflashConvProjGeometry::kOutputRows &&
             input_rows == Nvfp4FlashNextDflashConvProjGeometry::kInputRows) ||
            (output_rows == Nvfp4FlashNextDflashSelectorGeometry::kOutputRows &&
-            input_rows == Nvfp4FlashNextDflashSelectorGeometry::kInputRows);
+            input_rows == Nvfp4FlashNextDflashSelectorGeometry::kInputRows) ||
+           (output_rows == Nvfp4Qwen4DflashFeatureGeometry::kOutputRows &&
+            input_rows == Nvfp4Qwen4DflashFeatureGeometry::kInputRows) ||
+           (output_rows == Nvfp4Qwen4DflashQkvGeometry::kOutputRows &&
+            input_rows == Nvfp4Qwen4DflashQkvGeometry::kInputRows) ||
+           (output_rows == Nvfp4Qwen4DflashAttnOutGeometry::kOutputRows &&
+            input_rows == Nvfp4Qwen4DflashAttnOutGeometry::kInputRows) ||
+           (output_rows == Nvfp4Qwen4DflashGateUpGeometry::kOutputRows &&
+            input_rows == Nvfp4Qwen4DflashGateUpGeometry::kInputRows) ||
+           (output_rows == Nvfp4Qwen4DflashDownGeometry::kOutputRows &&
+            input_rows == Nvfp4Qwen4DflashDownGeometry::kInputRows) ||
+           (output_rows == Nvfp4Qwen4DflashConvProjGeometry::kOutputRows &&
+            input_rows == Nvfp4Qwen4DflashConvProjGeometry::kInputRows) ||
+           (output_rows == Nvfp4Qwen4DflashSelectorGeometry::kOutputRows &&
+            input_rows == Nvfp4Qwen4DflashSelectorGeometry::kInputRows);
 }
 
 inline Nvfp4Problem resolve_nvfp4_problem(std::int32_t output_rows, std::int32_t input_rows) {
@@ -308,6 +345,34 @@ inline Nvfp4Problem resolve_nvfp4_problem(std::int32_t output_rows, std::int32_t
         input_rows == Nvfp4FlashNextDflashSelectorGeometry::kInputRows) {
         return Nvfp4Problem::FlashNextDflashSelector;
     }
+    if (output_rows == Nvfp4Qwen4DflashFeatureGeometry::kOutputRows &&
+        input_rows == Nvfp4Qwen4DflashFeatureGeometry::kInputRows) {
+        return Nvfp4Problem::Qwen4DflashFeature;
+    }
+    if (output_rows == Nvfp4Qwen4DflashQkvGeometry::kOutputRows &&
+        input_rows == Nvfp4Qwen4DflashQkvGeometry::kInputRows) {
+        return Nvfp4Problem::Qwen4DflashQkv;
+    }
+    if (output_rows == Nvfp4Qwen4DflashAttnOutGeometry::kOutputRows &&
+        input_rows == Nvfp4Qwen4DflashAttnOutGeometry::kInputRows) {
+        return Nvfp4Problem::Qwen4DflashAttnOut;
+    }
+    if (output_rows == Nvfp4Qwen4DflashGateUpGeometry::kOutputRows &&
+        input_rows == Nvfp4Qwen4DflashGateUpGeometry::kInputRows) {
+        return Nvfp4Problem::Qwen4DflashGateUp;
+    }
+    if (output_rows == Nvfp4Qwen4DflashDownGeometry::kOutputRows &&
+        input_rows == Nvfp4Qwen4DflashDownGeometry::kInputRows) {
+        return Nvfp4Problem::Qwen4DflashDown;
+    }
+    if (output_rows == Nvfp4Qwen4DflashConvProjGeometry::kOutputRows &&
+        input_rows == Nvfp4Qwen4DflashConvProjGeometry::kInputRows) {
+        return Nvfp4Problem::Qwen4DflashConvProj;
+    }
+    if (output_rows == Nvfp4Qwen4DflashSelectorGeometry::kOutputRows &&
+        input_rows == Nvfp4Qwen4DflashSelectorGeometry::kInputRows) {
+        return Nvfp4Problem::Qwen4DflashSelector;
+    }
     throw std::invalid_argument("unsupported NVFP4 problem");
 }
 
@@ -386,9 +451,16 @@ enum class Nvfp4W4a4Route : std::uint8_t {
     case Nvfp4Problem::FlashNextDflashDown:
     case Nvfp4Problem::FlashNextDflashConvProj:
     case Nvfp4Problem::FlashNextDflashSelector:
+    case Nvfp4Problem::Qwen4DflashFeature:
+    case Nvfp4Problem::Qwen4DflashQkv:
+    case Nvfp4Problem::Qwen4DflashAttnOut:
+    case Nvfp4Problem::Qwen4DflashGateUp:
+    case Nvfp4Problem::Qwen4DflashDown:
+    case Nvfp4Problem::Qwen4DflashConvProj:
+    case Nvfp4Problem::Qwen4DflashSelector:
         break;
     }
-    throw std::invalid_argument("nvfp4 W4A4: DFlash2 and Flash-Next problems are A16-only");
+    throw std::invalid_argument("nvfp4 W4A4: DFlash2, Flash-Next and Qwen4 problems are A16-only");
 }
 
 // Every W4A4 table routes all widths above this one to the TMA kernel.
@@ -543,6 +615,7 @@ inline constexpr std::int32_t kNvfp4DflashConvProjPassTokens = kNvfp4LastSmallT;
         return nvfp4_dflash_conv_proj_pass_tokens(tokens);
     case Nvfp4Problem::DflashSelector:
     case Nvfp4Problem::FlashNextDflashSelector:
+    case Nvfp4Problem::Qwen4DflashSelector:
         return tokens <= kDflash2MaxDraftTokens;
     case Nvfp4Problem::MtpFc:
         return true;
@@ -560,6 +633,12 @@ inline constexpr std::int32_t kNvfp4DflashConvProjPassTokens = kNvfp4LastSmallT;
     case Nvfp4Problem::FlashNextDflashGateUp:
     case Nvfp4Problem::FlashNextDflashDown:
     case Nvfp4Problem::FlashNextDflashConvProj:
+    case Nvfp4Problem::Qwen4DflashFeature:
+    case Nvfp4Problem::Qwen4DflashQkv:
+    case Nvfp4Problem::Qwen4DflashAttnOut:
+    case Nvfp4Problem::Qwen4DflashGateUp:
+    case Nvfp4Problem::Qwen4DflashDown:
+    case Nvfp4Problem::Qwen4DflashConvProj:
         return false;
     }
     return false;
@@ -591,6 +670,13 @@ inline constexpr std::int32_t kNvfp4DflashConvProjPassTokens = kNvfp4LastSmallT;
     case Nvfp4Problem::FlashNextDflashDown:
     case Nvfp4Problem::FlashNextDflashConvProj:
     case Nvfp4Problem::FlashNextDflashSelector:
+    case Nvfp4Problem::Qwen4DflashFeature:
+    case Nvfp4Problem::Qwen4DflashQkv:
+    case Nvfp4Problem::Qwen4DflashAttnOut:
+    case Nvfp4Problem::Qwen4DflashGateUp:
+    case Nvfp4Problem::Qwen4DflashDown:
+    case Nvfp4Problem::Qwen4DflashConvProj:
+    case Nvfp4Problem::Qwen4DflashSelector:
         return false;
     }
     return false;

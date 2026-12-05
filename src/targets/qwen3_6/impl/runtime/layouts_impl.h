@@ -630,7 +630,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     auto attention = layout.scope();
                     (void)workspace_recipe::dflash_attention<DFlashConfig>(layout, tokens,
                                                                            normalized);
-                    scratch(layout, ops::swa_workspace_capacity_bytes({0, plan.capacity}, width,
+                    scratch(layout, ops::swa_workspace_capacity_bytes(ops::kQwen38DflashSwa,
+                                                                      {0, plan.capacity}, width,
                                                                       width, batch));
                     scratch(layout,
                             linear_scratch(DFlashConfig::query_size + 2 * DFlashConfig::kv_size,
@@ -702,7 +703,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         auto attention = layout.scope();
                         (void)workspace_recipe::dflash_attention<DFlashConfig>(layout, tokens,
                                                                                normalized);
-                        scratch(layout, ops::swa_workspace_capacity_bytes({0, plan.capacity}, width,
+                        scratch(layout, ops::swa_workspace_capacity_bytes(ops::kQwen38DflashSwa,
+                                                                          {0, plan.capacity}, width,
                                                                           width, batch));
                         scratch(layout,
                                 linear_scratch(DFlashConfig::query_size + 2 * DFlashConfig::kv_size,

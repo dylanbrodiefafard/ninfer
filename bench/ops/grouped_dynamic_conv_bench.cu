@@ -90,8 +90,9 @@ int main(int argc, char** argv) {
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--help") {
-                std::printf("usage: %s [--hidden 5120|2560] [--batch B] [--width T] [--repeat N]\n",
-                            argv[0]);
+                std::printf(
+                    "usage: %s [--hidden 5120|2560|2048] [--batch B] [--width T] [--repeat N]\n",
+                    argv[0]);
                 return 0;
             }
             if (index + 1 == argc) { throw std::invalid_argument("missing option value"); }
@@ -111,7 +112,7 @@ int main(int argc, char** argv) {
         if (!ops::grouped_dynamic_conv_hidden_registered(hidden) || batch < 1 || batch > 12 ||
             width < 1 || width > 16 || repeat < 1 || repeat > 100000) {
             throw std::invalid_argument(
-                "requires D in {5120,2560}, B=1..12, T=1..16, repeat=1..100000");
+                "requires D in {5120,2560,2048}, B=1..12, T=1..16, repeat=1..100000");
         }
         run(hidden, batch, width, repeat);
         return 0;

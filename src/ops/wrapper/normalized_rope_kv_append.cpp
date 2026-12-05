@@ -61,22 +61,26 @@ void normalized_rope_kv_append(const Tensor& k, const Tensor& v, const Tensor& g
         throw std::invalid_argument(
             "normalized_rope_kv_append: invalid extent, scalar, or envelope");
     }
-    if (cache.head_dim != 128 || cache.num_kv_heads != 8 || cache.capacity != 2048 ||
+    const std::int32_t heads = k.ne[1];
+    if (heads != 8 && heads != 2) {
+        throw std::invalid_argument("normalized_rope_kv_append: K/V heads must be 8 or 2");
+    }
+    if (cache.head_dim != 128 || cache.num_kv_heads != heads || cache.capacity != 2048 ||
         cache.padded_capacity < cache.capacity ||
         cache.padded_capacity >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         cache.lane_capacity < batch || cache.lane_capacity > 12) {
         throw std::invalid_argument("normalized_rope_kv_append: invalid cyclic cache geometry");
     }
-    require_tensor(k, DType::BF16, {128, 8, width, batch}, "k");
-    require_tensor(v, DType::BF16, {128, 8, width, batch}, "v");
+    require_tensor(k, DType::BF16, {128, heads, width, batch}, "k");
+    require_tensor(v, DType::BF16, {128, heads, width, batch}, "v");
     require_tensor(gamma, DType::BF16, {128, 1, 1, 1}, "gamma");
     require_tensor(positions, DType::I32, {width, batch, 1, 1}, "positions");
     require_tensor(counts, DType::I32, {batch, 1, 1, 1}, "counts");
     require_tensor(lanes, DType::I32, {batch, 1, 1, 1}, "lanes");
     const auto padded = static_cast<std::int32_t>(cache.padded_capacity);
-    require_tensor(cache.k, DType::BF16, {128, padded, 8, cache.lane_capacity}, "cache k");
-    require_tensor(cache.v, DType::BF16, {128, padded, 8, cache.lane_capacity}, "cache v");
+    require_tensor(cache.k, DType::BF16, {128, padded, heads, cache.lane_capacity}, "cache k");
+    require_tensor(cache.v, DType::BF16, {128, padded, heads, cache.lane_capacity}, "cache v");
     require_disjoint({&k, &v, &gamma, &positions, &counts, &lanes, &cache.k, &cache.v});
     detail::normalized_rope_kv_append_launch(k, v, gamma, positions, counts, lanes, epsilon, theta,
                                              envelope, cache, stream);

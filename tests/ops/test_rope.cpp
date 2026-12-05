@@ -436,6 +436,13 @@ int main() {
 
     // The DFlash2 proposal consumes 2..16 tokens over its 32 query and 8 KV heads.
     failures += run_pair_case({"dflash2 proposal", 128, 128, 1, 16, kTextTheta}, 32, 8, 262'128);
+    // The Qwen4 DFlash2 proposal runs 16 query and 2 KV heads over each fixed route tier: one
+    // decode column, a packed verify block, and a width past the T=16 and T=400 boundaries.
+    failures += run_pair_case({"qwen4 dflash2 decode", 128, 128, 1, 1, kTextTheta}, 16, 2, 7);
+    failures +=
+        run_pair_case({"qwen4 dflash2 proposal", 128, 128, 1, 16, kTextTheta}, 16, 2, 1'048'000);
+    failures += run_pair_case({"qwen4 dflash2 packed", 128, 128, 1, 96, kTextTheta}, 16, 2, 4093);
+    failures += run_pair_case({"qwen4 dflash2 wide", 128, 128, 1, 401, kTextTheta}, 16, 2, 0);
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " rope correctness\n";
     return failures == 0 ? 0 : 1;

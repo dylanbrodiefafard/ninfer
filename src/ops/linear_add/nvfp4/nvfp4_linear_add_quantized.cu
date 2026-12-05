@@ -141,6 +141,13 @@ void nvfp4_linear_add_w4a4_project(const Weight& weight, std::int32_t tokens,
     case Nvfp4Problem::FlashNextDflashDown:
     case Nvfp4Problem::FlashNextDflashConvProj:
     case Nvfp4Problem::FlashNextDflashSelector:
+    case Nvfp4Problem::Qwen4DflashFeature:
+    case Nvfp4Problem::Qwen4DflashQkv:
+    case Nvfp4Problem::Qwen4DflashAttnOut:
+    case Nvfp4Problem::Qwen4DflashGateUp:
+    case Nvfp4Problem::Qwen4DflashDown:
+    case Nvfp4Problem::Qwen4DflashConvProj:
+    case Nvfp4Problem::Qwen4DflashSelector:
         break;
     }
     throw std::invalid_argument("nvfp4 linear_add: unsupported problem");

@@ -356,8 +356,8 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_6::DFlashDecodeState& f
                             {Config::head_dim, Config::query_heads, width, batch_size});
                         if (batch_size == 1) {
                             ops::swa(
-                                query_batch, key_batch, value_batch, positions, valid_columns,
-                                lanes, Config::attention_scale,
+                                ops::kQwen38DflashSwa, query_batch, key_batch, value_batch,
+                                positions, valid_columns, lanes, Config::attention_scale,
                                 dflash_state(state).local_layer(static_cast<std::uint32_t>(layer)),
                                 envelopes.local, state.execution.work, attention_batch,
                                 state.execution.device.stream);
@@ -382,8 +382,8 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_6::DFlashDecodeState& f
                                 Tensor valid_row     = valid_columns.slice(0, row, 1);
                                 Tensor lane_row      = lanes.slice(0, row, 1);
                                 Tensor attention_row = attention_batch.slice(3, row, 1);
-                                ops::swa(query_row, key_row, value_row, position_row, valid_row,
-                                         lane_row, Config::attention_scale,
+                                ops::swa(ops::kQwen38DflashSwa, query_row, key_row, value_row,
+                                         position_row, valid_row, lane_row, Config::attention_scale,
                                          dflash_state(state).local_layer(
                                              static_cast<std::uint32_t>(layer)),
                                          row_envelope, state.execution.work, attention_row,

@@ -12,12 +12,14 @@
 
 namespace ninfer::test::normalized_append {
 
-inline constexpr int kHeadDim   = 128;
-inline constexpr int kHeads     = 8;
-inline constexpr int kCapacity  = 2048;
-inline constexpr int kLanes     = 12;
-inline constexpr float kEpsilon = 1.0e-6F;
-inline constexpr float kTheta   = 1.0e7F;
+inline constexpr int kHeadDim = 128;
+// Registered KV head counts: the Qwen3.8 DFlash2 drafters and the Qwen4-35B-A3B DFlash2 drafter.
+inline constexpr int kQwen38Heads = 8;
+inline constexpr int kQwen4Heads  = 2;
+inline constexpr int kCapacity    = 2048;
+inline constexpr int kLanes       = 12;
+inline constexpr float kEpsilon   = 1.0e-6F;
+inline constexpr float kTheta     = 1.0e7F;
 
 // The combined norm/rotation BF16 profile permits two unit-roundoff allowances, 2*2^-8,
 // plus margin for FP32 norm and trigonometric arithmetic. Pair scaling remains meaningful at
@@ -28,12 +30,12 @@ inline constexpr double kSubnormalAtol    = 1.0e-40;
 
 enum class InputProfile { Varied, Tiny, Cancellation };
 
-inline std::size_t input_index(int batch, int token, int head, int dim, int tokens) {
-    return ((static_cast<std::size_t>(batch) * tokens + token) * kHeads + head) * kHeadDim + dim;
+inline std::size_t input_index(int heads, int batch, int token, int head, int dim, int tokens) {
+    return ((static_cast<std::size_t>(batch) * tokens + token) * heads + head) * kHeadDim + dim;
 }
 
-inline std::size_t cache_index(int lane, int position, int head, int dim) {
-    return ((static_cast<std::size_t>(lane) * kHeads + head) * kCapacity +
+inline std::size_t cache_index(int heads, int lane, int position, int head, int dim) {
+    return ((static_cast<std::size_t>(lane) * heads + head) * kCapacity +
             static_cast<std::size_t>(position % kCapacity)) *
                kHeadDim +
            dim;
@@ -47,21 +49,21 @@ struct Oracle {
 // Complete formula from represented inputs: no production coefficient table, range reduction,
 // reduction tree, output quantization, or intermediate BF16 materialization enters this oracle.
 inline Oracle oracle(const std::vector<std::uint16_t>& raw, const std::vector<std::uint16_t>& gamma,
-                     const std::vector<std::int32_t>& positions, int tokens, int batch,
+                     const std::vector<std::int32_t>& positions, int heads, int tokens, int batch,
                      float epsilon, float theta) {
     Oracle result{std::vector<double>(raw.size()), std::vector<double>(raw.size())};
     for (int b = 0; b < batch; ++b) {
         for (int t = 0; t < tokens; ++t) {
-            for (int h = 0; h < kHeads; ++h) {
+            for (int h = 0; h < heads; ++h) {
                 double square_sum = 0.0;
                 for (int d = 0; d < kHeadDim; ++d) {
-                    const double x = bf16_to_f32(raw[input_index(b, t, h, d, tokens)]);
+                    const double x = bf16_to_f32(raw[input_index(heads, b, t, h, d, tokens)]);
                     square_sum += x * x;
                 }
                 const double inv = 1.0 / std::sqrt(square_sum / kHeadDim + epsilon);
                 for (int j = 0; j < kHeadDim / 2; ++j) {
-                    const std::size_t lo = input_index(b, t, h, j, tokens);
-                    const std::size_t hi = input_index(b, t, h, j + kHeadDim / 2, tokens);
+                    const std::size_t lo = input_index(heads, b, t, h, j, tokens);
+                    const std::size_t hi = input_index(heads, b, t, h, j + kHeadDim / 2, tokens);
                     const double x       = bf16_to_f32(raw[lo]) * inv * bf16_to_f32(gamma[j]);
                     const double y =
                         bf16_to_f32(raw[hi]) * inv * bf16_to_f32(gamma[j + kHeadDim / 2]);
@@ -83,12 +85,12 @@ inline Oracle oracle(const std::vector<std::uint16_t>& raw, const std::vector<st
 class Fixture {
 public:
     Fixture(int tokens, int batch, int first_position, InputProfile profile = InputProfile::Varied,
-            float epsilon = kEpsilon, float theta = kTheta)
-        : tokens_(tokens), batch_(batch), epsilon_(epsilon), theta_(theta),
-          raw_(static_cast<std::size_t>(tokens) * batch * kHeads * kHeadDim), values_(raw_.size()),
+            float epsilon = kEpsilon, float theta = kTheta, int heads = kQwen38Heads)
+        : heads_(heads), tokens_(tokens), batch_(batch), epsilon_(epsilon), theta_(theta),
+          raw_(static_cast<std::size_t>(tokens) * batch * heads * kHeadDim), values_(raw_.size()),
           gamma_(kHeadDim), positions_(static_cast<std::size_t>(tokens) * batch), counts_(batch),
           lanes_(batch),
-          initial_k_(static_cast<std::size_t>(kHeadDim) * kCapacity * kHeads * kLanes, 0x7fc1),
+          initial_k_(static_cast<std::size_t>(kHeadDim) * kCapacity * heads * kLanes, 0x7fc1),
           initial_v_(initial_k_.size(), 0x7fc2), d_raw_(raw_.size() * 2),
           d_values_(values_.size() * 2), d_gamma_(gamma_.size() * 2),
           d_positions_(positions_.size() * 4), d_counts_(counts_.size() * 4),
@@ -108,9 +110,9 @@ public:
         if (profile == InputProfile::Cancellation) {
             for (int b = 0; b < batch; ++b) {
                 for (int t = 0; t < tokens; ++t) {
-                    for (int h = 0; h < kHeads; ++h) {
-                        raw_[input_index(b, t, h, 0, tokens)]  = f32_to_bf16(1.0F);
-                        raw_[input_index(b, t, h, 64, tokens)] = f32_to_bf16(0.0859375F);
+                    for (int h = 0; h < heads; ++h) {
+                        raw_[input_index(heads, b, t, h, 0, tokens)]  = f32_to_bf16(1.0F);
+                        raw_[input_index(heads, b, t, h, 64, tokens)] = f32_to_bf16(0.0859375F);
                     }
                 }
             }
@@ -144,8 +146,8 @@ public:
     }
 
     void launch(cudaStream_t stream, bool exact_envelope = false) {
-        Tensor k(d_raw_.p, DType::BF16, {kHeadDim, kHeads, tokens_, batch_});
-        Tensor v(d_values_.p, DType::BF16, {kHeadDim, kHeads, tokens_, batch_});
+        Tensor k(d_raw_.p, DType::BF16, {kHeadDim, heads_, tokens_, batch_});
+        Tensor v(d_values_.p, DType::BF16, {kHeadDim, heads_, tokens_, batch_});
         Tensor gamma(d_gamma_.p, DType::BF16, {kHeadDim});
         Tensor positions(d_positions_.p, DType::I32, {tokens_, batch_});
         Tensor counts(d_counts_.p, DType::I32, {batch_});
@@ -157,20 +159,21 @@ public:
     }
 
     int verify(const std::string& label) const {
-        const Oracle expected = oracle(raw_, gamma_, positions_, tokens_, batch_, epsilon_, theta_);
-        const auto got_k      = from_device<std::uint16_t>(cache_k_.data(), initial_k_.size());
-        const auto got_v      = from_device<std::uint16_t>(cache_v_.data(), initial_v_.size());
-        auto expected_v       = initial_v_;
+        const Oracle expected =
+            oracle(raw_, gamma_, positions_, heads_, tokens_, batch_, epsilon_, theta_);
+        const auto got_k = from_device<std::uint16_t>(cache_k_.data(), initial_k_.size());
+        const auto got_v = from_device<std::uint16_t>(cache_v_.data(), initial_v_.size());
+        auto expected_v  = initial_v_;
         std::vector<bool> written(initial_k_.size(), false);
         int failures              = 0;
         double required_pair_rtol = 0.0;
         for (int b = 0; b < batch_; ++b) {
             for (int t = 0; t < counts_[static_cast<std::size_t>(b)]; ++t) {
-                for (int h = 0; h < kHeads; ++h) {
+                for (int h = 0; h < heads_; ++h) {
                     for (int d = 0; d < kHeadDim; ++d) {
-                        const std::size_t src = input_index(b, t, h, d, tokens_);
+                        const std::size_t src = input_index(heads_, b, t, h, d, tokens_);
                         const std::size_t dst = cache_index(
-                            lanes_[static_cast<std::size_t>(b)],
+                            heads_, lanes_[static_cast<std::size_t>(b)],
                             positions_[static_cast<std::size_t>(b) * tokens_ + t], h, d);
                         written[dst]       = true;
                         expected_v[dst]    = values_[src];
@@ -216,16 +219,17 @@ public:
     }
 
     [[nodiscard]] CyclicKVCacheLayerView cache() {
-        return {.k = Tensor(cache_k_.data(), DType::BF16, {kHeadDim, kCapacity, kHeads, kLanes}),
-                .v = Tensor(cache_v_.data(), DType::BF16, {kHeadDim, kCapacity, kHeads, kLanes}),
+        return {.k = Tensor(cache_k_.data(), DType::BF16, {kHeadDim, kCapacity, heads_, kLanes}),
+                .v = Tensor(cache_v_.data(), DType::BF16, {kHeadDim, kCapacity, heads_, kLanes}),
                 .capacity        = kCapacity,
                 .padded_capacity = kCapacity,
-                .num_kv_heads    = kHeads,
+                .num_kv_heads    = heads_,
                 .head_dim        = kHeadDim,
                 .lane_capacity   = kLanes};
     }
 
 private:
+    int heads_;
     int tokens_;
     int batch_;
     float epsilon_;

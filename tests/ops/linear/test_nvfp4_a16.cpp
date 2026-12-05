@@ -191,6 +191,30 @@ int run_nvfp4_a16() {
                 problem.seed, width, drafter_batches, ops::LinearPolicy::AllowA4);
         }
     }
+    // The Qwen4 drafter's projections of the same roles: feature [2048,10240], QKV [2560,2048],
+    // attention output [2048,2048], gate/up [12288,2048], down [2048,6144], conv [512,2048] and
+    // selector [256,2048], single and packed.
+    for (const TextProblem problem :
+         {TextProblem{2048, 10240, 781U}, TextProblem{2560, 2048, 783U},
+          TextProblem{2048, 2048, 785U}, TextProblem{12288, 2048, 787U},
+          TextProblem{2048, 6144, 789U}, TextProblem{512, 2048, 791U}}) {
+        failures +=
+            run_shape("NVFP4_A16 Qwen4 drafter", ActivationCompute::A16, make_nvfp4_a16_weight,
+                      {problem.n, problem.k, problem.seed, Comparison::Sampled, true,
+                       drafter_mma_invocations});
+    }
+    failures += run_shape("NVFP4_A16 Qwen4 drafter", ActivationCompute::A16, make_nvfp4_a16_weight,
+                          {256, 2048, 793U, Comparison::Sampled, true, selector_invocations});
+    for (const std::int32_t width : {1, 2, 4, 8}) {
+        for (const TextProblem problem :
+             {TextProblem{2560, 2048, 795U}, TextProblem{2048, 2048, 797U},
+              TextProblem{12288, 2048, 799U}, TextProblem{2048, 6144, 801U},
+              TextProblem{2048, 10240, 803U}, TextProblem{512, 2048, 805U}}) {
+            failures += run_packed_sequences_matches_panels(
+                "NVFP4_A16 Qwen4 drafter packed", make_nvfp4_a16_weight, problem.n, problem.k,
+                problem.seed, width, drafter_batches, ops::LinearPolicy::AllowA4);
+        }
+    }
     constexpr std::array<std::int32_t, 5> dflash_batches{2, 3, 4, 5, 6};
     // W=1 must remain GEMV panels; widths 2..6 share the same MMA reduction.
     for (const std::int32_t width : {1, 2, 3, 4, 5, 6}) {
@@ -224,6 +248,12 @@ int run_sanitizer() {
         failures +=
             run_shape("NVFP4_A16 Flash-Next sanitizer", ActivationCompute::A16,
                       make_nvfp4_a16_weight, {n, k, 751U, Comparison::Sampled, true, invocations});
+    }
+    for (const auto& [n, k] : {std::pair{2048, 10240}, std::pair{2560, 2048}, std::pair{2048, 2048},
+                               std::pair{2048, 6144}, std::pair{512, 2048}}) {
+        failures +=
+            run_shape("NVFP4_A16 Qwen4 sanitizer", ActivationCompute::A16, make_nvfp4_a16_weight,
+                      {n, k, 781U, Comparison::Sampled, true, invocations});
     }
     return failures;
 }

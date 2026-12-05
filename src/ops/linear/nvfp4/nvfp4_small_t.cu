@@ -87,6 +87,10 @@ void launch_nvfp4_small_t(const Tensor& x, const Weight& weight, Tensor& out, cu
         launch_admitted<Nvfp4FlashNextDflashSelectorGeometry,
                         Nvfp4Problem::FlashNextDflashSelector>(x, weight, out, stream);
         return;
+    case Nvfp4Problem::Qwen4DflashSelector:
+        launch_admitted<Nvfp4Qwen4DflashSelectorGeometry, Nvfp4Problem::Qwen4DflashSelector>(
+            x, weight, out, stream);
+        return;
     case Nvfp4Problem::AttnInput:
     case Nvfp4Problem::GdnInput:
     case Nvfp4Problem::MlpGateUp:
@@ -101,6 +105,12 @@ void launch_nvfp4_small_t(const Tensor& x, const Weight& weight, Tensor& out, cu
     case Nvfp4Problem::FlashNextDflashGateUp:
     case Nvfp4Problem::FlashNextDflashDown:
     case Nvfp4Problem::FlashNextDflashConvProj:
+    case Nvfp4Problem::Qwen4DflashFeature:
+    case Nvfp4Problem::Qwen4DflashQkv:
+    case Nvfp4Problem::Qwen4DflashAttnOut:
+    case Nvfp4Problem::Qwen4DflashGateUp:
+    case Nvfp4Problem::Qwen4DflashDown:
+    case Nvfp4Problem::Qwen4DflashConvProj:
         break;
     }
     throw std::invalid_argument("nvfp4 linear SmallT: the problem has no SmallT route");

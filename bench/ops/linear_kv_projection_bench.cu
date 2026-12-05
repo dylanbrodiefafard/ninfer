@@ -22,11 +22,19 @@
 namespace {
 using namespace ninfer;
 
-constexpr std::int32_t kHidden     = 5120;
-constexpr std::int32_t kParentRows = 6144;
-constexpr std::int32_t kKvRows     = 1024;
+// One registered fused QKV parent [rows,hidden] whose K|V rows are projected.
+struct Geometry {
+    const char* name;
+    std::int32_t hidden;
+    std::int32_t parent_rows;
+    std::int32_t kv_rows;
+};
+
+constexpr Geometry kQwen38{"qwen3.8", 5120, 6144, 1024};
+constexpr Geometry kQwen4{"qwen4", 2048, 2560, 256};
 
 struct Options {
+    Geometry geometry = kQwen38;
     std::vector<std::int32_t> widths{1, 2, 3, 4, 5, 6, 7, 8, 128, 512, 2048};
     std::int32_t batch = 1;
     int warmup         = 10;
@@ -44,7 +52,16 @@ Options parse_options(int argc, char** argv) {
             if (++index == argc) { throw std::invalid_argument("missing option value"); }
             return argv[index];
         };
-        if (argument == "--widths") {
+        if (argument == "--geometry") {
+            const auto name = next();
+            if (name == "qwen3.8") {
+                options.geometry = kQwen38;
+            } else if (name == "qwen4") {
+                options.geometry = kQwen4;
+            } else {
+                throw std::invalid_argument("geometry must be qwen3.8 or qwen4");
+            }
+        } else if (argument == "--widths") {
             options.widths.clear();
             std::string_view text = next();
             while (!text.empty()) {
@@ -76,9 +93,13 @@ Options parse_options(int argc, char** argv) {
         } else if (argument == "--cold") {
             options.cold = true;
         } else if (argument == "--help") {
-            std::printf("Usage: %s [--widths 1,2,3,4,5,6,7,8,128,512,2048] [--batch 1..12] "
-                        "[--mode graph|eager] [--cold] [--layers 1|5] [--warmup N] [--repeat N]\n",
-                        argv[0]);
+            std::printf(
+                "Usage: %s [--geometry qwen3.8|qwen4] [--widths 1,2,3,4,5,6,7,8,128,512,2048] "
+                "[--batch 1..12] [--mode graph|eager] [--cold] [--layers 1|5] "
+                "[--warmup N] [--repeat N]\n"
+                "qwen3.8: parent [6144,5120], K/V [1024,T]; qwen4: parent [2560,2048], "
+                "K/V [256,T]\n",
+                argv[0]);
             std::exit(0);
         } else {
             throw std::invalid_argument("unknown option: " + std::string(argument));
@@ -94,29 +115,32 @@ Options parse_options(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
-        const Options options = parse_options(argc, argv);
+        const Options options    = parse_options(argc, argv);
+        const Geometry& geometry = options.geometry;
         const auto max_tokens =
             *std::max_element(options.widths.begin(), options.widths.end()) * options.batch;
         DeviceContext device;
-        DeviceBuffer input = bench::make_bf16(static_cast<std::size_t>(kHidden) * max_tokens);
-        DeviceBuffer key_storage(static_cast<std::size_t>(kKvRows) * max_tokens * 2);
-        DeviceBuffer value_storage(static_cast<std::size_t>(kKvRows) * max_tokens * 2);
+        DeviceBuffer input =
+            bench::make_bf16(static_cast<std::size_t>(geometry.hidden) * max_tokens);
+        DeviceBuffer key_storage(static_cast<std::size_t>(geometry.kv_rows) * max_tokens * 2);
+        DeviceBuffer value_storage(static_cast<std::size_t>(geometry.kv_rows) * max_tokens * 2);
         DeviceBuffer flush(options.cold ? 256ULL << 20 : 0);
         std::vector<bench::PackedQuantizedWeight> parents;
         parents.reserve(static_cast<std::size_t>(options.layers));
         for (int layer = 0; layer < options.layers; ++layer) {
-            parents.push_back(bench::make_nvfp4_weight(kParentRows, kHidden));
+            parents.push_back(bench::make_nvfp4_weight(geometry.parent_rows, geometry.hidden));
         }
-        std::printf("# gpu=%s public=linear_kv_projection original_weight=[6144,5120] "
-                    "outputs=two_[1024,T] policy=a16 mode=%s cache=%s layers=%d\n",
-                    device.props.name, options.graph ? "graph" : "eager",
+        std::printf("# gpu=%s public=linear_kv_projection geometry=%s original_weight=[%d,%d] "
+                    "outputs=two_[%d,T] policy=a16 mode=%s cache=%s layers=%d\n",
+                    device.props.name, geometry.name, geometry.parent_rows, geometry.hidden,
+                    geometry.kv_rows, options.graph ? "graph" : "eager",
                     options.cold ? "cold" : "warm", options.layers);
         std::printf("width,batch,t,median_us,min_us,p95_us,nodes\n");
         for (const auto width : options.widths) {
             const auto tokens = width * options.batch;
-            Tensor x(input.p, DType::BF16, {kHidden, tokens});
-            Tensor key(key_storage.p, DType::BF16, {kKvRows, tokens});
-            Tensor value(value_storage.p, DType::BF16, {kKvRows, tokens});
+            Tensor x(input.p, DType::BF16, {geometry.hidden, tokens});
+            Tensor key(key_storage.p, DType::BF16, {geometry.kv_rows, tokens});
+            Tensor value(value_storage.p, DType::BF16, {geometry.kv_rows, tokens});
             const auto launch = [&](cudaStream_t stream) {
                 for (const auto& parent : parents) {
                     ops::linear_kv_projection(x, parent.weight, key, value, stream, width);
