@@ -82,8 +82,8 @@ inline constexpr std::int32_t kMixerOutputColumns = kGdnValueDim;
 static_assert(kMixerOutputColumns == kQsaQueryDim);
 
 // PLE projections of the decoded n-gram embedding: key [10240,2560] and value [2560,2560].
-inline constexpr std::int32_t kPleKeyRows   = ops::kPleChannels;
-inline constexpr std::int32_t kPleValueRows = ops::kPleHidden;
+inline constexpr std::int32_t kPleKeyRows   = ops::kFlashNextPle.channels();
+inline constexpr std::int32_t kPleValueRows = ops::kFlashNextPle.hidden;
 
 
 // Native DFlash2 drafts K in [0, kDflashMaxK] tokens per round, verified as one chain of K + 1
@@ -98,7 +98,7 @@ inline constexpr std::int32_t kDflashWidth    = kDflashMaxK + 1;
 inline constexpr std::array<std::int32_t, kDflashLayers> kDflashFeatureLayers{5, 15, 25, 35, 45};
 enum class DflashExecution : std::uint8_t { Disabled, Enabled };
 
-static_assert(ops::kPleHidden == kHidden && ops::kMoeHidden == kHidden);
+static_assert(ops::kFlashNextPle.hidden == kHidden && ops::kMoeHidden == kHidden);
 static_assert(kGdnProjectionRows == 16384 && kQsaProjectionRows == 13312);
 
 } // namespace ninfer::targets::qwen3_8_flash_next

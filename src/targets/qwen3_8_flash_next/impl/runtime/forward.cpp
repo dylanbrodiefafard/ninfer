@@ -156,7 +156,7 @@ struct PleScratch {
 template <class Allocator>
 PleScratch allocate_ple(Allocator& a, std::int32_t t) {
     return PleScratch{
-        .embedding = a.alloc(DType::BF16, {ops::kPleEmbedding, t}),
+        .embedding = a.alloc(DType::BF16, {ops::kFlashNextPle.embedding(), t}),
         .key       = a.alloc(DType::FP32, {kPleKeyRows, t}),
         .value     = a.alloc(DType::FP32, {kPleValueRows, t}),
     };
@@ -288,7 +288,7 @@ std::size_t plan_work_bytes(const ModelView& model, const ForwardOptions& option
     {
         auto scope = builder.scope();
         static_cast<void>(allocate_ple(builder, max_tokens));
-        reserve(builder, ops::ple_inject_workspace_bytes(max_tokens));
+        reserve(builder, ops::ple_inject_workspace_bytes(ops::kFlashNextPle, max_tokens));
     }
     {
         auto scope = builder.scope();
@@ -420,7 +420,8 @@ Forward::ChunkStorage Forward::allocate_chunk(Allocator& allocator, const Forwar
     const std::int32_t logit_width  = logit_columns(options);
     ChunkStorage storage{.input_blocks = allocate_inputs(allocator, options)};
     storage.ple_rows =
-        allocator.alloc(DType::U8, {ops::kPleInt8RowBytes, ops::kPleRowsPerToken, super_tokens});
+        allocator.alloc(DType::U8, {ops::kFlashNextPle.int8_row_bytes(),
+                                    ops::kFlashNextPle.rows_per_token, super_tokens});
     storage.residual =
         allocator.alloc(DType::BF16, {kHidden, ops::kHyperConnectionStreams, super_tokens});
     storage.block_input  = allocator.alloc(DType::BF16, {kHidden, max_tokens});
@@ -535,7 +536,7 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
       inputs_uploaded_(cudaEventDisableTiming | cudaEventBlockingSync),
       decode_rows_(static_cast<std::size_t>(kMaxLanes) *
                    static_cast<std::size_t>(std::max(1, options_.max_verify_width)) *
-                   ops::kPleRowsPerToken * ops::kPleInt8RowBytes),
+                   ops::kFlashNextPle.rows_per_token * ops::kFlashNextPle.int8_row_bytes()),
       ingress_staging_(sizeof(DecodeIngress)), egress_(sizeof(SamplingEgress)),
       replay_start_(cudaEventBlockingSync), replay_stop_(cudaEventBlockingSync),
       admitted_(cudaEventDisableTiming), filled_(cudaEventDisableTiming),
@@ -1242,10 +1243,12 @@ void Forward::enqueue_layer_loop(std::span<const SubChunk> chunks, bool streamed
             if (rows == RowSource::Feeder) {
                 // Blocks the host until this part is gathered; the device meanwhile runs the
                 // layers already enqueued (layer 0 and earlier sub-chunks of layer 1).
-                Tensor part(static_cast<std::byte*>(chunk_.ple_rows.data) +
-                                static_cast<std::size_t>(chunk.offset) * ops::kPleRowsPerToken *
-                                    ops::kPleInt8RowBytes,
-                            DType::U8, {ops::kPleInt8RowBytes, ops::kPleRowsPerToken, t});
+                Tensor part(
+                    static_cast<std::byte*>(chunk_.ple_rows.data) +
+                        static_cast<std::size_t>(chunk.offset) * ops::kFlashNextPle.rows_per_token *
+                            ops::kFlashNextPle.int8_row_bytes(),
+                    DType::U8,
+                    {ops::kFlashNextPle.int8_row_bytes(), ops::kFlashNextPle.rows_per_token, t});
                 feeder_.upload(part, chunk.index, stream_);
                 if (&chunk == &chunks.back() && !next_tokens.empty()) {
                     feeder_.begin(chunk.lane, next_tokens, options_.max_chunk_tokens);
@@ -1387,8 +1390,8 @@ void Forward::enqueue_decode_a(std::int32_t rows, const ForwardObserver* observe
 
 void Forward::enqueue_decode_b(std::int32_t rows, const ForwardObserver* observer) {
     CUDA_CHECK(cudaMemcpyAsync(chunk_.ple_rows.data, decode_rows_.data(),
-                               static_cast<std::size_t>(rows) * ops::kPleRowsPerToken *
-                                   ops::kPleInt8RowBytes,
+                               static_cast<std::size_t>(rows) * ops::kFlashNextPle.rows_per_token *
+                                   ops::kFlashNextPle.int8_row_bytes(),
                                cudaMemcpyHostToDevice, stream_));
     const std::vector<SubChunk> batch =
         enqueue_round_chunks(decode_batch(rows), round_split(rows, 1));
@@ -1574,10 +1577,11 @@ void Forward::ple(const SubChunk& chunk) {
     const std::int32_t t     = chunk.tokens();
     auto scope               = work_.scope();
     PleScratch scratch       = allocate_ple(work_, t);
-    const Tensor ple_rows(static_cast<std::byte*>(chunk_.ple_rows.data) +
-                              static_cast<std::size_t>(chunk.offset) * ops::kPleRowsPerToken *
-                                  ops::kPleInt8RowBytes,
-                          DType::U8, {ops::kPleInt8RowBytes, ops::kPleRowsPerToken, t});
+    const Tensor ple_rows(
+        static_cast<std::byte*>(chunk_.ple_rows.data) + static_cast<std::size_t>(chunk.offset) *
+                                                            ops::kFlashNextPle.rows_per_token *
+                                                            ops::kFlashNextPle.int8_row_bytes(),
+        DType::U8, {ops::kFlashNextPle.int8_row_bytes(), ops::kFlashNextPle.rows_per_token, t});
     ops::ple_decode_rows(ple_rows, scratch.embedding, stream_);
     ops::bf16_projection(scratch.embedding, model_.ple.key_projection, scratch.key, stream_);
     ops::bf16_projection(scratch.embedding, model_.ple.value_projection, scratch.value, stream_);

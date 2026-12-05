@@ -482,15 +482,16 @@ ModelPlan bind_model(artifact::Binder& binder) {
                                               {kPleKeyRows, kHidden}),
                 .value_projection = bind_blob(binder, ple + "/value_projection",
                                               NumericFormat::BF16, {kPleValueRows, kHidden}),
-                .key_norm =
-                    bind_blob(binder, ple + "/key_norm", NumericFormat::BF16, {ops::kPleChannels}),
-                .query_norm = bind_blob(binder, ple + "/query_norm", NumericFormat::BF16,
-                                        {ops::kPleChannels}),
-                .conv_norm =
-                    bind_blob(binder, ple + "/conv_norm", NumericFormat::BF16, {ops::kPleChannels}),
+                .key_norm         = bind_blob(binder, ple + "/key_norm", NumericFormat::BF16,
+                                              {ops::kFlashNextPle.channels()}),
+                .query_norm       = bind_blob(binder, ple + "/query_norm", NumericFormat::BF16,
+                                              {ops::kFlashNextPle.channels()}),
+                .conv_norm        = bind_blob(binder, ple + "/conv_norm", NumericFormat::BF16,
+                                              {ops::kFlashNextPle.channels()}),
                 // Artifact [10240,4], taps fastest: Tensor ne {4,10240} as ple_inject reads it.
-                .convolution = bind_blob(binder, ple + "/convolution", NumericFormat::BF16,
-                                         {ops::kPleChannels, ops::kPleConvWidth}),
+                .convolution =
+                    bind_blob(binder, ple + "/convolution", NumericFormat::BF16,
+                              {ops::kFlashNextPle.channels(), ops::kFlashNextPle.conv_width}),
             };
             plan.ngram = bind_ngram_constants(binder, ple);
         }
