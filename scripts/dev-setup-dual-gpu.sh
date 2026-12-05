@@ -10,9 +10,10 @@
 #   ./scripts/dev-setup-dual-gpu.sh
 # Environment:
 #   NINFER_DUAL_HELPER_ROCM_UUID  required to create the container: ROCm UUID of the R9700 (the Uuid of its gfx1201 agent
-#                               in `rocminfo`, GPU-...). The container sets
-#                               ROCR_VISIBLE_DEVICES to it and HIP_VISIBLE_DEVICES=0, so HIP
-#                               sees only that card (not an iGPU) and ignores the
+#                               in `rocminfo`, GPU-...), or both helper UUIDs separated by a comma.
+#                               Only those cards' render nodes enter the container (no iGPU or
+#                               other AMD device), ROCR_VISIBLE_DEVICES is set to the UUIDs and
+#                               HIP_VISIBLE_DEVICES to their indices, so HIP ignores the
 #                               CUDA_VISIBLE_DEVICES that selects the NVIDIA primary.
 #   NINFER_DUAL_ROCM_DIR        host ROCm tree (default /opt/rocm/core-10.0)
 #   NINFER_DUAL_BUILDER_IMAGE   image tag (default local/ninfer-builder:dual-gpu)
@@ -32,13 +33,14 @@ BUILD_VOL="${NINFER_DUAL_BUILD_VOLUME:-ninfer-dual-gpu-build-cache}"
 ROCM_DIR="${NINFER_DUAL_ROCM_DIR:-/opt/rocm/core-10.0}"
 HELPER_UUID="${NINFER_DUAL_HELPER_ROCM_UUID:-}"
 
-if ! docker container inspect "$BUILDER" >/dev/null 2>&1 && [[ ! "$HELPER_UUID" =~ ^GPU-[0-9a-f]+$ ]]; then
+if ! docker container inspect "$BUILDER" >/dev/null 2>&1 &&
+  [[ ! "$HELPER_UUID" =~ ^GPU-[0-9a-f]+(,GPU-[0-9a-f]+)?$ ]]; then
   echo 'Set NINFER_DUAL_HELPER_ROCM_UUID to the R9700 ROCm UUID (GPU-...), the Uuid of its gfx1201' >&2
-  echo 'agent in rocminfo.' >&2
+  echo 'agent in rocminfo; for two helpers, give both UUIDs separated by a comma.' >&2
   exit 1
 fi
 
-for path in "$ROCM_DIR/lib/llvm/bin/clang++" /dev/kfd /dev/dri; do
+for path in "$ROCM_DIR/lib/llvm/bin/clang++" /dev/kfd; do
   if [[ ! -e "$path" ]]; then
     echo "Missing dual-card prerequisite: $path" >&2
     exit 1
@@ -46,7 +48,7 @@ for path in "$ROCM_DIR/lib/llvm/bin/clang++" /dev/kfd /dev/dri; do
 done
 render_gid="$(getent group render | cut -d: -f3)"
 if [[ -z "$render_gid" ]]; then
-  echo 'The host render group is required for /dev/kfd and /dev/dri access.' >&2
+  echo 'The host render group is required for /dev/kfd and helper render node access.' >&2
   exit 1
 fi
 if ! docker image inspect "$CUDA_IMAGE" >/dev/null 2>&1; then
@@ -70,18 +72,45 @@ if ! [[ "$MEMORY_GIB" =~ ^[1-9][0-9]*$ ]] || ((MEMORY_GIB * 1024 * 1024 >= host_
   exit 1
 fi
 
-# NVIDIA devices come through CDI as in scripts/dev-setup.sh; the AMD card needs the KFD compute
-# node and the DRM render nodes, which the render group may open. ROCR_VISIBLE_DEVICES leaves only
-# the R9700 to the ROCm runtime, and HIP_VISIBLE_DEVICES=0 (its index in that filtered list)
+# Each helper's DRM render node, found through the KFD topology node whose unique_id is the
+# helper's ROCm UUID. Only these nodes enter the container: the ROCm thunk acquires a GPU VM on
+# every render node it can open, whatever ROCR_VISIBLE_DEVICES says, so passing all of /dev/dri
+# would also touch an integrated GPU or any other AMD device on the host.
+helper_render_devices=()
+hip_visible=()
+if ! docker container inspect "$BUILDER" >/dev/null 2>&1; then
+  IFS=, read -r -a helper_uuids <<<"$HELPER_UUID"
+  for uuid in "${helper_uuids[@]}"; do
+    unique_id=$((16#${uuid#GPU-}))
+    minor=""
+    for node in /sys/class/kfd/kfd/topology/nodes/*; do
+      node_id="$(awk '$1 == "unique_id" {print $2}' "$node/properties")"
+      if [[ "$node_id" == "$(printf '%u' "$unique_id")" ]]; then
+        minor="$(awk '$1 == "drm_render_minor" {print $2}' "$node/properties")"
+      fi
+    done
+    if [[ ! "$minor" =~ ^[0-9]+$ || ! -e "/dev/dri/renderD${minor}" ]]; then
+      echo "No KFD render node matches helper ${uuid}" >&2
+      exit 1
+    fi
+    helper_render_devices+=(--device "/dev/dri/renderD${minor}")
+    hip_visible+=("${#hip_visible[@]}")
+  done
+fi
+hip_visible_list="$(IFS=,; echo "${hip_visible[*]}")"
+
+# NVIDIA devices come through CDI as in scripts/dev-setup.sh; the AMD helpers need the KFD compute
+# node and their own render nodes, which the render group may open. ROCR_VISIBLE_DEVICES leaves only
+# the helpers to the ROCm runtime, and HIP_VISIBLE_DEVICES (their indices in that filtered list)
 # overrides the HIP runtime's use of CUDA_VISIBLE_DEVICES as a device filter.
 create_args=(
   --name "$BUILDER"
   --device nvidia.com/gpu=all
   --device /dev/kfd
-  --device /dev/dri
+  "${helper_render_devices[@]}"
   --group-add "$render_gid"
   --env "ROCR_VISIBLE_DEVICES=${HELPER_UUID}"
-  --env HIP_VISIBLE_DEVICES=0
+  --env "HIP_VISIBLE_DEVICES=${hip_visible_list}"
   --memory "${MEMORY_GIB}g"
   --memory-swap "${MEMORY_GIB}g"
   --ulimit core=0
