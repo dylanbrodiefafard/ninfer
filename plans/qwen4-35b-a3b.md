@@ -242,7 +242,7 @@ the two drafters on Qwen4; MTP is built only if it wins.
 | S7a | DFlash2 against MTP A/B: build an MTP chain only on an experiment branch, with p-less sampling at C1, C4 and C8 | MTP enters the product only if it beats adaptive DFlash2 across the workload set; otherwise the branch is discarded |
 | S7b | Kernel tuning, after S6 passes accuracy and the 260K retrieval gate (and S7 for drafter Ops): profile a whole decode round at C1, C4 and C8 (p-less), rank Ops by round share, and tune each hot Op through `docs/maintainer/kernel-iteration.md` Layers 0–3 (`tools.kdev` recipe, bound, mma, Op sweep, production path) at Qwen4 shapes and the widths that occur | every Op above 2% of a round reaches at least 80% of its `tools.kdev` bound, or the record states why it cannot; FP64 oracles and sanitizers still pass; bitwise or oracle-checked outputs; end-to-end round time measured on a quiet host |
 | S8 | Measure workspace and graph memory at C8/W8; finalize fixed-slot placement and the default KV capacity; measure n-gram misses and round time with the RAM tier off, at 1 GiB and at 4 GiB on code and prose | Section 6 table confirmed or corrected; p-less decode speed at C1, C4, C8 and C12 at 600K; the n-gram tier default (Section 7.1) decided |
-| S9 | Frontend and serving: Qwen4 template, `reasoning_effort`, tool protocol | upstream frontend goldens; OpenAI and Anthropic schema tests |
+| S9 | Frontend and serving: `reasoning_effort` (`high`, `medium`), tool-call parsing and serving (the template itself landed in S6) | upstream frontend goldens; OpenAI and Anthropic schema tests |
 
 ### 9.1 S1 results (2026-12-04)
 
@@ -729,6 +729,164 @@ and both verifications ran on the CPU (about 15 minutes of heavy I/O, one pass a
 4. S8 counts the 1 GB mapped-host embedding in the host-RAM budget; the residency planner's flex
    slots (S4 finding 4) are still open.
 
+### 9.6 S6 results (2026-12-05)
+
+**Delivered.**
+- **Text path.** The family Program runs Qwen4 end to end. The one missing piece was
+  `bf16_projection` at K = 2048: S3 registered only the GDN gates [64,2048], and the first prefill
+  failed on the remaining shapes. It now also admits the QSA indexer key [128] and query [512],
+  the MoE control rows [288] and the PLE value [2048] and key [8192] projections. Each takes the
+  route of its K = 2560 counterpart, untuned. The Op test checks every route against the FP64
+  oracle, and memcheck is clean.
+- **Parity driver.** `tools/parity/qwen4` (moved from `tools/parity/qwen3_8_flash_next`) compiles
+  once per leaf as `ninfer_<leaf>_parity`. A new `retrieval` mode scores the last K tokens through a
+  last-logits Program: a prefill of T-K tokens, then K-1 teacher-forced single-token steps, with
+  argmax over the token domain. Without a full-vocabulary logits buffer it reaches the native
+  1,048,576-token capacity. `compare.py` accepts a `.npy` reference and a sequence subset.
+- **Frontend (pulled forward from S9).** The shared frontend registers the Qwen4 template (digest
+  `33d8fe1c…`) as `ChatTemplateSemantics::Qwen4`, following `encoding_qwen4.py`:
+  - a leading `Reasoning effort is set to <effort>.` turn;
+  - tight `<think>…</think>` blocks;
+  - the `tool` role and tool-result reordering by `tool_call_id`;
+  - the generation prompt `…<think>`, plus `</think>` when effort is off;
+  - generation-recovery framing owned by the template.
+
+  The tokenizer now honors the `tokenizer.json` normalizer (null for Qwen4, NFC for Qwen3.8) and
+  `ignore_merges` (201 Qwen4 words), and tokenizes literal spans per segment as the encoder does.
+  All 23 text-only upstream goldens (`85a856487`, `qwen4_goldens.json`) reproduce token for token,
+  the 4 tool cases included. The 3 media goldens are out of scope. Effort mapping: none gives
+  `high`, low gives `low`, xhigh gives `xhigh`, disabled thinking gives `off`; `medium` is rejected.
+  The public `ReasoningEffort` has no `High` value, so capabilities advertise low and xhigh without
+  a default. A review confirmed that the Qwen3.8 normalizer, merges, framing-token and recovery
+  bytes are unchanged.
+- **Identity in messages.** The family EngineProgram errors and the CLI/serve help name the leaf
+  instead of qwen3.8-flash-next (Section 9.5, finding 2).
+
+**Gate.** RTX 5090, CUDA 13.1, `sm_120a`, Release, `-Werror`. Artifact
+`models/qwen4-35b-a3b-nvfp4-fp8.ninfer`; n-gram table on the boot disk. Prefill uses the product
+chunking (4,096 / 16,384) unless noted.
+
+Parity and decode-forced rows use the B=1 decode CUDA graph where named; split and retrieval step
+eagerly through one-token prefill calls. The harness reference is the S2 recipe (`recipe+shared=fp8,attn_in=fp8`) in the fnstudy A16
+harness on the S1 parity panel (5 × 512, EOS row included). It ran on the CPU
+(`scripts/q4_parity_reference.py`, about 4 minutes), because host CUDA no longer initializes after
+the 06:57 driver package upgrade (error 804); its 0.0071 therefore also includes the CPU-versus-GPU harness difference. The BF16
+teacher is S1's.
+
+| Check | Result |
+|---|---|
+| Teacher-forced prefill against the harness recipe, A16, BF16 KV | KL 0.0071 (p50 0.0005, p99 0.099, max 0.63), top-1 96.95%; per sequence 0.002–0.013 |
+| Same, A8 prefill (product) | KL 0.0121, top-1 96.1% |
+| Decode path (decode-forced, B=1 graph replay) against the harness recipe | KL 0.0067, top-1 96.8%; against the engine's own prefill 0.0071 |
+| Engine against BF16 on the parity panel (A16 / A8) | 0.028 / 0.034; the harness recipe itself measures 0.029 |
+| KL against the BF16 teacher, EVAL 16 × 2048, A16, BF16 KV | all sequences 0.1043, top-1 90.79% (S2 recipe: 0.1125, 90.83%); non-chat 0.0505 (S2: 0.0510) |
+| Same, A8 prefill (product) | all sequences 0.1138, top-1 90.52%; non-chat 0.0534 |
+| Chunked prefill against single steps (split, K = 64) | parity panel, A16: KL mean 0.0068, top-1 96.6%. EVAL, A16: KL mean 0.044 (non-chat about 0.01, chat 0.07–0.27), top-1 96.6%; A8: 0.072, top-1 93.2% |
+| Decode path against BF16, EVAL (decode-forced, every position a B=1 graph step) | all 0.1099, non-chat 0.0503 (prefill 0.0505), top-1 90.73% |
+| Public Engine (`ninfer --greedy`, chat template, NVFP4 KV) | correct answers with thinking on (reasoning split, then answer) and off; three 262K needle prompts (`--messages`, thinking off) return the exact key |
+
+The split distance is consistent with precision; no defect was found. The evidence, paired
+against the BF16 teacher:
+- **Non-chat rows.** Decode-forced EVAL is 0.0503 against 0.0505 for prefill. Decode is closer
+  on 6 of the 12 rows, and the differences are -0.0035 to +0.0012.
+- **Chat rows.** Three of the four chat rows move by +0.025 to +0.044. This matches a benign
+  perturbation on the same rows: A8 against A16 prefill moves them by +0.025 to +0.034, against
+  at most 0.003 on non-chat rows.
+- **Where it concentrates.** The largest split KLs are at ambiguous positions (line numbers in
+  recorded tool listings).
+
+The split KL is larger than Flash-Next's M1 split (at most 0.022), which fits Qwen4's large
+perturbation floor (Section 9.2). Sub-chunk size does not change the reference: 512 and 4,096
+give identical split results at T = 2048.
+
+**Retrieval.**
+- **Hit rule:** a hit means the stepped argmax reproduces all six answer tokens, which is exact
+  greedy retrieval.
+- **Construction:** S2's (`scripts/q4_needle.make_panel`) at 32K, so the keys equal S2's. Beyond
+  32K, the same text with filler from all 84 non-chat panel rows, repeated per seed with a fresh
+  permutation.
+- **Grid:** depths 0.1, 0.3, 0.5, 0.7 and 0.9, one key per seed and depth.
+- **Scripts:** `scratchpad/claude/s6/needle_{panel,score}.py`. Results are under
+  `/ssdpool2nvme/local_llm/qwen4-study/s6/needle`.
+
+| Context | KV | Keys per depth | Hits | Per depth | Answer NLL mean / max | Prefill s per sequence |
+|---|---|---:|---|---|---|---:|
+| 32,768 | NVFP4 | 2 | 10/10 | 2/2 at every depth | 0.109 / 0.253 | 1.8 |
+| 32,768 | BF16 | 2 | 10/10 | 2/2 | 0.101 / 0.193 | 1.9 |
+| 131,072 | NVFP4 | 2 | 10/10 | 2/2 | 0.176 / 0.305 | 7.8 |
+| 131,072 | BF16 | 2 | 10/10 | 2/2 | 0.207 / 0.590 | 8.1 |
+| **262,144** | **NVFP4** | 3 | **15/15** | 3/3 | 0.069 / 0.338 | 16.9 |
+| **262,144** | **BF16** | 3 | **15/15** | 3/3 | 0.071 / 0.272 | 17.7 |
+| 614,400 | NVFP4 | 2 | 10/10 | 2/2 | 0.046 / 0.238 | 55.1 |
+| 614,400 | BF16 | 1 | 5/5 | 1/1 | 0.028 / 0.069 | 70.3 |
+| 1,048,576 | NVFP4 | 2 | 10/10 | 2/2 | 0.033 / 0.177 | 141.7 |
+| 1,048,576 | BF16 | — | not run: 25.9 GB of QSA state leaves no room for the expert slots | | | |
+
+- **Reading of the gate:** each sequence holds one needle. "Multiple keys" means distinct keys per
+  depth and context, so the hit counts bound the hit rate only loosely (15/15 is at least about
+  80% at 95% confidence). The NVFP4-against-BF16 evidence is the paired answer NLL.
+- **Gate:** the 262,144 gate passes with both KV formats, and the public Engine confirms three
+  needles. Every scored sequence reproduced all six
+  answer tokens. At 32K the answer NLL (0.109) matches S2's harness recipe (0.106).
+- **Capacity:** at 614,400 tokens, BF16 KV needs 15.1 GB of QSA state. The residency planner
+  then keeps 7,843 of the 10,240 expert records in VRAM slots and serves the rest from the mapped
+  host tail (about 1.3× slower prefill). Retrieval is unaffected.
+- **Memory:** NVFP4 QSA state measures 9,972 bytes per token (2.61 GB at 262,144; Section 6
+  estimated 9,720). BF16 measures 24,692 bytes per token.
+
+**Reviews.**
+- **Parity driver:** a correctness review found no high-severity defect. Its fixes:
+  - retrieval scored only K-1 answer tokens;
+  - the bench miss bytes used the Flash-Next record size;
+  - lanes-bench used the Flash-Next QSA capacity and the build-level helper macro;
+  - argmax ran over padding rows;
+  - `--sequences` was not validated;
+  - four family window errors still named Flash-Next.
+
+  All were fixed before the first GPU run of changed code.
+- **Design challenge:** the review asked for the paired-to-teacher and same-row noise evidence
+  now in the split paragraph, a public-Engine needle check (done), and explicit wording on the
+  reading of the keys and on which path each number uses. It found no ownership violation.
+  `movement_replay.py` and `replay_cache.py` stay in `tools/parity/qwen3_8_flash_next`, because
+  they model the helper and F3 policy that only Flash-Next runs.
+- **Frontend:** reviewed by its implementer's own reviewer (an empty tool result merged two
+  newlines; fixed) and by an independent reviewer, who found no defect.
+
+**GPU time.** About 65 minutes of locked 5090 time over 12 steps, including two that failed in seconds. The
+1M rows took 24 minutes and the 262K rows 9 minutes. The parity reference
+ran on the CPU.
+
+**Findings for S7–S9.**
+1. The Section 7 expert placement is not what the planner does. With large KV (BF16 at 600K) it
+   silently moves records to a host tail, and with spare memory it reports "F3 over idle QSA
+   extents" (S4 finding 4). S8 must make the fixed-slot, empty-tail placement explicit and decide
+   the 1M NVFP4 / C8 budget from the measured 9,972 bytes per token.
+2. Prefill speed (B=1, NVFP4, not tuned): 18K tok/s at 32K, 15.5K at 262K, 11.1K at 614K and
+   7.4K at 1M (142 s for a 1M prompt). QSA selection dominates growth with context, as Section 9.3 finding 1
+   predicted. S7b should take the `kQsaScoreBytes` or parallel-select decision from these
+   numbers.
+3. Prefill and decode logits differ by KL 0.007 on clean text and up to 0.27 on chat rows
+   (precision, as above). Exact-output comparisons, such as Engine A/Bs and identity gates, must
+   therefore run the same path on both sides.
+4. S9 still owns:
+   - an explicit `reasoning_effort: "high"` (and Anthropic `effort: "high"`), which returns 400
+     because the public enum lacks `High`;
+   - `medium`;
+   - serving schema tests;
+   - tool-call parsing of Qwen4 output.
+
+   Qwen4 tool-call output parsing and the tight `<think>` framing in the tool parsers are
+   unverified. Only rendering is checked by the goldens.
+5. S7 gate: prefill against single steps agrees at 96.6% top-1, so "greedy output identical with
+   speculation on and off" holds only if verification (T = K+1) and decode (T = 1) are row-invariant
+   for every Op on the Qwen4 shapes. S7 must either show that or compare spec-on against a fixed-K0
+   run on the same verification path.
+6. Cold-start expert misses: the first decode rounds of a fresh Engine report 30–40 tail misses
+   per round (115 MB of link traffic) with no tail configured; a long run settles at 0.3 per round.
+   S8 checks placement telemetry and startup residency.
+7. `--expert-route-profile` writes the Flash-Next identity and F3 codec fields from family code,
+   so on Qwen4 it would mislabel its snapshots. S8 owns placement telemetry.
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
@@ -743,8 +901,8 @@ and both verifications ran on the CPU (about 15 minutes of heavy I/O, one pass a
 4. Qwen4 DFlash2 acceptance on this fork's workloads is unmeasured, and causal draft attention is
    a new mask variant.
 5. S2 measured quantization on teacher-forced panels and on passkey retrieval up to 32K tokens.
-   Retrieval at 600K–1M with the selected recipe (q/k round to nearest, BF16 indexer) is first
-   checked in S6 on the real Engine.
+   S6 measured retrieval through 1M tokens on the family Program and at 262K on the public Engine
+   (Section 9.6); a multi-needle panel and Engine runs beyond 262K remain unmeasured.
 6. Offline route counts mispredict live traffic; placement uses live telemetry.
 7. Upstream's Qwen4 code is days old and not qualified; it is a reference, not an authority.
 8. N-gram misses on prose: with only the default row cache in RAM, page reads can add
