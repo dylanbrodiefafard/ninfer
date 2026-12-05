@@ -131,11 +131,12 @@ def main() -> None:
         f"// Source: {source}\n"
         "// Generator: tools/convert/qwen3_8_flash_next/generate_expert_helper_profile.py\n"
         f"// Recipe (join wrapped lines with spaces): {shlex.join(['python3.11', '-I', *sys.argv])}\n"
+        '#include "targets/qwen4/impl/leaf_namespace.h"\n\n'
         "#include <array>\n#include <cstdint>\n\n"
-        "namespace ninfer::targets::qwen3_8_flash_next {\n"
+        "namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {\n"
         "inline constexpr std::array<std::uint64_t, 48 * 512> kExpertHelperCalibCounts = {\n"
         + "\n".join(rows)
-        + "\n};\n} // namespace ninfer::targets::qwen3_8_flash_next\n"
+        + "\n};\n} // namespace ninfer::targets::NINFER_QWEN4_LEAF_NS\n"
     )
     print(
         f"counts={len(counts)} total={sum(counts)} nonzero={sum(v != 0 for v in counts)} sha256={digest}"

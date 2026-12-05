@@ -1,5 +1,5 @@
-#include "targets/qwen3_8_flash_next/impl/runtime/flex_demand.h"
-#include "targets/qwen3_8_flash_next/impl/runtime/flex_value.h"
+#include "targets/qwen4/impl/runtime/flex_demand.h"
+#include "targets/qwen4/impl/runtime/flex_value.h"
 
 #include <array>
 #include <cstdint>

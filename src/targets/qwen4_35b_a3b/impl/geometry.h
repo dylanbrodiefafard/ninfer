@@ -1,0 +1,53 @@
+#pragma once
+
+// Qwen4-35B-A3B geometry: the compile-time values with which this leaf instantiates the Qwen4
+// family runtime (src/targets/qwen4/impl/leaf.h). The Op headers own the geometry their contracts
+// register; this header selects the Qwen4 values and states the model-level ones from the
+// checkpoint's config.json (plans/qwen4-35b-a3b.md, Section 2).
+
+#include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/hyper_connection.h"
+#include "ninfer/ops/moe_expert_record.h"
+#include "ninfer/ops/ple.h"
+#include "ninfer/ops/qsa.h"
+#include "ninfer/ops/swa.h"
+
+#include <array>
+#include <cstdint>
+
+// The leaf's expert-helper trait: every routed record lives in a fixed VRAM slot; there is no
+// gfx1201 helper, mirror, F3 flex refill or residency exchange.
+#define NINFER_QWEN4_LEAF_EXPERT_HELPER 0
+
+namespace ninfer::targets::qwen4_35b_a3b {
+
+struct Geometry {
+    static constexpr ops::HyperConnectionGeometry hyper_connection = ops::kQwen4HyperConnection;
+    static constexpr ops::MoeGeometry moe                          = ops::kQwen4Moe;
+    static constexpr ops::PleGeometry ple                          = ops::kQwen4Ple;
+    static constexpr ops::QsaGeometry qsa                          = ops::kQwen4Qsa;
+    static constexpr ops::GdnInputGeometry gdn_input               = ops::kQwen4GdnInput;
+
+    static constexpr std::int32_t layers = 40;
+    // Rows of the untied embedding and vocabulary head; token ids [0, token_domain) are the
+    // tokenizer's, the remaining head rows are padding. The tokenizer is the Qwen3.8 one, whose
+    // first padding id is also the drafter's mask token; the S5 binder checks the domain against
+    // the artifact's tokenizer.
+    static constexpr std::int32_t vocab_rows   = 248320;
+    static constexpr std::int32_t token_domain = 248077;
+    // The n-gram table's start-of-history token: the checkpoint's bos/eos id.
+    static constexpr std::int32_t ngram_eos_token = 248044;
+    // Text MRoPE theta of the QSA core heads.
+    static constexpr float rope_theta = 1.0e7F;
+
+    // The five-layer causal DFlash2 drafter: sliding-window attention of 16 query and 2 KV heads,
+    // intermediate width 6144, RoPE theta 1e7, and the target layers whose stream means feed it.
+    static constexpr ops::SwaGeometry dflash_attention = ops::kQwen4DflashSwa;
+    static constexpr std::int32_t dflash_intermediate  = 6144;
+    static constexpr float dflash_rope_theta           = 1.0e7F;
+    static constexpr std::array<std::int32_t, 5> dflash_feature_layers{19, 23, 27, 31, 35};
+    // The drafter's mask token, which fills the unknown columns of a draft block.
+    static constexpr std::int32_t dflash_mask_token = 248077;
+};
+
+} // namespace ninfer::targets::qwen4_35b_a3b

@@ -1,9 +1,9 @@
 #include <ninfer/targets/qwen3_8_flash_next/package.h>
 
-#include "load/binder.h"
+#include "targets/qwen3_8_flash_next/impl/load/binder.h"
 #include "ninfer/ops/qsa.h"
-#include "runtime/forward.h"
-#include "runtime/program.h"
+#include "targets/qwen4/impl/runtime/forward.h"
+#include "targets/qwen4/impl/runtime/program.h"
 #include "targets/startup_options.h"
 
 #include "artifact/materializer.h"

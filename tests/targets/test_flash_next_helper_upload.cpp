@@ -1,5 +1,5 @@
-#include "runtime/expert_helper_upload.h"
-#include "runtime/expert_helper_placement.h"
+#include "targets/qwen4/impl/runtime/expert_helper_upload.h"
+#include "targets/qwen4/impl/runtime/expert_helper_placement.h"
 
 #include <cstdint>
 #include <cstdio>

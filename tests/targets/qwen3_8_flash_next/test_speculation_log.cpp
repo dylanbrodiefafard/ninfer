@@ -1,4 +1,4 @@
-#include "runtime/speculation_log.h"
+#include "targets/qwen4/impl/runtime/speculation_log.h"
 
 #include <nlohmann/json.hpp>
 

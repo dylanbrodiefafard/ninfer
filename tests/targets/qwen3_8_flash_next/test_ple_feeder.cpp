@@ -6,8 +6,8 @@
 // small synthetic int8_row file whose records encode their row. Decode gathers that grow from one
 // lane to twelve replay the row cache's recency from table-owned copies.
 
-#include "ngram_table.h"
-#include "runtime/ple_feeder.h"
+#include "targets/qwen4/impl/ngram_table.h"
+#include "targets/qwen4/impl/runtime/ple_feeder.h"
 
 #include "core/arena.h"
 #include "core/device.h"

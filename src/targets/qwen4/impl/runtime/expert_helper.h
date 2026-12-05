@@ -1,0 +1,305 @@
+#pragma once
+
+#include "targets/qwen4/impl/config.h"
+
+#include "core/expert_mailbox.h"
+#include "targets/qwen4/impl/runtime/expert_helper_placement.h"
+#include "targets/qwen4/impl/runtime/expert_directory.h"
+#include "targets/qwen4/impl/runtime/expert_side_table.h"
+#include "targets/qwen4/impl/runtime/helper_round_split.h"
+#include "targets/qwen4/impl/runtime/round_timing.h"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace ninfer {
+class HipHostRegistration;
+}
+
+namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
+
+// The helper's mailbox layout, bank tables and HIP kernels are fixed to the Flash-Next geometry;
+// only a leaf with that geometry may enable the expert-helper trait (leaf.h).
+static_assert(kMoe == ops::kFlashNextMoe && kLayers == 48,
+              "the gfx1201 expert helper serves the Qwen3.8-Flash-Next geometry only");
+class LoadedModel;
+struct ExpertSlotPlan;
+
+struct ExpertHelperMemory {
+    std::size_t free_at_start_bytes = 0, reserve_bytes = 0;
+    std::size_t record_bytes = 0, nonrecord_device_bytes = 0;
+    // Of the non-record bytes, the prefill workspace and planes on the helper.
+    std::size_t prefill_device_bytes = 0;
+    std::size_t cuda_device_bytes = 0, mailbox_host_bytes = 0;
+    std::array<std::int32_t, 2> record_counts{};
+};
+
+// The 5090 panels of one decode ring's packets, all for the ring's packet capacity C: an unsplit
+// round uses the primary ring's, the halves of a pipelined round one ring each (first half on the
+// primary ring). Compact VRAM sources: partition writes compact_*, then core owns the guarded
+// mapped copy; the FP32 local partial and BF16 remote partial feed the join.
+struct ExpertRoundPanels {
+    ExpertMailboxView mailbox;
+    // U32[16]: the layer's routed local set of this ring's packet, P union T union the resident
+    // mirrors, that moe_expert_partition writes and moe_experts_local_partial reads (stream ordered
+    // per layer and half).
+    std::uint32_t* routed_local;
+    // Whole-round FP32 sums in token order. The split ring reads its slice from the primary
+    // ring's panel instead, so its own local_partial is null.
+    float* local_partial;
+    ExpertDecodeResult* remote_partial;
+    std::uint16_t* compact_x;
+    std::int32_t* compact_ids;
+    float* compact_weights;
+    std::int32_t* compact_map;
+    std::uint32_t* compact_count;
+    // Pipelined halves only (null without a split ring). The MoE hyper-connection write scales
+    // FP32 [4,C], which the half's deferred join reads after the other half's mixer has rewritten
+    // the shared ones, and the half's round inputs copied out of the round's ingress into
+    // 16-byte-aligned storage (the QSA and route Ops require aligned bases; rope requires
+    // axis-major [C_h,3] positions): lanes, valid columns and PLE snapshot slots I32 [12], slots
+    // I32 [C], QSA positions I32 [3C] and rope positions I32 [3C].
+    float* write_scale;
+    std::int32_t* lanes;
+    std::int32_t* valid_columns;
+    std::int32_t* ple_snapshot_slots;
+    std::int32_t* slots;
+    std::int32_t* qsa_positions;
+    std::int32_t* rope_positions;
+};
+
+struct ExpertHelperCudaView {
+    // Indexed by ExpertDecodeRing; the split ring's panels exist only with HelperPipeline::Enabled
+    // and at least one pipelined round shape.
+    std::array<ExpertRoundPanels, 2> rounds;
+    // Pipelined round routes: I32 ids [10,C], FP32 weights [10,C], and FP32 shared scale [C]
+    // (null without a split ring). Each half writes its aligned slices in place; misaligned
+    // slices use aligned scratch and copy back. B admits the whole round's routed set once per
+    // layer and runs the combined local experts over both halves (Forward::moe).
+    std::int32_t* round_ids;
+    float* round_weights;
+    float* round_shared_scale;
+    // I32 [kExpertSideClasses]: the startup side table's words (ExpertSideTable::words), written
+    // once before any graph is captured; each round's partitions read the word of its class.
+    const std::int32_t* mirror_sides;
+    // Prefill link panels, all for `prefill_tokens` columns. The sub-chunk's activation codes and
+    // scales (A8 only), its helper route planes, the landing buffer of the helper's BF16
+    // partial and two rings (indexed by request parity) of the FP32 local partial and the
+    // hyper-connection write scales a deferred join still needs.
+    std::uint32_t prefill_tokens;
+    std::uint8_t* prefill_codes;
+    float* prefill_scales;
+    std::int32_t* prefill_ids;
+    float* prefill_weights;
+    std::uint16_t* prefill_remote;
+    std::array<float*, kExpertPrefillRing> prefill_partial;
+    std::array<float*, kExpertPrefillRing> prefill_write_scale;
+};
+
+inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
+
+// Poll checks the HIP event without waiting. Wait sleeps between checks and is used by
+// diagnostics and helper teardown. If an abandoned readback is still in flight at teardown,
+// Wait uses the readback's original deadline rather than starting a new timeout.
+// Both throw on a HIP error or if the copy is still unfinished when checked at or after its
+// deadline.
+enum class MirrorReadback : std::uint8_t { Poll, Wait };
+
+// One immutable placement and one serialized round owner for this Program. Construct the link
+// before Forward captures its graphs; the addresses are final, but the graphs cannot run yet.
+// Construction allocates the HIP scratch, captures and uploads its per-shape graphs and executes
+// every helper kernel once without work, so the helper can measure non-record use, runtime
+// first-execution allocations included, before planning; construction and place throw HipError
+// when free VRAM shows that another process released device memory during that measurement.
+// The first completed prefill round and each wider decode round log the helper's free VRAM.
+// place allocates the HIP record bank and publishes eligibility once the primary fixed budget
+// is known. The Program streams records, then finish_upload licenses execution. round_width is the
+// startup-fixed packed columns per request of the widest round, in [1, kDflashWidth]: the DFlash2
+// chain width K + 1 of the configured draft ceiling, or 1 without speculation. CUDA/HIP stream
+// owners and the LoadedModel outlive it. Destruction cancels/joins before destroying graphs or any
+// GPU storage. Internal activation is startup-only; flag-off construction never calls this class.
+// The helper owns the round-split policy (round_split), fixed at construction, so the CUDA graphs
+// Forward captures before placement and the HIP graph a round launches always agree on it.
+// Construction also uploads `sides`, the side of mirrored routes per round shape class
+// (ExpertHelperCudaView::mirror_sides), which never changes afterwards.
+class ExpertHelper {
+public:
+    // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
+    // Construction measures the helper's non-record device memory; with adaptive residency it also
+    // measures what registering host memory with HIP costs in helper VRAM (the RAM pool's
+    // registration, register_host).
+    ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
+                 std::int32_t round_width, std::uint32_t prefill_tokens, HelperPipeline pipeline,
+                 const ExpertSideTable& sides, ExpertResidencyMode residency, void* cuda_stream);
+    // The placement place() makes for fixed_primary and primary_flex_slots (the 5090's F3 flex
+    // slots, which bound the F3 tail of the NVFP4-first bank order), without allocating device
+    // storage. The Program sizes the fixed pools with the same measured helper budget and the same
+    // primary_flex_slots it later passes to place(), so the sizing plans the placement that place()
+    // makes. The bank
+    // budget is the free VRAM less the non-record reserve and, with adaptive residency, less the
+    // registration of the RAM pool this placement implies (its tail plus the slack), and at most
+    // the device's total VRAM less a fixed 768 MiB (one allocation larger fails on the R9700).
+    [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
+                                             const ExpertSlotPlan& fixed_primary,
+                                             std::size_t primary_flex_slots) const;
+    // Called once, after capture and before uploading any records. With adaptive residency the
+    // x4 copy stream exists even without mirrors. upload_source is the host region every
+    // upload_record span lies in (the record pass's read slots, upload_fences of them): it is
+    // registered with HIP here, before the helper's memory is measured, and stays registered until
+    // finish_upload or release_upload, so it must outlive both.
+    void place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
+               std::size_t primary_flex_slots, std::span<std::byte> upload_source,
+               std::size_t upload_fences);
+    ~ExpertHelper();
+    ExpertHelper(const ExpertHelper&)            = delete;
+    ExpertHelper& operator=(const ExpertHelper&) = delete;
+    // CUDA device bytes of the helper's panels: each ring's ExpertRoundPanels (routed local set,
+    // partials and compact sources; with a split ring also the halves' round inputs and write
+    // scales) for decode/verify rounds of up to max_tokens in [1, kExpertMailboxMaxTokens] columns
+    // and second halves of pipelined rounds of up to split_tokens in [0, kExpertMailboxMaxTokens]
+    // columns (0: no pipelined round, no split ring). Only the split ring needs the round-wide
+    // routed-id panel of max_tokens columns the second half admits from. The total also includes
+    // the side table and the prefill panels for requests of prefill_tokens.
+    [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,
+                                                       std::uint32_t split_tokens,
+                                                       std::uint32_t prefill_tokens);
+    // Columns of the widest second half among the round shapes (batch in [1, lanes], width in
+    // [1, round_width]) the policy pipelines: the split ring's capacity, 0 when none qualifies.
+    [[nodiscard]] static std::uint32_t split_capacity(HelperPipeline pipeline, std::int32_t lanes,
+                                                      std::int32_t round_width);
+    // Packed columns of the widest round: lanes * round_width; throws std::invalid_argument for
+    // lanes outside [1, kMaxLanes] or round_width outside [1, kDflashWidth].
+    [[nodiscard]] static std::uint32_t round_capacity(std::int32_t lanes, std::int32_t round_width);
+    [[nodiscard]] const ExpertSlotPlan& primary_plan() const noexcept;
+    [[nodiscard]] const ExpertHelperPlacement& placement() const noexcept;
+    // The R9700 device address of every record's bank slot, layer-major [48 * 512], 0 for a record
+    // the startup placement does not give the helper: the H slots of the residency directory.
+    // Requires place.
+    [[nodiscard]] std::vector<std::uint64_t> bank_addresses() const;
+    // Qualification only: the bank table the rounds read (address | codec, or 0), layer-major
+    // [48 * 512], copied after the execution stream's queued work.
+    [[nodiscard]] std::vector<std::uint64_t> bank_table() const;
+    // Qualification only: the checksum of `code`'s bank record of `bytes` bytes as a helper kernel
+    // reads it on the execution stream after its queued work (launch_bank_record_checksum).
+    [[nodiscard]] std::uint64_t bank_record_checksum(std::int32_t code, std::size_t bytes) const;
+    // Registers CUDA-owned pinned host memory with the helper's HIP device, so bank copies can
+    // read and write it by DMA. The registration must die before the memory and after the last
+    // bank copy touching it completed. HipError on failure, or when the registrations so far took
+    // more helper VRAM than place() reserved for the RAM pool's.
+    [[nodiscard]] std::unique_ptr<HipHostRegistration> register_host(std::span<std::byte> memory);
+    [[nodiscard]] ExpertHelperCudaView cuda_view() const noexcept;
+    [[nodiscard]] ExpertHelperMemory memory() const noexcept;
+    // The split this Program's policy selects for a round of `rows` rows of `width` columns.
+    [[nodiscard]] HelperRoundSplit round_split(std::int32_t rows,
+                                               std::int32_t width) const noexcept;
+    // Startup record upload (ExpertHelperUploader). upload_record queues the DMA of the record with
+    // layer-major index `layer * 512 + expert` into the helper's bank (std::logic_error unless the
+    // placement gives it to the helper) straight from `bytes`, which must lie in place()'s
+    // upload_source, and returns its CPU checksum; calls are thread-safe. The span stays borrowed
+    // until a fence recorded after the call has completed: upload_fence(key) records fence `key`
+    // (< upload_fences) after every queued copy and returns the wait for it. settle_upload, for a
+    // failure path, poisons the upload and waits until no borrowed span is read. finish_upload
+    // joins the transfers, verifies every record against its CPU checksum once every helper-owned
+    // record was queued, and ends the source's registration. release_upload ends an unfinished
+    // upload: it waits for the transfers and ends the registration. A failed wait in settle_upload
+    // or release_upload terminates, since the borrowed memory could otherwise be freed under the
+    // DMA.
+    std::uint64_t upload_record(std::int32_t index, std::span<const std::byte> bytes);
+    [[nodiscard]] std::function<void()> upload_fence(std::size_t key);
+    void settle_upload() noexcept;
+    void finish_upload();
+    void release_upload() noexcept;
+    // Mirror readback: begin queues the D2H of the F3 record in the bank slot at bank_address (an
+    // address bank_addresses or the residency directory names; std::logic_error for an address
+    // outside the bank) on the helper's x4 copy stream into one 1,996,800-byte host buffer pinned
+    // by both runtimes. It never waits for the mailbox stream
+    // and the mailbox never waits for it. With no active readback or CUDA consumer of the
+    // staging, begin polls any abandoned readback first. It returns false if that readback is
+    // still draining, otherwise it queues a D2H with a fresh 30 s deadline and returns true.
+    // mirror_readback retires the active copy and returns its staging on completion, or null
+    // if a poll finds it unfinished. HIP errors and unfinished copies at expiry raise HipError
+    // and poison the helper (check_failure throws from then on).
+    [[nodiscard]] bool begin_mirror_readback(std::uint64_t bank_address);
+    [[nodiscard]] const void* mirror_readback(MirrorReadback mode);
+    // Drop the active readback's consumer (after begin, before any CUDA H2D). The copy retains
+    // the staging and its deadline until settle_mirror_drain observes completion. Returns from
+    // abandon without a HIP call; settle returns false only if the abandoned copy is still busy.
+    void abandon_mirror_readback() noexcept;
+    [[nodiscard]] bool settle_mirror_drain(MirrorReadback mode);
+    // Adaptive residency's bank copies (docs/maintainer/qwen3.8-flash-next-adaptive-residency.md
+    // §17.3), FIFO on the x4 copy stream with the mirror readbacks, so a copy into a bank slot
+    // follows every earlier read of it. begin_bank_copy queues one record copy of `bytes` between
+    // the bank slot at bank_address and `host` (memory the caller registered with HIP and keeps
+    // alive until the copy completes) and returns its id; it never waits. bank_copy_done polls
+    // the copy: a ToHost copy is retired when it reports done, a ToBank copy when
+    // write_bank_entry consumes it. HIP errors and copies unfinished at their 30 s deadline raise
+    // HipError and poison the helper. Requires place and a copy stream (placement with movement
+    // or mirrors); invalid ids or addresses throw std::logic_error.
+    enum class BankCopy : std::uint8_t { ToHost, ToBank };
+    // A queued bank copy, distinct from table entries and addresses.
+    enum class BankCopyId : std::uint64_t {};
+    [[nodiscard]] BankCopyId begin_bank_copy(BankCopy direction, std::uint64_t bank_address,
+                                             void* host, std::size_t bytes);
+    [[nodiscard]] bool bank_copy_done(BankCopyId id);
+    // Queues on the execution stream, before the next round, the bank-table entry of `code`:
+    // entry is bank address | codec for a record moved into the bank, 0 for one moved out. With
+    // `after` (a completed ToBank copy) the stream first waits on that copy's event, so the round
+    // that reads the entry observes the copied bytes; the copy is then retired.
+    void write_bank_entry(std::int32_t code, std::uint64_t entry, std::optional<BankCopyId> after);
+    // x4 copies not yet retired, a pending or draining mirror readback included.
+    [[nodiscard]] std::int32_t bulk_copies_in_flight() const noexcept;
+    // Teardown: waits for every queued x4 copy until its deadline. False when any failed or
+    // expired: the caller must then keep the host memory those copies use. Never throws.
+    [[nodiscard]] bool drain_bulk_copies() noexcept;
+    // Qualification only: faults of the x4 copies. Hold queues a kernel that keeps the copy stream
+    // busy for `hold` ahead of the copies queued later, so they stay in flight; Expiry moves the
+    // deadline of every queued copy to now; Failure makes the next completion query of any copy
+    // fail as a HIP error would. Expiry and Failure poison the helper at that query.
+    enum class BulkCopyFault : std::uint8_t { Hold, Expiry, Failure };
+    void inject_bulk_copy_fault(BulkCopyFault fault,
+                                std::chrono::microseconds hold = std::chrono::microseconds{0});
+    // No CPU per-layer work. begin launches the round shape's pre-instantiated HIP graph (48
+    // layer programs, or 96 for a pipelined round: each layer's first half, then its second)
+    // before CUDA A; a Halves split must be one round_split selects. finish joins both streams and
+    // reports any first error before callers may license output.
+    [[nodiscard]] std::uint64_t begin_round(std::int32_t rows, std::int32_t width,
+                                            HelperRoundSplit split);
+    void finish_round();
+    // Both cards' timing of the last decode round finish_round joined, of `shape` (its rows,
+    // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
+    // mailbox views wrote), demand `tail` and event span replay_ms, with the mailbox's HIP stamps,
+    // request headers and route planes (helper_round_sides; previous is the last settled
+    // round's ends). Any inconsistency (not at a joined decode boundary, another shape, a request
+    // header outside its packet) gives an invalid round.
+    [[nodiscard]] RoundSides round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
+                                         const TailDemand& tail, float replay_ms,
+                                         RoundEnds previous) const noexcept;
+    // Prefill round of `requests` requests, one per layer and sub-chunk in publication order.
+    // submit_prefill enqueues, on the CUDA stream, the DMA of the sub-chunk's planes and the
+    // request header, then queues the helper's end of the request; collect_prefill enqueues the
+    // wait for its response and the DMA of its BF16 partial into `result`. Ring entry
+    // request % 2 is reused by request + 2, so the caller collects request k before submitting
+    // request k + 2. finish_round joins both runtimes; a failed round poisons the helper.
+    [[nodiscard]] std::uint64_t begin_prefill_round(std::uint32_t requests);
+    void submit_prefill(const ExpertPrefillShape& shape, const void* activations,
+                        const void* scales, const void* ids, const void* weights);
+    void collect_prefill(const ExpertPrefillShape& shape, void* result);
+    void seal_prefill_round();
+    // Idle-boundary check used by every Forward entry point; poisoned state cannot be reused.
+    void check_failure() const;
+    void cancel_round() noexcept;
+    // Host abort: joins both runtimes and retires execution tracking. Benign cancellation
+    // leaves reusable idle storage; real failures remain visible through check_failure().
+    void cancel_and_drain() noexcept;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+} // namespace ninfer::targets::NINFER_QWEN4_LEAF_NS

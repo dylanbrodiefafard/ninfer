@@ -9,7 +9,7 @@
 #include "core/startup_phase.h"
 #include "runtime/engine/kv_capacity.h"
 
-#include "load/binder.h"
+#include "targets/qwen3_8_flash_next/impl/load/binder.h"
 #include "ninfer/ops/qsa.h"
 
 #include <chrono>

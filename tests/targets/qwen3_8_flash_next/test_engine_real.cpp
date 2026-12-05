@@ -25,10 +25,10 @@
 #include "core/expert_helper_pci.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "core/hip_device.h"
-#    include "runtime/expert_helper.h"
+#    include "targets/qwen4/impl/runtime/expert_helper.h"
 #endif
-#include "load/binder.h"
-#include "runtime/program.h"
+#include "targets/qwen3_8_flash_next/impl/load/binder.h"
+#include "targets/qwen4/impl/runtime/program.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/moe_helper_contract.h"

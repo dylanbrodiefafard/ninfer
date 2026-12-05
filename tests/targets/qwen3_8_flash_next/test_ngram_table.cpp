@@ -7,7 +7,7 @@
 // and loads followed by reuse of the table. Set TMPDIR to an ext4 directory to run the reads
 // truly asynchronously (O_DIRECT on ZFS completes inside the call).
 
-#include "ngram_table.h"
+#include "targets/qwen4/impl/ngram_table.h"
 
 #include <nlohmann/json.hpp>
 

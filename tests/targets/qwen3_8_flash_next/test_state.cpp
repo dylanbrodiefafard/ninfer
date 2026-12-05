@@ -5,7 +5,7 @@
 // prefixes are settled by an export, discarded by an overwrite or close, refuse a second deferral
 // while live, and an ambiguous lane refuses export until it is overwritten.
 
-#include "runtime/state.h"
+#include "targets/qwen4/impl/runtime/state.h"
 
 #include "core/arena.h"
 #include "core/device.h"

@@ -11,7 +11,7 @@
 #include "core/device.h"
 #include "pinned_pools.h"
 #include "ninfer/ops/moe_expert_cache.h"
-#include "runtime/expert_residency.h"
+#include "targets/qwen4/impl/runtime/expert_residency.h"
 
 #include <cuda_runtime.h>
 

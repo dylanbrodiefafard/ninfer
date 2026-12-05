@@ -162,7 +162,7 @@ each step with its FP64 oracle from `qwen4:tools/reference/qwen4/`:
 | Step | Content | Source | Status |
 |---|---|---|---|
 | 1 | Dense projections at hidden 2560, A16 (BF16 activations) at every T: NVFP4 Linear [2560,6144] and split-output NVFP4 `gdn_input_proj` [16384,2560] / `attn_input_proj` [13312,2560] (rows q 6144, k 512, gate 6144, v 512 after de-interleaving), FP8_E4M3FN_ROW_BF16S `gdn_input_proj` [16384,2560] and Linear [2560,6144] (the chosen recipe's GDN in/out and attention out), FP8 vocabulary head and embedding [248320,2560]. NVFP4 weights may carry no input divisor (A16-only). The shared expert runs inside the MoE Op | HEAD templates | done (oracle tests, memcheck/racecheck, clang-tidy, pi reviews). FP8 decode at T=1: GDN in 26.7 us (94% DRAM), [2560,6144] 12.3 us (76%); [2560,6144] is latency-bound at T=24..256 (split-K would close it) |
-| 2 | N-gram row hashing: on the host inside the SSD reader (step 7), since the host issues the row reads; constants from the artifact (multipliers, head offsets and sizes), signed-I64 Euclidean remainder, a lag-k predecessor becomes EOS 248044 when any of the last k tokens is EOS | `qwen4:tools/reference/qwen4/ngram.py` | done: `NgramTable` (`src/targets/qwen3_8_flash_next/impl/ngram_table.*`) hashes on the host, reads each distinct missing page once with O_DIRECT on an I/O thread pool through an exact-LRU 8-way row cache; test matches the study's reference row ids (checkpoint constants and wrapping multipliers), the synthetic-table records, and page-read counts from an independent LRU model, and reuses the table after a failed read |
+| 2 | N-gram row hashing: on the host inside the SSD reader (step 7), since the host issues the row reads; constants from the artifact (multipliers, head offsets and sizes), signed-I64 Euclidean remainder, a lag-k predecessor becomes EOS 248044 when any of the last k tokens is EOS | `qwen4:tools/reference/qwen4/ngram.py` | done: `NgramTable` (`src/targets/qwen4/impl/ngram_table.*`) hashes on the host, reads each distinct missing page once with O_DIRECT on an I/O thread pool through an exact-LRU 8-way row cache; test matches the study's reference row ids (checkpoint constants and wrapping multipliers), the synthetic-table records, and page-read counts from an independent LRU model, and reuses the table after a failed read |
 | 3 | `bf16_projection`: BF16 weights; FP32 output for the GDN a\|b gates [96,2560] (then `gdn_gating_packed`), the MoE control rows [544,2560], PLE key [10240,2560] and value [2560,2560]; BF16 output for the QSA indexer query [512,2560] and key [128,2560] (the converter splits `index_qk_proj`), which feed the BF16 QSA inputs; T=1 GEMV, T>=2 BF16 MMA | HEAD BF16 GEMV/MMA templates | done; oracle test and memcheck pass |
 | 4 | Hyper-connection broadcast, read (with and without write gate), inject: FP32-internal SIMT kernels, token tiles of 8, K split 4 (`ops/hyper_connection`) | `qwen4` `gated_residual` | done; FP64-oracle test passes |
 | 5 | GDN at hidden 2560 composes existing Ops: `gdn_input_proj` [16384,2560], `causal_conv1d_silu_split`, `bf16_projection` [96,2560] + `gdn_gating_packed`, the GDN core (same 16/48-head geometry as the 27B), `gated_rmsnorm` with the new sigmoid gate (`RmsNormGate::Sigmoid`), NVFP4 Linear [2560,6144] | HEAD | Ops done (sigmoid gate and packed gating tested); layer composition open; lane-batched (B<=12): `gdn_input_proj_conv_snapshot` (any W for B=1, W<=16 for B>1, in place at W=1) and `gdn_input_proj_conv_record` (chains W=1..16, trees W=2..16) admit the [16384,2560] NVFP4/FP8 parents under A16Only (one projection over all W*B columns, BF16 staging, slot-indexed convolution with split q/k/v), then the existing `gated_delta_net_snapshot` / `gated_delta_net_replay_record`; `gdn_replay_fold` admits the 36-layer pool; FP64-oracle, per-lane, memcheck/racecheck tests pass (`ninfer_lane_batched_state_bench`) |
@@ -180,11 +180,11 @@ converter produced, while the BF16 checkpoint and HEAD's GDN core use grouped or
 The Qwen3.6 family runtime cannot be parameterized for this model: its layer loop adds every
 block into one residual `[hidden,T]`, its leaf set is fixed to attention projection, GDN
 projection and a dense post-mixer, its `ModelView` has fixed dense norms and MTP/DFlash/Vision
-members, and family scheduling forbids target-dependent branches. The target package therefore
-owns its Program (`src/targets/qwen3_8_flash_next/impl/runtime/`: `State`, `Forward`,
-`Program`, `ExpertHostStore`/`ExpertSlotCache`/`ExpertResidencyPlanner`, `PleRowFeeder`), which
-needs an explicit amendment of the AGENTS.md ownership table when the target is registered with
-the Engine. It reuses `LinearAttentionStatePool` (same GDN geometry), `DecodeGraph`, the arenas
+members, and family scheduling forbids target-dependent branches. Its Program is the Qwen4-family
+runtime (`src/targets/qwen4/impl/runtime/`: `State`, `Forward`, `Program`, `ExpertHostStore`,
+`ExpertResidency`, `PleRowFeeder`; `impl/engine/`: `EngineProgram`), which Flash-Next instantiates
+at its compile-time geometry with the expert-helper trait (`src/targets/qwen4/impl/leaf.h`,
+`src/targets/qwen3_8_flash_next/impl/geometry.h`). It reuses `LinearAttentionStatePool` (same GDN geometry), `DecodeGraph`, the arenas
 and layout builders, `ops::sample`, and the Qwen3.6 frontend if the artifact embeds its resources.
 
 Per round: embedding, `hyper_connection_broadcast`, then per layer HC read, mixer (GDN or QSA),
@@ -226,8 +226,9 @@ KL below 1e-3 at 26 and at most 0.022. A full run, load included, takes about 70
 reference for the final artifact `f3-fp8-nvfp4` (study recipe `fallback_mid_parent_hc_gptq`, the
 same 4 x 512 tokens) is `study/results/parity_reference_final_4x512.npz`: the recipe is 0.060 from
 BF16 (top-1 93.8%) against 0.101 for the interim recipe. Target code:
-`src/targets/qwen3_8_flash_next/impl/{config.h,model_view.h,load/binder.*,runtime/state.*,
-runtime/ple_feeder.*,runtime/forward.*}`, driver `tools/parity/qwen3_8_flash_next/`.
+`src/targets/qwen4/impl/{config.h,model_view.h,runtime/state.*,runtime/ple_feeder.*,
+runtime/forward.*}` with the leaf binder `src/targets/qwen3_8_flash_next/impl/load/binder.*`, driver
+`tools/parity/qwen3_8_flash_next/`.
 
 M1 scope: one request, eager, BF16 QSA state, no speculation, experts read
 through mapped host memory. Checked by teacher-forced logits on 4x512 tokens against the study
@@ -1766,7 +1767,7 @@ books.
 
 ## Program measurements (2026-11-14, f3-fp8-nvfp4)
 
-The target Program (`src/targets/qwen3_8_flash_next/impl/runtime/`: eager chunks, B=1 decode
+The target Program (`src/targets/qwen4/impl/runtime/`: eager chunks, B=1 decode
 graph, expert cache with admit, fill, commit and calibration warm start, BF16 paged QSA state of one
 lane) on `models/qwen3.8-flash-next-f3-fp8-nvfp4.ninfer`, measured with
 `ninfer_qwen3_8_flash_next_parity` (`tools/parity/qwen3_8_flash_next/`), RTX 5090, PCIe Gen4.

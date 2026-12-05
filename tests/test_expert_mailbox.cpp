@@ -1,7 +1,7 @@
 #include "core/expert_mailbox.h"
 #include "expert_mailbox_word_fuzz.h"
 #include "ninfer/ops/moe_helper_contract.h"
-#include "runtime/expert_helper_device.h"
+#include "targets/qwen4/impl/runtime/expert_helper_device.h"
 
 #include <cuda_runtime_api.h>
 

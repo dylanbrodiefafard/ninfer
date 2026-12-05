@@ -8,7 +8,7 @@
 // reservation of a busy slot and a release of an idle slot are refused, and that construction
 // rejects a record with no slot or with two.
 
-#include "runtime/expert_directory.h"
+#include "targets/qwen4/impl/runtime/expert_directory.h"
 
 #include <algorithm>
 #include <array>

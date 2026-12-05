@@ -84,8 +84,7 @@ endfunction()
 # Experimental Qwen3.8-Flash-Next runtime pieces (CPU and direct I/O; no GPU).
 # Helper startup's fixed-cache budget: header-only arithmetic, no GPU runtime linked.
 add_executable(ninfer_flash_next_graph_memory_test targets/qwen3_8_flash_next/test_graph_memory.cpp)
-target_include_directories(ninfer_flash_next_graph_memory_test PRIVATE
-  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl)
+target_include_directories(ninfer_flash_next_graph_memory_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME ninfer_flash_next_graph_memory_test COMMAND ${NINFER_TEST_LAUNCHER}
   $<TARGET_FILE:ninfer_flash_next_graph_memory_test>)
 set_tests_properties(ninfer_flash_next_graph_memory_test PROPERTIES LABELS cpu)
@@ -153,6 +152,19 @@ target_include_directories(ninfer_qwen3_8_flash_next_engine_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/export)
 set_tests_properties(ninfer_qwen3_8_flash_next_engine_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# The Flash-Next tests include the Qwen4 family runtime as that leaf
+# (src/targets/qwen4/impl/leaf.h).
+foreach(flash_next_test IN ITEMS
+    ninfer_flash_next_graph_memory_test ninfer_flash_next_expert_route_profile_test
+    ninfer_flash_next_speculation_log_test ninfer_flash_next_round_timing_test
+    ninfer_flash_next_expert_side_table_test ninfer_flash_next_expert_directory_test
+    ninfer_flash_next_expert_movement_policy_test ninfer_flash_next_ngram_table_test
+    ninfer_flash_next_ple_feeder_test ninfer_flash_next_speculative_policy_test
+    ninfer_flash_next_flex_demand_test ninfer_flash_next_state_test ninfer_flash_next_kv_tiers_test
+    ninfer_flash_next_expert_record_source_test ninfer_flash_next_expert_residency_test
+    ninfer_flash_next_kv_extents_test ninfer_qwen3_8_flash_next_engine_real_test)
+  ninfer_qwen4_leaf(${flash_next_test} qwen3_8_flash_next MODEL PACKAGE)
+endforeach()
 add_test(NAME ninfer_qwen3_8_flash_next_program_parity_real_test
   COMMAND ${NINFER_TEST_LAUNCHER}
     $<TARGET_FILE:ninfer_qwen3_8_flash_next_engine_real_test> --program-parity)
@@ -176,6 +188,7 @@ ninfer_add_test(ninfer_artifact_reader_test
 ninfer_add_test(ninfer_artifact_direct_stream_real_test
   SOURCES test_artifact_direct_stream_real.cpp
   LIBRARIES ninfer_qwen3_8_flash_next OpenSSL::Crypto)
+ninfer_qwen4_leaf(ninfer_artifact_direct_stream_real_test qwen3_8_flash_next)
 set_tests_properties(ninfer_artifact_direct_stream_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_cache_tensor_identity_test
@@ -790,6 +803,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   ninfer_add_test(ninfer_flash_next_expert_movement_test
     SOURCES targets/qwen3_8_flash_next/test_expert_movement.cpp
     LIBRARIES ninfer_qwen3_8_flash_next)
+  ninfer_qwen4_leaf(ninfer_flash_next_expert_movement_test qwen3_8_flash_next MODEL)
   set_tests_properties(ninfer_flash_next_expert_movement_test PROPERTIES LABELS cpu)
 
   add_test(NAME ninfer_qwen3_8_flash_next_helper_real_test
@@ -804,8 +818,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     SOURCES test_expert_mailbox.cpp test_expert_mailbox_cuda.cu
       $<TARGET_OBJECTS:ninfer_expert_mailbox_test_hip>
     LIBRARIES ninfer_qwen3_8_flash_next Threads::Threads)
-  target_include_directories(ninfer_expert_mailbox_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl)
+  ninfer_qwen4_leaf(ninfer_expert_mailbox_test qwen3_8_flash_next)
   set_target_properties(ninfer_expert_mailbox_test PROPERTIES LINKER_LANGUAGE CXX)
   add_test(NAME ninfer_expert_mailbox_prefill_cancel_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cancel)
@@ -850,12 +863,15 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     LABELS "cuda;hip;slow" TIMEOUT 75)
 
   # Keep the placement oracle independent of both GPU runtimes.
-  set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl/runtime)
+  set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/targets/qwen4/impl/runtime)
   add_executable(ninfer_flash_next_helper_placement_test
     targets/test_flash_next_helper_placement.cpp
     ${helper_runtime_dir}/expert_helper_placement.cpp)
   target_include_directories(ninfer_flash_next_helper_placement_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/include ${helper_runtime_dir}/..)
+    ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+  # The helper headers name no geometry (src/targets/qwen4/impl/leaf_namespace.h).
+  target_compile_definitions(ninfer_flash_next_helper_placement_test PRIVATE
+    NINFER_QWEN4_LEAF_NS=qwen3_8_flash_next)
   add_test(NAME ninfer_flash_next_helper_placement_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_flash_next_helper_placement_test>)
   set_tests_properties(ninfer_flash_next_helper_placement_test PROPERTIES LABELS cpu)
@@ -867,13 +883,16 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
       ${helper_runtime_dir}/expert_helper_upload.cpp
       ${helper_runtime_dir}/expert_helper_placement.cpp
     LIBRARIES ninfer_hip_core)
-  target_include_directories(ninfer_flash_next_helper_upload_test PRIVATE ${helper_runtime_dir}/..)
+  target_include_directories(ninfer_flash_next_helper_upload_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_compile_definitions(ninfer_flash_next_helper_upload_test PRIVATE
+    NINFER_QWEN4_LEAF_NS=qwen3_8_flash_next)
   set_target_properties(ninfer_flash_next_helper_upload_test PROPERTIES LINKER_LANGUAGE CXX)
   set_tests_properties(ninfer_flash_next_helper_upload_test PROPERTIES LABELS hip TIMEOUT 90)
 
   ninfer_add_test(ninfer_flash_next_helper_graph_test
     SOURCES targets/test_flash_next_helper_graph.cpp
     LIBRARIES ninfer_qwen3_8_flash_next)
+  ninfer_qwen4_leaf(ninfer_flash_next_helper_graph_test qwen3_8_flash_next MODEL)
   set_target_properties(ninfer_flash_next_helper_graph_test PROPERTIES LINKER_LANGUAGE CXX)
   set_tests_properties(ninfer_flash_next_helper_graph_test PROPERTIES LABELS "cuda;hip" TIMEOUT 120)
 

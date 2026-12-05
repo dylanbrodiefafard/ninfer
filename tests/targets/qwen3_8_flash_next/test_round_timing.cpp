@@ -2,7 +2,7 @@
 // on each card's own clock, link bytes, invalid-round accounting, per-class aggregation and the
 // report line.
 
-#include "runtime/round_timing.h"
+#include "targets/qwen4/impl/runtime/round_timing.h"
 
 #include <cmath>
 #include <cstdint>

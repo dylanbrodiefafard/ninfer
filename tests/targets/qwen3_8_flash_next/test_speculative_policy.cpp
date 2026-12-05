@@ -1,4 +1,4 @@
-#include "targets/qwen3_8_flash_next/impl/runtime/speculative_policy.h"
+#include "targets/qwen4/impl/runtime/speculative_policy.h"
 
 #include <array>
 #include <cstddef>

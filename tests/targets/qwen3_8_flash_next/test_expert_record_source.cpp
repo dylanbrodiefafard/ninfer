@@ -8,7 +8,7 @@
 
 #include "artifact_fixture.h"
 #include "artifact/reader.h"
-#include "load/expert_record_source.h"
+#include "targets/qwen4/impl/load/expert_record_source.h"
 
 #include <algorithm>
 #include <array>

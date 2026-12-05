@@ -95,7 +95,7 @@ consumes only its allocation, reservation, and execution-view semantics.
 
 The second registered target, `qwen3.8-flash-next/f3-fp8-nvfp4`, is not a Qwen3.6-family
 variant: its 48 hyper-connected MoE layers run through a target-owned lane Program
-(`src/targets/qwen3_8_flash_next/impl/runtime/program.h`). The Engine selects it in the closed
+(`src/targets/qwen4/impl/runtime/program.h`, the Qwen4-family Program the leaf instantiates). The Engine selects it in the closed
 registry (`ActiveTarget` is a two-alternative `std::variant`; `Engine::Impl` holds one
 `ConcurrentExecutor<Instance>` per alternative and dispatches with `std::visit`), and the same
 executor drives it through `EngineProgram`

@@ -10,9 +10,9 @@
 // tail). The helper-mirrors real test exercises bank refills.
 
 #include "pinned_pools.h"
-#include "runtime/expert_residency.h"
-#include "runtime/kv_extents.h"
-#include "runtime/state.h"
+#include "targets/qwen4/impl/runtime/expert_residency.h"
+#include "targets/qwen4/impl/runtime/kv_extents.h"
+#include "targets/qwen4/impl/runtime/state.h"
 #include "runtime/engine/idle_lane_policy.h"
 
 #include "core/device.h"

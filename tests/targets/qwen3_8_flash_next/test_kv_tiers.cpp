@@ -1,8 +1,8 @@
 // Exact complete-state transport at real Flash-Next GDN/PLE/QSA geometry, without trained weights,
 // including continuations too large for the RAM tier, which the disk tier persists directly.
-#include "runtime/state.h"
-#include "runtime/kv_extents.h"
-#include "runtime/cuda_event.h"
+#include "targets/qwen4/impl/runtime/state.h"
+#include "targets/qwen4/impl/runtime/kv_extents.h"
+#include "targets/qwen4/impl/runtime/cuda_event.h"
 #include "cuda_stream_gate.h"
 #include "core/device.h"
 #include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"

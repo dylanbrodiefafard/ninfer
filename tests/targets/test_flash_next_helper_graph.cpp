@@ -1,6 +1,6 @@
 #include "ops/moe_expert_record_reference.h"
-#include "runtime/expert_helper.h"
-#include "runtime/expert_helper_device.h"
+#include "targets/qwen4/impl/runtime/expert_helper.h"
+#include "targets/qwen4/impl/runtime/expert_helper_device.h"
 #include <cuda_runtime_api.h>
 
 #include <algorithm>

@@ -16,9 +16,10 @@ namespace ninfer::targets {
 inline constexpr std::int64_t kDefaultKvIdleHeadroomTokens = 200000;
 
 // Flash-Next's adaptive DFlash2 startup ceilings: the widest default arm of its per-batch table on
-// the primary alone and with the expert helper (qwen3_8_flash_next/impl/runtime/
-// speculative_policy.h checks both against its tables at compile time). A wider ceiling costs
-// verification records, graphs and helper mailbox width the table would never use.
+// the primary alone and with the expert helper (the Qwen4 family's
+// targets/qwen4/impl/runtime/speculative_policy.h checks both against its tables at compile time).
+// A wider ceiling costs verification records, graphs and helper mailbox width the table would never
+// use.
 inline constexpr std::int32_t kFlashNextPrimaryDraftCeiling = 3;
 inline constexpr std::int32_t kFlashNextHelperDraftCeiling  = 5;
 

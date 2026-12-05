@@ -1,4 +1,4 @@
-#include "load/binder.h"
+#include "targets/qwen3_8_flash_next/impl/load/binder.h"
 
 #include "artifact/binder.h"
 #include "artifact/materializer.h"

@@ -4,7 +4,7 @@
 // accessor and the device word, and the file grammar rejects malformed input. The partition's use
 // of the word is checked against its oracle on the GPU (tests/ops/test_moe_expert_partition.cpp).
 
-#include "runtime/expert_side_table.h"
+#include "targets/qwen4/impl/runtime/expert_side_table.h"
 
 #include <cstdint>
 #include <initializer_list>

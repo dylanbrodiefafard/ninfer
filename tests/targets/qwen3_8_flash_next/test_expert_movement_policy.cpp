@@ -6,7 +6,7 @@
 // whose RAM lookups a flex slot serves is not promoted over H, a swap that loses is not planned,
 // NVFP4 is), the decay of the flex/mapped totals, and parameter validation.
 
-#include "runtime/expert_movement_policy.h"
+#include "targets/qwen4/impl/runtime/expert_movement_policy.h"
 
 #include <algorithm>
 #include <array>

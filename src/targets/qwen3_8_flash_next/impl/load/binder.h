@@ -3,10 +3,10 @@
 // Loads a qwen3.8-flash-next .ninfer artifact (docs/maintainer/qwen3.8-flash-next-artifact.md)
 // into the storage behind a ModelView.
 
-#include "model_view.h"
-#include "ngram_table.h"
-#include "load/expert_record_source.h"
-#include "runtime/expert_residency.h"
+#include "targets/qwen4/impl/model_view.h"
+#include "targets/qwen4/impl/ngram_table.h"
+#include "targets/qwen4/impl/load/expert_record_source.h"
+#include "targets/qwen4/impl/runtime/expert_residency.h"
 
 #include "artifact/materializer.h"
 #include "core/arena.h"

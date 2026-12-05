@@ -1,0 +1,91 @@
+#pragma once
+
+#include "targets/qwen4/impl/leaf_namespace.h"
+
+#include "core/hip_device.h"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <span>
+#include <vector>
+
+namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
+struct ExpertHelperUploadStats {
+    std::size_t bytes = 0, records = 0;
+    // Wall time from the uploader's construction to the end of finish(): the whole record pass
+    // the caller ran in between (reading, other destinations and waiting included), not the
+    // transfer time of these records alone.
+    double elapsed_seconds = 0;
+};
+
+/**
+ * Streams exact immutable expert records into one helper bank, in any order and from any thread,
+ * by DMA straight from the caller's host bytes.
+ *
+ * `source` is the host region every record handed to add() lies in (the loader's read slots). The
+ * uploader registers it with HIP for its own lifetime, so the region must outlive the uploader.
+ * The uploader expects `records` records. add() takes record number `ordinal` < records, either
+ * supported codec's exact span inside `source`, and its 256-byte-aligned destination offset in
+ * the bank; each ordinal arrives exactly once. It computes the record's CPU checksum on the
+ * calling thread, then queues the H2D copy from the span and a GPU per-record U64 checksum on the
+ * stream. The span stays borrowed until a fence recorded after the add() has completed: fence(key)
+ * records event `key` (< fences) after every copy queued so far, and wait_fence(key) blocks until
+ * those copies have finished. finish() joins the stream and requires the independently computed
+ * CPU and GPU checksums of every record to agree and the destinations to be disjoint. No staging
+ * copy, host-store registration, repacking or codec conversion.
+ *
+ * Invalid geometry, a source outside the region, a repeated ordinal or an unfinished upload throw
+ * std::invalid_argument or std::logic_error; API failures and checksum mismatches throw HipError.
+ * A failed add() poisons the uploader: every later add() and finish() throws. settle() poisons it
+ * and waits until the stream reads no source byte, for a caller that must release a borrowed span
+ * on a failure path. The destination and the stream must outlive the uploader. Its destructor
+ * joins every queued transfer before the registration ends, so a source is never unregistered or
+ * freed while referenced, including on unwinds; a failed synchronization there or in settle()
+ * terminates, since the borrowed memory could otherwise be freed under the DMA.
+ */
+class ExpertHelperUploader {
+public:
+    ExpertHelperUploader(HipBuffer& destination, const HipStream& stream, std::size_t records,
+                         std::span<std::byte> source, std::size_t fences);
+    ~ExpertHelperUploader();
+    ExpertHelperUploader(const ExpertHelperUploader&)            = delete;
+    ExpertHelperUploader& operator=(const ExpertHelperUploader&) = delete;
+
+    // Returns the CPU checksum (expert_record_checksum) of `source`.
+    std::uint64_t add(std::size_t ordinal, std::span<const std::byte> source,
+                      std::size_t destination_offset);
+    void fence(std::size_t key);
+    void wait_fence(std::size_t key) const;
+    void settle() noexcept;
+
+    // Device bytes an uploader of `records` records allocates: one U64 checksum per record.
+    [[nodiscard]] static constexpr std::size_t device_bytes(std::size_t records) noexcept {
+        return records * sizeof(std::uint64_t);
+    }
+
+    // Joins the stream and verifies every record; after all `records` were added.
+    [[nodiscard]] ExpertHelperUploadStats finish();
+
+private:
+    struct Placement {
+        std::size_t offset = 0, bytes = 0;
+        bool added = false;
+    };
+
+    HipBuffer& destination_;
+    const HipStream& stream_;
+    std::span<std::byte> source_;
+    HipHostRegistration registration_;
+    std::vector<HipEvent> fences_;
+    mutable std::mutex mutex_;
+    HipBuffer device_checksums_;
+    HipPinnedBuffer checksums_;
+    std::vector<std::uint64_t> expected_;
+    std::vector<Placement> placements_;
+    std::size_t added_ = 0;
+    bool poisoned_     = false;
+    std::chrono::steady_clock::time_point started_;
+};
+} // namespace ninfer::targets::NINFER_QWEN4_LEAF_NS

@@ -1,4 +1,4 @@
-#include "runtime/graph_memory.h"
+#include "targets/qwen4/impl/runtime/graph_memory.h"
 
 #include <iostream>
 #include <limits>

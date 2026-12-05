@@ -6,7 +6,7 @@
 // the index assignment. No GPU is used; peak resident memory must stay far below the 50 GB
 // streamed.
 #include "artifact/reader.h"
-#include "load/expert_record_source.h"
+#include "targets/qwen4/impl/load/expert_record_source.h"
 #include "ninfer/ops/moe_expert_record.h"
 
 #include <openssl/evp.h>

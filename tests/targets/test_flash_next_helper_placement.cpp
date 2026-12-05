@@ -1,5 +1,5 @@
-#include "runtime/expert_helper_placement.h"
-#include "runtime/expert_helper_profile.h"
+#include "targets/qwen4/impl/runtime/expert_helper_placement.h"
+#include "targets/qwen4/impl/runtime/expert_helper_profile.h"
 
 #include <algorithm>
 #include <array>

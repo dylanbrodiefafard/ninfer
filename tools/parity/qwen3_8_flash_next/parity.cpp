@@ -8,10 +8,10 @@
 #include "ninfer/engine.h"
 #include "product/speculative_options.h"
 
-#include "load/binder.h"
+#include "targets/qwen3_8_flash_next/impl/load/binder.h"
 #include "artifact/reader.h"
-#include "runtime/forward.h"
-#include "runtime/program.h"
+#include "targets/qwen4/impl/runtime/forward.h"
+#include "targets/qwen4/impl/runtime/program.h"
 
 #include "core/arena.h"
 #include "core/device.h"
