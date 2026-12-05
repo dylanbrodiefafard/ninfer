@@ -468,7 +468,8 @@ void verify_parity(const Inputs& inputs) {
     ninfer::DeviceBuffer prefill_hidden(std::size_t{widest} * fn::kHidden * sizeof(std::uint16_t));
     ninfer::DeviceBuffer prefill_logits(std::size_t{widest} * fn::kVocabRows *
                                         sizeof(std::uint16_t));
-    ninfer::WorkspaceArena prefill_work(ninfer::ops::hyper_connection_read_workspace_bytes(widest));
+    ninfer::WorkspaceArena prefill_work(ninfer::ops::hyper_connection_read_workspace_bytes(
+        ninfer::ops::kFlashNextHyperConnection, widest));
     for (const std::uint32_t seed : {73U, 901U}) {
         const Tokens prompt = prompt_tokens(seed == 73U ? 1024U : 4097U, seed);
         const auto open     = [&] {

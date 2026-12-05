@@ -176,20 +176,18 @@ enum class HyperConnectionKind : std::uint8_t {
 
 HyperConnectionPlan bind_hyper_connection(artifact::Binder& binder, const std::string& prefix,
                                           HyperConnectionKind kind) {
-    const bool has_write = kind == HyperConnectionKind::BlockRead;
+    constexpr ops::HyperConnectionGeometry kConnection = ops::kFlashNextHyperConnection;
+    const bool has_write                               = kind == HyperConnectionKind::BlockRead;
     HyperConnectionPlan plan{
-        .norm =
-            bind_blob(binder, prefix + "/norm", NumericFormat::BF16, {ops::kHyperConnectionFlat}),
-        .down      = bind_matrix(binder, prefix + "/down", ops::kHyperConnectionRank,
-                                 ops::kHyperConnectionFlat, kFp8),
-        .up        = bind_matrix(binder, prefix + "/up", ops::kHyperConnectionFlat,
-                                 ops::kHyperConnectionRank, kFp8),
-        .write     = {},
+        .norm  = bind_blob(binder, prefix + "/norm", NumericFormat::BF16, {kConnection.flat()}),
+        .down  = bind_matrix(binder, prefix + "/down", kConnection.rank, kConnection.flat(), kFp8),
+        .up    = bind_matrix(binder, prefix + "/up", kConnection.flat(), kConnection.rank, kFp8),
+        .write = {},
         .has_write = has_write,
     };
     if (has_write) {
         plan.write = bind_blob(binder, prefix + "/write", NumericFormat::BF16,
-                               {ops::kHyperConnectionStreams, ops::kHyperConnectionFlat});
+                               {ops::kHyperConnectionStreams, kConnection.flat()});
     }
     return plan;
 }

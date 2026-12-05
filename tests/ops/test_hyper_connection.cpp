@@ -3,12 +3,14 @@
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "ops/op_tester.h"
+#include "ops/sanitizer_scope.h"
 
 #include <cmath>
 #include <cstdint>
 #include <exception>
 #include <iostream>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace ninfer;
@@ -16,14 +18,17 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kHidden  = ops::kHyperConnectionHidden;
+using ops::HyperConnectionGeometry;
+
 constexpr std::int32_t kStreams = ops::kHyperConnectionStreams;
-constexpr std::int32_t kFlat    = ops::kHyperConnectionFlat;
-constexpr std::int32_t kRank    = ops::kHyperConnectionRank;
+
+std::string geometry_name(HyperConnectionGeometry geometry) {
+    return geometry == ops::kFlashNextHyperConnection ? "flash-next" : "qwen4";
+}
 
 // x and the injected residual are FP32 results rounded once to BF16 (relative 2^-8); the absolute
 // term covers FP32 reassociation of near-cancelling stream sums. write_scale stays FP32: its
-// error is the FP32 reassociation of a 10240-term dot product before the sigmoid.
+// error is the FP32 reassociation of a 4H-term dot product (10240 or 8192) before the sigmoid.
 constexpr PointwiseCriterion bf16_output_criterion() {
     return {/*absolute*/ 1.0e-4, /*relative*/ 4.05e-3};
 }
@@ -135,73 +140,77 @@ private:
     GuardedDeviceBuffer payload_;
 };
 
+// Weights of one geometry: H = hidden, F = 4H.
 struct Weights {
-    std::vector<float> norm;  // BF16-represented [10240]
-    Fp8Matrix down;           // [320,10240]
-    Fp8Matrix up;             // [10240,320]
-    std::vector<float> write; // BF16-represented [4,10240]
+    std::vector<float> norm;  // BF16-represented [F]
+    Fp8Matrix down;           // [rank,F]
+    Fp8Matrix up;             // [F,rank]
+    std::vector<float> write; // BF16-represented [4,F]
 };
 
 struct Expected {
-    std::vector<double> x;           // [T][2560]
+    std::vector<double> x;           // [T][H]
     std::vector<double> write_scale; // [T][4]
 };
 
 // FP64 evaluation of the complete read from the represented inputs (see the Op contract): BF16
 // residual, norm and write, and down/up decoded exactly as code times row multiplier.
-Expected read_oracle(const std::vector<float>& residual, const Weights& w, std::int32_t tokens,
-                     bool with_write) {
-    Expected out{std::vector<double>(static_cast<std::size_t>(tokens) * kHidden),
+Expected read_oracle(HyperConnectionGeometry geometry, const std::vector<float>& residual,
+                     const Weights& w, std::int32_t tokens, bool with_write) {
+    const std::int32_t hidden = geometry.hidden;
+    const std::int32_t flat   = geometry.flat();
+    const std::int32_t rank   = geometry.rank;
+    Expected out{std::vector<double>(static_cast<std::size_t>(tokens) * hidden),
                  std::vector<double>(static_cast<std::size_t>(tokens) * kStreams)};
-    std::vector<double> down(static_cast<std::size_t>(kRank) * kFlat);
-    std::vector<double> up(static_cast<std::size_t>(kFlat) * kRank);
-    for (std::int32_t row = 0; row < kRank; ++row) {
-        for (std::int32_t k = 0; k < kFlat; ++k) {
-            down[std::size_t(row) * kFlat + k] = w.down.value(row, k);
+    std::vector<double> down(static_cast<std::size_t>(rank) * flat);
+    std::vector<double> up(static_cast<std::size_t>(flat) * rank);
+    for (std::int32_t row = 0; row < rank; ++row) {
+        for (std::int32_t k = 0; k < flat; ++k) {
+            down[std::size_t(row) * flat + k] = w.down.value(row, k);
         }
     }
-    for (std::int32_t row = 0; row < kFlat; ++row) {
-        for (std::int32_t k = 0; k < kRank; ++k) {
-            up[std::size_t(row) * kRank + k] = w.up.value(row, k);
+    for (std::int32_t row = 0; row < flat; ++row) {
+        for (std::int32_t k = 0; k < rank; ++k) {
+            up[std::size_t(row) * rank + k] = w.up.value(row, k);
         }
     }
-    std::vector<double> normalized(kFlat), u(kRank);
+    std::vector<double> normalized(flat), u(rank);
     for (std::int32_t t = 0; t < tokens; ++t) {
-        const float* r = residual.data() + static_cast<std::size_t>(t) * kFlat;
+        const float* r = residual.data() + static_cast<std::size_t>(t) * flat;
         for (std::int32_t i = 0; i < kStreams; ++i) {
             double sum = 0.0;
-            for (std::int32_t d = 0; d < kHidden; ++d) {
-                sum += double(r[i * kHidden + d]) * r[i * kHidden + d];
+            for (std::int32_t d = 0; d < hidden; ++d) {
+                sum += double(r[i * hidden + d]) * r[i * hidden + d];
             }
-            const double inverse = 1.0 / std::sqrt(sum / kHidden + 1.0e-6);
-            for (std::int32_t d = 0; d < kHidden; ++d) {
-                const std::int32_t k = i * kHidden + d;
+            const double inverse = 1.0 / std::sqrt(sum / hidden + 1.0e-6);
+            for (std::int32_t d = 0; d < hidden; ++d) {
+                const std::int32_t k = i * hidden + d;
                 normalized[k]        = double(r[k]) * inverse * (1.0 + double(w.norm[k]));
             }
         }
-        for (std::int32_t row = 0; row < kRank; ++row) {
+        for (std::int32_t row = 0; row < rank; ++row) {
             double sum = 0.0;
-            for (std::int32_t k = 0; k < kFlat; ++k) {
-                sum += down[std::size_t(row) * kFlat + k] * normalized[k];
+            for (std::int32_t k = 0; k < flat; ++k) {
+                sum += down[std::size_t(row) * flat + k] * normalized[k];
             }
             const double a = sum / 4.0;
             u[row]         = a * sigmoid(a);
         }
-        for (std::int32_t d = 0; d < kHidden; ++d) {
+        for (std::int32_t d = 0; d < hidden; ++d) {
             double mixed = 0.0;
             for (std::int32_t i = 0; i < kStreams; ++i) {
-                const std::size_t row = std::size_t(i) * kHidden + d;
+                const std::size_t row = std::size_t(i) * hidden + d;
                 double logit          = 0.0;
-                for (std::int32_t k = 0; k < kRank; ++k) { logit += up[row * kRank + k] * u[k]; }
+                for (std::int32_t k = 0; k < rank; ++k) { logit += up[row * rank + k] * u[k]; }
                 mixed += sigmoid(logit) * normalized[row];
             }
-            out.x[std::size_t(t) * kHidden + d] = mixed / 4.0;
+            out.x[std::size_t(t) * hidden + d] = mixed / 4.0;
         }
         if (with_write) {
             for (std::int32_t i = 0; i < kStreams; ++i) {
                 double sum = 0.0;
-                for (std::int32_t k = 0; k < kFlat; ++k) {
-                    sum += double(w.write[std::size_t(i) * kFlat + k]) * normalized[k];
+                for (std::int32_t k = 0; k < flat; ++k) {
+                    sum += double(w.write[std::size_t(i) * flat + k]) * normalized[k];
                 }
                 out.write_scale[std::size_t(t) * kStreams + i] = 2.0 * sigmoid(sum / 4.0);
             }
@@ -216,42 +225,45 @@ GuardedDeviceBuffer upload(const std::vector<std::uint16_t>& bits) {
     return buffer;
 }
 
-int run_case(std::int32_t tokens, bool with_write, std::uint32_t seed) {
-    const std::string label =
-        "hyper_connection T=" + std::to_string(tokens) + (with_write ? " write" : " final");
+int run_case(HyperConnectionGeometry geometry, std::int32_t tokens, bool with_write,
+             std::uint32_t seed) {
+    const std::int32_t hidden = geometry.hidden;
+    const std::int32_t flat   = geometry.flat();
+    const std::int32_t rank   = geometry.rank;
+    const std::string label   = "hyper_connection " + geometry_name(geometry) +
+                                " T=" + std::to_string(tokens) + (with_write ? " write" : " final");
     // Streams at distinct scales, as a deep residual's streams drift apart.
-    std::vector<float> residual(static_cast<std::size_t>(tokens) * kFlat);
+    std::vector<float> residual(static_cast<std::size_t>(tokens) * flat);
     fill_uniform(residual, seed, -1.0F, 1.0F);
     for (std::size_t k = 0; k < residual.size(); ++k) {
-        const std::int32_t stream = static_cast<std::int32_t>((k / kHidden) % kStreams);
+        const std::int32_t stream = static_cast<std::int32_t>((k / hidden) % kStreams);
         residual[k] *= 0.25F * float(1 << (2 * stream));
     }
-    // Row norms of the former uniform BF16 fixture (+-0.05 over 10240 and +-0.12 over 320 inputs),
-    // which keep u and the gate logits in the sigmoid's sensitive range.
-    Weights w{std::vector<float>(kFlat),
-              Fp8Matrix(kRank, kFlat, seed + 2, 0.05 * std::sqrt(kFlat / 3.0)),
-              Fp8Matrix(kFlat, kRank, seed + 3, 0.12 * std::sqrt(kRank / 3.0)),
-              std::vector<float>(std::size_t(kStreams) * kFlat)};
+    // Row norms of uniform weights (+-0.05 over the F down inputs and +-0.12 over the rank up
+    // inputs), which keep u and the gate logits in the sigmoid's sensitive range.
+    Weights w{std::vector<float>(flat),
+              Fp8Matrix(rank, flat, seed + 2, 0.05 * std::sqrt(flat / 3.0)),
+              Fp8Matrix(flat, rank, seed + 3, 0.12 * std::sqrt(rank / 3.0)),
+              std::vector<float>(std::size_t(kStreams) * flat)};
     fill_uniform(w.norm, seed + 1, -0.3F, 0.6F);
     fill_uniform(w.write, seed + 4, -0.03F, 0.03F);
     for (auto* v : {&residual, &w.norm, &w.write}) { round_to_bf16(*v); }
-    const Expected expected = read_oracle(residual, w, tokens, with_write);
+    const Expected expected = read_oracle(geometry, residual, w, tokens, with_write);
 
     const auto residual_bits = encode_bf16(residual);
     auto device_residual     = upload(residual_bits);
     auto device_norm         = upload(encode_bf16(w.norm));
     auto device_write        = upload(encode_bf16(w.write));
-    GuardedDeviceBuffer device_x(static_cast<std::size_t>(tokens) * kHidden *
-                                 sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_x(static_cast<std::size_t>(tokens) * hidden * sizeof(std::uint16_t));
     GuardedDeviceBuffer device_scale(static_cast<std::size_t>(tokens) * kStreams * sizeof(float));
 
-    Tensor residual_tensor(device_residual.data(), DType::BF16, {kHidden, kStreams, tokens});
+    Tensor residual_tensor(device_residual.data(), DType::BF16, {hidden, kStreams, tokens});
     ops::HyperConnectionWeights weights{
-        Tensor(device_norm.data(), DType::BF16, {kFlat}), w.down.weight(), w.up.weight(),
-        with_write ? Tensor(device_write.data(), DType::BF16, {kFlat, kStreams}) : Tensor{}};
-    Tensor x_tensor(device_x.data(), DType::BF16, {kHidden, tokens});
+        Tensor(device_norm.data(), DType::BF16, {flat}), w.down.weight(), w.up.weight(),
+        with_write ? Tensor(device_write.data(), DType::BF16, {flat, kStreams}) : Tensor{}};
+    Tensor x_tensor(device_x.data(), DType::BF16, {hidden, tokens});
     Tensor scale_tensor(device_scale.data(), DType::FP32, {kStreams, tokens});
-    WorkspaceArena workspace(ops::hyper_connection_read_workspace_bytes(tokens));
+    WorkspaceArena workspace(ops::hyper_connection_read_workspace_bytes(geometry, tokens));
     ops::hyper_connection_read(residual_tensor, weights, x_tensor, scale_tensor, workspace,
                                nullptr);
     cuda_synchronize();
@@ -275,7 +287,7 @@ int run_case(std::int32_t tokens, bool with_write, std::uint32_t seed) {
                                  write_scale_criterion());
 
     // In-place inject of a block output through the device write scales just produced.
-    std::vector<float> block(static_cast<std::size_t>(tokens) * kHidden);
+    std::vector<float> block(static_cast<std::size_t>(tokens) * hidden);
     fill_uniform(block, seed + 5, -3.0F, 3.0F);
     round_to_bf16(block);
     auto device_block = upload(encode_bf16(block));
@@ -284,14 +296,14 @@ int run_case(std::int32_t tokens, bool with_write, std::uint32_t seed) {
         for (std::int32_t i = 0; i < kStreams; ++i) {
             // The oracle consumes the represented FP32 write scales the Op published.
             const double scale = scales[std::size_t(t) * kStreams + i];
-            for (std::int32_t d = 0; d < kHidden; ++d) {
-                const std::size_t k = std::size_t(t) * kFlat + std::size_t(i) * kHidden + d;
+            for (std::int32_t d = 0; d < hidden; ++d) {
+                const std::size_t k = std::size_t(t) * flat + std::size_t(i) * hidden + d;
                 injected[k] =
-                    double(residual[k]) + scale * double(block[std::size_t(t) * kHidden + d]);
+                    double(residual[k]) + scale * double(block[std::size_t(t) * hidden + d]);
             }
         }
     }
-    Tensor block_tensor(device_block.data(), DType::BF16, {kHidden, tokens});
+    Tensor block_tensor(device_block.data(), DType::BF16, {hidden, tokens});
     ops::hyper_connection_inject(residual_tensor, block_tensor, scale_tensor, residual_tensor,
                                  nullptr);
     cuda_synchronize();
@@ -304,7 +316,7 @@ int run_case(std::int32_t tokens, bool with_write, std::uint32_t seed) {
         // edge against the same oracle, independently of inject's separately checked rounding.
         const auto represented = from_device_bf16(device_residual.data(), residual.size());
         const std::vector<float> next_residual(represented.begin(), represented.end());
-        const Expected next = read_oracle(next_residual, w, tokens, true);
+        const Expected next = read_oracle(geometry, next_residual, w, tokens, true);
         device_residual.copy_from_host(residual_bits.data(), device_residual.bytes());
         // Pageable H2D copies may return before DMA completes; the graph uses a nonblocking stream.
         cuda_synchronize();
@@ -331,71 +343,171 @@ int run_case(std::int32_t tokens, bool with_write, std::uint32_t seed) {
     return failures;
 }
 
-int run_broadcast(std::int32_t tokens, std::uint32_t seed) {
-    std::vector<float> embedding(static_cast<std::size_t>(tokens) * kHidden);
+int run_broadcast(HyperConnectionGeometry geometry, std::int32_t tokens, std::uint32_t seed) {
+    const std::int32_t hidden = geometry.hidden;
+    const std::int32_t flat   = geometry.flat();
+    std::vector<float> embedding(static_cast<std::size_t>(tokens) * hidden);
     fill_uniform(embedding, seed, -4.0F, 4.0F);
     const auto bits       = encode_bf16(embedding);
     auto device_embedding = upload(bits);
-    GuardedDeviceBuffer device_residual(static_cast<std::size_t>(tokens) * kFlat *
+    GuardedDeviceBuffer device_residual(static_cast<std::size_t>(tokens) * flat *
                                         sizeof(std::uint16_t));
-    Tensor embedding_tensor(device_embedding.data(), DType::BF16, {kHidden, tokens});
-    Tensor residual_tensor(device_residual.data(), DType::BF16, {kHidden, kStreams, tokens});
+    Tensor embedding_tensor(device_embedding.data(), DType::BF16, {hidden, tokens});
+    Tensor residual_tensor(device_residual.data(), DType::BF16, {hidden, kStreams, tokens});
     ops::hyper_connection_broadcast(embedding_tensor, residual_tensor, nullptr);
     cuda_synchronize();
-    std::vector<std::uint16_t> expected(static_cast<std::size_t>(tokens) * kFlat);
+    std::vector<std::uint16_t> expected(static_cast<std::size_t>(tokens) * flat);
     for (std::int32_t t = 0; t < tokens; ++t) {
         for (std::int32_t i = 0; i < kStreams; ++i) {
-            for (std::int32_t d = 0; d < kHidden; ++d) {
-                expected[std::size_t(t) * kFlat + std::size_t(i) * kHidden + d] =
-                    bits[std::size_t(t) * kHidden + d];
+            for (std::int32_t d = 0; d < hidden; ++d) {
+                expected[std::size_t(t) * flat + std::size_t(i) * hidden + d] =
+                    bits[std::size_t(t) * hidden + d];
             }
         }
     }
+    const std::string label = "hyper_connection_broadcast " + geometry_name(geometry);
     int failures =
-        verify_exact("hyper_connection_broadcast",
+        verify_exact(label.c_str(),
                      from_device<std::uint16_t>(device_residual.data(), expected.size()), expected);
-    failures += device_residual.verify_guards("hyper_connection_broadcast residual");
+    failures += device_residual.verify_guards(label + " residual");
+    return failures;
+}
+
+// Shapes outside the registered geometries, and operands of mixed geometries, are rejected before
+// any work is enqueued.
+int run_invalid_cases() {
+    constexpr std::int32_t kTokens           = 2;
+    const HyperConnectionGeometry flash_next = ops::kFlashNextHyperConnection;
+    const HyperConnectionGeometry qwen4      = ops::kQwen4HyperConnection;
+    GuardedDeviceBuffer residual(static_cast<std::size_t>(kTokens) * flash_next.flat() *
+                                 sizeof(std::uint16_t));
+    GuardedDeviceBuffer embedding(static_cast<std::size_t>(kTokens) * flash_next.hidden *
+                                  sizeof(std::uint16_t));
+    GuardedDeviceBuffer norm(static_cast<std::size_t>(flash_next.flat()) * sizeof(std::uint16_t));
+    Fp8Matrix down(flash_next.rank, flash_next.flat(), 5U, 1.0);
+    Fp8Matrix up(flash_next.flat(), flash_next.rank, 7U, 1.0);
+    WorkspaceArena workspace(ops::hyper_connection_read_workspace_bytes(flash_next, kTokens));
+    int failures = 0;
+    failures += expect_invalid_argument(
+        [&] {
+            Tensor wide(residual.data(), DType::BF16, {3072, kStreams, 1});
+            Tensor narrow(embedding.data(), DType::BF16, {3072, 1});
+            ops::hyper_connection_broadcast(narrow, wide, nullptr);
+        },
+        "hyper_connection_broadcast accepted an unregistered hidden width");
+    failures += expect_invalid_argument(
+        [&] {
+            // A Qwen4 residual and norm with Flash-Next projections: the down shape is rejected.
+            Tensor residual_tensor(residual.data(), DType::BF16, {qwen4.hidden, kStreams, kTokens});
+            Tensor x(embedding.data(), DType::BF16, {qwen4.hidden, kTokens});
+            Tensor no_write;
+            const ops::HyperConnectionWeights weights{
+                Tensor(norm.data(), DType::BF16, {qwen4.flat()}), down.weight(), up.weight(),
+                Tensor{}};
+            ops::hyper_connection_read(residual_tensor, weights, x, no_write, workspace, nullptr);
+        },
+        "hyper_connection_read accepted Flash-Next weights for a Qwen4 residual");
+    failures += expect_invalid_argument(
+        [&] {
+            static_cast<void>(ops::hyper_connection_read_workspace_bytes(
+                HyperConnectionGeometry{qwen4.hidden, flash_next.rank}, 1));
+        },
+        "hyper_connection_read_workspace_bytes accepted an unregistered geometry");
+    return failures;
+}
+
+// The full sweep covers both registered geometries over every route boundary: SIMT decode at T=1;
+// the small-T Tensor Core route boundaries at T=2 (SIMT down, Tensor Core up), T=3 (both on Tensor
+// Cores), T=8/9 (one -> two 8-token MMA tiles, partial at T=7, 12 and 13), T=8/9/10 (fused ->
+// separately finished gate input), T=16/17 (second 16-token tile) and T=31/32/33 (back to SIMT
+// with 64 hidden indices per up CTA); the prefill Tensor Core route boundary at T=159/160/161,
+// partial prefill tiles (T=523), and widths of 2048-token chunks with a small-T remainder
+// (Flash-Next T=4100, Qwen4 T=4116 with a separately finished remainder) or a SIMT remainder
+// (Qwen4 T=2100); with and without the write projection. T=1, 20 and 32 also qualify a captured
+// inject/read edge.
+int run_full() {
+    const HyperConnectionGeometry flash_next = ops::kFlashNextHyperConnection;
+    const HyperConnectionGeometry qwen4      = ops::kQwen4HyperConnection;
+    int failures                             = run_broadcast(flash_next, 5, 11U);
+    failures += run_case(flash_next, 1, true, 101U);
+    failures += run_case(flash_next, 1, false, 103U);
+    failures += run_case(flash_next, 2, true, 107U);
+    failures += run_case(flash_next, 3, false, 139U);
+    failures += run_case(flash_next, 7, true, 109U);
+    failures += run_case(flash_next, 8, true, 113U);
+    failures += run_case(flash_next, 9, true, 127U);
+    failures += run_case(flash_next, 10, true, 129U);
+    failures += run_case(flash_next, 12, true, 131U);
+    failures += run_case(flash_next, 12, false, 137U);
+    failures += run_case(flash_next, 13, true, 211U);
+    failures += run_case(flash_next, 13, false, 223U);
+    failures += run_case(flash_next, 16, true, 217U);
+    failures += run_case(flash_next, 17, false, 219U);
+    failures += run_case(flash_next, 17, true, 221U);
+    failures += run_case(flash_next, 20, true, 225U);
+    failures += run_case(flash_next, 24, true, 231U);
+    failures += run_case(flash_next, 31, true, 227U);
+    failures += run_case(flash_next, 32, true, 229U);
+    failures += run_case(flash_next, 33, false, 233U);
+    failures += run_case(flash_next, 159, true, 239U);
+    failures += run_case(flash_next, 160, true, 241U);
+    failures += run_case(flash_next, 161, false, 251U);
+    failures += run_case(flash_next, 523, true, 307U);
+    failures += run_case(flash_next, 4100, true, 401U);
+
+    failures += run_broadcast(qwen4, 5, 13U);
+    failures += run_case(qwen4, 1, true, 1101U);
+    failures += run_case(qwen4, 1, false, 1103U);
+    failures += run_case(qwen4, 2, true, 1107U);
+    failures += run_case(qwen4, 3, false, 1139U);
+    failures += run_case(qwen4, 7, true, 1109U);
+    failures += run_case(qwen4, 8, true, 1113U);
+    failures += run_case(qwen4, 9, true, 1127U);
+    failures += run_case(qwen4, 10, false, 1129U);
+    failures += run_case(qwen4, 13, true, 1211U);
+    failures += run_case(qwen4, 16, true, 1217U);
+    failures += run_case(qwen4, 17, false, 1219U);
+    failures += run_case(qwen4, 20, true, 1225U);
+    failures += run_case(qwen4, 31, true, 1227U);
+    failures += run_case(qwen4, 32, true, 1229U);
+    failures += run_case(qwen4, 33, false, 1233U);
+    failures += run_case(qwen4, 100, true, 1235U);
+    failures += run_case(qwen4, 159, true, 1239U);
+    failures += run_case(qwen4, 160, true, 1241U);
+    failures += run_case(qwen4, 161, false, 1251U);
+    failures += run_case(qwen4, 523, true, 1307U);
+    failures += run_case(qwen4, 2100, true, 1401U);
+    failures += run_case(qwen4, 4116, true, 1409U);
+    failures += run_invalid_cases();
+    return failures;
+}
+
+// compute-sanitizer cases: every kernel instantiation of both geometries once (SIMT down and up at
+// T=1, the one-row-per-warp SIMT down with the small-T fused up at T=2, the one-tile small-T down
+// at T=3, the two-tile small-T down with the separate finish at T=17, the two-row SIMT down with
+// the wide up at T=33, and the prefill route at T=160), with and without write, plus broadcast
+// and inject.
+int run_sanitizer() {
+    int failures = 0;
+    for (const HyperConnectionGeometry geometry :
+         {ops::kFlashNextHyperConnection, ops::kQwen4HyperConnection}) {
+        failures += run_broadcast(geometry, 3, 11U);
+        failures += run_case(geometry, 1, true, 101U);
+        failures += run_case(geometry, 2, false, 107U);
+        failures += run_case(geometry, 3, true, 139U);
+        failures += run_case(geometry, 17, true, 221U);
+        failures += run_case(geometry, 33, true, 233U);
+        failures += run_case(geometry, 160, false, 241U);
+    }
     return failures;
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (require_cuda() != 0) { return 1; }
     try {
-        int failures = run_broadcast(5, 11U);
-        // SIMT decode at T=1; the small-T Tensor Core route boundaries at T=2 (SIMT down, Tensor
-        // Core up), T=3 (both on Tensor Cores), T=8/9 (one -> two 8-token MMA tiles, partial at
-        // T=7, 12 and 13), T=8/9/10 (fused -> separately finished gate input), T=16/17 (second
-        // 16-token tile) and T=31/32/33 (back to SIMT with 64 hidden indices per up CTA);
-        // the prefill Tensor Core route boundary at T=159/160/161,
-        // partial prefill tiles (T=523), and a width of two 2048-token chunks and a small-T
-        // remainder (T=4100); with and without the write projection.
-        failures += run_case(1, true, 101U);
-        failures += run_case(1, false, 103U);
-        failures += run_case(2, true, 107U);
-        failures += run_case(3, false, 139U);
-        failures += run_case(7, true, 109U);
-        failures += run_case(8, true, 113U);
-        failures += run_case(9, true, 127U);
-        failures += run_case(10, true, 129U);
-        failures += run_case(12, true, 131U);
-        failures += run_case(12, false, 137U);
-        failures += run_case(13, true, 211U);
-        failures += run_case(13, false, 223U);
-        failures += run_case(16, true, 217U);
-        failures += run_case(17, false, 219U);
-        failures += run_case(17, true, 221U);
-        failures += run_case(20, true, 225U);
-        failures += run_case(24, true, 231U);
-        failures += run_case(31, true, 227U);
-        failures += run_case(32, true, 229U);
-        failures += run_case(33, false, 233U);
-        failures += run_case(159, true, 239U);
-        failures += run_case(160, true, 241U);
-        failures += run_case(161, false, 251U);
-        failures += run_case(523, true, 307U);
-        failures += run_case(4100, true, 401U);
+        const int failures = sanitizer_scope(argc, argv) ? run_sanitizer() : run_full();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " hyper_connection\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

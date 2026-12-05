@@ -13,15 +13,12 @@
 #include <cuda_fp8.h>
 
 #include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr int kHidden    = kHyperConnectionHidden;
 constexpr int kStreams   = kHyperConnectionStreams;
-constexpr int kFlat      = kHyperConnectionFlat;
-constexpr int kRank      = kHyperConnectionRank;
-constexpr int kRows      = kHyperConnectionProjectedRows;
 constexpr int kSplits    = kHyperConnectionKSplits;
 constexpr int kTokenTile = kHyperConnectionTokenTile;
 constexpr int kThreads   = 256;
@@ -30,37 +27,68 @@ constexpr int kWarps     = kThreads / kWarpSize;
 // One 16-byte word holds 16 E4M3FN codes or 8 BF16 values.
 constexpr int kCodesPerWord = 16;
 constexpr int kBf16PerWord  = 8;
-static_assert(kRows == kRank + kStreams);
 // Split s is exactly residual stream s, so its partial dot products share stream s's inverse RMS.
-static_assert(kSplits == kStreams && kFlat / kSplits == kHidden);
+static_assert(kSplits == kStreams);
 static_assert(kTokenTile <= kWarpSize);
 
 // Down/write projection: a warp-wide step covers kChunk inputs, one 16-code word per lane.
-constexpr int kChunk  = kWarpSize * kCodesPerWord;
-constexpr int kChunks = kHidden / kChunk;
-static_assert(kHidden % kChunk == 0);
-// Activation staging: each tile token's 2560 split inputs are kSplitWords BF16 words, staged raw
-// in shared memory once, together with the split's norm words.
-constexpr int kSplitWords = kHidden / kBf16PerWord;
+constexpr int kChunk = kWarpSize * kCodesPerWord;
 static_assert(kTokenTile <= kWarps);
-// Prefetched weight words per lane: a down warp holds kRowsPerWarp <= 2 rows of kChunks code
-// words, a write warp one BF16 row of 2 * kChunks words.
-constexpr int kPrefetchWords = 2 * kChunks;
 // The write rows are projected by warps 0..3 of one extra row group.
 static_assert(kStreams <= kWarps);
 
-// Up projection: four lanes cover one 320-code row with kUpWordsPerLane words each, so a warp
-// pass projects kUpRowsPerPass rows. Two warps serve each stream.
+// Up projection: four lanes cover one code row of rank inputs with Shape::kUpWordsPerLane words
+// each, so a warp pass projects kUpRowsPerPass rows. Two warps serve each stream.
 constexpr int kUpLanesPerRow  = 4;
-constexpr int kUpWordsPerLane = kRank / (kCodesPerWord * kUpLanesPerRow);
 constexpr int kUpRowsPerPass  = kWarpSize / kUpLanesPerRow;
 constexpr int kWarpsPerStream = kWarps / kStreams;
-static_assert(kRank % (kCodesPerWord * kUpLanesPerRow) == 0 && kWarps % kStreams == 0);
+static_assert(kWarps % kStreams == 0);
+
+// Geometry tags: every kernel and tiling is templated on one of these types, whose kGeometry is a
+// registered geometry. (nvcc's kernel stubs do not accept class-type non-type template arguments,
+// so the value travels inside a type.)
+struct FlashNextTag {
+    static constexpr HyperConnectionGeometry kGeometry = kFlashNextHyperConnection;
+};
+
+struct Qwen4Tag {
+    static constexpr HyperConnectionGeometry kGeometry = kQwen4HyperConnection;
+};
+
+// Compile-time dimensions of the geometry of tag G shared by the routes (Flash-Next / Qwen4 values
+// in comments). Route-specific tilings derive from these where the routes define them.
+template <class G>
+struct Shape {
+    static constexpr int kHidden = G::kGeometry.hidden;                           // 2560 / 2048
+    static constexpr int kFlat   = G::kGeometry.flat();                           // 10240 / 8192
+    static constexpr int kRank   = G::kGeometry.rank;                             // 320 / 256
+    static constexpr int kRows   = hyper_connection_projected_rows(G::kGeometry); // 324 / 260
+    // SIMT down/write: a split's H inputs are kChunks warp-wide steps (5 / 4) and kSplitWords
+    // BF16 words (320 / 256), staged raw in shared memory once per tile token together with the
+    // split's norm words. Prefetched weight words per lane: a down warp holds kRowsPerWarp <= 2
+    // rows of kChunks code words, a write warp one BF16 row of 2 * kChunks words.
+    static constexpr int kChunks        = kHidden / kChunk;
+    static constexpr int kSplitWords    = kHidden / kBf16PerWord;
+    static constexpr int kPrefetchWords = 2 * kChunks;
+    // SIMT up: code words per lane of a row (5 / 4).
+    static constexpr int kUpWordsPerLane = kRank / (kCodesPerWord * kUpLanesPerRow);
+    // Bytes of the up code plane [F,rank]; a multiple of 16.
+    static constexpr int kUpCodeBytes = kFlat * kRank;
+
+    static_assert(kFlat / kSplits == kHidden);
+    static_assert(kHidden % kChunk == 0);
+    static_assert(kRank % (kCodesPerWord * kUpLanesPerRow) == 0);
+    static_assert(kUpCodeBytes % 16 == 0);
+    // Partials rows are read as float4 (small_up_kernel), so a row of kRows floats keeps 16-byte
+    // alignment.
+    static_assert(kRows % 4 == 0);
+};
 
 // Route selection. A single token tile streams every down row once with one row per warp (164
-// CTAs); wider launches keep two rows per warp so each staged activation serves both rows. The up
-// projection keeps 16 hidden indices per CTA (160 CTAs per tile) through kUpNarrowMaxTokens and
-// otherwise 64, which amortizes the per-CTA gate prologue over four times the weight bytes.
+// CTAs for Flash-Next, 132 for Qwen4); wider launches keep two rows per warp so each staged
+// activation serves both rows. The up projection keeps 16 hidden indices per CTA (160 / 128 CTAs
+// per tile) through kUpNarrowMaxTokens and otherwise 64, which amortizes the per-CTA gate prologue
+// over four times the weight bytes.
 constexpr int kDownNarrowMaxTokens = kTokenTile;
 constexpr int kUpNarrowMaxTokens   = 4 * kTokenTile;
 constexpr int kUpNarrowHidden      = 16;
@@ -78,10 +106,6 @@ __device__ __forceinline__ void unpack_bf16x8(const uint4& packed, float* out) {
         out[2 * i + 1] = __uint_as_float(words[i] & 0xFFFF0000U);
     }
 }
-
-// Bytes of the up code plane [10240,320]; a multiple of 16.
-constexpr int kUpCodeBytes = kFlat * kRank;
-static_assert(kUpCodeBytes % 16 == 0);
 
 // Asynchronous bulk prefetch of [address, address + bytes) into L2 (no shared memory, no
 // completion tracking). address is 16-byte aligned and bytes a positive multiple of 16.
@@ -108,7 +132,7 @@ __device__ __forceinline__ void decode_e4m3x16(const uint4& packed, float* out) 
 }
 
 // Shared position of BF16 word w = 2l + h (inputs 8w .. 8w+7) of chunk c within one staged
-// 2560-input row: (2c + h) * 32 + l. Lane l's two words of a chunk are then the l-th 16-byte slot
+// H-input row: (2c + h) * 32 + l. Lane l's two words of a chunk are then the l-th 16-byte slot
 // of two 512-byte runs, so a warp's loads are free of bank conflicts.
 __device__ __forceinline__ int staged_word(int word) {
     const int chunk = word / (kChunk / kBf16PerWord);
@@ -117,16 +141,17 @@ __device__ __forceinline__ int staged_word(int word) {
 }
 
 // Raw split activations and norm of one CTA: residual words [token][kSplitWords] and norm words
-// [kSplitWords], both in staged_word order. 46080 bytes.
+// [kSplitWords], both in staged_word order. 46080 bytes for Flash-Next, 36864 for Qwen4.
+template <class G>
 struct DownStage {
-    uint4 residual[kTokenTile][kSplitWords];
-    uint4 norm[kSplitWords];
+    uint4 residual[kTokenTile][Shape<G>::kSplitWords];
+    uint4 norm[Shape<G>::kSplitWords];
 };
 
 // weights[row][i] *= (1 + norm) for the lane's 16 inputs of one chunk; folding the gain into the
 // weights once serves every token.
-template <int kRows, int kAccRows>
-__device__ __forceinline__ void apply_gain(const DownStage& stage, int chunk, int lane,
+template <int kRows, int kAccRows, class G>
+__device__ __forceinline__ void apply_gain(const DownStage<G>& stage, int chunk, int lane,
                                            float (&weights)[kAccRows][kCodesPerWord]) {
     float gain[kCodesPerWord];
     unpack_bf16x8(stage.norm[2 * chunk * kWarpSize + lane], gain);
@@ -142,10 +167,10 @@ __device__ __forceinline__ void apply_gain(const DownStage& stage, int chunk, in
 
 // acc[row][token] += sum over the lane's 16 inputs of weights[row][i] * R[token][i] for the tile's
 // tokens; kAccRows >= kRows lets a one-row write warp share a two-row accumulator.
-template <int kRows, int kAccRows>
+template <int kRows, int kAccRows, class G>
 __device__ __forceinline__ void
-accumulate_chunk(const float (&weights)[kAccRows][kCodesPerWord], const DownStage& stage, int chunk,
-                 int lane, int tile_tokens, float (&acc)[kAccRows][kTokenTile]) {
+accumulate_chunk(const float (&weights)[kAccRows][kCodesPerWord], const DownStage<G>& stage,
+                 int chunk, int lane, int tile_tokens, float (&acc)[kAccRows][kTokenTile]) {
     static_assert(kRows <= kAccRows);
 #pragma unroll
     for (int token = 0; token < kTokenTile; ++token) {
@@ -163,9 +188,9 @@ accumulate_chunk(const float (&weights)[kAccRows][kCodesPerWord], const DownStag
     }
 }
 
-// Grid (kRank / (8 kRowsPerWarp) down row groups + 1 write group when write is present, 4 splits,
-// ceil(T/8) token tiles), block 256 (8 warps), 46080 bytes of dynamic shared memory (DownStage).
-// Split s reduces the inputs of residual stream s.
+// Grid (rank / (8 kRowsPerWarp) down row groups + 1 write group when write is present, 4 splits,
+// ceil(T/8) token tiles), block 256 (8 warps), dynamic shared memory DownStage<G>. Split s reduces
+// the H inputs of residual stream s.
 //
 // Warp w of a down group owns rows 8 kRowsPerWarp blockIdx.x + kRowsPerWarp w + r; warp w < 4 of
 // the write group owns write row w (its other warps only stage). Before waiting on the producer of
@@ -176,26 +201,34 @@ accumulate_chunk(const float (&weights)[kAccRows][kCodesPerWord], const DownStag
 //
 // After the wait, the tile's residual rows of the split are copied raw with cp.async (one round
 // trip); a cp.async wait and one barrier publish the stage. Lane l then multiplies inputs
-// 16l .. 16l+15 of each of the five 512-input chunks: it decodes its code words, folds (1 + norm)
-// into them, and accumulates every tile token, with no further barrier. FP8 rows accumulate the
-// decoded codes, so a row's multiplier is applied once to its finished sum. Lane sums are
-// warp-reduced and lane 0 writes partials[s][t][row] = multiplier * sum_k W[row,k] R[t,k]
+// 16l .. 16l+15 of each of the H / 512 (5 / 4) 512-input chunks: it decodes its code words, folds
+// (1 + norm) into them, and accumulates every tile token, with no further barrier. FP8 rows
+// accumulate the decoded codes, so a row's multiplier is applied once to its finished sum. Lane
+// sums are warp-reduced and lane 0 writes partials[s][t][row] = multiplier * sum_k W[row,k] R[t,k]
 // (1 + norm[k]); the inverse RMS is applied by the up kernel. These unnormalized FP32 sums require
 // the |R (1 + norm) W| dot products to stay within FP32 range, as the stream sums of squares
 // already must. In CTAs of row group 0, warp t < T_tile also sums R[t,k]^2 over the stream from the
 // stage and publishes square_sums[s][t].
-template <int kRowsPerWarp>
+template <class G, int kRowsPerWarp>
 __global__ void __launch_bounds__(kThreads)
     down_write_kernel(const std::uint16_t* __restrict__ residual,
                       const uint4* __restrict__ norm_weight, const uint4* __restrict__ down_codes,
                       const std::uint16_t* __restrict__ down_scales,
                       const uint4* __restrict__ write_weight, const std::uint8_t* up_codes,
                       float* __restrict__ partials, float* __restrict__ square_sums, int tokens) {
+    using S                    = Shape<G>;
+    constexpr int kHidden      = S::kHidden;
+    constexpr int kFlat        = S::kFlat;
+    constexpr int kRank        = S::kRank;
+    constexpr int kRows        = S::kRows;
+    constexpr int kChunks      = S::kChunks;
+    constexpr int kSplitWords  = S::kSplitWords;
+    constexpr int kUpCodeBytes = S::kUpCodeBytes;
     static_assert(kRowsPerWarp == 1 || kRowsPerWarp == 2);
     static_assert(kRank % (kWarps * kRowsPerWarp) == 0);
     constexpr int kDownGroups = kRank / (kWarps * kRowsPerWarp);
     extern __shared__ uint4 dynamic_shared[];
-    DownStage& stage = *reinterpret_cast<DownStage*>(dynamic_shared);
+    DownStage<G>& stage = *reinterpret_cast<DownStage<G>*>(dynamic_shared);
 
     const int warp        = static_cast<int>(threadIdx.x) / kWarpSize;
     const int lane        = static_cast<int>(threadIdx.x) % kWarpSize;
@@ -209,7 +242,7 @@ __global__ void __launch_bounds__(kThreads)
                   : kRank + warp;
     const int split_input = split * kHidden;
 
-    uint4 words[kPrefetchWords];
+    uint4 words[S::kPrefetchWords];
     float multiplier[kRowsPerWarp];
     if (down_warp) {
 #pragma unroll
@@ -321,36 +354,43 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-// Grid (2560 / kHiddenPerCta hidden groups, ceil(T/8) token tiles), block 256 (8 warps).
+// Grid (H / kHiddenPerCta hidden groups, ceil(T/8) token tiles), block 256 (8 warps).
 //
 // Warp w serves stream i = w / 2 and lane l row group g = l / 4: in pass p it projects up row
-// i*2560 + d for hidden index d = kHiddenPerCta blockIdx.x + (w % 2) kHiddenPerCta / 2 + 8p + g.
-// Lane l holds the row's code words 4s + j (s = 0..4, j = l % 4), i.e. inputs 16(4s+j) .. +15, so
-// one warp load reads 64 consecutive bytes of each of eight consecutive rows. Pass 0's words are
-// copied into shared memory (cp.async, 20 KiB) and its multiplier and the (1 + norm) gains of the
-// thread's mix items are loaded before waiting on down_write; later passes load one pass ahead.
+// i*H + d for hidden index d = kHiddenPerCta blockIdx.x + (w % 2) kHiddenPerCta / 2 + 8p + g.
+// Lane l holds the row's code words 4s + j (s = 0 .. rank/64 - 1, i.e. 0..4 / 0..3, j = l % 4),
+// i.e. inputs 16(4s+j) .. +15, so one warp load reads 64 consecutive bytes of each of eight
+// consecutive rows. Pass 0's words are copied into shared memory (cp.async, 256 rank / 4 bytes: 20
+// / 16 KiB) and its multiplier and the (1 + norm) gains of the thread's mix items are loaded before
+// waiting on down_write; later passes load one pass ahead.
 //
 // After the wait every producer-dependent load of the prologue and the mix is issued at once (the
 // thread's partials, the square sums, its mix residual values). Prologue, two barriers:
-// inverse_rms[t][s] = rsqrt(square_sums[s][t] / 2560 + 1e-6), then u[t][r] = SiLU(sum_s
+// inverse_rms[t][s] = rsqrt(square_sums[s][t] / H + 1e-6), then u[t][r] = SiLU(sum_s
 // inverse_rms[t][s] partials[s][t][r] / 4) for the tile's tokens. Input 16(4s+j) + 4q + e is stored
 // as element e of u float4 (4s+q)*4 + j: for one (s, q) the four lanes of a row read 64 consecutive
 // bytes, which the eight row groups share as a broadcast. CTA x = 0 also finishes write_scale = 2
-// sigmoid(sum_s inverse_rms[t][s] partials[s][t][320 + i] / 4).
+// sigmoid(sum_s inverse_rms[t][s] partials[s][t][rank + i] / 4).
 //
 // Each pass accumulates the decoded codes against u, reduces over the row's four lanes, and lane
 // j = 0 stores sigmoid(multiplier * sum) to gates[t][i][d]. After one barrier mix item
 // (tid + 256m) of each thread forms x[t][d] = (1/4) sum_i gate_i * R[t,i,d] inverse_rms[t][i] (1 +
-// norm[i*2560 + d]).
-template <int kHiddenPerCta>
+// norm[i*H + d]).
+template <class G, int kHiddenPerCta>
 __global__ void __launch_bounds__(kThreads)
     up_mix_kernel(const std::uint16_t* __restrict__ residual,
                   const std::uint16_t* __restrict__ norm_weight, const uint4* __restrict__ up_codes,
                   const std::uint16_t* __restrict__ up_scales, const float* __restrict__ partials,
                   const float* __restrict__ square_sums, std::uint16_t* __restrict__ x,
                   float* __restrict__ write_scale, int tokens) {
-    constexpr int kHiddenPerWarp = kHiddenPerCta / kWarpsPerStream;
-    constexpr int kPasses        = kHiddenPerWarp / kUpRowsPerPass;
+    using S                       = Shape<G>;
+    constexpr int kHidden         = S::kHidden;
+    constexpr int kFlat           = S::kFlat;
+    constexpr int kRank           = S::kRank;
+    constexpr int kRows           = S::kRows;
+    constexpr int kUpWordsPerLane = S::kUpWordsPerLane;
+    constexpr int kHiddenPerWarp  = kHiddenPerCta / kWarpsPerStream;
+    constexpr int kPasses         = kHiddenPerWarp / kUpRowsPerPass;
     static_assert(kHidden % kHiddenPerCta == 0 && kHiddenPerWarp % kUpRowsPerPass == 0);
     __shared__ float4 u[kTokenTile][kRank / 4];
     __shared__ float inverse_rms[kTokenTile][kStreams];
@@ -591,19 +631,22 @@ __global__ void __launch_bounds__(kThreads)
 // into the gate input u (as a hi/lo BF16 pair), the inverse RMS and the write scales, and
 // mma_up_kernel projects u and mixes.
 
-// Down/write rows padded to whole 16-row MMA tiles: 320 down rows, 4 write rows, 12 zero rows.
-constexpr int kMmaRows            = 336;
 constexpr int kMmaBlockK          = 64;
-constexpr int kMmaStreamKTiles    = kHidden / kMmaBlockK;
 constexpr int kMmaDownBlockRows   = 48;
 constexpr int kMmaDownBlockTokens = 128;
 constexpr int kMmaDownThreads     = 256;
 constexpr int kMmaDownWarpTokens  = kMmaDownBlockTokens / (kMmaDownThreads / kWarpSize);
 constexpr int kMmaDownRowMmas     = kMmaDownBlockRows / 16;
 constexpr int kMmaDownTokenMmas   = kMmaDownWarpTokens / 8;
-static_assert(kMmaRows % kMmaDownBlockRows == 0 && kMmaRows >= kRows && kMmaRows % 16 == 0);
-static_assert(kFlat % kMmaBlockK == 0 && kHidden % kMmaBlockK == 0 && kMmaBlockK == 64);
+static_assert(kMmaBlockK == 64 && kMmaDownBlockRows % 16 == 0);
 static_assert(kMmaDownWarpTokens % 8 == 0 && kMmaDownBlockTokens * 2 == kMmaDownThreads);
+
+// Down/write rows padded to whole 48-row tiles: rank down rows, 4 write rows and zero rows
+// (Flash-Next 336 = 320 + 4 + 12, seven tiles; Qwen4 288 = 256 + 4 + 28, six tiles, whose last tile
+// holds down rows 240..255 besides the write rows).
+template <class G>
+constexpr int kMmaRows =
+    (Shape<G>::kRows + kMmaDownBlockRows - 1) / kMmaDownBlockRows * kMmaDownBlockRows;
 
 constexpr int kMmaUpHidden      = 32;
 constexpr int kMmaUpBlockRows   = kStreams * kMmaUpHidden;
@@ -614,8 +657,6 @@ constexpr int kMmaUpWarpTokens  = 32;
 constexpr int kMmaUpWarpsTokens = kMmaUpBlockTokens / kMmaUpWarpTokens;
 constexpr int kMmaUpRowMmas     = kMmaUpWarpRows / 16;
 constexpr int kMmaUpTokenMmas   = kMmaUpWarpTokens / 8;
-constexpr int kMmaUpKTiles      = kRank / kMmaBlockK;
-static_assert(kRank % kMmaBlockK == 0 && kHidden % kMmaUpHidden == 0);
 static_assert((kMmaUpBlockRows / kMmaUpWarpRows) * kMmaUpWarpsTokens * kWarpSize == kMmaUpThreads);
 
 __device__ __forceinline__ std::uint32_t bf16x2_bits(__nv_bfloat162 pair) {
@@ -643,12 +684,13 @@ struct MmaDownShared {
     std::uint16_t norm[kMmaBlockK];
 };
 
-// Grid (336 / 48 row tiles, ceil(T / 128) token tiles, 4 splits), block 256 (8 warps), dynamic
-// shared memory MmaDownShared. Split s reduces the 2560 inputs of residual stream s for 48
-// projected rows (row tile 6 holds the write rows 320..323 and 12 zero rows) and 128 tokens; warp w
-// owns tokens 16w .. 16w+15 of every row (3 x 2 m16n8 tiles). It produces the SIMT route's
-// workspace: partials[s][t][row] = multiplier * sum_k W[row,k] R[t,k] (1 + norm[k]) and, in row
-// tile 0, square_sums[s][t] = sum_k R[t,k]^2.
+// Grid (kMmaRows<G> / 48 row tiles (7 / 6), ceil(T / 128) token tiles, 4 splits), block 256 (8
+// warps), dynamic shared memory MmaDownShared. Split s reduces the H inputs (H / 64 k tiles: 40 /
+// 32) of residual stream s for 48 projected rows (the last row tile holds the write rows
+// rank..rank+3, the zero rows and, for Qwen4, down rows 240..255) and 128 tokens; warp w owns
+// tokens 16w .. 16w+15 of every row (3 x 2 m16n8 tiles). It produces the SIMT route's workspace:
+// partials[s][t][row] = multiplier * sum_k W[row,k] R[t,k] (1 + norm[k]) and, in row tile 0,
+// square_sums[s][t] = sum_k R[t,k]^2.
 //
 // Per 64-input k tile, one cp.async group stages the codes, write-row and norm words (single
 // buffer) and the residual tile (double buffer). After the group completes and a barrier, every
@@ -657,6 +699,7 @@ struct MmaDownShared {
 // 64 inputs); a second barrier publishes the weight tiles and frees the code buffer for the next
 // tile's copies, issued before the 4 x 12 MMAs of this tile. The first barrier of the next tile
 // retires this tile's operand reads.
+template <class G>
 __global__ void __launch_bounds__(kMmaDownThreads)
     mma_down_kernel(const std::uint16_t* __restrict__ residual,
                     const std::uint16_t* __restrict__ norm_weight,
@@ -664,6 +707,12 @@ __global__ void __launch_bounds__(kMmaDownThreads)
                     const std::uint16_t* __restrict__ down_scales,
                     const std::uint16_t* __restrict__ write_weight, float* __restrict__ partials,
                     float* __restrict__ square_sums, int tokens) {
+    constexpr int kHidden          = Shape<G>::kHidden;
+    constexpr int kFlat            = Shape<G>::kFlat;
+    constexpr int kRank            = Shape<G>::kRank;
+    constexpr int kRows            = Shape<G>::kRows;
+    constexpr int kMmaStreamKTiles = kHidden / kMmaBlockK;
+    static_assert(kHidden % kMmaBlockK == 0);
     extern __shared__ uint4 dynamic_shared[];
     MmaDownShared& shared = *reinterpret_cast<MmaDownShared*>(dynamic_shared);
 
@@ -855,21 +904,27 @@ __global__ void __launch_bounds__(kMmaDownThreads)
     }
 }
 
-// Grid (T), block 352 (11 warps). Finishes the Tensor Core route's gate input from the split
-// partials: thread r < 320 of token t stores u = SiLU(sum_s inverse_rms[t][s] partials[s][t][r] /
-// 4) as its hi/lo BF16 pair to u_hi/u_lo[t][r]; thread 320 + i stores write_scale[t][i] =
-// 2 sigmoid(sum_s inverse_rms[t][s] partials[s][t][320 + i] / 4) when write is present; thread
-// i < 4 stores inverse_rms[t][i] = rsqrt(square_sums[i][t] / 2560 + 1e-6) for the up kernel.
-// No shared memory is used. Every CTA triggers at entry so the dependent up kernel can stage
-// immutable weights before waiting for the finished activations.
-constexpr int kMmaFinishThreads = 352;
-static_assert(kMmaFinishThreads >= kRows && kMmaFinishThreads % kWarpSize == 0);
+// One thread per projected row, rounded up to whole warps: 352 (11 warps) for Flash-Next, 288 (9
+// warps) for Qwen4.
+template <class G>
+constexpr int kMmaFinishThreads = (Shape<G>::kRows + kWarpSize - 1) / kWarpSize * kWarpSize;
 
-__global__ void __launch_bounds__(kMmaFinishThreads)
+// Grid (T), block kMmaFinishThreads<G>. Finishes the Tensor Core route's gate input from the split
+// partials: thread r < rank of token t stores u = SiLU(sum_s inverse_rms[t][s] partials[s][t][r] /
+// 4) as its hi/lo BF16 pair to u_hi/u_lo[t][r]; thread rank + i stores write_scale[t][i] = 2
+// sigmoid(sum_s inverse_rms[t][s] partials[s][t][rank + i] / 4) when write is present; thread i < 4
+// stores inverse_rms[t][i] = rsqrt(square_sums[i][t] / H + 1e-6) for the up kernel. No shared
+// memory is used. Every CTA triggers at entry so the dependent up kernel can stage immutable
+// weights before waiting for the finished activations.
+template <class G>
+__global__ void __launch_bounds__(kMmaFinishThreads<G>)
     mma_finish_kernel(const float* partials, const float* square_sums,
                       std::uint16_t* __restrict__ u_hi, std::uint16_t* __restrict__ u_lo,
                       float* __restrict__ inverse_rms_out, float* __restrict__ write_scale,
                       int tokens) {
+    constexpr int kHidden = Shape<G>::kHidden;
+    constexpr int kRank   = Shape<G>::kRank;
+    constexpr int kRows   = Shape<G>::kRows;
     pdl::trigger_dependents();
     const int row        = static_cast<int>(threadIdx.x);
     const std::int64_t t = blockIdx.x;
@@ -908,18 +963,19 @@ struct MmaUpShared {
 static_assert(sizeof(float) * kMmaUpBlockTokens * kMmaUpBlockRows <=
               sizeof(MmaUpShared::u_hi) + sizeof(MmaUpShared::u_lo));
 
-// Grid (2560 / 32 hidden groups, ceil(T / 64) token tiles), block 256 (8 warps: 4 row x 2 token),
-// dynamic shared memory MmaUpShared. Local row m = 32 i + h of the CTA is up row
-// i*2560 + 32 blockIdx.x + h, so the CTA holds all four gates of its 32 hidden indices; warp w owns
+// Grid (H / 32 hidden groups (80 / 64), ceil(T / 64) token tiles), block 256 (8 warps: 4 row x 2
+// token), dynamic shared memory MmaUpShared. Local row m = 32 i + h of the CTA is up row
+// i*H + 32 blockIdx.x + h, so the CTA holds all four gates of its 32 hidden indices; warp w owns
 // local rows 32 (w / 2) .. +31 and tokens 32 (w % 2) .. +31 (2 x 4 m16n8 tiles).
 //
-// Five 64-input k tiles: one cp.async group per tile stages the codes (single buffer) and the
-// u_hi/u_lo tiles (double buffer); the first tile's codes are copied before the PDL wait. After the
-// group completes and a barrier, the codes are widened exactly to BF16; a second barrier publishes
-// them and frees the code buffer for the next copies, issued before the 4 x 16 MMAs of the tile.
-// Epilogue: gates[t][m] = sigmoid(multiplier * acc) to shared memory, a barrier, then thread
-// (h = tid % 32, token tid / 32 + 8j) forms x[t][d] = (1/4) sum_i gates[t][32 i + h] *
-// R[t,i,d] inverse_rms[t][i] (1 + norm[i*2560 + d]) for d = 32 blockIdx.x + h.
+// rank / 64 (5 / 4) 64-input k tiles: one cp.async group per tile stages the codes (single buffer)
+// and the u_hi/u_lo tiles (double buffer); the first tile's codes are copied before the PDL wait.
+// After the group completes and a barrier, the codes are widened exactly to BF16; a second barrier
+// publishes them and frees the code buffer for the next copies, issued before the 4 x 16 MMAs of
+// the tile. Epilogue: gates[t][m] = sigmoid(multiplier * acc) to shared memory, a barrier, then
+// thread (h = tid % 32, token tid / 32 + 8j) forms x[t][d] = (1/4) sum_i gates[t][32 i + h] *
+// R[t,i,d] inverse_rms[t][i] (1 + norm[i*H + d]) for d = 32 blockIdx.x + h.
+template <class G>
 __global__ void __launch_bounds__(kMmaUpThreads)
     mma_up_kernel(const std::uint16_t* __restrict__ residual,
                   const std::uint16_t* __restrict__ norm_weight,
@@ -927,6 +983,11 @@ __global__ void __launch_bounds__(kMmaUpThreads)
                   const std::uint16_t* __restrict__ up_scales, const std::uint16_t* u_hi,
                   const std::uint16_t* u_lo, const float* inverse_rms,
                   std::uint16_t* __restrict__ x, int tokens) {
+    constexpr int kHidden      = Shape<G>::kHidden;
+    constexpr int kFlat        = Shape<G>::kFlat;
+    constexpr int kRank        = Shape<G>::kRank;
+    constexpr int kMmaUpKTiles = kRank / kMmaBlockK;
+    static_assert(kRank % kMmaBlockK == 0 && kHidden % kMmaUpHidden == 0);
     extern __shared__ uint4 dynamic_shared[];
     MmaUpShared& shared = *reinterpret_cast<MmaUpShared*>(dynamic_shared);
 
@@ -1113,26 +1174,37 @@ constexpr int kSmallChunkK     = 64;
 constexpr int kSmallLaneInputs = kSmallChunkK / 4;
 static_assert(kSmallLaneInputs == kCodesPerWord);
 
-// Down/write: one CTA per 16-row MMA tile and split; its 20 warps each reduce 128 of the split's
-// 2560 inputs (two chunks).
-constexpr int kSmallDownWarps   = 20;
-constexpr int kSmallDownThreads = kSmallDownWarps * kWarpSize;
-constexpr int kSmallDownChunks  = kHidden / (kSmallDownWarps * kSmallChunkK);
-constexpr int kSmallWriteTile   = kRank / 16;
-static_assert(kHidden % (kSmallDownWarps * kSmallChunkK) == 0 && kRank % 16 == 0);
+// Down/write: each warp reduces kSmallDownChunks 64-input chunks (128 inputs) of the split.
+constexpr int kSmallDownChunks = 2;
+// Up: one CTA per 16 hidden indices, i.e. one 16-row MMA tile per stream.
+constexpr int kSmallUpHidden = 16;
 static_assert(kStreams <= 8);
 
-// Up: one CTA per 16 hidden indices, i.e. one 16-row MMA tile per stream; warp w serves stream
-// w / 5 and chunk w % 5 of the 320 rank inputs.
-constexpr int kSmallUpHidden  = 16;
-constexpr int kSmallUpChunks  = kRank / kSmallChunkK;
-constexpr int kSmallUpWarps   = kStreams * kSmallUpChunks;
-constexpr int kSmallUpThreads = kSmallUpWarps * kWarpSize;
-// BF16 elements per staged u row: a 656-byte stride puts the 16-byte words a phase of eight lanes
-// reads ((g, q) for two consecutive g) in eight distinct 4-bank groups.
-constexpr int kSmallUStride = kRank + 8;
-static_assert(kRank % kSmallChunkK == 0 && kHidden % kSmallUpHidden == 0);
-static_assert((kSmallUStride * 2 / 16) % 2 == 1);
+// Small-T tilings of one registered geometry (Flash-Next / Qwen4 values in comments).
+template <class G>
+struct SmallShape {
+    // Down/write: one CTA per 16-row MMA tile and split; its H / 128 warps (20 / 16) each reduce
+    // 128 of the split's H inputs. The rank / 16 down tiles (20 / 16) are followed by write tile
+    // kSmallWriteTile.
+    static constexpr int kDownWarps   = Shape<G>::kHidden / (kSmallDownChunks * kSmallChunkK);
+    static constexpr int kDownThreads = kDownWarps * kWarpSize;
+    static constexpr int kWriteTile   = Shape<G>::kRank / 16;
+    // Up: warp w serves stream w / (rank / 64) and 64-input chunk w % (rank / 64) of the rank
+    // inputs, so rank / 64 (5 / 4) chunk warps per stream and 4 rank / 64 warps (20 / 16) per CTA.
+    static constexpr int kUpChunks  = Shape<G>::kRank / kSmallChunkK;
+    static constexpr int kUpWarps   = kStreams * kUpChunks;
+    static constexpr int kUpThreads = kUpWarps * kWarpSize;
+    // BF16 elements per staged u row: an odd number of 16-byte words per row (656 / 528 bytes)
+    // puts the 16-byte words a phase of eight lanes reads ((g, q) for two consecutive g) in eight
+    // distinct 4-bank groups.
+    static constexpr int kUStride = Shape<G>::kRank + 8;
+
+    static_assert(Shape<G>::kHidden % (kSmallDownChunks * kSmallChunkK) == 0);
+    static_assert(kDownThreads <= 1024 && Shape<G>::kRank % 16 == 0);
+    static_assert(Shape<G>::kRank % kSmallChunkK == 0 && Shape<G>::kHidden % kSmallUpHidden == 0);
+    static_assert(kUpThreads <= 1024);
+    static_assert((kUStride * 2 / 16) % 2 == 1);
+};
 
 // Widens the four E4M3 codes of word to the A-fragment pairs of one k step: low holds codes 0, 1
 // and high codes 2, 3.
@@ -1152,19 +1224,19 @@ __device__ __forceinline__ void words_of(const uint4& value, std::uint32_t* out)
 // Shared memory of small_down_kernel (dynamic): weights holds each lane's own staged words (codes
 // of rows g and g + 8, or the two BF16 words of write row g); sums and squares carry the per-warp
 // partial results to the cross-warp reduction.
-template <int kTokenMmas>
+template <class G, int kTokenMmas>
 struct SmallDownShared {
-    uint4 weights[kSmallDownWarps][kSmallDownChunks][2][kWarpSize];
-    float sums[kSmallDownWarps][kTokenMmas * 4][kWarpSize];
-    float squares[kSmallDownWarps][kTokenMmas * 8];
+    uint4 weights[SmallShape<G>::kDownWarps][kSmallDownChunks][2][kWarpSize];
+    float sums[SmallShape<G>::kDownWarps][kTokenMmas * 4][kWarpSize];
+    float squares[SmallShape<G>::kDownWarps][kTokenMmas * 8];
 };
 
-// Grid (20 down tiles + 1 write tile when write is present, 4 splits, ceil(T / 16)),
-// block 640 (20 warps),
-// dynamic shared memory SmallDownShared. CTA (m, s) projects rows 16m .. 16m+15 (tile 20: write
-// rows 320..323 and 12 zero rows) over the inputs of residual stream s and token tile 16
-// blockIdx.z. Warp w reduces split inputs 128w .. 128w+127; lane (g, q) handles rows 16m + g and
-// 16m + g + 8, token 8n + g of MMA tile n, and inputs 64c + 16q .. +15 of the warp's chunk c.
+// Grid (rank / 16 down tiles (20 / 16) + 1 write tile when write is present, 4 splits,
+// ceil(T / 16)), block kDownThreads (640 / 512: 20 / 16 warps), dynamic shared memory
+// SmallDownShared. CTA (m, s) projects rows 16m .. 16m+15 (write tile rank / 16: write rows
+// rank..rank+3 and 12 zero rows) over the inputs of residual stream s and token tile 16 blockIdx.z.
+// Warp w reduces split inputs 128w .. 128w+127; lane (g, q) handles rows 16m + g and 16m + g + 8,
+// token 8n + g of MMA tile n, and inputs 64c + 16q .. +15 of the warp's chunk c.
 //
 // Before waiting on the producer of residual, every lane copies its own weight words into shared
 // memory with cp.async (register loads may be sunk below the wait) and loads its norm words; the
@@ -1173,18 +1245,26 @@ struct SmallDownShared {
 // waits for its own copies (each lane reads back only its own words), and runs 4 k steps x
 // kTokenMmas x 2 (hi, lo) MMAs per chunk. Row tile 0 also sums its lanes' squared residual
 // values. The per-warp accumulators go to shared memory, one barrier, and thread i < 128
-// kTokenMmas sums one accumulator element over the 20 warps and stores partials[s][t][row] =
-// multiplier * sum_k W[row,k] R[t,k] (1 + norm[k]); row tile 0 also stores square_sums[s][t].
-template <int kTokenMmas>
-__global__ void __launch_bounds__(kSmallDownThreads)
+// kTokenMmas sums one accumulator element over the warps and stores partials[s][t][row] =
+// multiplier * sum_k W[row,k] R[t,k] (1 + norm[k]); in row tile 0 thread 128 kTokenMmas + t also
+// stores square_sums[s][t].
+template <class G, int kTokenMmas>
+__global__ void __launch_bounds__(SmallShape<G>::kDownThreads)
     small_down_kernel(const std::uint16_t* __restrict__ residual,
                       const uint4* __restrict__ norm_weight,
                       const std::uint8_t* __restrict__ down_codes,
                       const std::uint16_t* __restrict__ down_scales,
                       const std::uint16_t* __restrict__ write_weight, const std::uint8_t* up_codes,
                       float* __restrict__ partials, float* __restrict__ square_sums, int tokens) {
+    constexpr int kHidden         = Shape<G>::kHidden;
+    constexpr int kFlat           = Shape<G>::kFlat;
+    constexpr int kRank           = Shape<G>::kRank;
+    constexpr int kRows           = Shape<G>::kRows;
+    constexpr int kUpCodeBytes    = Shape<G>::kUpCodeBytes;
+    constexpr int kSmallDownWarps = SmallShape<G>::kDownWarps;
+    static_assert(kTokenMmas * (4 * kWarpSize + 8) <= SmallShape<G>::kDownThreads);
     extern __shared__ uint4 dynamic_shared[];
-    auto& shared = *reinterpret_cast<SmallDownShared<kTokenMmas>*>(dynamic_shared);
+    auto& shared = *reinterpret_cast<SmallDownShared<G, kTokenMmas>*>(dynamic_shared);
 
     const int tid         = static_cast<int>(threadIdx.x);
     const int warp        = tid / kWarpSize;
@@ -1195,7 +1275,7 @@ __global__ void __launch_bounds__(kSmallDownThreads)
     const int split       = static_cast<int>(blockIdx.y);
     const int token_begin = static_cast<int>(blockIdx.z) * kSmallTileTokens;
     const int tile_tokens = min(kTokenMmas * 8, tokens - token_begin);
-    const bool write_tile = tile == kSmallWriteTile;
+    const bool write_tile = tile == SmallShape<G>::kWriteTile;
     const bool squares    = tile == 0;
     const int row_a       = tile * 16 + gid;
     const auto input      = [&](int chunk) {
@@ -1352,42 +1432,43 @@ __global__ void __launch_bounds__(kSmallDownThreads)
 }
 
 // Shared memory of small_up_kernel (dynamic): each lane's own staged code words (rows g and g + 8),
-// the gate input u as BF16 hi/lo [token][kSmallUStride], the per-warp accumulators, the gates
+// the gate input u as BF16 hi/lo [token][kUStride], the per-warp accumulators, the gates
 // [token][stream][hidden], and the inverse RMS [token][stream].
-template <int kTokenMmas>
+template <class G, int kTokenMmas>
 struct SmallUpShared {
-    uint4 codes[kSmallUpWarps][2][kWarpSize];
-    std::uint16_t u_hi[kTokenMmas * 8][kSmallUStride];
-    std::uint16_t u_lo[kTokenMmas * 8][kSmallUStride];
-    float sums[kSmallUpWarps][kTokenMmas * 4][kWarpSize];
+    uint4 codes[SmallShape<G>::kUpWarps][2][kWarpSize];
+    std::uint16_t u_hi[kTokenMmas * 8][SmallShape<G>::kUStride];
+    std::uint16_t u_lo[kTokenMmas * 8][SmallShape<G>::kUStride];
+    float sums[SmallShape<G>::kUpWarps][kTokenMmas * 4][kWarpSize];
     float gates[kTokenMmas * 8][kStreams][kSmallUpHidden];
     float inverse_rms[kTokenMmas * 8][kStreams];
 };
 
-// Grid (2560 / 16 hidden groups, ceil(T / 16)), block 640 (20 warps), dynamic shared memory
-// SmallUpShared. Token indices in shared memory are local to the 16-token tile. CTA b
-// serves hidden indices d = 16b .. 16b+15; its MMA tile i holds up rows i*2560 + d, so the CTA has
-// all four gates of its indices. Warp w = 5i + c multiplies tile i with rank inputs 64c .. 64c+63;
+// Grid (H / 16 hidden groups (160 / 128), ceil(T / 16)), block kUpThreads (640 / 512: 20 / 16
+// warps), dynamic shared memory SmallUpShared. Token indices in shared memory are local to the
+// 16-token tile. CTA b serves hidden indices d = 16b .. 16b+15; its MMA tile i holds up rows
+// i*H + d, so the CTA has all four gates of its indices. With C = rank / 64 chunk warps per stream
+// (5 / 4), warp w = Ci + c multiplies tile i with rank inputs 64c .. 64c+63;
 // lane (g, q) handles rows d = 16b + g and 16b + g + 8 and local token 8n + g of MMA tile n.
 // Global tokens add 16 blockIdx.y; invalid tail-token operands are zero.
 //
 // Before the PDL wait every lane copies its two code words into shared memory with cp.async and
 // mix thread (t, h) = (tid / 16, tid % 16) loads its (1 + norm) gains. After the wait every
 // producer-dependent load is issued at once: the stream square sums (thread 4t + s), the split
-// partials of 4 consecutive ranks per item (item tid + 640m covers token item / 80, ranks
-// 4 (item % 80) .. +3), the write partials (CTA 0), and the mix residual values. Barrier 1
-// publishes inverse_rms; the items then store u = SiLU(sum_s inverse_rms[t][s] partials[s][t][r] /
-// 4) as hi/lo BF16, CTA 0 stores write_scale, and barrier 2 publishes u (and orders each lane's
-// read-back of its own staged codes after its cp.async wait). With kFinished, the finish kernel
-// owns the gate-input and write-scale calculation: this CTA instead loads the global token tile's
-// u_hi/u_lo and inverse RMS with L2-coherent vector loads after the dependency wait, then publishes
-// them at the code-copy completion barrier; the fused prologue's first barrier is unnecessary.
-// Each warp runs 4 k steps x kTokenMmas
-// x 2 (hi, lo) MMAs; barrier 3 publishes the accumulators, every gate is the sum over the tile's
-// five chunk warps, gates[t][i][h] = sigmoid(multiplier * sum), and after barrier 4 mix thread
-// (t, h) forms x[t][d] = (1/4) sum_i gate_i * R[t,i,d] inverse_rms[t][i] (1 + norm[i*2560 + d]).
-template <int kTokenMmas, bool kFinished>
-__global__ void __launch_bounds__(kSmallUpThreads)
+// partials of 4 consecutive ranks per item (item tid + kUpThreads m covers token item / (rank / 4),
+// ranks 4 (item % (rank / 4)) .. +3), the write partials (CTA 0), and the mix residual values.
+// Barrier 1 publishes inverse_rms; the items then store u = SiLU(sum_s inverse_rms[t][s]
+// partials[s][t][r] / 4) as hi/lo BF16, CTA 0 stores write_scale, and barrier 2 publishes u (and
+// orders each lane's read-back of its own staged codes after its cp.async wait). With kFinished,
+// the finish kernel owns the gate-input and write-scale calculation: this CTA instead loads the
+// global token tile's u_hi/u_lo and inverse RMS with L2-coherent vector loads after the dependency
+// wait, then publishes them at the code-copy completion barrier; the fused prologue's first barrier
+// is unnecessary. Each warp runs 4 k steps x kTokenMmas x 2 (hi, lo) MMAs; barrier 3 publishes the
+// accumulators, every gate is the sum over the tile's C chunk warps, gates[t][i][h] =
+// sigmoid(multiplier * sum), and after barrier 4 mix thread (t, h) forms x[t][d] = (1/4) sum_i
+// gate_i * R[t,i,d] inverse_rms[t][i] (1 + norm[i*H + d]).
+template <class G, int kTokenMmas, bool kFinished>
+__global__ void __launch_bounds__(SmallShape<G>::kUpThreads)
     small_up_kernel(const std::uint16_t* __restrict__ residual,
                     const std::uint16_t* __restrict__ norm_weight,
                     const std::uint8_t* __restrict__ up_codes,
@@ -1395,13 +1476,19 @@ __global__ void __launch_bounds__(kSmallUpThreads)
                     const float* __restrict__ square_sums, std::uint16_t* __restrict__ x,
                     float* __restrict__ write_scale, HyperConnectionMmaWorkspace finished,
                     int tokens) {
-    constexpr int kTileTokens = kTokenMmas * 8;
-    constexpr int kRankQuads  = kRank / 4;
-    constexpr int kUItems     = (kTileTokens * kRankQuads + kSmallUpThreads - 1) / kSmallUpThreads;
+    constexpr int kHidden         = Shape<G>::kHidden;
+    constexpr int kFlat           = Shape<G>::kFlat;
+    constexpr int kRank           = Shape<G>::kRank;
+    constexpr int kRows           = Shape<G>::kRows;
+    constexpr int kSmallUpChunks  = SmallShape<G>::kUpChunks;
+    constexpr int kSmallUpThreads = SmallShape<G>::kUpThreads;
+    constexpr int kTileTokens     = kTokenMmas * 8;
+    constexpr int kRankQuads      = kRank / 4;
+    constexpr int kUItems = (kTileTokens * kRankQuads + kSmallUpThreads - 1) / kSmallUpThreads;
     static_assert(kTileTokens * kSmallUpHidden <= kSmallUpThreads &&
                   kTileTokens * kStreams <= kSmallUpThreads);
     extern __shared__ uint4 dynamic_shared[];
-    auto& shared = *reinterpret_cast<SmallUpShared<kTokenMmas>*>(dynamic_shared);
+    auto& shared = *reinterpret_cast<SmallUpShared<G, kTokenMmas>*>(dynamic_shared);
 
     const int tid         = static_cast<int>(threadIdx.x);
     const int warp        = tid / kWarpSize;
@@ -1617,13 +1704,14 @@ __global__ void __launch_bounds__(kSmallUpThreads)
     }
 }
 
-// Grid (T), block 320: thread j copies the j-th 16-byte word of the token's embedding into all four
-// streams.
-__global__ void __launch_bounds__(kHidden / 8)
+// Grid (T), block H / 8 (320 / 256): thread j copies the j-th 16-byte word of the token's embedding
+// into all four streams.
+template <class G>
+__global__ void __launch_bounds__(Shape<G>::kHidden / 8)
     broadcast_kernel(const uint4* __restrict__ embedding, uint4* __restrict__ residual) {
     const int token      = static_cast<int>(blockIdx.x);
     const int word       = static_cast<int>(threadIdx.x);
-    constexpr int kWords = kHidden / 8;
+    constexpr int kWords = Shape<G>::kHidden / 8;
     const uint4 value    = embedding[static_cast<std::int64_t>(token) * kWords + word];
 #pragma unroll
     for (int stream = 0; stream < kStreams; ++stream) {
@@ -1631,16 +1719,18 @@ __global__ void __launch_bounds__(kHidden / 8)
     }
 }
 
-// Grid (T, 5), block 256: thread j of tile b updates the token's 16-byte word 256b + j.
+// Grid (T, F / 2048 (5 / 4)), block 256: thread j of tile b updates the token's 16-byte word
+// 256b + j.
 // residual and residual_out may alias exactly; each word has one owning thread and is read before
 // its store, so neither pointer is __restrict__. Triggering at entry lets the next read stage
 // immutable weights; that read waits for this grid before accessing residual. No shared memory
 // or cross-thread synchronization is required.
+template <class G>
 __global__ void __launch_bounds__(kThreads)
     inject_kernel(const uint4* residual, const uint4* __restrict__ block_output,
                   const float* __restrict__ write_scale, uint4* residual_out) {
-    constexpr int kWords       = kFlat / 8;
-    constexpr int kStreamWords = kHidden / 8;
+    constexpr int kWords       = Shape<G>::kFlat / 8;
+    constexpr int kStreamWords = Shape<G>::kHidden / 8;
     const std::int64_t token   = blockIdx.x;
     pdl::trigger_dependents();
     static_assert(kWords % kThreads == 0);
@@ -1660,9 +1750,12 @@ __global__ void __launch_bounds__(kThreads)
     residual_out[token * kWords + word] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
 }
 
+// The joined inject serves the expert helper, which only the Flash-Next geometry has.
+constexpr int kJoinedInjectHidden  = kFlashNextHyperConnection.hidden;
+constexpr int kJoinedInjectFlat    = kFlashNextHyperConnection.flat();
 constexpr int kJoinedInjectThreads = 64;
 constexpr int kJoinedInjectTile    = 4 * kJoinedInjectThreads;
-static_assert(kHidden % kJoinedInjectTile == 0);
+static_assert(kJoinedInjectHidden % kJoinedInjectTile == 0);
 
 // Grid (T, 2560 / tile): one thread owns four adjacent hidden values in all four streams.
 // Reuse the rounded join in registers; no intermediate tensor or shared memory is needed.
@@ -1679,11 +1772,11 @@ __global__ void __launch_bounds__(kJoinedInjectThreads)
     const int row =
         static_cast<int>(blockIdx.y) * kJoinedInjectTile + static_cast<int>(threadIdx.x) * 4;
     pdl::trigger_dependents();
-    float4 sum       = load_vec<float4>(local + token * kHidden + row);
+    float4 sum       = load_vec<float4>(local + token * kJoinedInjectHidden + row);
     const int column = min(max(compact_map[token], -1), remote_columns - 1);
     if (column >= 0) {
         const auto bits =
-            load_vec<uint2>(remote + static_cast<std::int64_t>(column) * kHidden + row);
+            load_vec<uint2>(remote + static_cast<std::int64_t>(column) * kJoinedInjectHidden + row);
         sum.x += bf16_bits_to_float(static_cast<std::uint16_t>(bits.x));
         sum.y += bf16_bits_to_float(static_cast<std::uint16_t>(bits.x >> 16));
         sum.z += bf16_bits_to_float(static_cast<std::uint16_t>(bits.y));
@@ -1693,7 +1786,7 @@ __global__ void __launch_bounds__(kJoinedInjectThreads)
     const float2 high = __bfloat1622float2(__floats2bfloat162_rn(sum.z, sum.w));
 #pragma unroll
     for (int stream = 0; stream < kStreams; ++stream) {
-        const int index        = token * kFlat + stream * kHidden + row;
+        const int index        = token * kJoinedInjectFlat + stream * kJoinedInjectHidden + row;
         const float scale      = write_scale[token * kStreams + stream];
         const uint2 bits       = load_vec<uint2>(residual + index);
         const __nv_bfloat162 a = __floats2bfloat162_rn(
@@ -1707,77 +1800,80 @@ __global__ void __launch_bounds__(kJoinedInjectThreads)
     }
 }
 
-template <int kRowsPerWarp>
+template <class G, int kRowsPerWarp>
 void launch_down_write(const std::uint16_t* residual, const std::uint16_t* norm_weight,
                        HyperConnectionFp8Planes down, const std::uint16_t* write_weight,
                        const std::uint8_t* up_codes, float* partials, float* square_sums,
                        std::int32_t tokens, int token_tiles, cudaStream_t stream) {
-    static_assert(sizeof(DownStage) <= 48 * 1024);
-    const int groups = kRank / (kWarps * kRowsPerWarp) + (write_weight != nullptr ? 1 : 0);
+    static_assert(sizeof(DownStage<G>) <= 48 * 1024);
+    const int groups =
+        Shape<G>::kRank / (kWarps * kRowsPerWarp) + (write_weight != nullptr ? 1 : 0);
     CUDA_CHECK(pdl::launch_dependent(
-        pdl::LaunchConfig{dim3(groups, kSplits, token_tiles), dim3(kThreads), sizeof(DownStage),
+        pdl::LaunchConfig{dim3(groups, kSplits, token_tiles), dim3(kThreads), sizeof(DownStage<G>),
                           stream},
-        down_write_kernel<kRowsPerWarp>, residual, reinterpret_cast<const uint4*>(norm_weight),
+        down_write_kernel<G, kRowsPerWarp>, residual, reinterpret_cast<const uint4*>(norm_weight),
         reinterpret_cast<const uint4*>(down.codes), down.scales,
         reinterpret_cast<const uint4*>(write_weight), up_codes, partials, square_sums, tokens));
 }
 
-template <int kHiddenPerCta>
+template <class G, int kHiddenPerCta>
 void launch_up_mix(const std::uint16_t* residual, const std::uint16_t* norm_weight,
                    HyperConnectionFp8Planes up, const float* partials, const float* square_sums,
                    std::uint16_t* x, float* write_scale, std::int32_t tokens, int token_tiles,
                    cudaStream_t stream) {
     CUDA_CHECK(pdl::launch_dependent(
-        pdl::LaunchConfig{dim3(kHidden / kHiddenPerCta, token_tiles), dim3(kThreads), 0, stream},
-        up_mix_kernel<kHiddenPerCta>, residual, norm_weight,
+        pdl::LaunchConfig{dim3(Shape<G>::kHidden / kHiddenPerCta, token_tiles), dim3(kThreads), 0,
+                          stream},
+        up_mix_kernel<G, kHiddenPerCta>, residual, norm_weight,
         reinterpret_cast<const uint4*>(up.codes), up.scales, partials, square_sums, x, write_scale,
         tokens));
 }
 
-template <int kTokenMmas>
+template <class G, int kTokenMmas>
 void launch_small_down(const std::uint16_t* residual, const std::uint16_t* norm_weight,
                        HyperConnectionFp8Planes down, const std::uint16_t* write_weight,
                        const std::uint8_t* up_codes, float* partials, float* square_sums,
                        std::int32_t tokens, cudaStream_t stream) {
-    constexpr int kBytes = sizeof(SmallDownShared<kTokenMmas>);
+    constexpr int kBytes = sizeof(SmallDownShared<G, kTokenMmas>);
     static_assert(kBytes <= 99 * 1024);
     static const cudaError_t attribute = cudaFuncSetAttribute(
-        small_down_kernel<kTokenMmas>, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
+        small_down_kernel<G, kTokenMmas>, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
     CUDA_CHECK(attribute);
-    const int tiles = kSmallWriteTile + (write_weight != nullptr ? 1 : 0);
+    const int tiles = SmallShape<G>::kWriteTile + (write_weight != nullptr ? 1 : 0);
     CUDA_CHECK(pdl::launch_dependent(
         pdl::LaunchConfig{dim3(tiles, kSplits, (tokens + kSmallTileTokens - 1) / kSmallTileTokens),
-                          dim3(kSmallDownThreads), kBytes, stream},
-        small_down_kernel<kTokenMmas>, residual, reinterpret_cast<const uint4*>(norm_weight),
+                          dim3(SmallShape<G>::kDownThreads), kBytes, stream},
+        small_down_kernel<G, kTokenMmas>, residual, reinterpret_cast<const uint4*>(norm_weight),
         down.codes, down.scales, write_weight, up_codes, partials, square_sums, tokens));
 }
 
-template <int kTokenMmas, bool kFinished>
+template <class G, int kTokenMmas, bool kFinished>
 void launch_small_up(const std::uint16_t* residual, const std::uint16_t* norm_weight,
                      HyperConnectionFp8Planes up, const float* partials, const float* square_sums,
                      std::uint16_t* x, float* write_scale, HyperConnectionMmaWorkspace finished,
                      std::int32_t tokens, cudaStream_t stream) {
-    constexpr int kBytes = sizeof(SmallUpShared<kTokenMmas>);
+    constexpr int kBytes = sizeof(SmallUpShared<G, kTokenMmas>);
     static_assert(kBytes <= 99 * 1024);
     static const cudaError_t attribute =
-        cudaFuncSetAttribute(small_up_kernel<kTokenMmas, kFinished>,
+        cudaFuncSetAttribute(small_up_kernel<G, kTokenMmas, kFinished>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
     CUDA_CHECK(attribute);
     CUDA_CHECK(pdl::launch_dependent(
-        pdl::LaunchConfig{
-            dim3(kHidden / kSmallUpHidden, (tokens + kSmallTileTokens - 1) / kSmallTileTokens),
-            dim3(kSmallUpThreads), kBytes, stream},
-        small_up_kernel<kTokenMmas, kFinished>, residual, norm_weight, up.codes, up.scales,
+        pdl::LaunchConfig{dim3(Shape<G>::kHidden / kSmallUpHidden,
+                               (tokens + kSmallTileTokens - 1) / kSmallTileTokens),
+                          dim3(SmallShape<G>::kUpThreads), kBytes, stream},
+        small_up_kernel<G, kTokenMmas, kFinished>, residual, norm_weight, up.codes, up.scales,
         partials, square_sums, x, write_scale, finished, tokens));
 }
 
-} // namespace
-
-void hyper_connection_broadcast_launch(const std::uint16_t* embedding, std::uint16_t* residual,
-                                       std::int32_t tokens, cudaStream_t stream) {
-    broadcast_kernel<<<tokens, kHidden / 8, 0, stream>>>(reinterpret_cast<const uint4*>(embedding),
-                                                         reinterpret_cast<uint4*>(residual));
-    CUDA_CHECK(cudaGetLastError());
+template <class G>
+void launch_mma_finish(const float* partials, const float* square_sums,
+                       HyperConnectionMmaWorkspace mma, float* write_scale, std::int32_t tokens,
+                       cudaStream_t stream) {
+    CUDA_CHECK(pdl::launch_dependent(
+        pdl::LaunchConfig{dim3(tokens), dim3(kMmaFinishThreads<G>), 0, stream},
+        mma_finish_kernel<G>, partials, square_sums, mma.u_hi, mma.u_lo, mma.inverse_rms,
+        write_scale, tokens));
 }
 
 // Every read kernel is a programmatic dependent: the down/write kernel (down_write or
@@ -1790,37 +1886,34 @@ void hyper_connection_broadcast_launch(const std::uint16_t* embedding, std::uint
 // square_sums) only through L2-coherent loads (ld.global.cg, cp.async.cg), never through the
 // non-coherent read-only path, whose cached lines may predate the producer's writes. Only immutable
 // weights use that path.
-void hyper_connection_read_launch(const std::uint16_t* residual, const std::uint16_t* norm_weight,
-                                  HyperConnectionFp8Planes down, HyperConnectionFp8Planes up,
-                                  const std::uint16_t* write_weight, std::uint16_t* x,
-                                  float* write_scale, float* partials, float* square_sums,
-                                  HyperConnectionMmaWorkspace mma, std::int32_t tokens,
-                                  cudaStream_t stream) {
+template <class G>
+void read_launch(const std::uint16_t* residual, const std::uint16_t* norm_weight,
+                 HyperConnectionFp8Planes down, HyperConnectionFp8Planes up,
+                 const std::uint16_t* write_weight, std::uint16_t* x, float* write_scale,
+                 float* partials, float* square_sums, HyperConnectionMmaWorkspace mma,
+                 std::int32_t tokens, cudaStream_t stream) {
     if (tokens >= kHyperConnectionMmaMinTokens) {
         static const cudaError_t down_attribute =
-            cudaFuncSetAttribute(mma_down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            cudaFuncSetAttribute(mma_down_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(sizeof(MmaDownShared)));
         CUDA_CHECK(down_attribute);
         static const cudaError_t up_attribute =
-            cudaFuncSetAttribute(mma_up_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            cudaFuncSetAttribute(mma_up_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(sizeof(MmaUpShared)));
         CUDA_CHECK(up_attribute);
         CUDA_CHECK(pdl::launch_dependent(
-            pdl::LaunchConfig{dim3(kMmaRows / kMmaDownBlockRows,
+            pdl::LaunchConfig{dim3(kMmaRows<G> / kMmaDownBlockRows,
                                    (tokens + kMmaDownBlockTokens - 1) / kMmaDownBlockTokens,
                                    kSplits),
                               dim3(kMmaDownThreads), sizeof(MmaDownShared), stream},
-            mma_down_kernel, residual, norm_weight, down.codes, down.scales, write_weight, partials,
-            square_sums, tokens));
+            mma_down_kernel<G>, residual, norm_weight, down.codes, down.scales, write_weight,
+            partials, square_sums, tokens));
+        launch_mma_finish<G>(partials, square_sums, mma, write_scale, tokens, stream);
         CUDA_CHECK(pdl::launch_dependent(
-            pdl::LaunchConfig{dim3(tokens), dim3(kMmaFinishThreads), 0, stream}, mma_finish_kernel,
-            static_cast<const float*>(partials), static_cast<const float*>(square_sums), mma.u_hi,
-            mma.u_lo, mma.inverse_rms, write_scale, tokens));
-        CUDA_CHECK(pdl::launch_dependent(
-            pdl::LaunchConfig{
-                dim3(kHidden / kMmaUpHidden, (tokens + kMmaUpBlockTokens - 1) / kMmaUpBlockTokens),
-                dim3(kMmaUpThreads), sizeof(MmaUpShared), stream},
-            mma_up_kernel, residual, norm_weight, up.codes, up.scales,
+            pdl::LaunchConfig{dim3(Shape<G>::kHidden / kMmaUpHidden,
+                                   (tokens + kMmaUpBlockTokens - 1) / kMmaUpBlockTokens),
+                              dim3(kMmaUpThreads), sizeof(MmaUpShared), stream},
+            mma_up_kernel<G>, residual, norm_weight, up.codes, up.scales,
             static_cast<const std::uint16_t*>(mma.u_hi),
             static_cast<const std::uint16_t*>(mma.u_lo), static_cast<const float*>(mma.inverse_rms),
             x, tokens));
@@ -1829,48 +1922,83 @@ void hyper_connection_read_launch(const std::uint16_t* residual, const std::uint
     const int token_tiles = (tokens + kTokenTile - 1) / kTokenTile;
     if (tokens >= kSmallDownMinTokens && tokens <= kSmallMaxTokens) {
         if (tokens <= kTokenTile) {
-            launch_small_down<1>(residual, norm_weight, down, write_weight, up.codes, partials,
-                                 square_sums, tokens, stream);
+            launch_small_down<G, 1>(residual, norm_weight, down, write_weight, up.codes, partials,
+                                    square_sums, tokens, stream);
         } else {
-            launch_small_down<2>(residual, norm_weight, down, write_weight, up.codes, partials,
-                                 square_sums, tokens, stream);
+            launch_small_down<G, 2>(residual, norm_weight, down, write_weight, up.codes, partials,
+                                    square_sums, tokens, stream);
         }
     } else if (tokens <= kDownNarrowMaxTokens) {
-        launch_down_write<1>(residual, norm_weight, down, write_weight, up.codes, partials,
-                             square_sums, tokens, token_tiles, stream);
+        launch_down_write<G, 1>(residual, norm_weight, down, write_weight, up.codes, partials,
+                                square_sums, tokens, token_tiles, stream);
     } else {
-        launch_down_write<2>(residual, norm_weight, down, write_weight, up.codes, partials,
-                             square_sums, tokens, token_tiles, stream);
+        launch_down_write<G, 2>(residual, norm_weight, down, write_weight, up.codes, partials,
+                                square_sums, tokens, token_tiles, stream);
     }
     if (tokens >= kSmallUpMinTokens && tokens <= kSmallMaxTokens) {
         if (tokens >= kHyperConnectionFinishMinTokens) {
-            CUDA_CHECK(pdl::launch_dependent(
-                pdl::LaunchConfig{dim3(tokens), dim3(kMmaFinishThreads), 0, stream},
-                mma_finish_kernel, static_cast<const float*>(partials),
-                static_cast<const float*>(square_sums), mma.u_hi, mma.u_lo, mma.inverse_rms,
-                write_scale, tokens));
-            launch_small_up<2, true>(residual, norm_weight, up, partials, square_sums, x,
-                                     write_scale, mma, tokens, stream);
+            launch_mma_finish<G>(partials, square_sums, mma, write_scale, tokens, stream);
+            launch_small_up<G, 2, true>(residual, norm_weight, up, partials, square_sums, x,
+                                        write_scale, mma, tokens, stream);
         } else {
-            launch_small_up<1, false>(residual, norm_weight, up, partials, square_sums, x,
-                                      write_scale, mma, tokens, stream);
+            launch_small_up<G, 1, false>(residual, norm_weight, up, partials, square_sums, x,
+                                         write_scale, mma, tokens, stream);
         }
     } else if (tokens <= kUpNarrowMaxTokens) {
-        launch_up_mix<kUpNarrowHidden>(residual, norm_weight, up, partials, square_sums, x,
-                                       write_scale, tokens, token_tiles, stream);
+        launch_up_mix<G, kUpNarrowHidden>(residual, norm_weight, up, partials, square_sums, x,
+                                          write_scale, tokens, token_tiles, stream);
     } else {
-        launch_up_mix<kUpWideHidden>(residual, norm_weight, up, partials, square_sums, x,
-                                     write_scale, tokens, token_tiles, stream);
+        launch_up_mix<G, kUpWideHidden>(residual, norm_weight, up, partials, square_sums, x,
+                                        write_scale, tokens, token_tiles, stream);
     }
 }
 
-void hyper_connection_inject_launch(const std::uint16_t* residual,
+// Calls launch.template operator()<G>() with the tag of the registered geometry equal to geometry;
+// the wrapper admits no other value.
+template <class Launch>
+void with_geometry(HyperConnectionGeometry geometry, Launch&& launch) {
+    if (geometry == FlashNextTag::kGeometry) {
+        launch.template operator()<FlashNextTag>();
+    } else if (geometry == Qwen4Tag::kGeometry) {
+        launch.template operator()<Qwen4Tag>();
+    } else {
+        throw std::logic_error("hyper_connection: unregistered geometry reached the launcher");
+    }
+}
+
+} // namespace
+
+void hyper_connection_broadcast_launch(HyperConnectionGeometry geometry,
+                                       const std::uint16_t* embedding, std::uint16_t* residual,
+                                       std::int32_t tokens, cudaStream_t stream) {
+    with_geometry(geometry, [&]<class G>() {
+        broadcast_kernel<G><<<tokens, Shape<G>::kHidden / 8, 0, stream>>>(
+            reinterpret_cast<const uint4*>(embedding), reinterpret_cast<uint4*>(residual));
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void hyper_connection_read_launch(HyperConnectionGeometry geometry, const std::uint16_t* residual,
+                                  const std::uint16_t* norm_weight, HyperConnectionFp8Planes down,
+                                  HyperConnectionFp8Planes up, const std::uint16_t* write_weight,
+                                  std::uint16_t* x, float* write_scale, float* partials,
+                                  float* square_sums, HyperConnectionMmaWorkspace mma,
+                                  std::int32_t tokens, cudaStream_t stream) {
+    with_geometry(geometry, [&]<class G>() {
+        read_launch<G>(residual, norm_weight, down, up, write_weight, x, write_scale, partials,
+                       square_sums, mma, tokens, stream);
+    });
+}
+
+void hyper_connection_inject_launch(HyperConnectionGeometry geometry, const std::uint16_t* residual,
                                     const std::uint16_t* block_output, const float* write_scale,
                                     std::uint16_t* residual_out, std::int32_t tokens,
                                     cudaStream_t stream) {
-    inject_kernel<<<dim3(tokens, kFlat / (8 * kThreads)), kThreads, 0, stream>>>(
-        reinterpret_cast<const uint4*>(residual), reinterpret_cast<const uint4*>(block_output),
-        write_scale, reinterpret_cast<uint4*>(residual_out));
+    with_geometry(geometry, [&]<class G>() {
+        inject_kernel<G><<<dim3(tokens, Shape<G>::kFlat / (8 * kThreads)), kThreads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(residual), reinterpret_cast<const uint4*>(block_output),
+            write_scale, reinterpret_cast<uint4*>(residual_out));
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1879,9 +2007,9 @@ void hyper_connection_inject_joined_launch(const std::uint16_t* residual, const 
                                            const std::uint16_t* remote, const float* write_scale,
                                            std::uint16_t* residual_out, std::int32_t tokens,
                                            std::int32_t remote_columns, cudaStream_t stream) {
-    inject_joined_kernel<<<dim3(tokens, kHidden / kJoinedInjectTile), kJoinedInjectThreads, 0,
-                           stream>>>(residual, local, compact_map, remote, write_scale,
-                                     residual_out, remote_columns);
+    inject_joined_kernel<<<dim3(tokens, kJoinedInjectHidden / kJoinedInjectTile),
+                           kJoinedInjectThreads, 0, stream>>>(
+        residual, local, compact_map, remote, write_scale, residual_out, remote_columns);
     CUDA_CHECK(cudaGetLastError());
 }
 
