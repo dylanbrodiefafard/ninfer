@@ -101,8 +101,9 @@ public:
     static constexpr std::int32_t kAllowedTokenWordStride = (kAllowedTokenWords + 63) / 64 * 64;
 
     // lanes in [1, kMaxLanes]; context_tokens (one lane's longest context) in [1,
-    // ops::kQsaMaximumCapacity], rounded up to whole 64-token pages; pool_tokens (the shared QSA
-    // pool) at least 1, rounded up to whole pages. Throws std::invalid_argument for invalid
+    // ops::kFlashNextQsa.native_capacity], rounded up to whole 64-token pages; pool_tokens (the
+    // shared QSA pool) at least 1, rounded up to whole pages, and at most ops::kQsaMaximumPages
+    // pages. Throws std::invalid_argument for invalid
     // arguments and propagates allocation failures; synchronizes the device while initializing.
     State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_tokens,
           ops::QsaKvFormat format, DflashExecution dflash = DflashExecution::Disabled);

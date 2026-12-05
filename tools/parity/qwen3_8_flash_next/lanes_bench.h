@@ -52,11 +52,11 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
             throw std::invalid_argument(
                 "lanes-bench concurrency is outside [1,12] or tokens are insufficient");
         }
-        const auto context = options.kv_capacity
-                                 ? std::min<std::int64_t>(*options.kv_capacity / lanes,
-                                                          ninfer::ops::kQsaMaximumCapacity)
-                                 : std::max<std::int64_t>(reserve, options.context);
-        if (context < reserve || context > ninfer::ops::kQsaMaximumCapacity) {
+        const auto context =
+            options.kv_capacity ? std::min<std::int64_t>(*options.kv_capacity / lanes,
+                                                         ninfer::ops::kFlashNextQsa.native_capacity)
+                                : std::max<std::int64_t>(reserve, options.context);
+        if (context < reserve || context > ninfer::ops::kFlashNextQsa.native_capacity) {
             throw std::invalid_argument("lanes-bench context cannot hold the requested lifetime");
         }
         ninfer::EngineOptions engine_options;

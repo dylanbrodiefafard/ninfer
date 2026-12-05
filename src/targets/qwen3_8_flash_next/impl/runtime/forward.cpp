@@ -133,17 +133,18 @@ struct QsaScratch {
 template <class Allocator>
 QsaScratch allocate_qsa(Allocator& a, std::int32_t t, std::int32_t selected) {
     return QsaScratch{
-        .query          = a.alloc(DType::BF16, {kQsaQueryDim, t}),
-        .gate           = a.alloc(DType::BF16, {kQsaQueryDim, t}),
-        .key            = a.alloc(DType::BF16, {kQsaKvDim, t}),
-        .value          = a.alloc(DType::BF16, {kQsaKvDim, t}),
-        .query_rotated  = a.alloc(DType::BF16, {ops::kQsaHeadDim, ops::kQsaQueryHeads, t}),
+        .query = a.alloc(DType::BF16, {kQsaQueryDim, t}),
+        .gate  = a.alloc(DType::BF16, {kQsaQueryDim, t}),
+        .key   = a.alloc(DType::BF16, {kQsaKvDim, t}),
+        .value = a.alloc(DType::BF16, {kQsaKvDim, t}),
+        .query_rotated =
+            a.alloc(DType::BF16, {ops::kQsaHeadDim, ops::kFlashNextQsa.query_heads, t}),
         .key_rotated    = a.alloc(DType::BF16, {ops::kQsaHeadDim, ops::kQsaKvHeads, t}),
         .index_query    = a.alloc(DType::BF16, {kQsaIndexQueryDim, t}),
         .index_key      = a.alloc(DType::BF16, {ops::kQsaIndexHeadDim, t}),
         .selected_ids   = a.alloc(DType::I32, {selected, t}),
         .selected_count = a.alloc(DType::I32, {t}),
-        .attention      = a.alloc(DType::BF16, {ops::kQsaHeadDim, ops::kQsaQueryHeads, t}),
+        .attention = a.alloc(DType::BF16, {ops::kQsaHeadDim, ops::kFlashNextQsa.query_heads, t}),
     };
 }
 
@@ -248,7 +249,8 @@ std::size_t plan_work_bytes(const ModelView& model, const ForwardOptions& option
         }
     }
     for (std::int32_t width = 1; width <= max_tokens; ++width) {
-        qsa_ops = std::max(qsa_ops, ops::qsa_selected_attention_workspace_bytes(width, selected));
+        qsa_ops = std::max(qsa_ops, ops::qsa_selected_attention_workspace_bytes(ops::kFlashNextQsa,
+                                                                                width, selected));
     }
     // The decode GDN projection stages W*B columns; every layer shares the parent format.
     const Weight& parent  = model.gdn.front().query_key_value_z;
@@ -330,10 +332,10 @@ ForwardOptions validated(const ForwardOptions& options) {
                                     std::to_string(ops::kMoeMaxTokens) + "]");
     }
     if (options.super_chunk_tokens < options.max_chunk_tokens ||
-        options.super_chunk_tokens > ops::kQsaMaximumCapacity) {
+        options.super_chunk_tokens > ops::kFlashNextQsa.native_capacity) {
         throw std::invalid_argument("qwen3_8_flash_next Forward: super_chunk_tokens must lie in "
                                     "[max_chunk_tokens, " +
-                                    std::to_string(ops::kQsaMaximumCapacity) + "]");
+                                    std::to_string(ops::kFlashNextQsa.native_capacity) + "]");
     }
     if (options.window_min_tokens < 2 ||
         options.expert_window_bytes % static_cast<std::size_t>(ops::kMoeRecordAlignment) != 0) {
@@ -1724,7 +1726,7 @@ void Forward::qsa_mixer(std::int32_t layer, const SubChunk& chunk) {
     const Tensor x = block_input_columns(chunk);
 
     ops::attn_input_proj(x, weights.query_key_gate_value, s.query, s.gate, s.key, s.value, stream_);
-    const Tensor query = s.query.view({ops::kQsaHeadDim, ops::kQsaQueryHeads, tokens});
+    const Tensor query = s.query.view({ops::kQsaHeadDim, ops::kFlashNextQsa.query_heads, tokens});
     const Tensor key   = s.key.view({ops::kQsaHeadDim, ops::kQsaKvHeads, tokens});
     ops::rmsnorm(query, weights.query_norm, kRmsEpsilon, /*unit_offset=*/true, s.query_rotated,
                  stream_);
@@ -1751,8 +1753,9 @@ void Forward::qsa_mixer(std::int32_t layer, const SubChunk& chunk) {
                           options_.select_budget, chunk.max_visible, selected_ids, selected_count,
                           work_, stream_);
     const Tensor rotated_query =
-        s.query_rotated.view({ops::kQsaHeadDim, ops::kQsaQueryHeads, width, rows});
-    Tensor attention = s.attention.view({ops::kQsaHeadDim, ops::kQsaQueryHeads, width, rows});
+        s.query_rotated.view({ops::kQsaHeadDim, ops::kFlashNextQsa.query_heads, width, rows});
+    Tensor attention =
+        s.attention.view({ops::kQsaHeadDim, ops::kFlashNextQsa.query_heads, width, rows});
     ops::qsa_selected_attention(rotated_query, selected_ids, selected_count, chunk.lanes, state,
                                 attention, work_, stream_);
 

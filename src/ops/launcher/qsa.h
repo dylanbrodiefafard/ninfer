@@ -13,7 +13,8 @@ namespace ninfer::ops::detail {
 // The launchers trust the wrapper's validation (shapes, dtypes, 16-byte alignment, disjointness,
 // 1 <= width <= 65535). Device pointers address the planes documented in ninfer/ops/qsa.h.
 
-// Raw device planes of a QsaPagedState. Scale planes are null for BF16 state.
+// Raw device planes of a QsaPagedState. Scale planes are null for BF16 state. physical_pages is at
+// most kQsaMaximumPages, so physical K/V row indices fit in 32 bits.
 struct QsaStatePlanes {
     void* k                          = nullptr;
     void* v                          = nullptr;
@@ -98,16 +99,17 @@ inline constexpr std::int32_t kQsaAttentionTargetCtas = 340;
 }
 
 // Workspace of a split launch (splits > 1), outermost dimension first: accumulators FP32
-// [width][24][splits][256] (unnormalized weighted value sums) and stats FP32
-// [width][24][splits][2] (running maximum of the base-2 logits dot / 16 * log2(e), softmax
-// denominator). Null for one split.
+// [width][H][splits][256] (unnormalized weighted value sums) and stats FP32
+// [width][H][splits][2], with H the geometry's query heads (running maximum of the base-2 logits
+// dot / 16 * log2(e), softmax denominator). Null for one split.
 struct QsaAttentionWorkspace {
     float* accumulators = nullptr;
     float* stats        = nullptr;
 };
 
-// width is the packed column count W*B.
-void qsa_selected_attention_launch(const std::uint16_t* q, const std::int32_t* selected_ids,
+// width is the packed column count W*B; geometry is kFlashNextQsa or kQwen4Qsa.
+void qsa_selected_attention_launch(const QsaGeometry& geometry, const std::uint16_t* q,
+                                   const std::int32_t* selected_ids,
                                    const std::int32_t* selected_count, const QsaColumns& columns,
                                    QsaKvFormat format, const QsaStatePlanes& state,
                                    std::int32_t selected_slots, std::uint16_t* out,

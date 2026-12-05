@@ -2441,7 +2441,7 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
 void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     constexpr std::int32_t kCapacity = 800000;
     // A lane reserves at most the QSA maximum context, so reserving the whole pool takes lanes.
-    constexpr std::int32_t kContext      = ninfer::ops::kQsaMaximumCapacity;
+    constexpr std::int32_t kContext      = ninfer::ops::kFlashNextQsa.native_capacity;
     constexpr std::int32_t kReclaimLanes = (kCapacity + kContext - 1) / kContext;
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(inputs.artifact);

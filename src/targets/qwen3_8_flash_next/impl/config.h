@@ -69,8 +69,8 @@ inline constexpr std::int32_t kGdnGateRows = 2 * kGdnValueHeads;
 
 // QSA core attention: 24 query heads and 2 KV heads of width 256; the leading 64 features are
 // rotated by text MRoPE (equal positions on all three axes) with theta 1e7.
-inline constexpr std::int32_t kQsaQueryDim       = ops::kQsaQueryHeads * ops::kQsaHeadDim;
-inline constexpr std::int32_t kQsaKvDim          = ops::kQsaKvHeads * ops::kQsaHeadDim;
+inline constexpr std::int32_t kQsaQueryDim = ops::kFlashNextQsa.query_heads * ops::kQsaHeadDim;
+inline constexpr std::int32_t kQsaKvDim    = ops::kQsaKvHeads * ops::kQsaHeadDim;
 inline constexpr std::int32_t kQsaProjectionRows = 2 * kQsaQueryDim + 2 * kQsaKvDim;
 inline constexpr std::int32_t kQsaIndexQueryDim  = ops::kQsaIndexQueryHeads * ops::kQsaIndexHeadDim;
 inline constexpr std::int32_t kRotaryDim         = 64;

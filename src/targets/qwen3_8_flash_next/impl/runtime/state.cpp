@@ -7,7 +7,6 @@
 #include <cstring>
 #include <cmath>
 #include <optional>
-#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -149,16 +148,16 @@ State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_
         throw std::invalid_argument("qwen3_8_flash_next State: lanes must be in [1, " +
                                     std::to_string(kMaxLanes) + "]");
     }
-    if (context_tokens < 1 || context_tokens > ops::kQsaMaximumCapacity) {
+    if (context_tokens < 1 || context_tokens > ops::kFlashNextQsa.native_capacity) {
         throw std::invalid_argument("qwen3_8_flash_next State: the context must be in [1, " +
-                                    std::to_string(ops::kQsaMaximumCapacity) + "]");
+                                    std::to_string(ops::kFlashNextQsa.native_capacity) + "]");
     }
-    // A page id is an I32 table entry, and the pool's page count fits it.
-    if (pool_tokens < 1 || pages_of(pool_tokens) > std::numeric_limits<std::int32_t>::max()) {
+    // The QSA Ops address at most kQsaMaximumPages physical pages.
+    if (pool_tokens < 1 || pages_of(pool_tokens) > ops::kQsaMaximumPages) {
         throw std::invalid_argument("qwen3_8_flash_next State: the QSA pool must hold 1 to "
-                                    "2^31 - 1 pages");
+                                    "2^24 pages");
     }
-    // Whole QSA pages; kQsaMaximumCapacity is itself a page multiple.
+    // Whole QSA pages; the native capacity is itself a page multiple.
     lane_capacity_ = static_cast<std::int32_t>(pages_of(context_tokens) * kPageTokens);
     const StateLayout layout =
         plan_state(lanes, lane_capacity_, pages_of(pool_tokens), format, dflash);
