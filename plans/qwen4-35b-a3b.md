@@ -238,6 +238,48 @@ the two drafters on Qwen4; MTP is built only if it wins.
 | S8 | Measure workspace and graph memory at C8/W8; finalize fixed-slot placement and the default KV capacity; measure n-gram misses and round time with the RAM tier off, at 1 GiB and at 4 GiB on code and prose | Section 6 table confirmed or corrected; p-less decode speed at C1, C4, C8 and C12 at 600K; the n-gram tier default (Section 7.1) decided |
 | S9 | Frontend and serving: Qwen4 template, `reasoning_effort`, tool protocol | upstream frontend goldens; OpenAI and Anthropic schema tests |
 
+### 9.1 S1 results (2026-12-04)
+
+The study harness `fnstudy` (`/home/battlefront/ai/study`) serves both Qwen4-family checkpoints;
+`FN_TARGET=qwen4-35b-a3b` selects this geometry. It runs on the CPU (Ryzen 9 7950X3D, 12 threads,
+torch 2.15). The HF reference and its tools are in `tools/reference/qwen4_35b_a3b/`, whose
+README gives the commands and says why the harness stays outside the repository. Outputs are
+under `/ssdpool2nvme/local_llm/qwen4-study`. The EVAL/CALIB panels are reused unchanged: the
+Qwen4 tokenizer has the Flash-Next vocabulary and merges, and every panel sequence re-encodes to
+identical ids.
+
+**HF parity.** Panel: 5 x 512 tokens (`parity_4x512` plus row 0 with EOS at 100, 101 and 300,
+which exercises the n-gram reset). Reference: the unmodified Transformers 5.26.0
+`Qwen4MoeTextModel` in FP32. The checkpoint's n-gram hash constants equal HF's derivation.
+
+| Candidate | Residual rel. L2, layer 0 / 19 / 39 | KL mean / max | Top-1 |
+|---|---|---|---:|
+| harness (A16: BF16 weights and projection outputs, FP32 residual) | 0.49% / 6.4% / 5.0% | 0.0070 / 0.58 | 97.3% |
+| HF native BF16 | 1.34% / 10.0% / 7.1% | 0.0127 / 1.20 | 96.0% |
+
+On every layer the harness is closer to the FP32 reference than HF's own BF16 execution is. Its
+remaining distance is the BF16 rounding of weights and projection outputs, not a semantic
+difference. Both BF16 profiles diverge most in the middle layers, peaking near layer 19.
+
+**Teacher dumps.** BF16 teacher perplexity: EVAL 8.52 (16 x 2048) and CALIB 9.12 (32 x 2048).
+Code, docs and news are within 10% of Flash-Next. The chat sources, which are recorded
+Flash-Next sessions in Flash-Next's tool and reasoning protocol, reach perplexity 54 (EVAL) and
+75 (CALIB). The worst tokens are protocol tokens; for example, Qwen4 predicts `<|endoftext|>`
+after a tool-call `<|im_end|>`. S2 should therefore not read chat KL as model quality until those
+sequences are re-rendered in the Qwen4 template.
+
+**Route skew.** CALIB route counts are `routes/calib/routing_counts.npy`, `[40, 256]`, 524,288
+selections per layer, plus `route-profile-calib.json` in the Flash-Next route-profile JSON shape.
+Share of lookups in the coldest records:
+
+| Panel | Coldest 5% (512 records) | Coldest 10% (1,024 records) | Zero-count records |
+|---|---:|---:|---:|
+| CALIB, own ranking | 0.26% | 1.03% | 12 |
+| EVAL, own ranking | 0.21% | 0.93% | 19 |
+| EVAL, CALIB ranking | 0.52% | 1.64% | — |
+
+The DFlash2 acceptance part of S1 is not done yet.
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
