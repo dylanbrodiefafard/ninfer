@@ -108,7 +108,7 @@ def fp8_rtn_rows(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         raise ValueError("fp8_rtn_rows takes a BF16 matrix")
     values = weight.float()
     scales = (values.abs().amax(dim=-1, keepdim=True) / 448).to(torch.bfloat16)
-    divisor = scales.float().clamp_min(1e-30)
+    divisor = torch.where(scales > 0, scales.float(), torch.full_like(scales.float(), 1e-30))
     codes = (values / divisor).clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
     return codes, scales.reshape(-1)
 

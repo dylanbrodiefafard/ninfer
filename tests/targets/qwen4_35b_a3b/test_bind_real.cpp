@@ -156,8 +156,10 @@ void check_model(const q4::LoadedModel& model) {
         contiguous = contiguous && ngram.head_offsets.at(head) == ngram.head_offsets.at(head - 1) +
                                                                       ngram.head_sizes.at(head - 1);
     }
+    // The heads end at row 160,003,086; the table's last 498 rows pad the checkpoint's row count
+    // to a multiple of 512 and no hash addresses them (artifact contract, Section 9).
     const std::int64_t rows = ngram.head_offsets.back() + ngram.head_sizes.back();
-    check(contiguous && rows == 160003584, "n-gram heads tile 160,003,584 contiguous rows");
+    check(contiguous && rows == 160003086, "n-gram heads are contiguous rows [0, 160,003,086)");
 
     // The shared frontend, as the package builds it, rejects any tokenizer whose token domain is
     // not 248077.
