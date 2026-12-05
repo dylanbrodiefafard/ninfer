@@ -13,41 +13,51 @@
 namespace ninfer::targets::qwen4_35b_a3b::detail {
 
 // Primary only (the leaf has no helper). Fixed-arm fresh-process lanes-bench, one repeat, of C1,
-// C4 and C8 at K0..K7: greedy, 4096-token prompts, 512 outputs, context 8192, NVFP4 KV
-// (plans/qwen4-35b-a3b.md, Section 9.7). Acceptance is conditional per hop; root cost is the
-// round time over the DFlash2 K0 round at the same C. The default arm is the fastest; C2 and C3
-// use the C4 row and C5..C12 the C8 row, which are not measured optima there.
-inline constexpr std::array<SpeculativeBatchPolicy, 3> kPrimaryOnlyRows{{
+// C4, C8 and C12 at K0..K5 under the product sampler (p-less, temperature 1.5, base seed 7):
+// 4096-token prompts, 512 outputs, context 8192, NVFP4 KV (plans/qwen4-35b-a3b.md, Section 9.7).
+// Acceptance is conditional per hop; root cost is the round time over the DFlash2 K0 round at the
+// same C. The default arm is the fastest; K6 and K7 run only as fixed arms. C2 and C3 use the C4
+// row, C5..C10 the C8 row and C11 the C12 row, which are not measured optima there.
+inline constexpr std::array<SpeculativeBatchPolicy, 4> kPrimaryOnlyRows{{
     {3,
-     {{{0.689},
-       {0.693, 0.655},
-       {0.687, 0.676, 0.571},
-       {0.683, 0.652, 0.556, 0.620},
-       {0.642, 0.643, 0.602, 0.600, 0.600},
-       {0.640, 0.651, 0.598, 0.612, 0.567, 0.588},
-       {0.661, 0.656, 0.585, 0.646, 0.581, 0.667, 0.500}}},
-     {1.23, 1.30, 1.36, 1.42, 1.48, 1.53, 1.58}},
-    {3,
-     {{{0.644},
-       {0.610, 0.549},
-       {0.602, 0.543, 0.581},
-       {0.583, 0.570, 0.553, 0.526},
-       {0.599, 0.542, 0.530, 0.567, 0.483},
-       {0.571, 0.525, 0.539, 0.487, 0.514, 0.526},
-       {0.614, 0.557, 0.562, 0.488, 0.537, 0.545, 0.583}}},
-     {1.31, 1.53, 1.65, 1.83, 1.98, 2.00, 2.09}},
+     {{{0.452},
+       {0.474, 0.561},
+       {0.673, 0.546, 0.590},
+       {0.584, 0.468, 0.585, 0.816},
+       {0.625, 0.615, 0.550, 0.682, 0.600},
+       {},
+       {}}},
+     {1.23, 1.29, 1.38, 1.43, 1.49, 0, 0}},
+    {2,
+     {{{0.520},
+       {0.538, 0.507},
+       {0.477, 0.568, 0.586},
+       {0.525, 0.547, 0.533, 0.510},
+       {0.532, 0.574, 0.495, 0.517, 0.461},
+       {},
+       {}}},
+     {1.37, 1.48, 1.67, 1.89, 1.94, 0, 0}},
     {1,
-     {{{0.631},
-       {0.577, 0.510},
-       {0.561, 0.514, 0.504},
-       {0.555, 0.499, 0.478, 0.541},
-       {0.539, 0.520, 0.504, 0.487, 0.529},
-       {0.556, 0.522, 0.529, 0.574, 0.485, 0.630},
-       {0.577, 0.494, 0.475, 0.515, 0.493, 0.530, 0.400}}},
-     {1.36, 1.65, 1.81, 2.15, 2.37, 2.89, 2.94}},
+     {{{0.489},
+       {0.524, 0.488},
+       {0.507, 0.463, 0.439},
+       {0.510, 0.486, 0.453, 0.513},
+       {0.486, 0.489, 0.438, 0.431, 0.351},
+       {},
+       {}}},
+     {1.33, 1.60, 1.82, 2.16, 2.39, 0, 0}},
+    {1,
+     {{{0.489},
+       {0.488, 0.488},
+       {0.492, 0.479, 0.487},
+       {0.477, 0.498, 0.426, 0.438},
+       {0.481, 0.492, 0.428, 0.412, 0.426},
+       {},
+       {}}},
+     {1.47, 1.85, 2.12, 2.62, 2.92, 0, 0}},
 }};
 inline constexpr std::array<std::uint8_t, kMaxLanes> kPrimaryOnlyRowOfBatch{0, 1, 1, 1, 2, 2,
-                                                                            2, 2, 2, 2, 2, 2};
+                                                                            2, 2, 2, 2, 3, 3};
 
 static_assert(widest_default(kPrimaryOnlyRows) == targets::kQwen4PrimaryDraftCeiling,
               "the product startup ceiling must equal the table's widest default arm");

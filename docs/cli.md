@@ -121,8 +121,8 @@ Qwen3.8-27B NVFP4 DFlash2 supports chain windows from one to seven. Flash-Next s
 including root-only K0, automatic chain width K+1, and a measured per-batch-size default (K1..K3
 on the primary alone, up to K5 with the expert helper) with request-local acceptance step-down. Its full shared FP8 head is used; `--lm-head-draft` and `--dflash-verify-width` are rejected.
 Qwen4-35B-A3B runs its causal DFlash2 companion the same way: startup selects adaptive drafting
-with a K3 ceiling and the full shared head, with a measured primary-only per-batch default (K3 at
-C1–C4, K1 at C5–C12); K0..7 run as fixed arms.
+with a K3 ceiling and the full shared head, with a measured primary-only per-batch default under p-less sampling (K3 at
+C1, K2 at C2–C4, K1 at C5–C12); K0..7 run as fixed arms.
 MTP execution is disabled in the Engine,
 CLI, and server. Stored MTP tensors do not enable execution or affect the cache fingerprint.
 The companion is text-only internally, but a `--vision` Engine supplies it target hidden
