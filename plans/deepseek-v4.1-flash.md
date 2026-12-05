@@ -4276,6 +4276,24 @@ B8/B12/B16 on a quiet host (within-arm drift ≤ 1%), with the timed binaries un
 Locked GPU time was 48 minutes (2,888 s), including two 11 s P5 launch failures fixed in the
 harness.
 
+**Quiet-host code P5 ABBA: code passes, prose pending (2026-12-05 13:17–13:25 CST).** Production
+was stopped; at launch I/O pressure avg10 was 0.13%, vmstat iowait 0% and swap-in negligible
+(469 s locked; output `out/tmp-s18c/p5/code-abba`, the noisy run kept as `code-abba-noisy`). All
+non-speed reports agreed. Means A → B (tok/s), paired B − A gains, and the larger within-arm
+drift:
+
+| Width | A → B | Paired | Drift | Result |
+|---|---:|---:|---:|---|
+| B1 | 115.98 → 116.02 | +0.07 / +0.01 | 0.23 | identical code, within drift |
+| B4 | 288.79 → 288.77 | +0.18 / −0.21 | 0.40 | identical code, within drift |
+| B8 | 408.79 → 408.69 | +0.01 / −0.21 | 0.34 | identical code, within drift |
+| B12 | 483.88 → 486.97 | +2.47 / +3.71 | 0.91 | gain beyond drift (+0.64%) |
+| B16 | 575.85 → 578.73 | +2.33 / +3.44 | 0.56 | gain beyond drift (+0.50%) |
+
+Both widths that take the fused route gain beyond drift in both pairs, matching the Op estimate
+of about 0.5% of a B16 round, and no width is slower beyond drift. Hold until prose P5 passes on
+a quiet host.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
