@@ -4848,6 +4848,50 @@ Measured:
   ([§8.2](#s17b-whole-decode-attribution-static-one-helper-2026-12-04)).
 
 
+**S18d, R9700 gate/up → down edge (2026-12-04, probe only, no change).** A Fable review of the
+S17b profile attributed about 4 µs per layer (0.16 ms per round) of excess to this edge: S12g
+traced 0.41 ms per round against 0.25 ms for the other helper edges. Without a profiler, that
+excess does not exist.
+
+The probe used one R9700 (`gfx1201`, ROCm core-10.0) and the S13b routed chain: 48 calls in one
+HIP graph, eight rotating Zipf-like route sets, cold random records and the same codec in both
+projections. A probe-only copy of the Op added one `wall_clock64()` stamp (100 MHz) at workgroup
+entry and one at exit, after a barrier, in each of the three kernels. An edge is the time from the
+last workgroup exit of one kernel to the first workgroup entry of the next. The table gives medians
+over 47 calls × 7 repeats. Stamping changed chain latency by at most 1.0%. A second variant
+replaced down with an empty kernel of the same grid and block (80 × S workgroups of 384 threads).
+
+| Edge, median µs | 30% ownership, T 1/4/8/12 | 57% ownership, T 1/4/8/12 |
+|---|---|---|
+| group → gate/up | 2.1–2.2 / 2.4–4.5 / 2.5–4.4 / 2.5–4.2 | 2.1–2.2 / 4.4 / 4.2–4.4 / 2.6–4.2 |
+| gate/up → down | 2.2 / 2.2–2.5 / 2.6 / 2.6 | 2.2 / 2.5–6.5 / 2.6 / 2.6–2.7 |
+| down → next group | 2.1–2.2 / 2.2–2.6 / 2.5 / 2.6 | 2.1–2.2 / 2.5–2.6 / 2.6 / 2.6–2.7 |
+
+Ranges span the three codecs. The one 6.5 µs median (IQ2_XXS, 57%, T = 4) is an outlier: the
+other two codecs measured 2.5 µs at that cell. Across all 24 cells, the mean gate/up → down
+edge was 2.63 µs with the real down kernel and 2.63 µs with the empty one. The edge has no
+down-specific launch cost. The down kernels use no private segment. Their kernarg segment
+matches gate/up's (416 bytes), and their LDS (5–35 KiB at caps ≤ 8) is below gate/up's. The
+group → gate/up edge is bimodal at about 2.2 or 4.4 µs.
+
+The same binary under `rocprofv3 --kernel-trace` (IQ2_XXS, 57%, T = 12) reproduced the S13b
+figures: dispatch timestamps gave group → gate/up 6.28 µs and gate/up → down 10.76 µs, with
+down → group also 10.76 µs. The in-kernel stamps in that profiled run gave 7.4, 11.9 and
+11.8 µs. Chain latency rose from 534.9 to 622.9 µs per call. The profiler adds per-dispatch
+work, and it adds more after the two wide kernels than after the one-workgroup group kernel.
+The traced edge differences are profiler overhead, not decode cost.
+
+Consequences:
+- Unprofiled, the three IQ edges cost about 2.2–2.7 µs each, roughly 7.5 µs per layer. Over the
+  40 layers, that is about 0.3 ms per round, not the traced 0.91 ms. Gate/up → down has
+  no excess to remove, so no change was made.
+- Other edge-removal estimates based on traced helper gaps are 2–2.5 times too high. These
+  include the 6.2 µs per layer behind round-3 item 4 and S16a.
+- At most about 2 µs per layer remains in the occasional 4.4 µs group → gate/up mode.
+
+Probe sources and logs are in `out/tmp-s18d/` of the `deepseek-s18d` worktree and are not
+committed. Locked GPU time was 26 s, including one failed profiler start, plus waits.
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 ## 9. Risks, open questions and user decisions
