@@ -157,7 +157,7 @@ void dflash_program_cases(const Inputs& inputs) {
             return arms;
         };
         // Lane 0 drafted the shared K3-arm, K1 and K0 widths of the three batch rounds.
-        require(root.drafted_tokens == static_cast<std::uint64_t>(k3 + 1) && root.rounds == 2 &&
+        require(root.drafted_tokens == static_cast<std::uint64_t>(k3) + 1 && root.rounds == 2 &&
                     root.fallback_steps == 1 && history(root) == root_arms,
                 "a stepped-down row did not draft the shared width");
         // Lane 1 also drafted the C1 arm alone in the drain round.

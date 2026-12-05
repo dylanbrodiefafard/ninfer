@@ -362,12 +362,18 @@ print_weights_report() {
     echo "Not found (those real tests will SKIP):"
     for var in "${WEIGHT_MISSING[@]}"; do
       echo "  ${var}  ($(weight_tests "$var"))"
-      echo "    looked for: $(weight_filenames "$var" | paste -sd', ' - | sed 's/,/, /g')"
+      local names
+      names="$(weight_filenames "$var" | paste -sd', ' - | sed 's/,/, /g')"
+      echo "    looked for: ${names:-nothing (set it explicitly)}"
     done
     echo
     echo "To point at a file, create ${ROOT}/models/weights.env with:"
     for var in "${WEIGHT_MISSING[@]}"; do
-      echo "  ${var}=/absolute/path.ninfer"
+      if [[ "$var" == *_NGRAM_TABLE ]]; then
+        echo "  ${var}=/absolute/path/ngram_table.int8.bin"
+      else
+        echo "  ${var}=/absolute/path.ninfer"
+      fi
     done
     echo "Exact names also work in models/, out/, /models, or NINFER_MODELS_DIR."
   fi
