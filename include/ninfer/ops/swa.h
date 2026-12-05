@@ -99,8 +99,8 @@ void swa(SwaGeometry geometry, const Tensor& q, const Tensor& query_k, const Ten
 
 /**
  * Returns the transient arena capacity required for every T in the inclusive optimized interval
- * at one registered geometry and every window it admits. The execution envelope is the fixed
- * profile; invalid geometries, profiles or intervals throw.
+ * and every B in [1, batch_size] at one registered geometry and every window it admits. The
+ * execution envelope is the fixed profile; invalid geometries, profiles or intervals throw.
  */
 [[nodiscard]] std::size_t swa_workspace_capacity_bytes(SwaGeometry geometry,
                                                        SwaContextExecutionEnvelope envelope,

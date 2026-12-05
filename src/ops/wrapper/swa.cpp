@@ -89,14 +89,18 @@ std::size_t swa_workspace_capacity_bytes(SwaGeometry geometry, SwaContextExecuti
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument("swa workspace: invalid envelope or token interval");
     }
-    // The split count may shrink as T grows, so the partial planes peak at any T of the interval.
+    // The split count may shrink as T or B grows (Qwen4 splits B=2 rows 64 ways but B=3 rows 32
+    // ways), so the partial planes peak at any T of the interval and any B up to batch_size: a
+    // compact batch smaller than the sized one must still fit.
     std::size_t capacity = 0;
-    for (std::int32_t tokens = min_tokens; tokens <= max_tokens; ++tokens) {
-        const auto plan = detail::swa_resolve_plan(geometry, tokens, batch_size, envelope,
-                                                   largest_window(geometry));
-        WorkspaceLayoutBuilder layout;
-        (void)allocate_workspace(layout, geometry, tokens, plan.split_capacity, batch_size);
-        capacity = std::max(capacity, layout.peak_bytes(1));
+    for (std::int32_t batch = 1; batch <= batch_size; ++batch) {
+        for (std::int32_t tokens = min_tokens; tokens <= max_tokens; ++tokens) {
+            const auto plan = detail::swa_resolve_plan(geometry, tokens, batch, envelope,
+                                                       largest_window(geometry));
+            WorkspaceLayoutBuilder layout;
+            (void)allocate_workspace(layout, geometry, tokens, plan.split_capacity, batch);
+            capacity = std::max(capacity, layout.peak_bytes(1));
+        }
     }
     return capacity;
 }

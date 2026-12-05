@@ -368,7 +368,7 @@ int run_qwen4_batch_case(int tokens, const std::vector<int>& lengths,
     std::vector<int> positions(static_cast<std::size_t>(tokens) * batch);
     for (int b = 0; b < batch; ++b) {
         for (int token = 0; token < tokens; ++token) {
-            positions[static_cast<std::size_t>(b * tokens + token)] = lengths[b] + token;
+            positions[static_cast<std::size_t>(b) * tokens + token] = lengths[b] + token;
         }
     }
     const int max_length = *std::max_element(lengths.begin(), lengths.end());
@@ -414,8 +414,9 @@ int run_qwen4_batch_case(int tokens, const std::vector<int>& lengths,
         const std::vector<float> lane_v(
             context_v.begin() + static_cast<std::ptrdiff_t>(lanes[b] * lane_context_count),
             context_v.begin() + static_cast<std::ptrdiff_t>((lanes[b] + 1) * lane_context_count));
-        const std::vector<int> row_positions(positions.begin() + b * tokens,
-                                             positions.begin() + (b + 1) * tokens);
+        const std::vector<int> row_positions(
+            positions.begin() + static_cast<std::ptrdiff_t>(b) * tokens,
+            positions.begin() + static_cast<std::ptrdiff_t>(b + 1) * tokens);
         std::vector<double> reference;
         swa_oracle(g, row_slice(q, row_q_count), row_slice(query_k, row_kv_count),
                    row_slice(query_v, row_kv_count), lane_k, lane_v, row_positions, lengths[b],
