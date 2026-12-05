@@ -107,7 +107,9 @@ int run_case(std::int32_t output_rows, std::int32_t tokens, std::uint32_t seed,
     } else {
         const auto y_words = from_device<float>(device_y.data(), expected.size());
         const std::vector<double> got(y_words.begin(), y_words.end());
-        const bool gemv = tokens == 1 && output_rows >= 2560;
+        // The GEMV serves T = 1 at the value and key shapes: 2560/10240 rows (K = 2560) and
+        // 2048/8192 rows (K = 2048).
+        const bool gemv = tokens == 1 && output_rows >= 2048;
         failures +=
             verify_reduction(label, got, expected, gemv ? gemv_criterion() : mma_criterion());
     }
@@ -149,6 +151,21 @@ int main() {
                                  OperandPlacement::Aligned256, 2048);
         }
         failures += run_case(64, 20, 31U, OperandPlacement::Offset16, 2048);
+        // The other Qwen4 K = 2048 projections: indexer key [128] and query [512] (BF16), MoE
+        // control [288] and PLE value [2048] (FP32) on every route, PLE key [8192] on the GEMV and
+        // GEMM.
+        for (const std::int32_t rows : {128, 288, 512, 2048}) {
+            for (const std::int32_t tokens : {1, 2, 16, 17, 33, 48, 49, 300}) {
+                failures += run_case(rows, tokens, 37U * static_cast<std::uint32_t>(rows + tokens),
+                                     OperandPlacement::Aligned256, 2048);
+            }
+            failures += run_case(rows, 20, 41U + static_cast<std::uint32_t>(rows),
+                                 OperandPlacement::Offset16, 2048);
+        }
+        for (const std::int32_t tokens : {1, 2, 48, 130}) {
+            failures += run_case(8192, tokens, 43U + static_cast<std::uint32_t>(tokens),
+                                 OperandPlacement::Aligned256, 2048);
+        }
         failures += expect_invalid_argument(
             [] {
                 // Admission rejects the shape before any pointer is examined.

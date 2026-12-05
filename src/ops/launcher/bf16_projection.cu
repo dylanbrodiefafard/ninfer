@@ -17,23 +17,25 @@
 namespace ninfer::ops::detail {
 namespace {
 
-// Routes, by output rows N and tokens T (public-Op measurements on RTX 5090 in bench/README.md):
-//   - small-T MMA (below) for T <= 48 at N in {64, 96, 128, 512, 544}, T = 1 included, and for
-//     T = 2..48 at N = 2560 (the K=2048 [64] gate takes the narrow N < 512 tier unmeasured);
-//   - the GEMV for T = 1 at N in {2560, 10240}, where it reads the weight at 73% and 89% of the
-//     sustained DRAM roof;
-//   - the tensor-core GEMM for T > 48, and for every T >= 2 at N = 10240, where it reads the
-//     50 MiB weight at 74% of the roof.
+// Routes, by output rows N and tokens T (public-Op measurements on RTX 5090 in bench/README.md, at
+// K = 2560; the K = 2048 shapes of Qwen4-35B-A3B take the route of their K = 2560 counterpart,
+// unmeasured):
+//   - small-T MMA (below) for T <= 48 at N in {64, 96, 128, 288, 512, 544}, T = 1 included, and
+//     for T = 2..48 at the value shapes N = 2560 (K = 2560) and N = 2048 (K = 2048);
+//   - the GEMV for T = 1 at the value shapes and the key shapes N = 10240 (K = 2560) and N = 8192
+//     (K = 2048); at K = 2560 it reads the weight at 73% and 89% of the sustained DRAM roof;
+//   - the tensor-core GEMM for T > 48, and for every T >= 2 at the key shapes, where it reads the
+//     50 MiB K = 2560 weight at 74% of the roof.
 constexpr std::int32_t kSmallTMaxTokens = 48;
 
-// T=1 at N in {2560, 10240}: one GEMV CTA per four output rows. Eight warps, two per row
-// interleaving 256-value halves of each 512-value K phase (2560 = 5 phases).
+// T=1 at the value and key shapes: one GEMV CTA per four output rows. Eight warps, two per row
+// interleaving 256-value halves of each 512-value K phase (2560 = 5 phases, 2048 = 4).
 using DecodeSchedule =
     Bf16GemvSchedule<8, 2, 1, 8, 4, Bf16ActivationAccess::Direct, Bf16WeightCache::Default,
                      Bf16PhaseOrder::RowSwizzled, 1, 1, 1, 2>;
 
-// GEMM: the production BF16 GEMM tile (64 rows x 128 tokens) where N is a multiple of 64 (every
-// projection but two), and a 32-row tile for the 96-row gate and 544-row MoE control projections.
+// GEMM: the production BF16 GEMM tile (64 rows x 128 tokens) where N is a multiple of 64, and a
+// 32-row tile for the 96-row gate and the 544- and 288-row MoE control projections.
 template <class Geometry>
 using PrefillSchedule = std::conditional_t<
     (Geometry::kOutputRows % 64) == 0, Bf16MmaProductionSchedule<Geometry>,
@@ -68,8 +70,9 @@ struct SmallTSchedule {
 };
 
 // Measured schedules. Each keeps its launch within one wave of the 170 SMs: Narrow launches
-// N/8 * div_up(T,16) CTAs (N in {64, 96, 128} for every T <= 48, N in {512, 544} for T <= 32), Wide
-// N/16 * div_up(T,16) (N in {512, 544}, T = 33..48), and Whole N/16 = 160 (N = 2560, T = 2..48).
+// N/8 * div_up(T,16) CTAs (N below 512 for every T <= 48, N in {512, 544} for T <= 32), Wide
+// N/16 * div_up(T,16) (N in {512, 544}, T = 33..48), and Whole N/16 = 160 (N = 2560, T = 2..48;
+// 128 at N = 2048). The N = 288 Narrow launch reaches 108 CTAs at T = 48.
 using SmallTNarrow = SmallTSchedule<1, 8, SmallTTokenSplit::PerTile>;
 using SmallTWide   = SmallTSchedule<2, 8, SmallTTokenSplit::PerTile>;
 using SmallTWhole  = SmallTSchedule<2, 8, SmallTTokenSplit::Whole>;
@@ -423,13 +426,13 @@ template <class Geometry, class Element>
 void launch_problem(const __nv_bfloat16* x, const __nv_bfloat16* weight, Element* y,
                     std::int32_t tokens, cudaStream_t stream) {
     constexpr int N = Geometry::kOutputRows;
-    if constexpr (N == 10240) {
+    if constexpr (N == 10240 || N == 8192) {
         if (tokens == 1) {
             launch_decode<Geometry>(x, weight, y, stream);
         } else {
             launch_gemm<Geometry>(x, weight, y, tokens, stream);
         }
-    } else if constexpr (N == 2560) {
+    } else if constexpr (N == 2560 || N == 2048) {
         if (tokens == 1) {
             launch_decode<Geometry>(x, weight, y, stream);
         } else if (tokens <= kSmallTMaxTokens) {
@@ -461,9 +464,24 @@ void bf16_projection_launch(const std::uint16_t* x, const std::uint16_t* weight,
                             cudaStream_t stream) {
     const auto* activation = reinterpret_cast<const __nv_bfloat16*>(x);
     const auto* matrix     = reinterpret_cast<const __nv_bfloat16*>(weight);
-    if (input_rows == 2048 && output_rows == 64) {
-        launch_problem<Bf16GemvGeometry<64, 2048>>(activation, matrix, y, tokens, stream);
-        return;
+    if (input_rows == 2048) {
+        switch (output_rows) {
+        case 64:
+            launch_problem<Bf16GemvGeometry<64, 2048>>(activation, matrix, y, tokens, stream);
+            return;
+        case 288:
+            launch_problem<Bf16GemvGeometry<288, 2048>>(activation, matrix, y, tokens, stream);
+            return;
+        case 2048:
+            launch_problem<Bf16GemvGeometry<2048, 2048>>(activation, matrix, y, tokens, stream);
+            return;
+        case 8192:
+            launch_problem<Bf16GemvGeometry<8192, 2048>>(activation, matrix, y, tokens, stream);
+            return;
+        default:
+            throw std::logic_error(
+                "bf16_projection: unadmitted FP32-output height reached the launcher");
+        }
     }
     if (input_rows != 2560) {
         throw std::logic_error("bf16_projection: unadmitted input width reached the launcher");
@@ -493,6 +511,19 @@ void bf16_projection_launch(const std::uint16_t* x, const std::uint16_t* weight,
     const auto* activation = reinterpret_cast<const __nv_bfloat16*>(x);
     const auto* matrix     = reinterpret_cast<const __nv_bfloat16*>(weight);
     auto* out              = reinterpret_cast<__nv_bfloat16*>(y);
+    if (input_rows == 2048) {
+        switch (output_rows) {
+        case 128:
+            launch_problem<Bf16GemvGeometry<128, 2048>>(activation, matrix, out, tokens, stream);
+            return;
+        case 512:
+            launch_problem<Bf16GemvGeometry<512, 2048>>(activation, matrix, out, tokens, stream);
+            return;
+        default:
+            throw std::logic_error(
+                "bf16_projection: unadmitted BF16-output height reached the launcher");
+        }
+    }
     if (input_rows != 2560) {
         throw std::logic_error("bf16_projection: unadmitted input width reached the launcher");
     }
