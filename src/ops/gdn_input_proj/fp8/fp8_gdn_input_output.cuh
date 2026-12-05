@@ -10,9 +10,9 @@
 namespace ninfer::ops::detail {
 
 // Split destination of one registered parent: parent rows [0, channels) land in qkv
-// [channels, T] and rows [channels, parent_rows) in z [z_rows, T]. Every projection tile in the
-// FP8 routes is a multiple of 16 rows and both ranges are multiples of 128, so no tile straddles
-// the two destinations.
+// [channels, T] and rows [channels, parent_rows) in z [z_rows, T]. Both ranges are multiples of
+// 128 rows; the GEMV and SIMT routes store row by row, and every vector-storing MMA tile spans 16,
+// 64 or 128 rows, a divisor of 128, so no store straddles the two destinations.
 template <GdnInputGeometry Geometry>
 struct Fp8GdnInputOutput {
     static constexpr std::int32_t kQkvRows = Geometry.channels();
