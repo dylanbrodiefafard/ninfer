@@ -14,8 +14,19 @@ enum class Fp8AttnInputRoute : std::uint8_t {
     A8,
 };
 
-Fp8AttnInputRoute resolve_route(LinearPolicy policy, std::int32_t tokens) {
+// The [14336,5120] parent admits A16Only and AllowA8 (A8 from T=5); the Qwen4 [9216,2048] parent
+// admits only A16Only, at every positive T.
+Fp8AttnInputRoute resolve_route(std::int32_t input_rows, LinearPolicy policy, std::int32_t tokens) {
     if (tokens <= 0) { throw std::invalid_argument("fp8 attn_input_proj: T must be positive"); }
+    if (input_rows == Fp8Qwen4AttnInputGeometry::kInputRows) {
+        if (policy != LinearPolicy::A16Only) {
+            throw std::invalid_argument("fp8 attn_input_proj: K=2048 admits only A16Only");
+        }
+        return Fp8AttnInputRoute::A16;
+    }
+    if (input_rows != Fp8AttnInputGeometry::kInputRows) {
+        throw std::invalid_argument("fp8 attn_input_proj: unsupported input rows");
+    }
     if (policy == LinearPolicy::A16Only) { return Fp8AttnInputRoute::A16; }
     if (policy != LinearPolicy::AllowA8) {
         throw std::invalid_argument("fp8 attn_input_proj: unsupported policy");
@@ -37,21 +48,22 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, 
 
 } // namespace
 
-std::size_t fp8_attn_input_workspace_capacity_bytes(LinearPolicy policy, std::int32_t min_tokens,
+std::size_t fp8_attn_input_workspace_capacity_bytes(std::int32_t input_rows, LinearPolicy policy,
+                                                    std::int32_t min_tokens,
                                                     std::int32_t max_tokens) {
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("fp8 attn_input_proj workspace: invalid token interval");
     }
-    (void)resolve_route(policy, min_tokens);
-    return resolve_route(policy, max_tokens) == Fp8AttnInputRoute::A8
-               ? fp8_a8_workspace_capacity_bytes(max_tokens, Fp8AttnInputGeometry::kInputRows)
+    (void)resolve_route(input_rows, policy, min_tokens);
+    return resolve_route(input_rows, policy, max_tokens) == Fp8AttnInputRoute::A8
+               ? fp8_a8_workspace_capacity_bytes(max_tokens, input_rows)
                : 0;
 }
 
 void fp8_attn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                              Tensor& k, Tensor& v, LinearPolicy policy, WorkspaceArena* workspace,
                              cudaStream_t stream) {
-    if (resolve_route(policy, x.ne[1]) == Fp8AttnInputRoute::A16) {
+    if (resolve_route(weight.k, policy, x.ne[1]) == Fp8AttnInputRoute::A16) {
         launch_a16(x, weight, q, gate, k, v, stream);
         return;
     }

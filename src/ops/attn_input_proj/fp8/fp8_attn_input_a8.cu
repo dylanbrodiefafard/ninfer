@@ -13,22 +13,19 @@
 namespace ninfer::ops::detail {
 namespace {
 
-using Geometry = Fp8AttnInputGeometry;
+// AllowA8 is registered only for the [14336,5120] parent.
+using Geometry = Fp8AttnInput5120Parent::Geometry;
+using Output   = Fp8AttnInput5120Parent::Output;
 
 template <class Schedule, bool FullTokens>
 void launch_mma(const Weight& weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
                 Fp8A8Workspace workspace, std::int32_t tokens, cudaStream_t stream) {
-    static_assert((kFp8AttnInputQueryRows % Schedule::kBlockRows) == 0);
-    static_assert((kFp8AttnInputKeyRows % Schedule::kBlockRows) == 0);
+    static_assert((Output::kQueryRows % Schedule::kBlockRows) == 0);
+    static_assert((Output::kKeyValueRows % Schedule::kBlockRows) == 0);
     constexpr int kRowTiles = Geometry::kOutputRows / Schedule::kBlockRows;
     const int token_tiles   = (tokens + Schedule::kBlockTokens - 1) / Schedule::kBlockTokens;
     const int blocks        = kRowTiles * token_tiles;
-    const Fp8AttentionInputOutput output{
-        static_cast<__nv_bfloat16*>(q.data),
-        static_cast<__nv_bfloat16*>(k.data),
-        static_cast<__nv_bfloat16*>(gate.data),
-        static_cast<__nv_bfloat16*>(v.data),
-    };
+    const Output output     = Output::from(q, gate, k, v);
 
     static_assert(Schedule::kSharedBytes <= 48 * 1024);
     fp8_mma_kernel<Geometry, Schedule, FullTokens>

@@ -134,8 +134,11 @@ using Fp8FlashNextGdnInputGeometry = Fp8Geometry<16384, 2560>;
 using Fp8FlashNextMixerOutGeometry = Fp8Geometry<2560, 6144>;
 // Qwen4-35B-A3B (hidden 2048): the vocabulary head and the GDN and attention output [2048,4096]
 // (32 value heads x 128 and 16 query heads x 256), the analogues of the Flash-Next problems.
-using Fp8Vocabulary2048Geometry  = Fp8Geometry<248320, 2048>;
-using Fp8Qwen4MixerOutGeometry   = Fp8Geometry<2048, 4096>;
+using Fp8Vocabulary2048Geometry = Fp8Geometry<248320, 2048>;
+using Fp8Qwen4MixerOutGeometry  = Fp8Geometry<2048, 4096>;
+// The Qwen4 attention query|key|gate|value input [4096+512+4096+512,2048] is the split-output
+// attn_input_proj Op, not a Linear problem.
+using Fp8Qwen4AttnInputGeometry  = Fp8Geometry<9216, 2048>;
 using Fp8Activation5120Geometry  = Fp8ActivationGeometry<5120>;
 using Fp8Activation6144Geometry  = Fp8ActivationGeometry<6144>;
 using Fp8Activation17408Geometry = Fp8ActivationGeometry<17408>;
@@ -267,6 +270,13 @@ struct Fp8LinearDecodeProductionSchedule<Fp8AttnInputGeometry> {
     using Type = Fp8GemvSchedule<8, 2, 8, 4, Fp8CodeCache::Default, 2, 2>;
 };
 
+// The Qwen4 attention input [9216,2048] takes the [14336,5120] schedule without its own
+// measurement: 576 CTAs of sixteen rows; its 256-value phase, unrolled twice, divides K.
+template <>
+struct Fp8LinearDecodeProductionSchedule<Fp8Qwen4AttnInputGeometry> {
+    using Type = Fp8GemvSchedule<8, 2, 8, 4, Fp8CodeCache::Default, 2, 2>;
+};
+
 template <>
 struct Fp8LinearDecodeProductionSchedule<Fp8GdnInputGeometry> {
     using Type = Fp8GemvSchedule<8, 2, 8, 4, Fp8CodeCache::Default, 2, 2>;
@@ -318,6 +328,10 @@ inline constexpr std::int32_t kFp8LinearSmallTMax = 0;
 template <>
 inline constexpr std::int32_t kFp8LinearSmallTMax<Fp8AttnInputGeometry> = 11;
 
+// attn_input_proj runs SIMT through T=5 (kFp8AttnInputLastSimtT) on either parent.
+template <>
+inline constexpr std::int32_t kFp8LinearSmallTMax<Fp8Qwen4AttnInputGeometry> = 5;
+
 template <>
 inline constexpr std::int32_t kFp8LinearSmallTMax<Fp8GdnInputGeometry> = 10;
 
@@ -362,6 +376,16 @@ struct Fp8LinearSmallTProductionSchedule<Fp8AttnInputGeometry, ActiveTokens> {
     using Type =
         Fp8SmallTSchedule<8, 2, 16, ActiveTokens, 1, kActivationAccess, Fp8CodeCache::Default, 1,
                           Fp8SmallTBlockOrder::RowsContiguous, 1>;
+};
+
+// The Qwen4 attention input takes the [14336,5120] SIMT schedule without its own measurement; its
+// 512-value phase divides K=2048.
+template <int ActiveTokens>
+struct Fp8LinearSmallTProductionSchedule<Fp8Qwen4AttnInputGeometry, ActiveTokens> {
+    static_assert(ActiveTokens >= kFp8FirstSmallT);
+    static_assert(ActiveTokens <= kFp8LinearSmallTMax<Fp8Qwen4AttnInputGeometry>);
+    using Type =
+        typename Fp8LinearSmallTProductionSchedule<Fp8AttnInputGeometry, ActiveTokens>::Type;
 };
 
 template <int ActiveTokens>

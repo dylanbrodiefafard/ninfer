@@ -257,14 +257,13 @@ int run_bf16_target() {
     return failures;
 }
 
-// Runs any NVFP4 parent: [14336,5120] with 6144 query/gate and 1024 key/value rows, [13312,2560]
-// with 6144 and 512, or [9216,2048] with 4096 and 512.
+// Runs either NVFP4 parent: [14336,5120] with 1024 key/value rows or [13312,2560] with 512.
 int run_nvfp4_target_case(DevicePackedWeight& parent, std::int32_t tokens,
                           ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
     const std::int32_t hidden      = parent.host.weight.k;
     const std::int32_t parent_rows = parent.host.weight.n;
+    constexpr std::int32_t kQRows  = 6144;
     const std::int32_t kv_rows     = hidden == 5120 ? 1024 : 512;
-    const std::int32_t kQRows      = (parent_rows - 2 * kv_rows) / 2;
     const std::vector<float> activation =
         make_bf16_activation(hidden, tokens, 337U + static_cast<std::uint32_t>(tokens));
     const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
@@ -484,52 +483,26 @@ int run_nvfp4_2560_target() {
     return failures;
 }
 
-// The Qwen4 [9216,2048] parent admits only A16Only: the T=1 GEMV and the BF16-activation MMA at
-// every T>=2 (the same wide tiles as [13312,2560]: each eight-token panel count 1..8 through T=64,
-// repeated beyond, including a partial last tile). Distinct parent rows make a misrouted
-// query/key/gate/value range visible to the oracle.
-int run_nvfp4_2048_target(std::span<const std::int32_t> widths) {
-    constexpr std::int32_t kHidden     = 2048;
-    constexpr std::int32_t kParentRows = 9216;
-    DevicePackedWeight parent(
-        with_distinct_nvfp4_rows(make_nvfp4_a16_weight(kParentRows, kHidden, 335U)));
-    int failures = 0;
-    for (const std::int32_t tokens : widths) { failures += run_nvfp4_target_case(parent, tokens); }
-    if (ops::attn_input_proj_workspace_capacity_bytes(QType::NVFP4, kParentRows, kHidden,
-                                                      ops::LinearPolicy::A16Only, 1, 4096) != 0) {
-        std::cerr << "NVFP4 K=2048 attention input A16 workspace interval is not zero-capacity\n";
-        ++failures;
-    }
-    failures += expect_invalid_argument(
-        [&] {
-            return ops::attn_input_proj_workspace_capacity_bytes(QType::NVFP4, kParentRows, kHidden,
-                                                                 ops::LinearPolicy::AllowA4, 1, 1);
-        },
-        "NVFP4 K=2048 attention input accepted AllowA4");
-    return failures;
-}
-
-constexpr std::int32_t kNvfp4Qwen4Widths[]{1,  2,  3,  8,  9,  16, 17, 24, 25,  32,   33,
-                                           40, 41, 48, 49, 56, 57, 64, 65, 300, 1000, 4096};
-// The sanitizer covers the GEMV and every wide MMA tile height (M16, M32, M48, M64) with a partial
-// last token tile.
-constexpr std::int32_t kNvfp4Qwen4SanitizerWidths[]{1, 3, 17, 41, 57, 65};
-
 constexpr ReductionCriterion kFp8AttnInputProjA16Tolerance{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
 constexpr ReductionCriterion kAttnInputProjA8Tolerance{0.04, 1.0 / 256.0, 0.06};
 
+// Runs either FP8 parent: [14336,5120] with 6144 query/gate and 1024 key/value rows, or Qwen4
+// [9216,2048] with 4096 and 512.
 int run_target_projection_case(DevicePackedWeight& parent, int tokens, ops::LinearPolicy policy,
                                bool replay = false) {
-    constexpr int hidden = 5120, qrows = 6144, kvrows = 1024;
-    auto activation      = make_bf16_activation(hidden, tokens, 101U + tokens);
-    auto activation_bits = bf16_bits(activation);
-    DeviceBuffer input   = to_device(activation_bits);
+    const int hidden      = parent.host.weight.k;
+    const int parent_rows = parent.host.weight.n;
+    const int kvrows      = hidden == 5120 ? 1024 : 512;
+    const int qrows       = (parent_rows - 2 * kvrows) / 2;
+    auto activation       = make_bf16_activation(hidden, tokens, 101U + tokens);
+    auto activation_bits  = bf16_bits(activation);
+    DeviceBuffer input    = to_device(activation_bits);
     GuardedBf16Tensor query(qrows, tokens), gate(qrows, tokens), key(kvrows, tokens),
         value(kvrows, tokens);
     Tensor x(input.p, DType::BF16, {hidden, tokens}), q = query.tensor(), g = gate.tensor(),
                                                       k = key.tensor(), v = value.tensor();
     const auto capacity = ops::attn_input_proj_workspace_capacity_bytes(
-        QType::FP8_E4M3FN_ROW_BF16S, 14336, hidden, policy, tokens, tokens);
+        QType::FP8_E4M3FN_ROW_BF16S, parent_rows, hidden, policy, tokens, tokens);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
     DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
     DeviceContext device;
@@ -566,17 +539,17 @@ int run_target_projection_case(DevicePackedWeight& parent, int tokens, ops::Line
         const bool a8            = policy == ops::LinearPolicy::AllowA8;
         const auto criterion     = a8 ? kAttnInputProjA8Tolerance : kFp8AttnInputProjA16Tolerance;
         const int sample_count   = (a8 || replay) ? 31 : 7;
-        const std::string suffix = std::string(" FP8") + (a8 ? " allow-a8" : " a16") +
-                                   " T=" + std::to_string(tokens) +
+        const std::string suffix = std::string(" FP8 K=") + std::to_string(hidden) +
+                                   (a8 ? " allow-a8" : " a16") + " T=" + std::to_string(tokens) +
                                    " phase=" + std::to_string(phase);
         failures += verify_output("attn q" + suffix, query, parent.host, 0, qrows, activation,
                                   hidden, tokens, criterion, sample_count);
         failures += verify_output("attn k" + suffix, key, parent.host, qrows, kvrows, activation,
                                   hidden, tokens, criterion, sample_count);
-        failures += verify_output("attn gate" + suffix, gate, parent.host, 7168, qrows, activation,
-                                  hidden, tokens, criterion, sample_count);
-        failures += verify_output("attn value" + suffix, value, parent.host, 13312, kvrows,
+        failures += verify_output("attn gate" + suffix, gate, parent.host, qrows + kvrows, qrows,
                                   activation, hidden, tokens, criterion, sample_count);
+        failures += verify_output("attn value" + suffix, value, parent.host, 2 * qrows + kvrows,
+                                  kvrows, activation, hidden, tokens, criterion, sample_count);
         failures += verify_preserved("attn input" + suffix, input, activation_bits);
         failures += scratch.verify_guards(suffix);
         if (workspace.used() != 0 || workspace.peak_used() > capacity) {
@@ -617,6 +590,45 @@ int run_fp8_target() {
     return failures;
 }
 
+// The Qwen4 [9216,2048] parent admits only A16Only: the T=1 GEMV, the SIMT widths T=2..5, every
+// small-T MMA tile (8 to 40 columns, through T=33) and each GEMM tile on both sides of its
+// boundary, plus graph replays. Distinct parent rows make a misrouted query/key/gate/value range
+// visible to the oracle.
+int run_fp8_qwen4_target(std::span<const std::int32_t> widths,
+                         std::span<const std::int32_t> replay_widths) {
+    constexpr std::int32_t kHidden = 2048;
+    constexpr std::int32_t kRows   = 9216;
+    DevicePackedWeight parent(with_distinct_fp8_rows(quantized_weight::make_patterned_weight(
+        QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, 351U)));
+    int failures = 0;
+    for (const std::int32_t t : widths) {
+        failures += run_target_projection_case(parent, t, ops::LinearPolicy::A16Only);
+    }
+    for (const std::int32_t t : replay_widths) {
+        failures += run_target_projection_case(parent, t, ops::LinearPolicy::A16Only, true);
+    }
+    if (ops::attn_input_proj_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden,
+                                                      ops::LinearPolicy::A16Only, 1, 4096) != 0) {
+        std::cerr << "FP8 K=2048 attention input A16 workspace interval is not zero-capacity\n";
+        ++failures;
+    }
+    failures += expect_invalid_argument(
+        [&] {
+            return ops::attn_input_proj_workspace_capacity_bytes(
+                QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, ops::LinearPolicy::AllowA8, 1, 1);
+        },
+        "FP8 K=2048 attention input accepted AllowA8");
+    return failures;
+}
+
+constexpr std::int32_t kFp8Qwen4Widths[]{1,  2,   3,   4,   5,   6,   8,    9,   16, 17,
+                                         24, 25,  32,  33,  34,  64,  65,   80,  81, 96,
+                                         97, 128, 129, 160, 161, 300, 1000, 4096};
+constexpr std::int32_t kFp8Qwen4ReplayWidths[]{1, 5, 9, 33, 65, 129};
+// The sanitizer covers the GEMV, a SIMT width, the 8-, 24- and 40-column small-T MMA tiles and each
+// GEMM tile (32x64, 32x80, 64x96, 64x128), each with a partial last tile.
+constexpr std::int32_t kFp8Qwen4SanitizerWidths[]{1, 4, 7, 17, 33, 63, 79, 95, 193};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -626,9 +638,9 @@ int main(int argc, char** argv) {
     }
     if (ninfer::test::sanitizer_scope(argc, argv)) {
         // The qwen3.8-27b NVFP4 flow binds NVFP4 and BF16 attention-input parents only; the Qwen4
-        // parent adds its own GEMV and wide MMA tiles.
+        // FP8 parent adds its own instantiations of every A16 route.
         const int sanitizer_failures = run_bf16_target() + run_nvfp4_target() +
-                                       run_nvfp4_2048_target(kNvfp4Qwen4SanitizerWidths);
+                                       run_fp8_qwen4_target(kFp8Qwen4SanitizerWidths, {});
         std::cout << (sanitizer_failures == 0 ? "OK" : "FAIL")
                   << " attn_input_proj sanitizer cases\n";
         return sanitizer_failures == 0 ? 0 : 1;
@@ -636,10 +648,10 @@ int main(int argc, char** argv) {
 
     int failures = 0;
     failures += run_fp8_target();
+    failures += run_fp8_qwen4_target(kFp8Qwen4Widths, kFp8Qwen4ReplayWidths);
     failures += run_bf16_target();
     failures += run_nvfp4_target();
     failures += run_nvfp4_2560_target();
-    failures += run_nvfp4_2048_target(kNvfp4Qwen4Widths);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " attn_input_proj\n";
     return failures == 0 ? 0 : 1;
 }

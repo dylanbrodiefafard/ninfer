@@ -140,9 +140,6 @@ using Nvfp4MtpFcGeometry          = Nvfp4GemvGeometry<5120, 10240>;
 using Nvfp4FlashNextGdnInputGeometry  = Nvfp4GemvGeometry<16384, 2560>;
 using Nvfp4FlashNextAttnInputGeometry = Nvfp4GemvGeometry<13312, 2560>;
 using Nvfp4FlashNextMixerOutGeometry  = Nvfp4GemvGeometry<2560, 6144>;
-// Qwen4-35B-A3B (hidden 2048): the split-output attention query|key|gate|value input
-// [4096+512+4096+512] of attn_input_proj.
-using Nvfp4Qwen4AttnInputGeometry = Nvfp4GemvGeometry<9216, 2048>;
 // Qwen3.8-Flash-Next DFlash2 drafter (hidden 2560, intermediate 7680, five target feature layers):
 // the feature projection, fused QKV, attention output, fused MLP gate/up and down, the grouped
 // dynamic conv projection, and the path-select hidden projection.

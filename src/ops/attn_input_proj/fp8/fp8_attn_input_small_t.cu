@@ -13,22 +13,17 @@
 namespace ninfer::ops::detail {
 namespace {
 
-using Geometry = Fp8AttnInputGeometry;
-using Launch   = void (*)(const Tensor&, const Weight&, Tensor&, Tensor&, Tensor&, Tensor&,
-                          cudaStream_t);
+using Launch = void (*)(const Tensor&, const Weight&, Tensor&, Tensor&, Tensor&, Tensor&,
+                        cudaStream_t);
 
-template <int ActiveTokens>
+template <class Parent, int ActiveTokens>
 void launch_exact(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, Tensor& k,
                   Tensor& v, cudaStream_t stream) {
+    using Geometry = typename Parent::Geometry;
     using Schedule = typename Fp8LinearSmallTProductionSchedule<Geometry, ActiveTokens>::Type;
     constexpr int kTokenTiles = (ActiveTokens + Schedule::kTokenTile - 1) / Schedule::kTokenTile;
     constexpr int kBlocks     = (Geometry::kOutputRows / Schedule::kRowsPerCta) * kTokenTiles;
-    const Fp8AttentionInputOutput output{
-        static_cast<__nv_bfloat16*>(q.data),
-        static_cast<__nv_bfloat16*>(k.data),
-        static_cast<__nv_bfloat16*>(gate.data),
-        static_cast<__nv_bfloat16*>(v.data),
-    };
+    const auto output         = Parent::Output::from(q, gate, k, v);
     fp8_small_t_kernel<Geometry, ActiveTokens, Schedule>
         <<<kBlocks, Schedule::kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
@@ -37,14 +32,15 @@ void launch_exact(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <std::size_t... Offsets>
+template <class Parent, std::size_t... Offsets>
 constexpr auto make_launchers(std::index_sequence<Offsets...>) {
     return std::array<Launch, sizeof...(Offsets)>{
-        &launch_exact<kFp8FirstSmallT + static_cast<int>(Offsets)>...};
+        &launch_exact<Parent, kFp8FirstSmallT + static_cast<int>(Offsets)>...};
 }
 
-constexpr auto kLaunchers =
-    make_launchers(std::make_index_sequence<kFp8AttnInputLastSimtT - kFp8FirstSmallT + 1>{});
+template <class Parent>
+constexpr auto kLaunchers = make_launchers<Parent>(
+    std::make_index_sequence<kFp8AttnInputLastSimtT - kFp8FirstSmallT + 1>{});
 
 } // namespace
 
@@ -53,8 +49,10 @@ void fp8_attn_input_small_t_launch(const Tensor& x, const Weight& weight, Tensor
     if (x.ne[1] < kFp8FirstSmallT || x.ne[1] > kFp8AttnInputLastSimtT) {
         throw std::invalid_argument("fp8 attn_input_proj small-T: unsupported T");
     }
-    kLaunchers[static_cast<std::size_t>(x.ne[1] - kFp8FirstSmallT)](x, weight, q, gate, k, v,
-                                                                    stream);
+    visit_fp8_attn_input_parent(weight.k, [&]<class Parent>() {
+        kLaunchers<Parent>[static_cast<std::size_t>(x.ne[1] - kFp8FirstSmallT)](x, weight, q, gate,
+                                                                                k, v, stream);
+    });
 }
 
 } // namespace ninfer::ops::detail

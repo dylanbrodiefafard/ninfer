@@ -18,17 +18,14 @@ enum class Nvfp4AttnInputRoute : std::uint8_t {
 };
 
 // The [14336,5120] parent serves T=1 and the prefill widths below the W4A4 cutover on A16, AllowA4
-// prefill from the cutover on W4A4, and AllowA8 verify from T=2 on W4A8. The Flash-Next
-// [13312,2560] and Qwen4 [9216,2048] parents admit only A16Only and run A16 at every T: the T=1
-// GEMV and the BF16-activation MMA from T=2.
+// prefill from the cutover on W4A4, and AllowA8 verify from T=2 on W4A8. The [13312,2560] parent
+// admits only A16Only and runs A16 at every T: the T=1 GEMV and the BF16-activation MMA from T=2.
 Nvfp4AttnInputRoute resolve_route(std::int32_t input_rows, LinearPolicy policy,
                                   std::int32_t tokens) {
     if (tokens <= 0) { throw std::invalid_argument("nvfp4 attn_input_proj: T must be positive"); }
-    if (input_rows == Nvfp4FlashNextAttnInputGeometry::kInputRows ||
-        input_rows == Nvfp4Qwen4AttnInputGeometry::kInputRows) {
+    if (input_rows == Nvfp4FlashNextAttnInputGeometry::kInputRows) {
         if (policy != LinearPolicy::A16Only) {
-            throw std::invalid_argument(
-                "nvfp4 attn_input_proj: K=2560 and K=2048 admit only A16Only");
+            throw std::invalid_argument("nvfp4 attn_input_proj: K=2560 admits only A16Only");
         }
         return tokens == 1 ? Nvfp4AttnInputRoute::Decode : Nvfp4AttnInputRoute::A16Mma;
     }
