@@ -488,10 +488,9 @@ __device__ void admit_pool(AdmitShared<Geometry>& shared, int tag,
 // mirror arguments cleared, exactly as an admit without mirrors. Phase 1 marks the routed set in a
 // shared E-bit mask (shared atomics, so repeated ids need no ordering). Thread e < E increments
 // route_counts[e,layer], when given, from that full set. With an eligibility bitset, threads
-// 0..E/32-1 intersect the mask word by word
-// after its route-count readers finish (first keeping, with mirrors, the full set's intersection
-// with the layer's mirror row); every later phase, CLOCK protection included, reads only those
-// filtered masks.
+// 0..E/32-1 intersect the mask word by word after its route-count readers finish (first keeping,
+// with mirrors, the full set's intersection with the layer's mirror row); every later phase, CLOCK
+// protection included, reads only those filtered masks.
 // Phase 2: thread e < E classifies a routed expert as a hit
 // (increments the reference counter of its slot, slot_index[e], up to the limit; distinct hits
 // own distinct slots) or a miss of its pool; warp ballots and per-warp offsets give the
@@ -566,8 +565,9 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
         const int entry             = layer * kExperts + thread;
         const std::uint64_t address = expert_ptr[entry];
         const std::uint64_t host    = host_ptr[entry];
-        const int tag               = static_cast<int>(host & kCodecTagMask);
-        lookup[tag]                 = true;
+        // Without F3 records every record is NVFP4G16 in pool 0, whatever the entry's tag bit.
+        const int tag = Geometry::kValue.f3_records ? static_cast<int>(host & kCodecTagMask) : 0;
+        lookup[tag]   = true;
         if (address == host) {
             miss[tag] = true;
         } else {

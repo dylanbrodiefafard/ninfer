@@ -29,8 +29,7 @@ namespace {
 // kernel is instantiated per registered MoeGeometry G (hidden width H, intermediate width I, E
 // experts, k per token); only the chunk and tile counts below and the table sizes depend on it.
 // Device functions take G as a value; kernels take its type (moe_geometry.h) and forward the value.
-// In
-// each chunk, lane L = 4 g + c of a warp loads the record bytes of weight rows rho_k = g + 8 k
+// In each chunk, lane L = 4 g + c of a warp loads the record bytes of weight rows rho_k = g + 8 k
 // (k = 0..3; MMA fragment f covers units 2f and 2f+1, i.e. rows 16f + g and 16f + g + 8) and K
 // offsets 32 c .. 32 c + 31. The two activation profiles consume them differently:
 //
