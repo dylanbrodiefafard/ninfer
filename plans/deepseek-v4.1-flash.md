@@ -4105,8 +4105,8 @@ each to be confirmed by its kill test.
    up to 0.2–0.5 ms wide. Kill test: served C8 with zero preads against 4 GiB.
 4. **R9700 grouping folded into the import leader workgroup.** Removes one HIP edge, measured
    at about 6.2 µs per layer in the baseline traces (a helper-side ceiling of 0.25 ms per round).
-   This differs from the S13b one-launch and from K4. **S16a did not pass the routed-chain gate**
-   at 30% and 57% ownership (results below).
+   This differs from the S13b one-launch and from K4. **S16a passed the repeated routed-chain
+   slowdown screen but did not pass the P5 gain gate on prose** (results below).
 5. **PDL weight prologue for S8 kernels.** Load the first super-block before
    `wait_for_dependencies()`. This reads no extra bytes, unlike L2 prefetch. Estimate
    0.17–0.29 ms; the ceiling is 0.6 ms. S15c keeps the incumbent register tiles and K
@@ -4255,13 +4255,32 @@ was faster than the fastest baseline by more than the larger within-arm spread.
 | IQ2_XXS | 57% | −4.68%* | −1.10% | −0.85%* | −0.66% |
 | IQ2_XS | 57% | −3.68%* | −1.38% | −0.74%* | −0.75%* |
 
-Only 12/24 cells cleared drift. All six B1 cells passed, but no B4 cell passed, and four
-cells had a candidate leg slower than the fastest baseline. Those overlaps do not establish a
-regression, but they fail the all-cell gain rule. Keep the separate grouping launch. The
-focused GPU CTests and single-helper P5 ABBA were not run after the kill gate failed; physical
-pair P5 remains unmeasured, and 30% ownership on a single GPU is not a pair result. The candidate
-and scratch S13e pair port built with HIP and `-Werror`; the three affected host tests and the
-pair mailbox CPU test passed. The locked GPU job used 17 seconds excluding lock wait.
+The initial five-sample comparison established a gain in only 12/24 cells. The Op is a
+slowdown screen, not the merge gate. The repeat took 20 samples per leg in four alternating
+ABBA/BAAB blocks per cell. An effect cleared the screen's drift test when both legs beat both
+opposing legs by more than the larger within-arm spread in at least three blocks. Exactness
+passed again. Median block-mean latency fell 3.69–8.57% at B1 and 0.21–3.12% at B4–B12. Gains
+cleared drift in 23/24 cells; only 57%-owned IQ1_M B12 (−0.21%) stayed unresolved. No cell
+showed a replicated slowdown beyond drift. The HIP FP64 IQ test and CUDA/HIP split and IQ
+geometry mailbox tests passed (3/3).
+
+Single-helper P5 ABBA used static placement on the RTX 5090 + R9700, p-less 1.5, and 128
+teacher-forced rounds. Cells report mean baseline → candidate aggregate decode tok/s; `*`
+means both candidate legs exceeded both baseline legs by more than the larger within-arm spread.
+
+| Panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code | 115.890 → 116.914 (+0.88%)* | 289.299 → 290.857 (+0.54%)* | 410.808 → 413.119 (+0.56%)* | 487.264 → 489.505 (+0.46%)* |
+| Prose | 50.641 → 50.693 (+0.10%) | 84.329 → 83.774 (−0.66%) | 113.346 → 113.390 (+0.04%) | 137.798 → 137.986 (+0.14%) |
+
+All eight P5 runs passed parity with identical non-speed reports within each panel. All code
+cells cleared drift, but none of the prose cells did. Prose B4's mean fell 0.66%, within the
+1.61% within-candidate spread. **Keep the separate grouping launch:** the isolated gain did not
+establish a whole-decode win on both panels. Physical-pair P5 remains unmeasured; 30% ownership
+on one GPU is not a pair result. The candidate and S13e pair port built with HIP and `-Werror`;
+the three affected host tests and pair mailbox CPU test passed. Locked GPU time, excluding lock
+waits: 17 s initial Op, 120 s repeat, 100 s focused tests, 308 s code P5 and 500 s prose P5
+(17 min 25 s total).
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
