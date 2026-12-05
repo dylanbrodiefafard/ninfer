@@ -14,39 +14,80 @@ measurements of this target; a stage gate replaces each one with a measurement.
 | Stage | Status | Record |
 |---|---|---|
 | S1 BF16 reference harness | done, except the DFlash2 acceptance part: the harness drafter is fixed to Flash-Next's non-causal geometry | §9.1 |
-| S2 quantization study | done; recipe selected | §9.2 |
+| S2 quantization study | done; recipe selected (GPTQ); the calibration-free recipe of §1.3 is its portable equivalent for the routed experts | §9.2 |
 | S3 Op geometry | done | §9.3 |
 | S4 family Program extraction | done; Flash-Next bitwise identical | §9.4 |
 | S5 artifact, converter, binder, n-gram table | done | §9.5 |
-| S6 text path and retrieval | done; parity, KL and the 262K retrieval gate pass with NVFP4 and BF16 KV, and retrieval is 100% through 1M | §9.6 |
-| S7 causal DFlash2 companion | done to its gate; acceptance is suspect (below) | §9.7 |
+| S6 text path and retrieval | done on the GPTQ artifact: parity, KL and the 262K retrieval gate pass with NVFP4 and BF16 KV, and passkey retrieval is 100% through 1M. A new conversion repeats §1.4 | §9.6 |
+| S7 causal DFlash2 companion | done to its gate; acceptance is suspect (step 1 below) | §9.7 |
 | S7a DFlash2 against MTP | not started | |
 | S7b kernel tuning | first decode-round profile with bounds done; no tuning yet | §9.7b |
 | S7c drafter correctness oracle | in progress: the CPU oracle is written but has not been validated or run | §9.7c |
 | S8 memory, placement, speed | not started | |
 | S9 serving | partly done: the chat template landed in S6; the rest is open | §9.6 finding 4 |
+| Hard retrieval suite | never run (§1.4 c) | |
 
-Next steps, in order:
+Next steps, in order, after §1.1–§1.5 have produced and qualified an artifact on the new machine:
+
 1. **Check the drafter's correctness.**
-   - Acceptance is low and falls with depth: per-hop greedy at C1 is 0.69, 0.68, 0.57, and the mean accepted length is 1.77 at K3 (§9.7). The model card reports an acceptance length of 4.35 at T=1 and 4.66 greedy, at width 8.
-   - The main lead is the feature tap (§9.7c). The engine feeds the drafter the plain mean of the four residual streams after layers 19, 23, 27, 31 and 35, as Flash-Next does. Upstream ninfer `edee54290` taps the input to layer L+1's attention instead, which is the learned, gated stream mix.
-   - The CPU oracle `tools/reference/qwen4_35b_a3b/dflash2.py` scores both taps. Its inputs are on local disk only: the residual dumps (about 9 GB) and the token panel in `out/worktrees/qwen4-s7c/out/s7c/`. §9.7c gives the command and the decision steps.
-   - Other suspects: the causal mask offset, the sliding window, and the convolution phases.
-   - After any fix, re-measure acceptance and the speculation table.
-2. **Hard retrieval suite.** It has not run. S6 and S7b ran passkey retrieval (one distinctive 5-digit key in natural text) and three clearly labelled keys per context, with 6–15 prompts per cell. Remaining:
-   - multi-key with many similar distractor keys, the RULER style where the haystack is itself key–value pairs; this is the case that stresses QSA block selection;
-   - multiple values per key, and multiple queries;
-   - variable tracking and aggregation;
-   - three-key panels at 600K and 1M, and with BF16 KV;
-   - 20–50 prompts per cell, so a failure rate of a few percent shows.
-
-   The panel scripts are `out/worktrees/qwen4-s7b/out/s7b/scripts/{s6,s7b}/` (`needle_panel.py`, `needle_multi.py`, `needle_score.py`).
-3. **S8.**
-   - Make the empty-tail fixed-slot placement explicit (§9.6 finding 1) and fix the cold-start misses.
-   - Let the adaptive policy turn the drafter off at high concurrency: it loses at C12, and K0 costs 2–9%.
-   - Measure p-less speed at C1 to C12.
-4. **S7b.** Tune Ops to 80% of their `tools.kdev` bounds, in the §9.7b order:
-   1. fuse the MoE control chain (14–20% of a round, launch-bound);
+   - Acceptance is low and falls with depth: per-hop greedy at C1 is 0.69, 0.68, 0.57, and the
+     mean accepted length is 1.77 at K3 (§9.7). The model card reports an acceptance length of
+     4.35 at T=1 and 4.66 greedy, at width 8.
+   - The main lead is the feature tap (§9.7c). The engine feeds the drafter the plain mean of the
+     four residual streams after layers 19, 23, 27, 31 and 35, as Flash-Next does. Upstream ninfer
+     `edee54290` taps the input to layer L+1's attention instead, which is the learned, gated
+     stream mix.
+   - The CPU oracle `tools/reference/qwen4_35b_a3b/dflash2.py` scores both taps. It is unvalidated,
+     and its inputs must be regenerated (the original dumps stayed on the original machine):
+     1. `dflash2.py` hard-codes the checkpoint directories in its `DRAFTER` and `TARGET`
+        constants. Point them at `$MODELS/qwen4-35b-a3b-dflash2` and `$MODELS/qwen4-35b-a3b-bf16`
+        (better: replace them with `--drafter` and `--target` arguments) and commit that change.
+     2. Target-greedy panel: run the §1.5 lanes-bench command with `--sampler greedy
+        --temperature 0 --spec none --draft-tokens 0 --lanes 1 --decode 512` three times, with
+        `--prompt-offset 0`, `1` and `2` and `--out /src/out/qwen4/s7c/greedy_o0` (`_o1`,
+        `_o2`). Each run writes `tokens_c1.i32` (512 generated ids). Write `out/qwen4/s7c/panel.i32`, raw little-endian
+        int32 `[3,4608]`: row r is prompt r of `prompts.i32` (4096 ids) followed by the 512 ids of
+        the run with offset r.
+     3. Residual dump (GPU, about 30 s; about 3 GB per sequence):
+        ```bash
+        /build/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity \
+          --artifact /models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+          --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+          --tokens /src/out/qwen4/s7c/panel.i32 --sequences 3 --mode prefill --residuals \
+          --chunk 4096 --super-chunk 16384 --out /src/out/qwen4/s7c/dump
+        ```
+     4. Oracle (CPU, a few minutes per sequence at stride 8), from the repository root on the host:
+        ```bash
+        OMP_NUM_THREADS=8 $PY -m tools.reference.qwen4_35b_a3b.dflash2 \
+          --dump out/qwen4/s7c/dump --tokens out/qwen4/s7c/panel.i32 --sequences 3 \
+          --first 4096 --K 7 --stride 8 --out out/qwen4/s7c/oracle.json
+        ```
+     5. Validate the oracle as a model of the engine. Run lanes-bench `--sampler greedy
+        --temperature 0 --spec dflash --draft-tokens 3` (and `7`) at `--lanes 1` with the same
+        three offsets. Greedy speculation reproduces plain greedy decode at C1 (§9.7), so its
+        rounds walk the same panel tokens. Convert the engine's `accepted_per_position` counts
+        (`lanes_bench.json`; read `tools/parity/qwen4/lanes_bench.h` for the exact field
+        semantics) to conditional per-hop rates, hop j over hop j−1 and hop 1 over the drafted
+        rounds (`rounds` − `fallback_steps`), and compare them with the oracle's
+        `stream-mean` conditional hops on the same three rows. Agreement within about 0.05 per
+        hop at K3 validates the oracle; a larger gap means the oracle and the engine compute
+        different drafters, so find which before trusting either tap. Then compare its
+        `hc-read` hops. If `hc-read` is clearly higher, it identifies the training taps: change
+        the tap in `Forward::capture_features` and the companion sentence of
+        `docs/maintainer/qwen4-35b-a3b-artifact.md` §11, add a regression test against the oracle,
+        then re-measure acceptance and the speculation table (§1.5).
+     6. If neither tap approaches the model card's acceptance, the next check is a per-hop engine
+        dump (a parity-driver mode capturing the drafter's top-16 per hop at fixed anchors).
+   - Other suspects: the causal mask offset, the sliding window and the convolution phases.
+2. **S8.**
+   - Make the empty-tail fixed-slot placement explicit (§9.6 finding 1) and fix the cold-start
+     misses (§9.6 finding 6).
+   - Let the adaptive policy turn the drafter off at high concurrency: it loses at C12, and K0
+     costs 2–9% (§9.7 finding 3).
+   - Measure p-less speed at C1 to C12 at 600K, and decide the n-gram RAM tier default (§7.1).
+3. **S7b.** Tune Ops to 80% of their `tools.kdev` bounds (`docs/maintainer/kernel-iteration.md`),
+   in the §9.7b order:
+   1. fuse the MoE control chain (14–20% of a round, launch bound);
    2. the `hyper_connection` decode read (11–14%, about 36% of its bound);
    3. QSA selection: it is 61% of a 1M prefill and grows in decode at long context;
    4. `moe_experts` at C1–C4;
@@ -54,122 +95,423 @@ Next steps, in order:
    6. the drafter feature projection (590 µs against a 51 µs bound at T=2048, §9.3);
    7. the PLE key projection's route threshold, which is wrong at C4/C8.
 
-   The profile scripts and rankings are in `out/worktrees/qwen4-s7b/out/s7b/scripts/s7b/`, and the traces in `out/worktrees/qwen4-s7b/out/s7b/nsys/`.
-5. **S9:** `reasoning_effort` `high` and `medium`, Qwen4 tool-call parsing, and the schema tests.
-6. **Optional, S7a:** the DFlash2 against MTP A/B.
+   Re-profile first: `nsys profile --cuda-graph-trace=node` (the builder image does not ship
+   Nsight Systems; check `nsys --version` in the container and install the CUDA 13.1 release if
+   it is missing) around the §1.5 lanes-bench command
+   with `--spec none --draft-tokens 0`, at C1, C4 and C8, and rank Ops by their share of the
+   full-width rounds after every prefill, as §9.7b describes.
+4. **S9:** `reasoning_effort` `high` and `medium`, Qwen4 tool-call parsing, and the OpenAI and
+   Anthropic schema tests.
+5. **Optional, S7a:** the DFlash2 against MTP A/B.
 
-## 1. Local prerequisites
+## 1. Runbook for a new machine
 
-| Input | Path |
+This section is complete for a machine with one RTX 5090, starting from the git
+repository and public Hugging Face downloads. Run the steps in order. Paths in §9 refer to the
+original development machine; do not look for them.
+
+Conventions used below:
+
+- `$REPO` is the repository checkout; host commands run from it.
+- `$MODELS` is a host directory on fast local NVMe with an ext4 (or XFS) file system, not ZFS,
+  NFS or another network file system: the n-gram table is read with `O_DIRECT` 4 KiB page reads
+  on every decode step. The builder container mounts `$MODELS` at `/models` (read-only).
+- `$NGRAM_DIR=$MODELS/qwen4-35b-a3b-ngram`. It must lie inside `$MODELS`, because the builder
+  container mounts only the checkout, `/build` and `$MODELS`.
+- `$PY` is a host Python 3.11 interpreter (§1.2).
+- `$MODELS` must be a real directory, not a symlink: `run-unit-tests.sh` maps host paths into
+  the container by comparing their `realpath` with the mount source.
+- Inside the container the checkout is `/src` and the build tree is `/build`. Write scratch
+  outputs under `out/qwen4/` (`/src/out/qwen4/` in the container); `out/` is not tracked. The
+  container runs as root, so create every output directory on the host first, or host steps
+  cannot write into it later:
+  `mkdir -p models out/qwen4/kl out/qwen4/s7c out/qwen4/speed out/qwen4/niah`.
+
+Free disk under `$MODELS`: about 70 GB for the BF16 checkpoint, 4 GB for the drafter, about 22 GB
+for each artifact (base and DFlash) and 21.1 GB for the n-gram table, so about 140 GB. Scratch
+under `$REPO/out/qwen4` needs at least 65 GB for the KL check (§1.4 a: per batch 8.1 GB of
+reference and 2 × 4.1 GB of engine log-probabilities, plus 10.7 GB of reference residuals that
+may be deleted after each batch; 110 GB if they are kept) and 9 GB for the drafter dump (§0).
+
+### 1.1 Host prerequisites and downloads
+
+- Docker with the NVIDIA Container Toolkit, a generated CDI specification
+  (`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`) and the `/dev/char` links
+  (`sudo nvidia-ctk system create-dev-char-symlinks --create-all`): `dev-setup.sh` requests the
+  GPU through CDI. The first image build and configure need network access.
+- Python 3.11 with `venv` (on Debian/Ubuntu, `python3.11` and `python3.11-venv`). The host
+  environment runs the converters and reference tools on the CPU:
+  ```bash
+  python3.11 -m venv "$HOME/venvs/qwen4"
+  PY="$HOME/venvs/qwen4/bin/python"
+  $PY -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+  $PY -m pip install numpy tokenizers safetensors huggingface_hub "transformers>=5.26"
+  ```
+  `transformers>=5.26` (the first release with `qwen4_moe`) is needed only by `hf_forward.py`.
+- Downloads (if a repository is gated, accept its terms on the Hub and run
+  `"$HOME/venvs/qwen4/bin/hf" auth login` first):
+  ```bash
+  "$HOME/venvs/qwen4/bin/hf" download Qwen/Qwen4-35B-A3B --local-dir "$MODELS/qwen4-35b-a3b-bf16"
+  "$HOME/venvs/qwen4/bin/hf" download RadixArk/Qwen4-35B-A3B-Dflash2 \
+    --local-dir "$MODELS/qwen4-35b-a3b-dflash2"
+  mkdir -p "$NGRAM_DIR"
+  ```
+  Record each snapshot's commit hash (in `<dir>/.cache/huggingface/download/*.metadata`).
+- Upstream engine source, needed to inspect upstream commits such as `edee54290` and for
+  upstream-sync work: `git remote add upstream https://github.com/Neroued/ninfer.git && git fetch
+  upstream dev`.
+
+### 1.2 Environment
+
+**Builder container.** It is the Dockerfile `build` stage (CUDA 13.1, `sm_120a`); the script
+builds the image on first use, mounts the checkout at `/src`, a build volume at `/build` and
+`NINFER_MODELS_DIR` at `/models`, and configures `/build`:
+
+```bash
+NINFER_MODELS_DIR="$MODELS" ./scripts/dev-setup.sh
+```
+
+The container name is `ninfer-builder` (`NINFER_DEV_CONTAINER` overrides it). The models mount
+is set only when the container is created: if a container of that name already exists without
+it, remove it (`docker rm -f ninfer-builder`) and run the script again.
+
+**Build.** Qwen4 needs no HIP helper, so keep the helper off:
+
+```bash
+docker exec ninfer-builder cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120a -DBUILD_TESTING=ON -DNINFER_BUILD_APPS=ON \
+  -DNINFER_BUILD_BENCHMARKS=OFF -DNINFER_ENABLE_HIP_EXPERT_HELPER=OFF -DNINFER_WARNINGS_AS_ERRORS=ON
+docker exec ninfer-builder cmake --build /build --parallel 8
+```
+
+Binaries: `/build/apps/ninfer` (CLI), `/build/apps/ninfer-serve`,
+`/build/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity` (parity, retrieval and
+lanes-bench driver; `--help` lists every mode) and
+`/build/tests/ninfer_qwen4_35b_a3b_engine_real_test`. Run container commands as
+`docker exec ninfer-builder bash -lc '<command>'` (no `-it`: an agent has no TTY); the
+commands below written with `/build`, `/src` or `/models` paths run there, and the ones with
+`$PY` or `$MODELS` run on the host from `$REPO`. Then
+run `./scripts/run-unit-tests.sh --fast` on the host once; it must pass before any real-artifact
+step.
+
+### 1.3 Convert
+
+**Recipe** (calibration-free, `--quant rtn`). Formats and byte counts are those of §9.2; only the
+routed-expert and dense FP8 rounding differs from the original artifact.
+
+| Class | Format and rounding |
 |---|---|
-| BF16 checkpoint (`Qwen/Qwen4-35B-A3B`) | `/ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16` |
-| Causal DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) | `/ssdpool2nvme/local_llm/models/qwen4-35b-a3b-dflash2` |
-| Upstream source | remote `upstream`, branch `dev` (Neroued/ninfer) |
-| Base artifact (S5 converter) | `models/qwen4-35b-a3b-nvfp4-fp8.ninfer` |
-| Artifact with the DFlash2 companion (S7 converter) | `models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer` |
-| N-gram table (S5 builder), on the ext4 boot NVMe | `/home/battlefront/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin`. The real-artifact tests read it from `NINFER_QWEN4_35B_A3B_NGRAM_TABLE`; set that variable explicitly, because the file has the same name as Flash-Next's table. |
-| S1/S2 study harness and payloads | `/home/battlefront/ai/study`. S6 results are in `/ssdpool2nvme/local_llm/qwen4-study/s6/`. |
+| routed experts | NVFP4, MSE block-scale search (upstream's `stored_scale_mse`), round to nearest |
+| shared expert, hyper-connection down/up and final mixer, GDN input and output, attention output, head, attention input `query_key_gate_value` | FP8 row, round to nearest |
+| router and shared gate, GDN a/b gates, convolution and controls, QSA indexer, PLE projections, HC norms and inject, all norms | BF16, never quantized |
+| token embedding | BF16 (mapped host memory at run time) |
 
-### 1.1 Producing the model
+- **q and k are always round to nearest, never GPTQ.** On Qwen3.8-27B, GPTQ on the query and key
+  rows broke 8K passkey retrieval in 5 of 10 runs while short-panel KL showed nothing (§9.2,
+  "Passkey retrieval"). KL panels do not catch this failure, so any recipe change that touches
+  q/k must pass the retrieval checks of §1.4 before it is adopted.
+- **Provenance of the original artifact.** It used `--quant gptq`: GPTQ for the experts (with MSE
+  scales) and for the dense FP8 rows except q/k, calibrated by a private study whose code and
+  data are not in the repository. Its measurements are in §9.2. For the routed experts, which
+  carry most of the recipe's KL, MSE round-to-nearest measured equal to GPTQ (§9.2 Q1: ΔKL
+  +0.0005 [−0.0032, +0.0042] on EVAL). Dense FP8 round-to-nearest was never measured against
+  dense FP8 GPTQ; §1.4 (a) measures it.
 
-The pipeline has five steps, run in order. Steps 1–2 use the study tree
-`/home/battlefront/ai/study`, which is not under git. Its interpreter is
-`/home/battlefront/ai/venv/bin/python`, which has PyTorch, NumPy and tokenizers. Steps 3–5 use
-in-repo tools, run from the repository root with the same interpreter.
+**Base artifact** (CPU, a few minutes; the output must not exist, and an interrupted run leaves a
+partial file to delete before retrying):
 
-1. **Calibration panels.** Run `scripts/build_datasets.py` on the CPU (study `README.md`, "Commands"). It writes `data/{calib,eval,holdout,confirmation}.npy` with manifests. CALIB is 32 × 2048 tokens: code 8, news 8, chat 8, docs 4, multilingual 4. The existing panels are already built; regenerate them only to change the panels.
-   - Privacy: the chat rows are the owner's real recorded reasoning sessions. They are private, so do not copy or publish them; a different user rebuilds the panels with their own chat source or replaces it.
-2. **Quantization (GPTQ, GPU).** Run from the study tree:
-   ```bash
-   bash scripts/q4_gpu.sh calibrate 2400 scripts/q4_calibrate.py
-   ```
-   `q4_gpu.sh` sets `FN_TARGET=qwen4-35b-a3b`, takes the 5090 lock and runs the RSS guard. Its window cutoffs and scratchpad paths are hard-coded for the 2026-12-05 session, so edit them before reuse.
-   - In one BF16-teacher CALIB pass it writes:
-     - the routed experts (NVFP4 GPTQ, 9-factor MSE scales, damping 0.01) to `/ssdpool2nvme/local_llm/qwen4-study/quant/experts/gptq_mse/{layer}.npz`;
-     - every dense FP8 GPTQ record (damping chosen from {0.01, 0.1, 0.3} on the held-out 8 sequences) to `quant/dense/{layer}/{key}/fp8_gptq.npz`;
-     - the report to `results/calibration.json`.
-   - The script is resumable: existing records are kept, so an interrupted run continues.
-   - **Never apply GPTQ to the attention query and key rows** (`q_proj`, `k_proj`). They are FP8 row round-to-nearest, and the converter computes them from the BF16 checkpoint (artifact contract §3.2). The v rows of the same parent use GPTQ.
-     - Why: on Qwen3.8-27B, GPTQ on q/k broke 8K passkey retrieval in 5 of 10 runs while the short-panel KL showed nothing (§9.2, "Passkey retrieval"). KL panels do not catch this failure, so any recipe change that touches q/k must pass the retrieval sweep (S6) before it is adopted.
-   - **Classes that stay BF16 and are never quantized:** the router and shared gate, the GDN a/b gates, convolution and controls, the QSA indexer, the PLE projections, the HC norms and inject, all norms, and the token embedding (§9.2 recipe table).
-   - **Calibration-free option.** For the routed experts, which carry most of the recipe's KL, upstream's MSE round-to-nearest measured equal to GPTQ+MSE (§9.2 Q1: ΔKL +0.0005 [−0.0032, +0.0042] on EVAL). It needs no CALIB data.
-     - Not measured: FP8 GPTQ against FP8 round-to-nearest for the dense classes; S2 compared FP8 GPTQ only with NVFP4.
-     - Not built: the converter accepts only the study's `gptq_mse` and `fp8_gptq` records. A calibration-free build needs a round-to-nearest record writer, or a converter mode that quantizes from the checkpoint. Measure the dense FP8 round-to-nearest KL before adopting it.
-   - Optional quality check: run `scripts/q4_eval.py` and then `q4_summary.py` (§9.2 gives the paired KL and top-1 method).
-3. **Artifact.** The converter copies the study payloads word for word, rounds the attention q/k rows to nearest, and validates the output (`docs/maintainer/qwen4-35b-a3b-artifact.md` §8):
-   ```bash
-   python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.convert", run_name="__main__")' \
-     --model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16 \
-     --study /ssdpool2nvme/local_llm/qwen4-study \
-     --out models/qwen4-35b-a3b-nvfp4-fp8.ninfer
-   ```
-   It takes about 4 min on the CPU, including validation.
-4. **DFlash2 companion.** This step appends the drafter to a copy of the base artifact (artifact contract §11):
-   ```bash
-   python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.dflash", run_name="__main__")' \
-     --base-artifact models/qwen4-35b-a3b-nvfp4-fp8.ninfer \
-     --dflash-model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-dflash2 \
-     --out models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer
-   ```
-   It takes about 1 min on the CPU.
-5. **N-gram table**, on the ext4 boot disk (artifact contract §9):
-   ```bash
-   python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.ngram_table", run_name="__main__")' \
-     --model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16 \
-     --out /home/battlefront/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin
-   ```
-   It takes about 5 min on the CPU, including full verification, and writes a 21.1 GB file.
-
-Run the converters under `nice -n 10 ionice -c3` on a shared host. Steps 3–5 write receipts (`*.conversion.json`, `*.validation.json`, `*.receipt.json`) next to their outputs.
-
-### 1.2 Building, running and testing
-
-The commands below are those used for S6–S7. They run in the `ninfer-builder-dual-gpu` container
-(`scripts/dev-setup-dual-gpu.sh`), which mounts the checkout at `/src`, `models/` at `/models`,
-`/home/battlefront/ai` at `/ai`, and a build volume at `/build`. The Qwen4 target is 5090-only: it
-needs no HIP helper, but this container builds with `-DNINFER_ENABLE_HIP_EXPERT_HELPER=ON` so the
-Flash-Next helper tests in the same tree also build.
-
-**Shared-host rules.** Wrap every GPU command in `flock /tmp/ninfer-gpu-queue.lock` (the user's
-`CLAUDE.md`), use `-j 8` for builds, and run one build at a time.
-
-**Build (configure once).**
 ```bash
-cmake -S . -B /build/<dir> -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a \
-  -DBUILD_TESTING=ON -DNINFER_BUILD_BENCHMARKS=OFF -DNINFER_ENABLE_HIP_EXPERT_HELPER=ON \
-  -DNINFER_BUILD_APPS=ON -DNINFER_WARNINGS_AS_ERRORS=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-cmake --build /build/<dir> --parallel 8
+nice -n 10 $PY -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.convert", run_name="__main__")' \
+  --model "$MODELS/qwen4-35b-a3b-bf16" --quant rtn \
+  --out "$MODELS/qwen4-35b-a3b-nvfp4-fp8.ninfer"
 ```
 
-**Run the CLI.** Swap in the DFlash artifact and drop `--spec none` for adaptive DFlash2:
-```bash
-/build/<dir>/apps/ninfer /models/qwen4-35b-a3b-nvfp4-fp8.ninfer \
-  --ngram-table /ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
-  --prompt "..." --max-new 256 --greedy --no-thinking --kv-dtype nvfp4 --spec none
-```
-For chat-format input, pass `--messages`; §9.6 uses it for the 262K needle prompts.
+The converter validates the artifact after writing it (artifact contract §8) and writes
+`<out>.conversion.json` and `<out>.validation.json`; `--validate-only` repeats the validation.
+If `--quant rtn` is not yet on your branch, it is being added to `tools/convert/qwen4_35b_a3b`;
+`--help` shows the current interface.
 
-**Real-artifact tests.**
-```bash
-export NINFER_QWEN4_35B_A3B_WEIGHTS=/models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer
-export NINFER_QWEN4_35B_A3B_NGRAM_TABLE=/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin
-/build/<dir>/tests/ninfer_qwen4_35b_a3b_engine_real_test --program-parity
-```
-The other modes are listed in §9.7 (Tests): `--reuse-parity`, `--verify-parity`, `--dflash-program`, `--dflash-engine`, `--dflash-retained`, `--dflash-ram-tiers`, `--dflash-disk-tiers` and `--dflash-live-tiers`. The bind test is `ninfer_qwen4_35b_a3b_bind_real_test`. `./scripts/run-unit-tests.sh --fast` runs the unit suite.
+**DFlash2 companion** (CPU, about 1 min; artifact contract §11):
 
-**Speed table** (fixed-arm lanes-bench, one fresh process per arm; §9.7):
 ```bash
-/build/<dir>/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity \
+nice -n 10 $PY -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.dflash", run_name="__main__")' \
+  --base-artifact "$MODELS/qwen4-35b-a3b-nvfp4-fp8.ninfer" \
+  --dflash-model "$MODELS/qwen4-35b-a3b-dflash2" \
+  --out "$MODELS/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer"
+```
+
+**N-gram table** (CPU, about 5 min including full verification; 21,141,123,072 bytes; artifact
+contract §9):
+
+```bash
+nice -n 10 $PY -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.ngram_table", run_name="__main__")' \
+  --model "$MODELS/qwen4-35b-a3b-bf16" --out "$NGRAM_DIR/ngram_table.int8.bin"
+```
+
+**Real-test paths.** Inside the container the artifacts and the table are
+`/models/qwen4-35b-a3b-nvfp4-fp8.ninfer`, `/models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer` and
+`/models/qwen4-35b-a3b-ngram/ngram_table.int8.bin`; §1.4 (d) passes them to the tests. Always
+name the table explicitly: it has the same file name as Flash-Next's table.
+
+**Smoke test** (GPU):
+
+```bash
+/build/apps/ninfer /models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+  --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+  --prompt "Explain the difference between a mutex and a semaphore." \
+  --max-new 256 --greedy --no-thinking --kv-dtype nvfp4
+```
+
+The answer must be coherent English. Garbage output means a conversion or binding defect; stop
+and diagnose before §1.4.
+
+### 1.4 Validation after conversion
+
+GPU checks, in order. Each records its result in a new subsection `§9.8 Portable conversion
+qualification (<date>)` with the hardware, driver, CUDA version, commit, converter receipt
+digests and the numbers named below. A check that fails its criterion stops the sequence.
+
+**(a) KL against BF16.**
+
+1. *Panel.* Write a small script (commit it under `tools/reference/qwen4_35b_a3b/`) that builds a
+   deterministic 16 × 2048 panel from in-repo text at a recorded commit:
+   - prose: the files of `git ls-files 'docs/*.md' 'README.md'`; code: the files of
+     `git ls-files 'src/*.cpp' 'src/*.cu' 'src/*.h'` (git pathspecs match recursively);
+   - for each source, concatenate the files in sorted path order, separated by `"\n\n"`, and
+     tokenize the whole string with
+     `tokenizers.Tokenizer.from_file("$MODELS/qwen4-35b-a3b-bf16/tokenizer.json")`,
+     `encode(text, add_special_tokens=False)`;
+   - cut the ids into consecutive 2048-token windows (W windows) and keep windows
+     `floor(i * W / 8)` for `i = 0..7`;
+   - rows 0–7 are prose, rows 8–15 code; save int32 `.npy` `[16,2048]` as
+     `out/qwen4/kl/panel.npy`, and four batch files `panel_b{0..3}.npy` of rows `4b..4b+3`.
+
+   There is no chat row, so every number below is comparable with the non-chat references.
+2. *BF16 reference* (CPU): `hf_forward.py` runs the unmodified Transformers model layer by layer
+   from the checkpoint. `--dtype float32` upcasts the BF16 weights and is the mathematical
+   reference. Time one batch first; each batch writes about 11 GB of residuals and 8 GB of
+   log-probabilities, so delete a batch's `residuals.npy` after use if disk is short.
+   ```bash
+   for b in 0 1 2 3; do
+     $PY -m tools.reference.qwen4_35b_a3b.hf_forward --checkpoint "$MODELS/qwen4-35b-a3b-bf16" \
+       --tokens out/qwen4/kl/panel_b$b.npy --dtype float32 --threads 16 --out out/qwen4/kl/hf_b$b
+   done
+   ```
+   If it is too slow, reduce the panel to rows 0–3 and 8–11 (batches 0 and 2) and say so in
+   the record.
+3. *Engine* (GPU, in the container): A16 prefill with BF16 KV (the S6 gate configuration) and
+   A8 prefill with NVFP4 KV (the product), for every batch:
+   ```bash
+   docker exec ninfer-builder bash -lc '
+   for b in 0 1 2 3; do
+     for cfg in "a16 A16 bf16" "a8 A8 nvfp4"; do
+       set -- $cfg
+       /build/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity \
+         --artifact /models/qwen4-35b-a3b-nvfp4-fp8.ninfer \
+         --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+         --tokens /src/out/qwen4/kl/panel_b$b.npy --mode prefill --logits all \
+         --prefill-activation $2 --kv-format $3 --chunk 4096 --super-chunk 16384 \
+         --out /src/out/qwen4/kl/engine_$1_b$b || exit 1
+     done
+   done'
+   ```
+4. *Compare* (host):
+   ```bash
+   for b in 0 1 2 3; do
+     for cfg in a16 a8; do
+       $PY tools/parity/qwen4/compare.py out/qwen4/kl/engine_${cfg}_b$b/logprobs.npy \
+         out/qwen4/kl/hf_b$b/logprobs.npy
+     done
+   done
+   ```
+   The batches have equal size, so the panel mean KL and top-1 are the means of the four batch
+   values. Report prose and code separately as well.
+
+Criteria and references:
+- Our runs (GPTQ artifact, private panel, so not directly comparable): KL against BF16 0.1043
+  over all sequences and 0.0505 on non-chat sequences, top-1 90.8% (A16, BF16 KV); A8 product
+  0.1138 / 0.0534. Against a harness running the same quantized weights, top-1 was about 97%
+  (§9.6).
+- Expect a mean KL of the order of 0.05–0.07 and top-1 around 90%. Code and prose differ; record
+  both.
+- A gross failure, a mean KL far above about 0.2 or a top-1 collapse, means a converter or
+  binder bug: compare `<out>.validation.json`, then the per-class conversion, before going on.
+- The dense FP8 round-to-nearest rows have never been measured against GPTQ. Record this panel's
+  result as the first measurement of the RTN recipe.
+
+**(b) Basic retrieval.** The NIAH tools in the repository are primary (`tools/bench/README.md`,
+"NIAH: position matrix" and "Hard structured-answer suites"). Fixtures for 8k–260k are committed
+in `examples/cli/messages/long_niah_*` (standard at 8k/32k/64k/100k/128k/200k/240k/260k with all
+five positions start/q25/mid/q75/end, and 150k at mid only; and `multikey_*` at 8k/32k/64k/128k/240k/260k). The
+262,144-token cells (the 260k fixtures) are the pass gate; 600K and 1M are capacity data.
+
+The builder container has no published ports, so the server and the NIAH client both run in
+it (the client scripts need only the Python standard library):
+
+1. Start the server in the background with the DFlash artifact and a context that holds the
+   longest fixture (the serve default is 8192 tokens), then wait for `/health`:
+   ```bash
+   docker exec -d ninfer-builder bash -lc '/build/apps/ninfer-serve \
+     /models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+     --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+     --host 127.0.0.1 --port 8080 --api-key local \
+     --max-context 262144 --max-concurrency 1 --kv-dtype nvfp4 > /src/out/qwen4/niah/serve.log 2>&1'
+   docker exec ninfer-builder bash -lc \
+     'until curl -sf http://127.0.0.1:8080/health; do sleep 5; done'
+   ```
+   The served model id is `qwen4-35b-a3b`. Stop it with
+   `docker exec ninfer-builder pkill -f ninfer-serve` before restarting with other options.
+2. Standard and multi-key matrices, greedy (the gate); `run_niah_check.py` sends requests with
+   thinking off:
+   ```bash
+   docker exec -w /src ninfer-builder bash -lc '
+   N="--base http://127.0.0.1:8080 --key local --model qwen4-35b-a3b"
+   python3 tools/bench/run_niah_check.py $N --exact-answer \
+     --lengths 32k,128k,260k --positions start,q25,mid,q75,end \
+     --output-dir out/qwen4/niah/nvfp4/standard
+   python3 tools/bench/run_niah_check.py $N --exact-answer --multikey \
+     --lengths 32k,128k,260k --positions start,q25,mid,q75,end \
+     --output-dir out/qwen4/niah/nvfp4/multikey'
+   ```
+   Pass: every greedy cell retrieves its record (exit code 0) at 260k with NVFP4 KV and with BF16
+   KV (restart the server with `--kv-dtype bf16` and repeat into `out/qwen4/niah/bf16/`).
+3. Failure rates: repeat both matrices at the product sampler with independent seeds,
+   `--temperature 1.5 --runs 6` (5 positions × 6 = 30 prompts per length), and report per length
+   the failures with a 95% Wilson interval. A rate above a few percent at or below 260k is a
+   finding to investigate before S8.
+4. Optional capacity data at 600K and 1M: these need fixtures longer than the 256k master stream
+   (see (c), "Longer fixtures"). Run the standard and multi-key matrices at `start,mid,end` with
+   `--max-context 614400` and `--max-context 1048576`, NVFP4 KV. BF16 KV at 1M does not fit next
+   to the expert slots (§9.6).
+
+The teacher-forced alternative is the parity driver's `--mode retrieval` (`--help`): a token
+file whose last K tokens are the answer, scored by exact greedy reproduction of all K tokens
+without sampling or the chat template. It reaches 1,048,576 tokens on one GPU and gives answer
+log-probabilities, which compare NVFP4 and BF16 KV pairwise (§9.6 used it with a 6-token
+answer: a space and five digits). Use it only when a serve-level result needs a numerical
+explanation.
+
+**(c) The hard needle suite (never run).** Same server. Generate the structured suites into an
+untracked directory, then score them (in the container, as above):
+
+```bash
+docker exec -w /src ninfer-builder bash -lc '
+N="--base http://127.0.0.1:8080 --key local --model qwen4-35b-a3b"
+for suite in multi-value multi-query variable-tracking-1x3 variable-tracking-1x6 \
+             variable-tracking-2x6 variable-tracking aggregation in-distribution; do
+  for length in 32k 128k 260k; do
+    python3 tools/bench/make_niah_positions.py --suite "$suite" --length "$length" \
+      --position all --out-dir out/qwen4/niah/prompts
+  done
+  python3 tools/bench/run_niah_check.py $N --suite "$suite" --lengths 32k,128k,260k \
+    --positions start,q25,mid,q75,end --fixture-dir out/qwen4/niah/prompts \
+    --output-dir out/qwen4/niah/nvfp4/$suite --max-tokens 192
+done'
+```
+
+- The multi-key matrix of (b) is the RULER-style key–value retrieval with 32 same-form
+  distractor records, the case that stresses QSA block selection.
+- Run every suite greedy once (5 deterministic layouts per length), then at
+  `--temperature 1.5 --runs 6` for 30 prompts per cell; report failure rates with 95% Wilson
+  intervals. Repeat the 260k cells with BF16 KV.
+- These tasks measure model capability as well as KV error: compare NVFP4 with BF16 KV per cell
+  rather than reading an absolute failure as a defect.
+- **Longer fixtures (600K and 1M, optional; needs network access to a public text source).** The
+  fixtures are prefixes of one needle-free essay, the clean stream of
+  `examples/cli/messages/long_niah_256k.json` (about 260K tokens).
+  1. Build a longer master fixture with the same message structure (`<document>…</document>` in
+     the user message), whose document is the existing clean stream followed by more
+     needle-free public-domain English prose, at least 4.4 million characters in all. Choose the
+     sources deterministically and record them: for example a fixed, ordered list of Project
+     Gutenberg ebook numbers, each with its Project Gutenberg header and license footer removed.
+     Commit the fixture as `examples/cli/messages/long_niah_1m.json` and the source list in the
+     generator.
+  2. Add `600k` and `1m` to `LENGTH_CHARS` in `tools/bench/make_niah_positions.py` and to
+     `NIAH_LENGTHS` and `NIAH_MULTIKEY_LENGTHS` in `tools/bench/run_niah_check.py`. Tune each
+     character count with the Qwen4 `tokenizer.json` (the existing comments' characters per token
+     refer to the Qwen3.8 tokenizer) so the templated multi-key prompt stays below 614,400 and
+     1,048,576 tokens, as the 260k entry does for 262,144.
+  3. Generate with `--master examples/cli/messages/long_niah_1m.json --length 600k` (and `1m`),
+     standard, `--multikey` and the structured suites, into `out/qwen4/niah/prompts`, and pass
+     `--fixture-dir out/qwen4/niah/prompts` to the runs.
+  4. Run the multi-key matrix and three structured suites (`multi-value`, `multi-query`,
+     `variable-tracking-1x6`) at 600k and 1m with NVFP4 KV, and at 600k with BF16 KV, 20–50
+     prompts per cell. A 1M prefill takes about 2.5 minutes, so size `--runs` to the time
+     available and say so in the record.
+
+**(d) Real-artifact Engine tests and the DFlash2 gate.** `./scripts/run-unit-tests.sh --real`
+refuses to run without a Qwen3.8-27B artifact, so run the Qwen4 tests through CTest in the
+container (the disk-tier modes write to `TMPDIR`; keep it on the checkout's disk):
+
+```bash
+mkdir -p out/qwen4/tmp
+docker exec -e NINFER_QWEN4_35B_A3B_WEIGHTS=/models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+  -e NINFER_QWEN4_35B_A3B_NGRAM_TABLE=/models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+  -e TMPDIR=/src/out/qwen4/tmp ninfer-builder \
+  ctest --test-dir /build --output-on-failure -R ninfer_qwen4_35b_a3b
+```
+
+This runs the bind test and the modes of `ninfer_qwen4_35b_a3b_engine_real_test` (§9.7):
+`program-parity`, `reuse-parity`, `verify-parity`, `dflash-program`, `dflash-engine`,
+`dflash-retained`, `dflash-ram-tiers`, `dflash-disk-tiers` and `dflash-live-tiers`; one mode is
+`-R ninfer_qwen4_35b_a3b_<mode with underscores>_real_test`. The DFlash2 gate is:
+- `dflash-program`: fixed K produces output identical to forced-adaptive K at the same
+  verification width, and rejected, partial and root-only rounds leave the complete state
+  byte-identical;
+- `verify-parity`: packed verification at widths 2–8 stays within the measured same-column
+  numerical floor;
+- every other mode passes.
+
+Record pass/fail per mode. A `verify-parity` failure on the new artifact with every other mode
+passing is a precision finding (the floor was measured on the GPTQ artifact); record its KL
+distribution and investigate before widening anything.
+
+### 1.5 Speed table
+
+The product's speculation table is measured with the parity driver's `lanes-bench` mode, which
+runs the public Engine, one fresh process per arm.
+
+**Prompts.** Write `out/qwen4/prompts.i32`: raw little-endian int32, at least 12 × 4096 ids (16
+× 4096 leaves room for `--prompt-offset`). Build it from the prose stream of §1.4 (a) (docs
+Markdown, tokenized the same way), consecutive 4096-token windows from the start of the stream.
+Row i of a run takes prompt i + `--prompt-offset`. Different text changes acceptance, so the new
+table is not comparable cell by cell with §9.7.
+
+**Arms.** For each arm run (GPU, about 1–2 minutes per arm):
+
+```bash
+/build/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity \
   --artifact /models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
-  --ngram-table /ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
-  --tokens /src/out/flashnext/long_tokens.i32 --mode lanes-bench --lanes 1,4,8,12 \
-  --sampler p-less --temperature 1.5 --seed 7 --prompt-lengths 4096 --decode 512 --context 8192 \
-  --chunk 4096 --spec dflash --draft-tokens 3 --out <dir>
+  --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+  --tokens /src/out/qwen4/prompts.i32 --mode lanes-bench --lanes 1,4,8,12 \
+  --sampler p-less --temperature 1.5 --seed 7 --prompt-lengths 4096 --decode 512 \
+  --context 8192 --spec dflash --draft-tokens 3 --out /src/out/qwen4/speed/k3
 ```
-- Use `--spec none --draft-tokens 0` for plain decode.
-- The same driver has `--mode retrieval` for needle panels (§9.6, §9.7b).
-- `out/flashnext/long_tokens.i32` is a local prompt-token file, not in git; any int32 token file of long prompts works in its place.
-- The S6–S7c step scripts are in `out/worktrees/qwen4-s7/out/s7/step*.sh` and `out/worktrees/qwen4-s7b/out/s7b/scripts/`.
+
+- Arms: `none` (`--spec none --draft-tokens 0`) and K0–K5 (`--spec dflash --draft-tokens K`).
+  K6 and K7 are fixed arms only.
+- Each run writes `lanes_bench.json` (one object per concurrency: decode tok/s, rounds, drafted
+  and accepted tokens, `accepted_per_position`).
+- Repeat any two arms within 3% of each other at the same C, and add C2 and C6 if time allows
+  (§9.7 finding 4).
+
+**Table.** Write the measured rows into
+`src/targets/qwen4_35b_a3b/impl/speculation_tables.h` (read its header comment and
+`targets/qwen4/impl/runtime/speculative_batch_policy.h` for the row layout). `lanes_bench.json`
+is one array per run with one object per concurrency; read `tools/parity/qwen4/lanes_bench.h`
+for the field semantics. Per row (C1, C4, C8, C12):
+- the default arm: the fastest K arm by `decode_tok_s`. If `none` is fastest (C12 in §9.7), the
+  table cannot express it; enter the fastest K arm and leave the decision to S8 (§0 step 2);
+- each arm K1–K5's conditional per-hop acceptance: hop 1 is `accepted_per_position[0]` over the
+  drafted rounds (`rounds` − `fallback_steps`), hop j is `accepted_per_position[j−1]` over
+  `accepted_per_position[j−2]`;
+- each arm's root cost: its time per Engine round, `decode_seconds` / (`rounds` / C), over the
+  K0 arm's at the same C. `rounds` counts request rounds and `decode_seconds` includes the
+  drain, so this is approximate at C > 1; say so in the header comment.
+
+The header's `static_assert` requires the widest default to equal `kQwen4PrimaryDraftCeiling`;
+change that constant with the table if the widest default moves. Update the header comment and
+§9.7's table in the same change.
 
 ## 2. Model facts
 
@@ -382,6 +724,9 @@ translation (`docs/performance.md`, "Decode throughput versus MTP3"). Stage S7a 
 the two drafters on Qwen4; MTP is built only if it wins.
 
 ## 9. Stages
+
+Paths, scripts and directories named in the stage records below refer to the original development
+machine and are provenance only; §1 is the portable procedure.
 
 | Stage | Work | Gate |
 |---|---|---|
