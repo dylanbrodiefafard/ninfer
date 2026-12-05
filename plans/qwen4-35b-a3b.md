@@ -661,6 +661,74 @@ idle checks queried the 5090 from inside the dual container.
    all-NVFP4 fixed slots with an empty tail (Section 7).
 5. S7/S8 fill the Qwen4 speculation table with measured arms.
 
+### 9.5 S5 results (2026-12-05)
+
+**Delivered.** The artifact contract `docs/maintainer/qwen4-35b-a3b-artifact.md`
+(`qwen4-35b-a3b/nvfp4-fp8`, 792 objects), the converter `tools/convert/qwen4_35b_a3b`, the
+n-gram table builder and verifier, the binder (`src/targets/qwen4_35b_a3b/impl/load`), the package,
+EngineProgram and registry entry, and the core `PagedRowStore` under the family n-gram table.
+
+- **Row store.** `PagedRowStore` (`src/core/paged_row_store.*`) and its test are byte-identical
+  to `deepseek-v4.1-flash` (56222f415, 865e4e915), so the DeepSeek merge is an add/add without
+  conflict. Its ranked-section load and `read_to_end` have no caller on this branch; they stay
+  for that merge. The family `NgramTable` keeps the codec, hash and tier policy at the leaf's
+  row width.
+- **Converter.** An exact repack of the S2 payloads: FP8 GPTQ records and the NVFP4 expert store
+  word for word, checked against `results/calibration.json` (method, damping, shape) and the
+  expert manifest's calibration digest. One exception: the attention input's q and k rows are not
+  study payloads (the study evaluated them on the fly), so the converter rounds them to nearest
+  with the study's formula and the validator checks them against an independent NumPy
+  table-search oracle. Matrix multipliers are `[40,256,3]` with gate equal to up, the
+  `moe_experts` input without a copy; the shared expert's unit `shared_matrix_scales` live in one
+  binder-owned device buffer rather than in the artifact.
+- **Registry.** The Flash-Next registry instance became the template `construct_qwen4_family<P>`
+  (`src/targets/registry_qwen4_family.h`), instantiated once per leaf.
+- **Frontend.** The artifact carries the checkpoint's `tokenizer-compat/` tokenizer and Jinja
+  template. The tokenizer has the registered 248077-token domain, but the shared frontend accepts a
+  chat template only by registered digest and this one (`33d8fe1c...`) is not registered, so the
+  Engine cannot build the Qwen4 frontend yet.
+
+**Gate.** RTX 5090, CUDA 13.1, `sm_120a`, Release, `-Werror`, HIP helper build.
+
+| Check | Result |
+|---|---|
+| Exact codec oracle | FP8 RTN against the NumPy table oracle on ties, signed zero, saturation and random rows; all 87,040 real q/k rows equal; n-gram codec against a scalar oracle (Python tests 16/16) |
+| Artifact validation (`--validate-only`) | 792/792 objects exact; 10,240 expert records decode to the study words; FP8 sampled-row error against BF16 2.5–9.6% |
+| N-gram table | every row and page byte of 160,003,584 rows / 5,161,406 pages equal an independent PyTorch re-encoding of the shards, read by tensor name (175 s) |
+| Binder (real artifact, `ninfer_qwen4_35b_a3b_bind_real_test`) | pass: every view, unit shared scales, gate = up multipliers, 10,240 NVFP4G16 records, token domain 248077, Flash-Next artifact rejected; the C++ reader opens the real table, its constants equal the artifact's and gathered records equal the file bytes at their contract address |
+| Qwen4-leaf reader on synthetic tables (`ninfer_qwen4_ngram_table_test`) | pass |
+| Flash-Next greedy against S4 (`ninfer --greedy`, two prompts × default, `--spec none`, helper) | 6/6 token ids byte-identical |
+| Fast unit tests (`ctest -E _real_test$ -LE slow`) | 181/181 pass (one skip: no 27B artifact) |
+| `run-clang-tidy --changed 1f55e262b` (41 TUs) | 0 diagnostics |
+
+**Reviews.** Correctness review of the row-store port: no defects. Correctness review of the
+identity: the bind test's n-gram head-end bound was wrong (fixed: heads end at 160,003,086, the
+last 498 rows pad to a multiple of 512), the q/k encoder's zero-multiplier rule disagreed with the
+contract below 1e-30 (fixed), and non-family option errors named only Flash-Next (fixed). Design
+review: kept the layout, converter-side q/k rounding and the registry template; it found the
+frontend gap above and asked for an independent verifier source path and a real-table C++ check
+(both done).
+
+**Paths.** Artifact `models/qwen4-35b-a3b-nvfp4-fp8.ninfer` (21,538,576,896 bytes, written in
+98 s, validated in 115 s); table `/home/battlefront/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin`
+(21,141,123,072 bytes, built in 137 s), each with its receipt beside it.
+
+**GPU time.** About 20 minutes of locked 5090 time in 4 steps: the bind test and Flash-Next
+greedy 2.5 minutes, helper greedy 37 s, the fast unit tests 17 minutes. Conversion, table build
+and both verifications ran on the CPU (about 15 minutes of heavy I/O, one pass at a time).
+
+**Findings for S6–S8.**
+
+1. The Engine needs the Qwen4 chat template before any Engine run: register the compat template's
+   digest with semantics checked against the checkpoint's `encoding_qwen4.py`, part of S9, which
+   S6 now depends on. Program-level parity can run without it.
+2. Family error messages in `engine_program_impl.h` and the CLI/serve help still name
+   qwen3.8-flash-next for every leaf.
+3. S7's DFlash2 append needs a `dflash/` branch in the Qwen4 binder (the binder rejects extra
+   objects) and an append mode in the converter.
+4. S8 counts the 1 GB mapped-host embedding in the host-RAM budget; the residency planner's flex
+   slots (S4 finding 4) are still open.
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
