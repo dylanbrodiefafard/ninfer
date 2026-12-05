@@ -40,6 +40,10 @@ enum class ExpertHelperRole : std::uint8_t;
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
+class State;
+class FlexMirrors;
+struct PrimaryMirrorEdit;
+
 // The routed records' classes (runtime::expert_offload::ExpertRecordClass): the eight layer codec
 // pairs, so a record trades slots only with a record of its own codec pair and byte size.
 inline constexpr std::array<ops::IqExpertCodecPair, 8> kExpertClassPairs{{
@@ -279,7 +283,7 @@ public:
                     DeviceContext& device, runtime::expert_offload::ExpertResidencyMode residency,
                     runtime::expert_offload::ExpertHelperSet* helpers = nullptr,
                     std::span<const std::uint64_t> counts             = {},
-                    std::size_t registration_reserve_bytes            = 0);
+                    std::size_t registration_reserve_bytes = 0, const State* flex_pool = nullptr);
     // Keeps the host pool's memory when release_on_teardown was called.
     ~ExpertPlacement() override;
 
@@ -296,8 +300,12 @@ public:
     // IQ partition selection excludes these experts from this helper. Pair-only, role order.
     [[nodiscard]] Tensor helper_excluded(std::size_t bank, std::int32_t layer) const;
 
-    // Immutable helper ownership and mirror eligibility; absent when neither bank has mirrors.
+    // Stable device address of the layer's durable and mirror masks; the primary-copy plane
+    // changes only at settled boundaries. Absent when dispatch needs no mirror support.
     [[nodiscard]] Tensor mirror_eligibility(std::int32_t layer) const;
+
+    // A durable-only round can skip the mirror partition entirely.
+    [[nodiscard]] bool has_active_mirrors() const noexcept;
 
     [[nodiscard]] const ops::IqPairRoundCost& pair_round_cost(std::int32_t layer) const {
         return pair_costs_.at(static_cast<std::size_t>(layer));
@@ -319,6 +327,18 @@ public:
     }
 
     [[nodiscard]] const ExpertPlacementPlan& plan() const noexcept { return plan_; }
+
+    // Static placement with flex only. Seeded slots borrow physical spans of `flex_pool`,
+    // which must outlive this placement. Helper banks and durable masks remain immutable.
+    [[nodiscard]] FlexMirrors* primary_mirrors() const noexcept { return primary_mirrors_.get(); }
+
+    [[nodiscard]] std::span<const std::uint64_t> flex_checksums() const noexcept {
+        return checksums_;
+    }
+
+    // The caller has joined all readers and completed the copy for any new address. Observe
+    // both CUDA table writes before returning; the caller can then release a retired slot.
+    void set_primary_mirrors(std::span<const PrimaryMirrorEdit> edits, cudaStream_t stream);
 
     // The DSpark stage's table (Dspark routing); std::logic_error without the companion.
     [[nodiscard]] const ops::IqExpertTable& dspark_table(std::int32_t stage) const;
@@ -362,13 +382,15 @@ public:
     // No flex cache: a tensor with null data.
     [[nodiscard]] Tensor flex_slot_index() const override { return {}; }
 
-    // Qualification: throws ExpertMoveError unless the device record table and local bitsets
-    // equal the directory's (copied after the stream's queued work).
+    // Qualification: throws ExpertMoveError unless the device tables and masks match the
+    // adaptive directory or the static flex shadows (copied after the stream's queued work).
     void verify_tables(cudaStream_t stream) const;
 
 private:
     ExpertPlacementPlan plan_;
     DeviceBuffer eligibility_;
+    ExpertOwnership::Eligibility eligibility_shadow_{};
+    std::unique_ptr<FlexMirrors> primary_mirrors_;
     std::array<ops::IqPairRoundCost, kLayers> pair_costs_{};
     DeviceBuffer device_records_;
     DeviceBuffer dspark_records_;

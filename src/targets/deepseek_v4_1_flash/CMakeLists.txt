@@ -26,6 +26,7 @@ add_library(ninfer_deepseek_v4_1_flash STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/dspark.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/engram_feeder.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_placement.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/flex_mirrors.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/forward.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/mask_exchange.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/program.cpp
@@ -39,7 +40,8 @@ target_link_libraries(ninfer_deepseek_v4_1_flash
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_compile_definitions(ninfer_deepseek_v4_1_flash PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_sources(ninfer_deepseek_v4_1_flash PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/decode_round_timing.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/decode_round_timing.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/primary_flex_copy.cpp)
 endif()
 
 # The package and its Engine adapter compile into ninfer_engine like every registered target.

@@ -261,7 +261,7 @@ struct ExpertHelper::Impl {
         State state = State::Idle;
     };
 
-    // An adaptive-residency bank copy queued on the helper's copy stream.
+    // A bulk bank copy queued on the helper's copy stream.
     struct BulkCopy {
         ExpertHelper::BankCopyId id{};
         BankCopy direction{};
@@ -270,6 +270,7 @@ struct ExpertHelper::Impl {
         // Qualification (inject_bulk_copy_fault Expiry): the deadline was moved to the injection
         // time, so expiry does not mean the copy ran for kMirrorReadbackDeadline.
         bool deadline_injected = false;
+        bool recorded          = false;
         bool finished          = false;
     };
 
@@ -281,7 +282,7 @@ struct ExpertHelper::Impl {
     // The verified upload's figures, from finish_upload until begin_service reports them.
     std::optional<ExpertHelperUploadStats> finished_upload;
     std::unique_ptr<MirrorStaging> mirror_staging;
-    // IQ has no mirrors; bank copies go directly between the bank and the registered RAM pool.
+    // IQ bank copies use a separately registered host pool or primary flex staging.
     std::optional<HipStream> iq_copy_stream;
     // Queued bank copies in queue order; destroyed before their stream.
     std::deque<std::unique_ptr<BulkCopy>> bulk_copies;
@@ -313,6 +314,7 @@ struct ExpertHelper::Impl {
     // Polls one bank copy as mirror_readback_finished polls a readback.
     [[nodiscard]] bool bulk_copy_finished(BulkCopy& copy) {
         if (copy.finished) { return true; }
+        if (!copy.recorded) { throw HipError("expert helper bank copy has no completion fence"); }
         if (injected_copy_failure) {
             mirror_failed = true;
             throw HipError("expert helper bank copy failed (injected)");
@@ -608,8 +610,15 @@ struct ExpertHelper::Impl {
 
     void place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                std::size_t primary_flex_slots, std::size_t registration_reserve,
-               std::span<std::byte> upload_source, std::size_t upload_fences) {
+               std::span<std::byte> upload_source, std::size_t upload_fences,
+               std::span<std::byte> iq_readback_staging) {
         if (records) { throw std::logic_error("expert helper placement is already set"); }
+        constexpr std::size_t kWarmupBytes = 4096;
+        if (!iq_readback_staging.empty() &&
+            (shape.moe || residency != ExpertResidencyMode::Static ||
+             iq_readback_staging.size() < kWarmupBytes)) {
+            throw std::invalid_argument("expert helper: readback staging requires static IQ");
+        }
         if (owned.size() != record_count || (!shape.moe && primary_flex_slots != 0)) {
             throw std::invalid_argument("expert helper bank must name every record, and only MoE "
                                         "banks have 5090 flex slots");
@@ -714,21 +723,31 @@ struct ExpertHelper::Impl {
             hip_copy_to_host(mirror_staging->bytes.data(), bank.data(),
                              mirror_staging->bytes.size(), mirror_staging->copy_stream);
             mirror_staging->copy_stream.synchronize();
-        } else if (residency == ExpertResidencyMode::Adaptive && !shape.moe) {
+        } else if (!shape.moe &&
+                   (residency == ExpertResidencyMode::Adaptive || !iq_readback_staging.empty())) {
             iq_copy_stream.emplace();
-            // Warm both directions on registered memory before measuring the copy queue's
-            // VRAM. Startup upload will overwrite the bank's scratch bytes.
-            PinnedHostBuffer warmup(4096);
-            const HipHostRegistration registration(warmup.data(), warmup.size());
-            try {
-                hip_copy_to_host(warmup.data(), bank.data(), warmup.size(), *iq_copy_stream);
-                hip_copy_to_device(bank.data(), warmup.data(), warmup.size(), *iq_copy_stream);
-                iq_copy_stream->synchronize();
-            } catch (...) {
+            // Warm the used directions before measuring the queue. Startup upload overwrites
+            // the scratch bytes in the bank; the readback staging has no consumer here.
+            const auto warm = [&](void* host, bool to_bank) {
                 try {
+                    hip_copy_to_host(host, bank.data(), kWarmupBytes, *iq_copy_stream);
+                    if (to_bank) {
+                        hip_copy_to_device(bank.data(), host, kWarmupBytes, *iq_copy_stream);
+                    }
                     iq_copy_stream->synchronize();
-                } catch (...) { std::terminate(); }
-                throw;
+                } catch (...) {
+                    try {
+                        iq_copy_stream->synchronize();
+                    } catch (...) { std::terminate(); }
+                    throw;
+                }
+            };
+            if (iq_readback_staging.empty()) {
+                PinnedHostBuffer warmup(kWarmupBytes);
+                const HipHostRegistration registration(warmup.data(), warmup.size());
+                warm(warmup.data(), true);
+            } else {
+                warm(iq_readback_staging.data(), false);
             }
         }
         const auto requested  = prepared_requested_bytes + bank.size() +
@@ -822,10 +841,11 @@ void ExpertHelper::add_foreign_use(std::size_t bytes) noexcept { impl_->foreign_
 
 void ExpertHelper::place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                          std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
-                         std::span<std::byte> upload_source, std::size_t upload_fences) {
+                         std::span<std::byte> upload_source, std::size_t upload_fences,
+                         std::span<std::byte> iq_readback_staging) {
     check_model(model);
     impl_->place(model, owned, primary_flex_slots, registration_reserve_bytes, upload_source,
-                 upload_fences);
+                 upload_fences, iq_readback_staging);
 }
 
 ExpertHelper::~ExpertHelper() {
@@ -1071,20 +1091,22 @@ ExpertHelper::BankCopyId ExpertHelper::begin_bank_copy(BankCopy direction,
     copy->id        = BankCopyId{impl_->next_bulk_id++};
     copy->direction = direction;
     copy->deadline  = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
+    // Track before the first DMA: even a failure to record the event must retain its backing.
+    impl_->bulk_copies.push_back(std::move(copy));
+    Impl::BulkCopy& queued = *impl_->bulk_copies.back();
     try {
         if (direction == BankCopy::ToHost) {
             hip_copy_to_host(host, bank, bytes, *stream);
         } else {
             hip_copy_to_device(bank, host, bytes, *stream);
         }
-        copy->done.record(*stream);
+        queued.done.record(*stream);
+        queued.recorded = true;
     } catch (...) {
         impl_->mirror_failed = true;
         throw;
     }
-    const BankCopyId id = copy->id;
-    impl_->bulk_copies.push_back(std::move(copy));
-    return id;
+    return queued.id;
 }
 
 bool ExpertHelper::bank_copy_done(BankCopyId id) {

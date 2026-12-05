@@ -19,16 +19,16 @@ static_assert(kMoePartitionInactiveExpert == kIqPartitionInactiveExpert);
 
 constexpr int kGroups            = kIqExpertHidden / 32;
 constexpr int kPairThreads       = 128;
-constexpr int kPairKeysPerThread = 2;
+constexpr int kPairKeysPerThread = 3;
 constexpr int kPairKeys          = kPairThreads * kPairKeysPerThread;
-// One thread per column, and one warp per 32-column reach word.
+// One thread per column, one warp per 32-column reach word, and one key per expert and direction.
 static_assert(kPairThreads >= kIqPartitionMaxTokens && kPairThreads / 32 >= iq_pair::kColumnWords &&
-              kPairKeys >= kIqExpertsPerLayer);
+              kPairKeys == 2 * kIqExpertsPerLayer);
 
 // One CTA per layer, at most 128 columns and 192 experts. A thread gathers one column's
 // routes into shared per-expert incidence masks, and warp ballots form each bank's column
 // reach. After a block barrier, threads rank active mirrored experts from those masks. The
-// block sorts both directions together; lane 0 walks the prefixes in shared memory and emits
+// block sorts the helper and primary candidates together; lane 0 scans them and emits
 // the three 16-byte-aligned mask planes. No pass rereads the global route array.
 __global__ void __launch_bounds__(kPairThreads)
     pair_round_partition(const std::int32_t* __restrict__ ids,
@@ -43,10 +43,19 @@ __global__ void __launch_bounds__(kPairThreads)
     const int thread = static_cast<int>(threadIdx.x);
     const int lane   = thread % 32;
     const int warp   = thread / 32;
+    const bool any_copy =
+        thread < kIqExpertsPerLayer / 32 &&
+        (eligibility[2 * pair::kStride + thread] | eligibility[3 * pair::kStride + thread] |
+         eligibility[kIqPairPrimaryCopyPlane * pair::kStride + thread]) != 0;
+    if (!__syncthreads_or(any_copy)) {
+        if (thread == 0) { pair::write_partition(eligibility, nullptr, {}, partition); }
+        return;
+    }
     for (int i = thread; i < kIqExpertsPerLayer * pair::kColumnWords; i += kPairThreads) {
         round.columns[i / pair::kColumnWords][i % pair::kColumnWords] = 0;
     }
     if (thread < 3) { round.active[thread] = 0; }
+    if (thread == 0) { round.mapped = 0; }
     __syncthreads();
     int degree[2]{};
     if (thread < tokens) {
@@ -82,26 +91,37 @@ __global__ void __launch_bounds__(kPairThreads)
     bool mirrored = false;
 #pragma unroll
     for (int i = 0; i < kPairKeysPerThread; ++i) {
-        const auto expert = threadIdx.x * kPairKeysPerThread + static_cast<unsigned>(i);
-        int side          = -1;
-        keys[i]           = pair::kUnusedKey;
-        if (expert < kIqExpertsPerLayer && pair::any_column(round, static_cast<int>(expert))) {
-            const auto id = static_cast<int>(expert);
-            side          = pair::owner(eligibility, id);
-            keys[i]       = pair::candidate(round, eligibility, cost, id, side);
+        const int key_index = thread + i * kPairThreads;
+        const bool to_p     = key_index >= kIqExpertsPerLayer;
+        const int expert    = key_index % kIqExpertsPerLayer;
+        int side            = -1;
+        keys[i]             = pair::kUnusedKey;
+        if (pair::any_column(round, expert)) {
+            side    = pair::owner(eligibility, expert);
+            keys[i] = pair::candidate(round, eligibility, cost, expert, side, to_p);
         }
         mirrored |= keys[i] != pair::kUnusedKey;
-        for (int bank = 0; bank < 3; ++bank) {
-            const auto active = __ballot_sync(0xffffffffU, side == bank);
-            if (lane == 0 && active != 0) { atomicAdd(&round.active[bank], __popc(active)); }
+        // kIqExpertsPerLayer is warp-aligned, so all lanes agree on this branch.
+        if (!to_p) {
+            for (int card = 0; card < 3; ++card) {
+                const auto active = __ballot_sync(0xffffffffU, side == card);
+                if (lane == 0 && active != 0) { atomicAdd(&round.active[card], __popc(active)); }
+            }
+            if (cost.host_extra_record_ns != 0) {
+                const bool mapped =
+                    side == 0 &&
+                    pair::contains(eligibility + kIqPairHostOwnerPlane * pair::kStride, expert);
+                const auto active = __ballot_sync(0xffffffffU, mapped);
+                if (lane == 0 && active != 0) { atomicAdd(&round.mapped, __popc(active)); }
+            }
         }
     }
     if (!__syncthreads_or(mirrored)) {
         if (thread == 0) { pair::write_partition(eligibility, nullptr, {}, partition); }
         return;
     }
-    // The low bits preserve every valid key and keep unused keys last (iq_pair's key bound).
-    Sort(sort).SortBlockedToStriped(keys, 0, pair::kSortBits);
+    // The all-ones sentinel follows every valid key (iq_pair's key bound).
+    Sort(sort).SortBlockedToStriped(keys);
     for (int i = 0; i < kPairKeysPerThread; ++i) { sorted[i * kPairThreads + thread] = keys[i]; }
     __syncthreads();
     if (thread == 0) {

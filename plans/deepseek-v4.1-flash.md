@@ -1460,7 +1460,8 @@ for a user decision before S7c (helper work) or S9 (DSpark integration), whichev
 | **S9** DSpark | the §3.2 candidate M0 chose; its format admission if any; append converter; drafter Ops, `dspark_draft_sample`, the DSpark instance of `sparse_mqa_attention`; drafter Program, chain verify, ring maintenance in every committing forward, the K table per placement; c_i logging | P2; P7; P5 for verify against decode | 5090 (bring-up placement), then + R9700 | kernels after S5; integration after S7b and S6b |
 | **S10a** two helpers, CPU | second `--expert-helper-pci`, link-class validation with an execution refusal, three-side IQ placement, shared host round coordination; no mirrors | real record metadata, exact placement (including one-helper identity), synthetic topology and mock mailboxes | none | CPU implementation complete |
 | **S10b** static pair | integrate the CPU-reviewed IQ bank and dual-mailbox wiring; qualify the installed 5090 and hot helper at Gen5 x8 and the cold helper at Gen4 x4 | CPU ownership and round mocks; P5, dual-mailbox failure/drain, Engine and served static pair checks | hardware qualification only: 5090 + both R9700s | CPU integration before installation; execution refusal until qualified |
-| **S12j** mirror-first adaptive pair | [design and replay](#s12j-two-helper-program-and-adaptive-layer-balance): H2-on-H1 mirrors, reclaimable P flex mirrors, then durable moves if justified; no tail | held-out replay, copy/publish/reclaim tests, P5, Engine and served code/prose | hardware qualification only: 5090 + both R9700s | replay before product code; establish static S10b before qualifying mirrors or movement |
+| **S12j** mirror-first adaptive pair | [design and replay](#s12j-two-helper-program-and-adaptive-layer-balance): upload-seeded helper mirrors, then durable moves if justified; no tail | held-out replay, P5, Engine and served code/prose | hardware qualification only: 5090 + both R9700s | establish static S10b before qualifying pair mirrors or movement |
+| **S12n** reclaimable primary flex | [KV loan, single-copy refill, and results](#s12n-primary-flex-mirrors): same partition for one or two helpers | CPU and CUDA oracles, P5 pressure/refill, served ABBA | 5090 + one R9700 | correctness passed; opt-in only, pair admission remains closed |
 | **S11** speed qualification and levers | per-batch K tables per placement under p-less 1.5 at C1–C12; L2 prefetch; the confidence-scheduler evaluation from S9 logs; the Engram 4 GiB against 16 GiB measurement; adaptive residency | no regression of P3–P5; speed at the claimed scope | per the qualification time budget (1–2 h per run) | after S9 (interim), again after S10 |
 | **Post-v1** | decoder bounded replay as an opt-in `--prefill-mode`, qualified against the full forward on coding prompts (D1); exact truncation reuse (§4.6) after the reference confirms it | its own qualification | | after S11 |
 
@@ -2196,21 +2197,11 @@ its columns use that side. No helper chooses independently or races the other he
   variants as product modes. A different batch can change helper BF16 rounding; P5 gates the
   route floor across assignments, not greedy bit identity across different batches or history.
 
-**P flex mirrors.** Provision a shared KV pool up to 3M tokens only if S12k qualifies that
-capacity and its memory budget (CPU feasibility on branch `deepseek-s12k`); the existing page
-payload is 56,960 B per 64 tokens (2.67 GB at 3M, excluding lane state/metadata). At full
-reservation P loses about 1.27 GB of durable slots versus the nominal 1.57M-token plan and lends
-nothing. C16 is a separate feasibility decision on that branch, not assumed here. Partition
-P's physical page arena into whole extents without changing its KV layouts. Keep the lowest
-available pages for KV; lend only extents with no mapped **or reserved** pages. Reuse the
-Flash-Next lending and mirror-refill lifetime rules, not its F3 codec, ranking or host-tail
-cache. Pack class-sized slots within an extent; do not straddle extents. Initially populate P
-flex from H1-owned records so refresh does not require H2 DMA. Use the same dispatch rule for
-P↔H1 copies. Flex slots can never hold the only copy. Before lending, reserve each extent to
-one owner; before reclaim, stop refills, complete any DMA into it, unpublish all mirrors and
-settle their readers and device table updates before mapping it as KV. If a slot is lost, the
-next round routes to a remaining copy without remapping or copying a durable record. Keep
-completion-length KV reservations; no retention or new request states are needed for lending.
+**P flex mirrors.** [S12n](#s12n-primary-flex-mirrors) implements them for static one- and
+two-helper layouts. Provision a shared KV pool up to 3M tokens only if S12k qualifies that
+capacity and its memory budget (CPU feasibility on branch `deepseek-s12k`). At full reservation
+P loses about 1.27 GB of durable slots versus the nominal 1.57M-token plan and lends nothing.
+C16 is a separate feasibility decision on that branch, not assumed here.
 
 **Deferred durable reallocation (out of CPU stage 1 and flex qualification).** Use a bounded sample of route sets and volume-decayed
 distinct-hit counts by layer and executed shape to rank candidates in **both** directions. The
@@ -2241,22 +2232,11 @@ scheduler and no direct peer DMA. Use the existing idle service boundary only wh
 Engram reads are running and no queued work is ready. Finish an already issued bounded H2 slice
 before starting the next request's Engram gather; do not submit another slice after work arrives.
 
-**Flex is the first runtime copy feature.** The first H2-on-H1 mirror stage seeds copies in the
-startup upload pass and needs dispatch only: no runtime DMA, refill or reclaim. P flex first
-needs single-record copy/publish/retire, refill, and extent reclaim; it does not move any durable
-owner. Stage each P/H1 refill through one pinned record sized for the largest IQ class,
-registered once with per-device aliases. Maintain per-direction payload credit at each traversed link (source D2H,
-destination H2D); fund live P/H1 refill from measured service headroom, not advertised line rate.
-Bound all issued movement DMA, including the H2 idle leg, to one qualified slice at a time (start
-with at most 1 MiB, using sliced bank-copy tickets). Debit submitted bytes, even for abandoned
-staging. P/H1 DMA may overlap decode while only unpublished memory is written; no movement DMA
-or refill publication with a prefill pending. Reclaim may unpublish and settle mirrors at any
-settled boundary, including before a pending prefill reserves KV. `EngineProgram` owns prompt progression and supplies
-that signal (including an incomplete interrupted prompt); a direct driver uses its explicit
-prefill phase. Fence published readers before reclaiming slots; keep membership, dispatch and
-ticket lists fixed for the entire 16,384-token prefill super-chunk, not just each DMA sub-chunk.
-Start with durable-only prefill; price any mirror-enabled prefill separately using participating
-layers, full-width bytes and measured sub-chunk time before changing that policy.
+**Flex is the first runtime copy feature.** H1↔H2 startup mirrors need no runtime DMA,
+refill or reclaim. [S12n](#s12n-primary-flex-mirrors) introduces copy/publish/retire for a primary
+copy without changing durable ownership. Live DMA pacing is provisional until the hardware
+measures available service headroom; future durable movement must budget both traversed links
+and charge every submitted byte, including abandoned staging.
 
 **S10b and shared ownership.** After replay and review, integrate S10b's CPU-reviewed
 `815895757`, `c7b795c7c`, `473d2437f` with S12b behind the existing pre-context refusal, rather
@@ -2438,6 +2418,90 @@ mirrors first, then flex. The clairvoyant gap does not establish a case for dura
 Wide prose and several suffix cells fall below the 256-round minimum. No convergence,
 throughput, prefill or C16 claim follows: the model does not price partition work, DMA/refills
 or actual chipset contention. The symmetric interleaved assignment is a trial, not admission.
+
+###### S12n primary flex mirrors
+
+`--expert-flex-mirrors` opts DeepSeek into primary mirrors with static helper residency. With
+one R9700 the primary can take work when the helper is the predicted bottleneck; with two it can
+also compete with the existing peer copy. It is not a two-helper admission change. Prefill uses
+only durable owners. With no published copies on any side, dispatch uses the durable-only graph
+and skips the partition. Otherwise, dispatch keeps one partition vector for each layer: try the two
+helper-to-peer and two helper-to-primary prefix directions from the durable baseline, with no
+mixing of directions. This bounded prefix policy is not the unrestricted S12j water-fill.
+Its 0%/50%/90%-reserved replay establishes the opportunity trend, not S12n throughput, mirror
+counts or acceptance thresholds. Both packet compactions and local inclusion consume the same
+selection. The primary cost includes distinct mapped-tail reads in the one-helper layout. The
+helper adds retain their original BF16/FP32 boundaries and fixed order; moving the route need
+not preserve bit identity across placements.
+
+**KV loans.** The pool still stores 64-token pages of 56,960 B across twelve plane-major ranges.
+A loan covers 1,024 pages (65,536 tokens) across every plane. Class-sized, 256-byte-aligned
+records fit wholly within contiguous plane subranges; slack is not combined across planes, so
+these loans need not hold as many copies as the contiguous-budget replay above. Any remainder
+below the whole extents belongs to KV. Reserve lowest-free pages to completion, including
+unwritten output pages; loan only wholly unreserved extents and reclaim the lowest crossed
+extents before changing the KV table. Reclaim drops copies, not durable records. Readers are
+already joined at this boundary; it also settles any writer into the retiring extents,
+unpublishes their primary addresses and eligibility, and observes the CUDA table completion
+before admission maps a page. After release has settled, entirely free extents can lend again.
+Release keeps the free list globally sorted even with flex off, so default runs can assign
+physical pages in a different order without changing the logical KV layout or numerics.
+This takes Flash-Next's ownership and refill ordering, not its F3 admission, GCLOCK or tail cache:
+there is no demand replacement in a mirrors-only tier.
+
+**Single-copy refill.** Seed the highest extents first with the highest ranked compatible
+helper records, including H2-owned records when present. The startup upload uses the artifact
+read already queued to the durable bank, not a second read through the chipset. Fixed slot
+classes encode the exact IQ stride. Refill uses volume-decayed counts of distinct executed
+routes (not prefill); a replacement has to beat the same-class incumbent by both a ratio and a
+margin. One unpublished record uses a single pinned staging allocation registered with both
+runtimes. Read bounded slices from its durable helper bank, verify the encoded-part checksums,
+then copy into the unpublished primary slot. Only publish after the last CUDA slice completes.
+The primary address and eligibility planes stay graph-stable and are edited in place; the
+helper address and exclusion tables stay immutable. A copy or publication fault poisons service;
+a failed CUDA drain retains staging and the destination KV pool. Live service issues at most
+one 1 MiB slice per eight settled rounds across both legs, a candidate ceiling, not measured
+headroom. H2 refills are idle-only.
+No refill submission or publication while prefill is queued or interrupted; before prefill
+starts, settle the issued slice and drop incomplete H2 staging. Decode resuming without prefill
+also settles and drops any idle-only H2 refill before considering live work. Reclaim is allowed
+with a prefill pending. Membership is frozen through the prefill super-chunk.
+
+**Qualification (2026-12-02, RTX 5090 + one R9700 at `0000:13:00.0`, CUDA 13.1, HIP build).**
+The CPU loan/refill mocks and exact CPU/CUDA partition oracles passed, including one- and
+two-helper dispatch fixtures. The round partition passed memcheck, racecheck, synccheck, and
+initcheck. P5 on the GSQ-RCO Coder base artifact used 196,608 KV tokens, twelve code or prose
+panels, a 1,100-token shortest prompt, and 32 teacher-forced decode steps. Both panels matched
+held-placement graph/eager logits bit for bit at B1, B4, and B2/W4, with zero sampling
+mismatches. Across batched decode and verify, worst mean KL and lowest top-1 were 0.00083 and
+98.4% on code, 0.00395 and 97.7% on prose (limits: 0.025 and 95%). Full completion reservation
+retired all 15 startup copies; prefill and decode used reclaimed high pages. The no-copy versus
+seeded B1 pressure replay was exact on code and had mean KL 0.00038 and 100% top-1 on prose.
+Releasing the reservations restored 15 checksum-verified copies in each panel.
+
+**Served comparison.** ABBA on the same build with static residency and identical durable
+budgets (3,798 helper records, 21.91 GiB primary). Both arms used 12 startup lanes, 131,072
+maximum context, 1,572,864 KV tokens, speculation off, p-less temperature 1.5, seed 7711, and
+S7c OpenAI chat code/prose prompts. Fresh server per leg, one 64-token warm wave and three
+300-token timed waves per cell; every request returned HTTP 200 and reached the cap. Decode
+rates are the mean of each arm's two leg medians of summed request decode tok/s; HTTP delta
+uses wall time including prefill. The two pairs agree on the main result.
+
+| Panel | C | Decode tok/s, no flex → flex | Decode delta | HTTP delta |
+| --- | ---: | ---: | ---: | ---: |
+| Code | 1 | 91.4 → 90.1 | −1.5% | −1.4% |
+| Code | 4 | 208.4 → 204.4 | −1.9% | −1.6% |
+| Code | 8 | 303.2 → 306.4 | +1.1% | +0.8% |
+| Code | 12 | 384.6 → 375.6 | −2.3% | −1.6% |
+| Prose | 1 | 39.8 → 38.0 | −4.5% | −4.8% |
+| Prose | 4 | 88.8 → 88.2 | −0.7% | −0.7% |
+| Prose | 8 | 122.4 → 120.8 | −1.3% | −1.6% |
+| Prose | 12 | 136.8 → 136.2 | −0.4% | −0.4% |
+
+Keep primary flex **off by default**. The benefit at code C8 did not generalize; where copies
+are published the extra partition remains on the per-layer path, and these measurements do not
+isolate its cost from route changes or refill. Two-helper hardware and live DMA headroom remain
+unqualified. GPU execution totaled 26 min 38 s excluding lock waits and idle checks.
 
 #### S11a adaptive expert residency
 

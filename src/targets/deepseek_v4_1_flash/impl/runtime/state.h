@@ -5,6 +5,7 @@
 // index keys of the four KV source layers in one paged pool of 64-position pages.
 
 #include "targets/deepseek_v4_1_flash/impl/config.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/kv_page_inventory.h"
 
 #include "core/arena.h"
 #include "ninfer/ops/sparse_mqa.h"
@@ -37,21 +38,29 @@ namespace ninfer::targets::deepseek_v4_1_flash {
  */
 class State {
 public:
-    State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_lane);
+    State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_lane, bool flex);
 
     State(const State&)            = delete;
     State& operator=(const State&) = delete;
 
     [[nodiscard]] std::int32_t lanes() const noexcept { return lanes_; }
 
-    [[nodiscard]] std::int32_t free_pages() const noexcept {
-        return static_cast<std::int32_t>(free_.size());
+    [[nodiscard]] std::int32_t free_pages() const noexcept { return page_inventory_.free_pages(); }
+
+    [[nodiscard]] std::span<const std::int32_t> extent_free_pages() const noexcept {
+        return page_inventory_.extent_free_pages();
     }
+
+    // Each extent's twelve disjoint physical subranges, one in each plane. No record may
+    // straddle subranges. The borrowed device addresses stay valid for this State's lifetime.
+    [[nodiscard]] std::array<DeviceSpan, 3 * kKvSources> flex_ranges(std::size_t extent) const;
 
     // Maps pages so that lane `lane` holds positions [0, positions). Returns false (and maps
     // nothing) when the pool or the lane's table row cannot hold them. The table upload is
-    // enqueued on `stream` from host memory this object owns until the next call.
-    [[nodiscard]] bool reserve(std::int32_t lane, std::int64_t positions, cudaStream_t stream);
+    // enqueued on `stream` from host memory this object owns until the next call. With flex,
+    // `reclaim` settles loans through the highest selected extent before any page is mapped.
+    [[nodiscard]] bool reserve(std::int32_t lane, std::int64_t positions, cudaStream_t stream,
+                               const std::function<void(std::size_t)>& reclaim);
 
     // Returns every page of `lane` and clears its table row (enqueued on `stream`).
     void release(std::int32_t lane, cudaStream_t stream);
@@ -81,8 +90,8 @@ private:
     void upload_row(std::int32_t lane, cudaStream_t stream);
 
     std::int32_t lanes_;
-    std::int32_t pages_;
     std::int32_t max_pages_per_lane_;
+    KvPageInventory page_inventory_;
     DeviceBuffer slots_;
     DeviceBuffer pool_;
     DeviceBuffer tables_;
@@ -92,7 +101,6 @@ private:
     // Host mirror of the block table and each lane's pages in logical order.
     std::vector<std::int32_t> table_host_;
     std::vector<std::vector<std::int32_t>> lane_pages_;
-    std::vector<std::int32_t> free_;
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

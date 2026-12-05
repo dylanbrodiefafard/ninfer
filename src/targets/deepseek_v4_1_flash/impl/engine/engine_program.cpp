@@ -67,6 +67,7 @@ ProgramOptions program_options(const EngineOptions& options) {
         .dspark              = options.speculative.backend == SpeculativeBackend::DSpark,
         .expert_helper_pcis  = options.expert_helper_pcis,
         .expert_helper_roles = options.expert_helper_roles,
+        .expert_flex_mirrors = options.expert_flex_mirrors,
         .expert_residency    = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
                                         : runtime::expert_offload::ExpertResidencyMode::Static,
         .expert_movement     = resolve_expert_movement(options.expert_residency),
@@ -486,6 +487,10 @@ EngineProgram::EngineProgram(const LoadedModel& model, const EngineOptions& opti
     : impl_(std::make_unique<Impl>(model, options, device)) {}
 
 EngineProgram::~EngineProgram() = default;
+
+bool EngineProgram::has_primary_flex() const noexcept { return impl_->program.has_primary_flex(); }
+
+void EngineProgram::poll_decode_expert_refill() { impl_->program.poll_decode_expert_refill(); }
 
 std::optional<std::chrono::milliseconds> EngineProgram::poll_idle_expert_movement() {
     if (!impl_->program.poll_idle_expert_movement()) { return std::nullopt; }

@@ -146,7 +146,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--expert-prefill-activation a8|a16] "
            "[--expert-route-profile PATH] [--speculation-log PATH] "
            "[--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]... "
-           "[--expert-helper-roles auto|ordered] "
+           "[--expert-helper-roles auto|ordered] [--expert-flex-mirrors] "
            "[--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS] "
            "[--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N] "
            "[--expert-residency-x4-rate N] [--expert-residency-gate on|off] "
@@ -193,6 +193,8 @@ std::string serve_usage_text(const char* argv0) {
            "(both require DFlash). Marks at or above --max-context stay unused. "
            "Advertised freeze F is the committed chunk end at or past the mark. Turn-rollback "
            "checkpoints do not depend on the ladder.\n"
+           "       --expert-flex-mirrors prototypes DeepSeek primary expert mirrors in\n"
+           "       wholly unreserved KV extents. Requires a static helper; off by default.\n"
            "       --expert-helper-pci selects one gfx1201 helper for Flash-Next or\n"
            "       DeepSeek-V4.1-Flash decode and prefill; requires\n"
            "       NINFER_ENABLE_HIP_EXPERT_HELPER=ON. Experimental. A second distinct\n"
@@ -417,6 +419,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--expert-helper-roles") {
             options.expert_helper_roles =
                 parse_expert_helper_roles_flag(require_value("--expert-helper-roles"));
+        } else if (arg == "--expert-flex-mirrors") {
+            options.expert_flex_mirrors = true;
         } else if (is_expert_residency_flag(arg)) {
             parse_expert_residency_flag(options.expert_residency, arg, require_value(arg.c_str()));
         } else if (arg == "--speculation-log") {

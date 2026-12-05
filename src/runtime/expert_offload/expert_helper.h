@@ -193,10 +193,13 @@ public:
     // primary_flex_slots is 0 for another family. upload_source is the host region every
     // upload_record span lies in (the record pass's read slots, upload_fences of them); the caller
     // has registered it with HIP before this call and keeps it registered until finish_upload or
-    // release_upload, so the helper's memory measurement includes the registration.
+    // release_upload, so the helper's memory measurement includes the registration. Static IQ
+    // placement can enable bulk readback with at least 4096 bytes of shared HIP-registered
+    // `iq_readback_staging`; the borrowed staging is used to warm the stream before measurement.
     void place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
-               std::span<std::byte> upload_source, std::size_t upload_fences);
+               std::span<std::byte> upload_source, std::size_t upload_fences,
+               std::span<std::byte> iq_readback_staging = {});
     // Destruction calls settle_for_teardown and retains every resource of the helper until
     // process exit when it fails.
     ~ExpertHelper();
@@ -289,8 +292,8 @@ public:
     [[nodiscard]] bool settle_mirror_drain(MirrorReadback mode);
     // Adaptive residency's bank copies (docs/maintainer/qwen3.8-flash-next-adaptive-residency.md
     // §17.3), FIFO on the x4 copy stream with the mirror readbacks, so a copy into a bank slot
-    // follows every earlier read of it. begin_bank_copy queues one record copy of `bytes` between
-    // the bank slot at bank_address and `host` (memory the caller registered with HIP and keeps
+    // follows every earlier read of it. begin_bank_copy queues `bytes` of a bank record (or a
+    // 256-byte-aligned slice of it) at bank_address and `host` (memory registered with HIP and kept
     // alive until the copy completes) and returns its id; it never waits. bank_copy_done polls
     // the copy: a ToHost copy is retired when it reports done, a ToBank copy when
     // write_bank_entry consumes it. HIP errors and copies unfinished at their 30 s deadline raise

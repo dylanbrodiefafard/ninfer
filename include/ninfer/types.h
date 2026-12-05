@@ -359,6 +359,9 @@ struct EngineOptions {
     // With two expert helper addresses only: the role rule (ExpertHelperRoles); unset selects
     // Auto. A value with fewer than two addresses is rejected.
     std::optional<ExpertHelperRoles> expert_helper_roles;
+    // Experimental DeepSeek-V4.1-Flash only: loans whole free KV extents to primary mirrors
+    // of records with a static helper owner. KV reclaims the copies on reservation.
+    bool expert_flex_mirrors = false;
     // Flash-Next with an expert helper only: static or adaptive expert residency.
     ExpertResidencyOptions expert_residency;
     // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.

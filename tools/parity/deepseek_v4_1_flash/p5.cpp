@@ -60,6 +60,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -83,6 +84,9 @@ constexpr std::string_view kUsage =
   --teacher-forced-speed  feed R panel continuation tokens per lane, ignoring sampled IDs
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
   --pair-placement MODE        band (default), interleaved, or symmetric-mirrors
+  --expert-flex-mirrors        seed primary KV-backed mirrors of static helper records
+  --kv-capacity N              pool tokens (49152 by default; 196608 with flex)
+  --flex-pressure-test         also check full reservation, route floor and idle refill
   --expert-residency adaptive  move records while serving (default static)
   --half-life LOOKUPS, --hysteresis RATIO  the adaptive policy's (default the identity's)
   --exchange-test  scripted exchanges and their byte and logit checks only (adaptive)
@@ -110,6 +114,9 @@ struct Options {
     ds::ExpertPairPlacementMode pair_placement = ds::ExpertPairPlacementMode::RankedBand;
     bool adaptive                              = false;
     bool exchange_test                         = false;
+    bool flex_mirrors                          = false;
+    bool flex_pressure                         = false;
+    std::optional<std::int64_t> kv_capacity;
     std::optional<double> half_life;
     std::optional<double> hysteresis;
     std::vector<fs::path> panels;
@@ -153,6 +160,12 @@ Options parse(int argc, char** argv) {
                 throw std::invalid_argument(
                     "--pair-placement must be band, interleaved, or symmetric-mirrors");
             }
+        } else if (a == "--expert-flex-mirrors") {
+            o.flex_mirrors = true;
+        } else if (a == "--flex-pressure-test") {
+            o.flex_pressure = true;
+        } else if (a == "--kv-capacity") {
+            o.kv_capacity = std::stoll(take());
         } else if (a == "--expert-residency") {
             const std::string mode = take();
             if (mode != "static" && mode != "adaptive") {
@@ -176,6 +189,16 @@ Options parse(int argc, char** argv) {
         (o.helper_pcis.size() != 2 || o.adaptive)) {
         throw std::invalid_argument(
             "interleaved placement requires two helpers and static residency");
+    }
+    if ((o.flex_mirrors && (o.adaptive || o.helper_pcis.empty())) ||
+        (o.flex_pressure && !o.flex_mirrors)) {
+        throw std::invalid_argument("P5 flex needs a static helper; the pressure test needs flex");
+    }
+    if (o.kv_capacity &&
+        (*o.kv_capacity < 4096 || *o.kv_capacity > std::int64_t{o.lanes} * ds::kMaxContext ||
+         (o.flex_mirrors && *o.kv_capacity < 131072))) {
+        throw std::invalid_argument(
+            "P5 KV capacity is out of range (flex needs at least 131072 tokens)");
     }
     if ((!o.adaptive || o.exchange_test) && (o.half_life || o.hysteresis)) {
         throw std::invalid_argument(
@@ -241,13 +264,9 @@ struct Check {
     std::int64_t sampling_mismatches = 0;
 };
 
-// Teacher-forced greedy decode of `ids` streams in one batch.
-Run decode_run(ds::Program& program, const std::vector<Stream>& streams,
-               std::span<const std::int32_t> ids, Check& check) {
-    std::vector<ds::Lane> lanes;
-    for (const std::int32_t id : ids) {
-        lanes.push_back(open_and_prefill(program, streams[static_cast<std::size_t>(id)], 0));
-    }
+Run decode_reserved(ds::Program& program, const std::vector<Stream>& streams,
+                    std::span<const std::int32_t> ids, std::span<const ds::Lane> lanes,
+                    Check& check) {
     const auto b     = lanes.size();
     const auto steps = streams[0].inputs.size();
     Run run(b, std::vector<Logits>(steps));
@@ -266,8 +285,19 @@ Run decode_run(ds::Program& program, const std::vector<Stream>& streams,
             if (next[i].token != argmax(row)) { ++check.sampling_mismatches; }
         }
     }
-    for (const ds::Lane lane : lanes) { program.close_lane(lane); }
     return run;
+}
+
+// Teacher-forced greedy decode of `ids` streams in one batch.
+Run decode_run(ds::Program& program, const std::vector<Stream>& streams,
+               std::span<const std::int32_t> ids, Check& check) {
+    std::vector<ds::Lane> lanes;
+    for (const std::int32_t id : ids) {
+        lanes.push_back(open_and_prefill(program, streams[static_cast<std::size_t>(id)], 0));
+    }
+    Run result = decode_reserved(program, streams, ids, lanes, check);
+    for (const ds::Lane lane : lanes) { program.close_lane(lane); }
+    return result;
 }
 
 struct Distance {
@@ -666,16 +696,23 @@ int run(const Options& o) {
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(o.weights);
     const ds::LoadedModel model(reader, device);
-    constexpr std::int32_t kMaxContext = 4096;
-    ds::ProgramOptions options{.engram_tier = o.tier,
-                               .lanes       = o.lanes,
-                               .kv_capacity_pages =
-                                   o.lanes * static_cast<std::int32_t>(ds::pages_for(kMaxContext)),
-                               .max_context         = kMaxContext,
+    // Without --kv-capacity, 4,096 tokens per lane (flex: 196,608 tokens, three extents).
+    const auto capacity =
+        o.kv_capacity.value_or(o.flex_mirrors ? 196608 : std::int64_t{o.lanes} * 4096);
+    const auto batch_page  = std::int64_t{o.lanes} * ninfer::ops::kCompressedPageTokens;
+    const auto max_context = static_cast<std::int32_t>(
+        std::max(std::int64_t{4096},
+                 (capacity + batch_page - 1) / batch_page * ninfer::ops::kCompressedPageTokens));
+    ds::ProgramOptions options{.engram_tier       = o.tier,
+                               .lanes             = o.lanes,
+                               .kv_capacity_pages = static_cast<std::int32_t>(
+                                   ds::pages_for(static_cast<std::uint64_t>(capacity))),
+                               .max_context         = max_context,
                                .max_verify_width    = 8,
                                .expert_helper_pcis  = o.helper_pcis,
                                .expert_helper_roles = std::nullopt,
-                               .pair_placement      = o.pair_placement};
+                               .pair_placement      = o.pair_placement,
+                               .expert_flex_mirrors = o.flex_mirrors};
     if (o.adaptive) {
         options.expert_residency = eo::ExpertResidencyMode::Adaptive;
         if (o.half_life) {
@@ -709,7 +746,13 @@ int run(const Options& o) {
     }
 #endif
     Check check;
-    bool ok = true;
+    bool ok                    = true;
+    std::size_t seeded_mirrors = 0;
+    if (o.flex_mirrors) {
+        seeded_mirrors                               = program.verify_primary_flex();
+        summary["experts"]["primary_mirrors_seeded"] = seeded_mirrors;
+        ok                                           = seeded_mirrors != 0;
+    }
 
     Run solo(static_cast<std::size_t>(o.lanes));
     for (std::int32_t l = 0; l < o.lanes; ++l) {
@@ -771,8 +814,6 @@ int run(const Options& o) {
             });
         }
     }
-    summary["sampling_mismatches"] = check.sampling_mismatches;
-    ok                             = ok && check.sampling_mismatches == 0;
     if (o.speed_rounds > 0) {
         const char* key = o.speed_input == SpeedInput::TeacherForced
                               ? "speed_teacher_forced_p_less_1_5_tok_s"
@@ -782,6 +823,41 @@ int run(const Options& o) {
             summary[key][std::to_string(b)] = speed(program, streams, b, o.speed_rounds);
         }
     }
+    if (o.flex_pressure) {
+        // Force a normal prefill and decode to use pages reclaimed from the high extents.
+        const auto& stream = streams.front();
+        const auto need    = static_cast<std::int64_t>(stream.prompt.size() + stream.inputs.size());
+        const auto free_tokens = [&program] {
+            return std::int64_t{program.kv_free_pages()} * ninfer::ops::kCompressedPageTokens;
+        };
+        std::vector<ds::Lane> blockers;
+        while (free_tokens() > max_context) {
+            const auto room = std::min(std::int64_t{max_context}, free_tokens() - need);
+            if (room <= 0) { throw std::runtime_error("P5 flex: no room for a KV blocker"); }
+            const auto lane = program.open_lane(room, ds::LaneSampling{});
+            if (!lane) { throw std::runtime_error("P5 flex: full-pool reservation failed"); }
+            blockers.push_back(*lane);
+        }
+        const auto extra = free_tokens() - need;
+        if (extra < 0) { throw std::runtime_error("P5 flex: insufficient KV for the test lane"); }
+        const std::array lane{open_and_prefill(program, stream, static_cast<std::int32_t>(extra))};
+        const auto under_pressure = program.verify_primary_flex();
+        const std::array<std::int32_t, 1> first{0};
+        const auto forced = decode_reserved(program, streams, first, lane, check);
+        const auto floor  = compare(solo, first, forced);
+        program.close_lane(lane.front());
+        for (const auto blocker : blockers) { program.close_lane(blocker); }
+        while (program.poll_idle_expert_movement()) {
+            std::this_thread::sleep_for(std::chrono::microseconds{50});
+        }
+        const auto refilled      = program.verify_primary_flex();
+        summary["flex_pressure"] = {{"reserved_mirrors", under_pressure},
+                                    {"refilled_mirrors", refilled},
+                                    {"floor", floor.json()}};
+        ok = ok && under_pressure == 0 && refilled == seeded_mirrors && floor.within_route_floor();
+    }
+    summary["sampling_mismatches"] = check.sampling_mismatches;
+    ok                             = ok && check.sampling_mismatches == 0;
     if (eo::ExpertMovement* movement = program.expert_movement()) {
         const eo::ExpertMovementStats& stats = movement->stats();
         summary["movement"]                  = {{"epochs", stats.epochs},

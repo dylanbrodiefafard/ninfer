@@ -159,7 +159,7 @@ std::string usage_text(const char* argv0) {
            "       [--expert-prefill-activation a8|a16]\n"
            "       [--expert-route-profile PATH] [--speculation-log PATH]\n"
            "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]...\n"
-           "       [--expert-helper-roles auto|ordered]\n"
+           "       [--expert-helper-roles auto|ordered] [--expert-flex-mirrors]\n"
            "       [--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS]\n"
            "       [--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N]\n"
            "       [--expert-residency-x4-rate N] [--expert-residency-gate on|off]\n"
@@ -192,6 +192,8 @@ std::string usage_text(const char* argv0) {
            "P-less sampling is enabled by default and uses temperature (default 1.5) and seed "
            "only; top-p, top-k, min-p, and penalties are ignored.\n"
            "--no-p-less-sampling opts into the registered production sampler.\n"
+           "--expert-flex-mirrors lets DeepSeek prototype primary expert mirrors in wholly\n"
+           "unreserved KV extents. Requires a static expert helper; off by default.\n"
            "--expert-helper-pci selects one gfx1201 expert helper for Flash-Next or\n"
            "DeepSeek-V4.1-Flash decode and prefill. Requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON;\n"
            "experimental. A second distinct address resolves the hot and cold roles\n"
@@ -326,6 +328,8 @@ Options parse_options(int argc, char** argv) {
             append_helper_pci(options.expert_helper_pcis, value(arg));
         } else if (arg == "--expert-helper-roles") {
             options.expert_helper_roles = parse_expert_helper_roles_flag(value(arg));
+        } else if (arg == "--expert-flex-mirrors") {
+            options.expert_flex_mirrors = true;
         } else if (is_expert_residency_flag(arg)) {
             parse_expert_residency_flag(options.expert_residency, arg, value(arg));
         } else if (arg == "--speculation-log") {

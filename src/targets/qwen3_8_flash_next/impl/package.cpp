@@ -55,6 +55,9 @@ void Package::validate_options(const EngineOptions& options) {
         throw std::invalid_argument("qwen3.8-flash-next max_concurrency must be in [1," +
                                     std::to_string(kMaxLanes) + "]");
     }
+    if (options.expert_flex_mirrors) {
+        throw std::invalid_argument("--expert-flex-mirrors is a DeepSeek-V4.1-Flash option");
+    }
     static_cast<void>(validate_expert_helper_option(options.expert_helper_pcis,
                                                     options.expert_helper_roles, model_id));
     validate_speculative_options(options.speculative);

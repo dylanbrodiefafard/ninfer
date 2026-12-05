@@ -4413,6 +4413,17 @@ private:
                 publish_runtime_stats();
             }
         }
+        if constexpr (requires { instance_.program->poll_decode_expert_refill(); }) {
+            if (instance_.program->has_primary_flex() && !prefill_lane_ &&
+                !suspended_prefill_lane_ && recovery_queue_.empty()) {
+                bool allow = false;
+                {
+                    std::scoped_lock lock(queue_mutex_);
+                    allow = pending_.empty() && !stopping_;
+                }
+                if (allow) { instance_.program->poll_decode_expert_refill(); }
+            }
+        }
     }
 
     void fail_executor(const std::exception_ptr& error) noexcept {
