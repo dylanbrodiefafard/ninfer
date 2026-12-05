@@ -51,9 +51,11 @@
 // and serve the query rotation and the inverse output rotation of all 16 heads.
 //
 // PDL: the kernel is a programmatic dependent of the preceding kernel and waits for it before its
-// first global access; it lets its own dependents launch once its key loop is done, so it still
-// reads sinks, writes and reads the workspace partials and writes the output after the trigger:
-// a dependent must wait before touching any of them. The Launch merge kernel is such a dependent.
+// first global access; it lets its own dependents launch once its key loop is done. After the
+// trigger the Cluster instantiation still reads sinks, writes and reads the workspace partials
+// and writes the output, and the Launch instantiation still writes the workspace partials, which
+// its dependent, the merge kernel, reads before writing the output. A dependent must wait before
+// touching any of them.
 
 #include "core/pdl.cuh"
 #include "ops/common/cluster.cuh"

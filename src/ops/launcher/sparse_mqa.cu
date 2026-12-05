@@ -23,7 +23,9 @@ constexpr int kRowWarpsPerCta = 8;
 // leave room for one per SM).
 constexpr int kAttentionCtaTarget = 170;
 // Widest call that takes the Launch merge when the device cannot hold the clusters of the wanted
-// split count at once (attention_plan).
+// split count at once (attention_plan). It bounds the route to the widths its Op ABBA measured
+// (plans/deepseek-v4.1-flash.md Section 8.4, S18a); above 16 columns at most 2 splits are wanted
+// (170 / (4 x 17)), so a cut there saves at most one split's share of the keys.
 constexpr std::int32_t kLaunchMergeMaxColumns = 16;
 
 template <class Kernel>
@@ -367,9 +369,13 @@ struct AttentionPlan {
 
 AttentionPlan attention_plan(std::int32_t columns, std::int32_t slots) {
     // resident[s]: clusters of s CTAs the device runs at once (both Cluster instantiations share
-    // their launch shape and resources).
+    // their launch shape and resources). Every caller sizes its workspace through this function
+    // before it captures a graph, so all four instantiations are configured here, outside capture.
     static const std::array<int, kAttnMaxSplits + 1> resident = [] {
         configure_attention<true, SplitMerge::Cluster>();
+        configure_attention<false, SplitMerge::Cluster>();
+        configure_attention<true, SplitMerge::Launch>();
+        configure_attention<false, SplitMerge::Launch>();
         std::array<int, kAttnMaxSplits + 1> counts{};
         for (int splits = 1; splits <= kAttnMaxSplits; ++splits) {
             cudaLaunchAttribute cluster{};

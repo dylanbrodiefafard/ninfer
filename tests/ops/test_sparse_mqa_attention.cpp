@@ -352,6 +352,15 @@ int main(int argc, char** argv) {
             window_only.yarn    = false;
             window_only.columns = {{0, 0}, {1, 126}, {1, 127}, {0, 40000}};
             failures += run_scenario(window_only, false, 14U, "sparse_mqa_attention window only");
+            // The plan edges: T = 14, the widest call with the merge launch on the RTX 5090, and
+            // T = 17, just past the merge launch's column bound, both over full selections.
+            for (const int width : {14, 17}) {
+                Scenario edge;
+                edge.lanes = width;
+                for (int j = 0; j < width; ++j) { edge.columns.push_back({j, 1500 + 61 * j}); }
+                failures += run_scenario(edge, width == 14, 30U + static_cast<std::uint32_t>(width),
+                                         "sparse_mqa_attention T=" + std::to_string(width));
+            }
         }
         // Verify-like block of one lane wide enough for one CTA per head group (T = 70).
         Scenario verify;
