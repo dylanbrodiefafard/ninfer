@@ -1191,6 +1191,295 @@ std::vector<std::string> flash_next_tool_jsons() {
         R"({"type":"function","function":{"name":"search","description":"Search the index.","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}})"};
 }
 
+// The fixture stores the checkpoint's tokenizer-compat/chat_template.jinja with LF line endings,
+// the repository's text policy; the registered digest covers the original CRLF bytes.
+const fi::CompiledChatTemplate& qwen4_template() {
+    static const fi::CompiledChatTemplate value = [] {
+        const std::string lf =
+            read_file(NINFER_SOURCE_DIR "/tests/fixtures/frontend/qwen4_chat_template.jinja");
+        std::string crlf;
+        crlf.reserve(lf.size() + lf.size() / 32);
+        for (const char byte : lf) {
+            if (byte == '\n') { crlf.push_back('\r'); }
+            crlf.push_back(byte);
+        }
+        return fi::CompiledChatTemplate::resolve(crlf);
+    }();
+    return value;
+}
+
+int test_qwen4_chat_template() {
+    const fi::CompiledChatTemplate& chat          = qwen4_template();
+    const ninfer::PromptCapabilities capabilities = chat.capabilities();
+    int failures =
+        check(capabilities.enable_thinking && capabilities.reasoning_effort.low &&
+                  capabilities.reasoning_effort.xhigh && !capabilities.reasoning_effort.medium &&
+                  !capabilities.reasoning_effort.default_effort,
+              "Qwen4 capabilities must offer low and xhigh without a public default effort");
+    failures += check(chat.literal_span_tokenization() == fi::LiteralSpanTokenization::Segmented,
+                      "Qwen4 must tokenize data segments separately");
+
+    fi::ChatMessage assistant   = chat_message(ninfer::ChatRole::Assistant, " Earlier answer. ");
+    assistant.reasoning_content = "  Earlier reasoning.\n";
+    const std::vector<fi::ChatMessage> history{
+        chat_message(ninfer::ChatRole::Developer, " Be clear. "),
+        chat_message(ninfer::ChatRole::User, "q1"), assistant,
+        chat_message(ninfer::ChatRole::User, "q2")};
+    const std::string turns          = "<|im_start|>system\n Be clear. <|im_end|>\n"
+                                       "<|im_start|>user\nq1<|im_end|>\n"
+                                       "<|im_start|>assistant\n<think>Earlier reasoning.</think>"
+                                       "Earlier answer.<|im_end|>\n"
+                                       "<|im_start|>user\nq2<|im_end|>\n";
+    const fi::RenderedChat preserved = chat.render(history, {});
+    failures += check(preserved.text == "<|im_start|>system\nReasoning effort is set to high."
+                                        "<|im_end|>\n" +
+                                            turns + "<|im_start|>assistant\n<think>",
+                      "Qwen4 default rendering does not match the encoder");
+    failures += check(preserved.rewrite_checkpoint &&
+                          preserved.rewrite_checkpoint->kind ==
+                              ninfer::targets::qwen3_6::RewriteCheckpointKind::ResponseReplay &&
+                          preserved.rewrite_checkpoint->offset == preserved.text.size() &&
+                          preserved.turn_closure_offsets.empty(),
+                      "Qwen4 preserved thinking must replay from the prompt frontier");
+
+    const auto render_effort = [&](bool enable_thinking,
+                                   std::optional<ninfer::ReasoningEffort> effort) {
+        fi::ChatRenderOptions options;
+        options.enable_thinking  = enable_thinking;
+        options.reasoning_effort = effort;
+        return chat.render({chat_message(ninfer::ChatRole::User, "q")}, options).text;
+    };
+    const std::string user = "<|im_end|>\n<|im_start|>user\nq<|im_end|>\n";
+    failures += check(render_effort(true, ninfer::ReasoningEffort::Low) ==
+                              "<|im_start|>system\nReasoning effort is set to low." + user +
+                                  "<|im_start|>assistant\n<think>" &&
+                          render_effort(true, ninfer::ReasoningEffort::XHigh) ==
+                              "<|im_start|>system\nReasoning effort is set to xhigh." + user +
+                                  "<|im_start|>assistant\n<think>" &&
+                          render_effort(false, std::nullopt) ==
+                              "<|im_start|>system\nReasoning effort is set to off." + user +
+                                  "<|im_start|>assistant\n<think></think>",
+                      "Qwen4 effort mapping does not match THINKING_MAPPING");
+    failures += check(throws_invalid_argument(
+                          [&] { (void)render_effort(true, ninfer::ReasoningEffort::Medium); }) &&
+                          throws_invalid_argument(
+                              [&] { (void)render_effort(false, ninfer::ReasoningEffort::Low); }),
+                      "Qwen4 accepted an unsupported or conflicting reasoning effort");
+
+    // Without preserved thinking, reasoning before the last user turn is dropped but its empty
+    // think block stays, so every turn-closure frontier follows `<think>`.
+    fi::ChatRenderOptions dropped;
+    dropped.preserve_thinking     = false;
+    dropped.enable_thinking       = false;
+    const fi::RenderedChat closed = chat.render(history, dropped);
+    const std::size_t history_think =
+        closed.text.find("<|im_start|>assistant\n<think></think>Earlier answer.");
+    const std::size_t opener = closed.text.rfind("<think>");
+    failures +=
+        check(history_think != std::string::npos &&
+                  closed.text.ends_with("<|im_start|>assistant\n<think></think>") &&
+                  closed.turn_closure_offsets ==
+                      std::vector<std::size_t>{
+                          history_think + std::string_view("<|im_start|>assistant\n<think>").size(),
+                          opener + std::string_view("<think>").size()} &&
+                  closed.rewrite_checkpoint && closed.rewrite_checkpoint->generation_opener &&
+                  closed.rewrite_checkpoint->offset == opener + std::string_view("<think>").size(),
+              "Qwen4 turn-closure frontiers must follow each assistant <think>");
+
+    // Text parts stay separate data segments; assistant content trims only its outer whitespace.
+    fi::ChatMessage parts;
+    parts.role  = ninfer::ChatRole::Assistant;
+    parts.parts = {fi::ChatPart::text_part(" \n"), fi::ChatPart::text_part(" pre"),
+                   fi::ChatPart::text_part("fix　")};
+    fi::ChatRenderOptions closed_options;
+    closed_options.add_generation_prompt = false;
+    const fi::RenderedChat segmented =
+        chat.render({chat_message(ninfer::ChatRole::User, "q"), parts}, closed_options);
+    const std::size_t pre = segmented.text.find("</think>prefix<|im_end|>");
+    failures += check(pre != std::string::npos &&
+                          std::find(segmented.literal_spans.begin(), segmented.literal_spans.end(),
+                                    fi::ByteSpan{.begin = pre + 8, .end = pre + 11}) !=
+                              segmented.literal_spans.end() &&
+                          std::find(segmented.literal_spans.begin(), segmented.literal_spans.end(),
+                                    fi::ByteSpan{.begin = pre + 11, .end = pre + 14}) !=
+                              segmented.literal_spans.end(),
+                      "Qwen4 assistant text parts were merged or trimmed incorrectly");
+    return failures;
+}
+
+ninfer::PromptInput qwen4_golden_input(const nlohmann::ordered_json& golden) {
+    ninfer::PromptInput input;
+    const nlohmann::ordered_json& effort = golden.at("effort");
+    if (effort == "off") {
+        input.options.enable_thinking = false;
+    } else if (effort == "low") {
+        input.options.reasoning_effort = ninfer::ReasoningEffort::Low;
+    } else if (effort == "xhigh") {
+        input.options.reasoning_effort = ninfer::ReasoningEffort::XHigh;
+    } else if (!effort.is_null() && effort != "high") {
+        throw std::invalid_argument("unknown Qwen4 golden effort");
+    }
+    input.options.preserve_thinking = golden.at("preserve").get<bool>();
+    if (golden.contains("tools")) {
+        for (const auto& tool : golden.at("tools")) {
+            input.options.tool_jsons.push_back(tool.dump());
+        }
+    }
+    const auto text_part = [](std::string text) {
+        return ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}};
+    };
+    for (const auto& value : golden.at("messages")) {
+        ninfer::ChatMessage message;
+        const std::string role    = value.at("role").get<std::string>();
+        message.role              = role == "user"        ? ninfer::ChatRole::User
+                                    : role == "assistant" ? ninfer::ChatRole::Assistant
+                                    : role == "tool"      ? ninfer::ChatRole::Tool
+                                    : role == "developer" ? ninfer::ChatRole::Developer
+                                                          : ninfer::ChatRole::System;
+        message.reasoning_content = value.value("reasoning_content", "");
+        message.tool_call_id      = value.value("tool_call_id", "");
+        if (value.contains("tool_calls")) {
+            for (const auto& call : value.at("tool_calls")) {
+                const auto& function = call.at("function");
+                message.tool_calls.push_back(
+                    ninfer::ToolCall{.id             = call.at("id").get<std::string>(),
+                                     .name           = function.at("name").get<std::string>(),
+                                     .arguments_json = function.at("arguments").dump()});
+            }
+        }
+        if (value.contains("content")) {
+            const auto& content = value.at("content");
+            if (content.is_string()) {
+                message.parts.push_back(text_part(content.get<std::string>()));
+            } else {
+                for (const auto& part : content) {
+                    message.parts.push_back(text_part(part.at("text").get<std::string>()));
+                }
+            }
+        }
+        input.messages.push_back(std::move(message));
+    }
+    return input;
+}
+
+// tests/fixtures/frontend/qwen4_goldens.json holds token IDs from the checkpoint's
+// Qwen4ChatEncoder (encoding_qwen4.py) over its tiktoken vocabulary, every segment tokenized
+// separately. The frontend must reproduce them exactly from the artifact's frontend resources
+// (tokenizer-compat tokenizer files, chat_template.jinja, and the checkpoint configs), which
+// NINFER_QWEN4_FRONTEND_DIR names. Media cases need the Vision processor and are not checked.
+int test_qwen4_frontend_goldens() {
+    const char* dir = std::getenv("NINFER_QWEN4_FRONTEND_DIR");
+    if (dir == nullptr || dir[0] == '\0') {
+        std::cout << "SKIP test_qwen4_frontend_goldens: NINFER_QWEN4_FRONTEND_DIR is unset\n";
+        return 0;
+    }
+    const auto read = [&](const char* name) {
+        return read_file((std::string(dir) + "/" + name).c_str());
+    };
+    const Frontend frontend = FrontendFactory::create_component(FrontendResources{
+        .tokenizer_json                 = read("tokenizer.json"),
+        .tokenizer_config_json          = read("tokenizer_config.json"),
+        .chat_template_jinja            = read("chat_template.jinja"),
+        .generation_config_json         = read("generation_config.json"),
+        .preprocessor_config_json       = read("preprocessor_config.json"),
+        .video_preprocessor_config_json = read("video_preprocessor_config.json")});
+    const auto goldens      = nlohmann::ordered_json::parse(
+        read_file(NINFER_SOURCE_DIR "/tests/fixtures/frontend/qwen4_goldens.json"));
+
+    int failures = 0;
+    int checked  = 0;
+    for (const auto& golden : goldens) {
+        if (golden.contains("expanded_ids")) { continue; }
+        const std::string name          = golden.at("name").get<std::string>();
+        const ninfer::PromptInput input = qwen4_golden_input(golden);
+        const auto prompt               = frontend.prepare(input);
+        const auto& data                = FrontendFactory::inspect(prompt);
+        const auto expected             = golden.at("ids").get<std::vector<ninfer::TokenId>>();
+        ++checked;
+        if (data.token_ids != expected) {
+            const auto [actual_at, expected_at] = std::mismatch(
+                data.token_ids.begin(), data.token_ids.end(), expected.begin(), expected.end());
+            std::cerr << "Qwen4 golden " << name << " differs at ID "
+                      << (expected_at - expected.begin()) << " (expected size " << expected.size()
+                      << ", got " << data.token_ids.size() << ")\n";
+            ++failures;
+        }
+        failures += check(data.starts_in_reasoning == input.options.enable_thinking,
+                          "Qwen4 prompt selected the wrong reasoning phase");
+        failures += check(frontend.count_tokens(input) == expected.size(),
+                          "Qwen4 count_tokens diverged from the golden");
+    }
+    failures += check(checked == 23, "Qwen4 goldens did not cover every text-only case");
+
+    // An empty tool result keeps the encoder's separate header and closing newlines (198 each)
+    // instead of merging them into the `\n\n` token.
+    ninfer::PromptInput empty_tool = qwen4_golden_input(goldens.at(0));
+    ninfer::ChatMessage tool_result;
+    tool_result.role = ninfer::ChatRole::Tool;
+    empty_tool.messages.push_back(tool_result);
+    const auto empty_prompt = frontend.prepare(empty_tool);
+    const auto& empty_ids   = FrontendFactory::inspect(empty_prompt).token_ids;
+    const std::array<ninfer::TokenId, 3> empty_close{198, 198, 248046};
+    failures += check(std::search(empty_ids.begin(), empty_ids.end(), empty_close.begin(),
+                                  empty_close.end()) != empty_ids.end(),
+                      "Qwen4 empty tool result merged its framing newlines");
+
+    // Output: the model emits reasoning, `</think>` (a special token in this tokenizer), the
+    // answer, and `<|im_end|>`; the session splits the channels at the close.
+    ninfer::PromptInput question;
+    ninfer::ChatMessage user;
+    user.role = ninfer::ChatRole::User;
+    user.parts.push_back(
+        ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "q", .media = {}});
+    question.messages.push_back(user);
+    const auto prompt = frontend.prepare(question);
+    const fi::Tokenizer tokenizer({.tokenizer_json         = read("tokenizer.json"),
+                                   .tokenizer_config_json  = read("tokenizer_config.json"),
+                                   .generation_config_json = read("generation_config.json")});
+    std::vector<ninfer::TokenId> generated;
+    for (const int id : tokenizer.encode("Some reasoning.</think>The answer.<|im_end|>")) {
+        generated.push_back(static_cast<ninfer::TokenId>(id));
+    }
+    // A preview round ends at the reasoning close, so the answer arrives in later rounds.
+    auto session = frontend.make_output_session(prompt, ninfer::StopPolicy{});
+    std::string reasoning;
+    std::string answer;
+    ninfer::FinishReason finish = ninfer::FinishReason::None;
+    for (std::size_t offset = 0;
+         offset < generated.size() && finish == ninfer::FinishReason::None;) {
+        const auto pending  = std::span<const ninfer::TokenId>(generated).subspan(offset);
+        const auto decision = session.preview(pending, static_cast<std::uint32_t>(pending.size()),
+                                              ninfer::FinishReason::OutputLimit);
+        const PublishedOutput output = session.commit_preview();
+        reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+        answer += channel_text(output, ninfer::OutputChannel::Content);
+        finish = decision.finish_reason;
+        offset += decision.accepted_tokens;
+        if (decision.accepted_tokens == 0) { break; }
+    }
+    failures += check(finish == ninfer::FinishReason::StopToken && reasoning == "Some reasoning." &&
+                          answer == "The answer.",
+                      "Qwen4 output did not split reasoning from the answer at </think>");
+
+    // Generation recovery splices onto the Qwen4 prologue.
+    const auto recovery = ninfer::targets::qwen3_6::GenerationRecoveryContext::analyze(question);
+    failures += check(recovery != nullptr, "Qwen4 text prompt has no recovery context");
+    if (recovery != nullptr) {
+        const auto& data = FrontendFactory::inspect(prompt);
+        failures +=
+            check(frontend.recovery_prompt_token_bound(prompt, *recovery) > data.token_ids.size(),
+                  "Qwen4 recovery bound did not grow the prompt");
+        const auto spliced = frontend.splice_recovery_prompt(
+            data.token_ids, recovery->input(), recovery->recovery_insert({}, 1), recovery, true);
+        failures += check(spliced.has_value() &&
+                              std::equal(data.token_ids.begin(), data.token_ids.end(),
+                                         FrontendFactory::inspect(*spliced).token_ids.begin()),
+                          "Qwen4 recovery did not splice onto the prepared prompt");
+    }
+    return failures;
+}
+
 int test_flash_next_chat_template() {
     const fi::CompiledChatTemplate flash_next =
         fi::CompiledChatTemplate::resolve(flash_next_template_source());
@@ -3521,18 +3810,18 @@ int test_recovery_prompt_splice(const Frontend& frontend) {
         thinking_toggle_template()
             .render_fragment({chat_message(ninfer::ChatRole::System, "x")}, closed)
             .text;
-    const std::string tail_text = std::string(ninfer::targets::qwen3_6::kRecoveryTurnClose) +
-                                  fragment +
-                                  std::string(ninfer::targets::qwen3_6::kRecoveryThinkingPrologue);
-    auto encode                 = [&](std::string_view text) {
+    const fi::GenerationFraming framing = thinking_toggle_template().generation_framing();
+    const std::string tail_text =
+        std::string(framing.thinking_close) + fragment + std::string(framing.thinking_prologue);
+    auto encode = [&](std::string_view text) {
         std::vector<ninfer::TokenId> ids;
         for (const int id : tokenizer.encode(text)) {
             ids.push_back(static_cast<ninfer::TokenId>(id));
         }
         return ids;
     };
-    const auto prologue_ids           = encode(ninfer::targets::qwen3_6::kRecoveryThinkingPrologue);
-    const auto close_ids              = encode(ninfer::targets::qwen3_6::kRecoveryTurnClose);
+    const auto prologue_ids           = encode(framing.thinking_prologue);
+    const auto close_ids              = encode(framing.thinking_close);
     const auto fragment_ids           = encode(fragment);
     std::vector<ninfer::TokenId> tail = close_ids;
     tail.insert(tail.end(), fragment_ids.begin(), fragment_ids.end());
@@ -3594,8 +3883,7 @@ int test_recovery_prompt_splice(const Frontend& frontend) {
         auto expected            = prefix;
         expected.insert(expected.end(), close_ids.begin(), close_ids.end());
         expected.insert(expected.end(), fragment_ids.begin(), fragment_ids.end());
-        const auto content_prologue =
-            encode(ninfer::targets::qwen3_6::kRecoveryNonThinkingPrologue);
+        const auto content_prologue = encode(framing.content_prologue);
         expected.insert(expected.end(), content_prologue.begin(), content_prologue.end());
         failures += check(content_data.token_ids == expected && !content_data.starts_in_reasoning,
                           "non-thinking recovery changed history or its native prologue");
@@ -3604,7 +3892,7 @@ int test_recovery_prompt_splice(const Frontend& frontend) {
         failures += check(content_again.has_value(), "second non-thinking splice failed");
         if (content_again) {
             const auto& again_data   = FrontendFactory::inspect(*content_again);
-            const auto content_close = encode(ninfer::targets::qwen3_6::kRecoveryContentTurnClose);
+            const auto content_close = encode(framing.content_close);
             expected.insert(expected.end(), content_close.begin(), content_close.end());
             expected.insert(expected.end(), fragment_ids.begin(), fragment_ids.end());
             expected.insert(expected.end(), content_prologue.begin(), content_prologue.end());
@@ -3658,7 +3946,8 @@ int test_official_recovery_splice() {
     const auto recovery       = ninfer::targets::qwen3_6::GenerationRecoveryContext::analyze(input);
     const auto prepared       = frontend.prepare(recovery->input());
     const auto& prepared_data = FrontendFactory::inspect(prepared);
-    const auto prologue_ids = tokenizer.encode(ninfer::targets::qwen3_6::kRecoveryThinkingPrologue);
+    const auto prologue_ids =
+        tokenizer.encode(reasoning_effort_template().generation_framing().thinking_prologue);
     int failures = check(recovery && !prologue_ids.empty() &&
                              prepared_data.token_ids.size() >= prologue_ids.size() &&
                              std::equal(prologue_ids.begin(), prologue_ids.end(),
@@ -3790,6 +4079,8 @@ int main() {
     failures += test_official_resource_guards();
     failures += test_flash_next_chat_template();
     failures += test_flash_next_frontend_resources();
+    failures += test_qwen4_chat_template();
+    failures += test_qwen4_frontend_goldens();
     failures += test_recovery_fragment(thinking_toggle_template(), false);
     failures += test_recovery_fragment(reasoning_effort_template(), true);
     failures += test_recovery_prompt_splice(frontend);

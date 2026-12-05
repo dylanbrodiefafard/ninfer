@@ -61,14 +61,6 @@ private:
     bool exact_reasoning_ = false;
 };
 
-// Exact native generation prologues and their corresponding turn closures.
-// The thinking close does not repeat its prologue.
-inline constexpr std::string_view kRecoveryThinkingPrologue = "<|im_start|>assistant\n<think>\n";
-inline constexpr std::string_view kRecoveryNonThinkingPrologue =
-    "<|im_start|>assistant\n<think>\n\n</think>\n\n";
-inline constexpr std::string_view kRecoveryContentTurnClose = "<|im_end|>\n";
-inline constexpr std::string_view kRecoveryTurnClose        = "\n</think>\n\n<|im_end|>\n";
-
 inline constexpr std::string_view kRecoveryPrologueExhausted =
     "open generation is not the thinking prologue";
 inline constexpr std::string_view kRecoveryBudgetExhausted =

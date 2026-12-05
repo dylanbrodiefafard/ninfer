@@ -38,14 +38,18 @@ using Json   = nlohmann::json;
 using Clock  = std::chrono::steady_clock;
 namespace fi = frontend_internal;
 
-constexpr std::string_view kThinkClose      = "</think>";
-constexpr std::string_view kToolOpen        = "<tool_call>";
-constexpr std::string_view kToolClose       = "</tool_call>";
-constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
-constexpr double kRescaleFactor             = 1.0 / 255.0;
-constexpr double kVideoFps                  = 2.0;
-constexpr int kVideoMinFrames               = 4;
-constexpr int kVideoMaxFrames               = 768;
+constexpr std::string_view kThinkClose = "</think>";
+// Reasoning and tool framing that output sessions parse from decoded text. Qwen4's tokenizer
+// marks these added tokens special, so they decode as text regardless of that flag.
+constexpr std::array<std::string_view, 4> kVisibleFramingTokens = {"<think>", "</think>",
+                                                                   "<tool_call>", "</tool_call>"};
+constexpr std::string_view kToolOpen                            = "<tool_call>";
+constexpr std::string_view kToolClose                           = "</tool_call>";
+constexpr std::string_view kUtf8Replacement                     = "\xef\xbf\xbd";
+constexpr double kRescaleFactor                                 = 1.0 / 255.0;
+constexpr double kVideoFps                                      = 2.0;
+constexpr int kVideoMinFrames                                   = 4;
+constexpr int kVideoMaxFrames                                   = 768;
 
 constexpr std::array<std::pair<std::string_view, TokenId>, 4> kVisionSpecialTokens = {{
     {"<|vision_start|>", 248053},
@@ -873,7 +877,9 @@ public:
           tokenizer(std::make_shared<const fi::Tokenizer>(
               fi::TokenizerResources{.tokenizer_json         = resources.tokenizer_json,
                                      .tokenizer_config_json  = resources.tokenizer_config_json,
-                                     .generation_config_json = resources.generation_config_json})),
+                                     .generation_config_json = resources.generation_config_json},
+              fi::TokenizerOptions{.literal_spans = chat_template.literal_span_tokenization(),
+                                   .visible_added_tokens = kVisibleFramingTokens})),
           token_grammar(tokenizer), processor(processor_options(resources)),
           vision_enabled(vision_enabled_) {
         if (registered_checkpoint) { validate_registered_tokenizer(*tokenizer); }
@@ -1916,8 +1922,9 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
     if (maximum_attempts == 0) { return original; }
     std::array<std::vector<TokenId>, 2> prologues;
     std::array<std::size_t, 2> closes{};
-    const std::array prologue_text{kRecoveryThinkingPrologue, kRecoveryNonThinkingPrologue};
-    const std::array close_text{kRecoveryTurnClose, kRecoveryContentTurnClose};
+    const fi::GenerationFraming framing = impl_->chat_template.generation_framing();
+    const std::array prologue_text{framing.thinking_prologue, framing.content_prologue};
+    const std::array close_text{framing.thinking_close, framing.content_close};
     for (std::size_t phase = 0; phase != 2; ++phase) {
         std::string decoded;
         auto opener = encode_round_trip(*impl_->tokenizer, prologue_text[phase], decoded);
@@ -1973,12 +1980,13 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     std::shared_ptr<const GenerationRecoveryContext> recovery, bool enable_thinking) const {
     if (impl_ == nullptr || prefix.empty() || insert.empty()) { return std::nullopt; }
     try {
+        const fi::GenerationFraming framing = impl_->chat_template.generation_framing();
         std::string thinking_decoded;
         std::string content_decoded;
         const auto thinking_ids =
-            encode_round_trip(*impl_->tokenizer, kRecoveryThinkingPrologue, thinking_decoded);
+            encode_round_trip(*impl_->tokenizer, framing.thinking_prologue, thinking_decoded);
         const auto content_ids =
-            encode_round_trip(*impl_->tokenizer, kRecoveryNonThinkingPrologue, content_decoded);
+            encode_round_trip(*impl_->tokenizer, framing.content_prologue, content_decoded);
         if (!thinking_ids || !content_ids) { return std::nullopt; }
         const auto ends_with = [&](const auto& ids) {
             return prefix.size() >= ids.size() &&
@@ -1988,10 +1996,10 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
         if (!prior_thinking && !ends_with(*content_ids)) { return std::nullopt; }
         const auto& prior_ids = prior_thinking ? *thinking_ids : *content_ids;
         const auto prior_text =
-            prior_thinking ? kRecoveryThinkingPrologue : kRecoveryNonThinkingPrologue;
+            prior_thinking ? framing.thinking_prologue : framing.content_prologue;
         const auto& prior_decoded = prior_thinking ? thinking_decoded : content_decoded;
         const auto& prologue_ids  = enable_thinking ? *thinking_ids : *content_ids;
-        const auto close_text     = prior_thinking ? kRecoveryTurnClose : kRecoveryContentTurnClose;
+        const auto close_text     = prior_thinking ? framing.thinking_close : framing.content_close;
         std::string close_decoded;
         std::string fragment_decoded;
         const auto close_ids = encode_round_trip(*impl_->tokenizer, close_text, close_decoded);

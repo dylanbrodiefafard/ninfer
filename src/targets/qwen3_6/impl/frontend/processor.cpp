@@ -563,10 +563,10 @@ void append_turn_closure_frontiers(EncodedChat& encoded, const Tokenizer& tokeni
             continue;
         }
         if (offset == 0) { continue; }
-        // Each boundary ends the assistant header's newline, a Qwen tokenization
-        // boundary. Encode disjoint intervals, including NFC normalization, and
-        // check them against the full encoding instead of re-encoding history for
-        // every assistant turn.
+        // Each boundary ends the assistant header's newline or its `<think>` added token, a Qwen
+        // tokenization boundary. Encode disjoint intervals, including any normalization the
+        // tokenizer applies, and check them against the full encoding instead of re-encoding
+        // history for every assistant turn.
         const std::vector<int> interval = tokenizer.encode(
             std::string_view(rendered.text).substr(byte_begin, offset - byte_begin), {},
             literal_spans_between(rendered.literal_spans, byte_begin, offset));

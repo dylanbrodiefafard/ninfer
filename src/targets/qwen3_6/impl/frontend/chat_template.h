@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -58,8 +59,9 @@ struct ChatPart {
     }
 };
 
-// Rendered text plus the byte spans that came from the client (message text, tool calls, tool
-// definitions). Template markup outside those spans is structural and encodes with added tokens.
+// Rendered text plus the byte spans that encode as data (message text, tool calls, tool
+// definitions, and data text the Qwen4 encoder itself inserts). Template markup outside those spans
+// is structural and encodes with added tokens.
 struct RenderedFragment {
     std::string text;
     std::vector<ByteSpan> literal_spans;
@@ -99,9 +101,11 @@ struct RenderedChat {
     std::string text;
     std::vector<ByteSpan> literal_spans;
     std::optional<RewriteCheckpointByteSpec> rewrite_checkpoint;
-    // Byte offsets immediately after each `<|im_start|>assistant\n` when thinking is not
-    // preserved. Each one is a turn-closure frontier: history omits the empty think wrapper,
-    // so a later cold prefill has to stop there to match the checkpoint that turn captured.
+    // Byte offsets of each assistant turn's turn-closure frontier when thinking is not preserved:
+    // immediately after `<|im_start|>assistant\n` for the Qwen3.6 templates, whose history omits
+    // the empty think wrapper, and immediately after `<|im_start|>assistant\n<think>` for Qwen4,
+    // whose history keeps `<think></think>` when it drops reasoning. A later cold prefill has to
+    // stop there to match the checkpoint that turn captured.
     std::vector<std::size_t> turn_closure_offsets;
     std::optional<std::size_t> system_prompt_end;
 };
@@ -109,6 +113,19 @@ struct RenderedChat {
 enum class ChatTemplateSemantics : std::uint8_t {
     ThinkingToggle,
     ReasoningEffort,
+    // Qwen4-35B-A3B's checkpoint encoder (`Qwen4ChatEncoder` in encoding_qwen4.py): a reasoning
+    // effort system turn, tight think blocks, a native tool role, and per-segment tokenization.
+    Qwen4,
+};
+
+// A template's exact assistant generation prologues and the turn closures that complete each one
+// with an empty answer, used to splice recovery feedback after an abandoned generation.
+struct GenerationFraming {
+    std::string_view thinking_prologue;
+    std::string_view content_prologue;
+    // Closes a turn opened by `thinking_prologue` without repeating it.
+    std::string_view thinking_close;
+    std::string_view content_close;
 };
 
 class CompiledChatTemplate {
@@ -116,6 +133,9 @@ public:
     [[nodiscard]] static CompiledChatTemplate resolve(std::string_view source);
 
     [[nodiscard]] PromptCapabilities capabilities() const noexcept;
+    [[nodiscard]] GenerationFraming generation_framing() const noexcept;
+    // How the tokenizer must treat RenderedChat literal spans to reproduce the template's tokens.
+    [[nodiscard]] LiteralSpanTokenization literal_span_tokenization() const noexcept;
     [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
                                       const ChatRenderOptions& options = {}) const;
     // Per-message turns only: no tools preamble, no reasoning-instruction block,

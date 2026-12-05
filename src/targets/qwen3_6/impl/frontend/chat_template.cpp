@@ -1,6 +1,7 @@
 #include "targets/qwen3_6/impl/frontend/chat_template.h"
 
 #include "targets/qwen3_6/impl/frontend/digest.h"
+#include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
 
@@ -17,6 +18,7 @@ namespace ninfer::targets::qwen3_6::frontend_internal {
 namespace {
 
 using OrderedJson = nlohmann::ordered_json;
+namespace uni     = ninfer::text::unicode_internal;
 
 constexpr Sha256Digest kThinkingToggleTemplateDigest{
     0xe8, 0x4f, 0x32, 0xa2, 0x3f, 0xdd, 0xa2, 0x76, 0x89, 0xf8, 0x68, 0xaa, 0x4a, 0x1a, 0x56, 0x21,
@@ -38,6 +40,13 @@ constexpr Sha256Digest kReasoningEffortTemplateDigest{
 constexpr Sha256Digest kFlashNextReasoningEffortTemplateDigest{
     0xaf, 0x16, 0xf6, 0x54, 0x96, 0x8d, 0x47, 0xd0, 0x9a, 0x6c, 0x60, 0x4e, 0x00, 0x37, 0x0b, 0x12,
     0xdb, 0xc2, 0x1f, 0x76, 0x45, 0x6f, 0x59, 0xc9, 0xe9, 0x8b, 0x82, 0xe8, 0x4d, 0x9f, 0x63, 0x75,
+};
+
+// Qwen4-35B-A3B tokenizer-compat/chat_template.jinja. Rendering follows the checkpoint's
+// authoritative encoder (`Qwen4ChatEncoder` in encoding_qwen4.py), not the Jinja approximation.
+constexpr Sha256Digest kQwen4TemplateDigest{
+    0x33, 0xd8, 0xfe, 0x1c, 0xbc, 0x49, 0xb3, 0x32, 0x0a, 0xf4, 0xaf, 0xe5, 0x4b, 0x00, 0xb9, 0xcb,
+    0x14, 0xdb, 0xf2, 0x67, 0x45, 0xe2, 0x28, 0x4f, 0xa6, 0x01, 0xbb, 0xf4, 0x6e, 0xb9, 0x58, 0xe0,
 };
 
 constexpr std::string_view kLowReasoningInstructions =
@@ -75,6 +84,15 @@ public:
                 spans_.push_back(ByteSpan{.begin = base + span.begin, .end = base + span.end});
             }
         }
+    }
+
+    // Data text that starts its own literal span even when it abuts the previous one, so a
+    // segmented tokenizer begins a new BPE run at its first byte.
+    void segment(std::string_view text) {
+        if (text.empty()) { return; }
+        const std::size_t begin = text_.size();
+        text_ += text;
+        spans_.push_back(ByteSpan{.begin = begin, .end = text_.size()});
     }
 
     [[nodiscard]] std::size_t size() const noexcept { return text_.size(); }
@@ -757,6 +775,379 @@ void append_rendered_messages(RenderBuffer& rendered, const std::vector<ChatMess
     }
 }
 
+// ---- Qwen4 ---------------------------------------------------------------------------------
+//
+// The Qwen4 encoder emits control segments, whose special-token strings encode as added tokens,
+// and data segments, which encode as ordinary BPE text, and tokenizes every segment separately.
+// RenderBuffer::markup holds control text; RenderBuffer::segment holds each data segment, and the
+// frontend's tokenizer runs in LiteralSpanTokenization::Segmented mode, so BPE restarts at every
+// data segment boundary. Adjacent control segments need no boundary where the first ends in an
+// added token or the second begins with one, or where the Qwen pretokenizer splits their join
+// anyway (a newline before `#` or `<`). The one exception is the tool turn, whose closing `\n`
+// would merge with the header's `\n` around empty content; it is emitted as its own segment.
+
+constexpr std::string_view kQwen4XHighInstructions = "Reasoning effort is set to xhigh.";
+constexpr std::string_view kQwen4HighInstructions  = "Reasoning effort is set to high.";
+constexpr std::string_view kQwen4LowInstructions   = "Reasoning effort is set to low.";
+constexpr std::string_view kQwen4OffInstructions   = "Reasoning effort is set to off.";
+
+constexpr std::string_view kQwen4ToolsPreamble =
+    "# Tools\n\n"
+    "You may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n"
+    "<tools>\n";
+constexpr std::string_view kQwen4ToolsFormat =
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+// The format example is a data segment in the encoder; only `<tool_call>` and `</tool_call>`
+// around it are control tokens.
+constexpr std::string_view kQwen4ToolCallExample = "<function={function-name}>\n"
+                                                   "<parameter={parameter-name}>\n"
+                                                   "{parameter-value}\n"
+                                                   "</parameter>\n"
+                                                   "</function>\n";
+
+struct Qwen4Effort {
+    std::string_view instructions;
+    bool thinking_off = false;
+};
+
+// THINKING_MAPPING over the public controls: thinking enabled selects the requested effort,
+// "high" by default; thinking disabled selects "off" and conflicts with any requested effort.
+// The public Medium effort has no Qwen4 equivalent.
+Qwen4Effort resolve_qwen4_effort(const ChatRenderOptions& options) {
+    if (!options.enable_thinking) {
+        if (options.reasoning_effort) {
+            throw std::invalid_argument(
+                "reasoning effort cannot be combined with disabled thinking");
+        }
+        return {.instructions = kQwen4OffInstructions, .thinking_off = true};
+    }
+    if (!options.reasoning_effort) { return {.instructions = kQwen4HighInstructions}; }
+    switch (*options.reasoning_effort) {
+    case ReasoningEffort::Low:
+        return {.instructions = kQwen4LowInstructions};
+    case ReasoningEffort::XHigh:
+        return {.instructions = kQwen4XHighInstructions};
+    case ReasoningEffort::Medium:
+        throw std::invalid_argument("the Qwen4 chat template supports reasoning effort low, "
+                                    "xhigh, or the default high, not medium");
+    }
+    throw std::invalid_argument("invalid reasoning effort");
+}
+
+// Python str.isspace(): Unicode White_Space plus the separators U+001C..U+001F and U+0085, the
+// set the encoder's str.strip() removes.
+bool is_python_whitespace(std::int32_t codepoint) noexcept {
+    return uni::is_whitespace(codepoint) || (codepoint >= 0x1C && codepoint <= 0x1F) ||
+           codepoint == 0x85;
+}
+
+std::size_t python_lstrip_begin(std::string_view text) {
+    for (const uni::CodepointSpan& codepoint : uni::utf8_codepoints(text, "Qwen4 chat text")) {
+        if (!is_python_whitespace(codepoint.value)) { return codepoint.offset; }
+    }
+    return text.size();
+}
+
+std::size_t python_rstrip_end(std::string_view text) {
+    const std::vector<uni::CodepointSpan> codepoints =
+        uni::utf8_codepoints(text, "Qwen4 chat text");
+    for (auto it = codepoints.rbegin(); it != codepoints.rend(); ++it) {
+        if (!is_python_whitespace(it->value)) { return it->offset + it->length; }
+    }
+    return 0;
+}
+
+std::string_view python_strip(std::string_view text) {
+    const std::size_t begin = python_lstrip_begin(text);
+    return text.substr(begin, python_rstrip_end(text.substr(begin)));
+}
+
+// Appends message content as the encoder renders it: each nonempty text part is one data segment
+// and each media part is placeholder markup. Assistant content (trim_outer) strips leading
+// whitespace part by part until a part keeps text or a media part intervenes, and trailing
+// whitespace the same way from the end; interior whitespace is unchanged.
+void append_qwen4_content(RenderBuffer& out, const ChatMessage& message, bool trim_outer,
+                          int& image_count, int& video_count) {
+    const std::size_t count = message.parts.size();
+    std::vector<std::string_view> texts(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (message.parts[i].kind == ChatPartKind::Text) { texts[i] = message.parts[i].text; }
+    }
+    if (trim_outer) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (message.parts[i].kind != ChatPartKind::Text) { break; }
+            if (texts[i].empty()) { continue; }
+            texts[i].remove_prefix(python_lstrip_begin(texts[i]));
+            if (!texts[i].empty()) { break; }
+        }
+        for (std::size_t i = count; i-- > 0;) {
+            if (message.parts[i].kind != ChatPartKind::Text) { break; }
+            if (texts[i].empty()) { continue; }
+            texts[i] = texts[i].substr(0, python_rstrip_end(texts[i]));
+            if (!texts[i].empty()) { break; }
+        }
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        switch (message.parts[i].kind) {
+        case ChatPartKind::Text:
+            out.segment(texts[i]);
+            break;
+        case ChatPartKind::Image:
+            ++image_count;
+            out.markup("<|vision_start|><|image_pad|><|vision_end|>");
+            break;
+        case ChatPartKind::Video:
+            ++video_count;
+            out.markup("<|vision_start|><|video_pad|><|vision_end|>");
+            break;
+        }
+    }
+}
+
+OrderedJson parse_qwen4_json(std::string_view text, const char* what) {
+    try {
+        return OrderedJson::parse(text);
+    } catch (const OrderedJson::exception& error) {
+        throw std::invalid_argument(std::string(what) + " is not valid JSON: " + error.what());
+    }
+}
+
+// json.dumps(tool, ensure_ascii=False) of the encoder's normalized tool: a {"type": "function",
+// "function": ...} declaration is kept whole, any other object with "function" keeps only that
+// member, and a bare function schema is wrapped.
+std::string qwen4_tool_schema(std::string_view tool_json) {
+    OrderedJson tool = parse_qwen4_json(tool_json, "tool declaration");
+    if (!tool.is_object()) {
+        throw std::invalid_argument("tool declaration must be a JSON object");
+    }
+    const auto function = tool.find("function");
+    if (function == tool.end()) {
+        tool = OrderedJson{{"type", "function"}, {"function", std::move(tool)}};
+    } else if (const auto type = tool.find("type");
+               type == tool.end() || !type->is_string() ||
+               type->get_ref<const std::string&>() != "function") {
+        tool = OrderedJson{{"type", "function"}, {"function", *function}};
+    }
+    return tojson_text(tool);
+}
+
+// The encoder's single data segment between `<tool_call>\n` and `</tool_call>`. Arguments are a
+// JSON object, an array of objects whose members are concatenated in order (duplicate keys
+// included), or empty; string values render raw and other values as json.dumps text.
+std::string qwen4_tool_call_body(const ToolCall& call) {
+    std::string body        = "<function=" + call.name + ">\n";
+    const auto append_pairs = [&](const OrderedJson& object) {
+        for (auto it = object.begin(); it != object.end(); ++it) {
+            body += "<parameter=";
+            body += it.key();
+            body += ">\n";
+            body += parameter_text(it.value());
+            body += "\n</parameter>\n";
+        }
+    };
+    const std::string_view arguments = python_strip(call.arguments_json);
+    if (!arguments.empty()) {
+        const OrderedJson parsed = parse_qwen4_json(arguments, "tool call arguments");
+        if (parsed.is_object()) {
+            append_pairs(parsed);
+        } else if (parsed.is_array()) {
+            for (const OrderedJson& item : parsed) {
+                if (!item.is_object()) {
+                    throw std::invalid_argument(
+                        "tool call argument array elements must be JSON objects");
+                }
+                append_pairs(item);
+            }
+        } else {
+            throw std::invalid_argument(
+                "tool call arguments must be a JSON object or an array of objects");
+        }
+    }
+    body += "</function>\n";
+    return body;
+}
+
+// The encoder's tool-result alignment: each run of consecutive tool messages is stably sorted by
+// the position of the call its tool_call_id names among the latest preceding assistant's
+// tool_calls (the first call with that id); a run with any unmatched id keeps its order. Empty
+// ids are absent ids.
+std::vector<std::size_t> qwen4_message_order(const std::vector<ChatMessage>& messages) {
+    std::vector<std::size_t> order;
+    order.reserve(messages.size());
+    const std::vector<ToolCall>* calls = nullptr;
+    const auto call_position           = [&](const std::string& id) -> std::optional<std::size_t> {
+        if (calls == nullptr || id.empty()) { return std::nullopt; }
+        for (std::size_t position = 0; position < calls->size(); ++position) {
+            if ((*calls)[position].id == id) { return position; }
+        }
+        return std::nullopt;
+    };
+    for (std::size_t i = 0; i < messages.size();) {
+        if (messages[i].role != ChatRole::Tool) {
+            if (messages[i].role == ChatRole::Assistant) { calls = &messages[i].tool_calls; }
+            order.push_back(i++);
+            continue;
+        }
+        std::vector<std::pair<std::size_t, std::size_t>> run;
+        bool resolved = true;
+        for (; i < messages.size() && messages[i].role == ChatRole::Tool; ++i) {
+            const std::optional<std::size_t> position = call_position(messages[i].tool_call_id);
+            resolved                                  = resolved && position.has_value();
+            run.emplace_back(position.value_or(0), i);
+        }
+        if (resolved) {
+            std::stable_sort(run.begin(), run.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+        for (const auto& entry : run) { order.push_back(entry.second); }
+    }
+    return order;
+}
+
+struct Qwen4Checkpoints {
+    // RenderedChat outputs; null when the caller does not track them.
+    std::optional<RewriteCheckpointByteSpec>* rewrite_checkpoint = nullptr;
+    std::vector<std::size_t>* turn_closure_offsets               = nullptr;
+    std::optional<std::size_t>* system_prompt_end                = nullptr;
+};
+
+// Appends every message turn. Assistants at an index below `drop_reasoning_before` render an empty
+// think block. With checkpoints, each assistant's turn-closure offset is the byte after its
+// `<think>`: when its reasoning is later dropped, history keeps `<think></think>`, so the
+// generated and re-rendered turns agree through `<think>`.
+void append_qwen4_messages(RenderBuffer& out, const std::vector<ChatMessage>& messages,
+                           long drop_reasoning_before, const Qwen4Checkpoints& checkpoints) {
+    int image_count           = 0;
+    int video_count           = 0;
+    bool leading_instructions = true;
+    for (const std::size_t i : qwen4_message_order(messages)) {
+        const ChatMessage& message = messages[i];
+        switch (message.role) {
+        case ChatRole::System:
+        case ChatRole::Developer:
+            validate_instruction_message(message);
+            out.markup("<|im_start|>system\n");
+            append_qwen4_content(out, message, false, image_count, video_count);
+            out.markup("<|im_end|>\n");
+            if (leading_instructions && checkpoints.system_prompt_end != nullptr) {
+                *checkpoints.system_prompt_end = out.size();
+            }
+            continue;
+        case ChatRole::User:
+            out.markup("<|im_start|>user\n");
+            append_qwen4_content(out, message, false, image_count, video_count);
+            out.markup("<|im_end|>\n");
+            break;
+        case ChatRole::Tool:
+            out.markup("<|im_start|>tool\n");
+            append_qwen4_content(out, message, false, image_count, video_count);
+            out.segment("\n");
+            out.markup("<|im_end|>\n");
+            break;
+        case ChatRole::Assistant: {
+            out.markup("<|im_start|>assistant\n<think>");
+            if (checkpoints.turn_closure_offsets != nullptr) {
+                checkpoints.turn_closure_offsets->push_back(out.size());
+            }
+            if (checkpoints.rewrite_checkpoint != nullptr &&
+                !checkpoints.rewrite_checkpoint->has_value() &&
+                static_cast<long>(i) >= drop_reasoning_before) {
+                *checkpoints.rewrite_checkpoint = RewriteCheckpointByteSpec{
+                    .kind = RewriteCheckpointKind::TurnClosure, .offset = out.size()};
+            }
+            if (static_cast<long>(i) >= drop_reasoning_before) {
+                out.segment(python_strip(message.reasoning_content));
+            }
+            out.markup("</think>");
+            append_qwen4_content(out, message, true, image_count, video_count);
+            for (const ToolCall& call : message.tool_calls) {
+                out.markup("<tool_call>\n");
+                out.segment(qwen4_tool_call_body(call));
+                out.markup("</tool_call>");
+            }
+            out.markup("<|im_end|>\n");
+            break;
+        }
+        default:
+            throw std::invalid_argument("unsupported chat role value");
+        }
+        leading_instructions = false;
+    }
+}
+
+RenderedChat render_qwen4(const std::vector<ChatMessage>& messages,
+                          const ChatRenderOptions& options) {
+    if (options.add_vision_id) {
+        throw std::invalid_argument("the Qwen4 chat template does not number media items");
+    }
+    const Qwen4Effort effort = resolve_qwen4_effort(options);
+
+    RenderBuffer rendered;
+    rendered.markup("<|im_start|>system\n");
+    rendered.segment(effort.instructions);
+    if (!options.tool_jsons.empty()) {
+        rendered.markup("\n\n");
+        rendered.markup(kQwen4ToolsPreamble);
+        for (const std::string& tool : options.tool_jsons) {
+            rendered.segment(qwen4_tool_schema(tool));
+            rendered.markup("\n");
+        }
+        rendered.markup(kQwen4ToolsFormat);
+        rendered.markup("<tool_call>\n");
+        rendered.segment(kQwen4ToolCallExample);
+        rendered.markup("</tool_call>");
+    }
+    rendered.markup("<|im_end|>\n");
+
+    std::optional<std::size_t> system_prompt_end;
+    if (options.mark_system_prompt) { system_prompt_end = rendered.size(); }
+    // The encoder preserves thinking by default. Without it, reasoning is dropped from assistant
+    // turns before the last user message; with no user message, all reasoning is kept.
+    const bool preserve_thinking = options.preserve_thinking.value_or(true);
+    long last_user               = -1;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].role == ChatRole::User) { last_user = static_cast<long>(i); }
+    }
+    std::optional<RewriteCheckpointByteSpec> rewrite_checkpoint;
+    std::vector<std::size_t> turn_closure_offsets;
+    append_qwen4_messages(
+        rendered, messages, preserve_thinking ? -1 : last_user,
+        Qwen4Checkpoints{
+            .rewrite_checkpoint   = preserve_thinking ? nullptr : &rewrite_checkpoint,
+            .turn_closure_offsets = preserve_thinking ? nullptr : &turn_closure_offsets,
+            .system_prompt_end    = options.mark_system_prompt ? &system_prompt_end : nullptr});
+
+    if (options.add_generation_prompt) {
+        // No newline follows `<think>`: the model either reasons or closes the block at once.
+        // Thinking off prefills the empty block.
+        rendered.markup("<|im_start|>assistant\n<think>");
+        const std::size_t opener = rendered.size();
+        if (effort.thinking_off) { rendered.markup("</think>"); }
+        if (preserve_thinking) {
+            // A replayed response renders `<think>{reasoning}</think>{answer}`, or
+            // `<think></think>` when the client drops the reasoning, so it matches this prompt
+            // through its last token either way; the prompt frontier is the replay checkpoint.
+            rewrite_checkpoint = RewriteCheckpointByteSpec{
+                .kind = RewriteCheckpointKind::ResponseReplay, .offset = rendered.size()};
+        } else {
+            turn_closure_offsets.push_back(opener);
+            if (!rewrite_checkpoint) {
+                rewrite_checkpoint =
+                    RewriteCheckpointByteSpec{.kind   = RewriteCheckpointKind::TurnClosure,
+                                              .offset = opener,
+                                              .generation_opener = true};
+            }
+        }
+    }
+    RenderedFragment fragment = std::move(rendered).take();
+    return RenderedChat{.text                 = std::move(fragment.text),
+                        .literal_spans        = std::move(fragment.literal_spans),
+                        .rewrite_checkpoint   = rewrite_checkpoint,
+                        .turn_closure_offsets = std::move(turn_closure_offsets),
+                        .system_prompt_end    = system_prompt_end};
+}
+
 } // namespace
 
 bool ChatMessage::has_media() const noexcept {
@@ -802,6 +1193,9 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source) {
         digest == kFlashNextReasoningEffortTemplateDigest) {
         return CompiledChatTemplate(ChatTemplateSemantics::ReasoningEffort);
     }
+    if (digest == kQwen4TemplateDigest) {
+        return CompiledChatTemplate(ChatTemplateSemantics::Qwen4);
+    }
     throw std::invalid_argument("unsupported frontend/chat_template.jinja (sha256 " +
                                 sha256_hex(digest) + ")");
 }
@@ -815,12 +1209,37 @@ PromptCapabilities CompiledChatTemplate::capabilities() const noexcept {
         result.reasoning_effort.xhigh          = true;
         result.reasoning_effort.default_effort = ReasoningEffort::XHigh;
     }
+    if (semantics_ == ChatTemplateSemantics::Qwen4) {
+        // Qwen4's default effort, high, has no public ReasoningEffort value, so no default is
+        // advertised; a request without an effort renders high.
+        result.reasoning_effort.low   = true;
+        result.reasoning_effort.xhigh = true;
+    }
     return result;
+}
+
+GenerationFraming CompiledChatTemplate::generation_framing() const noexcept {
+    if (semantics_ == ChatTemplateSemantics::Qwen4) {
+        return GenerationFraming{.thinking_prologue = "<|im_start|>assistant\n<think>",
+                                 .content_prologue  = "<|im_start|>assistant\n<think></think>",
+                                 .thinking_close    = "</think><|im_end|>\n",
+                                 .content_close     = "<|im_end|>\n"};
+    }
+    return GenerationFraming{.thinking_prologue = "<|im_start|>assistant\n<think>\n",
+                             .content_prologue  = "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                             .thinking_close    = "\n</think>\n\n<|im_end|>\n",
+                             .content_close     = "<|im_end|>\n"};
+}
+
+LiteralSpanTokenization CompiledChatTemplate::literal_span_tokenization() const noexcept {
+    return semantics_ == ChatTemplateSemantics::Qwen4 ? LiteralSpanTokenization::Segmented
+                                                      : LiteralSpanTokenization::Contiguous;
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
                                           const ChatRenderOptions& options) const {
     if (messages.empty()) { throw std::invalid_argument("chat messages must not be empty"); }
+    if (semantics_ == ChatTemplateSemantics::Qwen4) { return render_qwen4(messages, options); }
 
     const bool effort_template = semantics_ == ChatTemplateSemantics::ReasoningEffort;
     const std::string_view reasoning_instructions =
@@ -917,11 +1336,15 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
 RenderedFragment CompiledChatTemplate::render_fragment(const std::vector<ChatMessage>& messages,
                                                        const ChatRenderOptions& options) const {
     if (messages.empty()) { return {}; }
+    RenderBuffer rendered;
+    if (semantics_ == ChatTemplateSemantics::Qwen4) {
+        append_qwen4_messages(rendered, messages, -1, {});
+        return std::move(rendered).take();
+    }
     const bool effort_template   = semantics_ == ChatTemplateSemantics::ReasoningEffort;
     const bool preserve_thinking = options.preserve_thinking.value_or(effort_template);
-    RenderBuffer rendered;
-    int image_count = 0;
-    int video_count = 0;
+    int image_count              = 0;
+    int video_count              = 0;
     // A fragment is appended after the closed conversation, so each assistant
     // sits past the last user query. last_query_index -1 is that suffix.
     append_rendered_messages(rendered, messages, 0, options, effort_template, preserve_thinking, -1,
