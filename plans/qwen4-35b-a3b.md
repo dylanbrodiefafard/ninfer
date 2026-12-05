@@ -103,11 +103,11 @@ kernels for the same shapes inform tile choices.
 | `hyper_connection` | hidden 2560, rank 320 | 2048, 256 | parameterize |
 | `ple` | 16 x 160, hidden 2560 | 16 x 128, hidden 2048 | parameterize; int8 rows and the n-gram RAM tier remain |
 | `moe_route` | 512 experts, top-10, 544 control rows | 256, top-8, 288 control rows | parameterize |
-| `moe_expert_record`, `moe_experts`, expert cache | H 2560, I 640; 2,764,800 B NVFP4 record | H 2048, I 512; 1,769,472 B NVFP4 record | parameterize; the slot/tail expert table stays (upstream's dense bank cannot address slots) |
+| `moe_expert_record`, `moe_experts`, expert cache | H 2560, I 640; 2,764,800 B NVFP4 record; NVFP4 shared record | H 2048, I 512; 1,769,472 B NVFP4 record; FP8 row-scaled shared expert | parameterize; the slot/tail expert table stays (upstream's dense bank cannot address slots); the FP8 shared expert runs inside `moe_experts` |
 | `qsa` (append, indexer, sparse GQA) | 24/2 heads, group 12, capacity 262,144 | 16/2, group 8, capacity 1,048,576 | parameterize; 8-row MMA groups; capacity lift |
 | `gdn_input_proj` (with convolution) | `[16384,2560]` | FP8 `[12288,2048]` | register the shape |
 | `gdn_gating_proj`, `gdn_replay` | 96 rows, Hv 48 | 64 rows, Hv 32 | parameterize; `gated_delta_net` is already generic |
-| `attn_input_proj` | NVFP4 `[13312,2560]` | NVFP4 `[9216,2048]` | register the shape |
+| `attn_input_proj` | NVFP4 `[13312,2560]` | FP8 `[9216,2048]` | register the shape on the FP8 parent route, which owns the q/k/gate/v split |
 | FP8 linear | Flash-Next shapes | `[2048,4096]`, `[248320,2048]` | register the shapes |
 | DFlash2 drafter Ops | hidden 2560, 32/8 heads, block attention | hidden 2048, 16/2 heads, causal | parameterize; add the causal mask variant with upstream `cb6b94f05` semantics |
 
@@ -456,14 +456,142 @@ the real Engine.
 - KL with A4 activations, which upstream's recipe allows for experts, is unmeasured. The product
   runs A16.
 
+### 9.3 S3 results (2026-12-05)
+
+Every Op in Section 4.1 has a registered Qwen4 geometry. Each geometry is one compile-time
+descriptor in the Op's header with exactly two registered values, Flash-Next and Qwen4 (for
+example `HyperConnectionGeometry`, `PleGeometry`, `QsaGeometry`, `GdnInputGeometry`,
+`SwaGeometry`, `MoeGeometry`). Kernels are instantiated per geometry through tag or enum template
+parameters, because nvcc rejects class-type template arguments on `__global__` templates. The
+public Op selects the instantiation from its validated operand shapes and rejects any other shape
+with `std::invalid_argument`. Workspace queries that depend on the geometry take it as an
+argument. Flash-Next call sites name the Flash-Next value directly; the S4 family runtime passes
+the leaf's value instead. Qwen4 tiles are Flash-Next tiles scaled to the new extents unless the
+table names an upstream source; none was tuned (S7b).
+
+Hardware and toolchain: RTX 5090, CUDA 13.1, `sm_120a`, Release, `-Werror`.
+
+**Per-Op outcomes.** "SASS identical" means the Flash-Next kernels compile to the same instruction
+streams as before (`cuobjdump -sass` against the base build).
+
+| Op | Qwen4 geometry | Outcome |
+|---|---|---|
+| `hyper_connection` (broadcast, read, inject) | hidden 2048, rank 256, flat 8192 | done; every route (SIMT decode, small-T Tensor Core 2–32, finish, prefill MMA from 160) re-derived for 2048/256 at the Flash-Next route thresholds, which are not re-measured; SASS identical. `inject_joined` (the helper join) stays Flash-Next-only. |
+| `stream_mean` | hidden 2048 | done; block of hidden/8 threads; SASS identical. |
+| `ple` (decode rows, inject, snapshot) | 16 x 128, 130-byte int8 rows, 8192 channels | done; geometry chosen by record width or residual width; SASS identical. |
+| `moe_route` | 256 experts, top-8, shared gate row 256 of 288 | done. |
+| `moe_expert_record`, `moe_experts`, `moe_activation_quantize` | H 2048, I 512, 1,769,472 B NVFP4 records, FP8 shared expert | done for A16 and A8, T=1–16384, both contribution storages; tiles scaled from Flash-Next (upstream's dense bank cannot address slots). The FP8 row-scaled shared expert (gate and up [512,2048], down [2048,512], three FP8 Linear-format Weights) runs inside `moe_experts` as the last job, with new FP8 row codecs; this keeps the FP32 slot-order contribution sum. A separate Linear path was rejected because it would round the shared expert's output to BF16 before the shared-scale-weighted add. |
+| expert cache (admit, commit, borrow/return, fill, window, stage, defer) | E 256, top-8 | done; tables, owner codes and bitsets from the geometry; every Qwen4 record in pool 0. |
+| `moe_experts_local_partial`, cache refill/mirror Ops, `moe_expert_residency_commit` | — | deferred: helper and F3 flex-refill Ops that Qwen4 (fixed slots, empty tail, no helper) never calls. |
+| `qsa` (append, index select, selected attention) | 16/2 heads, group 8, native capacity 1,048,576 | done; Op capacity bound raised to 1,048,576 and a 2^24-page bound added for the 32-bit row index; attention and merge templated on the head count, with the 8 group heads in rows 0–7 of the 16-row MMA tile; SASS identical. |
+| `gdn_input_proj` FP8 (projection, conv snapshot, conv record) | `[12288,2048]`, 8192 conv channels | done; A16Only with the Flash-Next B/W domains; Flash-Next schedules scaled. |
+| `gdn_gating_packed`, `gdn_replay` | 64 rows (Hv 32); 30 layers, 16/32 heads, 8192 channels | done; `gated_delta_net`, `causal_conv1d_silu_split` and `gated_rmsnorm` confirmed generic with Qwen4 cases; `bf16_projection` gains [64,2048] for the a/b gates. |
+| `attn_input_proj` FP8 | `[9216,2048]`, rows q 4096, k 512, gate 4096, v 512 | done; A16Only; FP8 [14336,5120] tiles reused at the new shape (upstream's FP8 [2048,*] tiles belong to a sliced-K/TMA family this fork lacks). |
+| FP8 Linear | `[2048,4096]`, `[248320,2048]` | done; mixer output on the Flash-Next routes; head on the vocabulary tiers with 16 K-warps whenever 1024 divides K. |
+| DFlash2 drafter Ops | hidden 2048, 16/2 heads, causal W=2048 | done; `swa` gains `SwaGeometry` with an explicit `SwaMask` (causal per upstream `cb6b94f05`, upstream split table, FP32 split partials); `grouped_dynamic_conv` and `dflash2_path_select` register D=2048; `normalized_rope_kv_append` 2 KV heads; `rope` 16/2 at theta 1e7; `linear_kv_projection` QKV table; seven NVFP4 drafter Linear shapes. |
+
+**Oracle.** Every Op test passes on the merged tree, both the unchanged Flash-Next cases and the
+new Qwen4 cases, against each Op's independent FP64 or exact oracle and its existing criterion.
+The Qwen4 cases cover each route the dispatcher can select: decode, verification widths and
+prefill sizes. The Op tests print error magnitudes only on failure, so the record is pass at the
+criterion. The exceptions are swa, whose worst gross-error ratio is 0.99 of its limit (B=12, T=4,
+9-token context; long contexts 0.23–0.36), and the normalized_rope_kv_append pair error of 0.0076
+against 0.008.
+
+**Sanitizers.** compute-sanitizer memcheck reports 0 errors and racecheck 0 hazards on every
+changed kernel with shared-memory staging, asynchronous copies or warp-level synchronization: the
+Op tests' `--sanitizer` sets, which include the Qwen4 cases, or the full test where it has none.
+
+**Flash-Next identity.** A digest harness ran Flash-Next-geometry Ops on fixed pseudo-random inputs
+and hashed every output (108 outputs): hyper_connection read, final read and inject, plus
+stream_mean, at T=1, 2, 3, 8, 9, 12, 32, 33, 159, 160 and 300; moe_route; attn_input_proj NVFP4
+[13312,2560]; gdn_input_proj FP8 [16384,2560]; FP8 Linear [2560,6144] and [248320,2560] at T=1 to
+64. Built against the base commit (`8a84d01bd`) and the merged S3 tree, all 108 digests are
+byte-identical, and the base itself reproduces across runs. The changed kernels' Flash-Next SASS
+was also compared per group (hyper-connection, stream_mean, PLE and QSA: identical instruction
+streams). On the merged tree all 83 kernel-labelled Op tests pass (`ctest -L kernel`, every
+Flash-Next and 27B case unchanged), the whole tree builds with `-Werror`, and
+`run-clang-tidy --changed 8a84d01bd` reports 0 diagnostics over 214 translation units.
+
+**Speed sanity against the bound.** Cold L2, median µs. The bound is the `tools.kdev bound` floor
+for Linear-shaped work and the compulsory-bytes DRAM roof (1674.5 GB/s) otherwise. `kdev bound`
+has no MMA calibration for FP8 A16, so FP8 hyper-connection points use the DRAM roof. Timing A/Bs
+were deferred because of host noise. This table is S7b's starting point.
+
+| Op (Qwen4) | Point | Time µs | Bound µs | Share of bound |
+|---|---|---:|---:|---:|
+| hyper_connection read (with write) | T=1 / 8 / 32 / 4096 | 6.40 / 8.32 / 14.3 / 588 | DRAM roof | 40% / 32% / 21% / 9% (T≥32 Tensor-Core bound by the hi/lo split, as on Flash-Next) |
+| stream_mean | T=4096 | 59.4 | DRAM roof | 84% |
+| PLE inject (B=1) | W=1 / 8 / 32 / 4096 | 8.2 / 10.2 / 12.3 / 320 | 0.29 / 0.60 / 1.65 / 181 | launch-bound / launch-bound / launch-bound / 57% |
+| gdn_input_proj FP8 [12288,2048] | T=1 / 8 / 32 / 4096 | 20.5 / 26.6 / 28.7 / 1026 | 15.1 / 15.2 / 15.6 / 812 | 74% / 57% / 54% / 79% |
+| gdn_gating_packed H=32 | T=1 | 2.0 | — | launch-bound |
+| gdn_replay_fold, 30 layers | T=8, B=4 | 360 | DRAM roof | 1.40 TB/s, 84% |
+| qsa_index_select, C=1,048,576 | W=1 / 8 / 32 / 4096 (B=1) | 150 / 246 / 516 / 65,339 | DRAM roof | 54% / 33% / 16% / see finding 1 |
+| qsa_index_select, C=1,048,576 | B=8, W=1 | 749 | DRAM roof | 86% |
+| qsa_selected_attention, NVFP4 | W=1 / 8 / 32 / 4096 at C=1M | 18.4 / 22.5 / 49.2 / 2655 | DRAM roof | 4% / 26% / 47% / compute-bound |
+| swa causal 16/2, L=2048 | T=1 / 8 / 16 | 14.3 / 14.3 / 14.3 | about 1 | latency-bound (split + reduce) |
+| NVFP4 drafter gate_up [12288,2048] | T=1 / 8 / 32 | 14.3 / 16.4 / 22.5 | 8.5 / 8.6 / 9.0 | 59% / 52% / 40% |
+| NVFP4 drafter down [2048,6144] | T=1 / 8 / 32 | 12.3 / 14.0 / 20.5 | 4.2 / 4.3 / 4.5 | 34% / 31% / 22% |
+| NVFP4 drafter feature [2048,10240] | T=1 / 8 / 32 / 2048 | 16.4 / 18.5 / 30.7 / 590 | 7.1 / 7.2 / 7.5 / 51.3 | 43% / 39% / 24% / 8.7% (finding 3) |
+| NVFP4 drafter qkv, o, conv, selector | T=1..32 | 6–10 | 0.2–1.9 | launch-bound |
+| attn_input_proj FP8 [9216,2048] | T=1 / 8 / 4096 | 16.4 / 18.4 / 788 | 11.3 / 11.4 / 609 | 69% / 62% / 77% |
+| FP8 Linear [2048,4096] | T=1 / 8 / 32 / 4096 | 10.2 / 16.4 / 16.4 / 373 | 5.02 / 5.07 / 5.25 / 271 | 49% / 31% / 32% / 73% |
+| FP8 Linear head [248320,2048] | T=1 / 8 / 32 / 48 / 512 | 334 / 340 / 381 / 491 / 2487 | 304 / 306 / 314 / 318 / 2052 | 91% / 90% / 82% / 65% / 83% |
+| moe_experts A16 (uniform routing) | T=1 / 8 / 32 / 4096 | 30.7 / 92.2 / 227 / 1417 | DRAM roof | 34% / 67% / 80% / compute-bound, 164 TFLOP/s |
+| moe_experts A8 | T=1 / 8 / 32 / 4096 | 51.2 / 109 / 231 / 1358 | DRAM roof | 20% / 57% / 79% / compute-bound, 171 TFLOP/s |
+
+**GPU time.** About 73 minutes of locked 5090 time over 27 steps, all of them correctness or
+sanity runs with no timing A/B. Two steps account for most of it. The merged-tree Op suite took
+23 minutes. One attention racecheck over the whole test hit its 25-minute limit in the unchanged
+27B kernels, and was re-run on the FP8 kernels alone in 54 s (0 hazards). The per-group oracle,
+sanitizer and bench steps took 1 to 10 minutes each.
+
+**Findings for S4–S8.**
+
+1. QSA prefill selection at 1M is slow: 65 ms per QSA layer per 4,096-token sub-chunk, about
+   0.65 s per sub-chunk over the ten QSA layers, against 7.9 ms per layer for Flash-Next at
+   262,144. The 32 MiB score cap (`kQsaScoreBytes`) leaves 32 queries per chunk at 262,144
+   blocks: 128 serial chunks of a 32-CTA select on 170 SMs. The workspace stays bounded at
+   40 MiB, which settles Section 10 risk 2 on memory. S6/S8 decides between a larger score cap
+   (128 MiB gives 128 queries per chunk) and a select parallel across chunks; S3 leaves it unchanged.
+2. Decode selection reads the FP32 block keys: 149 µs per QSA layer at C1 and 1M, and 749 µs at
+   8 lanes (86% of the roof), about 1 GB per step at 8 × 1M (Section 10 risk 3).
+3. The DFlash2 feature projection [2048,10240] and the context K/V projection have no prefill
+   tiles: 590 µs against a 51 µs bound at T=2048. Flash-Next's drafter has the same gap; the 27B
+   drafter's `nvfp4_dflash_feature_a16_tile` / `kv_a16_tile` routes are the model (S7b).
+4. Values the S4 family runtime takes from the leaf geometry rather than Flash-Next literals:
+   - the HC, PLE, QSA, GDN-input and SWA geometry values and their workspace arguments;
+   - the GDN replay specification (30 layers, 16 key heads, 32 value heads, 8192 channels);
+   - the drafter's query 4096, KV 1024, intermediate 7680, RoPE theta (1e4 against 1e7 for
+     Qwen4) and 32/8 head views in `dflash.cpp`.
+   `hyper_connection_inject_joined` stays Flash-Next-only (the helper join).
+5. Inputs for the S5 converter and binder:
+   - `A_log` and `dt_bias` are BF16 [32] in the checkpoint and are widened exactly to FP32;
+   - PLE rows are 130-byte int8 records, `[130,16,T]` to the decode Op;
+   - the PLE convolution state is BF16 [9,8192], 147,456 bytes per lane;
+   - the shared expert is three FP8 row-scaled Weights.
+6. Semantics: the Qwen4 PLE, GDN, QSA and drafter mathematics equal Flash-Next's except for
+   geometry, RoPE theta of the drafter and the drafter's causal mask. The sources are the HF
+   `modeling_qwen4_moe` (transformers in the study venv), the checkpoint configs and tensor
+   shapes, and the S1 harness.
+7. Points below 30% of their bound that are not launch-bound: `moe_experts` A8 at T=1 (20%,
+   against 34% for A16) and the hyper-connection read from T=32 (Tensor-Core bound through the
+   hi/lo operand split, as on Flash-Next). The FP8 shared-expert codec holds more registers than
+   the NVFP4 codec; S7b checks register use and spills in the Qwen4 C64 and Down C16 expert
+   kernels. Every route threshold in these Ops was measured on Flash-Next, not re-measured on
+   Qwen4.
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
    helper-on suite bound this.
-2. Workspace is unmeasured. The QSA indexer at 600K–1M (150K–262K blocks against a 4,096-token
-   prefill sub-chunk) must tile its scores, or the zero-tail budget fails.
-3. QSA at 600K–1M needs the capacity lift, and decode reads each lane's FP32 sealed block keys,
-   about 0.8 GB per step at 600K.
+2. Workspace is unmeasured beyond S3's Op queries. The QSA indexer tiles its scores, so its
+   workspace stays at 40 MiB at 1M and a 4,096-token sub-chunk, but the 32 MiB score cap leaves 32
+   queries per chunk at 1M and selection then costs 65 ms per QSA layer per sub-chunk
+   (Section 9.3). S6/S8 chooses between a larger `kQsaScoreBytes` and a select parallel across
+   chunks.
+3. S3 lifted the QSA Op capacity to 1,048,576. Decode reads each lane's FP32 sealed block keys:
+   149 µs per QSA layer at C1 and 1M, 749 µs at 8 lanes (Section 9.3).
 4. Qwen4 DFlash2 acceptance on this fork's workloads is unmeasured, and causal draft attention is
    a new mask variant.
 5. S2 measured quantization on teacher-forced panels and on passkey retrieval up to 32K tokens.
