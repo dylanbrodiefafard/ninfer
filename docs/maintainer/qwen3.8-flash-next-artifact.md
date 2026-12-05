@@ -436,9 +436,9 @@ python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, s
 ```
 
 The checkpoint is data only: config JSON and safetensors are read, never its Python code. The
-converter validates all 81 source tensor descriptors, fuses the matrices, encodes NVFP4 on the
-CPU, copies every base object payload unchanged, and writes `<out>.conversion.json`. Output must
-not exist; a failed run can leave an incomplete file, which must be removed explicitly before
+converter (its append transport is the shared `tools/convert/common/dflash2.py`) validates all 81
+source tensor descriptors, fuses the matrices, encodes NVFP4 on the CPU, copies every base object
+payload unchanged, and writes `<out>.conversion.json`. Output must not exist; a failed run can leave an incomplete file, which must be removed explicitly before
 retrying. `tests/targets/qwen3_8_flash_next/test_dflash_conversion.py` checks append transport,
 fused row order, direct kernel/codebook bytes and incompatible-input rejection.
 

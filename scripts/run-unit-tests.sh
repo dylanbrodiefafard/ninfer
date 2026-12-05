@@ -43,6 +43,7 @@ WEIGHT_VARS=(
   NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS
   NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE
   NINFER_QWEN4_35B_A3B_WEIGHTS
+  NINFER_QWEN4_35B_A3B_NGRAM_TABLE
 )
 
 while [[ $# -gt 0 ]]; do
@@ -108,6 +109,10 @@ weight_filenames() {
     NINFER_QWEN4_35B_A3B_WEIGHTS)
       printf '%s\n' qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer qwen4-35b-a3b-nvfp4-fp8.ninfer
       ;;
+    NINFER_QWEN4_35B_A3B_NGRAM_TABLE)
+      # Set explicitly (environment or models/weights.env): the file shares Flash-Next's table
+      # filename, so it is never discovered by name.
+      ;;
   esac
 }
 
@@ -121,8 +126,10 @@ weight_tests() {
         "ninfer_artifact_direct_stream_real_test (weights only)"
       ;;
     NINFER_QWEN4_35B_A3B_WEIGHTS)
-      echo "ninfer_qwen4_35b_a3b_bind_real_test; ninfer_qwen4_35b_a3b_engine_real_test and its" \
-        "DFlash2 modes (also need NINFER_QWEN4_35B_A3B_NGRAM_TABLE)"
+      echo "ninfer_qwen4_35b_a3b_bind_real_test"
+      ;;
+    NINFER_QWEN4_35B_A3B_NGRAM_TABLE)
+      echo "the ninfer_qwen4_35b_a3b DFlash2 and verify-parity real tests (with the weights)"
       ;;
   esac
 }
@@ -156,7 +163,7 @@ load_weights_env_file() {
       val="${val#\"}"; val="${val%\"}"
       val="${val#\'}"; val="${val%\'}"
       case "$key" in
-        NINFER_*_WEIGHTS|NINFER_WEIGHTS_DIRS|NINFER_MODELS_DIR|NINFER_WEIGHTS_ENV)
+        NINFER_*_WEIGHTS|NINFER_*_NGRAM_TABLE|NINFER_WEIGHTS_DIRS|NINFER_MODELS_DIR|NINFER_WEIGHTS_ENV)
           if [[ -z "${!key:-}" ]]; then
             export "$key=$val"
           fi

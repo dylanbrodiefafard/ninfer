@@ -21,7 +21,8 @@ The artifact contains the Text model only: six frontend resources, the token emb
 decoder layers, the final hyper-connection, the output head, and the routed experts. Vision and
 MTP tensors are not stored. The 20.5B-parameter n-gram (PLE) table stays outside the artifact
 (Section 9); the artifact carries its hash constants (Section 5.2) so they can be checked against
-the table header. Every format is fixed by the weights profile.
+the table header. Every format is fixed by the weights profile. An optional complete DFlash2
+companion may be appended under `dflash/` (Section 11).
 
 ## 2. Fixed target facts
 
@@ -356,3 +357,58 @@ missing, extra or mismatched object.
 - The token domain: the leaf's `token_domain` (248077) is the shared Qwen3.6 frontend's registered
   domain; the frontend built from the artifact's tokenizer rejects any other, and the bind test
   checks the artifact tokenizer's domain directly.
+- Presence of `dflash/feature_projection` requires all 66 companion objects of Section 11, every
+  one device-resident in the same dense materialization (`ModelView::dflash`). Partial
+  companions, extra objects and mismatched descriptors are rejected, as is a companion matrix
+  whose stored weight divisor is not finite and positive.
+
+## 11. Optional DFlash2 companion
+
+The causal DFlash2 drafter is appended as in the
+[Flash-Next companion](qwen3.8-flash-next-artifact.md#10-optional-dflash2-companion): one `.ninfer`
+file with every base object payload unchanged and an appended `dflash/` namespace. Its identity
+remains `qwen4-35b-a3b/nvfp4-fp8`; the distinct filename is
+`qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer`. The complete artifact holds 858 objects: the 792 base
+objects and 66 companion tensors (32 NVFP4 matrices and 34 BF16 tensors).
+
+The drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) has five causal sliding-attention layers, hidden
+width 2048, intermediate width 6144, 16 query heads, two KV heads, head width 128, sliding window
+2048, RoPE theta `1e7` over the whole head (NeoX order), RMSNorm epsilon `1e-6`, block width
+eight and mask token 248077. Its features are the plain four-stream means after the target's MoE
+inject at zero-based layers `[19,23,27,31,35]`, concatenated in that order. The target embedding
+and output head are shared. The converter checks these facts, and the selector, convolution and
+output-scaling fields of `dflash_config`, against the checkpoint config.
+
+The objects, their order, the fused row order and the direct kernel and codebook layouts are the
+Flash-Next companion's at this geometry (Section 10 of that contract): matrix shapes are
+rows-first `[N,K]` in `NVFP4/blockscale-k16-m128x4-v1` with their stored positive weight divisor
+and no activation divisor; every other tensor is `BF16/contiguous-le-v1`.
+
+| Object under `dflash/` | Shape | Format |
+|---|---|---|
+| `feature_projection` | `[2048,10240]` | NVFP4 |
+| `context_norm`, `layers/i/input_norm`, `layers/i/post_attention_norm`, `final_norm` | `[2048]` | BF16 |
+| `layers/i/attention/query_key_value` | `[2560,2048]` (q `[0,2048)`, k `[2048,2304)`, v `[2304,2560)`) | NVFP4 |
+| `layers/i/attention/query_norm`, `key_norm` | `[128]` | BF16 |
+| `layers/i/attention/output` | `[2048,2048]` | NVFP4 |
+| `layers/i/attention_conv/base_kernel`, `mlp_conv/base_kernel` | `[2048,2,2]` (checkpoint `[2,2,2048]` bytes) | BF16 |
+| `layers/i/attention_conv/kernel_projection`, `mlp_conv/kernel_projection` | `[512,2048]` | NVFP4 |
+| `layers/i/mlp/gate_up` | `[12288,2048]` (gate, then up) | NVFP4 |
+| `layers/i/mlp/down` | `[2048,6144]` | NVFP4 |
+| `selector/hidden_projection` | `[256,2048]` | NVFP4 |
+| `selector/predecessor_codebook`, `successor_codebook` | `[256,248320]` (checkpoint `[248320,256]` bytes) | BF16 |
+
+From the trusted repository root, with a Python 3.11 interpreter that has PyTorch:
+
+```bash
+python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.dflash", run_name="__main__")' \
+  --base-artifact models/qwen4-35b-a3b-nvfp4-fp8.ninfer \
+  --dflash-model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-dflash2 \
+  --out models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer
+```
+
+The shared transport (`tools/convert/common/dflash2.py`) validates all 81 source tensor
+descriptors, fuses the matrices, encodes NVFP4 on the CPU, copies every base payload unchanged and
+writes `<out>.conversion.json`. The output must not exist; an interrupted run leaves a partial
+file to delete. `tests/targets/qwen4_35b_a3b/test_dflash_conversion.py` checks the Qwen4 shapes and
+config rejection; the Flash-Next conversion test covers the shared append transport.

@@ -12,8 +12,10 @@ target_include_directories(ninfer_public_api_test PRIVATE ${PROJECT_SOURCE_DIR}/
 add_test(NAME ninfer_public_api_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_public_api_test>)
 
+# NO_DEFAULT_TEST builds the executable without registering its argument-free run; the caller
+# registers its modes.
 function(ninfer_add_test name)
-  cmake_parse_arguments(arg "NEEDS_SOURCE_DIR" "" "SOURCES;LIBRARIES" ${ARGN})
+  cmake_parse_arguments(arg "NEEDS_SOURCE_DIR;NO_DEFAULT_TEST" "" "SOURCES;LIBRARIES" ${ARGN})
   add_executable(${name} ${arg_SOURCES})
   target_include_directories(${name} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -31,7 +33,9 @@ function(ninfer_add_test name)
       NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
       NINFER_PYTHON_EXECUTABLE="${Python3_EXECUTABLE}")
   endif()
-  add_test(NAME ${name} COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:${name}>)
+  if(NOT arg_NO_DEFAULT_TEST)
+    add_test(NAME ${name} COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:${name}>)
+  endif()
 endfunction()
 
 # Op tests carry the `kernel` label: they are the tests compute-sanitizer runs over.
@@ -176,9 +180,10 @@ target_include_directories(ninfer_qwen4_35b_a3b_bind_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 set_tests_properties(ninfer_qwen4_35b_a3b_bind_real_test PROPERTIES SKIP_RETURN_CODE 77)
 # The real-artifact Engine and Program suite again as the Qwen4-35B-A3B leaf (its helper, mirror
-# and F3 modes compile only for Flash-Next). The DFlash2 modes need the companion artifact
-# (docs/maintainer/qwen4-35b-a3b-artifact.md, Section 11).
-ninfer_add_test(ninfer_qwen4_35b_a3b_engine_real_test
+# and F3 modes compile only for Flash-Next). Only the DFlash2 and verification modes below are
+# registered: the default suite's B1/B4 teacher-forcing bounds are Flash-Next measurements. The
+# DFlash2 modes need the companion artifact (docs/maintainer/qwen4-35b-a3b-artifact.md, Section 11).
+ninfer_add_test(ninfer_qwen4_35b_a3b_engine_real_test NO_DEFAULT_TEST
   SOURCES targets/qwen3_8_flash_next/test_engine_real.cpp
   LIBRARIES ninfer_engine ninfer_qwen4_35b_a3b)
 ninfer_qwen4_leaf(ninfer_qwen4_35b_a3b_engine_real_test qwen4_35b_a3b MODEL PACKAGE)
@@ -187,8 +192,6 @@ target_include_directories(ninfer_qwen4_35b_a3b_engine_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
 target_compile_definitions(ninfer_qwen4_35b_a3b_engine_real_test PRIVATE
   NINFER_REAL_TEST_ENV="NINFER_QWEN4_35B_A3B")
-set_tests_properties(ninfer_qwen4_35b_a3b_engine_real_test PROPERTIES
-  SKIP_RETURN_CODE 77 TIMEOUT 1800)
 foreach(mode IN ITEMS verify-parity dflash-program dflash-engine dflash-retained dflash-ram-tiers
                      dflash-disk-tiers dflash-live-tiers)
   string(REPLACE "-" "_" test_mode "${mode}")
