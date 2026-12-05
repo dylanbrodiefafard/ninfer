@@ -15,7 +15,8 @@ namespace ninfer::ops::detail {
 namespace {
 
 // RTX 5090 cold-cache winners for the exact [248320,5120] vocabulary problem. The [248320,2560]
-// head takes them without its own measurement; every schedule's 64-column K tile divides both K.
+// and [248320,2048] heads take them without their own measurement; every schedule's 64-column K
+// tile divides each K.
 // The 128-token schedule is the large-T computation core. The 64- and 96-token schedules avoid
 // executing a mostly empty final token tile; dispatch emits at most one such tail launch.
 using Main128 = Fp8A16GemmSchedule<64, 128, 64, 64, 16, 2, 2>;
@@ -117,6 +118,9 @@ void launch_fp8_vocabulary_a16_gemm(const Tensor& x, const Weight& weight, Tenso
     case Fp8Problem::Vocabulary2560:
         launch_gemm<Fp8Vocabulary2560Geometry>(x, weight, out, stream);
         return;
+    case Fp8Problem::Vocabulary2048:
+        launch_gemm<Fp8Vocabulary2048Geometry>(x, weight, out, stream);
+        return;
     case Fp8Problem::AttnInput:
     case Fp8Problem::GdnInput:
     case Fp8Problem::MlpGateUp:
@@ -124,6 +128,7 @@ void launch_fp8_vocabulary_a16_gemm(const Tensor& x, const Weight& weight, Tenso
     case Fp8Problem::Residual17408:
     case Fp8Problem::FlashNextGdnInput:
     case Fp8Problem::FlashNextMixerOut:
+    case Fp8Problem::Qwen4MixerOut:
         break;
     }
     throw std::invalid_argument("fp8 vocabulary A16 GEMM: invalid exact problem");

@@ -33,7 +33,7 @@ namespace {
 constexpr std::size_t kFlushBytes = std::size_t{256} << 20;
 constexpr double kRtx5090DramGBs  = 1792.0;
 
-enum class Format : std::uint8_t { Bf16, Nvfp4, Nvfp4FlashNext, All };
+enum class Format : std::uint8_t { Bf16, Nvfp4, Nvfp4FlashNext, Fp8Qwen4, All };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
 
@@ -65,7 +65,7 @@ struct Result {
     std::fprintf(stderr,
                  "error: %s\n"
                  "usage: ninfer_attn_input_proj_bench "
-                 "[--format bf16|nvfp4|nvfp4-flash-next|all] "
+                 "[--format bf16|nvfp4|nvfp4-flash-next|fp8-qwen4|all] "
                  "[--nvfp4-policy a16|a4] [--tokens T,...] [--cache cold|warm|both] "
                  "[--panel-width N] [--warmup N] [--repeat N] [--profile] [--csv-out PATH]\n",
                  message);
@@ -116,10 +116,12 @@ Options parse_options(int argc, char** argv) {
                 options.format = Format::Nvfp4;
             else if (value == "nvfp4-flash-next")
                 options.format = Format::Nvfp4FlashNext;
+            else if (value == "fp8-qwen4")
+                options.format = Format::Fp8Qwen4;
             else if (value == "all")
                 options.format = Format::All;
             else
-                usage("--format expects bf16, nvfp4, nvfp4-flash-next, or all");
+                usage("--format expects bf16, nvfp4, nvfp4-flash-next, fp8-qwen4, or all");
         } else if (argument == "--nvfp4-policy") {
             const std::string_view value(next("--nvfp4-policy requires a value"));
             if (value == "a16")
@@ -365,6 +367,13 @@ int main(int argc, char** argv) {
             auto weight = bench::make_nvfp4_weight(13312, 2560);
             run_four_output(options, "nvfp4-flash-next", QType::NVFP4, options.nvfp4_policy, 2560,
                             6144, 512, 13312, weight, flush, stream, results);
+        }
+        // The Qwen4 FP8 parent admits only A16Only, at every width; --nvfp4-policy does not apply.
+        if (options.format == Format::Fp8Qwen4) {
+            auto weight = bench::make_fp8_weight(9216, 2048);
+            run_four_output(options, "fp8-qwen4", QType::FP8_E4M3FN_ROW_BF16S,
+                            ops::LinearPolicy::A16Only, 2048, 4096, 512, 9216, weight, flush,
+                            stream, results);
         }
         write_csv(options, results);
         CUDA_CHECK(cudaStreamDestroy(stream));

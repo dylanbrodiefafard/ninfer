@@ -11,19 +11,17 @@ namespace ninfer::ops::detail {
 
 void fp8_attn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                                   Tensor& k, Tensor& v, cudaStream_t stream) {
-    using Geometry        = Fp8AttnInputGeometry;
-    using Schedule        = typename Fp8LinearDecodeProductionSchedule<Geometry>::Type;
-    constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
-    const Fp8AttentionInputOutput output{
-        static_cast<__nv_bfloat16*>(q.data),
-        static_cast<__nv_bfloat16*>(k.data),
-        static_cast<__nv_bfloat16*>(gate.data),
-        static_cast<__nv_bfloat16*>(v.data),
-    };
-    fp8_gemv_kernel<Geometry, Schedule><<<kBlocks, Schedule::kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
-        static_cast<const __nv_bfloat16*>(weight.scales), output);
-    CUDA_CHECK(cudaGetLastError());
+    visit_fp8_attn_input_parent(weight.k, [&]<class Parent>() {
+        using Geometry        = typename Parent::Geometry;
+        using Output          = typename Parent::Output;
+        using Schedule        = typename Fp8LinearDecodeProductionSchedule<Geometry>::Type;
+        constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
+        fp8_gemv_kernel<Geometry, Schedule><<<kBlocks, Schedule::kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const __nv_bfloat16*>(weight.scales), Output::from(q, gate, k, v));
+        CUDA_CHECK(cudaGetLastError());
+    });
 }
 
 } // namespace ninfer::ops::detail

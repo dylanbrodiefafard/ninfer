@@ -21,9 +21,9 @@ void validate_fp8_policy(LinearPolicy policy) {
     throw std::invalid_argument("fp8 linear: unsupported policy");
 }
 
-// Generic FP8 Linear serves the vocabulary heads and the Flash-Next GDN/attention output, which
-// retain BF16 activation compute under every policy; the other Text projections run through their
-// fused Ops.
+// Generic FP8 Linear serves the vocabulary heads and the Flash-Next and Qwen4 GDN/attention
+// outputs, which retain BF16 activation compute under every policy; the other Text projections run
+// through their fused Ops.
 Fp8Problem require_linear_problem(std::int32_t output_rows, std::int32_t input_rows,
                                   std::int32_t tokens) {
     if (tokens <= 0 || !is_fp8_linear_problem(output_rows, input_rows)) {
@@ -33,7 +33,9 @@ Fp8Problem require_linear_problem(std::int32_t output_rows, std::int32_t input_r
     switch (problem) {
     case Fp8Problem::Vocabulary5120:
     case Fp8Problem::Vocabulary2560:
+    case Fp8Problem::Vocabulary2048:
     case Fp8Problem::FlashNextMixerOut:
+    case Fp8Problem::Qwen4MixerOut:
         return problem;
     case Fp8Problem::AttnInput:
     case Fp8Problem::GdnInput:
@@ -58,10 +60,11 @@ void launch_vocabulary(const Tensor& x, const Weight& weight, Tensor& out, cudaS
 
 } // namespace
 
-bool is_fp8_flash_next_vocabulary_problem(std::int32_t output_rows,
-                                          std::int32_t input_rows) noexcept {
-    return output_rows == Fp8Vocabulary2560Geometry::kOutputRows &&
-           input_rows == Fp8Vocabulary2560Geometry::kInputRows;
+bool is_fp8_proposal_head_problem(std::int32_t output_rows, std::int32_t input_rows) noexcept {
+    return (output_rows == Fp8Vocabulary2560Geometry::kOutputRows &&
+            input_rows == Fp8Vocabulary2560Geometry::kInputRows) ||
+           (output_rows == Fp8Vocabulary2048Geometry::kOutputRows &&
+            input_rows == Fp8Vocabulary2048Geometry::kInputRows);
 }
 
 std::size_t fp8_linear_workspace_capacity_bytes(std::int32_t output_rows, std::int32_t input_rows,
@@ -79,11 +82,25 @@ void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPoli
                   cudaStream_t stream) {
     validate_fp8_weight(weight, "fp8 linear");
     validate_fp8_policy(policy);
-    if (require_linear_problem(weight.n, weight.k, x.ne[1]) == Fp8Problem::FlashNextMixerOut) {
-        launch_fp8_flash_next_mixer_out(x, weight, out, stream);
+    switch (require_linear_problem(weight.n, weight.k, x.ne[1])) {
+    case Fp8Problem::FlashNextMixerOut:
+    case Fp8Problem::Qwen4MixerOut:
+        launch_fp8_mixer_out(x, weight, out, stream);
         return;
+    case Fp8Problem::Vocabulary5120:
+    case Fp8Problem::Vocabulary2560:
+    case Fp8Problem::Vocabulary2048:
+        launch_vocabulary(x, weight, out, stream);
+        return;
+    case Fp8Problem::AttnInput:
+    case Fp8Problem::GdnInput:
+    case Fp8Problem::MlpGateUp:
+    case Fp8Problem::Residual6144:
+    case Fp8Problem::Residual17408:
+    case Fp8Problem::FlashNextGdnInput:
+        break;
     }
-    launch_vocabulary(x, weight, out, stream);
+    throw std::logic_error("fp8 linear: an admitted problem has no route");
 }
 
 } // namespace ninfer::ops::detail

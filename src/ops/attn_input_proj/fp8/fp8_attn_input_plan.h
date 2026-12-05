@@ -15,7 +15,10 @@ namespace ninfer::ops::detail {
 inline constexpr int kFp8AttnInputLastSimtT     = 5;
 inline constexpr int kFp8AttnInputLastSmallMmaT = 33;
 
-[[nodiscard]] std::size_t fp8_attn_input_workspace_capacity_bytes(LinearPolicy policy,
+// input_rows selects the registered parent: [14336,5120] or [9216,2048]. Every A16 launch below
+// serves both parents, selected by weight.k; the A8 launch serves only [14336,5120].
+[[nodiscard]] std::size_t fp8_attn_input_workspace_capacity_bytes(std::int32_t input_rows,
+                                                                  LinearPolicy policy,
                                                                   std::int32_t min_tokens,
                                                                   std::int32_t max_tokens);
 

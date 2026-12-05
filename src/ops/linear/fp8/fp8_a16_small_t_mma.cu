@@ -54,6 +54,9 @@ void launch_fp8_vocabulary_a16_small_t(const Tensor& x, const Weight& weight, Te
     case Fp8Problem::Vocabulary2560:
         kLaunchers<Fp8Vocabulary2560Geometry>[index](x, weight, out, stream);
         return;
+    case Fp8Problem::Vocabulary2048:
+        kLaunchers<Fp8Vocabulary2048Geometry>[index](x, weight, out, stream);
+        return;
     case Fp8Problem::AttnInput:
     case Fp8Problem::GdnInput:
     case Fp8Problem::MlpGateUp:
@@ -61,6 +64,7 @@ void launch_fp8_vocabulary_a16_small_t(const Tensor& x, const Weight& weight, Te
     case Fp8Problem::Residual17408:
     case Fp8Problem::FlashNextGdnInput:
     case Fp8Problem::FlashNextMixerOut:
+    case Fp8Problem::Qwen4MixerOut:
         break;
     }
     throw std::invalid_argument("fp8 vocabulary A16 small-T MMA: invalid exact problem");

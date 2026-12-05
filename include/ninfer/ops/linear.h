@@ -57,8 +57,9 @@ enum class LinearPolicy : std::uint8_t {
  * @par Supported execution domain
  * Registered execution uses RowSplit Q4G64_F16S, Q5G64_F16S, Q6G64_F16S, or W8G32_F16S weights
  * with FP16 scales, block-scaled NVFP4 weights, or row-scaled FP8_E4M3FN_ROW_BF16S weights.
- * The FP8 problems are the vocabulary heads [248320,5120] and [248320,2560] and the
- * Qwen3.8-Flash-Next GDN/attention output [2560,6144], each at every positive T; the other FP8
+ * The FP8 problems are the vocabulary heads [248320,5120], [248320,2560] and [248320,2048] and the
+ * GDN/attention outputs of Qwen3.8-Flash-Next [2560,6144] and Qwen4-35B-A3B [2048,4096], each at
+ * every positive T; the other FP8
  * Text projections run through their fused Ops. Their represented values are signed E4M3FN codes
  * times exact BF16 row multipliers.
  * Each format owns a finite registry of exact physical weight problems and selects its kernel
@@ -112,7 +113,8 @@ enum class LinearPolicy : std::uint8_t {
  * introduce no additional weight quantization. The canonical oracle retains original BF16 inputs;
  * independent codec attribution supplements its check. Every FP8 problem accepts every policy and
  * always uses A16. FP8 packed sequences retain independent per-sequence routes, except the
- * Flash-Next proposal head `[248320,2560]` (see `linear_packed_sequences`).
+ * Flash-Next and Qwen4 proposal heads `[248320,2560]` and `[248320,2048]` (see
+ * `linear_packed_sequences`).
  * Callers that pack B independent sequences as `T = sequence_width * B` must use
  * `linear_packed_sequences`, which preserves the C=1 route by default and owns explicitly
  * qualified aggregate exceptions.
@@ -155,11 +157,12 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
  * launches one Linear per sequence by default. Qualified exceptions aggregate the A16 W8
  * vocabulary W=2..8 profile in passes of at most 48 same-reduction columns, aggregate every NVFP4
  * A16 MMA problem at W>=2 (Flash-Next narrow drafter W<=16 in passes of at most sixteen
- * same-reduction columns, the other profiles in one pass), aggregate the Flash-Next FP8 proposal
- * head `[248320,2560]` in passes of at most 41 columns (one SmallT MMA launch per pass, so all
- * lanes read the head once; a lane's columns are not bit-identical to a solo `T=width` launch,
- * which is acceptable because drafts are proposals and verification is authoritative, and a fixed
- * batch is deterministic), and aggregate the 27B NVFP4 DFlash conv projection
+ * same-reduction columns, the other profiles in one pass), aggregate the Flash-Next and Qwen4 FP8
+ * proposal heads `[248320,2560]` and `[248320,2048]` in passes of at most 41 columns (one SmallT
+ * MMA launch per pass, so all lanes read the head once; a lane's columns are not bit-identical to a
+ * solo `T=width` launch, which is acceptable because drafts are proposals and verification is
+ * authoritative, and a fixed batch is deterministic), and aggregate the 27B NVFP4 DFlash conv
+ * projection
  * `[1280,5120]` (passes of at most 32 columns), the W>=2 W4A4 DFlash MLP, and the Q4 27B draft-head
  * profiles. `T` must be a positive multiple of `sequence_width`.
  * Tensor, weight, aliasing, policy, and workspace requirements match `linear`.
