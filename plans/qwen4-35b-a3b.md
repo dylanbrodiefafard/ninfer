@@ -420,14 +420,37 @@ Non-chat, the selected recipe measures:
 The selected recipe is below Flash-Next's admitted KL on every panel. Every dense, shared and
 head quantization together adds only 0.002–0.005 non-chat KL over the experts alone.
 
-**Cost.** Wall time was 00:04–02:10. GPU time was 37.7 minutes in 12 locked steps:
+**Passkey retrieval.** This checks the GPTQ-on-q/k failure mode: on Qwen3.8-27B, GPTQ on q/k broke
+8K needle retrieval in 5 of 10 runs while short-panel KL did not show it.
+- **Setup:** `scripts/q4_needle.py`. Natural filler text (CALIB non-chat rows, reordered per
+  seed) carries "The pass key is NNNNN. Remember it. NNNNN is the pass key." at relative depths
+  0.1, 0.3, 0.5, 0.7 and 0.9, then "What is the pass key? The pass key is" and the answer.
+- **Hit rule:** a hit means the teacher-forced argmax reproduces all six answer tokens (a space
+  and 5 digits), which is exactly greedy generation of the key.
+- **QSA:** beyond 2048 tokens the harness runs QSA as HF defines it: the BF16 indexer keeps the
+  top 512 complete 4-token groups plus the tail. On CPU this path equals dense attention when
+  every group is selected, and matches a brute-force reference for a budget-limited query.
+- **Variants:** BF16 against the selected recipe. No q/k-GPTQ variant is a candidate.
+
+| Length | Seeds per depth | BF16 hits per depth | Recipe hits per depth | Answer NLL, BF16 / recipe |
+|---|---:|---|---|---|
+| 8,192 | 10 | 10/10 at every depth (50/50) | 10/10 at every depth (50/50) | 0.055 / 0.058 |
+| 32,768 | 2 | 2/2 at every depth (10/10) | 2/2 at every depth (10/10) | 0.077 / 0.106 |
+
+The recipe matches BF16 in every cell, so it passes the at-most-one-miss criterion. Six seeds at
+32K would have exceeded the 30-minute GPU budget, so 32K has 2 seeds per depth: each 32K pass of
+5 sequences took about 9 minutes in the layer-streamed harness. 600K/1M retrieval stays in S6 on
+the real Engine.
+
+**Cost.** Wall time was 00:04–03:00. GPU time was 71.9 minutes in 16 locked steps:
 - calibration: 343 s;
 - each EVAL run: 180–230 s, with up to 10 variants;
-- each HOLDOUT or confirmation run: 190–260 s.
+- each HOLDOUT or confirmation run: 190–260 s;
+- passkey retrieval: 34 minutes in 4 passes.
 
 **Open questions.**
-- Long-context behaviour of q/k round-to-nearest and the BF16 indexer. S6 runs the 600K/1M
-  retrieval checks.
+- Retrieval beyond 32K with q/k round-to-nearest and the BF16 indexer. S6 runs the 600K/1M
+  checks.
 - Re-rendering chat in the Qwen4 template would restore a chat panel; it is not needed for this
   decision.
 - KL with A4 activations, which upstream's recipe allows for experts, is unmeasured. The product
@@ -443,7 +466,7 @@ head quantization together adds only 0.002–0.005 non-chat KL over the experts 
    about 0.8 GB per step at 600K.
 4. Qwen4 DFlash2 acceptance on this fork's workloads is unmeasured, and causal draft attention is
    a new mask variant.
-5. S2 measured quantization on teacher-forced panels and passkey retrieval up to 32K tokens.
+5. S2 measured quantization on teacher-forced panels and on passkey retrieval up to 32K tokens.
    Retrieval at 600K–1M with the selected recipe (q/k round to nearest, BF16 indexer) is first
    checked in S6 on the real Engine.
 6. Offline route counts mispredict live traffic; placement uses live telemetry.
