@@ -15,9 +15,10 @@
 namespace ninfer::ops {
 namespace {
 
-// Tokens per inject launch sequence: 20 KiB of convolution input and 16 bytes of gates per token,
-// about 20 MiB per chunk. A chunk covers the same column range of every row; chunks run in order
-// and carry each row's convolution history between them through its state slot.
+// Tokens per inject launch sequence: per token, C BF16 convolution inputs (20 KiB Flash-Next,
+// 16 KiB Qwen4) and four FP32 gates, at most about 20 MiB per chunk. A chunk covers the same
+// column range of every row; chunks run in order and carry each row's convolution history between
+// them through its state slot.
 constexpr std::int32_t kChunkTokens   = 1024;
 constexpr std::size_t kWorkspaceAlign = 256;
 
@@ -25,12 +26,14 @@ constexpr std::size_t align_up(std::size_t bytes) {
     return (bytes + kWorkspaceAlign - 1) / kWorkspaceAlign * kWorkspaceAlign;
 }
 
-constexpr std::size_t conv_input_bytes(std::int32_t tokens) {
-    return static_cast<std::size_t>(tokens) * kPleChannels * sizeof(std::uint16_t);
+constexpr std::size_t conv_input_bytes(const PleGeometry& geometry, std::int32_t tokens) {
+    return static_cast<std::size_t>(tokens) * static_cast<std::size_t>(geometry.channels()) *
+           sizeof(std::uint16_t);
 }
 
-constexpr std::size_t gate_bytes(std::int32_t tokens) {
-    return static_cast<std::size_t>(tokens) * kPleStreams * sizeof(float);
+constexpr std::size_t gate_bytes(const PleGeometry& geometry, std::int32_t tokens) {
+    return static_cast<std::size_t>(tokens) * static_cast<std::size_t>(geometry.streams) *
+           sizeof(float);
 }
 
 void require(bool condition, const char* op, const char* what) {
@@ -52,27 +55,40 @@ bool overlaps(const Tensor& a, const Tensor& b) {
 
 const std::uint16_t* bf16(const Tensor& t) { return static_cast<const std::uint16_t*>(t.data); }
 
-} // namespace
-
-void ple_decode_rows(const Tensor& rows, Tensor& embedding, cudaStream_t stream) {
+template <PleGeometry G>
+void decode_rows(const Tensor& rows, Tensor& embedding, cudaStream_t stream) {
     constexpr const char* kOp = "ple_decode_rows";
     const std::int32_t tokens = rows.ne[2];
     require(tokens >= 1 && tokens <= 65535, kOp, "T must be in [1,65535]");
-    require(shaped(rows, DType::U8, kPleInt8RowBytes, kPleRowsPerToken, tokens, 2), kOp,
-            "rows must be 2-byte aligned contiguous U8 [162,16,T]");
-    require(shaped(embedding, DType::BF16, kPleEmbedding, tokens, 1, 16), kOp,
-            "embedding must be aligned contiguous BF16 [2560,T]");
+    require(shaped(rows, DType::U8, G.int8_row_bytes(), G.rows_per_token, tokens, 2), kOp,
+            "rows must be 2-byte aligned contiguous U8 [2+N,16,T], N = 160 (Flash-Next) or 128 "
+            "(Qwen4)");
+    require(shaped(embedding, DType::BF16, G.embedding(), tokens, 1, 16), kOp,
+            "embedding must be aligned contiguous BF16 [16N,T]");
     require(!overlaps(rows, embedding), kOp, "rows and embedding must be disjoint");
-    detail::ple_decode_rows_launch(static_cast<const std::uint8_t*>(rows.data),
-                                   static_cast<std::uint16_t*>(embedding.data), tokens, stream);
+    detail::ple_decode_rows_launch<G>(static_cast<const std::uint8_t*>(rows.data),
+                                      static_cast<std::uint16_t*>(embedding.data), tokens, stream);
 }
 
-std::size_t ple_inject_workspace_bytes(std::int32_t max_tokens) {
+} // namespace
+
+void ple_decode_rows(const Tensor& rows, Tensor& embedding, cudaStream_t stream) {
+    if (rows.ne[0] == kQwen4Ple.int8_row_bytes()) {
+        decode_rows<kQwen4Ple>(rows, embedding, stream);
+    } else {
+        decode_rows<kFlashNextPle>(rows, embedding, stream);
+    }
+}
+
+std::size_t ple_inject_workspace_bytes(const PleGeometry& geometry, std::int32_t max_tokens) {
+    if (geometry != kFlashNextPle && geometry != kQwen4Ple) {
+        throw std::invalid_argument("ple_inject_workspace_bytes: unregistered geometry");
+    }
     if (max_tokens < 1) {
         throw std::invalid_argument("ple_inject_workspace_bytes: T must be positive");
     }
     const std::int32_t chunk = std::min(max_tokens, kChunkTokens);
-    return align_up(conv_input_bytes(chunk)) + align_up(gate_bytes(chunk));
+    return align_up(conv_input_bytes(geometry, chunk)) + align_up(gate_bytes(geometry, chunk));
 }
 
 namespace {
@@ -85,37 +101,41 @@ void require_selector(const Tensor& selector, std::int32_t batch, const char* op
     require(shaped(selector, DType::I32, batch, 1, 1, 4), op, what);
 }
 
-// Validates a packed [*, W, B] call and runs it in chunks of whole rows' column ranges.
+// Validates a packed [*, W, B] call at geometry G and runs it in chunks of whole rows' column
+// ranges.
+template <PleGeometry G>
 void inject(Tensor& residual, const Tensor& key_projection, const Tensor& value_projection,
             const PleWeights& weights, Tensor& conv_states, const Tensor& valid_columns,
             const Tensor& initial_state_slots, const Tensor& publish_slots,
             detail::PleStatePublication publication, WorkspaceArena& workspace, cudaStream_t stream,
             const char* op) {
-    const std::int32_t width = residual.ne[2];
-    const std::int32_t batch = residual.ne[3];
+    constexpr std::int32_t kHidden   = G.hidden;
+    constexpr std::int32_t kChannels = G.channels();
+    const std::int32_t width         = residual.ne[2];
+    const std::int32_t batch         = residual.ne[3];
     require(width >= 1 && batch >= 1 && batch <= kMaximumBatch, op,
             "residual must hold W >= 1 columns of 1..12 rows");
     if (publication == detail::PleStatePublication::EveryColumn) {
         require(width <= kMaximumSnapshotWidth, op, "a snapshot call admits W in [1,16]");
     }
-    require(residual.dtype == DType::BF16 && residual.ne[0] == kPleHidden &&
-                residual.ne[1] == kPleStreams && residual.is_contiguous() &&
+    require(residual.dtype == DType::BF16 && residual.ne[0] == kHidden &&
+                residual.ne[1] == G.streams && residual.is_contiguous() &&
                 residual.data != nullptr &&
                 (reinterpret_cast<std::uintptr_t>(residual.data) % 16) == 0,
-            op, "residual must be aligned contiguous BF16 [2560,4,W,B]");
-    require(shaped(key_projection, DType::FP32, kPleChannels, width, batch, 16), op,
-            "key_projection must be aligned contiguous FP32 [10240,W,B]");
-    require(shaped(value_projection, DType::FP32, kPleHidden, width, batch, 16), op,
-            "value_projection must be aligned contiguous FP32 [2560,W,B]");
+            op, "residual must be aligned contiguous BF16 [H,4,W,B]");
+    require(shaped(key_projection, DType::FP32, kChannels, width, batch, 16), op,
+            "key_projection must be aligned contiguous FP32 [4H,W,B]");
+    require(shaped(value_projection, DType::FP32, kHidden, width, batch, 16), op,
+            "value_projection must be aligned contiguous FP32 [H,W,B]");
     for (const Tensor* norm : {&weights.norm_key, &weights.norm_query, &weights.norm_conv}) {
-        require(shaped(*norm, DType::BF16, kPleChannels, 1, 1, 16), op,
-                "norm weights must be aligned contiguous BF16 [10240]");
+        require(shaped(*norm, DType::BF16, kChannels, 1, 1, 16), op,
+                "norm weights must be aligned contiguous BF16 [4H]");
     }
-    require(shaped(weights.conv, DType::BF16, kPleConvWidth, kPleChannels, 1, 16), op,
-            "conv must be aligned contiguous BF16 [4,10240]");
-    require(conv_states.ne[2] >= 1 && shaped(conv_states, DType::BF16, kPleConvHistory,
-                                             kPleChannels, conv_states.ne[2], 16),
-            op, "conv_states must be aligned contiguous BF16 [9,10240,S]");
+    require(shaped(weights.conv, DType::BF16, G.conv_width, kChannels, 1, 16), op,
+            "conv must be aligned contiguous BF16 [4,4H]");
+    require(conv_states.ne[2] >= 1 && shaped(conv_states, DType::BF16, G.conv_history(), kChannels,
+                                             conv_states.ne[2], 16),
+            op, "conv_states must be aligned contiguous BF16 [9,4H,S]");
     require_selector(initial_state_slots, batch, op, "state slots must be device I32 [B]");
     require_selector(publish_slots, batch, op, "state slots must be device I32 [B]");
     if (valid_columns.data != nullptr) {
@@ -138,9 +158,9 @@ void inject(Tensor& residual, const Tensor& key_projection, const Tensor& value_
     // A snapshot call (W <= 16, B <= 12) is always one chunk, so it reads one initial history.
     auto scope       = workspace.scope();
     auto* conv_input = static_cast<std::uint16_t*>(
-        workspace.alloc_bytes(conv_input_bytes(chunk_tokens), kWorkspaceAlign).data);
-    auto* gate =
-        static_cast<float*>(workspace.alloc_bytes(gate_bytes(chunk_tokens), kWorkspaceAlign).data);
+        workspace.alloc_bytes(conv_input_bytes(G, chunk_tokens), kWorkspaceAlign).data);
+    auto* gate = static_cast<float*>(
+        workspace.alloc_bytes(gate_bytes(G, chunk_tokens), kWorkspaceAlign).data);
     detail::PleInjectChunk chunk{width,
                                  batch,
                                  0,
@@ -151,13 +171,34 @@ void inject(Tensor& residual, const Tensor& key_projection, const Tensor& value_
     for (std::int32_t begin = 0; begin < width; begin += chunk_columns) {
         chunk.chunk_begin   = begin;
         chunk.chunk_columns = std::min(chunk_columns, width - begin);
-        detail::ple_inject_launch(static_cast<std::uint16_t*>(residual.data),
-                                  static_cast<const float*>(key_projection.data),
-                                  static_cast<const float*>(value_projection.data),
-                                  bf16(weights.norm_key), bf16(weights.norm_query),
-                                  bf16(weights.norm_conv), bf16(weights.conv),
-                                  static_cast<std::uint16_t*>(conv_states.data), conv_input, gate,
-                                  chunk, publication, stream);
+        detail::ple_inject_launch<G>(static_cast<std::uint16_t*>(residual.data),
+                                     static_cast<const float*>(key_projection.data),
+                                     static_cast<const float*>(value_projection.data),
+                                     bf16(weights.norm_key), bf16(weights.norm_query),
+                                     bf16(weights.norm_conv), bf16(weights.conv),
+                                     static_cast<std::uint16_t*>(conv_states.data), conv_input,
+                                     gate, chunk, publication, stream);
+    }
+}
+
+// Selects the registered geometry by the residual stream width; any other width fails the
+// Flash-Next validation.
+void inject_registered(Tensor& residual, const Tensor& key_projection,
+                       const Tensor& value_projection, const PleWeights& weights,
+                       Tensor& conv_states, const Tensor& valid_columns,
+                       const Tensor& initial_state_slots, const Tensor& publish_slots,
+                       detail::PleStatePublication publication, WorkspaceArena& workspace,
+                       cudaStream_t stream, const char* op) {
+    if (residual.ne[0] == kQwen4Ple.hidden) {
+        inject<kQwen4Ple>(residual, key_projection, value_projection, weights, conv_states,
+                          valid_columns, initial_state_slots, publish_slots, publication, workspace,
+                          stream, op);
+    } else {
+        require(residual.ne[0] == kFlashNextPle.hidden, op,
+                "residual stream width must be 2560 (Flash-Next) or 2048 (Qwen4)");
+        inject<kFlashNextPle>(residual, key_projection, value_projection, weights, conv_states,
+                              valid_columns, initial_state_slots, publish_slots, publication,
+                              workspace, stream, op);
     }
 }
 
@@ -166,9 +207,9 @@ void inject(Tensor& residual, const Tensor& key_projection, const Tensor& value_
 void ple_inject(Tensor& residual, const Tensor& key_projection, const Tensor& value_projection,
                 const PleWeights& weights, Tensor& conv_states, const Tensor& valid_columns,
                 const Tensor& state_slots, WorkspaceArena& workspace, cudaStream_t stream) {
-    inject(residual, key_projection, value_projection, weights, conv_states, valid_columns,
-           state_slots, state_slots, detail::PleStatePublication::Final, workspace, stream,
-           "ple_inject");
+    inject_registered(residual, key_projection, value_projection, weights, conv_states,
+                      valid_columns, state_slots, state_slots, detail::PleStatePublication::Final,
+                      workspace, stream, "ple_inject");
 }
 
 void ple_inject_snapshot(Tensor& residual, const Tensor& key_projection,
@@ -176,9 +217,10 @@ void ple_inject_snapshot(Tensor& residual, const Tensor& key_projection,
                          Tensor& conv_states, const Tensor& valid_columns,
                          const Tensor& initial_state_slots, const Tensor& snapshot_base_slots,
                          WorkspaceArena& workspace, cudaStream_t stream) {
-    inject(residual, key_projection, value_projection, weights, conv_states, valid_columns,
-           initial_state_slots, snapshot_base_slots, detail::PleStatePublication::EveryColumn,
-           workspace, stream, "ple_inject_snapshot");
+    inject_registered(residual, key_projection, value_projection, weights, conv_states,
+                      valid_columns, initial_state_slots, snapshot_base_slots,
+                      detail::PleStatePublication::EveryColumn, workspace, stream,
+                      "ple_inject_snapshot");
 }
 
 } // namespace ninfer::ops

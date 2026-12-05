@@ -7,7 +7,10 @@
 //   gdn_unfused    gdn_input_proj over W*B columns, then causal_conv1d_silu_snapshot (whose
 //                  unsplit [10240,W,B] output still needs a q/k/v split before the recurrence)
 //   gdn_recurrence gated_delta_net_snapshot, 16 q/k and 48 value heads, normalized q/k
-//   ple_inject / ple_inject_snapshot
+//   ple_inject / ple_inject_snapshot, also at one lane of W=8 (the widest verify), W=32 and a
+//   4096-column prefill
+//                  (snapshot only up to W=16); --geometry qwen4 runs only these, at the
+//                  Qwen4-35B-A3B geometry
 //
 // Each case is one CUDA graph of the named public call(s), replayed cold after a 256 MiB L2 flush.
 
@@ -210,31 +213,34 @@ void run_recurrence(std::int32_t batch, std::int32_t width, DeviceBuffer& flush,
         flush, stream);
 }
 
-void run_ple(std::int32_t batch, std::int32_t width, DeviceBuffer& flush, cudaStream_t stream) {
+void run_ple(const ops::PleGeometry& geometry, std::int32_t batch, std::int32_t width,
+             DeviceBuffer& flush, cudaStream_t stream) {
     const std::int32_t columns = width * batch;
     const std::int32_t slots   = batch + columns;
-    DeviceBuffer residual = bench::make_bf16(static_cast<std::size_t>(ops::kPleChannels) * columns);
-    DeviceBuffer key = bench::make_zeros(static_cast<std::size_t>(ops::kPleChannels) * columns * 4);
-    DeviceBuffer value = bench::make_zeros(static_cast<std::size_t>(ops::kPleHidden) * columns * 4);
-    DeviceBuffer norms = bench::make_bf16(static_cast<std::size_t>(ops::kPleChannels) * 3);
-    DeviceBuffer conv  = bench::make_bf16(static_cast<std::size_t>(ops::kPleChannels) * 4);
-    DeviceBuffer states        = bench::make_bf16(static_cast<std::size_t>(ops::kPleConvHistory) *
-                                                  ops::kPleChannels * slots);
+    const std::size_t channels = static_cast<std::size_t>(geometry.channels());
+    const std::size_t hidden   = static_cast<std::size_t>(geometry.hidden);
+    const std::size_t history  = static_cast<std::size_t>(geometry.conv_history());
+    DeviceBuffer residual      = bench::make_bf16(channels * columns);
+    DeviceBuffer key           = bench::make_zeros(channels * columns * 4);
+    DeviceBuffer value         = bench::make_zeros(hidden * columns * 4);
+    DeviceBuffer norms         = bench::make_bf16(channels * 3);
+    DeviceBuffer conv          = bench::make_bf16(channels * geometry.conv_width);
+    DeviceBuffer states        = bench::make_bf16(history * channels * slots);
     const DeviceBuffer initial = upload_i32(iota_slots(batch, 0, 1));
     const DeviceBuffer base    = upload_i32(iota_slots(batch, batch, width));
-    Tensor tresidual(residual.p, DType::BF16, {ops::kPleHidden, ops::kPleStreams, width, batch});
-    const Tensor tkey(key.p, DType::FP32, {ops::kPleChannels, width, batch});
-    const Tensor tvalue(value.p, DType::FP32, {ops::kPleHidden, width, batch});
+    Tensor tresidual(residual.p, DType::BF16, {geometry.hidden, geometry.streams, width, batch});
+    const Tensor tkey(key.p, DType::FP32, {geometry.channels(), width, batch});
+    const Tensor tvalue(value.p, DType::FP32, {geometry.hidden, width, batch});
     auto* norm_base = static_cast<std::uint16_t*>(norms.p);
     const ops::PleWeights weights{
-        Tensor(norm_base, DType::BF16, {ops::kPleChannels}),
-        Tensor(norm_base + ops::kPleChannels, DType::BF16, {ops::kPleChannels}),
-        Tensor(norm_base + 2 * ops::kPleChannels, DType::BF16, {ops::kPleChannels}),
-        Tensor(conv.p, DType::BF16, {ops::kPleConvWidth, ops::kPleChannels})};
-    Tensor tstates(states.p, DType::BF16, {ops::kPleConvHistory, ops::kPleChannels, slots});
+        Tensor(norm_base, DType::BF16, {geometry.channels()}),
+        Tensor(norm_base + channels, DType::BF16, {geometry.channels()}),
+        Tensor(norm_base + 2 * channels, DType::BF16, {geometry.channels()}),
+        Tensor(conv.p, DType::BF16, {geometry.conv_width, geometry.channels()})};
+    Tensor tstates(states.p, DType::BF16, {geometry.conv_history(), geometry.channels(), slots});
     const Tensor tinitial(initial.p, DType::I32, {batch});
     const Tensor tbase(base.p, DType::I32, {batch});
-    WorkspaceArena workspace(ops::ple_inject_workspace_bytes(columns));
+    WorkspaceArena workspace(ops::ple_inject_workspace_bytes(geometry, columns));
     report(
         "ple_inject", "bf16", batch, width,
         [&](cudaStream_t s) {
@@ -242,6 +248,7 @@ void run_ple(std::int32_t batch, std::int32_t width, DeviceBuffer& flush, cudaSt
                             workspace, s);
         },
         flush, stream);
+    if (width > 16) { return; } // The snapshot form admits W <= 16.
     report(
         "ple_inject_snapshot", "bf16", batch, width,
         [&](cudaStream_t s) {
@@ -253,18 +260,36 @@ void run_ple(std::int32_t batch, std::int32_t width, DeviceBuffer& flush, cudaSt
 
 } // namespace
 
-int main() {
+// --geometry flash-next (default) runs every case; --geometry qwen4 runs the PLE cases at the
+// Qwen4-35B-A3B geometry (the GDN cases have no Qwen4 form here).
+int main(int argc, char** argv) {
     try {
+        bool qwen4 = false;
+        if (argc == 3 && std::string(argv[1]) == "--geometry" &&
+            (std::string(argv[2]) == "qwen4" || std::string(argv[2]) == "flash-next")) {
+            qwen4 = std::string(argv[2]) == "qwen4";
+        } else if (argc != 1) {
+            std::fprintf(stderr, "usage: %s [--geometry flash-next|qwen4]\n", argv[0]);
+            return 2;
+        }
+        const ops::PleGeometry ple = qwen4 ? ops::kQwen4Ple : ops::kFlashNextPle;
         bench::print_device_caps("ninfer_lane_batched_state_bench");
+        std::printf("PLE geometry: %s\n", qwen4 ? "qwen4" : "flash-next");
         DeviceBuffer flush(std::size_t{256} << 20);
         const Stream stream;
         for (const std::int32_t width : {1, 4}) {
             for (const std::int32_t batch : {1, 4, 12}) {
-                run_gdn(QType::FP8_E4M3FN_ROW_BF16S, batch, width, flush, stream.get());
-                run_gdn(QType::NVFP4, batch, width, flush, stream.get());
-                run_recurrence(batch, width, flush, stream.get());
-                run_ple(batch, width, flush, stream.get());
+                if (!qwen4) {
+                    run_gdn(QType::FP8_E4M3FN_ROW_BF16S, batch, width, flush, stream.get());
+                    run_gdn(QType::NVFP4, batch, width, flush, stream.get());
+                    run_recurrence(batch, width, flush, stream.get());
+                }
+                run_ple(ple, batch, width, flush, stream.get());
             }
+        }
+        // One lane at the widest verify (W=8), W=32 and a 4096-column prefill.
+        for (const std::int32_t width : {8, 32, 4096}) {
+            run_ple(ple, 1, width, flush, stream.get());
         }
         return 0;
     } catch (const std::exception& error) {

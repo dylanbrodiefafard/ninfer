@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/ops/ple.h"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -7,8 +9,11 @@
 namespace ninfer::ops::detail {
 
 // The launchers trust the wrapper's validation; pointers are 16-byte aligned device addresses
-// (rows 2-byte aligned) and every launch covers 1..65535 tokens (the grid's y extent).
+// (rows 2-byte aligned) and every launch covers 1..65535 tokens (the grid's y extent). ple.cu
+// explicitly instantiates each launcher for the registered geometries kFlashNextPle and kQwen4Ple
+// only.
 
+template <PleGeometry Geometry>
 void ple_decode_rows_launch(const std::uint8_t* rows, std::uint16_t* embedding, std::int32_t tokens,
                             cudaStream_t stream);
 
@@ -33,8 +38,9 @@ enum class PleStatePublication : std::uint8_t {
     EveryColumn,
 };
 
-// conv_input is BF16 workspace [batch * chunk_columns][10240] and gate FP32 workspace
-// [batch * chunk_columns][4]. conv_states is BF16 [9,10240,slots].
+// conv_input is BF16 workspace [batch * chunk_columns][channels] and gate FP32 workspace
+// [batch * chunk_columns][streams]. conv_states is BF16 [conv_history,channels,slots].
+template <PleGeometry Geometry>
 void ple_inject_launch(std::uint16_t* residual, const float* key, const float* value,
                        const std::uint16_t* norm_key, const std::uint16_t* norm_query,
                        const std::uint16_t* norm_conv, const std::uint16_t* conv_weight,

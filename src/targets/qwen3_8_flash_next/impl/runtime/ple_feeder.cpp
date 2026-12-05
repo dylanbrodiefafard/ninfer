@@ -13,8 +13,9 @@
 
 namespace ninfer::targets::qwen3_8_flash_next {
 
-static_assert(kNgramHeads == ops::kPleRowsPerToken && kNgramRowWidth == ops::kPleRowWidth &&
-              kNgramRecordBytes == ops::kPleInt8RowBytes);
+static_assert(kNgramHeads == ops::kFlashNextPle.rows_per_token &&
+              kNgramRowWidth == ops::kFlashNextPle.row_width &&
+              kNgramRecordBytes == ops::kFlashNextPle.int8_row_bytes());
 
 namespace {
 

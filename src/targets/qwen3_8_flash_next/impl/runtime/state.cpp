@@ -90,10 +90,10 @@ StateLayout plan_state(std::int32_t lanes, std::int32_t lane_capacity, std::int6
     for (std::int32_t layer = 0; layer < kQsaLayers; ++layer) {
         spec.planes.insert(spec.planes.end(), layer_planes.begin(), layer_planes.end());
     }
-    layout.qsa = plan_paged_kv_pool(builder, spec);
-    layout.ple_history =
-        builder.add_tensor(DType::BF16, {ops::kPleConvHistory, ops::kPleChannels, lanes},
-                           kAlignment, "PLE convolution history");
+    layout.qsa         = plan_paged_kv_pool(builder, spec);
+    layout.ple_history = builder.add_tensor(
+        DType::BF16, {ops::kFlashNextPle.conv_history(), ops::kFlashNextPle.channels(), lanes},
+        kAlignment, "PLE convolution history");
     layout.lane_ids =
         builder.add_tensor(DType::I32, {kLaneIdStride, lanes}, kAlignment, "lane ids");
     layout.token_counts =
@@ -327,8 +327,8 @@ PagedKVAllocation& State::pages(std::int32_t lane) {
 
 State::ImageRange State::continuation_tail_logits() const noexcept {
     return {.offset = gdn_.conv_host_image_bytes() + gdn_.recurrent_host_image_bytes() +
-                      static_cast<std::size_t>(ops::kPleConvHistory) * ops::kPleChannels *
-                          sizeof(std::uint16_t),
+                      static_cast<std::size_t>(ops::kFlashNextPle.conv_history()) *
+                          ops::kFlashNextPle.channels() * sizeof(std::uint16_t),
             .bytes  = static_cast<std::size_t>(kVocabRows) * sizeof(std::uint16_t)};
 }
 
@@ -338,9 +338,10 @@ std::size_t State::continuation_bytes(DflashExecution dflash) noexcept {
         static_cast<std::size_t>(kGdnLayers) *
         (static_cast<std::size_t>(kGdnConvChannels) * kGdnConvState * bf16 +
          static_cast<std::size_t>(kGdnHeadDim) * kGdnHeadDim * kGdnValueHeads * sizeof(float));
-    constexpr std::size_t lane =
-        gdn + static_cast<std::size_t>(ops::kPleConvHistory) * ops::kPleChannels * bf16 +
-        static_cast<std::size_t>(kVocabRows) * bf16;
+    constexpr std::size_t lane = gdn +
+                                 static_cast<std::size_t>(ops::kFlashNextPle.conv_history()) *
+                                     ops::kFlashNextPle.channels() * bf16 +
+                                 static_cast<std::size_t>(kVocabRows) * bf16;
     if (dflash == DflashExecution::Disabled) { return lane; }
     // The drafter's cyclic K and V (plan_state: 8 heads of 128, window padded to 128 slots).
     constexpr std::size_t padded_window =
