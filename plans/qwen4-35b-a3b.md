@@ -46,6 +46,52 @@ Next steps, in order:
 | N-gram table (S5 builder), on the ext4 boot NVMe | `/home/battlefront/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin`. The real-artifact tests read it from `NINFER_QWEN4_35B_A3B_NGRAM_TABLE`; set that variable explicitly, because the file has the same name as Flash-Next's table. |
 | S1/S2 study harness and payloads | `/home/battlefront/ai/study`. S6 results are in `/ssdpool2nvme/local_llm/qwen4-study/s6/`. |
 
+### 1.1 Producing the model
+
+The pipeline has five steps, run in order. Steps 1–2 use the study tree
+`/home/battlefront/ai/study`, which is not under git. Its interpreter is
+`/home/battlefront/ai/venv/bin/python`, which has PyTorch, NumPy and tokenizers. Steps 3–5 use
+in-repo tools, run from the repository root with the same interpreter.
+
+1. **Calibration panels.** Run `scripts/build_datasets.py` on the CPU (study `README.md`, "Commands"). It writes `data/{calib,eval,holdout,confirmation}.npy` with manifests. CALIB is 32 × 2048 tokens: code 8, news 8, chat 8, docs 4, multilingual 4. The existing panels are already built; regenerate them only to change the panels.
+   - Privacy: the chat rows are the owner's real recorded reasoning sessions. They are private, so do not copy or publish them; a different user rebuilds the panels with their own chat source or replaces it.
+2. **Quantization (GPTQ, GPU).** Run from the study tree:
+   ```bash
+   bash scripts/q4_gpu.sh calibrate 2400 scripts/q4_calibrate.py
+   ```
+   `q4_gpu.sh` sets `FN_TARGET=qwen4-35b-a3b`, takes the 5090 lock and runs the RSS guard. Its window cutoffs and scratchpad paths are hard-coded for the 2026-12-05 session, so edit them before reuse.
+   - In one BF16-teacher CALIB pass it writes:
+     - the routed experts (NVFP4 GPTQ, 9-factor MSE scales, damping 0.01) to `/ssdpool2nvme/local_llm/qwen4-study/quant/experts/gptq_mse/{layer}.npz`;
+     - every dense FP8 GPTQ record (damping chosen from {0.01, 0.1, 0.3} on the held-out 8 sequences) to `quant/dense/{layer}/{key}/fp8_gptq.npz`;
+     - the report to `results/calibration.json`.
+   - The script is resumable: existing records are kept, so an interrupted run continues.
+   - Optional quality check: run `scripts/q4_eval.py` and then `q4_summary.py` (§9.2 gives the paired KL and top-1 method).
+3. **Artifact.** The converter copies the study payloads word for word, rounds the attention q/k rows to nearest, and validates the output (`docs/maintainer/qwen4-35b-a3b-artifact.md` §8):
+   ```bash
+   python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.convert", run_name="__main__")' \
+     --model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16 \
+     --study /ssdpool2nvme/local_llm/qwen4-study \
+     --out models/qwen4-35b-a3b-nvfp4-fp8.ninfer
+   ```
+   It takes about 4 min on the CPU, including validation.
+4. **DFlash2 companion.** This step appends the drafter to a copy of the base artifact (artifact contract §11):
+   ```bash
+   python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.dflash", run_name="__main__")' \
+     --base-artifact models/qwen4-35b-a3b-nvfp4-fp8.ninfer \
+     --dflash-model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-dflash2 \
+     --out models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer
+   ```
+   It takes about 1 min on the CPU.
+5. **N-gram table**, on the ext4 boot disk (artifact contract §9):
+   ```bash
+   python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); runpy.run_module("tools.convert.qwen4_35b_a3b.ngram_table", run_name="__main__")' \
+     --model /ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16 \
+     --out /home/battlefront/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin
+   ```
+   It takes about 5 min on the CPU, including full verification, and writes a 21.1 GB file.
+
+Run the converters under `nice -n 10 ionice -c3` on a shared host. Steps 3–5 write receipts (`*.conversion.json`, `*.validation.json`, `*.receipt.json`) next to their outputs.
+
 ## 2. Model facts
 
 Read from the checkpoint `config.json` and `modeling_qwen4_moe.py`:
