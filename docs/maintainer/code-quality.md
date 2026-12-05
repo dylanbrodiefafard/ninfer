@@ -71,8 +71,10 @@ It builds `docker/dual-gpu.Dockerfile` as `local/ninfer-builder:dual-gpu`, copyi
 tree (default `/opt/rocm/core-10.0`, override `NINFER_DUAL_ROCM_DIR`) into the image through the
 named build context `rocm`, so the container toolchain does not change with later host-tree
 updates. The HIP compiler is `/opt/rocm/core-10.0/lib/llvm/bin/clang++` with
-`--offload-arch=gfx1201`. The `ninfer-builder-dual-gpu` container adds `/dev/kfd`, `/dev/dri`
-and the host `render` group to the CUDA builder's devices, mounts the checkout at `/src` and its
+`--offload-arch=gfx1201`. The `ninfer-builder-dual-gpu` container adds `/dev/kfd`, the render
+node of each helper named by `NINFER_DUAL_HELPER_ROCM_UUID` (found through its KFD topology
+`unique_id`; no other AMD device, such as an integrated GPU, enters the container) and the host
+`render` group to the CUDA builder's devices, mounts the checkout at `/src` and its
 own `ninfer-dual-gpu-build-cache` volume at `/build`, and mounts `NINFER_MODELS_DIR` at `/models`
 and `NINFER_DATA_DIR` at `/data` read-only when they are set. The script header lists the other
 overrides. An existing container keeps its original image, mounts and environment until it is
