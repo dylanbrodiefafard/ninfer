@@ -4231,6 +4231,51 @@ Remaining round-3 targets: item 4 (R9700 grouping fold) and item 6 (index hoist)
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
+**S18c, fused grouped I8G32 quantizer at T = 9–16 (2026-12-05, held: P5 inconclusive).**
+`deepseek-s18c`, `90f46ee58` on `a81e7313f`. The `output_a` fused projection/quantizer kernel is
+templated on its 8-token MMA tiles and now covers the whole decode band (`kQ5kFusedColumns` 16).
+It keeps the incumbent S8 tile (4 warps: 2 row tiles × 2 K slices, register-loaded weights);
+S15a's CTA-shared two-warp staging is not used. T = 9–16 therefore no longer writes the FP32
+latent to scratch and launches `i8g32_quantize`. The K slices, per-token FP32 chain, split order
+and quantizer arithmetic are those of the raw route, so codes and scales are bitwise unchanged;
+T ≤ 8 runs the same kernel as before.
+
+RTX 5090, CUDA 13.1.115 (`sm_120a`), all GPU and build locks held. The FP64 oracle suite (fused
+versus `i8g32_quantize` byte parity plus the Op oracle at T = 1, 2, 3, 4, 8, 9, 12, 16, 17) and
+Compute Sanitizer memcheck, racecheck and synccheck on the fused kernel passed. Cold public-Op
+ABBA then BAAB, 32-weight CUDA Graph chains, means of four per-arm medians in µs/call:
+
+| `output_a` (I8G32) | T = 8 | T = 9 | T = 12 | T = 16 |
+|---|---:|---:|---:|---:|
+| Base | 16.577 | 20.350 | 20.640 | 21.210 |
+| Candidate | 16.525 | 17.163 | 17.230 | 17.456 |
+| Change | −0.3% | −15.7% | −16.5% | −17.7% |
+
+All eight runs were byte-identical across the complete code and parameter planes. Every
+candidate median beat every base median at T = 9–16; T = 8 stayed within its 0.13 µs spread.
+The saving, 3.2–3.8 µs per layer or about 0.14 ms/round over 40 layers, is about 0.5% of a B16
+round.
+
+P5 (one R9700, helper-on static, teacher-forced p-less 1.5, 128 rounds): the non-speed reports
+agreed in every run, including code parity with 120 dense programmatic edges at T = 1 and T = 12.
+Host load from other sessions raised within-arm drift to 6–23 tok/s, against under 1 tok/s the
+previous night, so no block qualifies. Pooled over one ABBA and one BAAB block per panel
+(tok/s, base → candidate, with the largest within-arm range):
+
+| Panel | B1 | B4 | B8 | B12 | B16 |
+|---|---:|---:|---:|---:|---:|
+| Code | 115.13 → 115.39 | 287.07 → 286.85 | 403.18 → 404.39 | 477.42 → 483.37 (+1.25%) | 567.80 → 574.11 (+1.11%) |
+| Code range | 1.1% | 1.6% | 3.0% | 2.3% | 2.6% |
+| Prose | 49.56 → 48.16 | 79.86 → 78.85 | 109.11 → 106.17 | 126.24 → 129.06 (+2.2%) | 149.38 → 151.53 (+1.4%) |
+| Prose range | 11.8% | 12.7% | 12.6% | 14.6% | 19.9% |
+
+The prose ABBA showed the candidate slower at every width, including B1–B8, whose T ≤ 8 code is
+the same in both builds; the counter-ordered BAAB showed it faster. Both P5 panels are
+inconclusive (host noise), not a loss. Hold the candidate and rerun P5 code and prose ABBA at
+B8/B12/B16 on a quiet host (within-arm drift ≤ 1%), with the timed binaries under `nice -n -10`.
+Locked GPU time was 48 minutes (2,888 s), including two 11 s P5 launch failures fixed in the
+harness.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
