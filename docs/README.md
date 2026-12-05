@@ -75,6 +75,10 @@ Pending plans:
   designs adaptive expert placement across the RTX 5090, the R9700 helper, host RAM and the
   artifact, in four phases with their gates.
 
+- [Qwen4-35B-A3B target](../plans/qwen4-35b-a3b.md) defines the identity in development: the
+  shared Qwen4-family runtime, Op geometry, numeric formats, the VRAM budget for 600K shared KV
+  at C1–C8, expert and n-gram residency, and the stages with their gates.
+
 - [DFlash A8 verification follow-ups](maintainer/dflash-a8-followups.md) lists measured
   attribution and candidate speedups after the A8/A8 default, with per-candidate outcomes.
 
