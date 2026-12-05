@@ -17,6 +17,7 @@
 #include "ops/moe_a8_activation_reference.h"
 #include "ops/moe_expert_record_reference.h"
 #include "ops/op_tester.h"
+#include "ops/quantized_weight.h"
 #include "ops/sanitizer_scope.h"
 
 #include <algorithm>
@@ -36,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -170,8 +172,57 @@ constexpr int kRecords         = kStandardRecords + 4;
 
 enum class RecordSet : std::uint8_t { Standard, Subnormal, Narrow };
 
+// A random FP8_E4M3FN_ROW_BF16S RowScale matrix [rows, inputs] (the Weight metadata and plane
+// layout of the FP8 Linear fixture). Codes are signed E4M3FN values 2^-4 .. 15, with about one in
+// 64 a subnormal, one in 256 the maximum 448 and one in 256 zero; the BF16 multipliers are 8 .. 32
+// with random mantissas, so decoded values have an RMS of about 500 and the 3e-5 shared matrix
+// scales bring them to the routed experts' magnitude. values holds code x multiplier, exact in
+// FP32.
+struct Fp8Matrix {
+    quantized_weight::PackedWeight packed;
+    std::vector<float> values;
+};
+
+Fp8Matrix make_fp8_matrix(std::int32_t rows, std::int32_t inputs, std::uint32_t seed) {
+    namespace qw = quantized_weight;
+    Fp8Matrix matrix{qw::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16S, rows, inputs, seed),
+                     std::vector<float>(static_cast<std::size_t>(rows) * inputs)};
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> exponent(3, 10);
+    std::uniform_int_distribution<int> mantissa(0, 7);
+    std::uniform_int_distribution<int> special(0, 255);
+    std::uniform_int_distribution<int> multiplier_mantissa(0, 127);
+    std::vector<std::uint8_t>& payload = matrix.packed.payload;
+    for (std::int32_t row = 0; row < rows; ++row) {
+        // BF16 2^3 or 2^4 with a random mantissa: 8 .. 31.9.
+        const auto multiplier_bits =
+            static_cast<std::uint16_t>(((130 + (row & 1)) << 7) | multiplier_mantissa(rng));
+        qw::detail::store_u16_le(payload,
+                                 matrix.packed.scale_plane_offset +
+                                     static_cast<std::size_t>(row) * sizeof(std::uint16_t),
+                                 multiplier_bits);
+        const double multiplier = qw::detail::bf16_to_f32(multiplier_bits);
+        for (std::int32_t k = 0; k < inputs; ++k) {
+            const int pick  = special(rng);
+            const auto sign = static_cast<std::uint8_t>((rng() & 1U) << 7);
+            std::uint8_t code =
+                pick == 0        ? 0
+                : pick == 1      ? 0x7E
+                : pick % 64 == 2 ? static_cast<std::uint8_t>(1 + mantissa(rng) % 7)
+                                 : static_cast<std::uint8_t>((exponent(rng) << 3) | mantissa(rng));
+            code |= sign;
+            const std::size_t index = static_cast<std::size_t>(row) * inputs + k;
+            payload[index]          = code;
+            matrix.values[index] = static_cast<float>(qw::detail::decode_e4m3fn(code) * multiplier);
+        }
+    }
+    return matrix;
+}
+
 // Every routed test record of one geometry, each stored once in device memory and once in mapped
-// pinned host memory, and the NVFP4G16 shared-expert record in device memory.
+// pinned host memory, and the shared expert in device memory in the geometry's codec: an NVFP4G16
+// record (Flash-Next) or three FP8 row-scaled matrices (Qwen4), its decoded values in
+// shared.values either way.
 struct Fixture {
     MoeGeometry geometry{};
     std::array<std::uint32_t, 3> books{};
@@ -179,9 +230,11 @@ struct Fixture {
     std::vector<std::size_t> offsets; // byte offset of record r in both stores
     std::size_t store_bytes = 0;
     Expert shared;
+    std::array<quantized_weight::PackedWeight, 3> shared_fp8; // Fp8RowScale: gate, up, down
     DeviceBuffer device_records;
     std::unique_ptr<PinnedHost> host_records;
     DeviceBuffer device_shared_record;
+    std::array<DeviceBuffer, 3> device_shared_fp8;
 };
 
 std::unique_ptr<Fixture> make_fixture(const MoeGeometry& geometry, int& failures) {
@@ -215,9 +268,23 @@ std::unique_ptr<Fixture> make_fixture(const MoeGeometry& geometry, int& failures
         std::memcpy(static_cast<std::uint8_t*>(fixture->host_records->host()) + fixture->offsets[r],
                     record.data(), record.size());
     }
-    fixture->shared = make_expert(geometry, MoeExpertCodec::Nvfp4G16, ScaleMode::Wide, 2000U,
-                                  fixture->books, failures);
-    fixture->device_shared_record = to_device(fixture->shared.record);
+    if (geometry.shared_codec == ops::MoeSharedCodec::Nvfp4Record) {
+        fixture->shared = make_expert(geometry, MoeExpertCodec::Nvfp4G16, ScaleMode::Wide, 2000U,
+                                      fixture->books, failures);
+        fixture->device_shared_record = to_device(fixture->shared.record);
+        return fixture;
+    }
+    const std::array<std::array<std::int32_t, 2>, 3> shapes = {
+        {{geometry.intermediate, geometry.hidden},
+         {geometry.intermediate, geometry.hidden},
+         {geometry.hidden, geometry.intermediate}}};
+    for (std::size_t m = 0; m < shapes.size(); ++m) {
+        Fp8Matrix matrix =
+            make_fp8_matrix(shapes[m][0], shapes[m][1], 2000U + static_cast<std::uint32_t>(m));
+        fixture->shared.values[m]     = std::move(matrix.values);
+        fixture->shared_fp8[m]        = std::move(matrix.packed);
+        fixture->device_shared_fp8[m] = to_device(fixture->shared_fp8[m].payload);
+    }
     return fixture;
 }
 
@@ -252,8 +319,8 @@ BankState make_bank_state(const MoeGeometry& geometry, RecordSet set, int shift,
         state.host_resident[index] = mixed && (rng() & 1U) != 0;
     }
     for (auto& scale : state.matrix_scales) { scale = static_cast<float>(base * spread(rng)); }
-    // The shared record has wide scales whatever the routed set (its contribution is off for the
-    // subnormal and narrow sets).
+    // The shared expert has wide scales whatever the routed set (its contribution is off for the
+    // subnormal and narrow sets); the FP8 one's multipliers are sized for the same matrix scales.
     for (auto& scale : state.shared_matrix_scales) {
         scale = static_cast<float>(3.0e-5 * spread(rng));
     }
@@ -609,9 +676,17 @@ public:
         bank.expert_table           = Tensor(table_.p, DType::I64, {geometry.experts});
         bank.matrix_scales          = Tensor(scales_.p, DType::FP32, {3, geometry.experts});
         bank.f3_books               = fixture_.books;
-        bank.shared_record =
-            Tensor(fixture_.device_shared_record.p, DType::U8,
-                   {static_cast<std::int32_t>(geometry.record_bytes(MoeExpertCodec::Nvfp4G16))});
+        if (geometry.shared_codec == ops::MoeSharedCodec::Nvfp4Record) {
+            bank.shared_record = Tensor(
+                fixture_.device_shared_record.p, DType::U8,
+                {static_cast<std::int32_t>(geometry.record_bytes(MoeExpertCodec::Nvfp4G16))});
+        } else {
+            bank.shared_gate =
+                fixture_.shared_fp8[0].device_weight(fixture_.device_shared_fp8[0].p);
+            bank.shared_up = fixture_.shared_fp8[1].device_weight(fixture_.device_shared_fp8[1].p);
+            bank.shared_down =
+                fixture_.shared_fp8[2].device_weight(fixture_.device_shared_fp8[2].p);
+        }
         bank.shared_matrix_scales = Tensor(shared_scales_.p, DType::FP32, {3});
         return bank;
     }
@@ -1379,6 +1454,17 @@ int invalid_argument_cases(const Fixture& fixture) {
                                        MoeActivationProfile::A16, bits, partial, workspace,
                                        nullptr);
     };
+    const auto shared_call = [&](const auto& edit) {
+        Tensor x(run.x_data(), DType::BF16, {hidden, 2});
+        Tensor ids(run.ids_data(), DType::I32, {top_k, 2});
+        Tensor weights(run.weights_data(), DType::FP32, {top_k, 2});
+        Tensor scale(run.shared_scale_data(), DType::FP32, {2});
+        Tensor y(run.y_data(), DType::BF16, {hidden, 2});
+        ops::MoeExpertBank bank = run.bank();
+        edit(bank);
+        ops::moe_experts(x, ids, weights, scale, bank, MoeActivationProfile::A16, y, workspace,
+                         nullptr);
+    };
     if (!flash_next) {
         failures += expect_invalid_argument(
             [&] { call(DType::I32, run.y_data(), ops::kFlashNextMoe.top_k, geometry.experts); },
@@ -1388,6 +1474,22 @@ int invalid_argument_cases(const Fixture& fixture) {
             "moe_experts accepted a Flash-Next expert table with Qwen4 x");
         failures += expect_invalid_argument([&] { local_call(DType::FP32, 16); },
                                             "moe_experts_local_partial accepted Qwen4");
+        failures += expect_invalid_argument(
+            [&] {
+                shared_call([&](ops::MoeExpertBank& bank) {
+                    bank.shared_record = Tensor(run.x_data(), DType::U8, {256});
+                });
+            },
+            "moe_experts accepted an NVFP4 shared record at Qwen4");
+        failures += expect_invalid_argument(
+            [&] {
+                shared_call(
+                    [](ops::MoeExpertBank& bank) { std::swap(bank.shared_up, bank.shared_down); });
+            },
+            "moe_experts accepted a [H,I] shared up matrix");
+        failures += expect_invalid_argument(
+            [&] { shared_call([](ops::MoeExpertBank& bank) { bank.shared_gate = Weight{}; }); },
+            "moe_experts accepted a missing shared gate matrix");
         return failures;
     }
     failures += expect_invalid_argument(
@@ -1404,11 +1506,17 @@ int invalid_argument_cases(const Fixture& fixture) {
         "moe_experts_workspace_capacity_bytes accepted T=0");
     failures += expect_invalid_argument(
         [] {
-            constexpr MoeGeometry kUnregistered{256, 8, 2560, 512, 288, false};
+            constexpr MoeGeometry kUnregistered{
+                256, 8, 2560, 512, 288, false, ops::MoeSharedCodec::Fp8RowScale};
             (void)ops::moe_experts_workspace_capacity_bytes(kUnregistered, 1,
                                                             MoeActivationProfile::A16);
         },
         "moe_experts_workspace_capacity_bytes accepted an unregistered geometry");
+    failures += expect_invalid_argument(
+        [&] {
+            shared_call([&](ops::MoeExpertBank& bank) { bank.shared_down.payload = run.x_data(); });
+        },
+        "moe_experts accepted an FP8 shared matrix at Flash-Next");
     failures += expect_invalid_argument([&] { local_call(DType::BF16, ops::kMoeExpertMaskWords); },
                                         "moe_experts_local_partial accepted a BF16 partial");
     failures += expect_invalid_argument([&] { local_call(DType::FP32, 8); },

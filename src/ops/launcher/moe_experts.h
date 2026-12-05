@@ -100,6 +100,13 @@ struct MoeExpertsWorkspace {
     float* gated_scales               = nullptr;
 };
 
+// One FP8_E4M3FN_ROW_BF16S RowScale matrix of a MoeSharedCodec::Fp8RowScale shared expert:
+// row-major E4M3FN codes (K bytes per row, 16-byte aligned rows) and one BF16 multiplier per row.
+struct MoeSharedFp8Matrix {
+    const std::uint8_t* codes        = nullptr;
+    const std::uint16_t* multipliers = nullptr;
+};
+
 // Raw device operands of one call. The launcher trusts the wrapper's validation: a registered
 // geometry (kFlashNextMoe or kQwen4Moe) and shapes, dtypes, 16-byte alignment, 1 <= tokens <=
 // 16384, and disjointness at it.
@@ -115,8 +122,10 @@ struct MoeExpertsOperands {
     cudaEvent_t deferred_ready            = nullptr;
     const float* matrix_scales            = nullptr;
     std::array<std::uint32_t, 3> f3_books = {};
-    const std::uint8_t* shared_record     = nullptr;
-    const float* shared_matrix_scales     = nullptr;
+    const std::uint8_t* shared_record     = nullptr; // MoeSharedCodec::Nvfp4Record
+    // MoeSharedCodec::Fp8RowScale: gate, up, down.
+    std::array<MoeSharedFp8Matrix, 3> shared_fp8 = {};
+    const float* shared_matrix_scales            = nullptr;
     // Local-partial call (Flash-Next only): the U32 [16] local-expert bitset (assignments of other
     // experts are excluded) and the FP32 [2560,T] output; both null for an ordinary call, which
     // writes y.

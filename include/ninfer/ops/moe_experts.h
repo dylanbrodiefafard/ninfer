@@ -76,8 +76,10 @@ enum class MoeActivationProfile : std::uint8_t { A16, A8 };
 
 /**
  * Weights of one layer's experts at a MoeGeometry with E experts. The routed records are addressed
- * through a device table; the shared expert is one NVFP4G16 record in the routed record layout
- * (its intermediate width is I), always in device memory.
+ * through a device table. The shared expert (intermediate width I, always in device memory) has
+ * the geometry's MoeSharedCodec: at Flash-Next one NVFP4G16 record in the routed record layout
+ * (shared_record), at Qwen4 three FP8_E4M3FN_ROW_BF16S RowScale weights (shared_gate, shared_up,
+ * shared_down); the fields of the other codec are empty (null data).
  *
  *   expert_table    I64 [E] on the device, the U64 bit pattern addr | codec: the 256-byte
  *                   aligned address of expert e's record (device memory or device-mapped pinned
@@ -89,17 +91,27 @@ enum class MoeActivationProfile : std::uint8_t { A16, A8 };
  *   f3_books        the layer's F3G32 codebooks of gate, up and down: eight E2M1 nibbles each,
  *                   passed by value (a captured CUDA Graph keeps the books of its capture); not
  *                   read without geometry.f3_records.
- *   shared_record   U8 [geometry.record_bytes(Nvfp4G16)] (Flash-Next 2,764,800, Qwen4 1,769,472),
- *                   256-byte aligned device memory: the shared expert's NVFP4G16 record, laid out
- *                   exactly as a routed NVFP4G16 record.
+ *   shared_record   Nvfp4Record: U8 [2764800] (kMoeNvfp4RecordBytes), 256-byte aligned device
+ *                   memory: the shared expert's NVFP4G16 record, laid out exactly as a routed
+ *                   NVFP4G16 record.
+ *   shared_gate, shared_up, shared_down
+ *                   Fp8RowScale: FP8_E4M3FN_ROW_BF16S RowScale Weights (n = rows, k = inputs) gate
+ *                   and up [I,H] and down [H,I] in the FP8 Linear payload format (codes plane,
+ *                   then the BF16 multiplier plane at the next 256-byte boundary): the decoded
+ *                   value of row r, input k is code[r,k] * multiplier[r], exact in FP32.
  *   shared_matrix_scales
- *                   FP32 [3]: the shared expert's scales of gate, up and down.
+ *                   FP32 [3]: the shared expert's scales of gate, up and down, multiplying every
+ *                   decoded value of either codec (1 for an FP8 expert whose multipliers carry
+ *                   the whole scale).
  */
 struct MoeExpertBank {
     Tensor expert_table;
     Tensor matrix_scales;
     std::array<std::uint32_t, 3> f3_books{};
     Tensor shared_record;
+    Weight shared_gate;
+    Weight shared_up;
+    Weight shared_down;
     Tensor shared_matrix_scales;
 };
 
@@ -170,8 +182,8 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
  *   E(x)    = D (SiLU(G x) * U x)                     (SiLU(z) = z / (1 + exp(-z)), * elementwise)
  *   y[:,t]  = sum_{j<k} route_weights[j,t] E_{e_j}(x_t) + shared_scale[t] E_shared(x_t)
  *
- * where E_e uses routed expert e's decoded matrices and E_shared the shared record's, both as
- * "Routed-expert record" describes (the shared expert with shared_matrix_scales).
+ * where E_e uses routed expert e's decoded matrices as "Routed-expert record" describes and
+ * E_shared the shared expert's (MoeExpertBank), each with its matrix scales.
  *
  * Logical shapes: x BF16 [H,T]; expert_ids I32 [k,T] and route_weights FP32 [k,T] (moe_route's
  * outputs); shared_scale FP32 [T]; y BF16 [H,T]; 1 <= T <= 16384. The geometry is selected by
@@ -182,9 +194,10 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
  * buffers).
  *
  * Numeric: the oracle evaluates the formula in FP64 from the represented BF16 x, the decoded
- * weights (codes through the book or E2M1 code, exact E4M3 and FP32 scales) and the FP32 route
- * weights and shared scale. The two implementation profiles (`profile`) share every step except
- * how activations enter the products:
+ * weights (codes through the book or E2M1 code, exact E4M3 and FP32 scales; an FP8 shared
+ * expert's E4M3 code times its BF16 row multiplier) and the FP32 route weights and shared scale.
+ * The two implementation profiles (`profile`) share every step except how activations enter the
+ * products:
  *
  *   A16  decoded code times E4M3 scale is exact in BF16 and feeds BF16 tensor-core products of BF16
  *        activations with FP32 accumulation.
@@ -197,6 +210,10 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
  *        to the FP32 accumulator in one fused multiply-add, in ascending K order, and the
  *        activation row scale multiplies the accumulated sum. Block scales are never folded into
  *        codes.
+ *
+ * An Fp8RowScale shared expert's E4M3 codes enter the products unchanged (widened exactly to BF16
+ * for A16; as m16n8k32 steps of 32 K with unit block scale for A8), and its BF16 row multiplier
+ * multiplies each row's FP32 sum before the matrix scale.
  *
  * In both, the matrix scales, SiLU and the gate/up product are FP32; that product enters the down
  * projection rounded once to BF16; each per-route contribution (the scaled down output times its

@@ -27,6 +27,15 @@ inline constexpr std::int64_t kMoeRecordAlignment = 256;
     return codec == MoeExpertCodec::F3G32 ? kMoeF3ChunkBytes : kMoeNvfp4ChunkBytes;
 }
 
+/** Storage format of a geometry's shared expert. */
+enum class MoeSharedCodec : std::uint8_t {
+    // One NVFP4G16 record in the routed record layout (Flash-Next).
+    Nvfp4Record = 0,
+    // Three FP8_E4M3FN_ROW_BF16S RowScale weights, gate [I,H], up [I,H] and down [H,I]: row-major
+    // E4M3FN codes and one BF16 multiplier per row (Qwen4).
+    Fp8RowScale = 1,
+};
+
 /**
  * Routed-expert geometry of one registered target: the MoE layer shape every MoE Op (moe_route,
  * moe_experts and the expert-cache Ops) is instantiated for at compile time. Each Op selects its
@@ -40,6 +49,7 @@ inline constexpr std::int64_t kMoeRecordAlignment = 256;
  *                 shared-expert gate row E, and zero rows padding the matrix to a 32-row multiple
  *   f3_records    whether routed records may use MoeExpertCodec::F3G32; without it every routed
  *                 record is NVFP4G16 and the F3 decode paths are not instantiated
+ *   shared_codec  the shared expert's storage format (MoeSharedCodec)
  *
  * A record ("Routed-expert record" in ninfer/ops/moe_experts.h) holds the gate|up plane of
  * 2I/32 row tiles x H/128 K chunks and the down plane of H/32 row tiles x I/128 K chunks.
@@ -51,6 +61,7 @@ struct MoeGeometry {
     std::int32_t intermediate;
     std::int32_t control_rows;
     bool f3_records;
+    MoeSharedCodec shared_codec;
 
     [[nodiscard]] constexpr std::int32_t shared_gate_row() const { return experts; }
 
@@ -88,10 +99,12 @@ struct MoeGeometry {
 }
 
 // The two registered geometries. Qwen3.8-Flash-Next: 512 experts, ten per token, H 2560, I 640,
-// F3G32 and NVFP4G16 records (1,996,800 and 2,764,800 bytes). Qwen4-35B-A3B: 256 experts, eight
-// per token, H 2048, I 512, NVFP4G16 records only (1,769,472 bytes).
-inline constexpr MoeGeometry kFlashNextMoe{512, 10, 2560, 640, 544, true};
-inline constexpr MoeGeometry kQwen4Moe{256, 8, 2048, 512, 288, false};
+// F3G32 and NVFP4G16 records (1,996,800 and 2,764,800 bytes), an NVFP4G16 shared record.
+// Qwen4-35B-A3B: 256 experts, eight per token, H 2048, I 512, NVFP4G16 records only (1,769,472
+// bytes), an FP8 row-scaled shared expert.
+inline constexpr MoeGeometry kFlashNextMoe{
+    512, 10, 2560, 640, 544, true, MoeSharedCodec::Nvfp4Record};
+inline constexpr MoeGeometry kQwen4Moe{256, 8, 2048, 512, 288, false, MoeSharedCodec::Fp8RowScale};
 static_assert(moe_geometry_valid(kFlashNextMoe) && moe_geometry_valid(kQwen4Moe));
 static_assert(kFlashNextMoe.record_bytes(MoeExpertCodec::F3G32) == 1996800 &&
               kFlashNextMoe.record_bytes(MoeExpertCodec::Nvfp4G16) == 2764800);

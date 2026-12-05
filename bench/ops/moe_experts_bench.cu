@@ -2,10 +2,10 @@
 // Qwen3.8-Flash-Next (the default) or Qwen4-35B-A3B (--geometry qwen4).
 //
 // Every routed expert has its own record (Flash-Next: 32 of the 512 in NVFP4G16, the rest in F3G32,
-// close to the chosen mix; Qwen4: all 256 in NVFP4G16); the shared expert is an NVFP4G16 record in
-// VRAM. One measurement is one CUDA
-// Graph replay of the Op with the L2 flushed beforehand. Bytes count each distinct routed record
-// once: host records as PCIe bytes, VRAM records plus the shared record as DRAM bytes.
+// close to the chosen mix; Qwen4: all 256 in NVFP4G16); the shared expert is in VRAM, an NVFP4G16
+// record (Flash-Next) or three FP8 row-scaled matrices (Qwen4). One measurement is one CUDA Graph
+// replay of the Op with the L2 flushed beforehand. Bytes count each distinct routed record once:
+// host records as PCIe bytes, VRAM records plus the shared expert as DRAM bytes.
 //
 // Two suites:
 //   placement  k distinct uniformly random experts per token, or skewed (per-expert bias, so
@@ -54,7 +54,48 @@ constexpr double kRtx5090SustainedReadGBs = 1674.5;
 constexpr double kPcieMappedReadGBs = 48.0;
 
 double shared_expert_bytes(const ops::MoeGeometry& geometry) {
-    return static_cast<double>(geometry.record_bytes(ops::MoeExpertCodec::Nvfp4G16));
+    if (geometry.shared_codec == ops::MoeSharedCodec::Nvfp4Record) {
+        return static_cast<double>(geometry.record_bytes(ops::MoeExpertCodec::Nvfp4G16));
+    }
+    // E4M3 codes and BF16 row multipliers of gate, up [I,H] and down [H,I].
+    const double elements = 3.0 * geometry.hidden * geometry.intermediate;
+    return elements + 2.0 * (2.0 * geometry.intermediate + geometry.hidden);
+}
+
+// Payload bytes of an FP8_E4M3FN_ROW_BF16S RowScale matrix: the codes, then the BF16 multipliers
+// at the next 256-byte boundary.
+std::size_t fp8_scale_offset(std::int32_t rows, std::int32_t inputs) {
+    return (static_cast<std::size_t>(rows) * inputs + 255) / 256 * 256;
+}
+
+std::size_t fp8_payload_bytes(std::int32_t rows, std::int32_t inputs) {
+    return fp8_scale_offset(rows, inputs) + static_cast<std::size_t>(rows) * 2;
+}
+
+// The Weight of an FP8 row-scaled matrix [rows, inputs] whose payload is at `payload`.
+Weight fp8_weight(void* payload, std::int32_t rows, std::int32_t inputs) {
+    const std::size_t offset = fp8_scale_offset(rows, inputs);
+    Weight weight;
+    weight.payload         = payload;
+    weight.payload_bytes   = fp8_payload_bytes(rows, inputs);
+    weight.qtype           = QType::FP8_E4M3FN_ROW_BF16S;
+    weight.group_size      = static_cast<std::uint32_t>(inputs);
+    weight.shape[0]        = rows;
+    weight.shape[1]        = inputs;
+    weight.padded_shape[0] = rows;
+    weight.padded_shape[1] = inputs;
+    weight.ndim            = 2;
+    weight.qdata           = payload;
+    weight.scales          = static_cast<std::uint8_t*>(payload) + offset;
+    weight.n               = rows;
+    weight.k               = inputs;
+    weight.group           = inputs;
+    weight.layout          = QuantLayout::RowScale;
+    weight.scale_dtype     = DType::BF16;
+    weight.scale_ne[0]     = rows;
+    weight.scale_nb[0]     = 2;
+    weight.scale_nb[1] = weight.scale_nb[2] = weight.scale_nb[3] = std::int64_t{rows} * 2;
+    return weight;
 }
 
 double flops_per_assignment(const ops::MoeGeometry& geometry) {
@@ -142,7 +183,8 @@ struct Stores {
     void* device                      = nullptr;
     void* mapped                      = nullptr;
     const DeviceBuffer* scales        = nullptr;
-    const DeviceBuffer* shared_record = nullptr;
+    const DeviceBuffer* shared_record = nullptr; // Nvfp4Record
+    const DeviceBuffer* shared_fp8    = nullptr; // Fp8RowScale: gate, up, down payloads
     const DeviceBuffer* shared_scales = nullptr;
     DeviceBuffer* flush               = nullptr;
     int warmup                        = 3;
@@ -320,9 +362,17 @@ Timing measure(const Point& point, const Stores& stores) {
     bank.expert_table  = Tensor(table_d.p, DType::I64, {experts});
     bank.matrix_scales = Tensor(stores.scales->p, DType::FP32, {3, experts});
     bank.f3_books      = {0xF7E6C491U, 0x91C4E6F7U, 0xE6F791C4U};
-    bank.shared_record =
-        Tensor(stores.shared_record->p, DType::U8,
-               {static_cast<std::int32_t>(geometry.record_bytes(ops::MoeExpertCodec::Nvfp4G16))});
+    if (geometry.shared_codec == ops::MoeSharedCodec::Nvfp4Record) {
+        bank.shared_record = Tensor(
+            stores.shared_record->p, DType::U8,
+            {static_cast<std::int32_t>(geometry.record_bytes(ops::MoeExpertCodec::Nvfp4G16))});
+    } else {
+        const std::int32_t h = geometry.hidden;
+        const std::int32_t i = geometry.intermediate;
+        bank.shared_gate     = fp8_weight(stores.shared_fp8[0].p, i, h);
+        bank.shared_up       = fp8_weight(stores.shared_fp8[1].p, i, h);
+        bank.shared_down     = fp8_weight(stores.shared_fp8[2].p, h, i);
+    }
     bank.shared_matrix_scales = Tensor(stores.shared_scales->p, DType::FP32, {3});
     Tensor x_t(x.p, DType::BF16, {geometry.hidden, tokens});
     Tensor ids_t(ids_d.p, DType::I32, {top_k, tokens});
@@ -536,11 +586,20 @@ int main(int argc, char** argv) {
         DeviceBuffer shared_record(
             static_cast<std::size_t>(geometry.record_bytes(ops::MoeExpertCodec::Nvfp4G16)));
         shared_record.copy_from_host(pattern.data(), shared_record.bytes);
+        // Qwen4's FP8 shared matrices: E4M3 0x11 codes and BF16 0x1111 multipliers, both normal.
+        const std::size_t gate_up_bytes = fp8_payload_bytes(geometry.intermediate, geometry.hidden);
+        const std::size_t down_bytes    = fp8_payload_bytes(geometry.hidden, geometry.intermediate);
+        DeviceBuffer shared_fp8[3]      = {DeviceBuffer(gate_up_bytes), DeviceBuffer(gate_up_bytes),
+                                           DeviceBuffer(down_bytes)};
+        for (DeviceBuffer& matrix : shared_fp8) {
+            matrix.copy_from_host(pattern.data(), matrix.bytes);
+        }
         DeviceBuffer shared_scales(3 * sizeof(float));
         shared_scales.copy_from_host(scales.data(), shared_scales.bytes);
         DeviceBuffer flush(kL2FlushBytes);
         stores.scales        = &scales_d;
         stores.shared_record = &shared_record;
+        stores.shared_fp8    = shared_fp8;
         stores.shared_scales = &shared_scales;
         stores.flush         = &flush;
         if (suite != Suite::Decode) {

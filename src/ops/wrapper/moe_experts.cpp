@@ -5,6 +5,7 @@
 #include "ninfer/ops/moe_helper_contract.h"
 
 #include "ops/launcher/moe_experts.h"
+#include "ops/linear/fp8/fp8_format.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -41,6 +42,47 @@ bool overlaps(const Tensor& a, const Tensor& b) {
     const auto a_begin = reinterpret_cast<std::uintptr_t>(a.data);
     const auto b_begin = reinterpret_cast<std::uintptr_t>(b.data);
     return a_begin < b_begin + b.bytes() && b_begin < a_begin + a.bytes();
+}
+
+bool overlaps(const Tensor& a, const Weight& b) {
+    const auto a_begin = reinterpret_cast<std::uintptr_t>(a.data);
+    const auto b_begin = reinterpret_cast<std::uintptr_t>(b.payload);
+    return a_begin < b_begin + b.payload_bytes && b_begin < a_begin + a.bytes();
+}
+
+// An FP8_E4M3FN_ROW_BF16S RowScale shared-expert matrix of `rows` x `inputs` (the FP8 Linear
+// payload contract; its validator throws std::invalid_argument).
+void require_fp8_matrix(const Weight& weight, std::int32_t rows, std::int32_t inputs,
+                        const char* what) {
+    require(weight.n == rows && weight.k == inputs, what);
+    static_cast<void>(detail::validate_fp8_weight(weight, kOp));
+}
+
+// The shared expert in the geometry's MoeSharedCodec; the other codec's fields must be empty.
+void require_shared_expert(const MoeGeometry& geometry, const MoeExpertBank& bank) {
+    const bool fp8_empty = bank.shared_gate.payload == nullptr &&
+                           bank.shared_up.payload == nullptr && bank.shared_down.payload == nullptr;
+    if (geometry.shared_codec == MoeSharedCodec::Nvfp4Record) {
+        require(fp8_empty, "the Flash-Next shared expert is shared_record; shared_gate, shared_up "
+                           "and shared_down must be empty");
+        require_tensor(
+            bank.shared_record, DType::U8,
+            static_cast<std::int32_t>(geometry.record_bytes(MoeExpertCodec::Nvfp4G16)), 1,
+            "shared_record must be contiguous U8 [NVFP4G16 record bytes of the geometry]");
+        require(reinterpret_cast<std::uintptr_t>(bank.shared_record.data) %
+                        static_cast<std::uintptr_t>(kMoeRecordAlignment) ==
+                    0,
+                "shared_record must be 256-byte aligned");
+    } else {
+        require(bank.shared_record.data == nullptr,
+                "the Qwen4 shared expert is FP8 row-scaled; shared_record must be empty");
+        require_fp8_matrix(bank.shared_gate, geometry.intermediate, geometry.hidden,
+                           "shared_gate must be FP8 [I,H]");
+        require_fp8_matrix(bank.shared_up, geometry.intermediate, geometry.hidden,
+                           "shared_up must be FP8 [I,H]");
+        require_fp8_matrix(bank.shared_down, geometry.hidden, geometry.intermediate,
+                           "shared_down must be FP8 [H,I]");
+    }
 }
 
 constexpr std::size_t align_up(std::size_t bytes) {
@@ -162,13 +204,7 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
                    "expert_table must be aligned contiguous I64 [E]");
     require_tensor(bank.matrix_scales, DType::FP32, 3, geometry.experts,
                    "matrix_scales must be aligned contiguous FP32 [E,3]");
-    require_tensor(bank.shared_record, DType::U8,
-                   static_cast<std::int32_t>(geometry.record_bytes(MoeExpertCodec::Nvfp4G16)), 1,
-                   "shared_record must be contiguous U8 [NVFP4G16 record bytes of the geometry]");
-    require(reinterpret_cast<std::uintptr_t>(bank.shared_record.data) %
-                    static_cast<std::uintptr_t>(kMoeRecordAlignment) ==
-                0,
-            "shared_record must be 256-byte aligned");
+    require_shared_expert(geometry, bank);
     require_tensor(bank.shared_matrix_scales, DType::FP32, 3, 1,
                    "shared_matrix_scales must be aligned contiguous FP32 [3]");
     const bool partial = local_experts != nullptr;
@@ -177,6 +213,9 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
           &bank.shared_record, &bank.shared_matrix_scales}) {
         require(!overlaps(y, *input), partial ? "partial must be disjoint from every input"
                                               : "y must be disjoint from every input");
+    }
+    for (const Weight* matrix : {&bank.shared_gate, &bank.shared_up, &bank.shared_down}) {
+        require(!overlaps(y, *matrix), "y must be disjoint from every input");
     }
     if (deferral != nullptr) {
         require_tensor(deferral->slots, DType::I64, geometry.experts, 1,
@@ -222,9 +261,14 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
         operands.deferred_slots = static_cast<const std::uint64_t*>(deferral->slots.data);
         operands.deferred_ready = deferral->ready;
     }
-    operands.matrix_scales        = static_cast<const float*>(bank.matrix_scales.data);
-    operands.f3_books             = bank.f3_books;
-    operands.shared_record        = static_cast<const std::uint8_t*>(bank.shared_record.data);
+    operands.matrix_scales            = static_cast<const float*>(bank.matrix_scales.data);
+    operands.f3_books                 = bank.f3_books;
+    operands.shared_record            = static_cast<const std::uint8_t*>(bank.shared_record.data);
+    const Weight* const shared_fp8[3] = {&bank.shared_gate, &bank.shared_up, &bank.shared_down};
+    for (std::size_t m = 0; m < operands.shared_fp8.size(); ++m) {
+        operands.shared_fp8[m] = {static_cast<const std::uint8_t*>(shared_fp8[m]->qdata),
+                                  static_cast<const std::uint16_t*>(shared_fp8[m]->scales)};
+    }
     operands.shared_matrix_scales = static_cast<const float*>(bank.shared_matrix_scales.data);
     if (local_experts == nullptr) {
         operands.y = static_cast<std::uint16_t*>(y.data);

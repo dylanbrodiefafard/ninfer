@@ -6,6 +6,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/linear/fp8/fp8_a16_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_w4a8_mma.cuh"
 
@@ -532,6 +533,102 @@ struct Nvfp4A8Codec {
     }
 };
 
+// FP8_E4M3FN_ROW_BF16S row-major matrices (a MoeSharedCodec::Fp8RowScale shared expert). Chunk
+// (r, q) of the record layout is read from the matrices themselves: the lane's local rows rho_k =
+// g + 8 k are the matrix rows fp8_shared_rows names, K offsets 128 q + kappa. Expanded A values
+// are the exact E4M3 codes (widened exactly to BF16 for A16); the BF16 row multipliers stay
+// outside the MMAs and scale each row's FP32 sum in matmul_item's epilogue.
+
+// A16: as the record codecs, lane c supplies K 32 c .. 32 c + 31 of each of its rows; step s takes
+// bytes 4 s .. 4 s + 3 (K 32 c + 4 s + {0,1} for a0/a1, + {2,3} for a2/a3).
+struct Fp8RowCodec {
+    const std::uint8_t* rows[4]{}; // row rho_k at K offset 32 c of chunk 0
+
+    struct Chunk {
+        uint4 words[4][2]; // [row k][half]: K 32 c + 16 half .. + 15
+    };
+
+    __device__ __forceinline__ void load(Chunk& chunk, int q) const {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const auto* source = reinterpret_cast<const uint4*>(rows[k] + kChunkK * q);
+            chunk.words[k][0]  = __ldcg(source);
+            chunk.words[k][1]  = __ldcg(source + 1);
+        }
+    }
+
+    using Prepared = Chunk;
+
+    __device__ __forceinline__ void prepare(const Chunk& loaded, Prepared& chunk) const {
+        chunk = loaded;
+    }
+
+    __device__ __forceinline__ void fragment(const Chunk& chunk, int step, int frag,
+                                             unsigned (&a)[4]) const {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            unsigned words[4];
+            unpack(chunk.words[2 * frag + r][step / 4], words);
+            const unsigned word = words[step % 4];
+            a[r]                = fp8_e4m3x2_to_bf16x2_bits(word);
+            a[r + 2]            = fp8_e4m3x2_to_bf16x2_bits(word >> 16);
+        }
+    }
+};
+
+// A8: one m16n8k32 step per 32 K as F3A8Codec (lane c supplies chunk K 32 s + 8 c .. + 7, slots
+// 4c..4c+3 then 16+4c..16+4c+3); the codes are the A operand unchanged and every block scale is 1.
+struct Fp8RowA8Codec {
+    static constexpr int kSteps = 4;
+    static constexpr int kARegs = 4;
+    const std::uint8_t* rows[4]{}; // row rho_k at K offset 8 c of chunk 0
+    int lane = 0;
+
+    struct Chunk {
+        uint2 codes[4][kSteps]; // [row k][step s]
+    };
+
+    __device__ __forceinline__ void load(Chunk& chunk, int q) const {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+#pragma unroll
+            for (int step = 0; step < kSteps; ++step) {
+                chunk.codes[k][step] =
+                    __ldcg(reinterpret_cast<const uint2*>(rows[k] + kChunkK * q + 32 * step));
+            }
+        }
+    }
+
+    using Prepared = Chunk;
+
+    __device__ __forceinline__ void prepare(const Chunk& loaded, Prepared& chunk) const {
+        chunk = loaded;
+    }
+
+    __device__ __forceinline__ void fragment(const Prepared& chunk, int step, int frag,
+                                             unsigned (&a)[kARegs], float (&scale)[2]) const {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            a[r]     = chunk.codes[2 * frag + r][step].x;
+            a[r + 2] = chunk.codes[2 * frag + r][step].y;
+            scale[r] = 1.0F;
+        }
+    }
+
+    using Activation = uint2;
+
+    __device__ __forceinline__ Activation activation(const std::uint8_t* row, int step,
+                                                     int slot) const {
+        const int c = lane % 4;
+        return load_vec<uint2>(row + staged_unit_a8(2 * step + c / 2, slot) * 16 + 8 * (c % 2));
+    }
+
+    __device__ __forceinline__ static void mma(float (&d)[4], const unsigned (&a)[kARegs],
+                                               const Activation& b) {
+        mma_fp8_e4m3(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b.x, b.y);
+    }
+};
+
 // The expert table holds record addresses as integers by contract.
 __device__ __forceinline__ std::uint8_t* table_address(std::uint64_t bits) {
     return reinterpret_cast<std::uint8_t*>(bits); // NOLINT(performance-no-int-to-ptr)
@@ -570,7 +667,28 @@ struct MatmulParams {
     std::uint16_t* contributions_bf16 = nullptr;
     F3Lut books[2]{};        // A16 GateUp: gate, up; Down: down twice
     F3Fp8Lut fp8_books[2]{}; // A8, as books
+    // MoeSharedCodec::Fp8RowScale shared expert: gate, up, down.
+    MoeSharedFp8Matrix shared_fp8[3]{};
 };
+
+// The matrix rows of the lane's local rows rho_k = g + 8 k (k in [0,4)) of 32-row tile `tile` of
+// an Fp8RowScale shared expert, and their BF16 row multipliers as FP32. GateUp: rho < 16 (k < 2) is
+// gate row 16 tile + rho, rho >= 16 up row 16 tile + rho - 16; Down: down row 32 tile + rho. The
+// row offsets are I64 (rows x K stays below 2^31 at registered shapes, but costs nothing).
+template <MoeGeometry G, Matrix M>
+__device__ __forceinline__ void fp8_shared_rows(const MatmulParams& p, int tile, int g,
+                                                const std::uint8_t* (&rows)[4],
+                                                float (&multipliers)[4]) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int rho = g + 8 * k;
+        const MoeSharedFp8Matrix matrix =
+            M == Matrix::Down ? p.shared_fp8[2] : p.shared_fp8[rho < 16 ? 0 : 1];
+        const int row  = M == Matrix::Down ? kTileRows * tile + rho : 16 * tile + rho % 16;
+        rows[k]        = matrix.codes + static_cast<std::int64_t>(row) * MatrixShape<G, M>::kK;
+        multipliers[k] = __bfloat162float(__ushort_as_bfloat16(__ldg(matrix.multipliers + row)));
+    }
+}
 
 // Activation unit u (8 BF16 at chunk K offset 8u) of token slot n is stored at unit position
 // u ^ ((u >> 2) & 2) ^ (n & 1) of its chunk row. A B-fragment load (below) has the eight lanes of
@@ -851,10 +969,14 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
 
     float acc[2][C / 8][4] = {};
     int ticket             = 0; // thread 0's claim
-    // The shared expert is an NVFP4G16 record outside the table; a deferred record keeps the codec
-    // tag of its table entry. Without F3 records in the geometry every record is read as NVFP4G16.
-    const bool shared_expert = job.expert == SlotShape<G>::kSharedExpert;
-    std::uint64_t entry      = reinterpret_cast<std::uintptr_t>(p.shared_record);
+    // An Nvfp4Record shared expert is an NVFP4G16 record outside the table; a deferred record keeps
+    // the codec tag of its table entry. Without F3 records in the geometry every record is read as
+    // NVFP4G16. An Fp8RowScale shared expert is read by the FP8 row codecs; its row multipliers
+    // (1 for routed jobs) scale the sums in the epilogue.
+    const bool shared_expert  = job.expert == SlotShape<G>::kSharedExpert;
+    constexpr bool kFp8Shared = G.shared_codec == MoeSharedCodec::Fp8RowScale;
+    float row_multipliers[4]  = {1.0F, 1.0F, 1.0F, 1.0F}; // rows rho_k, Fp8RowScale only
+    std::uint64_t entry       = reinterpret_cast<std::uintptr_t>(p.shared_record);
     if (!shared_expert) {
         entry = p.expert_table[job.expert];
         if (p.range == JobRange::Deferred) { entry = p.deferred[job.expert] | (entry & 1U); }
@@ -863,13 +985,30 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
     const std::int64_t chunk = f3 ? kMoeF3ChunkBytes : kMoeNvfp4ChunkBytes;
     const std::int64_t first =
         (P::Shape::kFirstChunk + static_cast<std::int64_t>(tile) * P::Shape::kChunks) * chunk;
-    const std::uint8_t* source = table_address(entry & ~std::uint64_t{1}) + first;
-    const auto run_codec       = [&](const auto& codec) {
+    // Integer address arithmetic: an Fp8RowScale shared job has no record (entry 0) and never
+    // reads source.
+    const std::uint8_t* source =
+        table_address((entry & ~std::uint64_t{1}) + static_cast<std::uint64_t>(first));
+    const auto run_codec = [&](const auto& codec) {
         with_column_blocks<C>(job.count, [&]<int Blocks>() {
             accumulate<G, M, C, A, Blocks>(codec, p, stages, columns, acc, ticket);
         });
     };
-    if constexpr (A == kA16) {
+    if constexpr (kFp8Shared) {
+        if (shared_expert) {
+            const std::uint8_t* rows[4];
+            fp8_shared_rows<G, M>(p, tile, g, rows, row_multipliers);
+            if constexpr (A == kA16) {
+                run_codec(Fp8RowCodec{
+                    {rows[0] + 32 * c, rows[1] + 32 * c, rows[2] + 32 * c, rows[3] + 32 * c}});
+            } else {
+                run_codec(Fp8RowA8Codec{
+                    {rows[0] + 8 * c, rows[1] + 8 * c, rows[2] + 8 * c, rows[3] + 8 * c}, lane});
+            }
+        } else {
+            run_codec(std::conditional_t<A == kA16, Nvfp4Codec, Nvfp4A8Codec>{source, lane});
+        }
+    } else if constexpr (A == kA16) {
         if constexpr (G.f3_records) {
             if (f3) {
                 run_codec(F3Codec{source, lane, {p.books[0], p.books[1]}});
@@ -907,9 +1046,11 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
     const float* scales = shared_expert
                               ? p.shared_matrix_scales
                               : p.matrix_scales + static_cast<std::int64_t>(job.expert) * 3;
-    // Thread (g, c) holds rows 16 frag + g (+8 for j >= 2) and slots 8 n + 2 c (+1 for odd j).
+    // Thread (g, c) holds rows 16 frag + g (+8 for j >= 2), i.e. rho_k for k = 2 frag + j / 2, and
+    // slots 8 n + 2 c (+1 for odd j).
     const auto scaled_sum = [&](int frag, int n, int j) {
-        const float sum = acc[frag][n][j];
+        float sum = acc[frag][n][j];
+        if constexpr (kFp8Shared) { sum *= row_multipliers[2 * frag + j / 2]; }
         return A == kA8 ? sum * row_scales[8 * n + 2 * c + (j & 1)] : sum;
     };
     if constexpr (P::kDirectStore) {
@@ -1514,10 +1655,11 @@ void launch_experts(const MoeExpertsOperands& operands, const MoeExpertsWorkspac
     }
 
     MatmulParams params;
-    params.expert_table         = operands.expert_table;
-    params.deferred             = operands.deferred_slots;
-    params.matrix_scales        = operands.matrix_scales;
-    params.shared_record        = operands.shared_record;
+    params.expert_table  = operands.expert_table;
+    params.deferred      = operands.deferred_slots;
+    params.matrix_scales = operands.matrix_scales;
+    params.shared_record = operands.shared_record;
+    std::copy(operands.shared_fp8.begin(), operands.shared_fp8.end(), params.shared_fp8);
     params.shared_matrix_scales = operands.shared_matrix_scales;
     params.sorted               = workspace.sorted;
     params.jobs                 = workspace.jobs;
