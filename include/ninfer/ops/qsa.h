@@ -239,7 +239,9 @@ void qsa_index_select(const Tensor& index_query, const QsaPagedState& state, con
 /**
  * Workspace bytes of qsa_selected_attention at a registered geometry (kFlashNextQsa or kQwen4Qsa)
  * for `queries` = W*B packed query columns and S selected-id slots per query. Throws
- * std::invalid_argument for an unregistered geometry.
+ * std::invalid_argument for an unregistered geometry. The geometry must be the one whose
+ * query_heads equals the head count of the q passed to qsa_selected_attention; an arena sized for
+ * another geometry may be too small, and then the Op's workspace allocation throws.
  */
 [[nodiscard]] std::size_t qsa_selected_attention_workspace_bytes(const QsaGeometry& geometry,
                                                                  std::int32_t queries,

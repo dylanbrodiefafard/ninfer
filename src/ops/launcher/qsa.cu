@@ -832,7 +832,8 @@ __global__ void __launch_bounds__(kSelectThreads)
         above_count += key > prefix ? 1 : 0;
         tie_count += key == prefix ? 1 : 0;
     }
-    // Separate sums: a range may hold up to 262144 ties (fewer than `budget` blocks are above).
+    // Separate sums: a range may hold up to kQsaMaximumCapacity / 4 ties (fewer than `budget`
+    // blocks are above).
     int above_total = 0;
     int tie_total   = 0;
     (void)block_exclusive_scan(above_count, warp_totals, &above_total);
@@ -1065,9 +1066,9 @@ __device__ __forceinline__ void decode_value_run(const ValueRun<Format>& run, fl
 // Grid (splits, 2 KV heads, W*B), block 128 (4 warps), for H = QueryHeads query heads of group
 // G = H / 2. The CTA owns selected ranks [split * split_slots, min(count, (split + 1) *
 // split_slots)) of packed column blockIdx.z and KV head g = blockIdx.y; its MMA rows are query
-// heads Gg + r (r < G; rows G..15 are zero). Lane
-// (g' = lane/4, c = lane%4) holds accumulator rows g' and g'+8 throughout. Each listed logical
-// slot is translated once, when its tile is staged, to its physical K/V row in the column's lane.
+// heads Gg + r (r < G; rows G..15 are zero). Lane (g' = lane/4, c = lane%4) holds accumulator rows
+// g' and g'+8 throughout. Each listed logical slot is translated once, when its tile is staged, to
+// its physical K/V row in the column's lane.
 //
 // Shared memory (AttentionShared, about 23 KiB): the query rows in the permuted logit order (after
 // the rank loop, the output rows [16][258] FP32), the tile's weights p = hi + lo as BF16 [16][72]

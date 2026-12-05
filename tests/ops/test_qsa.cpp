@@ -1374,8 +1374,12 @@ int run_full() {
     }
 
     for (const ops::QsaGeometry& geometry : {ops::kFlashNextQsa, ops::kQwen4Qsa}) {
-        failures += lanes_case(geometry, QsaKvFormat::NVFP4G16, QsaSelectBudget::Blocks512, 601U);
-        failures += lanes_case(geometry, QsaKvFormat::BF16, QsaSelectBudget::Blocks1024, 607U);
+        // Qwen4 rows use other seeds, so their geometry-independent selection adds coverage.
+        const std::uint32_t seed = geometry == ops::kFlashNextQsa ? 0U : 1000U;
+        failures +=
+            lanes_case(geometry, QsaKvFormat::NVFP4G16, QsaSelectBudget::Blocks512, 601U + seed);
+        failures +=
+            lanes_case(geometry, QsaKvFormat::BF16, QsaSelectBudget::Blocks1024, 607U + seed);
     }
     for (const ops::QsaGeometry& geometry : {ops::kFlashNextQsa, ops::kQwen4Qsa}) {
         for (const QsaKvFormat format : {QsaKvFormat::BF16, QsaKvFormat::NVFP4G16}) {
@@ -1424,7 +1428,9 @@ int run_sanitizer() {
         failures += select_tie_case(QsaSelectBudget::Blocks512, slots, 507U);
     }
     for (const ops::QsaGeometry& geometry : {ops::kFlashNextQsa, ops::kQwen4Qsa}) {
-        failures += lanes_case(geometry, QsaKvFormat::NVFP4G16, QsaSelectBudget::Blocks512, 513U);
+        const std::uint32_t seed = geometry == ops::kFlashNextQsa ? 0U : 1000U;
+        failures +=
+            lanes_case(geometry, QsaKvFormat::NVFP4G16, QsaSelectBudget::Blocks512, 513U + seed);
         for (const QsaKvFormat format : {QsaKvFormat::BF16, QsaKvFormat::NVFP4G16}) {
             failures += attention_case({geometry, format, 640, 520, {520, 0, 33}, 509U});
             failures +=
