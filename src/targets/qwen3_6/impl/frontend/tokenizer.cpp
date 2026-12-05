@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -807,31 +808,68 @@ void append_bpe_word(std::vector<int>& ids, std::string_view word, const BpePair
     }
 }
 
-void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool has_bpe_merges,
-                    const BpePairTable& pair_table, const std::array<int, 256>& byte_to_intern_id,
-                    const std::vector<int>& intern_emit_ids,
-                    const std::vector<std::size_t>& intern_emit_offsets, BpeScratch& scratch) {
+using MergeExceptionIds =
+    std::unordered_map<std::string, int, TransparentStringHash, std::equal_to<>>;
+
+// Borrowed views of one Tokenizer's ordinary-text encoding tables.
+struct BpeTables {
+    bool has_bpe_merges = false;
+    bool nfc_normalize  = false;
+    const BpePairTable& pair_table;
+    const std::array<int, 256>& byte_to_intern_id;
+    const std::vector<int>& intern_emit_ids;
+    const std::vector<std::size_t>& intern_emit_offsets;
+    const MergeExceptionIds& merge_exception_ids;
+};
+
+void append_bpe_ids(std::vector<int>& ids, std::string_view text, const BpeTables& tables,
+                    BpeScratch& scratch) {
     if (text.empty()) { return; }
-    if (!has_bpe_merges) {
+    if (!tables.has_bpe_merges) {
         throw std::invalid_argument(
             "Tokenizer::encode ordinary BPE text requires embedded merges.txt");
     }
 
     std::string normalized_storage;
     std::string_view normalized = text;
-    if (!is_ascii(text)) {
+    if (tables.nfc_normalize && !is_ascii(text)) {
         normalized_storage = uni::normalize_nfc(text);
         normalized         = normalized_storage;
     }
     for_each_qwen_word(normalized, [&](std::string_view word) {
-        append_bpe_word(ids, word, pair_table, byte_to_intern_id, intern_emit_ids,
-                        intern_emit_offsets, scratch);
+        if (!tables.merge_exception_ids.empty()) {
+            const auto exception = tables.merge_exception_ids.find(word);
+            if (exception != tables.merge_exception_ids.end()) {
+                ids.push_back(exception->second);
+                return;
+            }
+        }
+        append_bpe_word(ids, word, tables.pair_table, tables.byte_to_intern_id,
+                        tables.intern_emit_ids, tables.intern_emit_offsets, scratch);
     });
+}
+
+// tokenizer.json `normalizer`: absent or null applies none; only NFC is otherwise supported.
+bool load_nfc_normalizer(const Json& root, std::string_view label) {
+    const auto normalizer = root.find("normalizer");
+    if (normalizer == root.end() || normalizer->is_null()) { return false; }
+    if (normalizer->is_object() && normalizer->size() == 1 &&
+        require_string_field(*normalizer, "type", label) == "NFC") {
+        return true;
+    }
+    throw std::invalid_argument("Tokenizer supports only a null or NFC normalizer in " +
+                                std::string(label));
+}
+
+bool load_ignore_merges(const Json& model, std::string_view label) {
+    if (!model.contains("ignore_merges")) { return false; }
+    return require_bool_field(model, "ignore_merges", label);
 }
 
 } // namespace
 
-Tokenizer::Tokenizer(TokenizerResources resources) {
+Tokenizer::Tokenizer(TokenizerResources resources, TokenizerOptions options)
+    : literal_span_tokenization_(options.literal_spans) {
     if (resources.tokenizer_json.empty() || resources.tokenizer_config_json.empty() ||
         resources.generation_config_json.empty()) {
         throw std::invalid_argument("embedded tokenizer resources are empty");
@@ -852,7 +890,9 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     const Json root = read_json_asset(resources.tokenizer_json, tokenizer_label);
     const Json tokenizer_config =
         read_json_asset(resources.tokenizer_config_json, tokenizer_config_label);
-    const Json& model = require_object_field(root, "model", tokenizer_label);
+    const Json& model        = require_object_field(root, "model", tokenizer_label);
+    nfc_normalize_           = load_nfc_normalizer(root, tokenizer_label);
+    const bool ignore_merges = load_ignore_merges(model, tokenizer_label);
 
     VocabMetadata vocab_metadata                           = load_vocab(model, tokenizer_label);
     std::vector<std::string> id_to_token                   = std::move(vocab_metadata.id_to_token);
@@ -940,7 +980,10 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     for (const AddedToken& token : added_tokens_) {
         const auto index           = static_cast<std::size_t>(token.id);
         added_token_ids_.at(index) = 1;
-        if (token.special) { special_token_ids_.at(index) = 1; }
+        const bool visible =
+            std::find(options.visible_added_tokens.begin(), options.visible_added_tokens.end(),
+                      token.content) != options.visible_added_tokens.end();
+        if (token.special && !visible) { special_token_ids_.at(index) = 1; }
     }
 
     added_trie_.clear();
@@ -986,6 +1029,22 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         }
     }
     decoded_offsets_.back() = decoded_bytes_.size();
+
+    if (ignore_merges) {
+        BpeScratch scratch;
+        std::vector<int> merged;
+        for (std::size_t id = 0; id < id_to_token.size(); ++id) {
+            if (valid_token_ids_[id] == 0 || added_token_ids_[id] != 0) { continue; }
+            const std::string_view word(decoded_bytes_.data() + decoded_offsets_[id],
+                                        decoded_offsets_[id + 1] - decoded_offsets_[id]);
+            merged.clear();
+            append_bpe_word(merged, word, bpe_pair_table_, byte_to_intern_id_, intern_emit_ids_,
+                            intern_emit_offsets_, scratch);
+            if (merged.size() != 1 || merged.front() != static_cast<int>(id)) {
+                merge_exception_ids_.emplace(word, static_cast<int>(id));
+            }
+        }
+    }
 
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
 }
@@ -1078,6 +1137,13 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
                               EncodeOptions options,
                               std::span<const ByteSpan> literal_spans) const {
     BpeScratch scratch;
+    const BpeTables tables{.has_bpe_merges      = has_bpe_merges_,
+                           .nfc_normalize       = nfc_normalize_,
+                           .pair_table          = bpe_pair_table_,
+                           .byte_to_intern_id   = byte_to_intern_id_,
+                           .intern_emit_ids     = intern_emit_ids_,
+                           .intern_emit_offsets = intern_emit_offsets_,
+                           .merge_exception_ids = merge_exception_ids_};
     EncodedText encoded;
     if (text.empty()) { return encoded; }
     auto mark_prefix = [&](std::size_t byte_pos) {
@@ -1087,19 +1153,39 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
     };
     mark_prefix(0);
     if (!options.parse_added_tokens) {
-        append_bpe_ids(encoded.ids, text, has_bpe_merges_, bpe_pair_table_, byte_to_intern_id_,
-                       intern_emit_ids_, intern_emit_offsets_, scratch);
+        append_bpe_ids(encoded.ids, text, tables, scratch);
         mark_prefix(text.size());
         return encoded;
     }
 
     validate_literal_spans(text, literal_spans);
+    // Encodes text[begin, end), which holds no added-token match. A match never lies inside a
+    // literal span, so every span is wholly inside one such run; segmented spans split it.
+    std::size_t literal         = 0;
+    const auto append_unmatched = [&](std::size_t begin, std::size_t end) {
+        if (literal_span_tokenization_ == LiteralSpanTokenization::Contiguous) {
+            append_bpe_ids(encoded.ids, text.substr(begin, end - begin), tables, scratch);
+            return;
+        }
+        std::size_t cursor = begin;
+        while (cursor < end) {
+            while (literal < literal_spans.size() && literal_spans[literal].end <= cursor) {
+                ++literal;
+            }
+            std::size_t cut = end;
+            if (literal < literal_spans.size()) {
+                const ByteSpan span = literal_spans[literal];
+                cut                 = std::min(end, span.begin > cursor ? span.begin : span.end);
+            }
+            append_bpe_ids(encoded.ids, text.substr(cursor, cut - cursor), tables, scratch);
+            cursor = cut;
+        }
+    };
     std::size_t pos = 0;
     while (pos < text.size()) {
         const auto match = find_leftmost_added(text, pos, literal_spans);
         if (!match) {
-            append_bpe_ids(encoded.ids, text.substr(pos), has_bpe_merges_, bpe_pair_table_,
-                           byte_to_intern_id_, intern_emit_ids_, intern_emit_offsets_, scratch);
+            append_unmatched(pos, text.size());
             mark_prefix(text.size());
             break;
         }
@@ -1107,9 +1193,7 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
         const int match_index         = match->second;
         const AddedToken& match_token = added_tokens_[static_cast<std::size_t>(match_index)];
         if (match_pos > pos) {
-            append_bpe_ids(encoded.ids, text.substr(pos, match_pos - pos), has_bpe_merges_,
-                           bpe_pair_table_, byte_to_intern_id_, intern_emit_ids_,
-                           intern_emit_offsets_, scratch);
+            append_unmatched(pos, match_pos);
             mark_prefix(match_pos);
         }
 

@@ -3,10 +3,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -25,6 +27,31 @@ struct ByteSpan {
     std::size_t end   = 0;
 
     friend bool operator==(const ByteSpan&, const ByteSpan&) = default;
+};
+
+// How literal spans bound the byte-level BPE runs between added tokens.
+enum class LiteralSpanTokenization : std::uint8_t {
+    // Literal spans only suppress added-token matching. Each run between added tokens is
+    // pretokenized as one text, as a chat template's rendered string is.
+    Contiguous,
+    // Each literal span is also its own pretokenization run: BPE restarts at its begin and end, as
+    // a chat encoder that tokenizes every data segment separately produces.
+    Segmented,
+};
+
+struct TokenizerOptions {
+    LiteralSpanTokenization literal_spans = LiteralSpanTokenization::Contiguous;
+    // Contents of added tokens that decode as text even when tokenizer.json marks them special.
+    // Contents that name no added token are ignored.
+    std::span<const std::string_view> visible_added_tokens;
+};
+
+struct TransparentStringHash {
+    using is_transparent = void;
+
+    [[nodiscard]] std::size_t operator()(std::string_view text) const noexcept {
+        return std::hash<std::string_view>{}(text);
+    }
 };
 
 struct DecodeOptions {
@@ -73,7 +100,7 @@ struct AddedTrieNode {
 
 class Tokenizer {
 public:
-    explicit Tokenizer(TokenizerResources resources);
+    explicit Tokenizer(TokenizerResources resources, TokenizerOptions options = {});
 
     std::vector<int> encode(std::string_view text, EncodeOptions options = {},
                             std::span<const ByteSpan> literal_spans = {}) const;
@@ -114,6 +141,14 @@ private:
     std::vector<std::size_t> intern_emit_offsets_;
     std::array<int, 256> byte_to_intern_id_{};
     bool has_bpe_merges_ = true;
+    // tokenizer.json `normalizer`: null applies no normalization, NFC applies NFC.
+    bool nfc_normalize_                                = true;
+    LiteralSpanTokenization literal_span_tokenization_ = LiteralSpanTokenization::Contiguous;
+    // With `model.ignore_merges`, a pretokenized word that is a vocabulary entry encodes as that
+    // entry. Only the entries whose bytes BPE merges do not reproduce are stored, keyed by their
+    // bytes; every other entry encodes identically through merges.
+    std::unordered_map<std::string, int, TransparentStringHash, std::equal_to<>>
+        merge_exception_ids_;
     std::vector<AddedToken> added_tokens_;
     std::vector<AddedTrieNode> added_trie_;
     std::array<std::uint8_t, 256> added_start_bytes_{};
