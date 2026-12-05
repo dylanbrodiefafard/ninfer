@@ -4319,8 +4319,8 @@ fusion. S13d stays conditional on its prose result.
 9. Served C16 qualification on the final topology, then product limits.
 
 **Round-3 targets (2026-12-03).** A Fable review of the S14d profile (`deepseek-s14d`
-`260132b23`) ranked these remaining decode levers. All are bit-identical and transfer to two
-helpers. The durations are raw measurements from the S14d exports; the gains are estimates,
+`260132b23`) ranked items 1–6. Those items are bit-identical and transfer to two helpers. The
+durations are raw measurements from the S14d exports; the gains are estimates,
 each to be confirmed by its kill test.
 
 1. **S8 second token tile at T 9–16.** Going from C8 to C12 adds 16.4 µs per layer across the
@@ -4337,13 +4337,23 @@ each to be confirmed by its kill test.
      (5.5 vs. 3.46 µs isolated). Estimate −2 µs per layer when wide.
 
    Kill test: a graph-chain Op bench, then a P5 ABBA.
-3. **Engram gather before graph launch.** The delay from submission to the first GPU node
-   grows with pread count: 0.05 ms with no preads up to 0.36–0.59 ms with 90–235 preads at
-   C8/C12. Start the row I/O at `prepare()` and leave the host node only to join it. Estimate
-   up to 0.2–0.5 ms wide. Kill test: served C8 with zero preads against 4 GiB.
-4. **R9700 grouping folded into the import leader workgroup.** Removes one 6.2 µs HIP edge per
-   layer, 0.25 ms per round. This differs from the S13b one-launch and from K4. Kill test: the
-   S13b routed-chain bench at 30% and 57% ownership.
+3. **Engram gather before graph launch (S15d; dropped).** S14d's settled
+   node traces show that the delay from submission to the first GPU activity grows from 0.046 ms
+   with no preads to 0.36–0.59 ms with 90–235 preads at C8/C12. That first activity was the
+   module-0 upload in 1,263 of 1,304 rounds across the six code/prose cells, so in those rounds
+   nothing in the graph ran on the GPU while the first panel was read. Embedding has no graph
+   dependency on the gathers and sometimes starts before the first upload. The submission delay
+   is therefore not all recoverable by moving the reads. The unconditional read-ahead lost at
+   B12 in P5 code (results below). The revision probes at prepare time and dispatches read-ahead
+   only when at least one row misses both the RAM tier and the cache. All-hit rounds keep the
+   in-graph gathers and skip worker dispatch and joins, but still pay for the probe. The two
+   cache replays and upload edges stay the same. The revised candidate did not clear drift at
+   any width in prose P5; keep the incumbent in-graph gather.
+4. **R9700 grouping folded into the import leader workgroup.** Removes one HIP edge, measured
+   at about 6.2 µs per layer in the baseline traces (a helper-side ceiling of 0.25 ms per round).
+   This differs from the S13b one-launch and from K4. **S16a passed the repeated routed-chain
+   slowdown screen and the code P5 gate at every width, but no prose cell cleared drift; it is
+   held for pair P5** (results below).
 5. **PDL weight prologue for S8 kernels.** Load the first super-block before
    `wait_for_dependencies()`. This reads no extra bytes, unlike L2 prefetch. Estimate
    0.17–0.29 ms; the ceiling is 0.6 ms. S15c keeps the incumbent register tiles and K
@@ -4405,8 +4415,12 @@ each to be confirmed by its kill test.
    three-edge implementation; the output projections stay ordered.** The two-block repeat
    used 16.6 minutes of locked GPU time.
 6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
-   projection depend only on `attention_input`. Start them beside `q_a|kv`. Estimate
-   0.03–0.1 ms. Hoisting beats fusing the index chain because slice dominates it.
+   projection do not need the query rank or SWA ring. Start them beside `q_a|kv`. Estimated
+   gain: 0.03–0.1 ms. **S16b cleared the replicated code gate only at B1/B4; held for pair
+   re-measurement** (results below).
+7. **S16c: split the target shared expert over the 5090 and both R9700s. No-go at current
+   pricing.** Keep all widths at zero; collect pair traces before committing kernel work.
+   This item changes arithmetic. See the design and pricing below.
 
 **S15a, S8 second token tile (2026-12-03, not landed).** On the RTX 5090 (CUDA 13.1.115,
 `sm_120a`), the candidate assigned each eight-column tile its own warp at T = 9–16. The two
@@ -4465,7 +4479,374 @@ Ready for the next window:
 Ready for the second R9700:
 - S15e fused route select in `pair_mailbox_publish` (`deepseek-s15e`, `582966332` on S13e). It is reviewed. Run the pair Op oracle and sanitizers, then pair P5 ABBA against S13e at identical static placement, B1/B4/B8/B12/B16, code and prose.
 
-Remaining round-3 targets: item 4 (R9700 grouping fold) and item 6 (index hoist).
+Remaining round-3 targets: none open. Items 4 (R9700 grouping fold, S16a) and 6 (index
+hoist, S16b) were measured in the 2026-12-04 window and are held for the pair; item 7
+(pair shared-expert slice, S16c) is no-go at current pricing (results below).
+
+**S15d, Engram read-ahead (2026-12-04, dropped).** P5 code ABBA compared `e11e1a8ed`
+with `dff1ee249` on RTX 5090 + one static R9700 with the real IQ4_NL tier (4 GiB resident),
+16 code panels, 1,100 prompt tokens and 128 teacher-forced decode rounds per cell, p-less 1.5.
+All four runs passed correctness with identical non-speed reports. Throughput is aggregate
+settled decode tok/s; drift is the larger within-arm spread relative to the baseline mean.
+
+| Batch | Baseline mean | Candidate mean | Change | Drift |
+|---|---:|---:|---:|---:|
+| B1 | 115.9782 | 115.9270 | −0.044% | 0.376% |
+| B4 | 288.5726 | 288.4055 | −0.058% | 0.118% |
+| B8 | 408.3353 | 408.1433 | −0.047% | 0.050% |
+| B12 | 483.0404 | 482.5563 | **−0.100%** | 0.051% |
+| B16 | 576.2489 | 575.9711 | −0.048% | 0.064% |
+
+B12 lost in both adjacent pairs (−0.111%, −0.089%) and exceeded drift. No cell cleared the
+speed gate; the unconditional candidate stopped before prose or served testing.
+The code ABBA held both GPU locks and the build lock for 469 s. The B12 loss corresponds to
+about 25 µs per round; the P5 reports do not say how many preads the code rounds issued.
+On a zero-miss round the unconditional variant never dispatches the O_DIRECT pool. It still
+hands the two panels to the CPU worker, publishes each completion to the CUDA callbacks and
+checks completion after the forward. There is no extra CUDA stream synchronization on success.
+The miss-gated revision tests whether avoiding that host handoff helps without losing overlap
+on rounds that need to read from disk.
+
+**Miss-gated revision.** Prose P5 ABBA compared `e11e1a8ed` with `8a13e867d` on the same
+placement and 4 GiB tier, using 16 prose panels and the same prompt length and sampling setup.
+The first block timed out during its last leg; it is excluded from the results. The full rerun
+passed correctness on all four legs with identical non-speed reports.
+
+| Batch | Baseline mean (tok/s) | Candidate mean (tok/s) | Change | Drift |
+|---|---:|---:|---:|---:|
+| B1 | 50.6359 | 50.6523 | +0.032% | 0.147% |
+| B4 | 83.8086 | 83.9425 | +0.160% | 0.415% |
+| B8 | 112.6472 | 112.7638 | +0.104% | 0.286% |
+| B12 | 135.7124 | 135.7465 | +0.025% | 1.364% |
+| B16 | 164.7305 | 164.5575 | −0.105% | 0.178% |
+
+No cell improved beyond drift. B16 was slower in both pairs, but its mean was within drift.
+**Do not merge.** The failed prose gate stopped the revised code P5 and served C12 checks.
+Both GPU locks and the build lock were held for 787 s in the incomplete block and 790 s in the
+full block (1,577 s for the revision; 2,046 s including the original code ABBA).
+
+**S16a, R9700 import/group fusion (2026-12-04, held for the pair).** S14d and S12a ROCprof decode
+traces put the import→group and group→gate/up gaps at 6.08–6.16 µs (cell medians) on the
+serialized helper queue. The CUDA acquire traces showed only partial exposure behind local
+work. The candidate groups routes in the mapped import leader while the other workgroups
+copy activation codes. It preserves expert buckets, item sizing, the separate gate/up and down
+kernels, and slot-order merge. This avoids S13b's shared compute workgroup and K4's single-column
+restriction. Neither the trace gap nor the isolated Op gain measures whole-round savings.
+
+On one R9700 (`gfx1201`, ROCm core-10.0), the S13b routed bench compared separate import/group
+against fused import/group on the same already-published host-mapped packets. It rotated eight
+Zipf-like routes in 48-call HIP graphs without a profiler. The 5090, R9700 and build locks covered
+both ownership sweeps. Partial bytes and response words matched for full, shortened and Skip
+packets in all 24 cells. Each cell below is percent change in µs/call from the mean of the two
+baseline medians to the mean of the two candidate medians. `*` marks a pass: the slowest candidate
+was faster than the fastest baseline by more than the larger within-arm spread.
+
+| Codec pair (same codec in both projections) | Ownership | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|---:|
+| IQ1_M | 30% | −7.94%* | −2.73% | −1.49% | −0.78%* |
+| IQ2_XXS | 30% | −6.05%* | −3.00% | −1.26%* | −0.44% |
+| IQ2_XS | 30% | −7.27%* | −2.72% | −0.38% | −1.13%* |
+| IQ1_M | 57% | −4.02%* | −2.21% | −0.12% | −0.84% |
+| IQ2_XXS | 57% | −4.68%* | −1.10% | −0.85%* | −0.66% |
+| IQ2_XS | 57% | −3.68%* | −1.38% | −0.74%* | −0.75%* |
+
+The initial five-sample comparison established a gain in only 12/24 cells. The Op is a
+slowdown screen, not the merge gate. The repeat took 20 samples per leg in four alternating
+ABBA/BAAB blocks per cell. An effect cleared the screen's drift test when both legs beat both
+opposing legs by more than the larger within-arm spread in at least three blocks. Exactness
+passed again. Median block-mean latency fell 3.69–8.57% at B1 and 0.21–3.12% at B4–B12. Gains
+cleared drift in 23/24 cells; only 57%-owned IQ1_M B12 (−0.21%) stayed unresolved. No cell
+showed a replicated slowdown beyond drift. The HIP FP64 IQ test and CUDA/HIP split and IQ
+geometry mailbox tests passed (3/3).
+
+Single-helper P5 ABBA used static placement on the RTX 5090 + R9700, p-less 1.5, and 128
+teacher-forced rounds. Cells report mean baseline → candidate aggregate decode tok/s; `*`
+means both candidate legs exceeded both baseline legs by more than the larger within-arm spread.
+
+| Panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code | 115.890 → 116.914 (+0.88%)* | 289.299 → 290.857 (+0.54%)* | 410.808 → 413.119 (+0.56%)* | 487.264 → 489.505 (+0.46%)* |
+| Prose | 50.641 → 50.693 (+0.10%) | 84.329 → 83.774 (−0.66%) | 113.346 → 113.390 (+0.04%) | 137.798 → 137.986 (+0.14%) |
+
+All eight P5 runs passed parity with identical non-speed reports within each panel. All code
+cells cleared drift, but none of the prose cells did. Prose B4's mean fell 0.66%, within the
+1.61% within-candidate spread. **Hold for the pair; production keeps the separate grouping launch:** the
+one-helper P5 did not establish a whole-decode win on both panels. Physical-pair P5 remains unmeasured; 30% ownership
+on one GPU is not a pair result. The candidate and S13e pair port built with HIP and `-Werror`;
+the three affected host tests and pair mailbox CPU test passed. Locked GPU time, excluding lock
+waits: 17 s initial Op, 120 s repeat, 100 s focused tests, 308 s code P5 and 500 s prose P5
+(17 min 25 s total).
+
+**S16b, captured index hoist (2026-12-04, held for the pair).** Compared `8dbcc40f7` with the
+`93e364ab2` schedule on RTX 5090 + one static R9700, holding both GPU locks and the build lock
+per step. Code graph-node traces had 544 complete rounds per arm at T=1 and 32 at T=12.
+The index branch still finished after `q_b` at all eight index layers. Values below sum the
+eight index layers per round; join readiness is the later of the index merge and `q_b` ends.
+
+| T | Hoisted nodes overlapping `q_a\|kv` (µs/round, A → B) | `q_a\|kv` duration (µs/round, A → B) | `q_a\|kv` start to join readiness (µs/round, A → B) |
+|---:|---:|---:|---:|
+| 1 | 0 → 50.71 | 89.76 → 98.09 | 557.18 → 538.39 |
+| 12 | 0 → 34.36 | 131.67 → 141.35 | 640.94 → 598.24 |
+
+The trace demonstrates overlap and a shorter join span despite a slower `q_a|kv`; it is not
+an end-to-end speed measurement. Every P5 run verified 120 dense programmatic edges at T=1
+and T=12. For code and prose separately, all 1,905,070,080 dumped logit bytes per arm matched,
+including verification columns. Both arms used the same P5 harness and options.
+
+Untraced code P5 used 128 teacher-forced p-less 1.5 rounds per cell and static placement.
+Rates and drift are aggregate tok/s; drift is the larger within-arm leg difference.
+
+| Cell | A mean → B mean | Mean gain | Drift | Clears gate |
+|---|---:|---:|---:|---|
+| B1 | 115.8566 → 116.2614 | +0.4048 | 0.4813 | No |
+| B4 | 288.7596 → 289.2016 | +0.4420 | 0.4604 | No |
+| B8 | 408.0694 → 408.5457 | +0.4764 | 0.4453 | Yes |
+| B12 | 482.6080 → 483.3710 | +0.7630 | 0.5210 | Yes |
+| B16 | 576.1144 → 576.6138 | +0.4994 | 0.4585 | Yes |
+
+Both paired legs improved in every initial code cell, but B1 and B4 did not clear drift.
+The follow-up ran two more code ABBAs under one set of locks (ABBAABBA) and one prose ABBA
+under its own locks, with the same harness, placement and timing method. The eight-leg gate
+required all four paired differences to be positive and their mean to exceed the mean of the
+two four-leg drift bounds; the initial code ABBA was not pooled. The prose gate was unchanged.
+All timed legs again passed P5, with identical non-speed reports within each panel and 120
+dense programmatic edges at T=1 and T=12.
+
+| Cell | Code repeat A mean → B mean | Code gain / drift | Code gate | Prose A mean → B mean | Prose gain / drift | Prose gate |
+|---|---:|---:|---|---:|---:|---|
+| B1 | 115.9385 → 116.2309 | +0.2924 / 0.2051 | Pass | 50.6163 → 50.6479 | +0.0316 / 0.0589 | Fail |
+| B4 | 288.5062 → 289.1071 | +0.6009 / 0.3700 | Pass | 83.9154 → 84.0254 | +0.1100 / 0.0751 | Pass |
+| B8 | 407.6770 → 408.5889 | +0.9119 / 1.6165 | Fail | 112.3034 → 112.7839 | +0.4805 / 1.0876 | Fail |
+| B12 | 482.9491 → 482.6524 | −0.2967 / 1.7621 | Fail | 136.7664 → 136.2943 | −0.4721 / 1.1126 | Fail |
+| B16 | 576.0981 → 575.7147 | −0.3834 / 2.1732 | Fail | 164.7011 → 164.5724 | −0.1286 / 0.4197 | Fail |
+
+Code B1 and B4 improved in all six paired comparisons across the initial and repeat blocks.
+B1 passed both repeat blocks individually; B4 passed the eight-leg gate but was still inside
+drift in the first repeat block (gain 0.5334 tok/s vs. 0.5842 drift). The wide code cells did
+not replicate the initial ABBA gains, and only B4 cleared the prose gate. The negative mean
+changes at B12 and B16 were within drift in both panels, not established regressions. Neither
+panel cleared the every-cell gate: **do not merge on one helper; re-measure on the pair**.
+Two-helper qualification was not run.
+Locked GPU time: 29 min 52 s for the follow-up, 49 min 24 s total.
+
+**S16c, shared-expert slice on the pair (2026-12-04, no-go).**
+
+**What can move.** In `forward.cpp`, the FFN read fused into the attention mHC write produces
+`ffn_input_i8`; the primary shared `linear_pair`, the primary IQ Op, and the helper publish
+all consume it. `iq_expert_partition` just gathers the same 5,120 int8 codes and 160 FP32
+scales per included column; it does not requantize. The router consumes the companion BF16
+view, not the helper input. A shared intermediate row is independent through
+`SiLU(min(gate, 10)) * clamp(up, −10, 10)` and its 32-row A8 group. Take gate/up output rows
+and the matching input columns of down in 256-row Q5_K super-block increments, so both the
+stored weights and every A8 group remain intact. The Op returns a 5,120-element FP32 down
+partial; no change to the model formula or weight values is required.
+
+**No extra bytes is conditional.** Decode/verify publish compacts independently for each
+helper, and a helper with zero columns gets SKIP. An ordinary compact packet need not contain
+all the shared expert's inputs. For an initial byte-neutral design, assign distinct hot and
+cold bands and activate each band's offload only if the corresponding packet already has
+all `T` columns; otherwise compute that band on the primary. Use the existing device-local
+compact count (`N == T`) as the predicate on both sides, not a host decision, new wire word,
+or a race against the response. Put the optional hot prefix and cold suffix at opposite ends of the intermediate so the
+primary still projects a single contiguous range. A partial
+packet could in principle offload just its existing columns, but the primary must still read
+the band's weights for the missing columns. That saves no whole-band read, which is the point
+of the lever; do not trade it for masked column compute, extra input copies or a shared-only
+packet. Extending a compact packet would also add 5,808 B request and 10,240 B return per added
+column on that helper, before protocol overhead. Prefill, DSpark drafting, owner masks, IQ
+movement and SKIP stay unchanged. Keep the primary's full weights for fallback and prefill.
+
+**Sum and qualification.** On the baseline, the helper reduces weighted routed contributions
+in FP32 and rounds once to BF16 (`down_merge` in `iq_clamped_experts_helper.hip`). The primary
+adds its FP32 routed and shared results, widens and adds the present BF16 returns in FP32
+(hot then cold on the pair, absent terms omitted), then does the mHC write in FP32. This is not
+an FFN-output BF16 cast. The candidate rounds each helper's `IQ + shared band` to BF16, not
+`BF16(IQ) + BF16(band)`. The primary uses its residual band, so splitting changes FP32
+association and the operands to the BF16 quantizers. Greedy output can change; do not demand
+bit identity across these routes.
+
+Use an independent FP64 MoE oracle from the represented A8 input (`code × scale`), exact
+registered IQ and Q5_K values, and the original FP32 routing weights. Evaluate the full
+clamped SwiGLU and down sum; also evaluate the A8 profile by quantizing each 32-row hidden
+block independently, then applying the declared BF16 export and FP32 join boundaries for the
+tested placement. Check the dense gate/up and down dots independently with the S8 cancellation-
+aware absolute bound (`(2K/32 + 16) × 2^-24 × Σ |affine terms| |a|` for the matching FP32
+profile); for down, use the represented hidden codes/scales and separately check the hidden
+codec, including one-code ambiguity only at a quantizer boundary. Compare each merged helper
+partial against its A8 FP64 reference before transport (the existing IQ profile allowance is
+`2e-3` normwise, with `2e-3 × max |ref|` per element, plus the dense dot bounds); check exact
+BF16 RNE from the actual FP32 partial, and exact widen/add in the fixed order from these
+partials. Do not bound cancellation by the magnitude of the final joined value: at the model
+boundary compare against the §6 gates, and at the Op join sum the participating branch error
+bounds and the BF16 rounding terms on each exported value. Cover all IQ codec pairs, both
+banks, neither/one/both bands active, and the real `[2304,5120]` / `[5120,2304]` shapes and
+T = 1/4/8/12/16 plus enabled verify widths. P5 still requires same-placement graph/eager bit
+identity and sampling consistency, and compares changed routes by the route floor (mean KL
+≤ 0.025, top-1 ≥ 0.95). Require the real-weight model gate separately from the speed gate.
+
+**What the archived one-helper traces can measure.** For complete full-width CUDA graphs take
+publish end → acquire entry as the local window and the acquire kernel duration `A` as the
+join proxy. A short acquire (`A ≤ 10 µs`) is a *possible* primary-late layer, not proof: it
+includes SKIP and ready responses, and the Nsight kernel duration includes payload copy. The
+amount of positive primary slack is unobservable in those archives: acquire cannot report how
+early a ready packet arrived, and the separate HIP runs use different rounds and clocks. Use
+`max(A − 10 µs, 0)` only as a screened measure of exposed helper-side time. S12b device stamps
+exclude the copy, but only layer means survive and their HIP busy interval ends at the next
+import, not at response visibility. Do not subtract those means to invent a signed slack or
+interpret a short layer mean as a per-round count.
+
+| Panel / width | S14d complete rounds | S14d short layers/round at 10 µs (8–15 µs sensitivity) | S14d local / screened acquire (ms/round) | S12b layers with mean wait ≤ 10 µs / screened sum of means (ms) |
+|---|---:|---:|---:|---:|
+| Code C1 | 245 | 25.22 (20.47–28.35) | 2.704 / 0.305 | 24 / 0.102 |
+| Code C4 | — | — | — | 3 / 1.567 |
+| Code C8 | 234 | 8.25 (7.99–9.06) | 7.615 / 3.190 | 1 / 2.979 |
+| Code C12 | 219 | 6.81 (6.64–7.45) | 9.431 / 4.711 | 1 / 4.303 |
+| Prose C1 | 217 | 13.88 (10.48–17.20) | 3.313 / 0.788 | 1 / 0.715 |
+| Prose C4 | — | — | — | — |
+| Prose C8 | 202 | 6.05 (5.99–6.27) | 8.237 / 8.517 | 0 / 7.698 |
+| Prose C12 | 184 | 8.11 (8.04–8.41) | 12.089 / 10.075 | — |
+
+Layer detail matters: at code C8, zero-based layer 25 has 87% short acquires and 3.5 µs
+screened helper exposure on average; layer 38 has 7% and 194.8 µs. At late prose C8 the same
+layers have 29% / 152.6 µs and 11% / 327.3 µs. The separate S14d helper IQ spans at those
+layers are 136.7 / 340.9 µs on code and 370.4 / 468.3 µs on prose; these include gaps within
+the IQ chain, not the request/response delays. S12a adaptive repeats the general result:
+short layers/round at C1/C8 are 28.0/7.6 code and 12.4/5.1 prose. S11j static gives 26.3/22.2
+and 31.0/36.6, respectively, but local windows grow to 16.41 ms at code C8 and 56.71 ms at
+prose C8 with the mapped tail: that is not headroom on a tail-free pair. No requested archive
+contains a prose C4 branch trace. S14d predates S15c; its raw shared chain is 0.91 ms at C1
+(0.93/1.13 at C8/C12 including the quantizer), not all removable by shaving bytes. Use the
+pair model's 0.68 ms at C1 as the proportional saving budget and test the larger budget as a
+sensitivity, not as a measured post-PDL saving.
+
+**Pair replay, not a speed measurement.** Reuse §4.5/S10's ranked time-balanced placement
+and its per-layer cost on actual distinct route sets and exact per-helper compact coverage.
+Replay the S7c code and prose route dumps (four 300-token generations each, disjoint groups
+within sequences; C1/C4/C8/C12 have 1,200/300/148/100 groups per panel). These are one-helper
+generated routes, not a measured pair trajectory and not a proxy for settled S12o `PairBalance`.
+The nominal static split is 16.795/16.446/32.796 GB (primary/hot/cold); reserve the maximum
+priced 768-row band on each helper and solve again: 16.799/16.768/32.469 GB. The cold bank was
+already full to within 3.8 MB, so capacity is not free even though aggregate pair VRAM has
+slack. The second bank absorbs the pinned tail; it does not imply the primary's resident bank
+shrinks by a fixed amount, nor that prose follows the code prior. For each layer use
+`P = 17 µs + local_IQ_bytes/1.2 TB/s + envelopes/26 GB/s` and `H`, `C` from their own
+IQ bytes at 450 GB/s, 30 µs on Work, and the respective 26 / 6.5 GB/s link. With eligible
+slice fractions `f_h,f_c`, compute the signed saving from
+`max(P,H,C) − max(P − 17(f_h+f_c), H + cost_h, C + cost_c)`; sum within each round, then
+average. Layer maxima cannot be replaced by a maximum of round totals.
+
+| Panel / width | Layers/round with `P > max(H,C)` | Sum of positive primary margins (µs/round) | Full-packet layers/round, hot / cold | Free HIP compute ceiling, up to 768 rows/side (µs/round) | Both 256 rows, net (µs/round) |
+|---|---:|---:|---:|---:|---:|
+| Code C1 | 12.60 | 234.8 | 31.46 / 21.18 | 26.2 | −192.8 |
+| Code C4 | 9.36 | 213.6 | 18.53 / 5.78 | 5.6 | −114.2 |
+| Code C8 | 6.93 | 188.0 | 10.82 / 1.57 | 1.0 | −65.2 |
+| Code C12 | 4.98 | 148.4 | 7.05 / 0.52 | 0.2 | −41.7 |
+| Prose C1 | 0.25 | 1.9 | 27.99 / 39.05 | 0.5 | −239.6 |
+| Prose C4 | 0.02 | 0.2 | 15.30 / 37.19 | <0.1 | −232.0 |
+| Prose C8 | 0 | 0 | 9.32 / 35.58 | 0 | −221.4 |
+| Prose C12 | 0 | 0 | 6.29 / 34.31 | 0 | −213.3 |
+
+The positive margin is before checking packet eligibility; on code C1 much of it occurs when
+neither bank is eligible. The free-compute ceiling clips the margin by eligible primary work.
+Even with 640 GB/s slice reads, 15 µs exchange, and 23 µs primary work per layer, the prose
+free-compute ceiling is only 9.6/0.3/0/0 µs/round; the both-256 arm still loses
+163/163/155/150 µs. Randomizing positions within each sequence does not change the decision.
+The best layer/width table on the replay itself takes the best worse-panel mean over
+`{0,256,512,768}²`, with 0/3/6 µs of extra HIP cost per active side on top of its reads.
+No layer/width buys a positive worse-panel mean even at zero extra cost, allowing one side
+alone or requiring both sides in the table. Reserve-only placement movement is not a slice
+win: depending on panel and width it changes modelled MoE time by +1 to +45 µs on code and
+−7 to −73 µs on prose. Modelled negative gains are not measurements.
+
+**Cost and implementation if pair traces overturn the pricing.** The 40 target layers all use
+Q5_K; 176 bytes per 256 weights gives 973,209,600 bytes for shared gate/up/down. A band costs
+108.1 / 216.3 / 324.4 MB per helper at 256/512/768 rows (twice that at equal bands on both),
+plus per-call scratch and small descriptors; at 256 rows it reads 2.70 MB per participating
+layer and helper. This costs at least 4.22 µs at the 640 GB/s nameplate and 6.01 µs at the
+IQ model's 450 GB/s before fixed work, versus only 1.89 µs of primary credit per band. Treat
+450 GB/s as a proxy, not a Q5_K HIP result. There is no production HIP Q5_K or W8G32_F16S
+I8G32 projection in `src/ops/r9700`; M0's Q5_K prototype is CUDA. The helper source's `W8`
+is an IQ wave/column path, not support for the W8 weight codec. The three DSpark shared stages
+are W8G32_F16S (112.8 MB full across all three, 12.53 MB for a 256-row slice); they use their
+own input and are not carried in the target's helper packets. Do not add a W8 path or offload
+DSpark drafting for this lever.
+
+A credible Q5_K path would need gfx1201 SIMT dot4 at T=1 and packed int8 WMMA for wider T,
+with an affine minimum correction from the group code sum (not sent on the wire), and a
+fused clamp/group quantizer. Pack the disjoint gate/up rows and down K-blocks at startup,
+charge helper memory before sizing IQ banks, and preserve the no-tail inventory. Reuse the
+existing helper IQ gate/up phase for the shared tiles; make shared down an additional
+unweighted FP32 contributor to the existing response reduction with a checked publication
+order. No second response or extra BF16 boundary. A separate chain adds two dependencies
+before the same response; the observed ~6 µs HIP edge alone is comparable to the 256-row
+read cost, so it is not the path to qualify. The CUDA primary must actually skip the assigned
+range in gate/up and down when eligible (retune split-K and keep the S15c prologue on applicable
+routes), not just mask its output. These are changes to two dense device paths, the IQ response
+reduction and target placement/graph construction, not a mailbox flag alone. Budget separate
+Op oracle and sanitizer work on that path if admitted.
+
+**Policy and kill test.** A startup-frozen table by layer and executed packed width would give
+hot/cold rows and use the same per-side rule; no panel detector, completion race, round-to-round
+split change, or one-helper dispatch. Select zero for unmeasured widths (including packed
+verification widths), non-pair runs and prefill. The current recommendation is zero for
+**every** width. After pair topology and S12o settle, trace code and prose C1 first. Obtain
+matching per-layer primary branch end, both ready times or conservative bounds, and both
+compact counts. A zero-cost ceiling below observed drift kills the lever, regardless of
+HIP cost. Only if both panels exhibit enough *coincident* positive slack and coverage after
+charging the read floors should C4/C8/C12/C16 be traced for a table. Trace evidence can reject
+or justify a prototype; it cannot qualify it. A future merge needs a locked paired ABBA with
+measured gains beyond drift in every tested cell and no slower cell on the actual pair.
+
+**Round-4 targets (2026-12-04, Fable review of S17b).** A Fable review of the
+[S17b](#s17b-whole-decode-attribution-static-one-helper-2026-12-04) whole-decode
+attribution ranked these levers. The gains are the review's estimates, not measurements;
+each must pass its own gate.
+
+1. **S16a on the pair.** Pair P5, prose B8/B12 first.
+2. **S15e fused route select on the pair.**
+3. **Sparse-MQA independent tiles gated to T 4–8 (S18a, building).** Estimate 0.09 ms at B4
+   and 0.13 ms at B8.
+4. **mHC coefficient path at T 13–16 (S18b, building).** Estimate 0.2–0.45 ms at C16.
+5. **Excess on the R9700 gate/up → down edge (S18d probe).** About 4 µs per layer, 0.16 ms
+   per round.
+6. **S16b index hoist, re-measured on the pair.**
+7. **`output_a` I8G32 quantizer fusion at T 9–16 (S18c).** Estimate 0.08–0.12 ms at C12/C16.
+8. **Cold-link packet cost on the pair.** About 1.2 ms per round at C12 prose if full cold
+   packets dominate. Measure before designing.
+
+Pair re-measure order, after S12j and the S13e baseline: S15e (carrying S15b), S16a, S13d,
+S16b. Take per-layer acquire traces for both helpers first.
+
+The review flagged these limits of the S17b attribution:
+- Overlapping nodes are charged to the earliest node, so the charges are not budgets.
+- The net mapped-tail estimate is understated at wide widths, because layer 17 was excluded.
+- Wide prose estimates rest on code references.
+- Tracing overhead is uncorrected: the code C1 graph-launch control was 5% faster
+  (10.98 → 10.43 ms/round).
+- Sparse MQA is never separated from attention. It costs 12.0/23.5/30.3/35.6 µs per call at
+  C1/C8/C12/C16, 0.48–1.43 ms per round.
+
+**Night window 2026-12-04, outcome.**
+
+Dropped:
+- S15d Engram read-ahead (`deepseek-s15d`), including the miss-gated revision.
+- S16c shared-expert slice on the pair: no-go at current pricing; revisit only if pair traces
+  show coincident primary slack.
+
+Held:
+- S16a R9700 import/group fusion (`deepseek-s16a`, `d95ec54bc`), for the pair: code
+  +0.46–0.88% beyond drift at every B, prose within drift.
+- S16b captured index hoist (`deepseek-s16b`, `93e364ab2`): code B1/B4 beyond drift, wider
+  code and prose within drift. Re-measure on the pair.
+
+Inconclusive:
+- S17a hugetlb mailbox probe (§8.2): keep the production `cudaHostAlloc` backing and the
+  operator mitigation.
+
+Measured:
+- S17b whole-decode attribution, static one-helper, C1–C16
+  ([§8.2](#s17b-whole-decode-attribution-static-one-helper-2026-12-04)).
+
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
