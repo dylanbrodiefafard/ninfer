@@ -1170,6 +1170,52 @@ The FP8 head and `gdn_input_proj` at C1–C4 are already at 86–100% of their b
 ran twice: the first run, with 256 outputs, had no steady full-width rounds, because rows that
 finish prefill early decode during later rows' prefill.
 
+### 9.7c S7c drafter oracle (2026-12-05, work in progress, stopped at hand-over)
+
+Goal: decide whether the low Qwen4 DFlash2 acceptance (Section 9.7: greedy C1 K3 hops 0.69 / 0.68
+/ 0.57, mean accepted length 1.77 at T=1) is model behavior or an engine composition defect.
+
+**Delivered (unverified).** `tools/reference/qwen4_35b_a3b/dflash2.py`, an independent CPU
+(FP32, BF16 boundaries) forward of the causal drafter from the BF16 checkpoint with the target's
+BF16 embedding and head: context projection, five causal sliding-window layers with the grouped
+dynamic convolution, final norm, head and greedy candidate-selector walk, plus greedy acceptance
+on a target-greedy panel. It has not completed a run: no result exists, and the oracle itself is
+not yet checked against anything (its convolution and selector semantics are transcribed from
+the Flash-Next study oracle `fnstudy/dflash.py`, its causal mask from upstream `cb6b94f05`'s
+`causal_sliding_window_attention` contract).
+
+**Open lead: the feature taps.** The engine feeds the drafter the plain four-stream mean after
+target layers `[19,23,27,31,35]` (`Forward::capture_features`, `ops::stream_mean`), carried
+over from Flash-Next. Upstream ninfer `edee54290` instead captures the mixer input of layer L+1,
+that is, layer L+1's attention hyper-connection read (`hc_mix`: normalized streams weighted by a
+learned sigmoid gate), at `feature_slots[L+1]`; upstream adds `hc_stream_mean` in `cb6b94f05`
+but never calls it. Which definition the checkpoint was trained with is not public (the model
+card's SGLang branch `radixark/sglang-day0-qwen4` is not reachable; mainline SGLang `qwen4_exp`
+ignores its capture argument). The oracle evaluates both (`--taps stream-mean,hc-read`); the
+variant with clearly higher greedy acceptance identifies the training taps. If it is `hc-read`,
+the engine fix is to capture the layer-(L+1) attention read instead of the stream mean.
+
+**Inputs prepared.** Engine residual dump (unchanged S7 parity driver, prefill mode,
+`--residuals`; 24 s of locked 5090 time) of a 3 x 4608 panel: 4096-token prompts
+(`out/flashnext/long_tokens.i32` rows 0-2) followed by the S7 greedy plain-decode outputs
+(C1 row 0, C4 rows 1 and 2). Panel `out/s7c/panel3x4608.i32` and dumps `out/s7c/dump/` in the
+`qwen4-s7c` worktree (local, not committed; about 9 GB).
+
+**Remaining.**
+1. Run the oracle (CPU, a few minutes per sequence at stride 8):
+   `OMP_NUM_THREADS=8 <study venv python> -I tools/reference/qwen4_35b_a3b/dflash2.py --dump
+   out/s7c/dump --tokens out/s7c/panel3x4608.i32 --sequences 3 --first 4096 --K 7 --stride 8
+   --out out/s7c/oracle.json`; compare the stream-mean variant's hops with the engine's realized
+   greedy hops on the same rows (S7 `lanes/k3`, `lanes/k7`, C1) to validate the oracle as a model
+   of the engine, and the hc-read variant's hops against it.
+2. If hc-read wins: change the tap in `Forward::capture_features` (and the artifact contract
+   sentence in `docs/maintainer/qwen4-35b-a3b-artifact.md`, Section on the companion), add a
+   regression test against the oracle, review, then re-measure K3/K7 greedy and p-less 1.5 C1
+   acceptance with the S7 lanes-bench commands, and the speculation table if acceptance moves.
+3. If neither variant approaches the model card's acceptance, a per-hop engine logit dump
+   (a parity-driver mode capturing drafter top-16 per hop at fixed anchors) is the next check.
+4. AGENTS.md: the `src/targets/qwen4` family row already exists; no change made.
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
