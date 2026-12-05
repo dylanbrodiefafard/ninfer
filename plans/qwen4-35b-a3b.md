@@ -9,6 +9,31 @@ artifact contract (`docs/maintainer/qwen4-35b-a3b-artifact.md`) and the active r
 Values marked **[est]** are calculations from checkpoint shapes or scaled measurements, not
 measurements of this target; a stage gate replaces each one with a measurement.
 
+## 0. Status (2026-12-05)
+
+| Stage | Status | Record |
+|---|---|---|
+| S1 BF16 reference harness | done, except the DFlash2 acceptance part: the harness drafter is fixed to Flash-Next's non-causal geometry | §9.1 |
+| S2 quantization study | done; recipe selected | §9.2 |
+| S3 Op geometry | done | §9.3 |
+| S4 family Program extraction | done; Flash-Next bitwise identical | §9.4 |
+| S5 artifact, converter, binder, n-gram table | done | §9.5 |
+| S6 text path and retrieval | done; parity, KL and the 262K retrieval gate pass with NVFP4 and BF16 KV, and retrieval is 100% through 1M | §9.6 |
+| S7 causal DFlash2 companion | done to its gate; acceptance is suspect (below) | §9.7 |
+| S7a DFlash2 against MTP | not started | |
+| S7b kernel tuning | not started | |
+| S8 memory, placement, speed | not started | |
+| S9 serving | partly done: the chat template landed in S6; the rest is open | §9.6 finding 4 |
+
+Next steps, in order:
+1. **Check the drafter's correctness.** Acceptance is low and falls with depth: per-hop greedy at C1 is 0.69, 0.68, 0.57, and the mean accepted length is 1.77 at K3 (§9.7). The needed check is an independent CPU drafter oracle on engine feature dumps (§9.7 open item 2). Its suspects are the feature taps, the causal mask offset, the sliding window, the convolution phases and the stream-mean input. Then re-measure the speculation table.
+2. **S8.**
+   - Make the empty-tail fixed-slot placement explicit (§9.6 finding 1) and fix the cold-start misses.
+   - Let the adaptive policy turn the drafter off at high concurrency: it loses at C12, and K0 costs 2–9%.
+   - Measure p-less speed at C1 to C12.
+3. **S7b.** Profile, then tune Ops to 80% of their `tools.kdev` bounds. Start with the drafter feature projection (590 µs against a 51 µs bound) and QSA prefill selection at long context (§9.3, §9.6).
+4. **S9:** `reasoning_effort` `high` and `medium`, Qwen4 tool-call parsing, and the schema tests.
+
 ## 1. Local prerequisites
 
 | Input | Path |
@@ -16,6 +41,10 @@ measurements of this target; a stage gate replaces each one with a measurement.
 | BF16 checkpoint (`Qwen/Qwen4-35B-A3B`) | `/ssdpool2nvme/local_llm/models/qwen4-35b-a3b-bf16` |
 | Causal DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) | `/ssdpool2nvme/local_llm/models/qwen4-35b-a3b-dflash2` |
 | Upstream source | remote `upstream`, branch `dev` (Neroued/ninfer) |
+| Base artifact (S5 converter) | `models/qwen4-35b-a3b-nvfp4-fp8.ninfer` |
+| Artifact with the DFlash2 companion (S7 converter) | `models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer` |
+| N-gram table (S5 builder), on the ext4 boot NVMe | `/home/battlefront/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin`. The real-artifact tests read it from `NINFER_QWEN4_35B_A3B_NGRAM_TABLE`; set that variable explicitly, because the file has the same name as Flash-Next's table. |
+| S1/S2 study harness and payloads | `/home/battlefront/ai/study`. S6 results are in `/ssdpool2nvme/local_llm/qwen4-study/s6/`. |
 
 ## 2. Model facts
 
