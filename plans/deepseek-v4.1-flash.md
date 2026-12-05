@@ -4804,7 +4804,7 @@ each must pass its own gate.
 
 1. **S16a on the pair.** Pair P5, prose B8/B12 first.
 2. **S15e fused route select on the pair.**
-3. **Sparse-MQA independent tiles gated to T 4–8 (S18a, building).** Estimate 0.09 ms at B4
+3. **Sparse-MQA independent tiles, gated to T 6–8 and 14 (S18a, regated; GPU re-qualification pending).** Estimate 0.09 ms at B4
    and 0.13 ms at B8.
 4. **mHC coefficient path at T 13–16 (S18b, building).** Estimate 0.2–0.45 ms at C16.
 5. **Excess on the R9700 gate/up → down edge (S18d probe).** About 4 µs per layer, 0.16 ms
@@ -4894,9 +4894,10 @@ committed. Locked GPU time was 26 s, including one failed profiler start, plus w
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
-**S18a, width-gated sparse MQA merge launch (2026-12-05; Op-qualified, P5 pending a quiet host).**
+**S18a, width-gated sparse MQA merge launch (2026-12-05; regated to T = 6–8 and 14, GPU re-qualification pending).**
 The S11k independent-tile code was never committed, so S18a re-implemented the route from its
-record (`deepseek-s18a`: `17dfdbe54`, `723cff8d3`, `4d1feae57` on `a81e7313f`). With 640 key
+record (`deepseek-s18a`: `17dfdbe54`, `723cff8d3`, `4d1feae57` on `a81e7313f`, rebased as
+`b6b056a1e`, `821bc0f6b`, `f8cc93570` on `5a783153b`; the S18a-regate below replaces this gate). With 640 key
 slots (window plus 512 selected), the incumbent wants min(10, 170 / (4 T)) splits per (column,
 head group). It shrinks the cluster until the device holds that many clusters at once. On the
 RTX 5090 that cuts the splits at T = 3 (10 → 8), 4 (10 → 8), 5 (8 → 7), 6 (7 → 5), 7 (6 → 5),
@@ -4983,6 +4984,54 @@ and its second pair is 0.54 tok/s slower, beyond the 0.41 drift.
 Merge recommendation: hold, because the gated B4 cell does not clear the prose gate. A repeat
 prose ABBA at B4 would settle whether the second pair was noise. Restricting the gate to
 T = 6–8 and 14 would keep only widths that pass both panels.
+
+**S18a-regate (2026-12-05 evening, CPU only; GPU steps ready for the next quiet window).** The
+branch was rebased onto `5a783153b` (the base had moved by plan and dual-container script commits
+only; no Op source changed). `6dd1ade3a` replaces the cut-ratio rule with an explicit width set:
+`attention_plan` takes Launch only when the device cuts the cluster (clustered < wanted) and
+T ∈ {6, 7, 8, 14}. Every other width, T = 1–5 included, keeps the incumbent's cluster plan and
+code. The evidence per width:
+
+| T | Splits wanted → clustered | Cold Op (1,024 / 4,096 tokens) | Warm Op | P5 | Gate |
+|---|---|---:|---:|---|---|
+| 3, 4 | 10 → 8 | −1.5 to −4.1 µs | −3.0 to −4.5 µs | B4: code +0.76%, prose pair −0.54 beyond drift | dropped |
+| 5 | 8 → 7 | −0.37 / +0.05 µs (forced) | +1.2 µs (forced) | none | never taken |
+| 6, 7 | 7 → 5, 6 → 5 | −1.6 to −2.4 µs | +1.2 to +1.6 µs | none | kept (cold wins) |
+| 8 | 5 → 4 | −3.6 / −4.6 µs | −3.5 µs | B8: +0.26% code, +0.33% prose | kept |
+| 14 | 3 → 2 | −6.2 / −6.1 µs | −4.4 µs | none | kept |
+
+T = 5 was requested with the 5–8 band but is excluded: Launch forced there (the `abba-all`
+measurement build) ties or wins by 0.4 µs cold and loses 1.2 µs warm, so no measurement
+supports it. T = 14 stays on
+its own evidence: the largest cold and warm win of any width at both contexts, with drift at most
+0.10 µs, and no condition in which it loses. No P5 width runs T = 6, 7 or 14 (speed rounds decode
+at T = B), so their support is the Op ABBA alone; T = 6 and 7 also carry a warm-L2 loss.
+The T = 6 and 7 cold margins (1.6–2.4 µs) are close to the cold scatter between processes at
+widths with identical plans (up to about 2 µs, T = 9 and 10 above), so step 1 below re-measures
+them.
+
+The regate supersedes these earlier claims in this section:
+- The test edge cases are now T = 5 (cut, cluster, BF16) and T = 14 (Launch, I8G32), not T = 17.
+- The sanitizer cases exercise Launch only at T = 6 (the decode scenario); T = 4 is cluster again.
+- B4 batched decode no longer equals the B1 reference bit for bit: T = 4 is back to 8 clustered
+  splits, as in the incumbent.
+- The merge recommendation waits for the GPU steps below.
+With this gate B4 runs the incumbent's code, so its P5 cell must come back within drift, and B8
+is the only gated P5 cell.
+
+CPU checks: `-Werror` build of the Op test, bench and P5 tool (`/build/deepseek-s18a`, build lock,
+`--parallel 8`, `nice -n 10`); clang-tidy 22.1.8 on `sparse_mqa.cu` and the test, 0 diagnostics
+(run in `ninfer-builder-dylan`, the container with the pinned clang-tidy, over the dual build's
+compile database); the commit hook's format and lint passed. No CPU-side test covers the
+launcher.
+
+GPU steps for the next quiet window (`out/tmp-s18a/run-window.sh`, one step at a time under
+`gpu-step.sh`, which now requires `NINFER_GPU_NO_START` and `NINFER_GPU_FINISH`):
+1. `op-regate.sh` (about 2.5 min locked): plan probes, the FP64 oracle test, T = 1–16 bytewise
+   against the incumbent (asserted identical outside {6, 7, 8, 14}), memcheck, racecheck and
+   synccheck, then cold and warm Op ABBA at T = 4–8 and 14.
+2. P5 ABBA, one R9700 static, B1/4/8/12/16, code (about 8 min) then prose (about 13.5 min).
+Pass rule: B8 gains beyond drift on both panels; B1, B4, B12 and B16 stay within drift.
 
 ## 9. Risks, open questions and user decisions
 
