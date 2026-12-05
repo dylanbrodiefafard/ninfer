@@ -15,8 +15,10 @@
 
 namespace ninfer::ops {
 
-// The local-expert bitset covers every routed expert of the moe_experts geometry.
-static_assert(kMoeHelperExperts == kMoeExperts && kMoeExpertMaskWords * 32 == kMoeExperts);
+// The local-expert bitset covers every routed expert of the Flash-Next geometry, the only one with
+// the expert-helper split.
+static_assert(kMoeHelperExperts == kFlashNextMoe.experts &&
+              kMoeExpertMaskWords * 32 == kFlashNextMoe.experts);
 
 namespace {
 
@@ -45,6 +47,13 @@ constexpr std::size_t align_up(std::size_t bytes) {
     return (bytes + kWorkspaceAlign - 1) / kWorkspaceAlign * kWorkspaceAlign;
 }
 
+// The registered geometry with hidden width `hidden`, or null.
+const MoeGeometry* geometry_of_hidden(std::int32_t hidden) {
+    if (hidden == kFlashNextMoe.hidden) { return &kFlashNextMoe; }
+    if (hidden == kQwen4Moe.hidden) { return &kQwen4Moe; }
+    return nullptr;
+}
+
 // Region sizes of the workspace layout in detail::MoeExpertsWorkspace, in allocation order; the
 // four A8 encodings are zero for A16, and the contributions are FP32 or BF16 by the token count.
 struct WorkspaceBytes {
@@ -60,28 +69,32 @@ struct WorkspaceBytes {
     std::size_t contributions;
 };
 
-constexpr WorkspaceBytes workspace_bytes(std::int32_t tokens, MoeActivationProfile profile) {
-    const auto rows        = static_cast<std::size_t>(tokens);
-    const auto assignments = rows * detail::kMoeSlots;
-    const bool a8          = profile == MoeActivationProfile::A8;
-    const auto max_jobs    = static_cast<std::size_t>(
-        detail::moe_experts_max_jobs(tokens, detail::moe_experts_token_tile(tokens, profile)));
+constexpr WorkspaceBytes workspace_bytes(const MoeGeometry& geometry, std::int32_t tokens,
+                                         MoeActivationProfile profile) {
+    const auto rows         = static_cast<std::size_t>(tokens);
+    const auto assignments  = rows * static_cast<std::size_t>(detail::moe_experts_slots(geometry));
+    const auto hidden       = static_cast<std::size_t>(geometry.hidden);
+    const auto intermediate = static_cast<std::size_t>(geometry.intermediate);
+    const bool a8           = profile == MoeActivationProfile::A8;
+    const auto max_jobs     = static_cast<std::size_t>(detail::moe_experts_max_jobs(
+        geometry, tokens, detail::moe_experts_token_tile(tokens, profile)));
     return {max_jobs * sizeof(detail::MoeJob),
             sizeof(detail::MoeJobSchedule),
             assignments * sizeof(std::int32_t),
             assignments * sizeof(float),
-            assignments * kMoeIntermediate * sizeof(std::uint16_t),
-            a8 ? rows * kMoeHidden : 0,
+            assignments * intermediate * sizeof(std::uint16_t),
+            a8 ? rows * hidden : 0,
             a8 ? rows * sizeof(float) : 0,
-            a8 ? assignments * kMoeIntermediate : 0,
+            a8 ? assignments * intermediate : 0,
             a8 ? assignments * sizeof(float) : 0,
-            assignments * kMoeHidden *
+            assignments * hidden *
                 (moe_bf16_contributions(tokens) ? sizeof(std::uint16_t) : sizeof(float))};
 }
 
 // High-water bytes from a 256-byte aligned cursor: internal alignment gaps, no trailing padding.
-constexpr std::size_t workspace_total(std::int32_t tokens, MoeActivationProfile profile) {
-    const WorkspaceBytes bytes = workspace_bytes(tokens, profile);
+constexpr std::size_t workspace_total(const MoeGeometry& geometry, std::int32_t tokens,
+                                      MoeActivationProfile profile) {
+    const WorkspaceBytes bytes = workspace_bytes(geometry, tokens, profile);
     return align_up(bytes.jobs) + align_up(bytes.schedule) + align_up(bytes.sorted) +
            align_up(bytes.weights) + align_up(bytes.gated) + align_up(bytes.x_codes) +
            align_up(bytes.x_scales) + align_up(bytes.gated_codes) + align_up(bytes.gated_scales) +
@@ -90,8 +103,13 @@ constexpr std::size_t workspace_total(std::int32_t tokens, MoeActivationProfile 
 
 } // namespace
 
-std::size_t moe_experts_workspace_capacity_bytes(std::int32_t max_tokens,
+std::size_t moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry,
+                                                 std::int32_t max_tokens,
                                                  MoeActivationProfile profile) {
+    if (geometry != kFlashNextMoe && geometry != kQwen4Moe) {
+        throw std::invalid_argument(
+            "moe_experts_workspace_capacity_bytes: geometry must be kFlashNextMoe or kQwen4Moe");
+    }
     if (max_tokens < 1 || max_tokens > kMoeMaxTokens) {
         throw std::invalid_argument(
             "moe_experts_workspace_capacity_bytes: max_tokens must be in [1,16384]");
@@ -100,7 +118,7 @@ std::size_t moe_experts_workspace_capacity_bytes(std::int32_t max_tokens,
     // narrow to BF16 above 48 tokens), so take the maximum.
     std::size_t capacity = 0;
     for (std::int32_t tokens = 1; tokens <= max_tokens; ++tokens) {
-        capacity = std::max(capacity, workspace_total(tokens, profile));
+        capacity = std::max(capacity, workspace_total(geometry, tokens, profile));
     }
     return capacity;
 }
@@ -113,34 +131,40 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
          const Tensor& shared_scale, const MoeExpertBank& bank, MoeActivationProfile profile,
          const Tensor* local_experts, Tensor& y, WorkspaceArena& workspace, cudaStream_t stream,
          const MoeExpertsDeferral* deferral) {
-    const std::int32_t tokens = x.ne[1];
+    const std::int32_t tokens     = x.ne[1];
+    const MoeGeometry* registered = geometry_of_hidden(x.ne[0]);
+    require(registered != nullptr, "x must be BF16 [2560,T] (Flash-Next) or [2048,T] (Qwen4)");
+    const MoeGeometry& geometry = *registered;
     require(tokens >= 1 && tokens <= kMoeMaxTokens, "T must be in [1,16384]");
     require(profile == MoeActivationProfile::A16 || profile == MoeActivationProfile::A8,
             "profile must be A16 or A8");
-    require_tensor(x, DType::BF16, kMoeHidden, tokens,
-                   "x must be aligned contiguous BF16 [2560,T]");
-    require_tensor(expert_ids, DType::I32, kMoeTopK, tokens,
-                   "expert_ids must be aligned contiguous I32 [10,T]");
-    require_tensor(route_weights, DType::FP32, kMoeTopK, tokens,
-                   "route_weights must be aligned contiguous FP32 [10,T]");
+    require_tensor(x, DType::BF16, geometry.hidden, tokens,
+                   "x must be aligned contiguous BF16 [H,T]");
+    require_tensor(expert_ids, DType::I32, geometry.top_k, tokens,
+                   "expert_ids must be aligned contiguous I32 [k,T]");
+    require_tensor(route_weights, DType::FP32, geometry.top_k, tokens,
+                   "route_weights must be aligned contiguous FP32 [k,T]");
     require_tensor(shared_scale, DType::FP32, tokens, 1,
                    "shared_scale must be aligned contiguous FP32 [T]");
     if (local_experts == nullptr) {
-        require_tensor(y, DType::BF16, kMoeHidden, tokens,
-                       "y must be aligned contiguous BF16 [2560,T]");
+        require_tensor(y, DType::BF16, geometry.hidden, tokens,
+                       "y must be aligned contiguous BF16 [H,T]");
     } else {
-        require_tensor(y, DType::FP32, kMoeHidden, tokens,
+        require(geometry == kFlashNextMoe,
+                "moe_experts_local_partial exists only at the Flash-Next geometry");
+        require_tensor(y, DType::FP32, geometry.hidden, tokens,
                        "partial must be aligned contiguous FP32 [2560,T]");
         require_tensor(*local_experts, DType::I32, kMoeExpertMaskWords, 1,
                        "local_experts must be aligned contiguous I32 [16]");
         require(!overlaps(y, *local_experts), "partial must be disjoint from local_experts");
     }
-    require_tensor(bank.expert_table, DType::I64, kMoeExperts, 1,
-                   "expert_table must be aligned contiguous I64 [512]");
-    require_tensor(bank.matrix_scales, DType::FP32, 3, kMoeExperts,
-                   "matrix_scales must be aligned contiguous FP32 [512,3]");
-    require_tensor(bank.shared_record, DType::U8, static_cast<std::int32_t>(kMoeNvfp4RecordBytes),
-                   1, "shared_record must be contiguous U8 [2764800]");
+    require_tensor(bank.expert_table, DType::I64, geometry.experts, 1,
+                   "expert_table must be aligned contiguous I64 [E]");
+    require_tensor(bank.matrix_scales, DType::FP32, 3, geometry.experts,
+                   "matrix_scales must be aligned contiguous FP32 [E,3]");
+    require_tensor(bank.shared_record, DType::U8,
+                   static_cast<std::int32_t>(geometry.record_bytes(MoeExpertCodec::Nvfp4G16)), 1,
+                   "shared_record must be contiguous U8 [NVFP4G16 record bytes of the geometry]");
     require(reinterpret_cast<std::uintptr_t>(bank.shared_record.data) %
                     static_cast<std::uintptr_t>(kMoeRecordAlignment) ==
                 0,
@@ -155,8 +179,8 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
                                               : "y must be disjoint from every input");
     }
     if (deferral != nullptr) {
-        require_tensor(deferral->slots, DType::I64, kMoeExperts, 1,
-                       "deferral slots must be aligned contiguous I64 [512]");
+        require_tensor(deferral->slots, DType::I64, geometry.experts, 1,
+                       "deferral slots must be aligned contiguous I64 [E]");
         require(deferral->ready != nullptr, "deferral needs a ready event");
         require(!overlaps(y, deferral->slots),
                 partial ? "partial must be disjoint from the deferral slots"
@@ -164,7 +188,7 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
     }
 
     auto scope                 = workspace.scope();
-    const WorkspaceBytes bytes = workspace_bytes(tokens, profile);
+    const WorkspaceBytes bytes = workspace_bytes(geometry, tokens, profile);
     const auto carve           = [&](std::size_t size) {
         return workspace.alloc_bytes(size, kWorkspaceAlign).data;
     };
@@ -187,6 +211,7 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
     }
 
     detail::MoeExpertsOperands operands;
+    operands.geometry      = geometry;
     operands.profile       = profile;
     operands.x             = static_cast<const std::uint16_t*>(x.data);
     operands.expert_ids    = static_cast<const std::int32_t*>(expert_ids.data);
@@ -242,11 +267,12 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
                t.ne[3] == 1 && t.is_contiguous() && t.data != nullptr &&
                (reinterpret_cast<std::uintptr_t>(t.data) % 16) == 0;
     };
-    if (!valid(x, DType::BF16, kMoeHidden, tokens)) {
-        fail("x must be aligned contiguous BF16 [2560,T]");
+    const MoeGeometry* geometry = geometry_of_hidden(x.ne[0]);
+    if (geometry == nullptr || !valid(x, DType::BF16, geometry->hidden, tokens)) {
+        fail("x must be aligned contiguous BF16 [H,T], H = 2560 (Flash-Next) or 2048 (Qwen4)");
     }
-    if (!valid(codes, DType::FP8_E4M3FN, kMoeHidden, tokens)) {
-        fail("codes must be aligned contiguous FP8_E4M3FN [2560,T]");
+    if (!valid(codes, DType::FP8_E4M3FN, geometry->hidden, tokens)) {
+        fail("codes must be aligned contiguous FP8_E4M3FN [H,T]");
     }
     if (!valid(scales, DType::FP32, tokens, 1)) {
         fail("scales must be aligned contiguous FP32 [T]");
@@ -254,7 +280,7 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
     if (overlaps(codes, x) || overlaps(scales, x) || overlaps(codes, scales)) {
         fail("codes and scales must be disjoint from x and from each other");
     }
-    detail::moe_activation_quantize_launch(static_cast<const std::uint16_t*>(x.data),
+    detail::moe_activation_quantize_launch(*geometry, static_cast<const std::uint16_t*>(x.data),
                                            static_cast<std::uint8_t*>(codes.data),
                                            static_cast<float*>(scales.data), tokens, stream);
 }

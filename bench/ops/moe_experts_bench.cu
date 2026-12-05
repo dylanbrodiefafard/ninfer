@@ -1,12 +1,14 @@
-// Public benchmark of one Qwen3.8-Flash-Next routed-expert layer (ninfer::ops::moe_experts).
+// Public benchmark of one routed-expert layer (ninfer::ops::moe_experts) at a registered geometry,
+// Qwen3.8-Flash-Next (the default) or Qwen4-35B-A3B (--geometry qwen4).
 //
-// Every routed expert has its own record (32 of the 512 in NVFP4G16, the rest in F3G32, close to
-// the chosen mix); the shared expert is an NVFP4G16 record in VRAM. One measurement is one CUDA
+// Every routed expert has its own record (Flash-Next: 32 of the 512 in NVFP4G16, the rest in F3G32,
+// close to the chosen mix; Qwen4: all 256 in NVFP4G16); the shared expert is an NVFP4G16 record in
+// VRAM. One measurement is one CUDA
 // Graph replay of the Op with the L2 flushed beforehand. Bytes count each distinct routed record
 // once: host records as PCIe bytes, VRAM records plus the shared record as DRAM bytes.
 //
 // Two suites:
-//   placement  ten distinct uniformly random experts per token, or skewed (per-expert bias, so
+//   placement  k distinct uniformly random experts per token, or skewed (per-expert bias, so
 //              fewer distinct experts and some with more tokens than one tile), with every record
 //              in VRAM, in device-mapped pinned host memory, or mixed (odd experts on the host);
 //              no deferral. Each point runs the activation profiles --activations selects (A16,
@@ -49,12 +51,19 @@ namespace {
 constexpr std::size_t kL2FlushBytes       = 256ULL << 20;
 constexpr double kRtx5090SustainedReadGBs = 1674.5;
 // Kernel reads of mapped pinned memory on the PCIe Gen5 link (the fill microbenchmark's roof).
-constexpr double kPcieMappedReadGBs  = 48.0;
-constexpr double kSharedExpertBytes  = static_cast<double>(ops::kMoeNvfp4RecordBytes);
-constexpr double kFlopsPerAssignment = 2.0 * 3.0 * ops::kMoeHidden * ops::kMoeIntermediate;
+constexpr double kPcieMappedReadGBs = 48.0;
 
-ops::MoeExpertCodec codec_of(int expert) {
-    return expert % 16 == 0 ? ops::MoeExpertCodec::Nvfp4G16 : ops::MoeExpertCodec::F3G32;
+double shared_expert_bytes(const ops::MoeGeometry& geometry) {
+    return static_cast<double>(geometry.record_bytes(ops::MoeExpertCodec::Nvfp4G16));
+}
+
+double flops_per_assignment(const ops::MoeGeometry& geometry) {
+    return 2.0 * 3.0 * geometry.hidden * geometry.intermediate;
+}
+
+ops::MoeExpertCodec codec_of(const ops::MoeGeometry& geometry, int expert) {
+    return !geometry.f3_records || expert % 16 == 0 ? ops::MoeExpertCodec::Nvfp4G16
+                                                    : ops::MoeExpertCodec::F3G32;
 }
 
 class PinnedHost {
@@ -116,17 +125,19 @@ struct Records {
     std::size_t bytes = 0;
 };
 
-Records record_layout() {
+Records record_layout(const ops::MoeGeometry& geometry) {
     Records records;
-    for (int expert = 0; expert < ops::kMoeExperts; ++expert) {
+    for (int expert = 0; expert < geometry.experts; ++expert) {
         records.offsets.push_back(records.bytes);
-        records.bytes += static_cast<std::size_t>(ops::moe_expert_record_bytes(codec_of(expert)));
+        records.bytes +=
+            static_cast<std::size_t>(geometry.record_bytes(codec_of(geometry, expert)));
     }
     return records;
 }
 
-// The shared inputs of every point: the record stores and the layer's scales.
+// The shared inputs of every point: the geometry, the record stores and the layer's scales.
 struct Stores {
+    ops::MoeGeometry geometry = ops::kFlashNextMoe;
     Records records;
     void* device                      = nullptr;
     void* mapped                      = nullptr;
@@ -150,38 +161,40 @@ bool host_resident(Placement placement, int expert) {
     return placement == Placement::Host || (placement == Placement::Mixed && expert % 2 == 1);
 }
 
-std::vector<std::int32_t> make_routes(int tokens, Routing routing, std::uint32_t seed) {
+std::vector<std::int32_t> make_routes(const ops::MoeGeometry& geometry, int tokens, Routing routing,
+                                      std::uint32_t seed) {
     std::mt19937 rng(seed);
     std::normal_distribution<double> normal(0.0, 1.0);
-    std::vector<double> bias(ops::kMoeExperts, 0.0);
+    std::vector<double> bias(geometry.experts, 0.0);
     if (routing == Routing::Skewed) {
         for (auto& b : bias) { b = 2.0 * normal(rng); }
     }
     std::vector<std::int32_t> ids;
-    std::vector<int> order(ops::kMoeExperts);
-    std::vector<double> logits(ops::kMoeExperts);
+    std::vector<int> order(geometry.experts);
+    std::vector<double> logits(geometry.experts);
     for (int t = 0; t < tokens; ++t) {
         for (std::size_t e = 0; e < logits.size(); ++e) { logits[e] = bias[e] + 1.5 * normal(rng); }
         std::iota(order.begin(), order.end(), 0);
         std::partial_sort(
-            order.begin(), order.begin() + ops::kMoeTopK, order.end(), [&](int a, int b) {
+            order.begin(), order.begin() + geometry.top_k, order.end(), [&](int a, int b) {
                 return logits[static_cast<std::size_t>(a)] > logits[static_cast<std::size_t>(b)];
             });
-        ids.insert(ids.end(), order.begin(), order.begin() + ops::kMoeTopK);
+        ids.insert(ids.end(), order.begin(), order.begin() + geometry.top_k);
     }
     return ids;
 }
 
 // Routes of `lanes` lanes of `lane_tokens` consecutive tokens, lane-major. A lane's first token
-// routes to ten distinct uniformly random experts; each later token keeps every expert of the
+// routes to k distinct uniformly random experts; each later token keeps every expert of the
 // previous token with probability 0.4 and fills the other slots with uniformly random experts it
 // does not hold yet. On the recorded Flash-Next decode routes (four lanes, 2048 rounds, 48 layers),
 // windows of 1 / 2 / 4 / 5 lanes x 4 consecutive tokens route to 27.3 / 54.5 / 102.5 / 125.5
 // distinct experts per layer; this model gives 27.5 / 53.7 / 101.8 / 123.7.
-std::vector<std::int32_t> make_lane_routes(int lanes, int lane_tokens, std::uint32_t seed) {
+std::vector<std::int32_t> make_lane_routes(const ops::MoeGeometry& geometry, int lanes,
+                                           int lane_tokens, std::uint32_t seed) {
     constexpr double kKeep = 0.4;
     std::mt19937 rng(seed);
-    std::uniform_int_distribution<int> expert_draw(0, ops::kMoeExperts - 1);
+    std::uniform_int_distribution<int> expert_draw(0, geometry.experts - 1);
     std::bernoulli_distribution keep(kKeep);
     std::vector<std::int32_t> ids;
     for (int lane = 0; lane < lanes; ++lane) {
@@ -191,7 +204,7 @@ std::vector<std::int32_t> make_lane_routes(int lanes, int lane_tokens, std::uint
             for (const std::int32_t expert : previous) {
                 if (keep(rng)) { token.push_back(expert); }
             }
-            while (token.size() < static_cast<std::size_t>(ops::kMoeTopK)) {
+            while (token.size() < static_cast<std::size_t>(geometry.top_k)) {
                 const std::int32_t expert = expert_draw(rng);
                 if (std::find(token.begin(), token.end(), expert) == token.end()) {
                     token.push_back(expert);
@@ -208,8 +221,8 @@ std::vector<std::int32_t> make_lane_routes(int lanes, int lane_tokens, std::uint
 struct Point {
     ops::MoeActivationProfile profile = ops::MoeActivationProfile::A16;
     std::vector<std::int32_t> ids;
-    std::vector<bool> host;        // [512]: record read through mapped host memory
-    std::vector<bool> deferred;    // [512]: record read from its VRAM slot after `ready`
+    std::vector<bool> host;        // [E]: record read through mapped host memory
+    std::vector<bool> deferred;    // [E]: record read from its VRAM slot after `ready`
     bool with_deferral    = false; // pass a deferral (all-zero slots when nothing is deferred)
     bool fill             = false; // the deferred slots are filled from host before `ready`
     std::string placement = "vram";
@@ -228,26 +241,32 @@ struct Timing {
 };
 
 Timing measure(const Point& point, const Stores& stores) {
-    const auto tokens = static_cast<int>(point.ids.size() / ops::kMoeTopK);
+    const ops::MoeGeometry& geometry = stores.geometry;
+    const int experts                = geometry.experts;
+    const int top_k                  = geometry.top_k;
+    const auto record_bytes          = [&](int expert) {
+        return static_cast<std::size_t>(geometry.record_bytes(codec_of(geometry, expert)));
+    };
+    const auto tokens = static_cast<int>(point.ids.size() / static_cast<std::size_t>(top_k));
     std::vector<float> weights(point.ids.size(), 0.1F);
     std::vector<float> shared_scale(static_cast<std::size_t>(tokens), 0.5F);
-    std::vector<std::int64_t> table(ops::kMoeExperts);
+    std::vector<std::int64_t> table(experts);
     // A deferred expert's table entry names its host record, as a miss's does. Its slot is its VRAM
     // record, or with a fill a slot of its own that the fill writes.
     std::size_t slot_bytes = 0;
-    for (int expert = 0; expert < ops::kMoeExperts; ++expert) {
+    for (int expert = 0; expert < experts; ++expert) {
         if (point.fill && point.deferred[static_cast<std::size_t>(expert)]) {
-            slot_bytes += static_cast<std::size_t>(ops::moe_expert_record_bytes(codec_of(expert)));
+            slot_bytes += record_bytes(expert);
         }
     }
     DeviceBuffer slot_store(std::max<std::size_t>(slot_bytes, 1));
-    std::vector<std::int64_t> slots(ops::kMoeExperts, 0);
-    std::vector<std::int64_t> host_table(ops::kMoeExperts);
+    std::vector<std::int64_t> slots(experts, 0);
+    std::vector<std::int64_t> host_table(experts);
     std::size_t slot_offset = 0;
-    for (int expert = 0; expert < ops::kMoeExperts; ++expert) {
+    for (int expert = 0; expert < experts; ++expert) {
         const auto index      = static_cast<std::size_t>(expert);
         const std::size_t off = stores.records.offsets[index];
-        const auto tag        = static_cast<std::uintptr_t>(codec_of(expert));
+        const auto tag        = static_cast<std::uintptr_t>(codec_of(geometry, expert));
         const auto device     = reinterpret_cast<std::uintptr_t>(stores.device) + off;
         const auto mapped     = reinterpret_cast<std::uintptr_t>(stores.mapped) + off;
         const bool host       = point.host[index] || point.deferred[index];
@@ -257,8 +276,7 @@ Timing measure(const Point& point, const Stores& stores) {
             std::uintptr_t slot = device;
             if (point.fill) {
                 slot = reinterpret_cast<std::uintptr_t>(slot_store.p) + slot_offset;
-                slot_offset +=
-                    static_cast<std::size_t>(ops::moe_expert_record_bytes(codec_of(expert)));
+                slot_offset += record_bytes(expert);
             }
             slots[index] = static_cast<std::int64_t>(slot);
         }
@@ -267,10 +285,10 @@ Timing measure(const Point& point, const Stores& stores) {
     Timing result;
     const std::set<int> routed(point.ids.begin(), point.ids.end());
     result.experts    = routed.size();
-    result.dram_bytes = kSharedExpertBytes;
+    result.dram_bytes = shared_expert_bytes(geometry);
     for (const int expert : routed) {
         const auto index  = static_cast<std::size_t>(expert);
-        const auto record = static_cast<double>(ops::moe_expert_record_bytes(codec_of(expert)));
+        const auto record = static_cast<double>(record_bytes(expert));
         // A filled record crosses PCIe once (the fill) and is then read from its VRAM slot.
         if (point.fill && point.deferred[index]) { result.pcie_bytes += record; }
         (point.host[index] ? result.pcie_bytes : result.dram_bytes) += record;
@@ -281,8 +299,8 @@ Timing measure(const Point& point, const Stores& stores) {
             static_cast<std::size_t>(std::count(point.ids.begin(), point.ids.end(), expert)));
     }
 
-    DeviceBuffer x = make_bf16(static_cast<std::size_t>(ops::kMoeHidden) * tokens);
-    DeviceBuffer y(static_cast<std::size_t>(ops::kMoeHidden) * tokens * sizeof(std::uint16_t));
+    DeviceBuffer x = make_bf16(static_cast<std::size_t>(geometry.hidden) * tokens);
+    DeviceBuffer y(static_cast<std::size_t>(geometry.hidden) * tokens * sizeof(std::uint16_t));
     DeviceBuffer ids_d(point.ids.size() * sizeof(std::int32_t));
     DeviceBuffer weights_d(weights.size() * sizeof(float));
     DeviceBuffer shared_d(shared_scale.size() * sizeof(float));
@@ -295,29 +313,30 @@ Timing measure(const Point& point, const Stores& stores) {
     shared_d.copy_from_host(shared_scale.data(), shared_d.bytes);
     table_d.copy_from_host(table.data(), table_d.bytes);
     slots_d.copy_from_host(slots.data(), slots_d.bytes);
-    WorkspaceArena workspace(ops::moe_experts_workspace_capacity_bytes(tokens, point.profile));
+    WorkspaceArena workspace(
+        ops::moe_experts_workspace_capacity_bytes(geometry, tokens, point.profile));
 
     ops::MoeExpertBank bank;
-    bank.expert_table         = Tensor(table_d.p, DType::I64, {ops::kMoeExperts});
-    bank.matrix_scales        = Tensor(stores.scales->p, DType::FP32, {3, ops::kMoeExperts});
-    bank.f3_books             = {0xF7E6C491U, 0x91C4E6F7U, 0xE6F791C4U};
-    bank.shared_record        = Tensor(stores.shared_record->p, DType::U8,
-                                       {static_cast<std::int32_t>(ops::kMoeNvfp4RecordBytes)});
+    bank.expert_table  = Tensor(table_d.p, DType::I64, {experts});
+    bank.matrix_scales = Tensor(stores.scales->p, DType::FP32, {3, experts});
+    bank.f3_books      = {0xF7E6C491U, 0x91C4E6F7U, 0xE6F791C4U};
+    bank.shared_record =
+        Tensor(stores.shared_record->p, DType::U8,
+               {static_cast<std::int32_t>(geometry.record_bytes(ops::MoeExpertCodec::Nvfp4G16))});
     bank.shared_matrix_scales = Tensor(stores.shared_scales->p, DType::FP32, {3});
-    Tensor x_t(x.p, DType::BF16, {ops::kMoeHidden, tokens});
-    Tensor ids_t(ids_d.p, DType::I32, {ops::kMoeTopK, tokens});
-    Tensor weights_t(weights_d.p, DType::FP32, {ops::kMoeTopK, tokens});
+    Tensor x_t(x.p, DType::BF16, {geometry.hidden, tokens});
+    Tensor ids_t(ids_d.p, DType::I32, {top_k, tokens});
+    Tensor weights_t(weights_d.p, DType::FP32, {top_k, tokens});
     Tensor shared_t(shared_d.p, DType::FP32, {tokens});
-    Tensor y_t(y.p, DType::BF16, {ops::kMoeHidden, tokens});
+    Tensor y_t(y.p, DType::BF16, {geometry.hidden, tokens});
 
     const Stream stream;
     const Stream side;
     const Event fork;
     const Event ready;
-    const ops::MoeExpertsDeferral deferral{Tensor(slots_d.p, DType::I64, {ops::kMoeExperts}),
-                                           ready.get()};
-    const Tensor host_t(host_table_d.p, DType::I64, {ops::kMoeExperts, 1});
-    const Tensor fill_t(slots_d.p, DType::I64, {ops::kMoeExperts, 1});
+    const ops::MoeExpertsDeferral deferral{Tensor(slots_d.p, DType::I64, {experts}), ready.get()};
+    const Tensor host_t(host_table_d.p, DType::I64, {experts, 1});
+    const Tensor fill_t(slots_d.p, DType::I64, {experts, 1});
     // With a deferral, `ready` is recorded on a stream forked from the Op's (the Program's fill
     // stream), after the fill when there is one.
     const auto call = [&](cudaStream_t s) {
@@ -338,14 +357,16 @@ Timing measure(const Point& point, const Stores& stores) {
         result.cold =
             measure_cold_graph(graph, *stores.flush, stream.get(), stores.warmup, stores.repeat);
     }
-    const double seconds    = result.cold.median_us * 1.0e-6;
-    result.tflop_per_second = kFlopsPerAssignment * (ops::kMoeTopK + 1) * tokens / seconds / 1.0e12;
+    const double seconds = result.cold.median_us * 1.0e-6;
+    result.tflop_per_second =
+        flops_per_assignment(geometry) * (top_k + 1) * tokens / seconds / 1.0e12;
     return result;
 }
 
-void print(const Point& point, const std::string& state, const Timing& t) {
+void print(const Point& point, const ops::MoeGeometry& geometry, const std::string& state,
+           const Timing& t) {
     const double seconds = t.cold.median_us * 1.0e-6;
-    const auto tokens    = point.ids.size() / ops::kMoeTopK;
+    const auto tokens    = point.ids.size() / static_cast<std::size_t>(geometry.top_k);
     std::printf(
         "%-3s %-5s %-9s %-10s T=%-5zu experts=%-3zu max/expert=%-4zu deferred=%-3zu "
         "host=%-3zu median=%9.1f us min=%9.1f us  DRAM %7.1f MB %7.1f GB/s (%5.1f%%)  PCIe "
@@ -361,17 +382,18 @@ void run_placement_point(int tokens, const PlacementConfig& config,
                          ops::MoeActivationProfile profile, const Stores& stores) {
     Point point;
     point.profile  = profile;
-    point.ids      = make_routes(tokens, config.routing, 7U + static_cast<std::uint32_t>(tokens));
-    point.host     = std::vector<bool>(ops::kMoeExperts, false);
+    point.ids      = make_routes(stores.geometry, tokens, config.routing,
+                                 7U + static_cast<std::uint32_t>(tokens));
+    point.host     = std::vector<bool>(stores.geometry.experts, false);
     point.deferred = point.host;
-    for (int expert = 0; expert < ops::kMoeExperts; ++expert) {
+    for (int expert = 0; expert < stores.geometry.experts; ++expert) {
         point.host[static_cast<std::size_t>(expert)] = host_resident(config.placement, expert);
     }
     point.placement = config.placement == Placement::Vram   ? "vram"
                       : config.placement == Placement::Host ? "host"
                                                             : "mixed";
     point.routing   = config.routing == Routing::Skewed ? "skewed" : "uniform";
-    print(point, "-", measure(point, stores));
+    print(point, stores.geometry, "-", measure(point, stores));
 }
 
 // Lanes x consecutive tokens per lane of the decode suite's token extents: one lane without drafts
@@ -386,9 +408,10 @@ std::pair<int, int> decode_shape(int tokens) {
 void run_decode_point(int tokens, int mapped, const Stores& stores) {
     const auto [lanes, lane_tokens] = decode_shape(tokens);
     Point point;
-    point.ids      = make_lane_routes(lanes, lane_tokens, 11U + static_cast<std::uint32_t>(tokens));
+    point.ids      = make_lane_routes(stores.geometry, lanes, lane_tokens,
+                                      11U + static_cast<std::uint32_t>(tokens));
     point.routing  = std::to_string(lanes) + "x" + std::to_string(lane_tokens);
-    point.host     = std::vector<bool>(ops::kMoeExperts, false);
+    point.host     = std::vector<bool>(stores.geometry.experts, false);
     point.deferred = point.host;
 
     // The missed experts: a tenth of the distinct routed experts in a seeded random order.
@@ -402,19 +425,19 @@ void run_decode_point(int tokens, int mapped, const Stores& stores) {
                                    ? std::max<std::size_t>(1, routed.size() / 10)
                                    : std::min(static_cast<std::size_t>(mapped), routed.size());
 
-    print(point, "none", measure(point, stores));
+    print(point, stores.geometry, "none", measure(point, stores));
     point.with_deferral = true;
-    print(point, "empty", measure(point, stores));
+    print(point, stores.geometry, "empty", measure(point, stores));
     for (std::size_t i = 0; i < misses; ++i) {
         point.deferred[static_cast<std::size_t>(routed[i])] = true;
     }
-    print(point, "deferred", measure(point, stores));
+    print(point, stores.geometry, "deferred", measure(point, stores));
     point.fill = true;
-    print(point, "filled", measure(point, stores));
+    print(point, stores.geometry, "filled", measure(point, stores));
     point.fill     = false;
     point.host     = point.deferred;
-    point.deferred = std::vector<bool>(ops::kMoeExperts, false);
-    print(point, "mapped", measure(point, stores));
+    point.deferred = std::vector<bool>(stores.geometry.experts, false);
+    print(point, stores.geometry, "mapped", measure(point, stores));
 }
 
 } // namespace
@@ -433,6 +456,7 @@ int main(int argc, char** argv) {
         int warmup                                      = 3;
         int repeat                                      = 20;
         int mapped                                      = -1;
+        ops::MoeGeometry geometry                       = ops::kFlashNextMoe;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--tokens" && i + 1 < argc) {
@@ -462,6 +486,15 @@ int main(int argc, char** argv) {
                 } else if (name != "both") {
                     throw std::invalid_argument("--activations is a16, a8 or both");
                 }
+            } else if (arg == "--geometry" && i + 1 < argc) {
+                const std::string_view name(argv[++i]);
+                if (name == "flash-next") {
+                    geometry = ops::kFlashNextMoe;
+                } else if (name == "qwen4") {
+                    geometry = ops::kQwen4Moe;
+                } else {
+                    throw std::invalid_argument("--geometry is flash-next or qwen4");
+                }
             } else if (arg == "--config" && i + 1 < argc) {
                 const std::string_view name(argv[++i]);
                 const auto index = parse_number<std::size_t>(name, "--config");
@@ -469,7 +502,8 @@ int main(int argc, char** argv) {
                 configs = {configs[index]};
             } else {
                 throw std::invalid_argument(
-                    "usage: ninfer_moe_experts_bench [--suite placement|decode] [--tokens T] "
+                    "usage: ninfer_moe_experts_bench [--geometry flash-next|qwen4] "
+                    "[--suite placement|decode] [--tokens T] "
                     "[--config 0..2] [--activations a16|a8|both] [--mapped M] [--repeat N] "
                     "(placement "
                     "configs: 0 vram uniform, 1 host uniform, 2 mixed skewed; activations apply "
@@ -482,7 +516,8 @@ int main(int argc, char** argv) {
         }
         print_device_caps("moe_experts");
         Stores stores;
-        stores.records          = record_layout();
+        stores.geometry         = geometry;
+        stores.records          = record_layout(geometry);
         stores.warmup           = warmup;
         stores.repeat           = repeat;
         const std::size_t bytes = stores.records.bytes;
@@ -495,10 +530,11 @@ int main(int argc, char** argv) {
         std::memcpy(mapped_store.host(), pattern.data(), bytes);
         stores.device = device_store.p;
         stores.mapped = mapped_store.device();
-        std::vector<float> scales(static_cast<std::size_t>(3) * ops::kMoeExperts, 1.0e-3F);
+        std::vector<float> scales(static_cast<std::size_t>(3) * geometry.experts, 1.0e-3F);
         DeviceBuffer scales_d(scales.size() * sizeof(float));
         scales_d.copy_from_host(scales.data(), scales_d.bytes);
-        DeviceBuffer shared_record(static_cast<std::size_t>(ops::kMoeNvfp4RecordBytes));
+        DeviceBuffer shared_record(
+            static_cast<std::size_t>(geometry.record_bytes(ops::MoeExpertCodec::Nvfp4G16)));
         shared_record.copy_from_host(pattern.data(), shared_record.bytes);
         DeviceBuffer shared_scales(3 * sizeof(float));
         shared_scales.copy_from_host(scales.data(), shared_scales.bytes);

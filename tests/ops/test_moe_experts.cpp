@@ -1,4 +1,5 @@
-// moe_experts Op test against an independent FP64 oracle at the Qwen3.8-Flash-Next geometry.
+// moe_experts Op test against an independent FP64 oracle at both registered geometries
+// (Qwen3.8-Flash-Next and Qwen4-35B-A3B); the expert-helper split cases are Flash-Next only.
 //
 // Each test expert is generated as canonical codes and E4M3 scales, written into the documented
 // record layout by a test-side packer, and read back by an independent reader that locates every
@@ -45,11 +46,15 @@ namespace {
 using ops::MoeActivationProfile;
 using ops::MoeExpertCodec;
 
-constexpr int kHidden        = ops::kMoeHidden;
-constexpr int kInter         = ops::kMoeIntermediate;
-constexpr int kExperts       = ops::kMoeExperts;
-constexpr int kTopK          = ops::kMoeTopK;
+using ops::MoeGeometry;
+
 constexpr int kOracleThreads = 8;
+
+// The expert-helper split exists only at the Flash-Next geometry.
+constexpr MoeGeometry kSplitGeometry = ops::kFlashNextMoe;
+constexpr int kSplitHidden           = kSplitGeometry.hidden;
+constexpr int kSplitTopK             = kSplitGeometry.top_k;
+constexpr int kSplitExperts          = kSplitGeometry.experts;
 
 // Criterion. BF16 roundings dominate the error against the FP64 oracle. BF16 keeps 8 significant
 // bits, so round-to-nearest has unit roundoff u = 2^-8 (relative error at most u) and, for values
@@ -57,14 +62,15 @@ constexpr int kOracleThreads = 8;
 // gate/up product enters the down projection rounded to BF16; its independent element errors pass
 // through the down matrix with the same gain as the product itself, about 1.5e-3 relative RMS of
 // each expert output. (2) y is rounded once to BF16, about 1.5e-3 relative RMS. (3) Above 48
-// tokens each of the eleven contributions is stored rounded to BF16, about 1.5e-3 relative RMS of
-// each; the contributions' errors are independent and their energies add as those of the
-// contributions themselves, so the sum carries about 1.5e-3 relative RMS of y. FP32 accumulation
-// over K = 2560 and 640 and the FP32 SiLU stay below 1e-5. Expected relative L2 is about 2.1e-3,
-// or 2.6e-3 with (3); the bound allows 5e-3. Pointwise, (2) is at most u |y| <= 3.9e-3 max|y|,
-// and (1) and (3) are Gaussian-like with an RMS near 1.5e-3 rms(y) ~= 4e-4 max|y| each, together
-// under 3.4e-3 max|y| beyond six deviations; the gross cap is 8e-3 of the largest reference
-// magnitude.
+// tokens each of the k + 1 contributions (eleven or nine) is stored rounded to BF16, about 1.5e-3
+// relative RMS of each; the contributions' errors are independent and their energies add as those
+// of the contributions themselves, so the sum carries about 1.5e-3 relative RMS of y. FP32
+// accumulation over K = H and I (at most 2560) and the FP32 SiLU stay below 1e-5. None of these
+// terms depends on the geometry beyond K, so one criterion serves both. Expected relative L2 is
+// about 2.1e-3, or 2.6e-3 with (3); the bound allows 5e-3. Pointwise, (2) is at most u |y|
+// <= 3.9e-3 max|y|, and (1) and (3) are Gaussian-like with an RMS near 1.5e-3 rms(y) ~= 4e-4 max|y|
+// each, together under 3.4e-3 max|y| beyond six deviations; the gross cap is 8e-3 of the largest
+// reference magnitude.
 constexpr ReductionCriterion output_criterion() {
     return {/*relative_l2*/ 5.0e-3, /*gross_absolute*/ 0.0,
             /*gross_relative_to_max_reference*/ 8.0e-3};
@@ -117,10 +123,10 @@ using moe_record::Expert;
 using moe_record::ScaleMode;
 
 // moe_record::make_expert, counting a failed record-layout round trip.
-Expert make_expert(MoeExpertCodec codec, ScaleMode mode, std::uint32_t seed,
-                   const std::array<std::uint32_t, 3>& books, int& failures) {
+Expert make_expert(const MoeGeometry& geometry, MoeExpertCodec codec, ScaleMode mode,
+                   std::uint32_t seed, const std::array<std::uint32_t, 3>& books, int& failures) {
     bool round_trip = true;
-    Expert expert   = moe_record::make_expert(codec, mode, seed, books, round_trip);
+    Expert expert   = moe_record::make_expert(codec, mode, seed, books, round_trip, geometry);
     if (!round_trip) {
         std::cerr << "moe_experts: record layout round trip failed (seed " << seed << ")\n";
         ++failures;
@@ -155,7 +161,8 @@ private:
 };
 
 // Distinct test records: kStandardRecords wide-scale records (even: F3, odd: NVFP4), then one F3
-// and one NVFP4 record each of subnormal and narrow scales. Expert ids map onto them per case.
+// and one NVFP4 record each of subnormal and narrow scales; a geometry without F3 records (Qwen4)
+// makes every one NVFP4. Expert ids map onto them per case.
 constexpr int kStandardRecords = 12;
 constexpr int kSubnormalRecord = kStandardRecords;     // F3, then NVFP4
 constexpr int kNarrowRecord    = kStandardRecords + 2; // F3, then NVFP4
@@ -163,9 +170,10 @@ constexpr int kRecords         = kStandardRecords + 4;
 
 enum class RecordSet : std::uint8_t { Standard, Subnormal, Narrow };
 
-// Every routed test record, each stored once in device memory and once in mapped pinned host
-// memory, and the NVFP4G16 shared-expert record in device memory.
+// Every routed test record of one geometry, each stored once in device memory and once in mapped
+// pinned host memory, and the NVFP4G16 shared-expert record in device memory.
 struct Fixture {
+    MoeGeometry geometry{};
     std::array<std::uint32_t, 3> books{};
     std::vector<Expert> experts;
     std::vector<std::size_t> offsets; // byte offset of record r in both stores
@@ -176,8 +184,9 @@ struct Fixture {
     DeviceBuffer device_shared_record;
 };
 
-std::unique_ptr<Fixture> make_fixture(int& failures) {
-    auto fixture = std::make_unique<Fixture>();
+std::unique_ptr<Fixture> make_fixture(const MoeGeometry& geometry, int& failures) {
+    auto fixture      = std::make_unique<Fixture>();
+    fixture->geometry = geometry;
     std::mt19937 rng(20261114U);
     // Each F3 book is a permutation of the E2M1 nibbles of +-0.5, +-2, +-4, +-6.
     for (auto& book : fixture->books) {
@@ -187,11 +196,13 @@ std::unique_ptr<Fixture> make_fixture(int& failures) {
         for (std::size_t v = 0; v < entries.size(); ++v) { book |= entries[v] << (4 * v); }
     }
     for (int r = 0; r < kRecords; ++r) {
-        const MoeExpertCodec codec = r % 2 == 0 ? MoeExpertCodec::F3G32 : MoeExpertCodec::Nvfp4G16;
-        const ScaleMode mode       = r < kSubnormalRecord ? ScaleMode::Wide
-                                     : r < kNarrowRecord  ? ScaleMode::Subnormal
-                                                          : ScaleMode::Narrow;
-        fixture->experts.push_back(make_expert(codec, mode, 1000U + static_cast<std::uint32_t>(r),
+        const MoeExpertCodec codec =
+            r % 2 == 0 && geometry.f3_records ? MoeExpertCodec::F3G32 : MoeExpertCodec::Nvfp4G16;
+        const ScaleMode mode = r < kSubnormalRecord ? ScaleMode::Wide
+                               : r < kNarrowRecord  ? ScaleMode::Subnormal
+                                                    : ScaleMode::Narrow;
+        fixture->experts.push_back(make_expert(geometry, codec, mode,
+                                               1000U + static_cast<std::uint32_t>(r),
                                                fixture->books, failures));
         fixture->offsets.push_back(fixture->store_bytes);
         fixture->store_bytes += fixture->experts.back().record.size();
@@ -204,8 +215,8 @@ std::unique_ptr<Fixture> make_fixture(int& failures) {
         std::memcpy(static_cast<std::uint8_t*>(fixture->host_records->host()) + fixture->offsets[r],
                     record.data(), record.size());
     }
-    fixture->shared =
-        make_expert(MoeExpertCodec::Nvfp4G16, ScaleMode::Wide, 2000U, fixture->books, failures);
+    fixture->shared = make_expert(geometry, MoeExpertCodec::Nvfp4G16, ScaleMode::Wide, 2000U,
+                                  fixture->books, failures);
     fixture->device_shared_record = to_device(fixture->shared.record);
     return fixture;
 }
@@ -216,22 +227,24 @@ std::unique_ptr<Fixture> make_fixture(int& failures) {
 struct BankState {
     std::vector<int> record;
     std::vector<bool> host_resident;
-    std::vector<float> matrix_scales; // [512][3]
+    std::vector<float> matrix_scales; // [E][3]
     std::array<float, 3> shared_matrix_scales{};
 };
 
-BankState make_bank_state(RecordSet set, int shift, bool mixed, std::uint32_t seed) {
+BankState make_bank_state(const MoeGeometry& geometry, RecordSet set, int shift, bool mixed,
+                          std::uint32_t seed) {
+    const int experts = geometry.experts;
     std::mt19937 rng(seed);
-    BankState state{std::vector<int>(kExperts),
-                    std::vector<bool>(kExperts, false),
-                    std::vector<float>(static_cast<std::size_t>(kExperts) * 3),
+    BankState state{std::vector<int>(experts),
+                    std::vector<bool>(experts, false),
+                    std::vector<float>(static_cast<std::size_t>(experts) * 3),
                     {}};
     // Matrix scales keep weight magnitudes comparable across scale modes (RMS about 0.015).
     const double base = set == RecordSet::Standard    ? 3.0e-5
                         : set == RecordSet::Subnormal ? 0.6
                                                       : 1.7e-3;
     std::uniform_real_distribution<double> spread(0.5, 1.5);
-    for (int id = 0; id < kExperts; ++id) {
+    for (int id = 0; id < experts; ++id) {
         const auto index    = static_cast<std::size_t>(id);
         state.record[index] = set == RecordSet::Standard ? (id * 7 + 3 + shift) % kStandardRecords
                               : set == RecordSet::Subnormal ? kSubnormalRecord + (id + shift) % 2
@@ -251,7 +264,7 @@ enum class Routing : std::uint8_t { Skewed, Distinct, Concentrated };
 
 struct Inputs {
     int tokens;
-    std::vector<float> x; // [T][2560], BF16-representable
+    std::vector<float> x; // [T][H], BF16-representable
     std::vector<std::int32_t> ids;
     std::vector<float> weights;
     std::vector<float> shared_scale;
@@ -264,7 +277,7 @@ void set_token(Inputs& inputs, int t, const std::vector<int>& ids,
     double total         = 0.0;
     for (const double logit : logits) { total += std::exp(logit - maximum); }
     for (std::size_t j = 0; j < ids.size(); ++j) {
-        const std::size_t slot = static_cast<std::size_t>(t) * kTopK + j;
+        const std::size_t slot = static_cast<std::size_t>(t) * ids.size() + j;
         inputs.ids[slot]       = ids[j];
         inputs.weights[slot]   = static_cast<float>(std::exp(logits[j] - maximum) / total);
     }
@@ -274,18 +287,21 @@ void set_token(Inputs& inputs, int t, const std::vector<int>& ids,
 // A8 codes fall in the lower binades and some in the subnormal range.
 Inputs make_inputs(const Fixture& fixture, const BankState& state, int tokens, Routing routing,
                    bool shared, std::uint32_t seed, bool outliers = false) {
+    const int hidden  = fixture.geometry.hidden;
+    const int experts = fixture.geometry.experts;
+    const int top_k   = fixture.geometry.top_k;
     std::mt19937 rng(seed);
     std::normal_distribution<double> normal(0.0, 1.0);
     const auto extent = static_cast<std::size_t>(tokens);
-    Inputs inputs{tokens, std::vector<float>(extent * kHidden),
-                  std::vector<std::int32_t>(extent * kTopK), std::vector<float>(extent * kTopK),
+    Inputs inputs{tokens, std::vector<float>(extent * hidden),
+                  std::vector<std::int32_t>(extent * top_k), std::vector<float>(extent * top_k),
                   std::vector<float>(extent, 0.0F)};
     fill_uniform(inputs.x, seed + 1, -2.0F, 2.0F);
     if (outliers) {
-        std::uniform_int_distribution<int> channel(0, kHidden - 1);
+        std::uniform_int_distribution<int> channel(0, hidden - 1);
         for (int t = 0; t < tokens; t += 8) {
             inputs
-                .x[static_cast<std::size_t>(t) * kHidden + static_cast<std::size_t>(channel(rng))] =
+                .x[static_cast<std::size_t>(t) * hidden + static_cast<std::size_t>(channel(rng))] =
                 (t % 16 == 0 ? 128.0F : -128.0F);
         }
     }
@@ -295,42 +311,44 @@ Inputs make_inputs(const Fixture& fixture, const BankState& state, int tokens, R
             scale = static_cast<float>(1.0 / (1.0 + std::exp(-normal(rng))));
         }
     }
-    std::vector<double> bias(kExperts);
+    std::vector<double> bias(experts);
     for (auto& b : bias) { b = normal(rng); }
-    std::vector<int> pool(kExperts);
+    std::vector<int> pool(experts);
     std::iota(pool.begin(), pool.end(), 0);
     std::shuffle(pool.begin(), pool.end(), rng);
     for (int t = 0; t < tokens; ++t) {
         std::vector<int> ids;
         std::vector<double> logits;
         if (routing == Routing::Skewed) {
-            std::vector<double> all(kExperts);
+            std::vector<double> all(experts);
             for (std::size_t e = 0; e < all.size(); ++e) {
                 all[e] = 2.0 * bias[e] + 1.5 * normal(rng);
             }
-            std::vector<int> order(kExperts);
+            std::vector<int> order(experts);
             std::iota(order.begin(), order.end(), 0);
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
                 return all[static_cast<std::size_t>(a)] > all[static_cast<std::size_t>(b)];
             });
-            ids.assign(order.begin(), order.begin() + kTopK);
+            ids.assign(order.begin(), order.begin() + top_k);
             for (const int id : ids) { logits.push_back(all[static_cast<std::size_t>(id)]); }
         } else {
-            // Distinct: ten unused experts per token; Concentrated: the same ten for every token.
-            const int base = routing == Routing::Distinct ? kTopK * t : 0;
-            ids.assign(pool.begin() + base, pool.begin() + base + kTopK);
+            // Distinct: k unused experts per token; Concentrated: the same k for every token.
+            const int base = routing == Routing::Distinct ? top_k * t : 0;
+            ids.assign(pool.begin() + base, pool.begin() + base + top_k);
             std::shuffle(ids.begin(), ids.end(), rng);
-            for (int j = 0; j < kTopK; ++j) { logits.push_back(-0.3 * j + 0.2 * normal(rng)); }
+            for (int j = 0; j < top_k; ++j) { logits.push_back(-0.3 * j + 0.2 * normal(rng)); }
         }
         set_token(inputs, t, ids, logits);
     }
     bool has[2] = {false, false};
-    for (int j = 0; j < kTopK; ++j) {
+    for (int j = 0; j < top_k; ++j) {
         const int record =
             state.record[static_cast<std::size_t>(inputs.ids[static_cast<std::size_t>(j)])];
         has[static_cast<int>(fixture.experts[static_cast<std::size_t>(record)].codec)] = true;
     }
-    if (!has[0] || !has[1]) { throw std::logic_error("moe_experts test: token 0 lacks a codec"); }
+    if (!has[0] || (fixture.geometry.f3_records && !has[1])) {
+        throw std::logic_error("moe_experts test: token 0 lacks a codec");
+    }
     return inputs;
 }
 
@@ -349,21 +367,24 @@ std::vector<double> oracle_token(const Fixture& fixture, const BankState& state,
                                  const Inputs& inputs, int t, Part part = Part::All,
                                  const std::vector<bool>* local = nullptr,
                                  OracleInput input              = OracleInput::Bf16) {
-    const float* row = inputs.x.data() + static_cast<std::size_t>(t) * kHidden;
-    std::vector<double> x(row, row + kHidden);
+    const int hidden       = fixture.geometry.hidden;
+    const int intermediate = fixture.geometry.intermediate;
+    const int top_k        = fixture.geometry.top_k;
+    const float* row       = inputs.x.data() + static_cast<std::size_t>(t) * hidden;
+    std::vector<double> x(row, row + hidden);
     if (input == OracleInput::RepresentedA8) {
-        x = moe_a8::decode(moe_a8::encode(std::span<const float>(row, kHidden), kHidden), kHidden);
+        x = moe_a8::decode(moe_a8::encode(std::span<const float>(row, hidden), hidden), hidden);
     }
-    std::vector<double> y(kHidden, 0.0);
-    std::vector<double> gated(kInter);
+    std::vector<double> y(hidden, 0.0);
+    std::vector<double> gated(intermediate);
     const auto expert_output = [&](const float* gate, const float* up, const float* down,
                                    const double (&scale)[3], double weight) {
         for (std::size_t i = 0; i < gated.size(); ++i) {
             double g              = 0.0;
             double u              = 0.0;
-            const float* gate_row = gate + i * kHidden;
-            const float* up_row   = up + i * kHidden;
-            for (int k = 0; k < kHidden; ++k) {
+            const float* gate_row = gate + i * hidden;
+            const float* up_row   = up + i * hidden;
+            for (int k = 0; k < hidden; ++k) {
                 g += static_cast<double>(gate_row[k]) * x[k];
                 u += static_cast<double>(up_row[k]) * x[k];
             }
@@ -376,19 +397,19 @@ std::vector<double> oracle_token(const Fixture& fixture, const BankState& state,
             for (std::size_t i = 0; i < gated.size(); ++i) {
                 rounded[i] = bf16_to_f32(f32_to_bf16(static_cast<float>(gated[i])));
             }
-            gated = moe_a8::decode(moe_a8::encode(rounded, kInter), kInter);
+            gated = moe_a8::decode(moe_a8::encode(rounded, intermediate), intermediate);
         }
         for (std::size_t n = 0; n < y.size(); ++n) {
             double sum            = 0.0;
-            const float* down_row = down + n * kInter;
+            const float* down_row = down + n * intermediate;
             for (std::size_t i = 0; i < gated.size(); ++i) {
                 sum += static_cast<double>(down_row[i]) * gated[i];
             }
             y[n] += weight * scale[2] * sum;
         }
     };
-    for (int j = 0; j < kTopK; ++j) {
-        const std::size_t slot = static_cast<std::size_t>(t) * kTopK + j;
+    for (int j = 0; j < top_k; ++j) {
+        const std::size_t slot = static_cast<std::size_t>(t) * top_k + j;
         const auto id          = static_cast<std::size_t>(inputs.ids[slot]);
         if (part != Part::All && (*local)[id] != (part == Part::Local)) { continue; }
         const Expert& expert  = fixture.experts[static_cast<std::size_t>(state.record[id])];
@@ -451,10 +472,11 @@ int verify_output(const std::string& label, const Fixture& fixture, const BankSt
                   const Inputs& inputs, const std::vector<std::uint16_t>& bits,
                   const std::vector<int>& sampled, MoeActivationProfile profile,
                   std::span<const double> export_error = {}) {
+    const auto hidden = static_cast<std::size_t>(fixture.geometry.hidden);
     std::vector<double> got;
     for (const int token : sampled) {
-        const auto row = static_cast<std::size_t>(token) * kHidden;
-        for (std::size_t n = 0; n < kHidden; ++n) {
+        const auto row = static_cast<std::size_t>(token) * hidden;
+        for (std::size_t n = 0; n < hidden; ++n) {
             const auto i = row + n;
             got.push_back(bf16_to_f32(bits[i]) - (export_error.empty() ? 0.0 : export_error[i]));
         }
@@ -542,16 +564,18 @@ public:
         : fixture_(fixture), profile_(profile), tokens_(inputs.tokens),
           x_(to_device_bf16(inputs.x)), ids_(to_device(inputs.ids)),
           weights_(to_device(inputs.weights)), shared_scale_(to_device(inputs.shared_scale)),
-          table_(static_cast<std::size_t>(kExperts) * sizeof(std::int64_t)),
-          scales_(static_cast<std::size_t>(kExperts) * 3 * sizeof(float)),
-          shared_scales_(3 * sizeof(float)),
-          y_(static_cast<std::size_t>(inputs.tokens) * kHidden * sizeof(std::uint16_t)),
-          partial_(static_cast<std::size_t>(inputs.tokens) * kHidden * sizeof(float)),
-          workspace_(ops::moe_experts_workspace_capacity_bytes(inputs.tokens, profile)) {}
+          table_(static_cast<std::size_t>(fixture.geometry.experts) * sizeof(std::int64_t)),
+          scales_(static_cast<std::size_t>(fixture.geometry.experts) * 3 * sizeof(float)),
+          shared_scales_(3 * sizeof(float)), y_(static_cast<std::size_t>(inputs.tokens) *
+                                                fixture.geometry.hidden * sizeof(std::uint16_t)),
+          partial_(static_cast<std::size_t>(inputs.tokens) * fixture.geometry.hidden *
+                   sizeof(float)),
+          workspace_(ops::moe_experts_workspace_capacity_bytes(fixture.geometry, inputs.tokens,
+                                                               profile)) {}
 
     // The table of `state`: every expert's record address with its codec in bit 0.
     [[nodiscard]] std::vector<std::int64_t> entries(const BankState& state) const {
-        std::vector<std::int64_t> entries(kExperts);
+        std::vector<std::int64_t> entries(fixture_.geometry.experts);
         for (std::size_t id = 0; id < entries.size(); ++id) {
             const auto record  = static_cast<std::size_t>(state.record[id]);
             auto* base         = state.host_resident[id]
@@ -581,33 +605,39 @@ public:
 
     [[nodiscard]] ops::MoeExpertBank bank() const {
         ops::MoeExpertBank bank;
-        bank.expert_table         = Tensor(table_.p, DType::I64, {kExperts});
-        bank.matrix_scales        = Tensor(scales_.p, DType::FP32, {3, kExperts});
-        bank.f3_books             = fixture_.books;
-        bank.shared_record        = Tensor(fixture_.device_shared_record.p, DType::U8,
-                                           {static_cast<std::int32_t>(ops::kMoeNvfp4RecordBytes)});
+        const MoeGeometry& geometry = fixture_.geometry;
+        bank.expert_table           = Tensor(table_.p, DType::I64, {geometry.experts});
+        bank.matrix_scales          = Tensor(scales_.p, DType::FP32, {3, geometry.experts});
+        bank.f3_books               = fixture_.books;
+        bank.shared_record =
+            Tensor(fixture_.device_shared_record.p, DType::U8,
+                   {static_cast<std::int32_t>(geometry.record_bytes(MoeExpertCodec::Nvfp4G16))});
         bank.shared_matrix_scales = Tensor(shared_scales_.p, DType::FP32, {3});
         return bank;
     }
 
     void invoke(cudaStream_t stream, const ops::MoeExpertsDeferral* deferral = nullptr) {
-        Tensor x(x_.p, DType::BF16, {kHidden, tokens_});
-        Tensor ids(ids_.p, DType::I32, {kTopK, tokens_});
-        Tensor weights(weights_.p, DType::FP32, {kTopK, tokens_});
+        const int hidden = fixture_.geometry.hidden;
+        const int top_k  = fixture_.geometry.top_k;
+        Tensor x(x_.p, DType::BF16, {hidden, tokens_});
+        Tensor ids(ids_.p, DType::I32, {top_k, tokens_});
+        Tensor weights(weights_.p, DType::FP32, {top_k, tokens_});
         Tensor scale(shared_scale_.p, DType::FP32, {tokens_});
-        Tensor y(y_.data(), DType::BF16, {kHidden, tokens_});
+        Tensor y(y_.data(), DType::BF16, {hidden, tokens_});
         ops::moe_experts(x, ids, weights, scale, bank(), profile_, y, workspace_, stream, deferral);
     }
 
     // moe_experts_local_partial into the FP32 partial, local_experts I32 [16].
     void invoke_local(cudaStream_t stream, const DeviceBuffer& local_experts,
                       const ops::MoeExpertsDeferral* deferral = nullptr) {
-        Tensor x(x_.p, DType::BF16, {kHidden, tokens_});
-        Tensor ids(ids_.p, DType::I32, {kTopK, tokens_});
-        Tensor weights(weights_.p, DType::FP32, {kTopK, tokens_});
+        const int hidden = fixture_.geometry.hidden;
+        const int top_k  = fixture_.geometry.top_k;
+        Tensor x(x_.p, DType::BF16, {hidden, tokens_});
+        Tensor ids(ids_.p, DType::I32, {top_k, tokens_});
+        Tensor weights(weights_.p, DType::FP32, {top_k, tokens_});
         Tensor scale(shared_scale_.p, DType::FP32, {tokens_});
         Tensor mask(local_experts.p, DType::I32, {ops::kMoeExpertMaskWords});
-        Tensor partial(partial_.data(), DType::FP32, {kHidden, tokens_});
+        Tensor partial(partial_.data(), DType::FP32, {hidden, tokens_});
         ops::moe_experts_local_partial(x, ids, weights, scale, bank(), profile_, mask, partial,
                                        workspace_, stream, deferral);
     }
@@ -620,7 +650,8 @@ public:
     }
 
     [[nodiscard]] std::vector<float> partial_output() const {
-        return from_device<float>(partial_.data(), static_cast<std::size_t>(tokens_) * kHidden);
+        return from_device<float>(partial_.data(),
+                                  static_cast<std::size_t>(tokens_) * fixture_.geometry.hidden);
     }
 
     [[nodiscard]] int verify_partial_guards(const std::string& label) const {
@@ -628,7 +659,8 @@ public:
     }
 
     [[nodiscard]] std::vector<std::uint16_t> output() const {
-        return from_device<std::uint16_t>(y_.data(), static_cast<std::size_t>(tokens_) * kHidden);
+        return from_device<std::uint16_t>(y_.data(), static_cast<std::size_t>(tokens_) *
+                                                         fixture_.geometry.hidden);
     }
 
     [[nodiscard]] int verify_guards(const std::string& label) const {
@@ -685,11 +717,13 @@ public:
 
     DeferredRecords(const Fixture& fixture, const BankState& state, const Inputs& inputs,
                     std::size_t count)
-        : poison_(static_cast<std::size_t>(ops::kMoeNvfp4RecordBytes)),
-          column_(static_cast<std::size_t>(kExperts) * sizeof(std::uint64_t)) {
+        : experts_(fixture.geometry.experts),
+          poison_(
+              static_cast<std::size_t>(fixture.geometry.record_bytes(MoeExpertCodec::Nvfp4G16))),
+          column_(static_cast<std::size_t>(experts_) * sizeof(std::uint64_t)) {
         poison_.fill(kPoison);
         const std::set<int> routed(inputs.ids.begin(), inputs.ids.end());
-        std::vector<std::uint64_t> entries(kExperts, 0);
+        std::vector<std::uint64_t> entries(experts_, 0);
         for (const int id : routed) {
             if (ids_.size() == count) { break; }
             const auto& expert =
@@ -737,7 +771,7 @@ public:
     }
 
     [[nodiscard]] ops::MoeExpertsDeferral deferral() const {
-        return {Tensor(column_.p, DType::I64, {kExperts}), ready_.get()};
+        return {Tensor(column_.p, DType::I64, {experts_}), ready_.get()};
     }
 
     int verify_guards(const std::string& label) const {
@@ -747,6 +781,7 @@ public:
     }
 
 private:
+    int experts_;
     DeviceBuffer poison_;
     DeviceBuffer column_;
     Event ready_;
@@ -791,6 +826,8 @@ std::string describe(const Case& c) {
 int verify_token_order(const std::string& label, const Fixture& fixture, const BankState& state,
                        const Inputs& inputs, MoeActivationProfile profile,
                        const std::vector<std::uint16_t>& bits, std::uint32_t seed) {
+    const auto hidden = static_cast<std::size_t>(fixture.geometry.hidden);
+    const auto top_k  = static_cast<std::size_t>(fixture.geometry.top_k);
     const auto tokens = static_cast<std::size_t>(inputs.tokens);
     std::vector<std::size_t> order(tokens);
     std::iota(order.begin(), order.end(), std::size_t{0});
@@ -802,13 +839,13 @@ int verify_token_order(const std::string& label, const Fixture& fixture, const B
     std::vector<std::uint16_t> expected(bits.size());
     for (std::size_t t = 0; t < tokens; ++t) {
         const std::size_t source = order[t];
-        for (std::size_t k = 0; k < kHidden; ++k) {
-            permuted.x[t * kHidden + k] = inputs.x[source * kHidden + k];
-            expected[t * kHidden + k]   = bits[source * kHidden + k];
+        for (std::size_t k = 0; k < hidden; ++k) {
+            permuted.x[t * hidden + k] = inputs.x[source * hidden + k];
+            expected[t * hidden + k]   = bits[source * hidden + k];
         }
-        for (std::size_t j = 0; j < kTopK; ++j) {
-            permuted.ids[t * kTopK + j]     = inputs.ids[source * kTopK + j];
-            permuted.weights[t * kTopK + j] = inputs.weights[source * kTopK + j];
+        for (std::size_t j = 0; j < top_k; ++j) {
+            permuted.ids[t * top_k + j]     = inputs.ids[source * top_k + j];
+            permuted.weights[t * top_k + j] = inputs.weights[source * top_k + j];
         }
         permuted.shared_scale[t] = inputs.shared_scale[source];
     }
@@ -821,10 +858,11 @@ int verify_token_order(const std::string& label, const Fixture& fixture, const B
 }
 
 int run_case(const Fixture& fixture, const Case& c) {
-    const std::string label = describe(c);
-    const BankState state   = make_bank_state(c.records, 0, c.mixed, c.seed + 5);
-    const Inputs inputs     = make_inputs(fixture, state, c.tokens, c.routing,
-                                          c.records == RecordSet::Standard, c.seed, c.outliers);
+    const std::string label =
+        describe(c) + (fixture.geometry == ops::kFlashNextMoe ? "" : " qwen4");
+    const BankState state = make_bank_state(fixture.geometry, c.records, 0, c.mixed, c.seed + 5);
+    const Inputs inputs   = make_inputs(fixture, state, c.tokens, c.routing,
+                                        c.records == RecordSet::Standard, c.seed, c.outliers);
     const std::vector<int> sampled = sample_tokens(c.tokens, c.samples, c.seed + 9);
     Run run(fixture, inputs, c.profile);
     run.upload(state);
@@ -887,7 +925,7 @@ int run_case(const Fixture& fixture, const Case& c) {
         graph.replay(stream.get());
         failures += verify_exact((label + " graph replay").c_str(), run.output(), bits);
 
-        BankState changed = make_bank_state(c.records, 1, c.mixed, c.seed + 6);
+        BankState changed = make_bank_state(fixture.geometry, c.records, 1, c.mixed, c.seed + 6);
         for (std::size_t id = 0; id < changed.host_resident.size(); ++id) {
             changed.host_resident[id] = !state.host_resident[id];
         }
@@ -910,7 +948,7 @@ int run_case(const Fixture& fixture, const Case& c) {
 enum class Locality : std::uint8_t { All, None, Random };
 
 std::vector<bool> make_locality(Locality locality, std::uint32_t seed) {
-    std::vector<bool> local(kExperts, locality == Locality::All);
+    std::vector<bool> local(kSplitExperts, locality == Locality::All);
     if (locality == Locality::Random) {
         std::mt19937 rng(seed);
         for (std::size_t id = 0; id < local.size(); ++id) { local[id] = (rng() & 1U) != 0; }
@@ -937,7 +975,7 @@ constexpr std::uint64_t kUnmappedRecord = 0x100;
 // of a non-local record, summed or not, faults and fails the test.
 void unmap_remote(Run& run, const Fixture& fixture, const BankState& state,
                   const std::vector<bool>& local) {
-    for (int id = 0; id < kExperts; ++id) {
+    for (int id = 0; id < kSplitExperts; ++id) {
         const auto index = static_cast<std::size_t>(id);
         if (local[index]) { continue; }
         const auto codec = fixture.experts[static_cast<std::size_t>(state.record[index])].codec;
@@ -1008,9 +1046,9 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     const auto tokens = static_cast<std::size_t>(c.tokens);
     DeviceBuffer compact_map(tokens * sizeof(std::int32_t));
     DeviceBuffer compact_count(16);
-    DeviceBuffer compact_x(tokens * kHidden * sizeof(std::uint16_t));
-    DeviceBuffer compact_ids(tokens * kTopK * sizeof(std::int32_t));
-    DeviceBuffer compact_weights(tokens * kTopK * sizeof(float));
+    DeviceBuffer compact_x(tokens * kSplitHidden * sizeof(std::uint16_t));
+    DeviceBuffer compact_ids(tokens * kSplitTopK * sizeof(std::int32_t));
+    DeviceBuffer compact_weights(tokens * kSplitTopK * sizeof(float));
     DeviceBuffer routed_local(ops::kMoeExpertMaskWords * sizeof(std::int32_t));
     const DeviceBuffer resident = to_device(resident_column);
     const DeviceBuffer host     = to_device(host_column);
@@ -1028,21 +1066,21 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     const DeviceBuffer side = to_device(
         std::vector<std::int32_t>{static_cast<std::int32_t>(ops::MoeMirrorSide::Primary)});
     {
-        Tensor x(run.x_data(), DType::BF16, {kHidden, c.tokens});
-        Tensor ids(run.ids_data(), DType::I32, {kTopK, c.tokens});
-        Tensor weights(run.weights_data(), DType::FP32, {kTopK, c.tokens});
+        Tensor x(run.x_data(), DType::BF16, {kSplitHidden, c.tokens});
+        Tensor ids(run.ids_data(), DType::I32, {kSplitTopK, c.tokens});
+        Tensor weights(run.weights_data(), DType::FP32, {kSplitTopK, c.tokens});
         Tensor bits(mask.p, DType::I32, {ops::kMoeExpertMaskWords});
         const ops::MoePartitionMirrors mirrors{
-            .expert_ptr = Tensor(resident.p, DType::I64, {kExperts}),
-            .host_ptr   = Tensor(host.p, DType::I64, {kExperts}),
+            .expert_ptr = Tensor(resident.p, DType::I64, {kSplitExperts}),
+            .host_ptr   = Tensor(host.p, DType::I64, {kSplitExperts}),
             .activity   = Tensor(activity.p, DType::I32, {ops::kMoeMirrorActivityEntries}),
             .side       = Tensor(side.p, DType::I32, {1})};
         Tensor routed_view(routed_local.p, DType::I32, {ops::kMoeExpertMaskWords});
         Tensor map(compact_map.p, DType::I32, {c.tokens});
         Tensor count(compact_count.p, DType::I32, {1});
-        Tensor cx(compact_x.p, DType::BF16, {kHidden, c.tokens});
-        Tensor cids(compact_ids.p, DType::I32, {kTopK, c.tokens});
-        Tensor cweights(compact_weights.p, DType::FP32, {kTopK, c.tokens});
+        Tensor cx(compact_x.p, DType::BF16, {kSplitHidden, c.tokens});
+        Tensor cids(compact_ids.p, DType::I32, {kSplitTopK, c.tokens});
+        Tensor cweights(compact_weights.p, DType::FP32, {kSplitTopK, c.tokens});
         ops::moe_expert_partition(x, ids, weights, bits, &mirrors, routed_view, map, count, cx,
                                   cids, cweights, nullptr);
     }
@@ -1052,7 +1090,7 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
                                 locality_words(routed));
     const std::vector<std::int32_t> map = from_device<std::int32_t>(compact_map.p, tokens);
     // Compact columns the join must not read hold NaN.
-    std::vector<std::uint16_t> helper(tokens * kHidden, 0x7fc0U);
+    std::vector<std::uint16_t> helper(tokens * kSplitHidden, 0x7fc0U);
     std::vector<int> participants;
     for (int t = 0; t < c.tokens; ++t) {
         if (map[static_cast<std::size_t>(t)] >= 0) { participants.push_back(t); }
@@ -1062,19 +1100,19 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     const std::vector<std::vector<double>> remote = oracle_tokens(
         fixture, state, inputs, participants, Part::Helper, &routed,
         c.profile == MoeActivationProfile::A8 ? OracleInput::RepresentedA8 : OracleInput::Bf16);
-    std::vector<double> export_error(tokens * kHidden);
+    std::vector<double> export_error(tokens * kSplitHidden);
     for (std::size_t i = 0; i < participants.size(); ++i) {
         const auto token  = static_cast<std::size_t>(participants[i]);
-        const auto column = static_cast<std::size_t>(map[token]) * kHidden;
-        for (std::size_t n = 0; n < kHidden; ++n) {
-            const auto bits                   = f32_to_bf16(static_cast<float>(remote[i][n]));
-            helper[column + n]                = bits;
-            export_error[token * kHidden + n] = bf16_to_f32(bits) - remote[i][n];
+        const auto column = static_cast<std::size_t>(map[token]) * kSplitHidden;
+        for (std::size_t n = 0; n < kSplitHidden; ++n) {
+            const auto bits                        = f32_to_bf16(static_cast<float>(remote[i][n]));
+            helper[column + n]                     = bits;
+            export_error[token * kSplitHidden + n] = bf16_to_f32(bits) - remote[i][n];
         }
     }
     const DeviceBuffer helper_device = to_device(helper);
     constexpr auto streams           = ops::kHyperConnectionStreams;
-    constexpr auto flat              = kHidden * streams;
+    constexpr auto flat              = kSplitHidden * streams;
     GuardedDeviceBuffer y(tokens * flat * sizeof(std::uint16_t));
     std::mt19937 rng(c.seed + 17);
     std::normal_distribution<float> normal(0.F, 0.25F);
@@ -1093,12 +1131,12 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     y.fill(0xff);
     {
         const DeviceBuffer partial_device = to_device(partial);
-        Tensor partial_view(partial_device.p, DType::FP32, {kHidden, c.tokens});
+        Tensor partial_view(partial_device.p, DType::FP32, {kSplitHidden, c.tokens});
         Tensor map_view(compact_map.p, DType::I32, {c.tokens});
-        Tensor helper_view(helper_device.p, DType::BF16, {kHidden, c.tokens});
-        Tensor y_view(y.data(), DType::BF16, {kHidden, streams, c.tokens});
+        Tensor helper_view(helper_device.p, DType::BF16, {kSplitHidden, c.tokens});
+        Tensor y_view(y.data(), DType::BF16, {kSplitHidden, streams, c.tokens});
         ops::hyper_connection_inject_joined(
-            Tensor(r.p, DType::BF16, {kHidden, streams, c.tokens}), partial_view, map_view,
+            Tensor(r.p, DType::BF16, {kSplitHidden, streams, c.tokens}), partial_view, map_view,
             helper_view, Tensor(scale.p, DType::FP32, {streams, c.tokens}), y_view, nullptr);
         cuda_synchronize();
     }
@@ -1106,20 +1144,20 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     std::iota(all.begin(), all.end(), 0);
     // Check the accumulated result against the full expert oracle and separately check every
     // injected word exactly, using the actual local partial and the independent remote partial.
-    std::vector<std::uint16_t> joined(tokens * kHidden);
+    std::vector<std::uint16_t> joined(tokens * kSplitHidden);
     std::vector<std::uint16_t> expected(tokens * flat);
     for (std::size_t t = 0; t < tokens; ++t) {
         const auto column = map[t];
-        for (std::size_t n = 0; n < kHidden; ++n) {
-            const auto j = t * kHidden + n;
+        for (std::size_t n = 0; n < kSplitHidden; ++n) {
+            const auto j = t * kSplitHidden + n;
             float sum    = partial[j];
             if (column >= 0) {
-                sum += bf16_to_f32(helper[static_cast<std::size_t>(column) * kHidden + n]);
+                sum += bf16_to_f32(helper[static_cast<std::size_t>(column) * kSplitHidden + n]);
             }
             joined[j] = f32_to_bf16(sum);
             for (int i = 0; i < streams; ++i) {
                 const auto s = t * streams + static_cast<std::size_t>(i);
-                const auto k = s * kHidden + n;
+                const auto k = s * kSplitHidden + n;
                 expected[k]  = f32_to_bf16(
                     std::fma(scales[s], bf16_to_f32(joined[j]), bf16_to_f32(residual[k])));
             }
@@ -1146,7 +1184,7 @@ int run_mirror_split(const std::string& split_label, const Fixture& fixture, con
     std::mt19937 rng(c.seed + 9);
     std::vector<bool> routed = local;
     std::vector<int> mirrors;
-    for (int id = 0; id < kExperts; ++id) {
+    for (int id = 0; id < kSplitExperts; ++id) {
         if (!local[static_cast<std::size_t>(id)] && (rng() & 1U) != 0) {
             routed[static_cast<std::size_t>(id)] = true;
             mirrors.push_back(id);
@@ -1207,8 +1245,12 @@ int run_mirror_split(const std::string& split_label, const Fixture& fixture, con
 // partials round to moe_experts' output bit for bit (the same contributions and slot-order sum).
 // With graph, a captured local partial is replayed after the bitset and the table change.
 int run_split_case(const Fixture& fixture, const SplitCase& c) {
-    const std::string label       = describe(c);
-    const BankState state         = make_bank_state(RecordSet::Standard, 0, true, c.seed + 5);
+    if (fixture.geometry != kSplitGeometry) {
+        throw std::logic_error("moe_experts test: the split runs at the Flash-Next geometry only");
+    }
+    const std::string label = describe(c);
+    const BankState state =
+        make_bank_state(fixture.geometry, RecordSet::Standard, 0, true, c.seed + 5);
     const Inputs inputs           = make_inputs(fixture, state, c.tokens, c.routing, true, c.seed);
     const std::vector<bool> local = make_locality(c.locality, c.seed + 7);
     Run run(fixture, inputs, c.profile);
@@ -1290,56 +1332,91 @@ int run_split_case(const Fixture& fixture, const SplitCase& c) {
     return failures;
 }
 
+// Rejections at the fixture's geometry. The Flash-Next fixture also checks the workspace bounds and
+// the local partial's operands; the Qwen4 fixture checks that every operand must match its
+// geometry (a Flash-Next k or table length is rejected) and that the local partial, which exists
+// only at the Flash-Next geometry, is rejected.
 int invalid_argument_cases(const Fixture& fixture) {
-    const BankState state = make_bank_state(RecordSet::Standard, 0, false, 3U);
-    const Inputs inputs   = make_inputs(fixture, state, 2, Routing::Skewed, true, 3U);
+    const MoeGeometry& geometry = fixture.geometry;
+    const bool flash_next       = geometry == ops::kFlashNextMoe;
+    const int hidden            = geometry.hidden;
+    const int top_k             = geometry.top_k;
+    const BankState state       = make_bank_state(geometry, RecordSet::Standard, 0, false, 3U);
+    const Inputs inputs         = make_inputs(fixture, state, 2, Routing::Skewed, true, 3U);
     Run run(fixture, inputs, MoeActivationProfile::A16);
     run.upload(state);
     // Validation rejects these calls before the workspace is used.
     WorkspaceArena workspace(256);
-    const auto call = [&](DType id_dtype, void* y_data) {
-        Tensor x(run.x_data(), DType::BF16, {kHidden, 2});
-        Tensor ids(run.ids_data(), id_dtype, {kTopK, 2});
-        Tensor weights(run.weights_data(), DType::FP32, {kTopK, 2});
+    const auto call = [&](DType id_dtype, void* y_data, std::int32_t id_rows,
+                          std::int32_t table_entries) {
+        Tensor x(run.x_data(), DType::BF16, {hidden, 2});
+        Tensor ids(run.ids_data(), id_dtype, {id_rows, 2});
+        Tensor weights(run.weights_data(), DType::FP32, {id_rows, 2});
         Tensor scale(run.shared_scale_data(), DType::FP32, {2});
-        Tensor y(y_data, DType::BF16, {kHidden, 2});
-        ops::moe_experts(x, ids, weights, scale, run.bank(), MoeActivationProfile::A16, y,
-                         workspace, nullptr);
+        Tensor y(y_data, DType::BF16, {hidden, 2});
+        ops::MoeExpertBank bank = run.bank();
+        bank.expert_table       = Tensor(bank.expert_table.data, DType::I64, {table_entries});
+        ops::moe_experts(x, ids, weights, scale, bank, MoeActivationProfile::A16, y, workspace,
+                         nullptr);
     };
     int failures = 0;
-    failures += expect_invalid_argument([&] { call(DType::FP32, run.y_data()); },
-                                        "moe_experts accepted FP32 expert ids");
-    failures += expect_invalid_argument([&] { call(DType::I32, run.x_data()); },
-                                        "moe_experts accepted y aliasing x");
-    failures += expect_invalid_argument(
-        [] {
-            (void)ops::moe_experts_workspace_capacity_bytes(ops::kMoeMaxTokens + 1,
-                                                            MoeActivationProfile::A8);
-        },
-        "moe_experts_workspace_capacity_bytes accepted T=16385");
-    failures += expect_invalid_argument(
-        [] { (void)ops::moe_experts_workspace_capacity_bytes(0, MoeActivationProfile::A16); },
-        "moe_experts_workspace_capacity_bytes accepted T=0");
-    const DeviceBuffer mask = to_device(locality_words(make_locality(Locality::All, 0U)));
-    const auto call_local   = [&](DType partial_dtype, std::int32_t mask_words) {
-        Tensor x(run.x_data(), DType::BF16, {kHidden, 2});
-        Tensor ids(run.ids_data(), DType::I32, {kTopK, 2});
-        Tensor weights(run.weights_data(), DType::FP32, {kTopK, 2});
+    failures +=
+        expect_invalid_argument([&] { call(DType::FP32, run.y_data(), top_k, geometry.experts); },
+                                "moe_experts accepted FP32 expert ids");
+    failures +=
+        expect_invalid_argument([&] { call(DType::I32, run.x_data(), top_k, geometry.experts); },
+                                "moe_experts accepted y aliasing x");
+    const auto local_call = [&](DType partial_dtype, std::int32_t mask_words) {
+        const DeviceBuffer mask =
+            to_device(std::vector<std::int32_t>(ops::kMoeExpertMaskWords, -1)); // all local
+        Tensor x(run.x_data(), DType::BF16, {hidden, 2});
+        Tensor ids(run.ids_data(), DType::I32, {top_k, 2});
+        Tensor weights(run.weights_data(), DType::FP32, {top_k, 2});
         Tensor scale(run.shared_scale_data(), DType::FP32, {2});
         Tensor bits(mask.p, DType::I32, {mask_words});
-        Tensor partial(run.y_data(), partial_dtype, {kHidden, 2});
+        Tensor partial(run.y_data(), partial_dtype, {hidden, 2});
         ops::moe_experts_local_partial(x, ids, weights, scale, run.bank(),
                                        MoeActivationProfile::A16, bits, partial, workspace,
                                        nullptr);
     };
-    failures += expect_invalid_argument([&] { call_local(DType::BF16, ops::kMoeExpertMaskWords); },
+    if (!flash_next) {
+        failures += expect_invalid_argument(
+            [&] { call(DType::I32, run.y_data(), ops::kFlashNextMoe.top_k, geometry.experts); },
+            "moe_experts accepted Flash-Next k with Qwen4 x");
+        failures += expect_invalid_argument(
+            [&] { call(DType::I32, run.y_data(), top_k, ops::kFlashNextMoe.experts); },
+            "moe_experts accepted a Flash-Next expert table with Qwen4 x");
+        failures += expect_invalid_argument([&] { local_call(DType::FP32, 16); },
+                                            "moe_experts_local_partial accepted Qwen4");
+        return failures;
+    }
+    failures += expect_invalid_argument(
+        [] {
+            (void)ops::moe_experts_workspace_capacity_bytes(
+                ops::kFlashNextMoe, ops::kMoeMaxTokens + 1, MoeActivationProfile::A8);
+        },
+        "moe_experts_workspace_capacity_bytes accepted T=16385");
+    failures += expect_invalid_argument(
+        [] {
+            (void)ops::moe_experts_workspace_capacity_bytes(ops::kFlashNextMoe, 0,
+                                                            MoeActivationProfile::A16);
+        },
+        "moe_experts_workspace_capacity_bytes accepted T=0");
+    failures += expect_invalid_argument(
+        [] {
+            constexpr MoeGeometry kUnregistered{256, 8, 2560, 512, 288, false};
+            (void)ops::moe_experts_workspace_capacity_bytes(kUnregistered, 1,
+                                                            MoeActivationProfile::A16);
+        },
+        "moe_experts_workspace_capacity_bytes accepted an unregistered geometry");
+    failures += expect_invalid_argument([&] { local_call(DType::BF16, ops::kMoeExpertMaskWords); },
                                         "moe_experts_local_partial accepted a BF16 partial");
-    failures += expect_invalid_argument([&] { call_local(DType::FP32, 8); },
+    failures += expect_invalid_argument([&] { local_call(DType::FP32, 8); },
                                         "moe_experts_local_partial accepted an I32 [8] bitset");
     return failures;
 }
 
-int run_full(const Fixture& fixture) {
+int run_full_flash_next(const Fixture& fixture) {
     int failures = invalid_argument_cases(fixture);
     // Token-tile route boundaries are at T = 256/257 and 1024/1025; above T = 16 a concentrated
     // routing splits each expert into several jobs. T = 16, 20 and 48 are verification extents
@@ -1423,7 +1500,7 @@ int run_full(const Fixture& fixture) {
 // job, at split jobs, with nothing deferred, and with more deferred work items than one wave of
 // CTAs, and the expert-helper split at a verify lane, at twelve lanes and at a prefill extent, for
 // compute-sanitizer.
-int run_sanitizer(const Fixture& fixture) {
+int run_sanitizer_flash_next(const Fixture& fixture) {
     const std::vector<Case> cases = {
         {1, Routing::Skewed, true, RecordSet::Standard, 1, false, 6, 101U},
         {16, Routing::Skewed, true, RecordSet::Standard, 4, false, 0, 111U},
@@ -1449,14 +1526,90 @@ int run_sanitizer(const Fixture& fixture) {
     return failures;
 }
 
+// Qwen4 (256 experts, eight per token, H 2048, I 512, NVFP4 records only): decode, verification
+// widths up to eight lanes of eight columns (T = 64), the FP32/BF16 contribution boundary at
+// 48/49, the token-tile boundaries at 256/257 and 1024/1025, and the prefill sub-chunk and
+// super-chunk extents, under both activation profiles. Distinct routing gives every token eight
+// unused experts, so it stops at T = 32 (all 256 experts).
+int run_full_qwen4(const Fixture& fixture) {
+    int failures                  = invalid_argument_cases(fixture);
+    const std::vector<Case> cases = {
+        {1, Routing::Skewed, false, RecordSet::Standard, 48, false, -1, 411U},
+        {1, Routing::Skewed, true, RecordSet::Standard, 48, true, 6, 413U},
+        {8, Routing::Distinct, true, RecordSet::Standard, 48, false, -1, 415U},
+        {16, Routing::Skewed, true, RecordSet::Standard, 48, true, 0, 417U},
+        {17, Routing::Concentrated, true, RecordSet::Standard, 48, false, 6, 419U},
+        {32, Routing::Distinct, true, RecordSet::Standard, 48, false, 32, 421U},
+        {32, Routing::Skewed, true, RecordSet::Subnormal, 48, false, -1, 423U},
+        {48, Routing::Skewed, true, RecordSet::Standard, 48, true, 40, 425U},
+        {49, Routing::Skewed, true, RecordSet::Standard, 49, false, 6, 427U},
+        {64, Routing::Skewed, true, RecordSet::Standard, 64, false, 0, 429U},
+        {64, Routing::Concentrated, true, RecordSet::Narrow, 64, false, -1, 431U},
+        {256, Routing::Skewed, true, RecordSet::Standard, 48, false, -1, 433U},
+        {257, Routing::Skewed, true, RecordSet::Standard, 48, false, 6, 435U},
+        {1024, Routing::Skewed, false, RecordSet::Standard, 48, false, -1, 437U},
+        {1025, Routing::Skewed, true, RecordSet::Subnormal, 48, false, -1, 439U},
+        {4096, Routing::Skewed, true, RecordSet::Standard, 48, true, -1, 441U},
+        {16384, Routing::Skewed, false, RecordSet::Standard, 48, false, -1, 443U},
+        {1, Routing::Skewed, true, RecordSet::Standard, 48, false, 6, 501U,
+         MoeActivationProfile::A8},
+        {17, Routing::Concentrated, true, RecordSet::Standard, 48, true, -1, 503U,
+         MoeActivationProfile::A8},
+        {32, Routing::Distinct, true, RecordSet::Standard, 48, false, 24, 505U,
+         MoeActivationProfile::A8},
+        {65, Routing::Concentrated, true, RecordSet::Narrow, 65, false, 6, 507U,
+         MoeActivationProfile::A8},
+        {300, Routing::Skewed, true, RecordSet::Subnormal, 48, false, -1, 509U,
+         MoeActivationProfile::A8},
+        {1025, Routing::Skewed, true, RecordSet::Standard, 48, false, 6, 511U,
+         MoeActivationProfile::A8, true},
+        {4096, Routing::Skewed, true, RecordSet::Standard, 48, true, 40, 513U,
+         MoeActivationProfile::A8},
+        {16384, Routing::Skewed, false, RecordSet::Standard, 48, false, -1, 515U,
+         MoeActivationProfile::A8},
+    };
+    for (const Case& c : cases) { failures += run_case(fixture, c); }
+    return failures;
+}
+
+// The Qwen4 counterpart of run_sanitizer_flash_next: every token tile, both contribution stores,
+// both profiles and the deferral at one job, at split jobs, with nothing deferred and with more
+// deferred work items than one wave.
+int run_sanitizer_qwen4(const Fixture& fixture) {
+    const std::vector<Case> cases = {
+        {1, Routing::Skewed, true, RecordSet::Standard, 1, false, 6, 601U},
+        {16, Routing::Skewed, true, RecordSet::Standard, 4, false, 0, 603U},
+        {17, Routing::Concentrated, true, RecordSet::Standard, 4, false, 6, 605U},
+        {32, Routing::Distinct, true, RecordSet::Standard, 4, false, 32, 607U},
+        {64, Routing::Concentrated, true, RecordSet::Standard, 4, false, -1, 609U},
+        {257, Routing::Skewed, true, RecordSet::Standard, 4, false, -1, 611U},
+        {1025, Routing::Skewed, true, RecordSet::Standard, 4, false, -1, 613U},
+        {65, Routing::Concentrated, true, RecordSet::Standard, 4, false, 6, 615U,
+         MoeActivationProfile::A8},
+        {300, Routing::Skewed, true, RecordSet::Standard, 4, false, -1, 617U,
+         MoeActivationProfile::A8},
+    };
+    int failures = 0;
+    for (const Case& c : cases) { failures += run_case(fixture, c); }
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (require_cuda() != 0) { return 1; }
     try {
-        int failures       = 0;
-        const auto fixture = make_fixture(failures);
-        failures += sanitizer_scope(argc, argv) ? run_sanitizer(*fixture) : run_full(*fixture);
+        int failures         = 0;
+        const bool sanitizer = sanitizer_scope(argc, argv);
+        {
+            const auto fixture = make_fixture(ops::kFlashNextMoe, failures);
+            failures +=
+                sanitizer ? run_sanitizer_flash_next(*fixture) : run_full_flash_next(*fixture);
+        }
+        {
+            const auto fixture = make_fixture(ops::kQwen4Moe, failures);
+            failures += sanitizer ? run_sanitizer_qwen4(*fixture) : run_full_qwen4(*fixture);
+        }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " moe_experts\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

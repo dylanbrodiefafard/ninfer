@@ -10,15 +10,22 @@
 
 namespace ninfer::ops::detail {
 
-// Expert-token assignments per token: the ten routed slots, then the shared expert as slot 10.
-inline constexpr std::int32_t kMoeSlots        = kMoeTopK + 1;
-inline constexpr std::int32_t kMoeSharedExpert = kMoeExperts;
+// Expert-token assignments per token at a geometry: the k routed slots, then the shared expert as
+// slot k (Flash-Next 11, Qwen4 9).
+[[nodiscard]] constexpr std::int32_t moe_experts_slots(const MoeGeometry& geometry) {
+    return geometry.top_k + 1;
+}
+
+// Expert id of the shared expert in jobs: one past the routed ids.
+[[nodiscard]] constexpr std::int32_t moe_experts_shared_expert(const MoeGeometry& geometry) {
+    return geometry.experts;
+}
 
 // Tokens one job (one expert's group of assignments) holds at most: the MMA column tile. A CTA
 // multiplies only the eight-token column blocks its job fills, so a wide tile costs no MMAs; it
 // sets the shared-memory staging and how many jobs a popular expert splits into. An expert with
 // more tokens than the tile has several jobs, and each reads its record (over PCIe when it is
-// host-resident); since a token's ten ids are distinct an expert holds at most T tokens, so
+// host-resident); since a token's k ids are distinct an expert holds at most T tokens, so
 // every A16 expert has a single job up to T = 16, the decode and verification range. The A8
 // profile serves prefill and has only the 64-token tile.
 [[nodiscard]] constexpr std::int32_t moe_experts_token_tile(std::int32_t tokens,
@@ -29,17 +36,19 @@ inline constexpr std::int32_t kMoeSharedExpert = kMoeExperts;
     return 64;
 }
 
-// Upper bound of the job count for T tokens and token tile C: sum over experts of ceil(n_e / C),
-// with at most min(512, 10T) routed experts holding the 10T routed assignments, plus ceil(T / C)
-// shared jobs. Every term stays below 2^31 for T <= 16384.
-[[nodiscard]] constexpr std::int32_t moe_experts_max_jobs(std::int32_t tokens, std::int32_t tile) {
-    const std::int32_t experts = std::min(kMoeExperts, kMoeTopK * tokens);
-    return (kMoeTopK * tokens + experts * (tile - 1)) / tile + (tokens + tile - 1) / tile;
+// Upper bound of the job count for T tokens and token tile C at a geometry of E experts, k per
+// token: sum over experts of ceil(n_e / C), with at most min(E, kT) routed experts holding the kT
+// routed assignments, plus ceil(T / C) shared jobs. Every term stays below 2^31 for T <= 16384.
+[[nodiscard]] constexpr std::int32_t moe_experts_max_jobs(const MoeGeometry& geometry,
+                                                          std::int32_t tokens, std::int32_t tile) {
+    const std::int32_t routed  = geometry.top_k * tokens;
+    const std::int32_t experts = std::min(geometry.experts, routed);
+    return (routed + experts * (tile - 1)) / tile + (tokens + tile - 1) / tile;
 }
 
 // One job: up to C assignments of one expert, contiguous in the sorted assignment list.
 struct alignas(16) MoeJob {
-    std::int32_t expert; // [0,512) routed, 512 shared
+    std::int32_t expert; // [0,E) routed, E shared
     std::int32_t begin;  // first sorted position
     std::int32_t count;  // assignments, in [1,C]
 };
@@ -58,23 +67,24 @@ struct MoeJobSchedule {
     std::int32_t next_item[kMoeMatmulLaunches];
 };
 
-// Workspace of one call, for T tokens and token tile C:
-//   jobs           [moe_experts_max_jobs(T, C)]: the shared expert's jobs, then the routed jobs
-//                  read before the deferral wait, then the deferred experts' jobs
+// Workspace of one call, for T tokens, token tile C and a geometry with S = k + 1 slots per token,
+// hidden width H and intermediate width I:
+//   jobs           [moe_experts_max_jobs(geometry, T, C)]: the shared expert's jobs, then the
+//                  routed jobs read before the deferral wait, then the deferred experts' jobs
 //   schedule       the job counts and work-item counters (MoeJobSchedule)
-//   sorted         I32 [11T]: assignment ids a = 11 t + slot, the shared expert's T assignments
+//   sorted         I32 [ST]: assignment ids a = S t + slot, the shared expert's T assignments
 //                  first in token order, then the routed ones grouped by ascending expert and in
 //                  ascending a within an expert
-//   weights        FP32 [11T]: the weight of the assignment at each sorted position (route_weights
+//   weights        FP32 [ST]: the weight of the assignment at each sorted position (route_weights
 //                  of its token and slot, shared_scale of its token for the shared expert), written
 //                  by the gate|up work item of each job's first tile group for the down projection
-//   gated          BF16 [11T][640]: SiLU(G x) * U x of the assignment at each sorted position
-//   contributions  [11T][2560]: weight * E(x) of assignment a at row a, computed in FP32 and
+//   gated          BF16 [ST][I]: SiLU(G x) * U x of the assignment at each sorted position
+//   contributions  [ST][H]: weight * E(x) of assignment a at row a, computed in FP32 and
 //                  stored as FP32 (`contributions`) when T <= kMoeFp32ContributionMaxTokens,
 //                  else rounded once to BF16 (`contributions_bf16`); the other pointer is null
 // and for the A8 profile only (null for A16), the moe_activation_quantize encodings of
-//   x_codes, x_scales          E4M3 [T][2560] and FP32 [T]: x, one row per token
-//   gated_codes, gated_scales  E4M3 [11T][640] and FP32 [11T]: gated, one row per sorted position
+//   x_codes, x_scales          E4M3 [T][H] and FP32 [T]: x, one row per token
+//   gated_codes, gated_scales  E4M3 [ST][I] and FP32 [ST]: gated, one row per sorted position
 //                              (written for the positions the call's jobs cover)
 struct MoeExpertsWorkspace {
     MoeJob* jobs                      = nullptr;
@@ -90,9 +100,11 @@ struct MoeExpertsWorkspace {
     float* gated_scales               = nullptr;
 };
 
-// Raw device operands of one call. The launcher trusts the wrapper's validation: shapes, dtypes,
-// 16-byte alignment, 1 <= tokens <= 16384, and disjointness.
+// Raw device operands of one call. The launcher trusts the wrapper's validation: a registered
+// geometry (kFlashNextMoe or kQwen4Moe) and shapes, dtypes, 16-byte alignment, 1 <= tokens <=
+// 16384, and disjointness at it.
 struct MoeExpertsOperands {
+    MoeGeometry geometry{};
     MoeActivationProfile profile          = MoeActivationProfile::A16;
     const std::uint16_t* x                = nullptr;
     const std::int32_t* expert_ids        = nullptr;
@@ -105,8 +117,9 @@ struct MoeExpertsOperands {
     std::array<std::uint32_t, 3> f3_books = {};
     const std::uint8_t* shared_record     = nullptr;
     const float* shared_matrix_scales     = nullptr;
-    // Local-partial call: the U32 [16] local-expert bitset (assignments of other experts are
-    // excluded) and the FP32 [2560,T] output; both null for an ordinary call, which writes y.
+    // Local-partial call (Flash-Next only): the U32 [16] local-expert bitset (assignments of other
+    // experts are excluded) and the FP32 [2560,T] output; both null for an ordinary call, which
+    // writes y.
     const std::uint32_t* local_experts = nullptr;
     float* partial                     = nullptr;
     std::uint16_t* y                   = nullptr;
@@ -116,9 +129,11 @@ struct MoeExpertsOperands {
 void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWorkspace& workspace,
                         cudaStream_t stream);
 
-// moe_activation_quantize of x BF16 [tokens][2560] into codes E4M3 [tokens][2560] and scales FP32
-// [tokens]; 1 <= tokens <= 16384, buffers 16-byte aligned (validated by the wrapper).
-void moe_activation_quantize_launch(const std::uint16_t* x, std::uint8_t* codes, float* scales,
-                                    std::int32_t tokens, cudaStream_t stream);
+// moe_activation_quantize of x BF16 [tokens][H] into codes E4M3 [tokens][H] and scales FP32
+// [tokens], H = geometry.hidden of a registered geometry; 1 <= tokens <= 16384, buffers 16-byte
+// aligned (validated by the wrapper).
+void moe_activation_quantize_launch(const MoeGeometry& geometry, const std::uint16_t* x,
+                                    std::uint8_t* codes, float* scales, std::int32_t tokens,
+                                    cudaStream_t stream);
 
 } // namespace ninfer::ops::detail
