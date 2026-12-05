@@ -24,6 +24,10 @@
 #   NINFER_DATA_DIR             mounted read-only at /data when set (for example an n-gram table)
 #   NINFER_AI_DIR               mounted read-only at /ai when set (artifacts and tables referenced
 #                               by /ai paths)
+#   NINFER_DUAL_SERVE_NETWORK   an existing docker network the container also joins at creation, so
+#                               other containers reach a server in it (for example a reverse proxy)
+#   NINFER_DUAL_SERVE_ALIAS     the container's DNS name on that network (required with the network)
+#   NINFER_DUAL_SERVE_IP        optional fixed address on that network
 #   NINFER_DUAL_NO_START=1      create the container without starting it
 #   NINFER_DUAL_SRC_DIR         checkout mounted at /src (default: this script's checkout)
 #   NINFER_BUILDER_MEMORY_GIB   container memory limit (default three quarters of host RAM)
@@ -138,6 +142,15 @@ fi
 if ! docker container inspect "$BUILDER" >/dev/null 2>&1; then
   echo "Creating dual-card builder container ${BUILDER}..."
   docker create "${create_args[@]}" "$IMAGE" sleep infinity >/dev/null
+  # A container joins further networks only after creation; doing it here, before the first start,
+  # keeps the serving name and address part of every recreation.
+  if [[ -n "${NINFER_DUAL_SERVE_NETWORK:-}" ]]; then
+    serve_network_args=(--alias "${NINFER_DUAL_SERVE_ALIAS:?set NINFER_DUAL_SERVE_ALIAS with NINFER_DUAL_SERVE_NETWORK}")
+    if [[ -n "${NINFER_DUAL_SERVE_IP:-}" ]]; then
+      serve_network_args+=(--ip "$NINFER_DUAL_SERVE_IP")
+    fi
+    docker network connect "${serve_network_args[@]}" "$NINFER_DUAL_SERVE_NETWORK" "$BUILDER"
+  fi
 fi
 if [[ "${NINFER_DUAL_NO_START:-0}" != "1" &&
   "$(docker inspect -f '{{.State.Running}}' "$BUILDER")" != "true" ]]; then
