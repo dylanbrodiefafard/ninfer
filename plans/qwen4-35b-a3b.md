@@ -122,6 +122,55 @@ in-repo tools, run from the repository root with the same interpreter.
 
 Run the converters under `nice -n 10 ionice -c3` on a shared host. Steps 3–5 write receipts (`*.conversion.json`, `*.validation.json`, `*.receipt.json`) next to their outputs.
 
+### 1.2 Building, running and testing
+
+The commands below are those used for S6–S7. They run in the `ninfer-builder-dual-gpu` container
+(`scripts/dev-setup-dual-gpu.sh`), which mounts the checkout at `/src`, `models/` at `/models`,
+`/home/battlefront/ai` at `/ai`, and a build volume at `/build`. The Qwen4 target is 5090-only: it
+needs no HIP helper, but this container builds with `-DNINFER_ENABLE_HIP_EXPERT_HELPER=ON` so the
+Flash-Next helper tests in the same tree also build.
+
+**Shared-host rules.** Wrap every GPU command in `flock /tmp/ninfer-gpu-queue.lock` (the user's
+`CLAUDE.md`), use `-j 8` for builds, and run one build at a time.
+
+**Build (configure once).**
+```bash
+cmake -S . -B /build/<dir> -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a \
+  -DBUILD_TESTING=ON -DNINFER_BUILD_BENCHMARKS=OFF -DNINFER_ENABLE_HIP_EXPERT_HELPER=ON \
+  -DNINFER_BUILD_APPS=ON -DNINFER_WARNINGS_AS_ERRORS=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build /build/<dir> --parallel 8
+```
+
+**Run the CLI.** Swap in the DFlash artifact and drop `--spec none` for adaptive DFlash2:
+```bash
+/build/<dir>/apps/ninfer /models/qwen4-35b-a3b-nvfp4-fp8.ninfer \
+  --ngram-table /ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+  --prompt "..." --max-new 256 --greedy --no-thinking --kv-dtype nvfp4 --spec none
+```
+For chat-format input, pass `--messages`; §9.6 uses it for the 262K needle prompts.
+
+**Real-artifact tests.**
+```bash
+export NINFER_QWEN4_35B_A3B_WEIGHTS=/models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer
+export NINFER_QWEN4_35B_A3B_NGRAM_TABLE=/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin
+/build/<dir>/tests/ninfer_qwen4_35b_a3b_engine_real_test --program-parity
+```
+The other modes are listed in §9.7 (Tests): `--reuse-parity`, `--verify-parity`, `--dflash-program`, `--dflash-engine`, `--dflash-retained`, `--dflash-ram-tiers`, `--dflash-disk-tiers` and `--dflash-live-tiers`. The bind test is `ninfer_qwen4_35b_a3b_bind_real_test`. `./scripts/run-unit-tests.sh --fast` runs the unit suite.
+
+**Speed table** (fixed-arm lanes-bench, one fresh process per arm; §9.7):
+```bash
+/build/<dir>/src/targets/qwen4_35b_a3b/ninfer_qwen4_35b_a3b_parity \
+  --artifact /models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+  --ngram-table /ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+  --tokens /src/out/flashnext/long_tokens.i32 --mode lanes-bench --lanes 1,4,8,12 \
+  --sampler p-less --temperature 1.5 --seed 7 --prompt-lengths 4096 --decode 512 --context 8192 \
+  --chunk 4096 --spec dflash --draft-tokens 3 --out <dir>
+```
+- Use `--spec none --draft-tokens 0` for plain decode.
+- The same driver has `--mode retrieval` for needle panels (§9.6, §9.7b).
+- `out/flashnext/long_tokens.i32` is a local prompt-token file, not in git; any int32 token file of long prompts works in its place.
+- The S6–S7c step scripts are in `out/worktrees/qwen4-s7/out/s7/step*.sh` and `out/worktrees/qwen4-s7b/out/s7b/scripts/`.
+
 ## 2. Model facts
 
 Read from the checkpoint `config.json` and `modeling_qwen4_moe.py`:
