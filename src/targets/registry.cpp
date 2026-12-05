@@ -10,7 +10,6 @@
 #include "core/startup_phase.h"
 #include "runtime/engine/kv_capacity.h"
 
-#include "ninfer/ops/qsa.h"
 
 #include <chrono>
 #include <cstdint>

@@ -190,6 +190,20 @@ def nvcc_to_clang(arguments: list[str], nvcc: str, source: str) -> list[str]:
     return translated
 
 
+def semantic_arguments(arguments: list[str]) -> list[str]:
+    """A compile command without its output and dependency-file arguments."""
+    kept: list[str] = []
+    skip = False
+    for argument in arguments:
+        if skip:
+            skip = False
+        elif argument in ("-o", "-MF", "-MT", "-MQ"):
+            skip = True
+        elif argument not in ("-MD", "-MMD") and not argument.startswith(("-o", "-MF", "-MT")):
+            kept.append(argument)
+    return kept
+
+
 def translate_database(build: Path, output: Path) -> dict[str, list[Path]]:
     """Write clang-compatible compile databases; return each project TU's databases by path.
 
@@ -213,7 +227,10 @@ def translate_database(build: Path, output: Path) -> dict[str, list[Path]]:
             arguments = [*arguments, "-Wno-unknown-warning-option"]
         command = {"directory": entry["directory"], "file": str(source), "arguments": arguments}
         variants = translated.setdefault(relative, [])
-        if command not in variants:
+        # Targets that compile a file with the same flags differ only in their output files.
+        if all(
+            semantic_arguments(v["arguments"]) != semantic_arguments(arguments) for v in variants
+        ):
             variants.append(command)
     if not translated:
         sys.exit(f"{build}/compile_commands.json lists no translation unit of {ROOT}")
@@ -519,7 +536,9 @@ def main() -> int:
         futures = [
             pool.submit(run_one, clang_tidy, db, s, s.endswith(".cu"), args.fix)
             for s in selected
-            for db in entries[s]
+            # Fix-its are applied from one configuration only: concurrent --fix runs of one
+            # source would rewrite it from stale offsets.
+            for db in (entries[s][:1] if args.fix else entries[s])
         ]
         for future in concurrent.futures.as_completed(futures):
             output, failure = future.result()

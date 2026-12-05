@@ -239,8 +239,10 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             const auto position             = ingress.frontiers[row] - pending + column;
             ingress.append_positions[index] = position;
             // [128,capacity,KV heads,lanes] is flattened into 128-element gather rows. The
-            // fixed geometry bounds every index below 12*8*2048.
+            // fixed geometry bounds every index below kMaxLanes * kv_heads * padded capacity.
             constexpr std::int32_t kv_heads = kDflashSwa.kv_heads;
+            static_assert(std::int64_t{kMaxLanes} * kv_heads * kDflashWindow * 2 < std::int64_t{1}
+                                                                                       << 31);
             for (std::int32_t head = 0; head < kv_heads; ++head) {
                 ingress.backup_slots[index * static_cast<std::size_t>(kv_heads) +
                                      static_cast<std::size_t>(head)] =

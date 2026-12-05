@@ -112,10 +112,12 @@ using LogitsSink = std::function<void(const Tensor& logits, std::int32_t first_p
  * Optional diagnostic taps of eager chunks (prefill), under the same validity and stream rules as
  * LogitsSink; an empty function is not called.
  *
- *   after_route  after each layer's moe_route, with the routed expert ids I32 [kMoeTopK,T] (k,
- * token); after_mixer  before mixer injection, with BF16 input/output [kHidden,T] and the first
- * position; after_layer  after every layer, with that layer's BF16 residual [kHidden,4,T]
- * (stream-major within a token) and the chunk's first position.
+ *   after_route  after each layer's moe_route, with the routed expert ids I32 [kMoeTopK,T]
+ *                (k, token);
+ *   after_mixer  before mixer injection, with BF16 input/output [kHidden,T] and the first
+ *                position;
+ *   after_layer  after every layer, with that layer's BF16 residual [kHidden,4,T] (stream-major
+ *                within a token) and the chunk's first position.
  */
 struct ForwardObserver {
     std::function<void(std::int32_t layer, const Tensor& expert_ids)> after_route;

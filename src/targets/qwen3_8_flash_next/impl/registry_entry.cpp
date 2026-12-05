@@ -20,8 +20,11 @@
 #include <utility>
 
 namespace ninfer::targets {
+namespace {
 
 using Clock = std::chrono::steady_clock;
+
+} // namespace
 
 // qwen3.8-flash-next allocates the dense backing first, builds its Program over the remaining
 // memory (QSA state, then the expert cache) and loads routed experts after the dense pass. The KV
