@@ -898,9 +898,11 @@ ran on the CPU.
   `is_causal`, RoPE theta 1e7, the 16/2 heads and target layers `[19,23,27,31,35]`. Output
   `models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer` (21,943,792,640 bytes, 55 s, 858 objects); the
   base artifact is unchanged.
-- **Binder.** A `dflash/` branch in the Qwen4 binder: all-or-nothing, NVFP4 matrices with checked
-  weight divisors, kernels and codebooks in their direct layouts. The bind test checks every
-  companion view.
+- **Binder.** One family companion binding, `src/targets/qwen4/impl/load/dflash_companion`, at
+  the leaf's drafter geometry, called by the Flash-Next and Qwen4 binders: all-or-nothing, NVFP4
+  matrices with checked weight divisors, kernels and codebooks in their direct layouts. Every
+  NVFP4 `Weight` view (27B, Flash-Next, Qwen4) now comes from `artifact::materialized_nvfp4_weight`.
+  The bind test checks every companion view, and the base artifact still binds without one.
 - **Drafter Ops and execution.** S3 delivered the Ops at Qwen4 geometry (causal `SwaMask`, FP64
   oracles, memcheck) and S4 the geometry-parameterized family drafter. S7 needed no runtime change:
   the family DFlash2 path runs at Qwen4 geometry once the companion binds.
@@ -921,7 +923,8 @@ verification width, and verification checked against decode numerically.
 | `dflash-program`: fixed K equal to forced-adaptive K (C1/C2, K0–K7, greedy and sampled); rejected, partial and root-only rounds leave complete state byte-identical; request step-down | pass (all 10 cases token-identical) |
 | `dflash-engine`, `dflash-retained`, `dflash-ram-tiers`, `dflash-disk-tiers`, `dflash-live-tiers` (fixed K7: cyclic drafter context, pending features and calibration through retained, RAM, SSD and live suspension) | pass |
 | `program-parity`, `reuse-parity` | pass (64 tokens equal after a 17,000-token prompt; retention equals every floor distribution) |
-| Bind test with the companion; startup default test | pass |
+| Bind test with and without the companion; startup default test; after the binding refactor, the Qwen4 and Flash-Next `dflash-program` cases and the artifact/load-plan unit tests | pass |
+| Fast unit tests (`ctest -E _real_test$ -LE slow`), `run-clang-tidy --changed 76c971cd7` | 181/181 pass (one skip: no 27B artifact); 0 diagnostics |
 
 **Spec-on against plain decode** (greedy lanes-bench, 512 outputs per row, first differing
 generated token per row, -1 = none):
@@ -964,16 +967,17 @@ n-gram table path not forwarded by the test runner, and the default suite's Flas
 Qwen4 default mode is not registered); all fixed. A second review of the table and fixes found no
 logic defect (the missing §9.7 reference and CLI wording are fixed). The design-challenge review
 asked for the p-less table with C12 (done), the vocabulary in the converter geometry (done),
-program-parity and reuse-parity for Qwen4 (run and registered), and raised the items below.
+program-parity and reuse-parity for Qwen4 (run and registered), and one companion binding
+instead of two copies (done, reviewed: no defect), and raised the items below.
 
-**GPU time.** About 25 minutes of locked 5090 time over 5 steps.
+**GPU time.** About 39 minutes of locked 5090 time over 6 steps, 17 of them the fast unit tests.
+Conversion ran on the CPU (55 s).
 
 **Findings for S7a–S9.**
-1. The companion binding duplicates Flash-Next's (`bind_dflash`/`materialize_dflash`), and the
-   NVFP4 `Weight` construction exists three times (27B, Flash-Next, Qwen4). Move the NVFP4
-   primitive into `src/artifact/typed_binding` and the companion schema into the family loader
-   (`src/targets/qwen4/impl/load`), amending the module table; this needs the Flash-Next and 27B
-   bind tests on the GPU.
+1. AGENTS.md's module table has no row for the `src/targets/qwen4` family; it should name the
+   family loader fragments (`impl/load/expert_record_source`, `impl/load/dflash_companion`) as
+   family-owned, with each leaf owning its binder. The 27B binder still reads its divisors as raw
+   bits through its own `read_u32_le`.
 2. A CPU drafter oracle at Qwen4 geometry (from upstream `cb6b94f05`) on engine feature dumps, per
    hop, before S7a compares DFlash2 with MTP.
 3. At C12, plain decode beats every DFlash2 arm by 1% or more, and DFlash2 K0 costs 2–9% against
