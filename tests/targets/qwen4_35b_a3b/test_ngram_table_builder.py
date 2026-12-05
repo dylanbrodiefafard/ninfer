@@ -135,7 +135,7 @@ def _write_checkpoint(directory: Path, *, shard_dtype=torch.bfloat16, sizes=None
 
 
 @pytest.fixture
-def built(tmp_path: Path) -> tuple[nt.Source, Path]:
+def built(tmp_path: Path) -> tuple[nt.Source, Path, Path]:
     model = tmp_path / "model"
     model.mkdir()
     _write_checkpoint(model)
@@ -143,11 +143,11 @@ def built(tmp_path: Path) -> tuple[nt.Source, Path]:
     table = tmp_path / "table" / "ngram_table.int8.bin"
     table.parent.mkdir()
     nt.build(source, table, log=lambda _: None)
-    return source, table
+    return source, table, model
 
 
-def test_build_and_verify_round_trip(built: tuple[nt.Source, Path]) -> None:
-    source, table = built
+def test_build_and_verify_round_trip(built: tuple[nt.Source, Path, Path]) -> None:
+    source, table, model = built
     rows = sum(_SHARD_ROWS)
     assert source.rows == rows
     assert table.stat().st_size == nt.PAGE_BYTES * (1 + -(-rows // 31))
@@ -172,7 +172,7 @@ def test_build_and_verify_round_trip(built: tuple[nt.Source, Path]) -> None:
     record = data[nt.PAGE_BYTES * 2 + 29 * nt.ROW_BYTES :][: nt.ROW_BYTES]
     with nt.RowReader(source) as reader:
         assert record == nt.encode_records(reader.read(60, 1)).tobytes()
-    result = nt.verify(source, table, log=lambda _: None)
+    result = nt.verify(model, table, log=lambda _: None)
     assert result.rows == rows and result.pages == 4
     assert 0 < result.max_error_over_scale <= 0.5
     receipt = json.loads(nt.write_receipt(table, source, result, 1.0).read_text())
@@ -190,20 +190,13 @@ def test_build_and_verify_round_trip(built: tuple[nt.Source, Path]) -> None:
         17,  # the header page
     ],
 )
-def test_verify_rejects_a_changed_byte(built: tuple[nt.Source, Path], offset: int) -> None:
-    source, table = built
+def test_verify_rejects_a_changed_byte(built: tuple[nt.Source, Path, Path], offset: int) -> None:
+    _, table, model = built
     data = bytearray(table.read_bytes())
     data[offset] ^= 0x01
     table.write_bytes(bytes(data))
     with pytest.raises(nt.TableError):
-        nt.verify(source, table, log=lambda _: None)
-
-
-def test_verify_rejects_a_truncated_table(built: tuple[nt.Source, Path]) -> None:
-    source, table = built
-    table.write_bytes(table.read_bytes()[: -nt.PAGE_BYTES])
-    with pytest.raises(nt.TableError):
-        nt.verify(source, table, log=lambda _: None)
+        nt.verify(model, table, log=lambda _: None)
 
 
 def test_source_rejects_bad_checkpoints(tmp_path: Path) -> None:

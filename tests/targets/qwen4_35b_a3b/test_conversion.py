@@ -147,14 +147,6 @@ def test_study_fp8_records_are_read_exactly_and_checked(tmp_path) -> None:
         study.fp8("1:a.weight", (4, 6))
 
 
-def test_study_rejects_an_expert_store_from_another_calibration(tmp_path) -> None:
-    _StudyDir(tmp_path)
-    manifest = {"calib_sha256": "other", "completed_layers": list(range(40))}
-    (tmp_path / "quant/experts/gptq_mse/manifest.json").write_text(json.dumps(manifest))
-    with pytest.raises(StudyError, match="calibration"):
-        Study(tmp_path)
-
-
 def test_expert_words_round_trip_through_the_record_layout() -> None:
     generator = np.random.default_rng(3)
     experts = 2

@@ -142,7 +142,10 @@ Objects are written in this order:
    bytes; the shared Qwen3.6 frontend binds all six). The first three come from the checkpoint's
    `tokenizer-compat/` directory (the Hugging Face tokenizer files and Jinja template the checkpoint
    ships for ecosystems without its Python chat encoding), the other three from the checkpoint
-   root;
+   root. The shared frontend accepts a chat template only by its registered digest; the
+   compatibility template (SHA-256 `33d8fe1c...eb958e0`) is not registered yet, so building the
+   Engine frontend from this artifact fails until the Qwen4 template, its reasoning effort and
+   tool protocol are registered (target plan, S9);
 2. `text/token_embedding`;
 3. layers `0..39` (Section 5);
 4. `text/final_hyper_connection/{norm,down,up}`;
@@ -351,4 +354,5 @@ missing, extra or mismatched object.
 - The n-gram hash constants are read on the host (`LoadedModel::ngram_constants`) for comparison
   with the table header.
 - The token domain: the leaf's `token_domain` (248077) is the shared Qwen3.6 frontend's registered
-  domain, and the frontend built from the artifact's tokenizer rejects any other.
+  domain; the frontend built from the artifact's tokenizer rejects any other, and the bind test
+  checks the artifact tokenizer's domain directly.

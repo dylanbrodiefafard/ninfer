@@ -37,6 +37,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from safetensors import safe_open
 
 PREFIX = "model.language_model.layers.1.ple.ple_embedding."
 CONSTANT_NAMES = ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
@@ -334,13 +335,78 @@ class Verification:
     seconds: float
 
 
-def verify(source: Source, table: Path, log: Log = print) -> Verification:
-    """Check the size, the header page and every body byte of `table` against `source`.
+class _NamedRows:
+    """The verifier's own access to the checkpoint: shards located by tensor name through the
+    safetensors index and read with `safe_open(...).get_slice`, independent of the builder's
+    header parsing, offsets and shard order (`open_source`, `RowReader`)."""
 
-    Raises TableError at the first page that differs, naming it.
+    def __init__(self, model_dir: Path) -> None:
+        self._model_dir = model_dir
+        self._files = json.loads((model_dir / "model.safetensors.index.json").read_text())[
+            "weight_map"
+        ]
+        self._shard_rows: list[int] = []
+        while shard_name(len(self._shard_rows)) in self._files:
+            with safe_open(self._path(shard_name(len(self._shard_rows))), framework="pt") as f:
+                shape = f.get_slice(shard_name(len(self._shard_rows))).get_shape()
+            self._shard_rows.append(int(shape[0]))
+        self.rows = sum(self._shard_rows)
+
+    def _path(self, name: str) -> str:
+        return str(self._model_dir / self._files[name])
+
+    def header_page(self) -> bytes:
+        """The header page from the contract's field list and the checkpoint's int64 tensors."""
+
+        constants = {}
+        for name in CONSTANT_NAMES:
+            with safe_open(self._path(PREFIX + name), framework="pt") as f:
+                constants[name] = [int(value) for value in f.get_tensor(PREFIX + name).tolist()]
+        header = {
+            "format": "int8_row",
+            "rows": self.rows,
+            "dim": 128,
+            "row_bytes": 130,
+            "rows_per_page": 31,
+            "page_bytes": 4096,
+            "body_offset": 4096,
+            "source_dtype": "BF16",
+            **constants,
+        }
+        blob = json.dumps(header).encode()
+        return blob + bytes(PAGE_BYTES - len(blob))
+
+    def read(self, first: int, count: int) -> torch.Tensor:
+        """int16 [count, 128] BF16 words of global rows [first, first + count)."""
+
+        parts = []
+        shard, start = 0, 0
+        while start + self._shard_rows[shard] <= first:
+            start += self._shard_rows[shard]
+            shard += 1
+        while count > 0:
+            name = shard_name(shard)
+            begin = first - start
+            take = min(count, self._shard_rows[shard] - begin)
+            with safe_open(self._path(name), framework="pt") as f:
+                rows = f.get_slice(name)[begin : begin + take]
+            parts.append(rows.view(torch.int16))
+            first, count = first + take, count - take
+            start += self._shard_rows[shard]
+            shard += 1
+        return torch.cat(parts)
+
+
+def verify(model_dir: Path, table: Path, log: Log = print) -> Verification:
+    """Check the size, the header page and every body byte of `table` against the checkpoint.
+
+    The source rows and header come from `_NamedRows`, the encoding from `oracle_records`; none
+    of the builder's source reading or encoding is reused. Raises TableError at the first page
+    that differs, naming it.
     """
 
     started = time.perf_counter()
+    source = _NamedRows(model_dir)
     rows = source.rows
     size = table.stat().st_size
     if size != table_bytes(rows):
@@ -350,40 +416,39 @@ def verify(source: Source, table: Path, log: Log = print) -> Verification:
     max_over_scale = 0.0
     fd = os.open(table, os.O_RDONLY)
     try:
-        if os.pread(fd, PAGE_BYTES, 0) != header_page(source):
+        if os.pread(fd, PAGE_BYTES, 0) != source.header_page():
             raise TableError(f"{table}: header page differs from the expected header")
-        with RowReader(source) as reader:
-            for first_page in range(0, pages, VERIFY_PAGES):
-                page_count = min(VERIFY_PAGES, pages - first_page)
-                first_row = first_page * ROWS_PER_PAGE
-                count = min(page_count * ROWS_PER_PAGE, rows - first_row)
-                offset = PAGE_BYTES * (1 + first_page)
-                data = os.pread(fd, page_count * PAGE_BYTES, offset)
-                os.posix_fadvise(fd, offset, len(data), os.POSIX_FADV_DONTNEED)
-                stored = torch.frombuffer(bytearray(data), dtype=torch.uint8).reshape(
-                    page_count, PAGE_BYTES
-                )
-                words = torch.from_numpy(reader.read(first_row, count).view(np.int16))
-                records = oracle_records(words)
-                expected = torch.zeros((page_count * ROWS_PER_PAGE, ROW_BYTES), dtype=torch.uint8)
-                expected[:count] = records
-                expected_pages = torch.zeros_like(stored)
-                expected_pages[:, : ROWS_PER_PAGE * ROW_BYTES] = expected.reshape(page_count, -1)
-                differs = (stored != expected_pages).any(dim=1)
-                if bool(differs.any()):
-                    bad = first_page + int(differs.nonzero()[0, 0])
-                    raise TableError(f"{table}: body page {bad} differs from the re-encoded rows")
-                values = words.view(torch.bfloat16).to(torch.float32)
-                scale = records[:, :2].contiguous().view(torch.float16).to(torch.float32)
-                codes = records[:, 2:].contiguous().view(torch.int8).to(torch.float32)
-                error = (codes * scale - values).abs()
-                max_abs = max(max_abs, float(error.max()))
-                positive = scale[:, 0] > 0
-                if bool(positive.any()):
-                    over = error[positive].amax(dim=1) / scale[positive, 0]
-                    max_over_scale = max(max_over_scale, float(over.max()))
-                if (first_page // VERIFY_PAGES) % 64 == 0:
-                    log(f"verified pages {first_page + page_count}/{pages}")
+        for first_page in range(0, pages, VERIFY_PAGES):
+            page_count = min(VERIFY_PAGES, pages - first_page)
+            first_row = first_page * ROWS_PER_PAGE
+            count = min(page_count * ROWS_PER_PAGE, rows - first_row)
+            offset = PAGE_BYTES * (1 + first_page)
+            data = os.pread(fd, page_count * PAGE_BYTES, offset)
+            os.posix_fadvise(fd, offset, len(data), os.POSIX_FADV_DONTNEED)
+            stored = torch.frombuffer(bytearray(data), dtype=torch.uint8).reshape(
+                page_count, PAGE_BYTES
+            )
+            words = source.read(first_row, count)
+            records = oracle_records(words)
+            expected = torch.zeros((page_count * ROWS_PER_PAGE, ROW_BYTES), dtype=torch.uint8)
+            expected[:count] = records
+            expected_pages = torch.zeros_like(stored)
+            expected_pages[:, : ROWS_PER_PAGE * ROW_BYTES] = expected.reshape(page_count, -1)
+            differs = (stored != expected_pages).any(dim=1)
+            if bool(differs.any()):
+                bad = first_page + int(differs.nonzero()[0, 0])
+                raise TableError(f"{table}: body page {bad} differs from the re-encoded rows")
+            values = words.view(torch.bfloat16).to(torch.float32)
+            scale = records[:, :2].contiguous().view(torch.float16).to(torch.float32)
+            codes = records[:, 2:].contiguous().view(torch.int8).to(torch.float32)
+            error = (codes * scale - values).abs()
+            max_abs = max(max_abs, float(error.max()))
+            positive = scale[:, 0] > 0
+            if bool(positive.any()):
+                over = error[positive].amax(dim=1) / scale[positive, 0]
+                max_over_scale = max(max_over_scale, float(over.max()))
+            if (first_page // VERIFY_PAGES) % 64 == 0:
+                log(f"verified pages {first_page + page_count}/{pages}")
     finally:
         os.close(fd)
     return Verification(rows, pages, max_abs, max_over_scale, time.perf_counter() - started)
@@ -448,7 +513,7 @@ def main() -> None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         build_seconds = build(source, args.out, log)
         log(f"wrote {args.out} ({args.out.stat().st_size} bytes) in {build_seconds:.0f}s")
-    verification = verify(source, args.out, log)
+    verification = verify(args.model, args.out, log)
     receipt = write_receipt(args.out, source, verification, build_seconds)
     log(
         f"verified {verification.rows} rows in {verification.pages} pages "

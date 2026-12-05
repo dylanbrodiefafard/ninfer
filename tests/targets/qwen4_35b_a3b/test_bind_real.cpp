@@ -2,18 +2,24 @@
 // 10): binds NINFER_QWEN4_35B_A3B_WEIGHTS with a LoadedModel and checks every view the family
 // runtime reads (format, shape and a device or mapped address), the routed-record source (10,240
 // NVFP4G16 records), the matrix multipliers read back from the device (finite, positive, gate equal
-// to up), the shared expert's unit multipliers, the n-gram hash constants, the frontend built from
-// the artifact's tokenizer (the registered 248077-token domain), and the rejection of another
-// identity when NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS names one. Exit 77 when the artifact is unset.
+// to up), the shared expert's unit multipliers, the n-gram hash constants, the artifact
+// tokenizer's token domain (the registered 248077), and the rejection of another identity when
+// NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS names one. With NINFER_QWEN4_35B_A3B_NGRAM_TABLE it also opens
+// the real n-gram table with the leaf's reader, requires its header constants to equal the
+// artifact's, and checks gathered records against the file bytes at the contract's address
+// (page 1 + r / 31, byte (r % 31) * 130). Exit 77 when the artifact is unset.
 
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "targets/qwen4_35b_a3b/impl/load/binder.h"
-#include <ninfer/targets/qwen3_6/frontend.h>
+#include "targets/qwen3_6/impl/frontend/tokenizer.h"
+#include "targets/qwen4/impl/ngram_table.h"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -161,11 +167,52 @@ void check_model(const q4::LoadedModel& model) {
     const std::int64_t rows = ngram.head_offsets.back() + ngram.head_sizes.back();
     check(contiguous && rows == 160003086, "n-gram heads are contiguous rows [0, 160,003,086)");
 
-    // The shared frontend, as the package builds it, rejects any tokenizer whose token domain is
-    // not 248077.
-    const ninfer::targets::qwen3_6::Frontend frontend =
-        ninfer::targets::qwen3_6::make_frontend(model.frontend_resources(), false);
-    static_cast<void>(frontend);
+    // The shared Qwen3.6 frontend requires this domain of the artifact's tokenizer. (The Engine's
+    // frontend also needs a registered chat template; the Qwen4 template arrives with S9.)
+    const auto& resources = model.frontend_resources();
+    const ninfer::targets::qwen3_6::frontend_internal::Tokenizer tokenizer(
+        {.tokenizer_json         = resources.tokenizer_json,
+         .tokenizer_config_json  = resources.tokenizer_config_json,
+         .generation_config_json = resources.generation_config_json});
+    check(tokenizer.has_exact_token_domain(static_cast<std::size_t>(q4::Geometry::token_domain)),
+          "the artifact tokenizer's token domain is 248077");
+}
+
+// The leaf's n-gram reader on the real table: its header constants equal the artifact's, and a
+// lane-batched gather returns, for every row it addresses, the record stored at the contract's
+// address in the file.
+void check_ngram_table(const q4::LoadedModel& model, const char* path) {
+    q4::NgramTable table({.path = path, .cache_rows = 4096, .io_threads = 4});
+    const q4::NgramHashConstants& stored = table.constants();
+    const q4::NgramHashConstants& bound  = model.ngram_constants();
+    check(stored.multipliers == bound.multipliers && stored.head_offsets == bound.head_offsets &&
+              stored.head_sizes == bound.head_sizes,
+          "the n-gram table's hash constants equal the artifact's");
+    check(table.rows() == 160003584, "the n-gram table holds 160,003,584 rows");
+    // A prose-like sequence, an EOS reset, and the domain's extreme ids.
+    const std::vector<std::int32_t> tokens{785, 3974, 13, 248044, 0, 1, 248076, 220, 220, 248046};
+    std::vector<std::uint8_t> out(tokens.size() * q4::kNgramTokenBytes);
+    q4::NgramHistory history;
+    table.gather(tokens, history, out, ninfer::RowReplay::Immediate);
+    std::FILE* file = std::fopen(path, "rb");
+    if (file == nullptr) { throw std::runtime_error("cannot open the n-gram table"); }
+    q4::NgramHistory replay;
+    bool same = true;
+    for (std::size_t t = 0; t < tokens.size(); ++t) {
+        const auto rows = q4::ngram_row_ids(tokens[t], replay, stored);
+        for (std::size_t head = 0; head < rows.size(); ++head) {
+            const std::int64_t row    = rows[head];
+            const std::int64_t offset = 4096 * (1 + row / 31) + (row % 31) * 130;
+            std::array<std::uint8_t, 130> record{};
+            same = same && ::fseeko(file, offset, SEEK_SET) == 0 &&
+                   std::fread(record.data(), 1, record.size(), file) == record.size() &&
+                   std::equal(record.begin(), record.end(),
+                              out.begin() + static_cast<std::ptrdiff_t>((t * rows.size() + head) *
+                                                                        record.size()));
+        }
+    }
+    std::fclose(file);
+    check(same, "gathered n-gram records equal the file bytes at their contract address");
 }
 
 } // namespace
@@ -182,6 +229,10 @@ int main() {
             const ninfer::artifact::Reader reader(weights);
             const q4::LoadedModel model(reader, device);
             check_model(model);
+            if (const char* table = std::getenv("NINFER_QWEN4_35B_A3B_NGRAM_TABLE");
+                table != nullptr && *table != '\0') {
+                check_ngram_table(model, table);
+            }
         }
         if (const char* other = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS");
             other != nullptr && *other != '\0') {
