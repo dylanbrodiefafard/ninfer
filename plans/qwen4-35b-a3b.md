@@ -891,6 +891,8 @@ ran on the CPU.
 
 ### 9.7b S7b gap checks and first decode-round profile (2026-12-05)
 
+Status: both measurement jobs are complete (retrieval gap checks and the first profile with bounds). No S7b tuning has started; the branch passes to another developer at this point.
+
 Binaries: the S6 build of `76c971cd7` (code identical to this branch's base), RTX 5090, CUDA 13.1,
 `sm_120a`, NVFP4 KV, product chunking (4,096 / 16,384). The host was noisy: CPU iowait 37–44% over
 every step (from `/proc/stat`), so every time below is attribution, not a final speed number.
