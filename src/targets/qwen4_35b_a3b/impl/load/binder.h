@@ -31,12 +31,17 @@ namespace ninfer::targets::qwen4_35b_a3b {
  * store this object fills on first use. Each layer's shared expert is three device-resident FP8
  * row-scaled matrices; their shared_matrix_scales [1,1,1] live in one device buffer this object
  * owns. The six frontend resources are retained as host bytes for the shared Qwen3.6 frontend.
+ * When the artifact carries the optional DFlash2 companion (`dflash/`), every one of its 66 objects
+ * is device-resident in the same dense materialization and ModelView::dflash views it; without
+ * the companion ModelView::dflash is empty.
  *
  * Construction reads from an opened artifact (the caller owns identity dispatch and the Reader,
  * which must live through the dense load), accepts only qwen4-35b-a3b/nvfp4-fp8, binds every
  * artifact object by its documented name, format, layout and shape (each fixed by the profile),
- * and throws artifact::ArtifactError for another identity, a missing, extra or mismatched object,
- * or routed gate and up multipliers that differ; it propagates I/O, allocation and CUDA failures.
+ * and throws artifact::ArtifactError for another identity, a missing, extra or mismatched object
+ * (a partial companion included), routed gate and up multipliers that differ, or a companion
+ * matrix whose stored weight divisor is not finite and positive; it propagates I/O, allocation
+ * and CUDA failures.
  * A non-null `progress` receives the materializer's "weights" phase from the constructing thread
  * in Synchronous mode and from the streaming thread in Overlapped mode. In Overlapped mode, only
  * tensor metadata and host resources are usable until finish_dense_load(); destruction waits for

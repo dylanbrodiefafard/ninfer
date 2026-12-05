@@ -3,7 +3,9 @@
 // runtime reads (format, shape and a device or mapped address), the routed-record source (10,240
 // NVFP4G16 records), the matrix multipliers read back from the device (finite, positive, gate equal
 // to up), the shared expert's unit multipliers, the n-gram hash constants, the artifact
-// tokenizer's token domain (the registered 248077), and the rejection of another identity when
+// tokenizer's token domain (the registered 248077), the DFlash2 companion's views when the
+// artifact carries one (Section 11: NVFP4 matrices with positive weight divisors, BF16 norms,
+// kernels and codebooks), and the rejection of another identity when
 // NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS names one. With NINFER_QWEN4_35B_A3B_NGRAM_TABLE it also opens
 // the real n-gram table with the leaf's reader, requires its header constants to equal the
 // artifact's, and checks gathered records against the file bytes at the contract's address
@@ -73,6 +75,44 @@ void check_connection(const ninfer::ops::HyperConnectionWeights& c, bool has_wri
     }
 }
 
+void check_nvfp4(const ninfer::Weight& weight, std::int32_t rows, std::int32_t columns,
+                 const std::string& what) {
+    check(weight.payload != nullptr && weight.qtype == ninfer::QType::NVFP4 && weight.n == rows &&
+              weight.k == columns && std::isfinite(weight.weight_scale_divisor) &&
+              weight.weight_scale_divisor > 0.0F,
+          what + " is NVFP4 [" + std::to_string(rows) + "," + std::to_string(columns) + "]");
+}
+
+// The companion of artifact Section 11 at the leaf's drafter geometry.
+void check_dflash(const q4::DflashWeights& d) {
+    constexpr std::int32_t h = q4::kHidden;
+    check_nvfp4(d.feature_projection, h, q4::kDflashFeatures, "dflash/feature_projection");
+    check_tensor(d.context_norm, ninfer::DType::BF16, {h}, "dflash/context_norm");
+    for (std::size_t layer = 0; layer < d.layers.size(); ++layer) {
+        const std::string p             = "dflash layer " + std::to_string(layer);
+        const q4::DflashLayerWeights& l = d.layers.at(layer);
+        check_tensor(l.input_norm, ninfer::DType::BF16, {h}, p + " input_norm");
+        check_nvfp4(l.query_key_value, q4::kDflashQueryDim + 2 * q4::kDflashKvDim, h, p + " qkv");
+        check_tensor(l.query_norm, ninfer::DType::BF16, {q4::kDflashHeadDim}, p + " query_norm");
+        check_tensor(l.key_norm, ninfer::DType::BF16, {q4::kDflashHeadDim}, p + " key_norm");
+        check_nvfp4(l.attention_output, h, q4::kDflashQueryDim, p + " attention output");
+        check_tensor(l.attention_conv.base_kernel, ninfer::DType::BF16, {h, 2, 2},
+                     p + " attention kernel");
+        check_nvfp4(l.attention_conv.kernel_projection, h / 4, h, p + " attention projection");
+        check_tensor(l.post_attention_norm, ninfer::DType::BF16, {h}, p + " post norm");
+        check_nvfp4(l.gate_up, 2 * q4::kDflashIntermediate, h, p + " gate_up");
+        check_nvfp4(l.down, h, q4::kDflashIntermediate, p + " down");
+        check_tensor(l.mlp_conv.base_kernel, ninfer::DType::BF16, {h, 2, 2}, p + " mlp kernel");
+        check_nvfp4(l.mlp_conv.kernel_projection, h / 4, h, p + " mlp projection");
+    }
+    check_tensor(d.final_norm, ninfer::DType::BF16, {h}, "dflash/final_norm");
+    check_nvfp4(d.hidden_projection, 256, h, "dflash/selector/hidden_projection");
+    check_tensor(d.predecessor_codebook, ninfer::DType::BF16, {256, q4::kVocabRows},
+                 "dflash/selector/predecessor_codebook");
+    check_tensor(d.successor_codebook, ninfer::DType::BF16, {256, q4::kVocabRows},
+                 "dflash/selector/successor_codebook");
+}
+
 template <class T>
 std::vector<T> to_host(const void* device, std::size_t count) {
     std::vector<T> host(count);
@@ -82,14 +122,15 @@ std::vector<T> to_host(const void* device, std::size_t count) {
     return host;
 }
 
-void check_model(const q4::LoadedModel& model) {
+void check_model(const q4::LoadedModel& model, bool companion) {
     const q4::ModelView& v = model.view();
     check(v.embedding.payload != nullptr && v.embedding.n == q4::kVocabRows &&
               v.embedding.k == q4::kHidden,
           "embedding is [248320,2048]");
     check_fp8(v.head, q4::kVocabRows, q4::kHidden, "head");
     check_connection(v.final_connection, false, "final_hyper_connection");
-    check(!v.dflash.has_value(), "the base artifact has no drafter");
+    check(v.dflash.has_value() == companion, "the drafter view follows the companion's presence");
+    if (v.dflash) { check_dflash(*v.dflash); }
     check_tensor(v.ple.key_projection, ninfer::DType::BF16, {q4::kHidden, q4::kPleKeyRows},
                  "ple/key_projection");
     check_tensor(v.ple.value_projection, ninfer::DType::BF16, {q4::kHidden, q4::kHidden},
@@ -228,7 +269,7 @@ int main() {
         {
             const ninfer::artifact::Reader reader(weights);
             const q4::LoadedModel model(reader, device);
-            check_model(model);
+            check_model(model, reader.find("dflash/feature_projection") != nullptr);
             if (const char* table = std::getenv("NINFER_QWEN4_35B_A3B_NGRAM_TABLE");
                 table != nullptr && *table != '\0') {
                 check_ngram_table(model, table);
