@@ -29,8 +29,9 @@ def backend_names() -> list[str]:
 @functools.cache
 def _ensure_builtins() -> None:
     from .evalscope import EvalScopeBackend
+    from .ladder import LadderBackend
     from .mock import MockBackend
 
-    for backend in (MockBackend(), EvalScopeBackend()):
+    for backend in (MockBackend(), EvalScopeBackend(), LadderBackend()):
         if backend.name not in _BACKENDS:
             register_backend(backend)
