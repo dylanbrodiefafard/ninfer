@@ -4174,7 +4174,7 @@ each to be confirmed by its kill test.
    used 16.6 minutes of locked GPU time.
 6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
    projection do not need the query rank or SWA ring. Start them beside `q_a|kv`. Estimated
-   gain: 0.03–0.1 ms. **S16b stopped at the code P5 drift gate; keep the incumbent schedule.**
+   gain: 0.03–0.1 ms. **S16b did not clear the replicated P5 gate; keep the incumbent schedule.**
 
 **S16b, captured index hoist (2026-12-04, not landed).** Compared `8dbcc40f7` with the
 `93e364ab2` schedule on RTX 5090 + one static R9700, holding both GPU locks and the build lock
@@ -4203,9 +4203,29 @@ Rates and drift are aggregate tok/s; drift is the larger within-arm leg differen
 | B12 | 482.6080 → 483.3710 | +0.7630 | 0.5210 | Yes |
 | B16 | 576.1144 → 576.6138 | +0.4994 | 0.4585 | Yes |
 
-Both paired legs improved in every code cell, but B1 and B4 did not clear drift. The candidate
-failed the speed gate; do not merge. Prose timing and two-helper qualification were not run.
-Total locked GPU time: 19 min 32 s.
+Both paired legs improved in every initial code cell, but B1 and B4 did not clear drift.
+The follow-up ran two more code ABBAs under one set of locks (ABBAABBA) and one prose ABBA
+under its own locks, with the same harness, placement and timing method. The eight-leg gate
+required all four paired differences to be positive and their mean to exceed the mean of the
+two four-leg drift bounds; the initial code ABBA was not pooled. The prose gate was unchanged.
+All timed legs again passed P5, with identical non-speed reports within each panel and 120
+dense programmatic edges at T=1 and T=12.
+
+| Cell | Code repeat A mean → B mean | Code gain / drift | Code gate | Prose A mean → B mean | Prose gain / drift | Prose gate |
+|---|---:|---:|---|---:|---:|---|
+| B1 | 115.9385 → 116.2309 | +0.2924 / 0.2051 | Pass | 50.6163 → 50.6479 | +0.0316 / 0.0589 | Fail |
+| B4 | 288.5062 → 289.1071 | +0.6009 / 0.3700 | Pass | 83.9154 → 84.0254 | +0.1100 / 0.0751 | Pass |
+| B8 | 407.6770 → 408.5889 | +0.9119 / 1.6165 | Fail | 112.3034 → 112.7839 | +0.4805 / 1.0876 | Fail |
+| B12 | 482.9491 → 482.6524 | −0.2967 / 1.7621 | Fail | 136.7664 → 136.2943 | −0.4721 / 1.1126 | Fail |
+| B16 | 576.0981 → 575.7147 | −0.3834 / 2.1732 | Fail | 164.7011 → 164.5724 | −0.1286 / 0.4197 | Fail |
+
+Code B1 and B4 improved in all six paired comparisons across the initial and repeat blocks.
+B1 passed both repeat blocks individually; B4 passed the eight-leg gate but was still inside
+drift in the first repeat block (gain 0.5334 tok/s vs. 0.5842 drift). The wide code cells did
+not replicate the initial ABBA gains, and only B4 cleared the prose gate. The negative mean
+changes at B12 and B16 were within drift in both panels, not established regressions. Neither
+panel cleared the every-cell gate: **do not merge**. Two-helper qualification was not run.
+Locked GPU time: 29 min 52 s for the follow-up, 49 min 24 s total.
 
 **S15a, S8 second token tile (2026-12-03, not landed).** On the RTX 5090 (CUDA 13.1.115,
 `sm_120a`), the candidate assigned each eight-column tile its own warp at T = 9–16. The two
