@@ -35,8 +35,8 @@ template's default. An artifact whose template does not expose effort rejects th
 GPU residency is frozen when the Engine starts:
 
 - omitting `--spec` selects adaptive DFlash2 K7 with the optimized head for Qwen3.8-27B NVFP4,
-  or adaptive drafting with a K3 ceiling and the full shared head for Flash-Next, when the
-  companion is present;
+  or adaptive drafting with a K3 ceiling and the full shared head for Flash-Next and
+  Qwen4-35B-A3B, when the companion is present;
   a base artifact stays non-speculative;
 - `--spec none` disables speculation; Flash-Next still validates and materializes a stored companion;
 - `--spec dflash` requires the registered target's complete DFlash2 companion;

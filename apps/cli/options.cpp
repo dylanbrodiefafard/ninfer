@@ -166,7 +166,8 @@ std::string usage_text(const char* argv0) {
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
            "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
            "Omitting --spec enables adaptive DFlash K7 with the optimized head when the artifact\n"
-           "contains the Qwen3.8 NVFP4 DFlash2 companion; otherwise speculation stays off.\n"
+           "contains the Qwen3.8 NVFP4 DFlash2 companion, and adaptive DFlash with a K3 ceiling\n"
+           "for the Flash-Next and Qwen4-35B-A3B companions; otherwise speculation stays off.\n"
            "--spec none disables speculation. MTP execution is disabled.\n"
            "--kv-capacity defaults to auto and sizes the KV pool from all free GPU memory except\n"
            "--kv-capacity-headroom MiB (default " +

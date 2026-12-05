@@ -23,6 +23,14 @@ resolve_speculative_startup(const std::filesystem::path& artifact_path,
         resolved.adaptive_draft = true;
         return resolved;
     }
+    if (reader.identity().model_id == "qwen4-35b-a3b" &&
+        reader.identity().weights_id == "nvfp4-fp8") {
+        SpeculativeOptions resolved;
+        resolved.backend        = SpeculativeBackend::DFlash;
+        resolved.draft_tokens   = targets::kQwen4PrimaryDraftCeiling;
+        resolved.adaptive_draft = true;
+        return resolved;
+    }
     if (reader.identity().model_id != "qwen3.8-27b" || reader.identity().weights_id != "nvfp4") {
         return requested;
     }

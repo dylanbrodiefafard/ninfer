@@ -23,6 +23,9 @@ inline constexpr std::int64_t kDefaultKvIdleHeadroomTokens = 200000;
 // use.
 inline constexpr std::int32_t kFlashNextPrimaryDraftCeiling = 3;
 inline constexpr std::int32_t kFlashNextHelperDraftCeiling  = 5;
+// Qwen4-35B-A3B's adaptive DFlash2 startup ceiling, the widest default arm of its primary-only
+// table (qwen4_35b_a3b/impl/speculation_tables.h checks it at compile time).
+inline constexpr std::int32_t kQwen4PrimaryDraftCeiling = 3;
 
 // Resolves the KV tokens of lendable extents beyond the expert cache's flex demand below which
 // idle expiry continues (default 200000; 0 evicts only to cover the demand). An explicit value

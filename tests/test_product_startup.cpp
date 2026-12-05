@@ -118,6 +118,17 @@ int main() {
                 .backend != SpeculativeBackend::None) {
             throw std::runtime_error("explicit none was overridden for Flash-Next");
         }
+        directory["identity"] = {{"model_id", "qwen4-35b-a3b"}, {"weights_id", "nvfp4-fp8"}};
+        const auto qwen4      = write_fixture(directory, "startup_qwen4_dflash");
+        const auto qwen4_default =
+            resolve_speculative_startup(qwen4.path, SpeculativeSelection::ArtifactDefault, {});
+        if (qwen4_default.backend != SpeculativeBackend::DFlash ||
+            qwen4_default.draft_tokens != 3 || qwen4_default.proposal_head != ProposalHead::Full ||
+            !qwen4_default.adaptive_draft) {
+            throw std::runtime_error("Qwen4 companion did not select adaptive K3 defaults");
+        }
+        directory["identity"] = {{"model_id", "qwen3.8-flash-next"},
+                                 {"weights_id", "f3-fp8-nvfp4"}};
         directory["objects"].erase(1);
         const auto flash_next_base = write_fixture(directory, "startup_flash_next_base");
         if (resolve_speculative_startup(flash_next_base.path, SpeculativeSelection::ArtifactDefault,
