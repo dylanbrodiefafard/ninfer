@@ -1066,6 +1066,110 @@ Conversion ran on the CPU (55 s).
 7. The family test file lives under `tests/targets/qwen3_8_flash_next`; it belongs in
    `tests/targets/qwen4` with `test_ngram_table.cpp`.
 
+### 9.7b S7b gap checks and first decode-round profile (2026-12-05)
+
+Status: both measurement jobs are complete (retrieval gap checks and the first profile with bounds). No S7b tuning has started; the branch passes to another developer at this point.
+
+Binaries: the S6 build of `76c971cd7` (code identical to this branch's base), RTX 5090, CUDA 13.1,
+`sm_120a`, NVFP4 KV, product chunking (4,096 / 16,384). The host was noisy: CPU iowait 37–44% over
+every step (from `/proc/stat`), so every time below is attribution, not a final speed number.
+
+**Retrieval (S6 gaps).** Multi-needle: one context per seed holds three labelled keys
+(`copper`, `violet`, `harbor` vaults, depths 0.2 / 0.5 / 0.8, order shuffled per seed). Each key is
+scored separately by a question naming its label, with exact greedy retrieval of all six answer
+tokens (parity `retrieval` mode, two seeds per length). Public Engine: `ninfer --greedy`, chat
+template, thinking off, on S6 needle rows with S6's question (`--messages`).
+
+| Check | Context | Hits | Answer NLL mean / max | Prefill s |
+|---|---:|---|---|---:|
+| Multi-needle, 3 keys per context | 32,768 | 6/6 (2/2 per depth) | 0.033 / 0.084 | 1.9 |
+| Multi-needle | 131,072 | 6/6 | 0.042 / 0.077 | 7.8 |
+| Multi-needle | 262,144 | 6/6 | 0.013 / 0.022 | 16.9 |
+| Public Engine, depths 0.5 and 0.1 | 614,400 | 2/2 exact keys | — | 55.3 |
+| Public Engine, depths 0.9 and 0.3 (prompt 1,047,990 tokens) | 1,048,576 | 2/2 exact keys | — | 142.2 |
+
+**Decode-round profile.** nsys (`--cuda-graph-trace=node`) of `lanes-bench --spec none`, p-less
+1.5 (seed 7), on S7's 4,096-token prompts and on 131,072-token S6 needle rows. Only the
+full-width rounds after every prefill count (at 128K, C4 768 and C8 1,536 outputs per request
+leave 515 and 947 full-width rounds). Node tracing inflates round time by about 1.2×: short-context
+round 4.76 / 6.36 / 7.95 ms at C1 / C4 / C8 against 3.97 / 5.54 / 7.13 ms unprofiled (S7 `knone`).
+At 128K: 4.99 / 7.17 / 9.04 ms. The GPU is busy 80–84% of each round. The other 16–20% is
+host and inter-graph gaps (two graphs per round), not attributed here.
+
+Op share of round time:
+
+| Op | Short C1 / C4 / C8 | 128K C1 / C4 / C8 |
+|---|---|---|
+| `moe_experts` (routed + shared) | 19.9 / 26.9 / 35.4% | 19.1 / 24.3 / 31.0% |
+| MoE control chain: expert cache admit/stage/fill/defer/commit + `moe_route`/group + `bf16_projection` [288] | 20.1 / 16.2 / 13.7% | 19.0 / 14.6 / 12.2% |
+| `hyper_connection` (read + inject, 80 each per round) | 13.6 / 12.7 / 11.2% | 13.0 / 11.3 / 10.0% |
+| `gdn_input_proj` FP8 [12288,2048] | 10.9 / 8.2 / 7.4% | 10.3 / 7.3 / 6.6% |
+| `qsa_index_select` (decode) | 2.6 / 2.1 / 1.9% | 6.2 / 9.2 / 11.6% |
+| FP8 head [248320,2048] | 6.4 / 4.8 / 3.8% | 6.0 / 4.2 / 3.4% |
+| FP8 mixer output [2048,4096] | 5.4 / 4.4 / 3.9% | 5.2 / 3.8 / 3.5% |
+| `gated_delta_net` recurrent | 2.0 / 3.5 / 4.5% | 1.9 / 3.1 / 4.0% |
+| `attn_input_proj` FP8 [9216,2048] | 2.8 / 2.3 / 1.9% | 2.6 / 2.0 / 1.6% |
+| GDN conv, gating and gated norm | 2.0 / 2.4 / 2.0% | 1.9 / 2.1 / 1.8% |
+| `qsa_selected_attention` | 2.3 / 1.9 / 1.8% | 2.2 / 1.6 / 1.7% |
+| Other `bf16_projection` routes ([64], [128], [512], PLE [2048], [8192]) | 2.8 / 2.2 / 1.8% | about the same |
+
+Measured time against the bound. The Linear bounds come from `tools.kdev bound` (FP8/BF16 A16 with
+the machine's `kdev mma` calibration). The others are DRAM roofs (1,674.5 GB/s) of the compulsory
+bytes.
+
+| Op, per call | Measured µs, C1 / C4 / C8 | Bound µs | Share of bound |
+|---|---|---|---|
+| `moe_experts` per layer | 23.7 / 42.8 / 70.3 | 10.3 / 34.2 / 62.6 (8 records + shared expert at C1; uniform-routing distinct experts 30.6 / 57.5 at C4 / C8) | 44 / 80 / 89%; correlated routing lowers the bound, so these overstate |
+| MoE control chain per layer | 23.9 / 25.7 / 27.2 | about 0.7 (the [288] projection; the rest are single-CTA control kernels with no DRAM bound) | launch and latency bound, about 8 launches per layer |
+| `hyper_connection` read | 7.05 / 9.0 / 9.9 | about 2.6 (S3's 40% point at T=1) | about 36%; decode grids are 128–132 CTAs |
+| `gdn_input_proj` | 17.4 / 17.5 / 19.8 | 15.1 / 15.1 / 15.2 | 87 / 86 / 77% |
+| FP8 head | 303 / 304 / 306 | 304 / 305 / 306 | about 100% |
+| FP8 mixer output | 6.4 / 7.0 / 7.8 | 5.0 / 5.0 / 5.1 | 78 / 72 / 65% |
+| `attn_input_proj` | 13.2 / 14.5 / 14.8 | 11.3 / 11.3 / 11.4 | 86 / 78 / 77% |
+| `gated_delta_net` per layer | 3.2 / 7.4 / 12.1 | 1.25 / 5.0 / 10.0 (FP32 state read; the write-back stays in L2) | 40 / 68 / 83% |
+| QSA `stream_score` at 128K, per layer | 12.9 / 46.6 / 85.1 | 10.1 / 40.2 / 80.6 (FP32 block keys, 128 B per token) | 78 / 86 / 95% |
+| QSA `select_kernel` at 128K, per layer | 16.1 / 17.3 / 17.8 | — | latency: 8–64 CTAs of 1,024 threads |
+| QSA attention, per layer | 9.3 / 10.4 / 12.5 | about 0.7 (2,048 selected NVFP4 K/V) | latency: 34·B CTAs |
+| `bf16_projection` [288] / [64] / [128] / [512] | 2.0–2.9 / 1.8 / 2.0 / 2.9 | 0.71 / 0.16 / 0.32 / 1.26 | 25–35 / 9 / 16 / 44% (launch bound) |
+| `bf16_projection` PLE value [2048] / key [8192] | 6.5 / 22.1 (C1), 32.6 (C4, C8) | 5.0 / 20.1 | 77% / 91% at C1, 62% at C4 and C8 (the MMA route at T=4 and 8 is slower than the GEMV at T=1) |
+
+**QSA prefill selection** (single-sequence prefill, nsys overhead under 5%):
+- **262,144 tokens:** 2.86 s of 17.6 s (16%). `tiled_score` takes 1.81 s and `select_kernel` 1.04 s.
+- **1,048,576 tokens:** 86.4 s of 142.3 s (61%). `select_kernel` takes 53.9 s over 211,810
+  launches of 32–128 CTAs, and `tiled_score` 32.5 s. The score cap serializes the select into
+  about 83 launches per sub-chunk and layer, and each launch underfills the GPU.
+- **Other Ops:** at 1M, `hyper_connection` takes 11.6% and `moe_experts` 9.2%. At 262K they take
+  23.5% and 19.9%.
+
+**Proposed S7b tuning order.**
+1. **MoE control chain** (route, group, the five expert-cache kernels, the [288] control
+   projection). It takes 14–20% of a round and has almost no byte floor. Fusing it into fewer
+   launches is the largest low-C win.
+2. **`hyper_connection` decode read** (`up_mix`/`down_write` at C1, `small_up`/`small_down` at
+   C4–C8). It takes 11–14% at about 36% of its bound.
+3. **QSA selection.**
+   - *Prefill:* parallel select across score chunks, or a larger `kQsaScoreBytes`. This is 61% of
+     a 1M prefill.
+   - *Decode:* `stream_score` is at the FP32-key roof, so long-context decode needs fewer key
+     bytes (BF16 or FP8 block keys, an oracle-qualified change). `select_kernel` needs more CTAs.
+   - *Share:* 9–12% of a 128K C4/C8 round, growing linearly with context.
+4. **`moe_experts` at C1–C4** (44% and 80% of the estimate); C8 is near its bound.
+5. **Host and inter-graph gaps** (16–20% GPU idle). An nsys run with OS-runtime tracing attributes
+   them.
+6. **Small items** (each under 5%):
+   - FP8 mixer output at C8 (65%);
+   - `gdn_input_proj` at C8 (77%);
+   - the untuned `bf16_projection` routes, launch bound, which are candidates to fuse with their
+     neighbours;
+   - the PLE key route threshold;
+   - QSA attention latency.
+
+The FP8 head and `gdn_input_proj` at C1–C4 are already at 86–100% of their bounds.
+
+**GPU time.** 20 minutes of locked 5090 time over 6 steps, all successful. The 128K C4/C8 profile
+ran twice: the first run, with 256 outputs, had no steady full-width rounds, because rows that
+finish prefill early decode during later rows' prefill.
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
