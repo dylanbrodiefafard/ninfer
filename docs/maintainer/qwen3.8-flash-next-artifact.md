@@ -21,9 +21,9 @@ target_key = qwen3_8_flash_next
 The artifact contains the Text model only: six frontend resources, the token embedding, 48
 decoder layers, the final hyper-connection, the output head, and the routed experts. Vision and
 MTP tensors are not stored, and the 51.2B-parameter n-gram (PLE) table stays outside the artifact
-(`ngram_table.int8.bin`, read by `src/targets/qwen4/impl/ngram_table.*`, optionally
-with a RAM-resident subset of rows); the
-artifact carries its hash constants (Section 5.2) so they can be checked against the table
+(`ngram_table.int8.bin`, decoded by `src/targets/qwen4/impl/ngram_table.*` over the
+core paged row store `src/core/paged_row_store.*`, optionally with a RAM-resident subset of rows);
+the artifact carries its hash constants (Section 5.2) so they can be checked against the table
 header. Every format is fixed by the weights profile. An optional complete DFlash2 companion
 appends the objects of Section 10 under the same identity; it does not replace or requantize any
 base-model object.

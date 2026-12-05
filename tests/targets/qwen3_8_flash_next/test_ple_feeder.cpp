@@ -63,17 +63,18 @@ fn::NgramHashConstants write_table(const std::filesystem::path& path) {
                                 {"dim", fn::kNgramRowWidth},
                                 {"row_bytes", fn::kNgramRecordBytes},
                                 {"rows_per_page", fn::kNgramRowsPerPage},
-                                {"page_bytes", fn::kNgramPageBytes},
-                                {"body_offset", fn::kNgramPageBytes},
+                                {"page_bytes", ninfer::kRowStorePageBytes},
+                                {"body_offset", ninfer::kRowStorePageBytes},
                                 {"layer_multipliers", constants.multipliers},
                                 {"ngram_heads_offsets", constants.head_offsets},
                                 {"ngram_heads_vocab_sizes", constants.head_sizes}};
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fn::kNgramPageBytes * (pages + 1)), 0);
+    std::vector<std::uint8_t> bytes(
+        static_cast<std::size_t>(ninfer::kRowStorePageBytes * (pages + 1)), 0);
     const std::string text = header.dump();
     std::memcpy(bytes.data(), text.data(), text.size());
     for (std::int64_t row = 0; row < rows; ++row) {
         const std::vector<std::uint8_t> record = record_of(row);
-        const std::int64_t offset = fn::kNgramPageBytes * (1 + row / fn::kNgramRowsPerPage) +
+        const std::int64_t offset = ninfer::kRowStorePageBytes * (1 + row / fn::kNgramRowsPerPage) +
                                     (row % fn::kNgramRowsPerPage) * fn::kNgramRecordBytes;
         std::memcpy(bytes.data() + offset, record.data(), record.size());
     }
@@ -356,7 +357,7 @@ int run() {
         {
             fn::NgramTable failing_table({.path = path, .cache_rows = 64, .io_threads = 3});
             fn::PleRowFeeder failing(failing_table, 1, 2);
-            std::filesystem::resize_file(path, fn::kNgramPageBytes);
+            std::filesystem::resize_file(path, ninfer::kRowStorePageBytes);
             const std::array<std::int32_t, 2> lanes{0, 1}, anchors{101, 103};
             failing.prefetch_anchors(lanes, anchors);
             failing.reset(0);
