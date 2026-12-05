@@ -2,10 +2,15 @@
 
 #include "artifact/materializer.h"
 
+#include "artifact/reader.h"
+
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <span>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::artifact {
 namespace {
@@ -201,6 +206,60 @@ Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandl
         return row_scale_weight(materialized, handle, format, rows, columns);
     }
     return row_split_weight(materialized, handle, format, rows, columns);
+}
+
+float positive_divisor(std::span<const std::byte> bytes, std::uint64_t offset,
+                       std::string_view label) {
+    if (offset > bytes.size() || bytes.size() - static_cast<std::size_t>(offset) < 4) {
+        throw ArtifactError(std::string(label) + ": FP32 divisor is outside the payload");
+    }
+    std::uint32_t bits = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        bits |= std::to_integer<std::uint32_t>(bytes[static_cast<std::size_t>(offset) + i])
+                << (8U * i);
+    }
+    const float value = std::bit_cast<float>(bits);
+    if (!std::isfinite(value) || value <= 0.0F) {
+        throw ArtifactError(std::string(label) + ": divisor must be finite and positive");
+    }
+    return value;
+}
+
+float nvfp4_weight_divisor(const Binder& binder, ObjectHandle handle, std::int32_t rows,
+                           std::int32_t columns, std::string_view label) {
+    const std::array<std::uint64_t, 2> shape = {static_cast<std::uint64_t>(rows),
+                                                static_cast<std::uint64_t>(columns)};
+    const BlockScaleGeometry geometry        = block_scale_geometry(NumericFormat::NVFP4, shape);
+    return positive_divisor(binder.payload(handle).data, geometry.weight_divisor_offset, label);
+}
+
+Weight materialized_nvfp4_weight(const MaterializedArtifact& materialized, ObjectHandle handle,
+                                 std::int32_t rows, std::int32_t columns, float weight_divisor,
+                                 float input_divisor) {
+    const std::array<std::uint64_t, 2> shape = {static_cast<std::uint64_t>(rows),
+                                                static_cast<std::uint64_t>(columns)};
+    const BlockScaleGeometry geometry        = block_scale_geometry(NumericFormat::NVFP4, shape);
+    const auto* bytes = static_cast<const std::byte*>(materialized.device_data(handle));
+    Weight out{};
+    out.payload              = bytes;
+    out.payload_bytes        = geometry.encoded_bytes;
+    out.qtype                = QType::NVFP4;
+    out.group_size           = 16;
+    out.ndim                 = 2;
+    out.qdata                = bytes;
+    out.scales               = bytes + geometry.scale_plane_offset;
+    out.n                    = rows;
+    out.k                    = columns;
+    out.group                = 16;
+    out.layout               = QuantLayout::BlockScaleK16M128x4;
+    out.scale_dtype          = DType::FP8_E4M3FN;
+    out.shape[0]             = rows;
+    out.shape[1]             = columns;
+    out.padded_shape[0]      = rows;
+    out.padded_shape[1]      = columns;
+    out.weight_scale_divisor = weight_divisor;
+    out.input_scale_divisor  = input_divisor;
+    return out;
 }
 
 } // namespace ninfer::artifact

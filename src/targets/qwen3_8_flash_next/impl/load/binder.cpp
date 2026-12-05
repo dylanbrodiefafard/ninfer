@@ -6,6 +6,7 @@
 #include "artifact/typed_binding.h"
 #include "core/device.h"
 #include "core/startup_phase.h"
+#include "targets/qwen4/impl/load/dflash_companion.h"
 
 #include <algorithm>
 #include <array>
@@ -79,14 +80,8 @@ MatrixPlan bind_matrix(artifact::Binder& binder, const std::string& name, std::i
     MatrixPlan plan{.format = format, .rows = rows, .columns = columns};
     plan.object = artifact::bind_device_tensor(binder, name, format, {u64(rows), u64(columns)});
     if (format == NumericFormat::NVFP4) {
-        const std::array<std::uint64_t, 2> shape = {u64(rows), u64(columns)};
-        const artifact::BlockScaleGeometry geometry =
-            artifact::block_scale_geometry(NumericFormat::NVFP4, shape);
-        plan.weight_scale_divisor = std::bit_cast<float>(
-            read_u32_le(binder.payload(plan.object).data, geometry.weight_divisor_offset, name));
-        if (!std::isfinite(plan.weight_scale_divisor) || plan.weight_scale_divisor <= 0.0F) {
-            throw artifact::ArtifactError(name + ": weight divisor must be finite and positive");
-        }
+        plan.weight_scale_divisor =
+            artifact::nvfp4_weight_divisor(binder, plan.object, rows, columns, name);
     }
     return plan;
 }
@@ -97,32 +92,10 @@ Weight materialize_matrix(const artifact::MaterializedArtifact& materialized,
         return artifact::materialized_weight(materialized, plan.object, plan.format, plan.rows,
                                              plan.columns);
     }
-    const std::array<std::uint64_t, 2> shape = {u64(plan.rows), u64(plan.columns)};
-    const artifact::BlockScaleGeometry geometry =
-        artifact::block_scale_geometry(NumericFormat::NVFP4, shape);
-    const auto* bytes = static_cast<const std::byte*>(materialized.device_data(plan.object));
-    Weight out{};
-    out.payload              = bytes;
-    out.payload_bytes        = geometry.encoded_bytes;
-    out.qtype                = QType::NVFP4;
-    out.group_size           = 16;
-    out.ndim                 = 2;
-    out.qdata                = bytes;
-    out.scales               = bytes + geometry.scale_plane_offset;
-    out.n                    = plan.rows;
-    out.k                    = plan.columns;
-    out.group                = 16;
-    out.layout               = QuantLayout::BlockScaleK16M128x4;
-    out.scale_dtype          = DType::FP8_E4M3FN;
-    out.shape[0]             = plan.rows;
-    out.shape[1]             = plan.columns;
-    out.padded_shape[0]      = plan.rows;
-    out.padded_shape[1]      = plan.columns;
-    out.weight_scale_divisor = plan.weight_scale_divisor;
     // The artifact stores no activation divisor: these projections run A16 routes only, which
     // never quantize the activation.
-    out.input_scale_divisor = 0.0F;
-    return out;
+    return artifact::materialized_nvfp4_weight(materialized, plan.object, plan.rows, plan.columns,
+                                               plan.weight_scale_divisor, 0.0F);
 }
 
 struct BlobPlan {
@@ -243,31 +216,6 @@ struct PlePlan {
     BlobPlan convolution;
 };
 
-struct DflashLayerPlan {
-    BlobPlan input_norm;
-    MatrixPlan query_key_value;
-    BlobPlan query_norm;
-    BlobPlan key_norm;
-    MatrixPlan attention_output;
-    ObjectHandle attention_kernel;
-    MatrixPlan attention_kernel_projection;
-    BlobPlan post_attention_norm;
-    MatrixPlan gate_up;
-    MatrixPlan down;
-    ObjectHandle mlp_kernel;
-    MatrixPlan mlp_kernel_projection;
-};
-
-struct DflashPlan {
-    MatrixPlan feature_projection;
-    BlobPlan context_norm;
-    std::array<DflashLayerPlan, 5> layers;
-    BlobPlan final_norm;
-    MatrixPlan hidden_projection;
-    ObjectHandle predecessor_codebook;
-    ObjectHandle successor_codebook;
-};
-
 struct ModelPlan {
     MatrixPlan embedding;
     MatrixPlan head;
@@ -287,81 +235,8 @@ struct ModelPlan {
     ObjectHandle f3_records;
     std::int64_t e2m1_count = 0;
     std::int64_t f3_count   = 0;
-    std::optional<DflashPlan> dflash;
+    std::optional<DflashCompanionPlan> dflash;
 };
-
-DflashPlan bind_dflash(artifact::Binder& binder) {
-    constexpr auto fp4  = NumericFormat::NVFP4;
-    constexpr auto bf16 = NumericFormat::BF16;
-    DflashPlan plan;
-    plan.feature_projection =
-        bind_matrix(binder, "dflash/feature_projection", kHidden, 5 * kHidden, fp4);
-    plan.context_norm = bind_blob(binder, "dflash/context_norm", bf16, {kHidden});
-    for (std::size_t layer = 0; layer < plan.layers.size(); ++layer) {
-        const auto prefix = "dflash/layers/" + std::to_string(layer) + "/";
-        auto& target      = plan.layers.at(layer);
-        target.input_norm = bind_blob(binder, prefix + "input_norm", bf16, {kHidden});
-        target.query_key_value =
-            bind_matrix(binder, prefix + "attention/query_key_value", 6144, kHidden, fp4);
-        target.query_norm = bind_blob(binder, prefix + "attention/query_norm", bf16, {128});
-        target.key_norm   = bind_blob(binder, prefix + "attention/key_norm", bf16, {128});
-        target.attention_output =
-            bind_matrix(binder, prefix + "attention/output", kHidden, 4096, fp4);
-        target.attention_kernel = artifact::bind_device_tensor(
-            binder, prefix + "attention_conv/base_kernel", bf16, {u64(kHidden), 2, 2});
-        target.attention_kernel_projection =
-            bind_matrix(binder, prefix + "attention_conv/kernel_projection", 640, kHidden, fp4);
-        target.post_attention_norm =
-            bind_blob(binder, prefix + "post_attention_norm", bf16, {kHidden});
-        target.gate_up    = bind_matrix(binder, prefix + "mlp/gate_up", 15360, kHidden, fp4);
-        target.down       = bind_matrix(binder, prefix + "mlp/down", kHidden, 7680, fp4);
-        target.mlp_kernel = artifact::bind_device_tensor(binder, prefix + "mlp_conv/base_kernel",
-                                                         bf16, {u64(kHidden), 2, 2});
-        target.mlp_kernel_projection =
-            bind_matrix(binder, prefix + "mlp_conv/kernel_projection", 640, kHidden, fp4);
-    }
-    plan.final_norm = bind_blob(binder, "dflash/final_norm", bf16, {kHidden});
-    plan.hidden_projection =
-        bind_matrix(binder, "dflash/selector/hidden_projection", 256, kHidden, fp4);
-    plan.predecessor_codebook = artifact::bind_device_tensor(
-        binder, "dflash/selector/predecessor_codebook", bf16, {256, u64(kVocabRows)});
-    plan.successor_codebook = artifact::bind_device_tensor(
-        binder, "dflash/selector/successor_codebook", bf16, {256, u64(kVocabRows)});
-    return plan;
-}
-
-DflashWeights materialize_dflash(const artifact::MaterializedArtifact& backing,
-                                 const DflashPlan& plan) {
-    DflashWeights weights;
-    weights.feature_projection = materialize_matrix(backing, plan.feature_projection);
-    weights.context_norm       = materialize_blob(backing, plan.context_norm);
-    for (std::size_t layer = 0; layer < plan.layers.size(); ++layer) {
-        const auto& source      = plan.layers.at(layer);
-        auto& target            = weights.layers.at(layer);
-        target.input_norm       = materialize_blob(backing, source.input_norm);
-        target.query_key_value  = materialize_matrix(backing, source.query_key_value);
-        target.query_norm       = materialize_blob(backing, source.query_norm);
-        target.key_norm         = materialize_blob(backing, source.key_norm);
-        target.attention_output = materialize_matrix(backing, source.attention_output);
-        target.attention_conv   = {artifact::materialized_tensor(backing, source.attention_kernel,
-                                                                 NumericFormat::BF16,
-                                                                 {kHidden, 2, 2}),
-                                   materialize_matrix(backing, source.attention_kernel_projection)};
-        target.post_attention_norm = materialize_blob(backing, source.post_attention_norm);
-        target.gate_up             = materialize_matrix(backing, source.gate_up);
-        target.down                = materialize_matrix(backing, source.down);
-        target.mlp_conv = {artifact::materialized_tensor(backing, source.mlp_kernel,
-                                                         NumericFormat::BF16, {kHidden, 2, 2}),
-                           materialize_matrix(backing, source.mlp_kernel_projection)};
-    }
-    weights.final_norm           = materialize_blob(backing, plan.final_norm);
-    weights.hidden_projection    = materialize_matrix(backing, plan.hidden_projection);
-    weights.predecessor_codebook = artifact::materialized_tensor(
-        backing, plan.predecessor_codebook, NumericFormat::BF16, {256, kVocabRows});
-    weights.successor_codebook = artifact::materialized_tensor(
-        backing, plan.successor_codebook, NumericFormat::BF16, {256, kVocabRows});
-    return weights;
-}
 
 // I32 [n,2] (low word, high word) little-endian words of a host-read int64 [n] tensor.
 template <std::size_t N>
@@ -550,7 +425,7 @@ ModelPlan bind_model(artifact::Binder& binder) {
                                                   HyperConnectionKind::FinalRead);
     plan.head             = bind_matrix(binder, "text/output_head", kVocabRows, kHidden, kFp8);
     bind_routed_tables(binder, plan);
-    if (binder.contains("dflash/feature_projection")) { plan.dflash = bind_dflash(binder); }
+    plan.dflash = bind_dflash_companion(binder);
     return plan;
 }
 
@@ -626,7 +501,7 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     const auto& d   = dense_;
     view_.embedding = materialize_matrix(d, plan.embedding);
     view_.head      = materialize_matrix(d, plan.head);
-    if (plan.dflash) { view_.dflash = materialize_dflash(d, *plan.dflash); }
+    if (plan.dflash) { view_.dflash = materialize_dflash_companion(d, *plan.dflash); }
     view_.ple = PleModelWeights{
         .key_projection   = materialize_blob(d, plan.ple.key_projection),
         .value_projection = materialize_blob(d, plan.ple.value_projection),

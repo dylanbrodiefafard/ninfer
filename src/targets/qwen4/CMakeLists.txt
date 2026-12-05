@@ -9,6 +9,7 @@ set(NINFER_QWEN4_DIR ${CMAKE_CURRENT_SOURCE_DIR} CACHE INTERNAL "")
 # Family sources that need only the leaf geometry.
 set(NINFER_QWEN4_CORE_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/ngram_table.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/dflash_companion.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/expert_record_source.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/dflash.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_directory.cpp

@@ -358,7 +358,9 @@ missing, extra or mismatched object.
   domain; the frontend built from the artifact's tokenizer rejects any other, and the bind test
   checks the artifact tokenizer's domain directly.
 - Presence of `dflash/feature_projection` requires all 66 companion objects of Section 11, every
-  one device-resident in the same dense materialization (`ModelView::dflash`). Partial
+  one device-resident in the same dense materialization (`ModelView::dflash`). The family
+  companion binding (`src/targets/qwen4/impl/load/dflash_companion.{h,cpp}`) binds them at the
+  leaf's drafter geometry for both Qwen4-family binders. Partial
   companions, extra objects and mismatched descriptors are rejected, as is a companion matrix
   whose stored weight divisor is not finite and positive.
 

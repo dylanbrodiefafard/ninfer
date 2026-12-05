@@ -376,7 +376,8 @@ extra or mismatched objects.
   `moe_experts` `shared_record` and `shared_matrix_scales`.
 - The n-gram hash constants are read on the host (`LoadedModel::ngram_constants`) for comparison
   with the table header; every other tensor is device-resident.
-- Presence of `dflash/feature_projection` requires all 66 companion objects from Section 10.
+- Presence of `dflash/feature_projection` requires all 66 companion objects from Section 10,
+  bound by the family companion binding (`src/targets/qwen4/impl/load/dflash_companion.{h,cpp}`).
   Partial companions, extra objects and mismatched descriptors are rejected. Companion views
   share the owning dense materialization's lifetime.
 

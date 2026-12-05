@@ -102,33 +102,9 @@ Weight materialized_weight(const artifact::MaterializedArtifact& materialized,
     if (plan.format != NumericFormat::NVFP4) {
         return artifact::materialized_weight(materialized, plan.object, plan.format, rows, columns);
     }
-
-    const std::array<std::uint64_t, 2> shape = {static_cast<std::uint64_t>(rows),
-                                                static_cast<std::uint64_t>(columns)};
-    const artifact::BlockScaleGeometry geometry =
-        artifact::block_scale_geometry(NumericFormat::NVFP4, shape);
-    const auto* bytes = static_cast<const std::byte*>(materialized.device_data(plan.object));
-
-    Weight out{};
-    out.payload              = bytes;
-    out.payload_bytes        = geometry.encoded_bytes;
-    out.qtype                = QType::NVFP4;
-    out.group_size           = 16;
-    out.ndim                 = 2;
-    out.qdata                = bytes;
-    out.scales               = bytes + geometry.scale_plane_offset;
-    out.n                    = rows;
-    out.k                    = columns;
-    out.group                = 16;
-    out.layout               = QuantLayout::BlockScaleK16M128x4;
-    out.scale_dtype          = DType::FP8_E4M3FN;
-    out.shape[0]             = rows;
-    out.shape[1]             = columns;
-    out.padded_shape[0]      = rows;
-    out.padded_shape[1]      = columns;
-    out.weight_scale_divisor = std::bit_cast<float>(plan.weight_scale_divisor_bits);
-    out.input_scale_divisor  = std::bit_cast<float>(plan.input_scale_divisor_bits);
-    return out;
+    return artifact::materialized_nvfp4_weight(materialized, plan.object, rows, columns,
+                                               std::bit_cast<float>(plan.weight_scale_divisor_bits),
+                                               std::bit_cast<float>(plan.input_scale_divisor_bits));
 }
 
 WeightPlan bind_mtp_matrix(artifact::Binder& binder, std::string_view name,
