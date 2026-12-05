@@ -4892,6 +4892,188 @@ Consequences:
 Probe sources and logs are in `out/tmp-s18d/` of the `deepseek-s18d` worktree and are not
 committed. Locked GPU time was 26 s, including one failed profiler start, plus waits.
 
+**Round-5 targets (2026-12-05, CPU-only analysis).** Inputs: the S17b exports
+(`deepseek-s17b`, `052fbf612`, `out/tmp-s17b/`, including per-kernel sums from the node-trace
+SQLite files), §7, S10a, S12j/S12k, S13b, S13d, S14b, S16c, S11d and the S18a–S18d branch
+records. The target is the final topology: the RTX 5090 keeps its fixed slots, the hot (Gen5 x8)
+and cold (Gen4 x4, chipset) R9700s own the rest, no host tail, C1–C16 (C20 considered), p-less
+1.5. No GPU ran. Gains are estimates to be confirmed by each kill test.
+
+*Pair budget.* The topology-independent 5090 path (dense, shared expert, mHC, attention/index/
+state, router and control, head, Engram, gaps) is about 6.4 / 7.3 / 8.6 ms per round at code
+C1 / C8 / C16 in S17b. Within it, layer entry to publish (4.2 / 4.9 / 5.9 ms) is on the critical
+path for every side. The MoE branch is the per-layer maximum of three sides. S17b's
+short-mode resident local IQ (1.37 / 4.75 / 7.81 ms, code) approximates the 5090 side without
+the tail. In the S16c pair replay, the 5090 is the slowest side on 12.6 / 6.9 / 5.0 code layers per
+round at C1 / C8 / C12 (positive margins 0.23 / 0.19 / 0.15 ms) and almost never on prose; the
+helpers dominate the rest. Scaling the one-helper S17b helper spans to the S10a banks instead
+puts code C8 within about 10% across all three sides. Either way, a speedup on one side pays
+only on layers where that side is critical, unless S12j/S12o dispatch rebalances the work. On the
+pair, credit 30–60% of a side's saving at code C8–C16 and less at C1. The S12k pair model gives
+17.5 / 20.9 ms per round at code C12 / C16. Below, percentages use about 8.5 / 16 / 22 ms per round at
+C1 / C8 / C16 (code; prose rounds are longer).
+
+*Headroom.* The large dense projections are at 85–95% of the sustained read roof. The remaining
+pre-publish latency is a tail of items at or under 0.6 ms per round, most of them already queued
+(S15b/S15e, S16b, S18a, S18c). Each MoE side runs at about 80% of its byte roof: 5090 routed IQ
+at T = 12 is at 80–83% of 1,674.5 GB/s; the R9700 chain is at 493–508 GB/s against the measured
+620 GB/s record roof. Without speculation, the kernel and schedule headroom left on the pair is
+about **3–6% at C8–C16 and about 1% at C1**, mostly in per-column routed-expert work. The large
+remaining levers are already queued structural items: DSpark priced on the pair (the one-helper
+failure, lost 5090 slots spilling to the tail, cannot recur with about 23 GB of helper slack);
+pair dispatch balance (S12j water-fill models −5% code and −18% prose MoE time, symmetric
+interleaving −12% / −20%); and C20 for aggregate throughput.
+
+*Ranked stages.* All four are new or changed relative to §8.2–§8.4. R5a, R5b and R5d keep bitwise
+outputs.
+
+1. **R5a: 5090 resident routed IQ, adjacent halves at 5–48-token decode calls (S11d K2,
+   re-implemented; the candidate was not committed).**
+   - *Cost attacked.* Resident local IQ is 1.37 / 4.75 / 7.81 ms per round at code C1 / C8 / C16
+     (prose 1.13 / 4.61 / 7.74), the largest single 5090 cost at C8–C16 once the tail is gone. The
+     change applies to IQ1_M and IQ2_XS jobs of up to four columns in calls of more than four
+     tokens: gate/up in 23 of 40 layers and down in 32, about two thirds of the IQ bytes.
+   - *Mechanism.* Each such sub-block now issues two masked K32 MMAs. The candidate maps a
+     token's two K halves onto adjacent output columns of one MMA and combines them in int32:
+     48% fewer MMAs, the same weight pass and the same FP32 chain. S11d measured the Op at
+     T = 8 / 12 / 48 at −16.4% / −16.2% / −12.6% (IQ1_M) and −11.1% / −10.9% / −11.1% (IQ2_XS).
+     At T = 12 it moved from 80.1% / 83.5% to 95.6% / 93.7% of the model-byte roof, and gate/up
+     DRAM throughput from 70.4% / 74.4% to 80.1% / 82.7% (NCU). All 196 + 48 FP64 cases passed
+     and every output byte matched.
+   - *What is different.* S11d dropped the candidate at P5: helper-on B8 went 394.8–395.4 →
+     389.4–391.5 tok/s and B12 464.1–468.5 → 460.1–461.1. Both tested placements read 8–41 GB of
+     mapped host records through the same kernels. The pair has no mapped records. The stated
+     hypothesis, to test first, is that the candidate's issue and register profile reduced
+     outstanding PCIe reads on mapped jobs.
+   - *kdev card (on paper: the classifier has no IQ qtype).*
+     1. Public Op `iq_clamped_experts`, target routing, decode, total T 5–48. Per-expert gate|up
+        is [4,608 × 5,120] and down [5,120 × 2,304]; records are 7.74–10.23 MB.
+     2. Model bytes are the distinct records plus activations. AI is about 2 × (columns per job)
+        / (0.22–0.28 B per weight), roughly 7–25 FLOP/B against an int8 ridge near 1,000:
+        **DRAM**.
+     3. The measured rate is 80–83% of 1,674.5 GB/s.
+     4. Idea `profiled_overhead`, bottleneck `instruction`; the S11d NCU and MMA counts are the
+        same-kernel evidence.
+     5. Legal: `mma.sync` m16n8k32 s8, no shared-memory change. The candidate must keep the
+        launch-bound CTAs per SM.
+     6. It stays in the existing family.
+     7. Public-Op ABBA first.
+     8. If it loses, delete it.
+
+     A proxy `kdev bound --idea profiled_overhead` at a DRAM Linear point returns ALLOW and
+     refuses occupancy, tile_shape, software_pipeline and new_family. `profiled_new_family` is
+     not admissible at 80% of roof (the limit is 60%). The 5090 down kernel did not improve under
+     NCU in S11d. Its short K (three super-blocks per warp) is a separate NCU question: it admits
+     a candidate only with same-kernel evidence below 60% of roof. Nothing is proposed for it here.
+   - *Estimate.* Local IQ −5–8% from C5 up. Pair-realized: C1 0, C8 0.08–0.25 ms
+     (0.5–1.5%), C16 0.12–0.4 ms (0.5–1.8%). If S12n/S12o shift mirrored work to the 5090, the
+     upper bound is the full 0.25–0.4 / 0.4–0.6 ms. Prose gains are smaller at C8–C16, where the
+     helpers bound it.
+   - *Kill test (about 10 min, 5090 only).*
+     1. Cold public-Op ABBA on resident records with real S7c route sets at T = 5 / 8 / 12 / 16 /
+        20 / 48 (T = 4 is the unchanged control). Kill below −5% at T = 8–16, or on any slower
+        cell.
+     2. Repeat with 5% and 10% of records host-mapped. A loss only with mapped records confirms
+        the stated mechanism and leaves pair P5 as the Engine gate. A gain there as well leaves
+        the S11d P5 loss unexplained: stop.
+   - *Risk.* Bitwise identical (exact int32 combine, unchanged FP32 order). Register growth could
+     cost the T = 1-rate occupancy at T ≤ 4, which takes a different path.
+
+2. **R5b: R9700 down projection, cross-item record prefetch.**
+   - *Cost attacked.* Helper down is 0.60 / 3.15 / 5.05 ms per round (code C1 / C8 / C16) and
+     0.73 / 4.45 / 7.29 (prose), against gate/up at 1.09 / 5.21 / 8.53 and 1.33 / 7.76 / 12.95 (S17b,
+     one helper). S13b: at B12, IQ1_M down takes 18.6–19.8% more time per useful record byte than
+     gate/up, and removing the merge and BF16 stores does not change that. IQ1_M is the down codec
+     in 28 of 40 layers.
+   - *Mechanism.* Down's K = 2,304 gives each of the three K-split waves only three super-blocks.
+     Each item loads its first chunk at item start, then runs three LDS barriers and the merge.
+     The eight slot workgroups loop about five items each at C16, so the first-chunk latency is
+     exposed once per item. Gate/up amortizes it over ten super-blocks per wave. The candidate
+     issues the next item's first chunk (and its activation rows) before the current item's
+     partial reduction and merge. Bytes, K ranges and summation order are unchanged. This
+     differs from S13b (launch fusion, epilogue), K4/K5 (grouping bypass, global A fragments)
+     and S12g (gate/up waves).
+   - *Estimate.* Closing half the IQ1_M gap takes down −5% and helper IQ busy about −2%. On the
+     pair, which is helper-critical on most prose layers and roughly half of code layers at
+     C8–C16: C1 ≤ 0.02 ms, C8 0.05–0.2 ms (0.3–1.2%), C16 0.1–0.3 ms (0.5–1.4%). Prose
+     sits at the upper end.
+   - *Kill test (about 5 min, one R9700; transfers as is).* Routed-chain bench
+     (`bench/ops/r9700/iq_clamped_experts_helper_bench.hip`, `--mailbox-repeat`), ABBA at
+     30% / 57% ownership, three codecs, B1 / B4 / B8 / B12 / B16, with the exact byte compare. Kill
+     if down time per useful byte does not fall at least 4% at B8–B16, or if any cell is slower
+     beyond drift.
+   - *Risk.* Bitwise identical. VGPR pressure at the 10–12-wave down targets can spill: check
+     the ISA.
+
+3. **R5c: sparse MQA at T 9–20, 32 heads per CTA.**
+   - *Cost attacked.* 23.5 / 30.3 / 35.6 µs per call at C8 / C12 / C16, which is 0.94 / 1.21 /
+     1.43 ms per round. It is pre-publish, so it is critical on every topology. At C16 the grid
+     is 128 CTAs (2 splits × 4 head groups × 16 columns; 216 registers and 89,344 B of shared
+     memory, so one CTA per SM). Each CTA walks five 64-key chunks serially, and each of a
+     column's four head-group CTAs re-decodes the same 640 key rows.
+   - *Mechanism.* 32 heads per CTA with 32-key chunks keep shared memory near 74 KB. The O state
+     overlays the dead query and key tiles. Key decode per column halves, and five splits fit
+     in about 160 CTAs, so the serial chunk chain per CTA shortens.
+   - *Estimate.* −20–35% per call: C1 0 (incumbent kept), C8 ≤ 0.1 ms (S18a already owns
+     T ≤ 8), C12 0.2–0.4 ms, C16 0.3–0.5 ms (1.3–2.2%), more at C20.
+   - *Feasibility risk.* The O accumulators double to about 64 registers per lane, against 216
+     today.
+   - *Kill test (about 5 min).* Cold public-Op ABBA (`ninfer_sparse_mqa_bench`, S18a setup,
+     1,024 and 4,096 tokens) at T = 9 / 12 / 14 / 16 / 20. Kill below −15% at T ≥ 12, or on
+     spills.
+   - *Risk.* Not bitwise: chunk grouping of the online softmax and the split-merge
+     association change. Use the FP64 oracle tolerance and the P5 route floor. Gate it by width.
+
+4. **R5d: wide prearmed requests (S13d) for T 13–20, chipset helper first.**
+   - *Cost attacked.* Pinned ready-to-stage on the x4 card is 11.7 / 13.6 / 15.3 / 17.8 / 20.9 µs
+     at W1 / W4 / W8 / W12 / W16 (S14b). On the cold side that is up to 0.84 ms per round at C16.
+     Prose sends full cold packets on about 34 of 40 layers at C12 (S16c replay), so a wide
+     prearmed full-row layout costs no extra bytes there.
+   - *Mechanism.* Publish the activation rows before routing and prefetch them on the helper,
+     as S13d does for T ≤ 12. This hides the import behind the 5090 router, top-six, partition
+     and publish chain (about 15–18 µs per layer). At W12 S13d saved 3.6 / 5.4 µs (min / median)
+     per layer.
+   - *Estimate.* 3–6 µs per exposed cold layer at W13–W20: C16 0.1–0.2 ms (0.5–1%),
+     0 below C13. It is conditional on S13d passing on the pair.
+   - *Kill test (under 1 min, the existing chipset R9700 has H2's link class).* The S13d
+     ready-packet probe at W13 / W16 / W20, full packets. Kill if the median saving is under
+     3 µs at W16. For code, where cold packets are partial, keep the compact layout per bank.
+   - *Risk.* Bitwise identical (transport only), but it is mailbox code: no racecheck on
+     cross-device mailbox paths. Use the S13d exact-byte and failure-handoff tests.
+
+Not proposed:
+- 5090 IQ occupancy, tile, persistent-down or split-K variants: kdev refuses them at a DRAM
+  point without same-kernel evidence below 60% of roof.
+- `q_a|kv` and shared Q5_K at 68–72% of roof: the S12h variants failed.
+- L2 prefetch (S14c), Engram read-ahead (S15d), wide S8 tiles (S15a), the shared slice (S16c),
+  the CPU relay (S14b) and compact mHC at T 13–16 (S18b, B16 −1.2%).
+- Retained R9700 edge removals: S18d priced them at 2–2.5 times less than the traces.
+
+Carry-overs for the next window:
+- S18c prose P5.
+- S18a with the gate restricted to T = 6–8 and 14.
+- The pair queue above (S15e, S16a, S13d, S16b, S12o, S12n, DSpark).
+
+*C12 → C16 scaling and C20.* P5 C12 → C16 cost 4.37 ms more per round on code (22.17 → 26.54)
+and 4.70 ms on prose (37.39 → 42.09). That is 1.1–1.2 ms per added column, against an average
+of 1.85 / 3.12 ms per token at B12, for +11.4% / +18.5% aggregate (served +10.8–12.2%, S12k and
+S14a). In S17b's traced C12 → C16 code step (+2.80 ms per round):
+- Local IQ added 2.43 ms and the R9700 IQ span 2.51 ms, in parallel.
+- mHC added 0.47 ms, acquire 0.17 ms and attention 0.15 ms.
+- Dense fell by 0.17 ms.
+
+The 5090's non-MoE path is already amortized to about 0.54 ms per token at C16. Past C16,
+aggregate throughput is limited by distinct routed-expert bytes on the critical side, which is
+the helpers on the pair. Uniform-routing distinct experts per layer go 59.8 → 76.5 → 90.2 at
+C12 / C16 / C20, so expert bytes per token fall only about 6% from C16 to C20. Expect roughly
++6–9% aggregate at C20 versus C16, at about 20% higher per-stream latency.
+
+C20 first needs the S14a C16 ceilings raised (lanes, executor rows, 16 × 8-column mailbox,
+DSpark tables) and every T ≤ 16 dispatch band re-checked at T 17–20: S8 decode, S18c fused
+`output_a`, the sparse MQA splits and the mHC cluster path. Of the targets above, R5a and R5b
+help most at C16–C20, because they act on per-column routed work that grows with width; R5c
+adds about 0.4–0.6 ms at C20 on the pre-publish path.
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 ## 9. Risks, open questions and user decisions
