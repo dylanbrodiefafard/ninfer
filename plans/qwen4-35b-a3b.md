@@ -113,14 +113,13 @@ kernels for the same shapes inform tile choices.
 
 ## 5. Numeric formats
 
-The assignment follows the Flash-Next precision study (`/home/battlefront/ai/study/results/dense/
-REPORT.md`, `formats/REPORT.md`); S2 measures it on Qwen4 before conversion is fixed.
+The S2 study selected this assignment on Qwen4 (Section 9.2).
 
 | Tensor class | Format |
 |---|---|
-| routed experts and the shared expert | `E2M1G16_E4M3FN` records (NVFP4), GPTQ with MSE block scales |
-| GDN input and output, attention output, hyper-connection down/up, output head | `FP8_E4M3FN_ROW_BF16S`, GPTQ |
-| attention input parent | NVFP4 (FP8 costs 0.08 GiB more) |
+| routed experts | `E2M1G16_E4M3FN` records (NVFP4), GPTQ with MSE block scales; one matrix scale for gate/up and one for down |
+| shared expert, GDN input and output, attention output, hyper-connection down/up, output head | `FP8_E4M3FN_ROW_BF16S`, GPTQ |
+| attention input parent `[q;k;v]` | `FP8_E4M3FN_ROW_BF16S`; q and k round to nearest, v GPTQ |
 | QSA indexer, MoE control (router, shared gate), hyper-connection norms and inject, GDN a/b and convolution, PLE projections, all norms | BF16 (`A_log`, `dt_bias` FP32) |
 | token embedding | BF16, mapped host memory |
 | n-gram table | int8 rows (2 + 128 bytes), 20.8 GB, external page-aligned file on disk (Section 7.1) |
@@ -143,25 +142,25 @@ eight lanes, and use no device memory. Idle retention holds pages inside the 600
 |---|---:|
 | CUDA context and driver [est] | 0.60 |
 | routed experts, 10,240 NVFP4 records in fixed slots | 16.88 |
-| dense weights and FP8 head [est] | 2.09 |
+| dense weights and FP8 head (Section 9.2) | 2.22 |
 | DFlash2 weights: NVFP4 matrices 0.14, BF16 codebooks 0.24 [est] | 0.37 |
 | QSA KV, 600K x 9,720 bytes | 5.43 |
 | 8 lanes: GDN 62.9 MB, convolution 1.5 MB, PLE 0.15 MB, sampling counts 1 MB, W8 verify records 6 MB [est] | 0.54 |
 | DFlash2 state, 8 lanes: 2048-token cyclic context over 5 layers, pending features, calibration [est] | 0.08 |
 | workspace, C8 x W8 decode and 4096/16384 prefill [est, unmeasured] | 1.60 |
 | CUDA graphs, K0–7 x C1–8 [est] | 0.35 |
-| **allocated** | **27.94** |
-| spare: flex expert slots or about 430K further KV tokens | 3.90 |
+| **allocated** | **28.07** |
+| spare: flex expert slots or about 415K further KV tokens | 3.77 |
 | **total** | **31.84** |
 
 The workspace estimate is the least certain row:
 
 | Workspace | Spare |
 |---:|---:|
-| 1.0 GiB | 4.50 GiB |
-| 1.6 GiB | 3.90 GiB |
-| 3.0 GiB | 2.50 GiB |
-| 4.0 GiB | 1.50 GiB |
+| 1.0 GiB | 4.37 GiB |
+| 1.6 GiB | 3.77 GiB |
+| 3.0 GiB | 2.37 GiB |
+| 4.0 GiB | 1.37 GiB |
 
 ## 7. Expert placement and tail policy
 
@@ -197,6 +196,12 @@ tier from this reader into the core `PagedRowStore` (`src/core/paged_row_store.*
 that split: `PagedRowStore` owns the I/O and caching, and the family runtime owns the codec, hash
 and resident-row ranking. If the extraction has not reached this branch's base when S5 starts,
 S5 ports it first rather than adding a second reader.
+
+Placement: the n-gram table file lives on the ext4 boot NVMe (`/`, for example under
+`/home/battlefront/ai/`), not on the `ssdpool2nvme` ZFS pool, which is expected to be slower for
+`O_DIRECT` 4 KiB random reads. Every S8 and later performance measurement uses the boot-disk
+copy. The boot disk had about 218 GB free on 2026-12-05, so the 20.8 GB table fits. The converted
+artifact itself may stay on the pool, because it is read once at startup.
 
 The row width becomes 128, so a 130-byte record and 31 records per page. The default host
 footprint is the row cache alone: 2^20 rows, about 130 MB. `--ngram-ram-capacity` stays off by
@@ -281,6 +286,153 @@ Share of lookups in the coldest records:
 
 The DFlash2 acceptance part of S1 is not done yet.
 
+### 9.2 S2 results (2026-12-05)
+
+**Recipe.** The S2 study selected the following recipe for conversion. It moves two classes off
+the plan's candidate: the shared expert and the attention input are FP8 rather than NVFP4.
+
+| Tensor class | Format | Device bytes |
+|---|---|---:|
+| routed experts | NVFP4, GPTQ + MSE block scales (one matrix scale for gate/up, one for down) | 16.875 GiB |
+| shared expert, hyper-connection down/up (with the final mixer), GDN input and output, attention output, head | FP8 row, GPTQ | 1.836 GiB |
+| attention input parent `[q;k;v]` | FP8 row; q and k round to nearest, v GPTQ | 0.176 GiB |
+| router and shared gate, GDN a/b, convolution and controls, QSA indexer, PLE projections, HC norms and inject, all norms | BF16 | 0.208 GiB |
+| token embedding | BF16, mapped host memory | 0.947 GiB (host) |
+
+Device weights total 19.09 GiB, 0.13 GiB more than the candidate. The text weights including the
+embedding total 20.04 GiB (21.5 GB), excluding the 20.8 GB n-gram table and the drafter. With
+these weights the Section 6 budget allocates 28.07 GiB and leaves 3.77 GiB spare.
+
+**Method.** The work used the `fnstudy` A16 harness on the GPU (RTX 5090): BF16 effective
+weights, no activation quantization and FP32 residual. Its code is `fnstudy/q4quant.py` and
+`scripts/q4_{calibrate,eval,summary,check}.py` in the study tree; outputs are under
+`/ssdpool2nvme/local_llm/qwen4-study/{quant,results}`. Calibration followed the Flash-Next
+study:
+- One BF16-teacher CALIB pass (32 × 2048) streamed unweighted FP32 `X^T X`.
+- Experts used damping 0.01. Experts with fewer than 128 routes (286 of 10,240) fall back to
+  round-to-nearest with the same MSE scales.
+- Dense matrices fit on 24 sequences and chose damping from {0.01, 0.1, 0.3} on the other 8.
+- GPTQ ran in the original column order with 128-column blocks.
+- MSE scales are the 9-factor search; the attention-input parent shares one NVFP4 matrix scale.
+
+Each variant changes one tensor class against the BF16 teacher; the recipe rows change all of
+them. Panels: EVAL 16 × 2048, HOLDOUT 27 × 2048 and the confirmation panel 27 × 2048. CALIB
+calibrates and EVAL decides; HOLDOUT and confirmation were not used for calibration or
+selection. Intervals are 95% paired bootstraps over 10,000 whole-sequence resamples.
+
+**Panel corrections.**
+- **Chat.** Decisions use the non-chat sequences (EVAL 12, HOLDOUT 24, confirmation 24). The chat
+  sequences are Flash-Next-protocol sessions (Section 9.1). Their KL is 3–15× the non-chat KL for
+  every variant, so it measures protocol mismatch, not quality.
+- **Noise floor.** Qwen4 has a large perturbation floor. Gaussian noise of relative RMS 0.3%,
+  rounded to BF16, is a few ulps on half the elements of a class, 10× below FP8 row error. It
+  already gives non-chat KL 0.013–0.016 and top-1 agreement of about 95.8%:
+
+  | Noise on | EVAL KL | HOLDOUT KL |
+  |---|---:|---:|
+  | shared expert | 0.0127 | 0.0149 |
+  | router | 0.0143 | 0.0162 |
+  | GDN input | 0.0136 | 0.0159 |
+
+  Any change cascades through route flips. A single class's KL is therefore read against this
+  floor, and the comparisons below are paired.
+
+**Q1. Experts: GPTQ+MSE against upstream's MSE round-to-nearest.** The baseline is upstream's
+`stored_scale_mse`: divisor 2688/amax and an exhaustive search over E4M3 words. It is
+reimplemented as a Triton kernel. Its words match upstream's CPU oracle exactly on real rows of
+layers 0, 19 and 39, and its codes match except for the sign of zero.
+
+| Non-chat | GPTQ+MSE KL | MSE-RTN KL | ΔKL (GPTQ − RTN) | ΔPPL |
+|---|---:|---:|---|---|
+| EVAL | 0.0488 | 0.0483 | +0.0005 [−0.0032, +0.0042] | −0.040 [−0.125, −0.007] |
+| HOLDOUT | 0.0593 | 0.0584 | +0.0009 [−0.0019, +0.0041] | −0.006 [−0.025, +0.011] |
+
+There is no KL difference, and the PPL edge for GPTQ on EVAL does not repeat on HOLDOUT. GPTQ+MSE
+stays the recipe because it never measured worse. Upstream's calibration-free MSE-RTN is an
+equal-quality alternative if the converter should not depend on CALIB. The routed experts carry
+most of the recipe's KL: 0.049–0.059 of the 0.051–0.062 total.
+
+**Q2. Shared expert: NVFP4 against FP8, and Q3. each FP8 class against NVFP4.** Each row is
+non-chat KL on EVAL / HOLDOUT. Δ is NVFP4 minus FP8. "FP8 over floor" is the paired ΔKL against
+the noise control.
+
+| Class | FP8 KL | NVFP4 KL | Δ EVAL | Δ HOLDOUT | FP8 over floor (EVAL / HOLDOUT) |
+|---|---|---|---|---|---|
+| shared expert | 0.0138 / 0.0165 | 0.0190 / 0.0225 | +0.0052 [+0.0036, +0.0069] | +0.0060 [+0.0045, +0.0077] | +0.0010 / +0.0016 |
+| HC down/up | 0.0153 / 0.0184 | 0.0277 / 0.0340 | +0.0124 [+0.0085, +0.0171] | +0.0156 [+0.0117, +0.0199] | +0.0025 / +0.0035 |
+| GDN input | 0.0158 / 0.0187 | 0.0252 / 0.0294 | +0.0094 [+0.0064, +0.0130] | +0.0107 [+0.0083, +0.0133] | +0.0022 / +0.0028 |
+| GDN output | 0.0152 / 0.0182 | 0.0242 / 0.0283 | +0.0090 [+0.0060, +0.0127] | +0.0100 [+0.0076, +0.0125] | +0.0024 / +0.0034 |
+| attention output | 0.0132 / 0.0153 | 0.0179 / 0.0209 | +0.0047 [+0.0030, +0.0066] | +0.0056 [+0.0042, +0.0071] | +0.0004 / +0.0004 (CI includes 0) |
+| attention input | 0.0140 / 0.0164 | 0.0213 / 0.0241 | +0.0073 [+0.0053, +0.0096] | +0.0077 [+0.0060, +0.0096] | +0.0012 / +0.0016 |
+| head | 0.0006 / 0.0007 | 0.0066 / 0.0072 | +0.0060 [+0.0038, +0.0085] | +0.0066 [+0.0049, +0.0084] | — |
+
+NVFP4 is worse for every class on both panels, and every paired interval excludes zero. The
+head's NVFP4 top-1 is 3 points worse; the head is not routed, so its KL sits below the floor. No
+FP8 class is unnecessary at hidden size 2048. Each FP8 class sits within 0.004 of the floor.
+
+The FP8 shared expert and attention input were then tested in the whole recipe:
+
+| Recipe change | ΔKL non-chat EVAL | HOLDOUT | confirmation |
+|---|---|---|---|
+| both FP8 | −0.0041 [−0.0058, −0.0025] | −0.0057 [−0.0073, −0.0044] | −0.0059 [−0.0075, −0.0044] |
+| shared FP8 only | −0.0010 | −0.0022 | — |
+| attention input FP8 only | −0.0024 | −0.0032 | — |
+
+With both changes, top-1 improves by 0.28–0.43 points on HOLDOUT and confirmation, for 0.13 GiB
+of VRAM. Decode reads 0.14 GB more per token at C1, against about 0.57 GB of routed-expert reads.
+This is the trade the recipe takes.
+
+**Q4. Router, GDN controls and indexer in FP8.** The router and GDN controls use FP8 row
+round-to-nearest; the harness computes both projections in FP32.
+
+| Class (BF16 size) | ΔKL vs its floor, EVAL | ΔKL vs its floor, HOLDOUT | Top-1 |
+|---|---|---|---|
+| router and shared gate (42 MB) | +0.0085 [+0.0053, +0.0119] | +0.0102 [+0.0075, +0.0130] | −1.3 points |
+| GDN a/b (7.9 MB) | +0.0018 [+0.0007, +0.0031] | +0.0014 [+0.0006, +0.0022] | — |
+
+- **Router:** does not tolerate FP8; it stays BF16.
+- **GDN controls:** tolerate FP8 at about the floor, but FP8 would save 4 MB, so they stay BF16.
+- **Indexer (26 MB):** 2048-token panels cannot measure it, because with budget 2048 every block
+  is selected. A probe applied HF's selection rule to the teacher's attention inputs at all 10
+  QSA layers with reduced budgets of 256, 512 and 1024 tokens. FP8 `index_qk_proj` (weight error
+  2.6%) kept 98.9%, 99.1% and 99.4% of the BF16-selected groups. The worst single query position
+  kept 90.6%, 93.8% and 96.5%. The indexer stays BF16 because its effect at the real budget and
+  long context is unmeasured.
+
+**Q5. Full recipe against Flash-Next's admitted thresholds.** These are all-sequence numbers, the
+basis of the Flash-Next reports. Qwen4's all-sequence KL includes the off-protocol chat, so the
+comparison is conservative.
+
+| Panel | Selected recipe KL / top-1 / PPL (BF16 PPL) | Candidate recipe KL | Experts only KL | Flash-Next admitted KL |
+|---|---|---:|---:|---:|
+| EVAL | 0.1125 / 90.83% / 8.624 (8.483) | 0.1216 | 0.1090 | 0.1299 |
+| HOLDOUT | 0.0957 / 91.05% / 6.624 (6.611) | 0.1036 | 0.0911 | 0.1068 (reused panel) |
+| confirmation | 0.0819 / 91.49% / 5.958 (5.957) | 0.0889 | 0.0788 | 0.0892 |
+
+Non-chat, the selected recipe measures:
+
+| Panel | KL | Top-1 | PPL (BF16) |
+|---|---:|---:|---|
+| EVAL | 0.0510 | 92.09% | 4.606 (4.589) |
+| HOLDOUT | 0.0616 | 91.72% | 4.826 (4.819) |
+| confirmation | 0.0585 | 91.82% | 4.678 (4.661) |
+
+The selected recipe is below Flash-Next's admitted KL on every panel. Every dense, shared and
+head quantization together adds only 0.002–0.005 non-chat KL over the experts alone.
+
+**Cost.** Wall time was 00:04–02:10. GPU time was 37.7 minutes in 12 locked steps:
+- calibration: 343 s;
+- each EVAL run: 180–230 s, with up to 10 variants;
+- each HOLDOUT or confirmation run: 190–260 s.
+
+**Open questions.**
+- Long-context behaviour of q/k round-to-nearest and the BF16 indexer. S6 runs the 600K/1M
+  retrieval checks.
+- Re-rendering chat in the Qwen4 template would restore a chat panel; it is not needed for this
+  decision.
+- KL with A4 activations, which upstream's recipe allows for experts, is unmeasured. The product
+  runs A16.
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
@@ -291,7 +443,9 @@ The DFlash2 acceptance part of S1 is not done yet.
    about 0.8 GB per step at 600K.
 4. Qwen4 DFlash2 acceptance on this fork's workloads is unmeasured, and causal draft attention is
    a new mask variant.
-5. Qwen4 quantization sensitivity is unmeasured until S2.
+5. S2 measured quantization on teacher-forced panels and passkey retrieval up to 32K tokens.
+   Retrieval at 600K–1M with the selected recipe (q/k round to nearest, BF16 indexer) is first
+   checked in S6 on the real Engine.
 6. Offline route counts mispredict live traffic; placement uses live telemetry.
 7. Upstream's Qwen4 code is days old and not qualified; it is a reference, not an authority.
 8. N-gram misses on prose: with only the default row cache in RAM, page reads can add
