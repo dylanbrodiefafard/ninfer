@@ -1429,7 +1429,8 @@ live suspension or context-checkpoint ladder.
 With `--kv-ram-system-prompts N` beside the RAM tier, DeepSeek also keeps up to N RAM-only
 system-prompt entries. A chat that opens with a system turn and a user turn has a system prefix:
 BOS, the system turn with its reasoning effort line, declared tools and response format, up to
-the first user token. Its prefill always splits there, and when no entry holds that prefix the
+the first user token. Its prefill step always ends there (an extra step boundary, so the steps
+after it are those of a restored request), and when no entry holds that prefix the
 request stores the lane's state at the split (its pages and one continuation image of 5.8 MB, no
 page copy on the GPU) unless it is disposable or disables prefix reuse. A later conversation
 that shares only the system turn and tools (a new agent or subagent session) restores the entry

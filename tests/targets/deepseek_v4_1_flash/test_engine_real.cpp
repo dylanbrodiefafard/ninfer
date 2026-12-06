@@ -862,7 +862,8 @@ ninfer::GenerationResult chat_turn(ninfer::Engine& engine, const ninfer::PromptI
 }
 
 // System-prompt entries on a tier Engine with --kv-ram-system-prompts 2. The system turn is
-// about 5,000 tokens, so every prompt's prefill (system prefix and user turn) is one super-chunk.
+// about 5,000 tokens; every prefill step ends at the system prefix, so the cold conversation and
+// the restored one run the same steps after it.
 void system_prompts(ninfer::Engine& engine, bool same_placement) {
     const ninfer::PromptInput first   = agent_chat(1, "List the build targets.");
     const ninfer::PromptInput second  = agent_chat(1, "Explain why the unit tests fail.");
