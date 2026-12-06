@@ -160,8 +160,8 @@ lists the mapping) with completion reservation and chunked execution off:
   that frontier. A plan whose prompt extends the retained tokens by at least
   `Program::minimum_held_append()` tokens reuses the lane (`VramResident`, `AppendAtFrontier`);
   the window state allows no earlier frontier. `cache_write: false` forks the lane
-  (`Program::fork_lane`: slot, DSpark rings and page copies) into another free lane; with one lane
-  it plans cold. A cancelled prefill closes its lane. Without host tiers a retained lane's capture
+  (`Program::fork_lane`: slot, DSpark rings and page copies) into another free lane; where no fork can ever fit (one lane, or a pool smaller than the
+  source plus the fork) it plans cold. A cancelled prefill closes its lane. Without host tiers a retained lane's capture
   stores nothing, `preserve_retained_lane` is unreachable, and admission evicts retained lanes,
   disposable first, then least recently used.
 

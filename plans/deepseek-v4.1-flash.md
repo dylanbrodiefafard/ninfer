@@ -5074,6 +5074,85 @@ DSpark tables) and every T ≤ 16 dispatch band re-checked at T 17–20: S8 deco
 help most at C16–C20, because they act on per-column routed work that grows with width; R5c
 adds about 0.4–0.6 ms at C20 on the pre-publish path.
 
+**S21, prompt and turn caching (2026-12-05, phase 1 landed CPU-checked; phases 2–3 designed,
+not implemented).** Branch `deepseek-s21` off `f3a5c13ae`; GPU gates prepared, not run
+(production held both GPUs).
+
+*Phase 1 (landed): VRAM retention, exact-prefix reuse at the current frontier, disposable forks.*
+- Complete continuation state of a lane: the 40 SWA ring slices (5,406,720 B), the 3 ratio-2
+  compressor pending pairs (12,288 B), the compressed-KV pages of `[0, position)` (890 B/token),
+  the 3 DSpark ring slices (405,504 B), host position and Engram history (last 3 tokens), the
+  EngineProgram ledger (prompt plus published tokens actually appended) and the DSpark p-less
+  calibration. Penalty counts, sampling, the width policy and statistics are per request and reset.
+  There are no pending DSpark features: committed columns project into the rings at commit.
+- A request that allows prefix reuse keeps its lane at terminal resolution or cancellation (in or
+  between rounds; a cancelled round appended its input, so the ledger then holds every published
+  token), trimmed to `pages_for(position)`; a cancelled prefill closes. A prompt that extends the
+  ledger by at least `Program::minimum_held_append()` tokens reopens the lane (`VramResident`,
+  `AppendAtFrontier`). `cache_write: false` forks it (`Program::fork_lane`: slot, DSpark rings,
+  `copy_paged_kv_allocation`) into another lane; where no fork can ever fit (one lane, or an
+  explicit pool smaller than source plus fork) it plans cold. Release order: disposable, then LRU.
+- The compressed-KV pool moved onto the core `PagedKVPool` (twelve storage-only U8 planes,
+  `{row bytes × rows / 64, 64, 1, pages}`, viewed by the Ops as `{row bytes, rows, pages}`);
+  DeepSeek's own page allocator is gone. This is also what lets the shared tiers carry its pages.
+- Chunked execution, funded windows and live suspension stay off (completion reservation): S19's
+  20 lanes would make the executor's 2^E victim ranking infeasible, and under `auto` retained plus
+  active pages never exceed the pool.
+- Checks: -Werror HIP build of everything; clang-tidy 22.1.8 on changed lines 0 diagnostics; CPU
+  tests (cpu label, OpenAI/Anthropic schema, admission/kv-pressure/idle-lane/capacity, options)
+  pass. Two Opus reviews: correctness found an infeasible-fork failure on small explicit pools
+  (fixed: cold plan), a `score()` that released retained lanes before validating (fixed), dead
+  code and doc wording (fixed); design review recommended the items below and removing needless
+  stream syncs (done).
+
+*S20 interaction.* Under `--prefill-mode replay` S20's Program refuses appends under 128 tokens
+to a held lane. On merge `minimum_held_append()` becomes an instance query returning 128 in
+replay mode, so shorter suffixes plan cold (stated reason: the lane keeps no encoder output to
+rebuild a truncated decoder window). Longer appends to a retained lane equal a cold replay of the
+whole sequence (encoder, layer-20 KV and Engram state are full-forward exact). Recommended
+instead (design review): let S20 run short held appends as the full forward, which multi-token
+decode after a replayed prefill already does, keeping the minimum at 1 in both modes.
+
+*Conflicts.* S19: text conflicts in AGENTS.md, README, cli.md, serving.md (lane and pool numbers
+beside the new retention text); no code conflict. S20: AGENTS.md, README, serving.md and
+`program.h` (both add Program members). deepseek-pair is not helper-only: its opt-in flex
+mirrors lend free KV extents to the expert cache through its own `KvPageInventory` in
+`state.{h,cpp}` and `program.cpp`, which conflicts with the `PagedKVPool` move. Resolve by
+expressing the loans as `PagedKVPool::withhold_pages`/`restore_pages` (Flash-Next's mechanism),
+and note that retained lanes hold pages that are then not lendable: with flex mirrors on, adopt
+Flash-Next's idle eviction rule (timeout plus headroom against flex demand).
+
+*Next (ranked).*
+1. Phase 1b, a generation-opener slot checkpoint (`RestoreTurnCheckpoint`): the global KV is
+   append-only and rows past a frontier are invisible until rewritten, so restoring an earlier
+   frontier needs only a 5.6 MB slot snapshot, no page copy. It turns thinking turns without
+   tools (`drop_thinking` diverges at P − 1), clients that drop `reasoning_content`, re-render
+   mismatches and regenerate into reply-sized prefills. Do it before the RAM tier: the tier entry
+   must carry the image.
+2. Record why reuse misses (longest common prefix against the retained frontier). Known risks:
+   non-string DSML parameters re-dumped with different separators, parser-normalized whitespace,
+   non-canonical BPE at temperature 1.5.
+3. Phases 2–3: generalize, not copy, the shared tiers: `plan_match`/`prefix_hash_chain` over a
+   token span, target-neutral opaque continuation images (rename `flash_next_state`), a disk
+   fingerprint over an opaque target-state descriptor (layout version, slot bytes, DSpark,
+   prefill mode, artifact identity), and a neutral owner outside `qwen3_6::detail`. One
+   continuation image with one owner (calibration and ledger now in EngineProgram, Engram history
+   in the Program). RAM tier opt-in, recommended 8 GiB (about 85 retained 100K conversations at
+   about 95–101 MB each), never above 16 GiB beside the 41 GB pinned host tail; idle timeout 0
+   (capture at eviction). SSD mainly survives production restarts. A RAM tier with chunked
+   execution off is an executor combination never run before and needs Engine tests.
+4. §4.6 exact truncation reuse stays post-v1; its cost is about 104K token-layer-forwards
+   (127 × 820), not 2,600, and the recompute must not rewrite compressed rows or pending state.
+
+*GPU gates (`out/tmp-s21/runbook.txt`, all via `gpu-step.sh`).* Engine suite with the helper
+(retention: aligned continuation bitwise against the cold whole prompt, fork bitwise against its
+consumed source, cancelled-frontier and agent-turn reuse; ~12–16 min) and without it (~15 min);
+served multi-turn TTFT at 8K/32K/100K × 4 turns, cached against `--no-prefix-reuse` (public
+CPython stdlib prompts; ~15–20 min); multi-turn tool-call gate, cold against retained, OpenAI and
+Anthropic, p-less 1.5 C4 and greedy sequential (~50–65 min). Greedy turns after the first are
+reported, not required identical to the cold leg: the retained turn's earlier output was appended
+by decode rounds, the cold one re-prefills it. RAM and SSD variants wait for phases 2–3.
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 ## 9. Risks, open questions and user decisions

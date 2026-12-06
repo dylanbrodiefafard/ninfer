@@ -54,9 +54,6 @@ public:
         return static_cast<std::int32_t>(pool_->free_pages());
     }
 
-    // Pages `lane` holds.
-    [[nodiscard]] std::int32_t lane_pages(std::int32_t lane) const;
-
     // Pages reserve(lane, positions) would take from the free set (0 when the lane holds them),
     // or -1 when the lane's table row cannot hold positions.
     [[nodiscard]] std::int64_t pages_to_reserve(std::int32_t lane, std::int64_t positions) const;

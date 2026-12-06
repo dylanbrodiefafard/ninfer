@@ -657,9 +657,16 @@ RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane, const Prepa
         !std::equal(entry.tokens.begin(), entry.tokens.end(), incoming.begin())) {
         return plan;
     }
-    // A disposable turn forks the retained lane into another lane. A one-lane Engine has none, so
-    // the turn runs cold on the only lane, releasing the retained state.
-    if (!base.cache_write_ && impl_->program.lanes() == 1) { return plan; }
+    // A disposable turn forks the retained lane into another lane, which needs a second lane and
+    // room for the fork beside its source. Where the Engine can never provide both (one lane, or
+    // a pool smaller than the source plus the fork), the turn runs cold, which may release the
+    // retained state: without a RAM tier nothing else can preserve it.
+    if (!base.cache_write_ &&
+        (impl_->program.lanes() == 1 ||
+         pages_for(base.reserve_tokens_) + impl_->retained_pages(entry) >
+             static_cast<std::uint64_t>(impl_->program.kv_capacity_pages()))) {
+        return plan;
+    }
     runtime::RequestPlanSummary& summary = plan.base_.summary_;
     summary.reusable_prompt_tokens       = static_cast<std::uint32_t>(frontier);
     summary.reuse_source                 = PrefixReuseSource::VramResident;
@@ -1161,7 +1168,12 @@ ScoreResult EngineProgram::score(PreparedPrompt&& prompt, RequestPlan&& plan,
     result.prompt_tokens = prompt_tokens;
     result.skip_tokens   = skip;
     // logprobs[i - 1] = log p(token i | tokens [0, i)); position p scores token p + 1. The Engine
-    // is idle, so only retained lanes can hold the lane and pages the score needs.
+    // is idle (the executor scores only with no request outstanding), so only retained lanes can
+    // hold the lane and pages the score needs, and no request holds a plan of a lane released
+    // here.
+    if (tokens.size() < 2) {
+        throw std::invalid_argument("deepseek-v4.1-flash score needs at least two tokens");
+    }
     impl_->release_retained_for(static_cast<std::int64_t>(tokens.size()));
     const std::vector<float> logprobs = impl_->program.score(tokens);
     result.token_nlls.reserve(prompt_tokens - skip - 1U);

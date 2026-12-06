@@ -463,8 +463,9 @@ void Program::validate_continuation(const LaneControl& source, std::int64_t rese
 void Program::retain_lane(Lane lane) {
     require_no_pending_verify();
     LaneControl& l = open_control(lane);
+    // The table upload is staged before trim returns, and any later use of the freed pages is
+    // ordered behind it on the same stream, so nothing waits here.
     state_->trim(lane, l.position, device_.stream);
-    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
     l.reserved = l.position;
 }
 
@@ -484,9 +485,10 @@ bool Program::reopen_lane(Lane lane, std::int64_t reserve_tokens, const LaneSamp
     validate_sampling(sampling);
     LaneControl& l = open_control(lane);
     validate_continuation(l, reserve_tokens);
+    // The table upload and the penalty-count reset precede the lane's next forward on the
+    // device stream.
     if (!state_->reserve(lane, reserve_tokens, device_.stream)) { return false; }
     reset_token_counts(lane);
-    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
     l.reserved = std::max(l.reserved, reserve_tokens);
     l.sampling = sampling;
     return true;

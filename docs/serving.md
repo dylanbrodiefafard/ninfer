@@ -1387,9 +1387,9 @@ extension (`cached_tokens` reports the reused length, `reuse_source` is `vram_re
 other prompt runs cold. Tool-using conversations keep every turn's reasoning in the prompt, so a
 client that sends back each assistant turn's `reasoning_content` and tool calls unchanged extends
 the retained frontier; a re-rendered turn that differs in any token does not. `cache_write: false`
-forks the retained lane into another lane and leaves it unchanged; on a one-lane server, where no
-other lane exists and DeepSeek has no RAM tier, such a turn runs cold and releases the retained
-lane. Admission releases retained lanes, disposable branches first, then least recently used,
+forks the retained lane into another lane and leaves it unchanged; where no fork can ever fit (a
+one-lane server, or an explicit pool smaller than the source plus the fork) and DeepSeek has no RAM
+tier, such a turn runs cold and may release the retained lane. Admission releases retained lanes, disposable branches first, then least recently used,
 when it needs their lane or pages. DeepSeek has no RAM or SSD KV tier, idle eviction, live
 suspension or context checkpoints.
 

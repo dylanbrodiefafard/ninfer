@@ -15,7 +15,7 @@
 //     prefill sub-chunk boundary equals the cold request of the whole prompt bitwise; a
 //     disposable turn (cache_write: false) forks the lane and equals the turn that then consumes
 //     the unchanged source bitwise; a request cancelled between decode rounds stays reusable at
-//     its published frontier, and a request without prefix reuse is not retained;
+//     its published frontier, and a request without prefix reuse reuses nothing;
 //   - constrained output: one decode batch of a JSON-schema request with thinking and a
 //     reasoning budget, the same schema without thinking, a DSML tool call and a plain request,
 //     sampled with p-less at temperature 1.5: every constrained output is valid.

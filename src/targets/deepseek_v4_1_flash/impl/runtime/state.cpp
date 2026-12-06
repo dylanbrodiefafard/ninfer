@@ -101,10 +101,6 @@ const PagedKVAllocation& State::allocation(std::int32_t lane) const {
     return allocations_[static_cast<std::size_t>(lane)];
 }
 
-std::int32_t State::lane_pages(std::int32_t lane) const {
-    return static_cast<std::int32_t>(allocation(lane).mapped_page_count());
-}
-
 std::int64_t State::pages_to_reserve(std::int32_t lane, std::int64_t positions) const {
     if (positions < 0) {
         throw std::invalid_argument("DeepSeek state: position count out of range");

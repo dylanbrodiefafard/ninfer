@@ -436,7 +436,7 @@ KV pool. Auto reserves one max context per lane, rounded up to 64-token pages; i
 do not imply room for 16 maximum-length requests. With the DSpark companion, adaptive rounds of
 13–16 requests run without drafting until those widths are measured; fixed arms remain available.
 C16 and the 3M pool await qualification on the product path. A finished request keeps its lane in
-VRAM at the exact state of its prompt and output, so an agent's next turn that extends the
+VRAM at the exact state of its prompt and every output token but the last, so an agent's next turn that extends the
 conversation prefills only its new tokens (`cached_tokens` in the usage reports the reused
 length); a turn that edits earlier content runs cold. Retained lanes give way, least recently
 used first, to requests that need their lane or pages. DeepSeek has no RAM or SSD KV tier.
