@@ -64,6 +64,7 @@ ProgramOptions program_options(const EngineOptions& options) {
         .head_columns      = 1,
         .max_verify_width  = 1,
         .execution         = DecodeExecution::Graph,
+        .prefill_mode      = options.prefill_mode.value_or(PrefillMode::Full),
         .dspark            = options.speculative.backend == SpeculativeBackend::DSpark,
         .expert_helper_pci =
             options.expert_helper_pcis.empty() ? std::string() : options.expert_helper_pcis[0],

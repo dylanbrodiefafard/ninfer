@@ -20,7 +20,13 @@
 // cancellation and constrained-output cases repeat with DSpark rounds (constrained rows verify
 // under per-column masks).
 //
-// Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
+// With --prefill-mode replay, one Engine runs decoder bounded-replay prefill (with DSpark when the
+// companion is present): the concurrency, cancellation (a two-step prompt cancelled mid-replay),
+// chat, score, constrained-output and DSpark cases, and a prompt whose last super-chunk would hold
+// fewer than 128 tokens, which must complete and reproduce its tokens.
+//
+// Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM; the
+// replay run drafts with DSpark unless NINFER_DEEPSEEK_V4_1_FLASH_REPLAY_DSPARK=0.
 // With NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI (a HIP-enabled build), every Engine splits its routed
 // experts with that R9700 expert helper. NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE=1 enables
 // movement with a short half-life. With both enabled, earlier traffic can change the GPU that
@@ -373,9 +379,39 @@ void dspark(ninfer::Engine& engine) {
     }
 }
 
+// A prompt of 16,384 + 50 tokens: its first step ends 128 tokens early so that the completing step
+// holds the decoder tail; the request completes and reproduces its tokens.
+void replay_super_chunk_tail(ninfer::Engine& engine, bool same_placement) {
+    const Tokens prompt = prompt_tokens(16384 + 50, 950);
+    const Tokens first  = generate(engine, prompt, kShortOutputs, "replay tail prompt");
+    const Tokens second = generate(engine, prompt, kShortOutputs, "replay tail prompt again");
+    if (same_placement) { require_equal(second, first, "replay tail prompt repeat"); }
+    std::cout << "replay: a 16,434-token prompt completed\n";
+}
+
+void run_replay(const char* artifact, const char* engram) {
+    ninfer::EngineOptions options = engine_options(artifact, engram, kLanes * kContext);
+    options.prefill_mode          = ninfer::PrefillMode::DecoderReplay;
+    if (const char* dspark = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_REPLAY_DSPARK");
+        dspark == nullptr || std::string_view(dspark) != "0") {
+        options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
+        options.speculative.draft_tokens   = 5;
+        options.speculative.adaptive_draft = true;
+    }
+    ninfer::Engine engine(options);
+    const bool stable = stable_arithmetic(options);
+    if (options.speculative.backend == ninfer::SpeculativeBackend::DSpark) { dspark(engine); }
+    concurrency(engine, stable);
+    cancellation(engine, stable);
+    replay_super_chunk_tail(engine, stable);
+    chat(engine);
+    score(engine);
+    constrained(engine);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const char* artifact = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
     const char* engram   = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM");
     if (artifact == nullptr || engram == nullptr) {
@@ -383,7 +419,18 @@ int main() {
                      "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM are required\n";
         return 77;
     }
+    const std::vector<std::string_view> args(argv + 1, argv + argc);
+    const bool replay = args.size() == 2 && args[0] == "--prefill-mode" && args[1] == "replay";
+    if (!args.empty() && !replay) {
+        std::cerr << "usage: " << argv[0] << " [--prefill-mode replay]\n";
+        return 2;
+    }
     try {
+        if (replay) {
+            run_replay(artifact, engram);
+            std::cout << "PASS\n";
+            return 0;
+        }
         {
             const ninfer::EngineOptions options =
                 engine_options(artifact, engram, kLanes * kContext);

@@ -435,7 +435,10 @@ KV pool. Auto reserves one max context per lane, rounded up to 64-token pages; i
 3,000,000 tokens, select an explicit `--kv-capacity` within the limit. Admission reserves each request through completion, so 16 lanes
 do not imply room for 16 maximum-length requests. With the DSpark companion, adaptive rounds of
 13–16 requests run without drafting until those widths are measured; fixed arms remain available.
-C16 and the 3M pool await qualification on the product path.
+C16 and the 3M pool await qualification on the product path. `--prefill-mode replay` (experimental,
+default `full`) runs DeepSeek's decoder layers only over the last 128 prompt tokens (decoder
+bounded replay, [CLI](docs/cli.md#deepseek-v41-flash-bounded-replay-prefill)), about half the
+prefill work of a long prompt; its quality gate against the full forward is pending.
 
 ## Docker
 

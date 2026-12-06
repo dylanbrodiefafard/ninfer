@@ -102,6 +102,9 @@ struct SparseMqaArgs {
     std::int64_t staging_stride;
     std::int32_t staging_start;
     std::int32_t staging_rows;
+    // The first position any window reaches: 0, or staging_start for a truncated staging window
+    // (SwaHistory::Truncated).
+    std::int32_t window_floor;
     // Selection (selected = 0 without one).
     const std::int32_t* topk;
     std::int32_t selected;
@@ -178,11 +181,12 @@ __device__ __forceinline__ void decode_key_group(const KeyGroupRaw& raw, __nv_bf
 }
 
 // The sliding-window row of window slot j < W of a column whose window ends at `window_end`, of
-// `lane`, or null when the slot precedes the sequence or lies past the staging rows.
+// `lane`, or null when the slot precedes the window floor (the sequence start or a truncated
+// staging start) or lies past the staging rows.
 __device__ __forceinline__ const std::uint8_t* window_row(const SparseMqaArgs& a, int window_end,
                                                           int lane, int slot) {
     const int key = window_end - (a.window - 1) + slot;
-    if (key < 0) { return nullptr; }
+    if (key < a.window_floor) { return nullptr; }
     if (a.staging != nullptr && key >= a.staging_start) {
         const int index = key - a.staging_start;
         return index < a.staging_rows

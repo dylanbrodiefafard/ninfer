@@ -185,6 +185,7 @@ The RTX 5090 tree investigation is in
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | qwen3.8-flash-next: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. deepseek-v4.1-flash: N MiB of unlocked host RAM holding the Engram table's highest-ranked rows (`off` holds none). qwen3.8-27b rejects it | `off`; deepseek-v4.1-flash 4096 |
+| `--prefill-mode full\|replay` | deepseek-v4.1-flash only (other targets reject it): `full` runs all 40 layers over every prompt token; `replay` is decoder SWA bounded replay, experimental and approximate: for a prompt longer than 128 tokens, the encoder (layers 0–19) and layer 20's compressed KV and index keys run over every token and the decoder (layers 20–39) only over the last 128, whose sliding windows are truncated at the first of them. The model was post-trained on this truncation; its quality on this pruned build is under qualification. Prompts of at most 128 tokens, decode, verification and `score` are unchanged ([semantics](#deepseek-v41-flash-bounded-replay-prefill)) | `full` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default. Repeatable once with a distinct address; two addresses resolve roles but two-helper execution is refused ([expert helper](#experimental-flash-next-expert-helper)) | unset |
 | `--expert-helper-roles auto\|ordered` | With two `--expert-helper-pci` addresses only (rejected otherwise): `auto` makes the helper with the faster PCIe path hot (first address on a tie); `ordered` makes the first address hot and fails if its path is slower | `auto` with two addresses |
 | `--expert-residency static\|adaptive` | `static` keeps the startup placement. `adaptive` requires a HIP-enabled build and moves same-class records at settled boundaries by decayed decode/verification routed-set lookups. Flash-Next requires a helper and adds 8 empty host slots per codec ([design](maintainer/qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)). DeepSeek exchanges host records with either GPU, not directly between GPUs; it also works without a helper and adds 4 empty host slots per codec pair (8 classes). With a helper the host pool is registered with HIP | `static` |
@@ -602,6 +603,18 @@ growth.
 
 All weight, sequence, workspace, request-transient, and graph allocations are released when the
 Engine is destroyed.
+
+## DeepSeek-V4.1-Flash bounded-replay prefill
+
+`--prefill-mode replay` follows the technical report's decoder SWA bounded replay. The decoder's
+global KV (layer 20's compressed rows and index keys, reused by layers 21–39) depends only on the
+encoder's output, so a replayed prompt stores exactly the global KV, encoder sliding-window rings,
+compressor state and Engram history a full prefill stores. Only the decoder's sliding-window rings
+over the last 128 positions, the DSpark drafter's rings built from them, and the first sampled token
+are approximate. A prompt that spans several 16,384-token super-chunks leaves its last 128 tokens
+to the final super-chunk. Expect about half the prefill work for prompts much longer than 128
+tokens; the gain is smaller at a few thousand tokens, where the 128-token decoder tail still reads
+the decoder's expert weights once.
 
 ## Constrained output
 

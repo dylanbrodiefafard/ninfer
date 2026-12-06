@@ -78,6 +78,7 @@ void Package::validate_options(const EngineOptions& options) {
     reject(options.sage_attn || options.keep_frac < 1.0F || options.xattn_tau < 1.0F,
            "sparse or Sage attention (--sage, --keep-frac, --xattn-tau)");
     reject(!options.use_cuda_graph, "eager decode (--no-cuda-graph)");
+    reject(options.prefill_mode.has_value(), "--prefill-mode");
     if (options.ngram_table_path.empty()) {
         throw std::invalid_argument("qwen3.8-flash-next requires --ngram-table");
     }

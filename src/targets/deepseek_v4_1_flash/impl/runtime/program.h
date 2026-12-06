@@ -3,8 +3,9 @@
 // The DeepSeek-V4.1-Flash lane Program (plans/deepseek-v4.1-flash.md Sections 4.1 to 4.4 and 7.4):
 // 1..16 lanes over one paged KV pool, the Forward with its decode and verify CUDA Graphs, on-device
 // sampling, the Engram feeder and the static RTX 5090 plus pinned host tail expert placement.
-// Prefill is the full 40-layer forward of one lane in sub-chunks; decode appends one token to each
-// lane of a compact batch per forward; verify appends W columns to each lane of a batch.
+// Prefill runs one lane in sub-chunks, as the full 40-layer forward or (PrefillMode::DecoderReplay)
+// as decoder bounded replay (plan Section 4.3); decode appends one token to each lane of a compact
+// batch per forward; verify appends W columns to each lane of a batch.
 
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/dspark.h"
@@ -87,6 +88,9 @@ struct ProgramOptions {
     // width) on first use.
     std::int32_t max_verify_width = 1;
     DecodeExecution execution     = DecodeExecution::Graph;
+    // How prefill_step runs a prompt (Program::prefill_step). DecoderReplay needs a prefill chunk
+    // of at least 128.
+    PrefillMode prefill_mode = PrefillMode::Full;
     // Runs the DSpark drafter (the artifact must carry the companion): every committing forward
     // captures the drafter's features and maintains its rings, and speculate() is available.
     bool dspark = false;
@@ -314,6 +318,23 @@ public:
      * completes the prompt, samples the first output token, under `masks` (one row) when given.
      * Throws std::invalid_argument for a closed lane, a token outside the vocabulary or an append
      * beyond the reservation.
+     *
+     * PrefillMode::DecoderReplay runs a prompt append (the tokens one sequence of steps appends
+     * to the lane) as decoder bounded replay ([TR] Section 3.2.2): the encoder (layers 0..19) and
+     * layer 20's compressed KV and index keys over every token, the decoder (layers 20..39) only
+     * over the append's last 128 tokens, every decoder window truncated at the first of them. A
+     * first prompt of at most 128 tokens runs the full forward, which then equals the replay.
+     * Encoder state and global KV equal the full forward's; the decoder rings, the DSpark rings
+     * (both filled from the tail) and the sampled distribution are the approximation. The tail
+     * reads no decoder state older than itself, so a replayed append to a lane that holds
+     * positions gives the result a replay of the lane's whole sequence would (decode then reads
+     * the tail's rings, as after any prefill). Such an append must hold the whole tail (128
+     * tokens or more; std::logic_error otherwise, before any work): the official rule replays the
+     * last 128 prompt tokens, and the lane keeps no encoder output of positions it holds. A step
+     * that leaves a replayed prompt incomplete appends fewer than kSuperChunkTokens tokens when
+     * needed so that the completing step holds the whole tail, and leaves the lane mid-replay:
+     * its decoder state lags its position, so until the completing step every other forward on
+     * the lane (decode, verify, speculate, append) throws std::logic_error.
      */
     [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining,
                                            const RoundMasks* masks = nullptr);
@@ -385,14 +406,16 @@ public:
     // [129280, columns]); `columns` at most that call's. Tooling.
     void copy_logits(std::int32_t columns, std::span<float> out);
 
-    // Teacher-forced log p(tokens[i] | tokens[0..i)) for i >= 1 (result[i - 1]), computed on a
-    // free lane that is closed again; std::runtime_error when no lane or pages are free.
+    // Teacher-forced log p(tokens[i] | tokens[0..i)) for i >= 1 (result[i - 1]), computed by the
+    // full forward (in either prefill mode: every position's logits need every layer) on a free
+    // lane that is closed again; std::runtime_error when no lane or pages are free.
     [[nodiscard]] std::vector<float> score(std::span<const std::int32_t> tokens);
 
     /**
      * Tooling: appends `tokens` to an open lane through `append.route` (teacher-forced decode
-     * rounds of one column, or prefill sub-chunks). Each forward's logits (all positions or the
-     * last of the append) and route ids go to the sinks before the next forward starts. Throws
+     * rounds of one column, or full-forward prefill sub-chunks in either prefill mode; std::
+     * logic_error for a lane mid-replay, see prefill_step). Each forward's logits (all positions or
+     * the last of the append) and route ids go to the sinks before the next forward starts. Throws
      * std::invalid_argument for a closed lane, an empty append, a token outside the vocabulary,
      * or an append beyond the reservation.
      */
@@ -434,6 +457,9 @@ private:
         LaneSampling sampling;
         // The last three tokens (the Engram n-gram history), oldest first.
         std::vector<std::int32_t> history;
+        // Mid bounded-replay prompt: the encoder has appended positions whose decoder tail has
+        // not run yet, so no forward but the prompt's next prefill_step may read the lane.
+        bool replay_pending = false;
     };
 
     struct Graph {
@@ -445,6 +471,9 @@ private:
     void require_no_pending_verify() const;
     // The lane's control after checking that it is open; std::invalid_argument otherwise.
     [[nodiscard]] LaneControl& open_control(Lane lane);
+    // open_control for a forward that reads the lane's decoder state: also std::logic_error while
+    // the lane is mid-replay.
+    [[nodiscard]] LaneControl& forward_control(Lane lane);
     [[nodiscard]] ops::SamplingConfig sampling_config(Lane lane) const;
     // Hashes `segments` and uploads the `t` columns of pinned input words filled by the caller.
     // Stage also gathers and uploads the Engram rows; Append leaves that work to the forward's
@@ -470,11 +499,12 @@ private:
     void run(Graph& graph, const std::function<void()>& enqueue);
     // Runs `forward`, the enqueue of one decode or verification forward of rows x width columns,
     // inside the helper's round (begin_round, then finish_round, which joins the stream); without
-    // a helper it only enqueues. run_prefill_round does the same for the 40-request prefill round
-    // of one sub-chunk's forward. On any failure the helper's round is cancelled and drained
-    // before the exception propagates, so no result of the round is used.
+    // a helper it only enqueues. run_prefill_round does the same for the prefill round of one
+    // sub-chunk's forward, of `requests` requests (one per layer the forward runs). On any failure
+    // the helper's round is cancelled and drained before the exception propagates, so no result of
+    // the round is used.
     void run_round(std::int32_t rows, std::int32_t width, const std::function<void()>& forward);
-    void run_prefill_round(const std::function<void()>& forward);
+    void run_prefill_round(std::uint32_t requests, const std::function<void()>& forward);
     [[nodiscard]] std::optional<ExpertHelperMemorySummary> helper_memory() const noexcept;
     // The SpecBuffers views of spec_device_ for `rows` rows of width `width`.
     struct SpecViews;
@@ -483,10 +513,23 @@ private:
     // `tokens` columns captured (forward columns feature_first(tokens) .. tokens - 1) at
     // `positions` (device I32 over those columns; -1 skips a column). A no-op without DSpark.
     void project_features(std::int32_t tokens, const Tensor& positions);
-    // One prefill forward of `tokens` (at most prefill_chunk) of one lane, its routes and
+    // Fills and uploads the inputs of a Stage forward of `tokens` at the lane's position (token
+    // ids, positions, lanes and Engram rows) and the commit column of its last column.
+    void stage_inputs(Lane lane, std::span<const std::int32_t> tokens);
+    // Samples the lane's next token from forward column `column` of the last Stage forward's head
+    // input (the mask exchange's row 0 when `masks_ready` is set), into `out`.
+    void sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEvent_t masks_ready,
+                        SampledToken& out);
+    // One full-forward prefill of `tokens` (at most prefill_chunk) of one lane, its routes and
     // all-position logits to the sinks; samples the next token when `sample` is set.
     void prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
                          bool last_logits, SampledToken* sample, const RoundMasks* masks = nullptr);
+    // Decoder bounded replay: the encoder forward of `tokens` (at most prefill_chunk) of one lane,
+    // keeping `keep` for the decoder tail, and the decoder forward of the tail, the lane's last
+    // 128 positions, which samples the next token into `sample`.
+    void replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens,
+                                const ReplayKeep& keep);
+    void replay_decoder_forward(Lane lane, SampledToken& sample, const RoundMasks* masks);
     void advance(LaneControl& control, std::span<const std::int32_t> tokens);
     void emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink);
     void emit_logits(std::int64_t first, std::int32_t count, const LogitsSink& sink);

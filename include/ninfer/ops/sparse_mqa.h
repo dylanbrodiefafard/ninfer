@@ -66,12 +66,20 @@ struct SwaRing {
 };
 
 /**
+ * What a staged column's window holds before staging.start: the ring rows of the earlier
+ * positions (Ring), or nothing (Truncated: decoder bounded replay, whose window of position p is
+ * [max(start, p - 127), p]; the model was post-trained on this truncation).
+ */
+enum class SwaHistory : std::uint8_t { Ring, Truncated };
+
+/**
  * Sliding-window rows of one chunk of one lane in transit (the prefill transaction): rows U8
  * [528, S], the row of position start + i at column i < S.
  */
 struct SwaStaging {
     Tensor rows;
     std::int32_t start = 0;
+    SwaHistory history = SwaHistory::Ring;
 };
 
 /**
@@ -272,7 +280,8 @@ struct SparseMqaSelection {
  * Op: sparse_mqa_attention
  *
  * For column t at position p of lane r and head h < 64, the key set J_t is the window positions
- * [max(0, p - 127), p] (each the decoded sliding-window row of that position: from `staging` when
+ * [max(f, p - 127), p], f = staging.start when staging is given with SwaHistory::Truncated and
+ * f = 0 otherwise (each the decoded sliding-window row of that position: from `staging` when
  * staging is given and the position is at least staging.start, otherwise from ring slot
  * position mod 256 of lane r) and, with a selection, the decoded main rows i = topk[j, t] with
  * 0 <= i < floor((p + 1) / ratio) of lane r (other entries are skipped). With K_j = V_j the decoded

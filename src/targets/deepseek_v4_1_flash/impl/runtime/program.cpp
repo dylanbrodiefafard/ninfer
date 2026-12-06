@@ -114,6 +114,12 @@ ProgramOptions validated(const ProgramOptions& options) {
             "DeepSeek program: an expert helper requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
 #endif
     }
+    if (options.prefill_mode == PrefillMode::DecoderReplay &&
+        options.prefill_chunk < kReplayTokens) {
+        throw std::invalid_argument(
+            "DeepSeek program: bounded-replay prefill needs a prefill chunk of at least " +
+            std::to_string(kReplayTokens));
+    }
     if (options.expert_residency == runtime::expert_offload::ExpertResidencyMode::Adaptive) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         options.expert_movement.validate();
@@ -258,7 +264,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     const std::uint64_t other =
-        Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns, capture) +
+        Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns, capture,
+                                 options_.prefill_mode) +
         dspark_bytes + options_.device_reserve_bytes;
     const std::uint64_t budget = free_bytes > other ? free_bytes - other : 0;
     // Without DSpark the placement must not read the companion's records.
@@ -324,7 +331,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     const Tensor route_counts =
         adaptive ? Tensor(route_counts_.p, DType::I64, {kExperts, kLayers}) : Tensor();
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
-                                         head_columns, capture, helper, route_counts);
+                                         head_columns, capture, options_.prefill_mode, helper,
+                                         route_counts);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper != nullptr) {
         const std::int32_t max_columns =
@@ -472,6 +480,15 @@ Program::LaneControl& Program::open_control(Lane lane) {
         throw std::invalid_argument("DeepSeek program: the lane is not open");
     }
     return lanes_[static_cast<std::size_t>(lane)];
+}
+
+Program::LaneControl& Program::forward_control(Lane lane) {
+    LaneControl& l = open_control(lane);
+    if (l.replay_pending) {
+        throw std::logic_error("DeepSeek program: the lane is mid bounded-replay prompt; only its "
+                               "next prefill step may run on it");
+    }
+    return l;
 }
 
 ops::SamplingConfig Program::sampling_config(Lane lane) const {
@@ -696,13 +713,13 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
     forward();
 }
 
-void Program::run_prefill_round(const std::function<void()>& forward) {
+void Program::run_prefill_round(std::uint32_t requests, const std::function<void()>& forward) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helpers_) {
         helpers_->check_failure();
         try {
-            const std::array requests{static_cast<std::uint32_t>(kLayers)};
-            helpers_->begin_prefill_round(requests);
+            const std::array counts{requests};
+            helpers_->begin_prefill_round(counts);
             forward();
             helpers_->hot().seal_prefill_round();
             helpers_->finish_round();
@@ -713,6 +730,7 @@ void Program::run_prefill_round(const std::function<void()>& forward) {
         return;
     }
 #endif
+    static_cast<void>(requests);
     forward();
 }
 
@@ -724,27 +742,14 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     const std::int64_t p0 = l.position;
     const auto start      = static_cast<std::int32_t>(p0);
     const bool masked     = sample != nullptr && bind_masks(masks, 1);
-
-    auto* words = static_cast<std::int32_t*>(inputs_.data());
-    for (std::int32_t i = 0; i < t; ++i) {
-        words[i]                         = tokens[static_cast<std::size_t>(i)];
-        words[t + i]                     = start + i;
-        words[std::ptrdiff_t{2} * t + i] = lane;
-    }
-    const EngramFeeder::Segment segment{l.history, tokens};
-    upload_columns(std::span(&segment, 1), t, WindowWrite::Stage);
-    // The commit column is the last one: the frontier the sub-chunk leaves.
-    std::int32_t* commit = words + std::ptrdiff_t{kInputRows} * t;
-    *commit              = t - 1;
-    ForwardBuffers& b    = forward_->buffers();
-    CUDA_CHECK(cudaMemcpyAsync(b.commit_columns.data, commit, sizeof(std::int32_t),
-                               cudaMemcpyHostToDevice, s));
+    stage_inputs(lane, tokens);
+    ForwardBuffers& b = forward_->buffers();
 
     // The mask of the sampled token is built while the sub-chunk's forward runs; the helper's
     // round joins only the compute stream, so the host branch keeps running past it.
     const RoundDrain drain(s, nullptr, masked ? mask_exchange_.get() : nullptr);
     cudaEvent_t masks_ready = masked ? mask_exchange_->enqueue(s, 1) : nullptr;
-    run_prefill_round([&] {
+    run_prefill_round(kLayers, [&] {
         forward_->layers(t, lane, start, WindowWrite::Stage, s, {});
         forward_->commit(t, b.commit_columns, 1, s);
     });
@@ -763,19 +768,88 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
             emit_logits(p0 + c, count, *append.logits);
         }
     }
-    if (sample != nullptr) {
-        forward_->head(t - 1, 1, s);
-        last_head_columns_              = 1;
-        const Lane rows[]               = {lane};
-        const std::uint8_t row_masked[] = {static_cast<std::uint8_t>(masked ? 1 : 0)};
-        const bool report               = upload_sampling(rows, row_masked);
-        if (masks_ready != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(s, masks_ready, 0)); }
-        forward_->sample(t - 1, 1, ops::kSamplePurposePrefill, s);
-        if (report) { forward_->logprobs(1, s); }
-        read_sampled(rows, report, std::span(sample, 1));
-    }
+    if (sample != nullptr) { sample_prefill(lane, t - 1, masked, masks_ready, *sample); }
     CUDA_CHECK(cudaStreamSynchronize(s));
     advance(l, tokens);
+}
+
+void Program::stage_inputs(Lane lane, std::span<const std::int32_t> tokens) {
+    const LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
+    const auto t         = static_cast<std::int32_t>(tokens.size());
+    const auto start     = static_cast<std::int32_t>(l.position);
+    auto* words          = static_cast<std::int32_t*>(inputs_.data());
+    for (std::int32_t i = 0; i < t; ++i) {
+        words[i]                         = tokens[static_cast<std::size_t>(i)];
+        words[t + i]                     = start + i;
+        words[std::ptrdiff_t{2} * t + i] = lane;
+    }
+    const EngramFeeder::Segment segment{l.history, tokens};
+    upload_columns(std::span(&segment, 1), t, WindowWrite::Stage);
+    // The commit column is the last one: the frontier the sub-chunk leaves.
+    std::int32_t* commit = words + std::ptrdiff_t{kInputRows} * t;
+    *commit              = t - 1;
+    CUDA_CHECK(cudaMemcpyAsync(forward_->buffers().commit_columns.data, commit,
+                               sizeof(std::int32_t), cudaMemcpyHostToDevice, device_.stream));
+}
+
+void Program::sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEvent_t masks_ready,
+                             SampledToken& out) {
+    cudaStream_t s = device_.stream;
+    forward_->head(column, 1, s);
+    last_head_columns_              = 1;
+    const Lane rows[]               = {lane};
+    const std::uint8_t row_masked[] = {static_cast<std::uint8_t>(masked ? 1 : 0)};
+    const bool report               = upload_sampling(rows, row_masked);
+    if (masks_ready != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(s, masks_ready, 0)); }
+    forward_->sample(column, 1, ops::kSamplePurposePrefill, s);
+    if (report) { forward_->logprobs(1, s); }
+    read_sampled(rows, report, std::span(&out, 1));
+}
+
+void Program::replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens,
+                                     const ReplayKeep& keep) {
+    LaneControl& l   = lanes_[static_cast<std::size_t>(lane)];
+    const auto t     = static_cast<std::int32_t>(tokens.size());
+    cudaStream_t s   = device_.stream;
+    const auto start = static_cast<std::int32_t>(l.position);
+    stage_inputs(lane, tokens);
+    ForwardBuffers& b = forward_->buffers();
+    run_prefill_round(static_cast<std::uint32_t>(kDecoderFirstLayer), [&] {
+        forward_->encoder_layers(t, lane, start, keep, s);
+        forward_->commit(t, b.commit_columns, 1, s);
+    });
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    advance(l, tokens);
+}
+
+void Program::replay_decoder_forward(Lane lane, SampledToken& sample, const RoundMasks* masks) {
+    const LaneControl& l     = lanes_[static_cast<std::size_t>(lane)];
+    constexpr std::int32_t t = kReplayTokens;
+    cudaStream_t s           = device_.stream;
+    const auto start         = static_cast<std::int32_t>(l.position - t);
+    const bool masked        = bind_masks(masks, 1);
+    // Positions and lanes of the tail; its token ids and Engram rows are not read (the decoder
+    // has no embedding or Engram layer), so the id row is zero.
+    auto* words = static_cast<std::int32_t*>(inputs_.data());
+    for (std::int32_t i = 0; i < t; ++i) {
+        words[i]                         = 0;
+        words[t + i]                     = start + i;
+        words[std::ptrdiff_t{2} * t + i] = lane;
+    }
+    ForwardBuffers& b      = forward_->buffers();
+    const auto max_tokens  = static_cast<std::size_t>(forward_->max_tokens());
+    const auto column_size = static_cast<std::size_t>(t) * sizeof(std::int32_t);
+    CUDA_CHECK(cudaMemcpy2DAsync(b.inputs.data, max_tokens * sizeof(std::int32_t), words,
+                                 column_size, column_size, kInputRows, cudaMemcpyHostToDevice, s));
+
+    const RoundDrain drain(s, nullptr, masked ? mask_exchange_.get() : nullptr);
+    cudaEvent_t masks_ready = masked ? mask_exchange_->enqueue(s, 1) : nullptr;
+    run_prefill_round(static_cast<std::uint32_t>(kLayers - kDecoderFirstLayer),
+                      [&] { forward_->decoder_layers(t, lane, start, s); });
+    project_features(
+        t, b.positions.slice(0, Forward::feature_first(t), t - Forward::feature_first(t)));
+    sample_prefill(lane, t - 1, masked, masks_ready, sample);
+    CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
 PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remaining,
@@ -785,7 +859,24 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
     if (remaining.empty()) {
         throw std::invalid_argument("DeepSeek program: prefill_step without prompt tokens");
     }
-    const std::size_t n = std::min(remaining.size(), static_cast<std::size_t>(kSuperChunkTokens));
+    constexpr auto kTail       = static_cast<std::size_t>(kReplayTokens);
+    constexpr auto kSuperChunk = static_cast<std::size_t>(kSuperChunkTokens);
+    // Bounded replay takes every prompt append to a lane that already holds positions, and a
+    // first prompt longer than one window (a shorter one sees no position before the tail, so its
+    // full forward is the replay). The decoder tail is the append's last 128 tokens, so an append
+    // to a held lane must hold them: a shorter one would need the encoder outputs of held
+    // positions, which the lane does not keep.
+    const bool replay = options_.prefill_mode == PrefillMode::DecoderReplay &&
+                        (l.replay_pending || l.position > 0 || remaining.size() > kTail);
+    if (replay && remaining.size() < kTail) {
+        throw std::logic_error("DeepSeek program: a bounded-replay prompt append to a lane that "
+                               "holds positions must hold its 128-token decoder tail");
+    }
+    std::size_t n = std::min(remaining.size(), kSuperChunk);
+    if (replay && remaining.size() > kSuperChunk && remaining.size() - kSuperChunk < kTail) {
+        // Leave the whole decoder tail to the completing step.
+        n = remaining.size() - kTail;
+    }
     if (static_cast<std::int64_t>(n) > l.reserved - l.position) {
         throw std::invalid_argument("DeepSeek program: the prompt exceeds the lane's reservation");
     }
@@ -794,11 +885,35 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
     step.consumed    = static_cast<std::int32_t>(n);
     step.complete    = n == remaining.size();
     const auto chunk = static_cast<std::size_t>(options_.prefill_chunk);
-    for (std::size_t first = 0; first < n; first += chunk) {
-        const std::size_t count = std::min(chunk, n - first);
-        const bool last         = first + count == n;
-        prefill_forward(lane, remaining.subspan(first, count), Append{}, false,
-                        last && step.complete ? &step.next : nullptr, masks);
+    if (!replay) {
+        for (std::size_t first = 0; first < n; first += chunk) {
+            const std::size_t count = std::min(chunk, n - first);
+            const bool last         = first + count == n;
+            prefill_forward(lane, remaining.subspan(first, count), Append{}, false,
+                            last && step.complete ? &step.next : nullptr, masks);
+        }
+    } else {
+        // Step-relative first position of the decoder tail; n (nothing kept) when the step leaves
+        // the prompt incomplete, whose completing step then holds the whole tail.
+        const std::size_t tail = step.complete ? n - kTail : n;
+        // Pending until the decoder tail completes, so a failure part-way leaves no lane that a
+        // decode could read.
+        l.replay_pending = true;
+        for (std::size_t first = 0; first < n; first += chunk) {
+            const std::size_t count = std::min(chunk, n - first);
+            ReplayKeep keep;
+            if (first + count > tail) {
+                const std::size_t from = std::max(tail, first);
+                keep = ReplayKeep{.column = static_cast<std::int32_t>(from - first),
+                                  .slot   = static_cast<std::int32_t>(from - tail),
+                                  .count  = static_cast<std::int32_t>(first + count - from)};
+            }
+            replay_encoder_forward(lane, remaining.subspan(first, count), keep);
+        }
+        if (step.complete) {
+            replay_decoder_forward(lane, step.next, masks);
+            l.replay_pending = false;
+        }
     }
     service_expert_movement(false);
     return step;
@@ -818,7 +933,7 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
     auto* words         = static_cast<std::int32_t*>(inputs_.data());
     for (std::int32_t i = 0; i < b; ++i) {
         const Lane lane = lanes[static_cast<std::size_t>(i)];
-        LaneControl& l  = open_control(lane);
+        LaneControl& l  = forward_control(lane);
         if (l.position >= l.reserved || std::count(lanes.begin(), lanes.begin() + i, lane) != 0) {
             throw std::invalid_argument(
                 "DeepSeek program: decode rows must be distinct lanes below their reservation");
@@ -890,7 +1005,7 @@ void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> 
     auto* words          = static_cast<std::int32_t*>(inputs_.data());
     for (std::int32_t i = 0; i < b; ++i) {
         const Lane lane = lanes[static_cast<std::size_t>(i)];
-        LaneControl& l  = open_control(lane);
+        LaneControl& l  = forward_control(lane);
         if (l.position + width > l.reserved ||
             std::count(lanes.begin(), lanes.begin() + i, lane) != 0) {
             throw std::invalid_argument(
@@ -1040,7 +1155,7 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
     }
     for (std::int32_t i = 0; i < b; ++i) {
         const Lane lane = lanes[static_cast<std::size_t>(i)];
-        LaneControl& l  = open_control(lane);
+        LaneControl& l  = forward_control(lane);
         if (l.position + extents[static_cast<std::size_t>(i)] + 1 > l.reserved ||
             std::count(lanes.begin(), lanes.begin() + i, lane) != 0) {
             throw std::invalid_argument(
@@ -1312,7 +1427,7 @@ std::vector<float> Program::score(std::span<const std::int32_t> tokens) {
 
 void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Append& append) {
     require_no_pending_verify();
-    LaneControl& l = open_control(lane);
+    LaneControl& l = forward_control(lane);
     if (tokens.empty() || static_cast<std::int64_t>(tokens.size()) > l.reserved - l.position) {
         throw std::invalid_argument(
             "DeepSeek program: the append is empty or exceeds the lane's reservation");

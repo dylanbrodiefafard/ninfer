@@ -143,7 +143,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--context-checkpoints off|on|a,b,c] "
            "[--ngram-table PATH] [--ngram-ram-capacity off|N] "
            "[--qsa-select-budget 512|1024|2048] "
-           "[--expert-prefill-activation a8|a16] "
+           "[--expert-prefill-activation a8|a16] [--prefill-mode full|replay] "
            "[--expert-route-profile PATH] [--speculation-log PATH] "
            "[--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]... "
            "[--expert-helper-roles auto|ordered] "
@@ -211,6 +211,10 @@ std::string serve_usage_text(const char* argv0) {
            "       --speculation-log PATH appends numeric Flash-Next DFlash2 statistics as JSONL.\n"
            "       deepseek-v4.1-flash/gsq-rco-coder requires --ngram-table (its Engram tier file) "
            "and accepts --ngram-ram-capacity off|N (the tier's hot rows; default 4096 MiB).\n"
+           "       --prefill-mode replay (DeepSeek only; default full) runs prompts longer than "
+           "128 tokens as decoder bounded replay: layers 20..39 run only over the last 128 "
+           "prompt tokens, with sliding windows truncated at the first of them; experimental, "
+           "approximate and about half the prefill work of a long prompt.\n"
            "       --max-concurrency supports 1..16 for DeepSeek and 1..12 for Qwen.\n"
            "       DeepSeek supports up to 1048576 tokens per request and 3000000 shared KV\n"
            "       tokens. Auto reserves --max-context rounded up to 64-token pages per lane.\n"
@@ -443,6 +447,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--expert-prefill-activation") {
             options.expert_prefill_activation =
                 parse_expert_prefill_activation_flag(require_value("--expert-prefill-activation"));
+        } else if (arg == "--prefill-mode") {
+            options.prefill_mode = parse_prefill_mode_flag(require_value("--prefill-mode"));
         } else if (arg == "--context-checkpoints") {
             options.context_checkpoint_marks =
                 parse_context_checkpoint_marks_flag(require_value("--context-checkpoints"));

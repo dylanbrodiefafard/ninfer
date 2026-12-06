@@ -348,6 +348,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.expert_residency          = options_.expert_residency;
     engine_options.qsa_select_budget         = options_.qsa_select_budget;
     engine_options.expert_prefill_activation = options_.expert_prefill_activation;
+    engine_options.prefill_mode              = options_.prefill_mode;
     engine_options.load_progress             = std::move(load_progress);
     engine_              = std::make_unique<ninfer::Engine>(std::move(engine_options));
     prompt_capabilities_ = engine_->prompt_capabilities();

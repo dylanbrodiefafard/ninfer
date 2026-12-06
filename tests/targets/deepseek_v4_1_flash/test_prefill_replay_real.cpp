@@ -1,0 +1,402 @@
+// Decoder bounded-replay prefill of deepseek-v4.1-flash/gsq-rco-coder at the Program level, on the
+// real artifact and Engram tier (plans/deepseek-v4.1-flash.md Section 4.3). One LoadedModel serves
+// a full-forward Program and then a replay Program (built one after the other; each pins the
+// routed experts the device cannot hold). The cases:
+//
+//   - window-sized prompts: a prompt of at most 128 tokens runs the full forward in replay mode, so
+//     its first-token logits equal the full Program's bit for bit;
+//   - long prompts: a replayed 600-token prompt is deterministic (two lanes, equal logits), and its
+//     KL and top-1 against the full forward are reported (the quality gate is the parity tool's);
+//   - refusal: a prompt that spans two super-chunks leaves its lane mid-replay after the first
+//     step; decode, verify, both append routes and a step whose rest cannot hold the 128-token
+//     tail throw std::logic_error, and the completing step then makes the lane decodable;
+//   - split tail: a prompt of 4,096 + 50 tokens keeps its decoder tail from two sub-chunks; it
+//     equals the same prompt in a Program of 2,000-column sub-chunks, which keeps it from one;
+//   - super-chunk sizing: a prompt of 16,384 + 50 tokens ends its first step 128 tokens early so
+//     that the completing step holds the whole tail;
+//   - retained continuation: a lane prefilled by replay and a lane prefilled by the full forward
+//     hold the same encoder state and global KV but different decoder rings; a replayed suffix of
+//     at least 128 tokens reads only the former, so both lanes then give bit-identical logits,
+//     decode tokens and (with the DSpark companion) speculative rounds. A third lane replays the
+//     history and suffix cold, in one prompt: equal as well, since prefill arithmetic does not
+//     depend on where sub-chunks and steps split a sequence (P5 found 4,096- and 512-column
+//     prefill bit-identical);
+//   - short continuation: a replayed suffix shorter than the tail is refused before any work, and
+//     the lane stays decodable.
+//
+// Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM. With
+// NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI (a HIP-enabled build) every Program splits its routed
+// experts with that R9700 helper under static residency, and the comparisons between Programs are
+// reported rather than required (require_across_programs); the comparisons within one Program stay
+// bitwise.
+
+#include "artifact/reader.h"
+#include "core/device.h"
+#include "targets/deepseek_v4_1_flash/impl/load/model.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <iostream>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace ds = ninfer::targets::deepseek_v4_1_flash;
+
+using Tokens = std::vector<std::int32_t>;
+using Logits = std::vector<float>;
+
+constexpr std::int32_t kContext   = 20480;
+constexpr std::int32_t kLanes     = 3;
+constexpr std::int32_t kLongSplit = ds::Program::kSuperChunkTokens + 300;
+constexpr std::int32_t kShifted   = ds::Program::kSuperChunkTokens + 50;
+
+void require(bool condition, const std::string& message) {
+    if (!condition) { throw std::runtime_error(message); }
+}
+
+// Deterministic in-vocabulary tokens after BOS; the content only needs to differ between prompts.
+Tokens prompt_tokens(std::int32_t count, std::uint32_t seed) {
+    Tokens tokens(static_cast<std::size_t>(count));
+    std::uint32_t state = seed;
+    tokens[0]           = 0;
+    for (std::size_t i = 1; i < tokens.size(); ++i) {
+        state     = state * 1664525U + 1013904223U;
+        tokens[i] = static_cast<std::int32_t>(1000U + (state >> 8) % 100000U);
+    }
+    return tokens;
+}
+
+ds::ProgramOptions program_options(const char* engram, const ds::LoadedModel& model,
+                                   ninfer::PrefillMode mode, std::int32_t prefill_chunk = 4096) {
+    ds::ProgramOptions options;
+    options.prefill_chunk     = prefill_chunk;
+    options.engram_tier       = engram;
+    options.lanes             = kLanes;
+    options.max_context       = kContext;
+    options.kv_capacity_pages = static_cast<std::int32_t>(kLanes * ds::pages_for(kContext));
+    options.max_verify_width  = 1;
+    options.prefill_mode      = mode;
+    options.dspark            = model.view().dspark.has_value();
+    if (const char* pci = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI");
+        pci != nullptr && *pci != '\0') {
+        options.expert_helper_pci = pci;
+    }
+    return options;
+}
+
+ds::Lane open(ds::Program& program) {
+    const std::optional<ds::Lane> lane = program.open_lane(kContext, ds::LaneSampling{});
+    if (!lane) { throw std::runtime_error("no lane or pages free"); }
+    return *lane;
+}
+
+// Runs prefill steps until the prompt completes; returns the sampled token and the last
+// position's logits.
+std::pair<ds::SampledToken, Logits> prefill(ds::Program& program, ds::Lane lane,
+                                            std::span<const std::int32_t> prompt) {
+    std::size_t done = 0;
+    ds::PrefillStep step;
+    do {
+        step = program.prefill_step(lane, prompt.subspan(done));
+        done += static_cast<std::size_t>(step.consumed);
+    } while (!step.complete);
+    Logits logits(static_cast<std::size_t>(ds::kVocab));
+    program.copy_logits(1, logits);
+    return {step.next, logits};
+}
+
+Logits decode_logits(ds::Program& program, ds::Lane lane, std::int32_t token,
+                     ds::SampledToken& next) {
+    const ds::Lane rows[]       = {lane};
+    const std::int32_t inputs[] = {token};
+    program.decode(rows, inputs, std::span(&next, 1));
+    Logits logits(static_cast<std::size_t>(ds::kVocab));
+    program.copy_logits(1, logits);
+    return logits;
+}
+
+bool bit_equal(const Logits& a, const Logits& b) {
+    return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+// KL(P || Q) in nats of two logits rows.
+double kl(const Logits& p, const Logits& q) {
+    const auto log_softmax = [](const Logits& z) {
+        const double peak = *std::max_element(z.begin(), z.end());
+        double sum        = 0.0;
+        for (const float v : z) { sum += std::exp(static_cast<double>(v) - peak); }
+        std::vector<double> out(z.size());
+        for (std::size_t i = 0; i < z.size(); ++i) {
+            out[i] = static_cast<double>(z[i]) - peak - std::log(sum);
+        }
+        return out;
+    };
+    const std::vector<double> lp = log_softmax(p);
+    const std::vector<double> lq = log_softmax(q);
+    double out                   = 0.0;
+    for (std::size_t i = 0; i < lp.size(); ++i) { out += std::exp(lp[i]) * (lp[i] - lq[i]); }
+    return out;
+}
+
+std::int64_t argmax(const Logits& z) { return std::max_element(z.begin(), z.end()) - z.begin(); }
+
+// Programs built one after the other size their expert slots from the device memory their own
+// workspace leaves (the replay buffers and the sub-chunk width change it), so a record near the
+// budget boundary can change side. Without a helper both sides run the same RTX 5090 kernels, so
+// the logits must match bit for bit; with one, a record that moves to the helper contributes its
+// BF16-rounded partial, so the comparison is reported instead.
+void require_across_programs(const Logits& actual, const Logits& expected,
+                             const std::string& what) {
+    const char* pci = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI");
+    if (pci == nullptr || *pci == '\0') {
+        require(bit_equal(actual, expected), what);
+        return;
+    }
+    std::cout << what << " (helper: reported, not required): KL " << kl(expected, actual)
+              << ", bit-identical " << (bit_equal(actual, expected) ? "yes" : "no") << '\n';
+}
+
+// The call must throw std::logic_error whose message contains `reason` (std::invalid_argument, also
+// a logic_error, would hide a refusal for an unrelated precondition).
+void require_refusal(const std::function<void()>& call, const std::string& reason,
+                     const std::string& what) {
+    bool refused = false;
+    try {
+        call();
+    } catch (const std::logic_error& error) {
+        refused = std::string(error.what()).find(reason) != std::string::npos;
+    }
+    require(refused, what + " was not refused for: " + reason);
+}
+
+constexpr const char* kMidReplay = "mid bounded-replay prompt";
+constexpr const char* kTail      = "128-token decoder tail";
+
+// Results of the full-forward Program that the replay Program is compared against.
+struct FullResults {
+    Logits window_prompt;
+    Logits long_prompt;
+};
+
+constexpr std::int32_t kSplitTailPrompt = 4096 + 50;
+
+FullResults full_program(const ds::LoadedModel& model, const char* engram,
+                         ninfer::DeviceContext& device) {
+    ds::Program program(model, program_options(engram, model, ninfer::PrefillMode::Full), device);
+    FullResults out;
+    for (const auto& [count, logits] :
+         {std::pair{128, &out.window_prompt}, std::pair{600, &out.long_prompt}}) {
+        const ds::Lane lane = open(program);
+        *logits             = prefill(program, lane, prompt_tokens(count, 10U + count)).second;
+        program.close_lane(lane);
+    }
+    return out;
+}
+
+// A replay Program of 2,000-column sub-chunks: the split-tail prompt's tail lies inside its last
+// sub-chunk (2,000 + 2,000 + 146 columns).
+Logits whole_tail_program(const ds::LoadedModel& model, const char* engram,
+                          ninfer::DeviceContext& device) {
+    ds::Program program(
+        model, program_options(engram, model, ninfer::PrefillMode::DecoderReplay, 2000), device);
+    const ds::Lane lane = open(program);
+    Logits logits       = prefill(program, lane, prompt_tokens(kSplitTailPrompt, 4146U)).second;
+    program.close_lane(lane);
+    return logits;
+}
+
+void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::DeviceContext& device,
+                    const FullResults& full, const Logits& whole_tail) {
+    ds::Program program(model, program_options(engram, model, ninfer::PrefillMode::DecoderReplay),
+                        device);
+
+    // The tail kept from two sub-chunks (4,096 + 50 columns: 78 + 50 tail rows) equals the tail
+    // kept from one, since prefill arithmetic does not depend on where sub-chunks split.
+    {
+        const ds::Lane lane = open(program);
+        const Logits split  = prefill(program, lane, prompt_tokens(kSplitTailPrompt, 4146U)).second;
+        program.close_lane(lane);
+        require_across_programs(split, whole_tail,
+                                "a decoder tail kept from two sub-chunks differs from one kept "
+                                "from one");
+    }
+
+    // A prompt of one window runs the full forward.
+    {
+        const ds::Lane lane = open(program);
+        const Logits logits = prefill(program, lane, prompt_tokens(128, 138U)).second;
+        program.close_lane(lane);
+        require_across_programs(logits, full.window_prompt,
+                                "a 128-token prompt differs from the full forward in replay mode");
+    }
+
+    // A long replayed prompt: deterministic across lanes, near the full forward.
+    {
+        const Tokens prompt = prompt_tokens(600, 610U);
+        const ds::Lane a    = open(program);
+        const ds::Lane b    = open(program);
+        const Logits first  = prefill(program, a, prompt).second;
+        const Logits second = prefill(program, b, prompt).second;
+        program.close_lane(a);
+        program.close_lane(b);
+        require(bit_equal(first, second), "a replayed prompt differs between lanes");
+        std::cout << "600-token prompt: KL(full || replay) " << kl(full.long_prompt, first)
+                  << " nats, top-1 "
+                  << (argmax(full.long_prompt) == argmax(first) ? "equal" : "differs") << '\n';
+    }
+
+    // Refusal of every reader of a lane mid-replay.
+    {
+        const Tokens prompt         = prompt_tokens(kLongSplit, 700U);
+        const ds::Lane lane         = open(program);
+        const ds::PrefillStep first = program.prefill_step(lane, prompt);
+        require(!first.complete && first.consumed == ds::Program::kSuperChunkTokens,
+                "the first step of a two-step replay prompt did not stop at the super-chunk");
+        const std::int32_t token    = prompt[static_cast<std::size_t>(first.consumed)];
+        const ds::Lane rows[]       = {lane};
+        const std::int32_t inputs[] = {token};
+        ds::SampledToken next;
+        require_refusal([&] { program.decode(rows, inputs, std::span(&next, 1)); }, kMidReplay,
+                        "decode");
+        require_refusal([&] { program.verify(rows, inputs, 1); }, kMidReplay, "verify");
+        require_refusal(
+            [&] { program.append(lane, inputs, {.route = ds::Program::AppendRoute::Decode}); },
+            kMidReplay, "a decode append");
+        require_refusal(
+            [&] { program.append(lane, inputs, {.route = ds::Program::AppendRoute::Prefill}); },
+            kMidReplay, "a prefill append");
+        require_refusal(
+            [&] {
+                static_cast<void>(program.prefill_step(
+                    lane,
+                    std::span(prompt).subspan(static_cast<std::size_t>(first.consumed), 100)));
+            },
+            kTail, "a step shorter than the tail");
+        const ds::PrefillStep last = program.prefill_step(
+            lane, std::span(prompt).subspan(static_cast<std::size_t>(first.consumed)));
+        require(last.complete && last.consumed == kLongSplit - first.consumed,
+                "the completing step did not finish the prompt");
+        program.decode(rows, std::span(&last.next.token, 1), std::span(&next, 1));
+        program.close_lane(lane);
+    }
+
+    // The completing step holds the whole tail.
+    {
+        const Tokens prompt         = prompt_tokens(kShifted, 800U);
+        const ds::Lane lane         = open(program);
+        const ds::PrefillStep first = program.prefill_step(lane, prompt);
+        require(!first.complete && first.consumed == kShifted - ds::kReplayTokens,
+                "a step left fewer than 128 tokens to the completing step");
+        const ds::PrefillStep last = program.prefill_step(
+            lane, std::span(prompt).subspan(static_cast<std::size_t>(first.consumed)));
+        require(last.complete && last.consumed == ds::kReplayTokens,
+                "the completing step did not hold exactly the tail");
+        program.close_lane(lane);
+    }
+
+    // Retained continuation: replayed, full-forward and cold histories, then a replayed suffix.
+    {
+        const Tokens history = prompt_tokens(600, 900U);
+        const Tokens suffix  = prompt_tokens(128, 901U);
+        Tokens whole         = history;
+        whole.insert(whole.end(), suffix.begin(), suffix.end());
+        const std::array<ds::Lane, 3> lanes{open(program), open(program), open(program)};
+        static_cast<void>(prefill(program, lanes[0], history));
+        program.append(lanes[1], history, {.route = ds::Program::AppendRoute::Prefill});
+        std::array<std::int32_t, 3> tokens{};
+        std::array<Logits, 3> logits;
+        for (std::size_t i = 0; i < 2; ++i) {
+            auto [next, values] = prefill(program, lanes[i], suffix);
+            tokens.at(i)        = next.token;
+            logits.at(i)        = std::move(values);
+        }
+        {
+            auto [next, values] = prefill(program, lanes[2], whole);
+            tokens[2]           = next.token;
+            logits[2]           = std::move(values);
+        }
+        const auto all_equal = [&](const std::string& what) {
+            require(tokens[0] == tokens[1] && tokens[0] == tokens[2] &&
+                        bit_equal(logits[0], logits[1]) && bit_equal(logits[0], logits[2]),
+                    what);
+        };
+        all_equal("a replayed suffix differs between replayed, full and cold histories");
+        for (std::int32_t step = 0; step < 4; ++step) {
+            for (std::size_t i = 0; i < 3; ++i) {
+                ds::SampledToken next;
+                logits.at(i) = decode_logits(program, lanes.at(i), tokens.at(i), next);
+                tokens.at(i) = next.token;
+            }
+            all_equal(
+                "decode after a replayed suffix depends on decoder state older than its tail");
+        }
+        if (program.dspark()) {
+            const std::int32_t extents[] = {3, 3, 3};
+            const float temperatures[]   = {0.0F, 0.0F, 0.0F};
+            const ds::SpeculativeRound out =
+                program.speculate(lanes, tokens, extents, temperatures);
+            const auto width = static_cast<std::size_t>(out.width);
+            for (std::size_t i = 1; i < 3; ++i) {
+                require(out.counts[i] == out.counts[0] &&
+                            std::equal(out.tokens.begin(),
+                                       out.tokens.begin() + static_cast<std::ptrdiff_t>(width),
+                                       out.tokens.begin() + static_cast<std::ptrdiff_t>(i * width)),
+                        "DSpark rounds after a replayed suffix differ between the histories");
+            }
+            const std::int32_t published[] = {out.counts[0], out.counts[1], out.counts[2]};
+            program.resolve_speculation(published);
+        }
+        for (const ds::Lane lane : lanes) { program.close_lane(lane); }
+    }
+
+    // Short continuation: refused before any work; the lane stays decodable.
+    {
+        const ds::Lane lane       = open(program);
+        const ds::SampledToken at = prefill(program, lane, prompt_tokens(600, 950U)).first;
+        const std::int64_t held   = program.position(lane);
+        require_refusal(
+            [&] { static_cast<void>(program.prefill_step(lane, prompt_tokens(50, 951U))); }, kTail,
+            "a 50-token replayed suffix");
+        require(program.position(lane) == held, "a refused suffix changed the lane");
+        ds::SampledToken next;
+        static_cast<void>(decode_logits(program, lane, at.token, next));
+        program.close_lane(lane);
+    }
+}
+
+} // namespace
+
+int main() {
+    const char* artifact = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
+    const char* engram   = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM");
+    if (artifact == nullptr || engram == nullptr) {
+        std::cout << "skip: NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and "
+                     "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM are required\n";
+        return 77;
+    }
+    try {
+        ninfer::DeviceContext device(0);
+        const ninfer::artifact::Reader reader(artifact);
+        const ds::LoadedModel model(reader, device);
+        const FullResults full  = full_program(model, engram, device);
+        const Logits whole_tail = whole_tail_program(model, engram, device);
+        replay_program(model, engram, device, full, whole_tail);
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+    std::cout << "PASS\n";
+    return 0;
+}

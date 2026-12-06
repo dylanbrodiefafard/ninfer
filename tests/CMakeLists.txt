@@ -174,6 +174,19 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_engine_real_test
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_deepseek_v4_1_flash_engine_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# The same Engine cases with --prefill-mode replay (decoder bounded replay) in a separate start.
+add_test(NAME ninfer_deepseek_v4_1_flash_engine_replay_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --prefill-mode replay)
+set_tests_properties(ninfer_deepseek_v4_1_flash_engine_replay_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# Bounded-replay prefill at the Program level: equality with the full forward where the mode
+# promises it, refusal of every reader of a lane mid-replay, and continuation semantics.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_prefill_replay_real_test
+  SOURCES targets/deepseek_v4_1_flash/test_prefill_replay_real.cpp
+  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact)
+set_tests_properties(ninfer_deepseek_v4_1_flash_prefill_replay_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)
