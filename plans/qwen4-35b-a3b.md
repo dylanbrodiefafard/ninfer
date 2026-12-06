@@ -19,7 +19,7 @@ measurements of this target; a stage gate replaces each one with a measurement.
 | S4 family Program extraction | done; Flash-Next bitwise identical | §9.4 |
 | S5 artifact, converter, binder, n-gram table | done | §9.5 |
 | S6 text path and retrieval | done on the GPTQ artifact: parity, KL and the 262K retrieval gate pass with NVFP4 and BF16 KV, and passkey retrieval is 100% through 1M. Repeated on the portable RTN conversion (§1.4 a–c): KL in range, the needle retrieved in every run, the hard suites at the Flash-Next and 27B levels | §9.6, §9.16 |
-| S7 causal DFlash2 companion | done: acceptance fixed by the feature tap; adaptive width by the shared online picker | §9.7, §9.7d, §9.7e |
+| S7 causal DFlash2 companion | done: acceptance fixed by the feature tap; adaptive width by the shared online picker, with the round-time model and hazard-unit fix | §9.7, §9.7d, §9.7e, §9.17 |
 | S7a DFlash2 against MTP | not started | |
 | S7b kernel tuning | decode round re-profiled after S8 and ranked by serial-path time; `moe_experts` decode route for T <= 4 landed (C1 round −8%) | §9.7b, §9.9, §9.10 |
 | S7c drafter correctness oracle | superseded by the engine tap A/B: the drafter was trained on layer L+1's gated read (AL 3.36 → 4.39 in distribution); the engine uses that tap | §9.7c, §9.7d |
@@ -1764,7 +1764,8 @@ server pays it once per batch size.
 
 **Findings.**
 1. The picker's first measurement of each arm costs one-shot requests up to 14%; timing the arms
-   from startup graph replays would remove it, which is picker work, not placement.
+   from startup graph replays would remove it, which is picker work, not placement. Superseded
+   by §9.17: a cold engine runs two bracket rounds and models the rest.
 2. Resolved: a Qwen4 Program reports the graph memory it measures (resident and helper paths) as
    `MemorySummary::cuda_graph_observed_bytes`; serve prints `graphs=376.00 MiB` at C8.
 3. The prior's out-of-sample check reuses the S7 prompts; Section 7 states the limit.
@@ -1772,7 +1773,8 @@ server pays it once per batch size.
    19): its free-picker run required every transaction kind, which held under the deterministic
    K table but not under the timing-driven online picker of `27031ab6d`. The coverage
    requirement now applies only to fixed and forced arms; the free run keeps its state checks.
-5. The adaptive picker could lock a request at K0 (fixed below).
+5. The adaptive picker could lock a request at K0 (fixed below; the table-move lock that remained
+   is fixed in §9.17).
 6. At C12 adaptive is 2.4% behind fixed K1, repeatably (1,799–1,805 against 1,843–1,844 tok/s,
    1,024 outputs per row). The speculation log attributes it to the non-K1 rounds: about 50 of
    654, with K5–K7 at 4–7 rounds each, which cost about twice a K1 round. With the engine-global
@@ -1782,7 +1784,9 @@ server pays it once per batch size.
 7. A slow round of about +2.6 ms appears among the first few decode rounds after a prefill in
    Engine runs only (Program-level runs show at most +0.9 ms). The device timer spans graph A,
    the host n-gram gather and graph B. When it lands on an arm's single measurement sample, the
-   arm looks slow until its evidence expires (about 710 rounds). Cause not established.
+   arm looks slow until its evidence expires (about 710 rounds). Cause not established; on the
+   current build it is at most 0.94 ms, and a provisional cell keeps the smaller of its first two
+   samples (§9.17).
 
 **C1–C12 at 600K** (lanes-bench, docs prompts 0–11, p-less 1.5, seed 7, 512 outputs per row,
 one run, before the K0-lock fix; decode tok/s and accepted tokens per round). Superseded by the
@@ -2220,6 +2224,66 @@ artifact (skipped; `plans/flash-next-qwen4-branch-handoff.md`). Real-artifact pa
 Qwen4-35B-A3B, 26 Qwen3.8-27B (including its cache interleavings, disk tiers, context
 checkpoints and DFlash2 system-prompt cache at C8), plus the slow, kernel, sanitizer and
 racecheck sets.
+
+### 9.17 Adaptive picker: round-time model and hazard units (2026-12-06)
+
+**Cause** (12 paired seeds, 8–19, of the §9.8 sweep cells; adaptive against the paired fixed arm
+on identical settings): the sweep's per-cell gaps (−1 to −11%) were mostly noise and winner's
+curse. The real loss was 1–2% and had two parts. (a) Measurement: one forced round per arm at
+every batch size, drain batch sizes included, cost 0.8–1.4% of tokens. (b) A K0 lock: the first
+exploration round moved the pooled hazard (prior four trials), which rescaled every request's
+content factor at once; 5 of 24 prose C8/C12 runs sat at K0 for 27–142 rounds. Round-time
+estimates were within about 1%, exploration cost 0–0.2%, and per-request widths are not a cause:
+the gap is to a batch-wide fixed arm, which the batch-wide policy contains (§9.13–§9.14 stand).
+
+**Change** (`src/runtime/generation/adaptive_draft.h`, every Program: Qwen3.8-27B, Flash-Next,
+Qwen4-35B-A3B). Round time: an arm without a fresh cell is predicted from an unweighted line in
+verify tokens through the batch size's fresh chain cells, or the nearest batch size's line at
+equal total verify tokens anchored on one own cell; selection divides by the prediction times
+(1 − 2σ), σ the tracked relative error; a cold engine runs only the smallest and largest chain
+arms; a first sample's cell is provisional and keeps the smaller of its first two samples.
+Hazards: a request's evidence is held in absolute units (failures over exposure, the sum of the
+arm's hazard ratio), so a table move changes a prediction only through its prior, and the pooled
+prior counts 16 trials. The speculation log's timing record gains `explored` and `time_source`.
+
+**Validation** (adaptive only; the fixed arms are unaffected and the earlier runs remain the
+baseline). lanes-bench, p-less 1.5, 4,096-token prompts, 1,024 outputs per row, 600K NVFP4 pool,
+12 seeds; `out/qwen4/picker/analysis/validate.py`:
+
+| Cell | Measure/try loss, before → after | K0-lock runs | Whole-run vs before (paired) |
+|---|---|---|---|
+| prose C1 | 0.66 → −0.04% | 0 → 0 | −0.6 ± 1.9% |
+| prose C2 | 0.22 → 0.11% | 0 → 0 | +3.9 ± 2.0% |
+| prose C4 | 0.78 → 0.35% | 0 → 0 | −1.5 ± 1.6% |
+| prose C8 | 1.08 → 0.29% | 3 → 0 | +1.4 ± 1.3% |
+| prose C12 | 1.32 → 0.42% | 2 → 0 | +1.5 ± 0.5% |
+| code C1 | 0.15 → 0.30% | 0 → 0 | +5.2 ± 2.3% |
+| code C2 | 0.83 → 0.87% | 0 → 0 | +1.7 ± 1.9% |
+| code C4 | 1.38 → 0.58% | 0 → 0 | −1.2 ± 2.2% (same session: +0.6 ± 1.9%) |
+| code C8 | 1.28 → 0.33% | 0 → 0 | −4.6 ± 2.3% (full batch −0.9 ± 1.2%) |
+| code C12 | 1.23 → 0.66% | 0 → 0 | −1.9 ± 2.6% |
+
+Prose C12 against paired fixed K1 moved from −4.0 ± 0.3% to −2.5 ± 0.4% of device time (the gate
+was one point); the remainder is drain dispersion (1.1 points), which a fixed-output benchmark
+charges and serving does not. The before runs come from an earlier session, so the cross-session
+comparisons carry 1–2% drift; code C4 failed its no-regression gate across sessions (full batch
+−4.2 ± 1.3%), and a same-session rerun of both pickers and fixed K4–K7 (seeds 8–19) found no
+difference (full batch −0.3 ± 2.9%, whole run +0.6 ± 1.9%; both pickers within noise of fixed K6).
+The design's 0.4% cap on measure/try loss holds on prose and code C1/C8 but not on code C2, C4 and
+C12 (0.58–0.87%), where K4–K7 rates are nearly flat and many arms sit inside the error band. A
+measured cell whose weight decays below 1.5 (about 150 rounds after its last run) is provisional
+again, so such arms are retried more often than every 710 rounds; keeping a cell measured until it
+expires is the candidate refinement, unmeasured.
+
+Qwen3.8-27B (DFlash2 K7 adaptive, optimized proposal head, `ninfer_bench -pg 512,512`, NVFP4 KV;
+the before build alternated with the after build, six pairs): C1 −0.34 ± 0.40%, C4 +0.05 ± 0.37%,
+C9 +0.1% (one pair). One pair varies by about 2% between sessions, so a single pair cannot
+resolve the design's 1% gate. At C4 the picker moved from mostly K3 to K4/K5 at equal throughput.
+
+Checks: picker unit tests (including a table move with ten of twelve first-hop rejections, a
+round-time table that is not smooth in k, transfer, provisional cells and expiry), the fast unit
+suite (174/174), clang-tidy on the change (0 diagnostics over 335 units), the Qwen4-35B-A3B real
+suites (14/14) and the Qwen3.8-27B DFlash real suites (7/7). Flash-Next was not run here.
 
 ## 10. Risks
 

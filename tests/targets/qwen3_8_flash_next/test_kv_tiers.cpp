@@ -51,7 +51,7 @@ void fill(fn::State& state, std::int32_t lane, ninfer::PinnedHostBuffer& image, 
         }
         pattern(state.dflash_pending_features());
         auto& calibration = state.dflash_lane(lane);
-        // Each of the seven content-factor hops carries its own sums and the pending count spans
+        // Each of the seven adaptive-evidence hops carries its own sums and the pending count spans
         // the full eight-column range, so a truncated or shifted metadata field cannot round-trip.
         calibration.pending           = static_cast<std::int32_t>(seed % (fn::kDflashWidth + 1));
         calibration.draft_temperature = 0.6F;
@@ -60,7 +60,7 @@ void fill(fn::State& state, std::int32_t lane, ninfer::PinnedHostBuffer& image, 
         for (std::size_t hop = 0; hop < static_cast<std::size_t>(fn::kDflashMaxK); ++hop) {
             const auto value                          = static_cast<float>(seed + hop);
             calibration.adaptive.hazard_failures[hop] = value / 8.0F;
-            calibration.adaptive.hazard_expected[hop] = value / 4.0F + 0.5F;
+            calibration.adaptive.hazard_exposure[hop] = value / 4.0F + 0.5F;
         }
     }
     state.pack_continuation(lane, image.data(), stream);

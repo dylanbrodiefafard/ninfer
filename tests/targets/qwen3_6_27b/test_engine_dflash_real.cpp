@@ -2223,7 +2223,7 @@ int main() {
         ninfer::Engine engine(
             adaptive_engine_options(artifact, ninfer::SpeculativeBackend::DFlash, 5, 3));
         if (const int result = check_dflash_load(engine); result != 0) { return result; }
-        // Adaptive selection probes the first unmeasured captured width, k=3. A seven-token
+        // A cold engine runs the smallest captured drafting width, k=3, first. A seven-token
         // request is the short-budget control; the longer request below exercises the retained
         // fastest width after calibration.
         const ninfer::GenerationResult compact =
@@ -2236,7 +2236,7 @@ int main() {
         }
         if (compact.speculative.rounds_per_draft.size() < 4 ||
             compact.speculative.rounds_per_draft[3] == 0) {
-            std::cerr << label << " compact run did not record the initial k=3 probe\n";
+            std::cerr << label << " compact run did not record the initial k=3 round\n";
             dump_speculative("  spec", compact.speculative);
             return 1;
         }

@@ -529,7 +529,7 @@ public:
     const std::vector<DFlashRoundShape> dflash_shapes;
     // Adaptive DFlash arm ids runnable at each batch size (index B-1).
     const std::array<std::vector<std::uint32_t>, kMaximumConcurrency> dflash_arms_by_batch;
-    std::array<runtime::AdaptiveRoundTimeState, kMaximumConcurrency> adaptive_t_by_batch{};
+    runtime::AdaptiveRoundTimeModel adaptive_round_times{};
     std::array<runtime::AdaptiveBatchKState, kMaximumConcurrency> adaptive_batch_k_by_c{};
     const SpeculativeBackend speculative_backend;
     const std::vector<std::uint32_t> context_marks;

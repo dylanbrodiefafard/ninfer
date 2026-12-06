@@ -73,20 +73,22 @@ std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const st
             room[row], 0, static_cast<std::int64_t>(speculative_options_.draft_tokens)));
         cap_k                = std::max(cap_k, caps[row]);
     }
-    const auto length      = static_cast<std::uint32_t>(pending_length_);
-    const auto batch_index = batch - 1;
-    auto& round_time       = adaptive_time_[batch_index];
+    const auto length = static_cast<std::uint32_t>(pending_length_);
     const auto row_states =
         std::span<const runtime::AdaptiveDraftState* const>(states).first(batch);
-    const auto row_caps = std::span<const std::uint32_t>(caps).first(batch);
-    const auto incumbent =
-        runtime::adaptive_batch_next(adaptive_batch_[batch_index], row_states, row_caps, arms,
-                                     &round_time, length, &adaptive_hops_, kAdaptiveSwitchSeconds);
-    const auto explored = runtime::adaptive_explore_k(
-        adaptive_hops_, arms, round_time, cap_k,
+    const auto row_caps  = std::span<const std::uint32_t>(caps).first(batch);
+    const auto incumbent = runtime::adaptive_batch_next(adaptive_batch_[batch - 1], row_states,
+                                                        row_caps, arms, &adaptive_time_, length,
+                                                        &adaptive_hops_, kAdaptiveSwitchSeconds);
+    const auto explored  = runtime::adaptive_explore_k(
+        adaptive_hops_, arms, adaptive_time_, cap_k,
         std::span<const runtime::AdaptiveDraftLaw>(laws).first(batch), row_caps, length);
+    const auto arm    = explored.value_or(incumbent);
     pending_explored_ = explored.has_value();
-    return static_cast<std::int32_t>(explored.value_or(incumbent));
+    pending_time_source_ =
+        runtime::adaptive_round_time(adaptive_time_, static_cast<std::uint32_t>(batch), arm, length)
+            .source;
+    return static_cast<std::int32_t>(arm);
 }
 
 SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
@@ -136,11 +138,12 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
             pending_length = std::max(pending_length, state_.committed(lanes[row]));
         }
     }
-    pending_length_   = pending_length;
-    pending_explored_ = false;
+    pending_length_      = pending_length;
+    pending_explored_    = false;
+    pending_time_source_ = runtime::AdaptiveTimeSource::Unknown;
     if (adaptive_width() && !forced_adaptive_arm_) {
         // The picker (runtime/generation/adaptive_draft.h) maximizes the batch's expected
-        // published tokens per second of measured round time over arms [0, ceiling].
+        // published tokens per second of estimated round time over arms [0, ceiling].
         k = choose_arm(lanes, std::span<const std::int64_t>(draft_room).first(lanes.size()));
     } else if (!any_room) {
         // Fixed and forced arms retain their proposal width until every row is root-only;
@@ -213,8 +216,9 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
         if (adaptive_width()) {
             // Device time of the round's graphs, which is within 1% of its wall time at C1.
             runtime::adaptive_observe_round_time(
-                adaptive_time_[counts.size() - 1], static_cast<std::uint32_t>(pending_k_),
-                last_round_.replay_ms / 1000.0F, static_cast<std::uint32_t>(pending_length_));
+                adaptive_time_, static_cast<std::uint32_t>(counts.size()),
+                static_cast<std::uint32_t>(pending_k_), last_round_.replay_ms / 1000.0F,
+                static_cast<std::uint32_t>(pending_length_));
         }
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         if (movement_) { movement_->note_round(last_round_.sides); }
@@ -335,6 +339,8 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
                           .helper        = sides.helper,
                           .split         = sides.shape.split,
                           .valid         = sides.valid,
+                          .explored      = pending_explored_,
+                          .time_source   = pending_time_source_,
                           .replay_ms     = sides.replay_us * 1e-3,
                           .tail_misses   = sides.tail.misses[0] + sides.tail.misses[1],
                           .link_5090_mb  = sides.link_5090_bytes * 1e-6,

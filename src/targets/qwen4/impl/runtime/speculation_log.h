@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/generation/adaptive_draft.h"
 #include "targets/qwen4/impl/config.h"
 
 #include <array>
@@ -55,10 +56,14 @@ struct LoggedRoundTiming {
     bool helper             = false;
     bool split              = false;
     // False when the round's device stamps were not in stream order: its per-card times are 0.
-    bool valid                = true;
-    double replay_ms          = 0.0;
-    std::uint64_t tail_misses = 0;
-    double link_5090_mb       = 0.0;
+    bool valid = true;
+    // Adaptive rounds: whether the arm was an exploration override, and the source of its
+    // round-time estimate when the picker chose it (Unknown for fixed and forced arms).
+    bool explored                           = false;
+    runtime::AdaptiveTimeSource time_source = runtime::AdaptiveTimeSource::Unknown;
+    double replay_ms                        = 0.0;
+    std::uint64_t tail_misses               = 0;
+    double link_5090_mb                     = 0.0;
     double wait_5090_ms = 0.0, busy_r9700_ms = 0.0, wait_r9700_ms = 0.0, lead_r9700_ms = 0.0;
     std::uint64_t helper_routes = 0;
     double link_r9700_mb        = 0.0;

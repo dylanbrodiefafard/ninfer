@@ -32,6 +32,20 @@ void flush(std::FILE* file) {
     }
 }
 
+[[nodiscard]] const char* time_source_name(runtime::AdaptiveTimeSource source) noexcept {
+    switch (source) {
+    case runtime::AdaptiveTimeSource::Modelled:
+        return "modelled";
+    case runtime::AdaptiveTimeSource::Provisional:
+        return "provisional";
+    case runtime::AdaptiveTimeSource::Measured:
+        return "measured";
+    case runtime::AdaptiveTimeSource::Unknown:
+        break;
+    }
+    return "unknown";
+}
+
 json encode(const SpeculationLogRecord& record) {
     return std::visit(
         [](const auto& row) -> json {
@@ -58,6 +72,8 @@ json encode(const SpeculationLogRecord& record) {
                                {"helper", row.helper},
                                {"split", row.split},
                                {"valid", row.valid},
+                               {"explored", row.explored},
+                               {"time_source", time_source_name(row.time_source)},
                                {"replay_ms", row.replay_ms},
                                {"tail_misses", row.tail_misses},
                                {"link_5090_mb", row.link_5090_mb}};

@@ -77,7 +77,9 @@ Total decode tokens per second; the best fixed arm in each row is bold:
   the maximum over seven single-seed fixed arms and is biased upward (code K4 reads 2,039, 1,746
   and 2,248 at C7-C9), so the true gap is smaller, but its consistent sign is a real cost of the
   online picker: its first timing round of each arm at each batch size, exploration of expensive
-  arms, and estimation error. A fix is being designed.
+  arms, and estimation error. Twelve paired seeds put the real cost at 1-2% (timing rounds and a
+  K0 lock); the round-time model and hazard-unit fix removes most of it
+  ([plan §9.17](../plans/qwen4-35b-a3b.md#917-adaptive-picker-round-time-model-and-hazard-units-2026-12-06)).
 - C1 compares different texts: seeded p-less output differs between arms, and one prompt's fixed
   K4 ranged from 329 to 617 tokens per second across five seeds, so C1 gaps are not resolved by one
   run.
@@ -1865,9 +1867,11 @@ request's C=1 arithmetic, so C=1–4 kernels and outputs are unchanged:
   since 2026-10-01 (at this measurement: 32). BF16 attention input and residual aggregate at
   every W (one K-ordered MMA chain per column). DFlash drafter projections run one pass at C=5/6;
   the conv projection groups W=2..8 in passes of at most 32 columns.
-- Adaptive draft measures every captured k once per batch size. Extrapolating an unmeasured
-  arm's T from shorter arms is not a bound: before A8 covered W2/W3, a C=6 k=1 round (36 ms)
-  cost more than k=4 (24 ms), k=3..5 were never probed, and C=6 locked k=1 (266 tok/s).
+- Adaptive draft measured every captured k once per batch size at this measurement.
+  Extrapolating an unmeasured arm's T from shorter arms is not a bound: before A8 covered W2/W3,
+  a C=6 k=1 round (36 ms) cost more than k=4 (24 ms), k=3..5 were never probed, and C=6 locked
+  k=1 (266 tok/s). The current picker predicts unmeasured arms with a tracked error band wide
+  enough to measure such arms ([model §8.1](maintainer/qwen3.6-27b-model.md#81-adaptive-draft-length)).
 
 Every aggregate is bit-identical to its per-request panels in the Op tests (B=2..6, W=2..6), and
 `ninfer_qwen3_8_27b_dflash_real_test` matches six overlapping greedy requests to their C=1

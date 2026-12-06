@@ -5177,8 +5177,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
     std::uint32_t batch_k         = runtime::adaptive_batch_k(
         std::span<const std::uint32_t>(row_ks.data(), lanes.size()), captured_ks);
     if (adaptive_draft) {
-        runtime::AdaptiveRoundTimeState& t_state = adaptive_t_by_batch[batch_idx];
-        runtime::AdaptiveBatchKState& batch_st   = adaptive_batch_k_by_c[batch_idx];
+        runtime::AdaptiveBatchKState& batch_st = adaptive_batch_k_by_c[batch_idx];
         const auto states =
             std::span<const runtime::AdaptiveDraftState* const>(row_states.data(), lanes.size());
         const auto caps = std::span<const std::uint32_t>(row_ks.data(), lanes.size());
@@ -5188,7 +5187,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 runtime::AdaptiveDraftConfig cfg;
                 cfg.hop_rates      = hop_rates();
                 cfg.captured_ks    = captured_ks;
-                cfg.round_time     = &t_state;
+                cfg.round_time     = &adaptive_round_times;
                 cfg.length_tokens  = maximum_frontier;
                 cfg.switch_seconds = kAdaptiveSwitchSeconds;
                 runtime::adaptive_seed_live_k(cfg, ad, row_ks[0]);
@@ -5197,9 +5196,9 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             batch_k   = runtime::adaptive_batch_k(
                 std::span<const std::uint32_t>(row_ks.data(), lanes.size()), captured_ks);
         } else if (batch_st.live_k == runtime::kAdaptiveNoArm) {
-            batch_k =
-                runtime::adaptive_batch_next(batch_st, states, caps, captured_ks, &t_state,
-                                             maximum_frontier, hop_rates(), kAdaptiveSwitchSeconds);
+            batch_k = runtime::adaptive_batch_next(batch_st, states, caps, captured_ks,
+                                                   &adaptive_round_times, maximum_frontier,
+                                                   hop_rates(), kAdaptiveSwitchSeconds);
         } else {
             batch_k = std::min(batch_st.live_k, batch_k);
         }
@@ -5280,7 +5279,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         token_masks->rethrow_error();
         // Fallback (extent 0) is not a k-draft round; do not fit T(batch_k) from it.
         if (adaptive_draft && realized_extent > 0) {
-            runtime::adaptive_observe_round_time(adaptive_t_by_batch[batch_idx], batch_k,
+            runtime::adaptive_observe_round_time(adaptive_round_times, batch_idx + 1U, batch_k,
                                                  static_cast<float>(seconds), maximum_frontier);
         }
         std::array<std::uint32_t, kMaximumConcurrency> next_caps{};
@@ -5343,7 +5342,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                             runtime::AdaptiveDraftConfig cfg;
                             cfg.hop_rates      = hop_rates();
                             cfg.captured_ks    = captured_ks;
-                            cfg.round_time     = &adaptive_t_by_batch[batch_idx];
+                            cfg.round_time     = &adaptive_round_times;
                             cfg.length_tokens  = base_E + static_cast<std::uint32_t>(count_i);
                             cfg.switch_seconds = kAdaptiveSwitchSeconds;
                             (void)runtime::adaptive_draft_next(
@@ -5385,7 +5384,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 std::span<const runtime::AdaptiveDraftState* const>(row_states.data(),
                                                                     lanes.size()),
                 std::span<const std::uint32_t>(next_caps.data(), lanes.size()), captured_ks,
-                &adaptive_t_by_batch[batch_idx], next_length, hop_rates(), kAdaptiveSwitchSeconds);
+                &adaptive_round_times, next_length, hop_rates(), kAdaptiveSwitchSeconds);
             runtime::adaptive_assign_live_k(
                 std::span<runtime::AdaptiveDraftState*>(mut_states.data(), lanes.size()),
                 adaptive_batch_k_by_c[batch_idx]);
@@ -5472,8 +5471,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
     std::uint32_t batch_arm = runtime::adaptive_batch_k(
         std::span<const std::uint32_t>(row_ks.data(), lanes.size()), arms);
     if (adaptive_draft) {
-        runtime::AdaptiveRoundTimeState& t_state = adaptive_t_by_batch[batch_idx];
-        runtime::AdaptiveBatchKState& batch_st   = adaptive_batch_k_by_c[batch_idx];
+        runtime::AdaptiveBatchKState& batch_st = adaptive_batch_k_by_c[batch_idx];
         const auto states = std::span<const runtime::AdaptiveDraftState* const>(
             dflash_row_states.data(), lanes.size());
         const auto caps = std::span<const std::uint32_t>(row_ks.data(), lanes.size());
@@ -5483,7 +5481,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                 runtime::AdaptiveDraftConfig cfg;
                 cfg.hop_rates      = hop_rates();
                 cfg.captured_ks    = arms;
-                cfg.round_time     = &t_state;
+                cfg.round_time     = &adaptive_round_times;
                 cfg.length_tokens  = maximum_frontier;
                 cfg.switch_seconds = kAdaptiveSwitchSeconds;
                 runtime::adaptive_seed_live_k(cfg, ad, row_ks[0]);
@@ -5491,7 +5489,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             batch_arm = runtime::adaptive_clamp_arm(arms, ad.live_k, row_ks[0]);
         } else if (batch_st.live_k == runtime::kAdaptiveNoArm) {
             batch_arm =
-                runtime::adaptive_batch_next(batch_st, states, caps, arms, &t_state,
+                runtime::adaptive_batch_next(batch_st, states, caps, arms, &adaptive_round_times,
                                              maximum_frontier, hop_rates(), kAdaptiveSwitchSeconds);
         } else {
             batch_arm = runtime::adaptive_clamp_arm(arms, batch_st.live_k, cap_k);
@@ -5502,7 +5500,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             row_laws[row] = dflash_row_states[row]->law;
         }
         explore_k = runtime::adaptive_explore_k(
-            adaptive_hop_rates, arms, t_state, cap_k,
+            adaptive_hop_rates, arms, adaptive_round_times, cap_k,
             std::span<const runtime::AdaptiveDraftLaw>(row_laws.data(), lanes.size()), caps,
             maximum_frontier);
         if (explore_k) { batch_arm = *explore_k; }
@@ -5611,7 +5609,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         // Fallback (extent 0) is not a k-draft round, and a mixed round's time includes its
         // owner's chunk; neither fits T(batch_k).
         if (adaptive_draft && realized_extent > 0 && owner == nullptr) {
-            runtime::adaptive_observe_round_time(adaptive_t_by_batch[batch_idx], batch_arm,
+            runtime::adaptive_observe_round_time(adaptive_round_times, batch_idx + 1U, batch_arm,
                                                  static_cast<float>(seconds), maximum_frontier);
         }
         if (ninfer::targets::qwen3_6::detail::dflash_candidate_stats_enabled() &&
@@ -5711,13 +5709,13 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                 next_caps[row]                    = budget_extent;
                 next_length = std::max(next_length, base_E + static_cast<std::uint32_t>(count_i));
                 // A row that drafted nothing is recorded as well: its round ages the request's
-                // content factors (adaptive_draft.h).
+                // hazard evidence (adaptive_draft.h).
                 if (lanes.size() == 1) {
                     if (budget_extent > 0) {
                         runtime::AdaptiveDraftConfig cfg;
                         cfg.hop_rates      = hop_rates();
                         cfg.captured_ks    = arms;
-                        cfg.round_time     = &adaptive_t_by_batch[batch_idx];
+                        cfg.round_time     = &adaptive_round_times;
                         cfg.length_tokens  = base_E + static_cast<std::uint32_t>(count_i);
                         cfg.switch_seconds = kAdaptiveSwitchSeconds;
                         (void)runtime::adaptive_draft_next(
@@ -5759,7 +5757,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                 std::span<const runtime::AdaptiveDraftState* const>(dflash_row_states.data(),
                                                                     lanes.size()),
                 std::span<const std::uint32_t>(next_caps.data(), lanes.size()), arms,
-                &adaptive_t_by_batch[batch_idx], next_length, hop_rates(), kAdaptiveSwitchSeconds);
+                &adaptive_round_times, next_length, hop_rates(), kAdaptiveSwitchSeconds);
             runtime::adaptive_assign_live_k(
                 std::span<runtime::AdaptiveDraftState*>(mut_states.data(), lanes.size()),
                 adaptive_batch_k_by_c[batch_idx]);

@@ -512,9 +512,9 @@ the **next** round. “Lock” means: do not mix k as a bandit; take the current
 | State | Lifetime | Role |
 |---|---|---|
 | CUDA graphs for DFlash arms (chains `{3..N}`, a k=2 chain from batch 9, and the tree arm) or MTP `{3,4,5}` | once per Engine launch | the captured round shapes; DFlash below a configured maximum of 5 stays fixed (chain `N` plus the tree arm) |
-| `T(k,C,L)` | Engine lifetime, one table per concurrency C | seconds for a k-round at this batch size and length |
+| `T(k,C,L)` | Engine lifetime: one table per concurrency C, a line in verify tokens through each table's fresh cells, and the model's tracked error | seconds for a k-round at this batch size and length |
 | DFlash hop hazards `H[law][k][i]` | Engine lifetime | block-length acceptance, learned from exploration rounds |
-| content factors `c_i` (DFlash) / hop chances `r_i` (MTP) | one request | how far down the draft this prompt still matches |
+| hazard evidence `θ_i` (DFlash) / hop chances `r_i` (MTP) | one request | how far down the draft this prompt still matches |
 | `live_k` | chosen after each round, used next round | which graph to run |
 
 A decode is many rounds. Round *n* runs the `live_k` picked after round *n−1*. Near the end of
@@ -527,9 +527,10 @@ sequence length L, so
 
 `T(arm,C,L) = a_{C,arm} + c_C L`
 
-by exponentially forgetting least squares (each observation of an arm discounts that arm's
-statistics by `1 - 1/512`): shared slope in L, per-arm intercept, one table per C, so round time
-tracks drift in load and context. That table is **shared across requests** on this server.
+by exponentially forgetting least squares (every round at a batch size discounts every arm's
+statistics in its table by `1 - 1/512`): shared slope in L, per-arm intercept, one table per C,
+so round time tracks drift in load and context. The tables are **shared across requests** on
+this server.
 
 **Arms.** A DFlash arm is a round shape: draft window k verified as a chain (`W=k+1`), or the
 packed best-first draft tree of the full window (`W=tree_verify_width`). The tree arm is captured
@@ -537,14 +538,28 @@ for every batch size whose packed verify extent fits the aggregated-verify limit
 (`kVerifyAggregateMaxTokens`, the single M48 A8 tile: B<=4 at W=12); beyond it every projection
 would split into per-request weight passes. Which arm wins at a batch size is learned from
 measured round time and acceptance; on the RTX 5090 the tree wins in one-request rounds and is a
-wash in larger batches. After a few rounds, competitive captured widths have
-measured times. Every round at a batch size discounts every arm's statistics in that batch
-size's table, so an arm's weight says how recent its evidence is. Each captured k within the cap
-without fresh evidence (never measured, or weight below one quarter, about 710 rounds after its
-last observation there) gets one measurement round, smallest first, before the argmax applies;
-that round replaces the expired time instead of averaging with it, and it does not make the
-measured arm the incumbent. An unmeasured `T(k)` is never extrapolated from other arms. Fallback
-rounds with draft extent 0 do not update T.
+wash in larger batches.
+
+An arm's weight says how recent its evidence is; below one quarter (about 710 rounds after its
+last observation at that batch size) the cell has expired. A cell with weight at least 1.5 is
+*measured*. A fresh cell below that, one sample's worth, is *provisional*: delays are one-sided,
+so its second sample keeps the smaller of the two, and until then it cannot exclude an arm that
+the batch size's own line through its other cells predicts faster. An arm without a fresh cell
+is *modelled*: round time is close to linear in verify tokens `v = k + 1` at a fixed batch size,
+so an unweighted least-squares line `T = α + β·v` through the batch size's fresh chain cells
+predicts it; a batch size without two such cells takes the nearest batch size's line (ties to
+the larger) at the same total verify tokens `C·v/C'`, shifted by the residual of its one fresh
+chain cell when it has one. K0 takes the line at `v = 1` minus the tracked drafter pass it skips.
+Selection divides by a modelled value times `1 − 2σ`, where σ is the root mean square of the
+model's recent relative errors against the rounds that followed its predictions (prior 10%,
+memory about ten residuals). A modelled arm therefore runs exactly when the model cannot exclude
+that it is the best, and its measurement then replaces the prediction; where round time is not
+smooth in k (verify routes and tiles change with `T = W×C`: a C=4 k=4 round is cheaper than k=3
+or k=5), the errors keep σ large and every competitive arm is measured. An arm nothing models (a
+cold engine, or a tree arm without a fresh cell) runs first, in bootstrap order: the smallest
+chain arm within the cap, then the largest, then the rest. A cold engine thus spends two forced
+rounds, a new batch size none, and an expired cell falls back to the model. Fallback rounds with
+draft extent 0 do not update T.
 
 The numerator is the prompt. A draft of k proposes a chain; hop i can succeed only if hops
 `0..i-1` already matched (Leviathan nested survival):
@@ -557,13 +572,13 @@ The numerator is the prompt. A draft of k proposes a chain; hop i can succeed on
 **DFlash.** The drafter attends bidirectionally inside its block, so hop acceptance depends on the
 block length k as well as on the prompt. The picker factors the two:
 
-`r_{k,i} = clamp(1 − c_i · H[law][k][i], 0, 0.995)`
+`r_{k,i} = clamp(1 − θ_i · ρ_{k,i}, 0, 0.995)`, with `ρ_{k,i} = H[law][k][i] / P_i`
 
 `H` is an engine-global rejection hazard per draft law (greedy, p-less, or temperature-sampled
 drafts), block length, and hop. The tree arm has one depth cell per law and hop; it starts at the
 chain hazard of the same block length and learns from every full-depth tree round (16 prior
 trials), not only exploration rounds, because one arm has no cross-k selection effect to remove;
-it decays like the chain cells. `c_i` is the request's content factor. `H` is learned only from
+it decays like the chain cells. `H` is learned only from
 exploration rounds: one decode round in 32, chosen by a hash of a Program-wide counter (so
 independent of content), runs a uniformly drawn captured k within the round's cap as a one-round
 override that leaves the incumbent k and its switch cost untouched. Only
@@ -574,12 +589,18 @@ a block-length ratio `ρ_k` = failures over expected failures `Σ trials·P_i` (
 failures), and `H_{k,i} = (failures + 256·ρ_k·P_i)/(trials + 256)`. Measured per-k differences
 are at most about a tenth of the hazard (greedy: flat in k; p-less: hop 0 fails about 10% more often
 at k=6/7), while content moves it several-fold, and with lighter shrinkage the learned ratios
-were mostly noise. `c_i` is the request's discounted failures at hop i over its discounted
-expected failures `Σ H` (the `H` in force before each round), with prior weight 1. Every round
+were mostly noise. A request predicts its own hazard in absolute units:
+`θ_i = (F_i + p_i)/(X_i + 1/P_i)`, where `F_i` is its discounted failures at hop i and `X_i` its
+discounted exposure, the sum of `ρ` over its trials at the ratio in force before each round. The
+prior, one expected failure at `P_i` (weight `1/P_i` trials), has factor `p_i`, which inherits
+half of the previous hop's departure `θ_{i−1}/P_{i−1} − 1`. With a constant table this equals a
+content factor of failures over expected failures applied to `H`; keeping exposure instead means
+a move of the engine-global table, such as the first exploration round after a cold start
+(the pooled prior counts 16 trials, more than one full batch), changes a request's prediction
+only through its prior and `ρ`, never by rescaling the evidence it has accumulated. Every round
 decays all of a request's hops, including a round in which the request drafts nothing, so a hop
-the picker stops reaching relaxes to its prior, which inherits half of `c_{i-1}`'s departure
-from 1. A new request starts at `c = 1`, so it scores
-the learned hazards.
+the picker stops reaching relaxes to its prior. A new request has no evidence, so it scores the
+learned hazards.
 
 **MTP** drafts autoregressively, so hop i does not depend on k. Each `r_i` is a discounted
 Beta-Bernoulli per request, updated only if the prefix reached i, and `E[Y]` truncates at the
@@ -589,21 +610,20 @@ C=1.
 
 Then `k* = argmax_k E[Y(k)] / T(k,C,L)`. Switching charges that arm an extra 1 ms so a
 coin-flip lead does not thrash graphs; the margin is this Program's (the Qwen4 family uses
-none), and after a measurement round no arm is the incumbent. Ties keep the smaller k. At C≥2 the batch has one k:
+none), and after a round whose arm was not measured no arm is the incumbent. Ties keep the
+smaller k. At C≥2 the batch has one k:
 hops are observed per row; the next k is one number written onto every row.
 
 A mixing bandit would keep sampling 3, 4, and 5. Mixing k forks the greedy CUDA-graph path
-and, at C≥2, makes every row wait on the same k. T is engine-global per batch size, and each
-captured k is measured per batch size before exploitation, and again when its evidence expires:
-shorter arms bound nothing,
-because verify routes and tiles change with T=W×C (a C=4 k=4 round is cheaper than k=3 or k=5).
-After T is measured the policy takes the current argmax, except that DFlash spends one round in
+and, at C≥2, makes every row wait on the same k. The policy takes the current argmax over
+measured times and the optimistic bound of modelled ones, except that DFlash spends one round in
 32 on a uniformly drawn k to learn `H`. That is sticky; it may still move if hops really change,
 or if budget cannot afford the locked k.
 
 On a long-lived serve, T is known after the first requests and `H` keeps learning across
-requests. Host tests cover hop updates, the hazard hierarchy, exploration, dominance, one
-measurement per arm, the warm-server start, and shared batch k. DFlash captures
+requests. Host tests cover hop updates, the hazard hierarchy, table moves, exploration,
+dominance, the round-time model (bootstrap, transfer, provisional cells, expiry, a round-time
+table that is not smooth in k), the warm-server start, and shared batch k. DFlash captures
 `{3..N}` (bounded by the adaptive maximum of 7): on the A8 verify routes k=1/2
 never beat k=3 at any C=1..6 (C=1 round time
 is nearly flat in k, 14.6 ms at k=1 to 15.3–15.8 ms at k=3–5; at C≥4 a k=4 round is cheaper than a

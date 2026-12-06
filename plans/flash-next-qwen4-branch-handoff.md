@@ -20,8 +20,10 @@ recorded.
 2. **Speculation policy** (`27031ab6d`, `fc735d840`): the shared online draft-width picker
    (`src/runtime/generation/adaptive_draft.h`) replaced Flash-Next's static speculation tables and
    step-down windows. Ceilings are unchanged: K3 on the primary alone, K5 with the helper. A
-   request's content factors travel with retained, RAM and SSD continuations. Never measured on
-   Flash-Next.
+   request's hazard evidence travels with retained, RAM and SSD continuations. The picker's
+   round-time model and hazard units (`plans/qwen4-35b-a3b.md` §9.17) apply to Flash-Next too: a
+   cold engine runs two bracket rounds and predicts the other arms, and the continuation field
+   `hazard_expected` became `hazard_exposure` with a new unit. Never measured on Flash-Next.
 3. **DFlash2 feature tap** (`27031ab6d`): now a per-leaf choice (`dflash_feature_tap` in
    `src/targets/<leaf>/impl/geometry.h`). Flash-Next keeps `StreamMean`, its behaviour before the
    branch. Qwen4-35B-A3B's drafter turned out to be trained on `NextMixerRead`, layer L+1's

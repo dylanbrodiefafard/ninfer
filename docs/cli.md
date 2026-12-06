@@ -138,8 +138,9 @@ arms `{3..7}` it captures a packed best-first draft tree of the full window (`W=
 of up to four requests, and learns per batch size which arm maximizes expected tokens per second
 ([tree arm measurements](performance.md#dflash2-best-first-tree-arm-2026-10-03)). The picker
 chooses the arm after each round by `argmax E[Y(arm)] / T(arm,C,L)` (nested hop survival from
-engine-global hop hazards and a per-request content factor, exponentially forgetting
-least-squares round time). That is a sticky policy, not a once-per-launch latch: see
+engine-global hop hazards and each request's own hazard evidence, and round time from
+exponentially forgetting least squares per batch size, with unmeasured arms predicted by a line
+in verify tokens). That is a sticky policy, not a once-per-launch latch: see
 [adaptive draft length](maintainer/qwen3.6-27b-model.md#81-adaptive-draft-length). Frozen
 `--draft-tokens 4` stays `{4}` plus the tree arm when adaptive.
 
@@ -178,7 +179,7 @@ The RTX 5090 tree investigation is in
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
 | `--spec none\|dflash` | explicit backend override; MTP execution is disabled | DFlash2 if present, otherwise off |
 | `--draft-tokens N` | DFlash2 `1..7` | `7` with automatic DFlash2; otherwise unset |
-| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence gets one measurement round, which does not make it the incumbent; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family, whose arms each have their own captured graphs). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
+| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence is predicted by a line in verify tokens through the fresh arms, from the nearest batch size when its own has too few, and runs only when the model's error band cannot exclude it; a cold engine runs the smallest and largest chain arm first; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family, whose arms each have their own captured graphs). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
 | `--dflash-verify-width N` | pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | optimized proposal head | on with automatic DFlash2; otherwise off |
@@ -417,17 +418,20 @@ Qwen3.8-27B also uses: it maximizes the batch's expected published tokens per se
 expected tokens from per-hop rejection hazards learned from exploration rounds (one round in 32
 draws a uniform arm, and a drawn arm predicted below three quarters of the best arm's rate runs
 only one such draw in eight; neither depends on a request's content, so the hazards carry no
-selection bias) scaled by each request's own
-content factor, and the seconds from each arm's device round time at the current batch size and
-context length. Round-time evidence ages with every round at its batch size; an arm without
-fresh evidence (never measured, or not run for about 710 rounds at that batch size) gets one
-measurement round, which replaces its old time and does not make it the incumbent, so a time
-taken while the expert cache was cold does not persist. Rows whose
+selection bias) adjusted by each request's own
+hazard evidence, and the seconds from each arm's device round time at the current batch size and
+context length. Round-time evidence ages with every round at its batch size. An arm without
+fresh evidence (never run, or not run for about 710 rounds at that batch size) is predicted from
+a line in verify tokens through the fresh arms, taken from the nearest batch size when its own
+has too few, and runs only while the model's tracked error cannot exclude that it is the best;
+its round then replaces the prediction. A cold engine runs K1 and the ceiling first; a new batch
+size runs no measurement rounds, and an arm's first time keeps the smaller of its first two
+rounds, so a time taken while the expert cache was cold does not persist. Rows whose
 output limit or reservation allows fewer drafts use only that many hops of the shared arm.
 Verification records, chain graphs and drafter transfer panels are sized for the configured
 ceiling, so a higher ceiling costs more device memory (less expert cache) and startup capture.
-Rejected and partially published walks are not acceptance observations, and a request's content
-factor travels with its retained, RAM and SSD continuation.
+Rejected and partially published walks are not acceptance observations, and a request's hazard
+evidence travels with its retained, RAM and SSD continuation.
 The shared width is the largest request policy window among rows eligible to draft, and every
 eligible row drafts that full width: a row's unverified columns would save only their
 routed-expert work, so a request's own lower ceiling only votes for the width. Output clipping

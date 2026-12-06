@@ -155,12 +155,12 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
     require(close.has_value(), "clamp fixture prefill did not charge a reasoning token");
     const std::array lanes{lane};
     const std::array<std::uint32_t, 1> limits{4};
-    // The content factor's hazard sums are what an acceptance observation changes.
+    // The request's hazard sums are what an acceptance observation changes.
     const auto same_content = [](const auto& a, const auto& b) {
         return std::equal(std::begin(a.hazard_failures), std::end(a.hazard_failures),
                           std::begin(b.hazard_failures)) &&
-               std::equal(std::begin(a.hazard_expected), std::end(a.hazard_expected),
-                          std::begin(b.hazard_expected)) &&
+               std::equal(std::begin(a.hazard_exposure), std::end(a.hazard_exposure),
+                          std::begin(b.hazard_exposure)) &&
                a.observed == b.observed;
     };
     for (const bool suppress_close : {false, true}) {

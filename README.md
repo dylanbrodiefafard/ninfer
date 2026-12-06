@@ -393,8 +393,12 @@ per request, p-less sampling at temperature 1.5, NVFP4 KV; total tokens per seco
 
 Every concurrency from 1 to 12, all fixed widths and the method are in
 [performance.md](docs/performance.md#qwen4-35b-a3b-decode-across-concurrency-2026-12-06).
-Adaptive drafting currently trails the best fixed width by 1-11% from C2; single
-runs at C1 compare different sampled texts and vary by up to ±30% across seeds.
+The adaptive column predates the picker's round-time model and hazard-unit fix. Over 12 paired
+seeds that fix gains 1.4-1.5% at prose C8 and C12 and ends the K0 lock; on whole runs adaptive
+then spends about 2.5% more device time than the paired best fixed width at prose C4-C12, of
+which about 1 point at C12 is the end of the run, when finished requests leave smaller batches
+([plan §9.17](plans/qwen4-35b-a3b.md#917-adaptive-picker-round-time-model-and-hazard-units-2026-12-06)).
+Single runs at C1 compare different sampled texts and vary by up to ±30% across seeds.
 
 Through `ninfer-serve` with one user and thinking off, decode reaches a median of 848 tokens per
 second on short chat prompts and 447, 423 and 421 at 32K, 128K and 240K prompts, with prefill of

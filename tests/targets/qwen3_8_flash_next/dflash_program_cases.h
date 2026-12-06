@@ -107,20 +107,21 @@ void dflash_program_cases(const Inputs& inputs) {
             program.resolve_round(std::span<const std::int32_t>(counts).first(members.size()));
             return round.width - 1;
         };
-        // A cold batch size measures each arm's round time once, in ascending order, before the
-        // picker compares arms; exploration waits until every arm is measured.
-        for (std::int32_t arm = 0; arm <= fn::kDflashMaxK; ++arm) {
+        // A cold engine runs the smallest, then the largest drafting chain arm, whose round times
+        // bracket the line that models every other arm (runtime/generation/adaptive_draft.h).
+        // The first two decisions of the exploration counter never explore.
+        for (const std::int32_t arm : {1, fn::kDflashMaxK}) {
             require(settle(lanes, anchors, limits) == arm,
-                    "a cold batch size did not measure its arms in order");
+                    "a cold engine did not run its two bracket arms");
         }
         const auto chosen = settle(lanes, anchors, limits);
         require(chosen >= 0 && chosen <= fn::kDflashMaxK, "the picker left the captured arms");
-        // A round in which a row drafts nothing still ages its content factors by one discount,
+        // A round in which a row drafts nothing still ages its hazard evidence by one discount,
         // so a request held at K0 by a run of rejections relaxes toward the engine-global hazards
         // instead of staying there.
         const auto aged = program.state().dflash_lane(lanes[0]).adaptive;
-        require(std::any_of(std::begin(aged.hazard_expected), std::end(aged.hazard_expected),
-                            [](float expected) { return expected > 0.0F; }),
+        require(std::any_of(std::begin(aged.hazard_exposure), std::end(aged.hazard_exposure),
+                            [](float exposure) { return exposure > 0.0F; }),
                 "the drafting rounds left no content evidence to age");
         program.force_adaptive_arm(0);
         require(settle(lanes, anchors, limits) == 0, "the forced K0 round drafted");
@@ -129,16 +130,16 @@ void dflash_program_cases(const Inputs& inputs) {
         for (std::size_t hop = 0; hop < ninfer::runtime::kAdaptiveMaxHops; ++hop) {
             require(relaxed.hazard_failures[hop] ==
                             aged.hazard_failures[hop] * ninfer::runtime::kAdaptiveDiscount &&
-                        relaxed.hazard_expected[hop] ==
-                            aged.hazard_expected[hop] * ninfer::runtime::kAdaptiveDiscount,
-                    "a K0 round did not age the request's content factors");
+                        relaxed.hazard_exposure[hop] ==
+                            aged.hazard_exposure[hop] * ninfer::runtime::kAdaptiveDiscount,
+                    "a K0 round did not age the request's hazard evidence");
         }
-        // Round time is per batch size, so a lone request starts measuring again at K0.
-        require(settle(std::span(lanes).first(1), std::span(anchors).first(1),
-                       std::span(limits).first(1)) == 0,
-                "a new batch size reused another batch size's round times");
+        // A new batch size borrows the nearest batch size's line instead of measuring again.
+        const auto lone = settle(std::span(lanes).first(1), std::span(anchors).first(1),
+                                 std::span(limits).first(1));
+        require(lone >= 0 && lone <= fn::kDflashMaxK, "the picker left the captured arms");
         // A rejected round is not an acceptance observation: the request's continuation, which
-        // carries its content factors, is unchanged.
+        // carries its hazard evidence, is unchanged.
         ninfer::PinnedHostBuffer before(program.state().continuation_bytes());
         ninfer::PinnedHostBuffer after(before.size());
         program.state().pack_continuation(lanes[1], before.data(), device.stream);

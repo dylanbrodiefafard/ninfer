@@ -547,19 +547,24 @@ private:
     // an incumbent K7 against a 13% faster K4 (plans/qwen4-35b-a3b.md, Section 9.7e).
     static constexpr float kAdaptiveSwitchSeconds = 0.0F;
     runtime::AdaptiveHopRates adaptive_hops_{};
-    std::array<runtime::AdaptiveRoundTimeState, kMaxLanes> adaptive_time_{};
+    static_assert(static_cast<std::uint32_t>(kMaxLanes) <= kMaximumConcurrency,
+                  "the round-time model holds one table per batch size up to kMaximumConcurrency");
+    runtime::AdaptiveRoundTimeModel adaptive_time_{};
     std::array<runtime::AdaptiveBatchKState, kMaxLanes> adaptive_batch_{};
     // The pending round's longest committed context (the round-time model's length), set by
-    // decode_round on adaptive rounds, and whether its arm was an exploration override.
-    std::int32_t pending_length_ = 0;
-    bool pending_explored_       = false;
+    // decode_round on adaptive rounds; whether its arm was an exploration override, and the
+    // source of its arm's round-time estimate when chosen (the speculation log's timing record).
+    std::int32_t pending_length_                     = 0;
+    bool pending_explored_                           = false;
+    runtime::AdaptiveTimeSource pending_time_source_ = runtime::AdaptiveTimeSource::Unknown;
     // Whether rounds train the adaptive picker: DFlash2 with adaptive width. The picker also
     // chooses the arm unless force_adaptive_arm holds one.
     [[nodiscard]] bool adaptive_width() const noexcept;
     [[nodiscard]] static runtime::AdaptiveDraftLaw
     draft_law(const ops::SamplingConfig& config) noexcept;
     // The adaptive arm of a round over `lanes`, whose rows may draft at most room[row] tokens;
-    // decode_round has set each row's law and pending_length_. Sets pending_explored_.
+    // decode_round has set each row's law and pending_length_. Sets pending_explored_ and
+    // pending_time_source_.
     [[nodiscard]] std::int32_t choose_arm(std::span<const Lane> lanes,
                                           std::span<const std::int64_t> room);
     [[nodiscard]] bool helper_placement() const noexcept;

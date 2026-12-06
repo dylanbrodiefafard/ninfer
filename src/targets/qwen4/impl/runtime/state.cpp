@@ -20,7 +20,7 @@ constexpr std::size_t kAlignment = 256;
 // The fixed 256-byte DFlash metadata block that ends a continuation image, independent of host
 // struct padding: the pending feature count (I32), the p-less draft temperature (FP32), the
 // proposal calibration sums (FP64) and counts (U64) per grid temperature, then the adaptive-width
-// content factor's discounted failures and expected failures per hop (FP32 [kDflashMaxK] each).
+// evidence's discounted failures and exposure per hop (FP32 [kDflashMaxK] each).
 // Bytes past them are zero.
 namespace dflash_metadata {
 constexpr std::size_t kBytes          = 256;
@@ -31,8 +31,8 @@ constexpr std::size_t kTemperature    = 4;
 constexpr std::size_t kSums           = 8;
 constexpr std::size_t kCounts         = kSums + kGrid * sizeof(double);
 constexpr std::size_t kHazardFailures = kCounts + kGrid * sizeof(std::uint64_t);
-constexpr std::size_t kHazardExpected = kHazardFailures + kHops * sizeof(float);
-static_assert(kHazardExpected + kHops * sizeof(float) <= kBytes);
+constexpr std::size_t kHazardExposure = kHazardFailures + kHops * sizeof(float);
+static_assert(kHazardExposure + kHops * sizeof(float) <= kBytes);
 static_assert(kHops <= runtime::kAdaptiveMaxHops);
 } // namespace dflash_metadata
 
@@ -399,7 +399,7 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
         // The content factors survive RAM/SSD transport and lane relocation.
         std::memcpy(bytes + m::kHazardFailures, metadata.adaptive.hazard_failures,
                     m::kHops * sizeof(float));
-        std::memcpy(bytes + m::kHazardExpected, metadata.adaptive.hazard_expected,
+        std::memcpy(bytes + m::kHazardExposure, metadata.adaptive.hazard_exposure,
                     m::kHops * sizeof(float));
     }
 }
@@ -420,7 +420,7 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
                     sizeof(restored.calibration_count));
         std::memcpy(restored.adaptive.hazard_failures, header + m::kHazardFailures,
                     m::kHops * sizeof(float));
-        std::memcpy(restored.adaptive.hazard_expected, header + m::kHazardExpected,
+        std::memcpy(restored.adaptive.hazard_exposure, header + m::kHazardExposure,
                     m::kHops * sizeof(float));
         const auto valid_sum = [](float value) { return std::isfinite(value) && value >= 0.0F; };
         if (restored.pending < 0 || restored.pending > kDflashWidth ||
@@ -429,8 +429,8 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
                          [](double value) { return std::isfinite(value) && value >= 0.0; }) ||
             !std::all_of(restored.adaptive.hazard_failures,
                          restored.adaptive.hazard_failures + m::kHops, valid_sum) ||
-            !std::all_of(restored.adaptive.hazard_expected,
-                         restored.adaptive.hazard_expected + m::kHops, valid_sum)) {
+            !std::all_of(restored.adaptive.hazard_exposure,
+                         restored.adaptive.hazard_exposure + m::kHops, valid_sum)) {
             throw std::invalid_argument("qwen4 continuation has invalid DFlash metadata");
         }
     }

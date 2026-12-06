@@ -62,20 +62,23 @@ void check_log(const std::filesystem::path& path) {
                                                                   .output_tokens = 12,
                                                                   .sampler = LoggedSampler::PLess,
                                                                   .temperature = 1.5F};
-    const SpeculationLogRecord timing  = LoggedRoundTiming{.batch         = 3,
-                                                           .concurrency   = 1,
-                                                           .k             = 2,
-                                                           .helper        = true,
-                                                           .split         = false,
-                                                           .replay_ms     = 9.5,
-                                                           .tail_misses   = 3,
-                                                           .link_5090_mb  = 12.5,
-                                                           .wait_5090_ms  = 1.25,
-                                                           .busy_r9700_ms = 5.5,
-                                                           .wait_r9700_ms = 2.0,
-                                                           .lead_r9700_ms = 0.75,
-                                                           .helper_routes = 311,
-                                                           .link_r9700_mb = 4.5};
+    const SpeculationLogRecord timing =
+        LoggedRoundTiming{.batch         = 3,
+                          .concurrency   = 1,
+                          .k             = 2,
+                          .helper        = true,
+                          .split         = false,
+                          .explored      = true,
+                          .time_source   = ninfer::runtime::AdaptiveTimeSource::Modelled,
+                          .replay_ms     = 9.5,
+                          .tail_misses   = 3,
+                          .link_5090_mb  = 12.5,
+                          .wait_5090_ms  = 1.25,
+                          .busy_r9700_ms = 5.5,
+                          .wait_r9700_ms = 2.0,
+                          .lead_r9700_ms = 0.75,
+                          .helper_routes = 311,
+                          .link_r9700_mb = 4.5};
     const SpeculationLogRecord primary = LoggedRoundTiming{.batch        = 4,
                                                            .concurrency  = 1,
                                                            .k            = 0,
@@ -125,6 +128,8 @@ void check_log(const std::filesystem::path& path) {
                                {"helper", true},
                                {"split", false},
                                {"valid", true},
+                               {"explored", true},
+                               {"time_source", "modelled"},
                                {"replay_ms", 9.5},
                                {"tail_misses", 3},
                                {"link_5090_mb", 12.5},
@@ -135,10 +140,10 @@ void check_log(const std::filesystem::path& path) {
                                {"helper_routes", 311},
                                {"link_r9700_mb", 4.5}};
     // Without a helper the record carries the 5090 fields alone.
-    const json want_primary = {
-        {"type", "timing"}, {"batch", 4},         {"c", 1},        {"k", 0},
-        {"helper", false},  {"split", false},     {"valid", true}, {"replay_ms", 7.5},
-        {"tail_misses", 2}, {"link_5090_mb", 4.0}};
+    const json want_primary = {{"type", "timing"}, {"batch", 4},        {"c", 1},
+                               {"k", 0},           {"helper", false},   {"split", false},
+                               {"valid", true},    {"explored", false}, {"time_source", "unknown"},
+                               {"replay_ms", 7.5}, {"tail_misses", 2},  {"link_5090_mb", 4.0}};
     check(rows.size() >= 9 && rows[0] == header, "missing shutdown flush or bad session header");
     // A periodic drop marker can precede the batch if the worker wakes between submissions.
     std::vector<json> data;
