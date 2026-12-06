@@ -1190,6 +1190,38 @@ std::size_t KVRamCache::live_image_budget(const PagedKVPool& text, const PagedKV
     return align_up(bytes, kDeviceAlign);
 }
 
+bool KVRamCache::live_credit_fits_after_eviction_locked(std::size_t bytes) const {
+    // Blocks that eviction cannot free: live credits (which also hold suspended images),
+    // claimed or I/O-pinned entries, and retired blocks still behind a copy fence.
+    std::vector<std::pair<std::size_t, std::size_t>> fixed;
+    fixed.reserve(live_credits_.size() + records_.size());
+    const auto base   = reinterpret_cast<std::uintptr_t>(arena_.base());
+    const auto offset = [base](const void* at) {
+        return static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(at) - base);
+    };
+    for (const auto& [owner, credit] : live_credits_) {
+        fixed.emplace_back(offset(credit.block), credit.bytes);
+    }
+    for (const auto& [id, record] : records_) {
+        if (record.live_owner == 0 && (record.retired || record.pinned || record.io_pins != 0)) {
+            fixed.emplace_back(offset(record.block), record.bytes);
+        }
+    }
+    std::sort(fixed.begin(), fixed.end());
+    // The arena places a block at the first kDeviceAlign-aligned address of a free span.
+    const auto fits_between = [&](std::size_t begin, std::size_t end) {
+        const std::size_t aligned =
+            ((base + begin + kDeviceAlign - 1) & ~std::uintptr_t{kDeviceAlign - 1}) - base;
+        return aligned <= end && bytes <= end - aligned;
+    };
+    std::size_t begin = 0;
+    for (const auto& [at, size] : fixed) {
+        if (at > begin && fits_between(begin, at)) { return true; }
+        begin = std::max(begin, at + size);
+    }
+    return begin < arena_.capacity() && fits_between(begin, arena_.capacity());
+}
+
 bool KVRamCache::reserve_live_credit(std::uint64_t owner, std::size_t bytes) try {
     if (owner == 0 || bytes == 0) { throw std::invalid_argument("invalid live RAM credit"); }
     std::lock_guard lock(io_mutex_);
@@ -1225,17 +1257,33 @@ bool KVRamCache::reserve_live_credit(std::uint64_t owner, std::size_t bytes) try
         return true;
     }
     void* block = arena_.try_alloc(bytes, kDeviceAlign);
+    if (!block && !live_credit_fits_after_eviction_locked(bytes)) {
+        // Callers probe shrinking grants: a credit that cannot fit even once every evictable
+        // entry is gone must not cost the tier its retained prefixes.
+        return false;
+    }
+    // Ordinary FIFO images go first. A retained system prefix goes, least recently restored,
+    // only when no ordinary image remains and no retired block still waits for its copy fence
+    // (whose release may make room without losing a system prefix).
     while (!block) {
         std::uint64_t victim = 0;
         for (auto id : fifo_) {
             const auto& r = require(id);
-            if (!r.pinned && r.io_pins == 0) {
+            if (!r.system_prompt && !r.pinned && r.io_pins == 0) {
                 victim = id;
                 break;
             }
         }
-        if (!victim) { return false; }
-        retire_locked(victim);
+        if (victim != 0) {
+            ++evictions_;
+            retire_locked(victim);
+        } else {
+            const bool fenced =
+                std::any_of(records_.begin(), records_.end(), [&](const auto& entry) {
+                    return entry.second.retired && !retired_free_locked(entry.second);
+                });
+            if (fenced || !evict_system_prompt_locked()) { return false; }
+        }
         reap_retired_locked();
         block = arena_.try_alloc(bytes, kDeviceAlign);
     }

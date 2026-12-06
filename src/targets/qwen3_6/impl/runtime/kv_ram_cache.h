@@ -236,7 +236,9 @@ public:
 
     // Credits own real contiguous arena blocks; live images borrow them and are never indexed.
     // Returns false when contiguous capacity or host metadata cannot be secured. Existing
-    // credits/images remain valid; unclaimed optional prefixes may be evicted while trying.
+    // credits/images remain valid. To make room, unclaimed ordinary prefixes are evicted first
+    // (FIFO), then retained system prefixes (least recently restored); a credit that cannot fit
+    // even after every evictable entry is gone fails without evicting anything.
     [[nodiscard]] bool reserve_live_credit(std::uint64_t owner, std::size_t bytes);
     void release_live_credit(std::uint64_t owner);
     [[nodiscard]] std::pair<void*, std::size_t> live_credit_view(std::uint64_t owner) const;
@@ -454,6 +456,9 @@ private:
     void retire_locked(std::uint64_t entry_id);
     bool evict_system_prompt_locked();
     [[nodiscard]] bool retired_free_locked(const Record& record) const;
+    // Whether a live credit of `bytes` could be allocated once every evictable entry is retired
+    // and freed (everything but credits, claimed or I/O-pinned entries and fenced retirements).
+    [[nodiscard]] bool live_credit_fits_after_eviction_locked(std::size_t bytes) const;
     void free_block_locked(Record& record);
     void reap_retired_locked();
     void create_copy_event(cudaEvent_t* event, unsigned int flags);
