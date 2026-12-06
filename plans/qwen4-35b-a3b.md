@@ -2033,6 +2033,33 @@ length; their PR's 16.4K tok/s prefill at 16.7K matches our 15-18K at 32-240K, s
 behind Basalt. It stays behind upstream ninfer's lower-precision 45.7K at 7.7K (§9.11). The
 remaining caveats: their prompts and sampling are not ours, and they timed from a second machine.
 
+### 9.13 Goal 5 headroom: per-request draft width at C > 1 (2026-12-06)
+
+The shared picker gives every row of a batch one width (`adaptive_assign_live_k`). Whether
+per-request widths can pay was estimated offline before any design
+(`out/qwen4/g5/headroom.py`). Data: lanes-bench fixed arms K1-K7 at C4 and C8, p-less, 4,096-token
+prompts, 768 outputs, prose (`prompts.i32`) and code (`prompts_code.i32`), with speculation logs.
+Model: a round costs the median measured `replay_ms` of the uniform arms at that C, interpolated
+in total verify tokens, so per-row widths assume packed (ragged) verification whose cost follows
+the token total; each row's accepted length at width K is min(a, K) from its K7 log. The per-row
+picker estimates each row's hop survival with a 32-round discount and adds hops in order of
+marginal survival until tokens per millisecond stop rising; the pooled picker uses the same
+estimator batch-wide. Total tok/s:
+
+| Batch | Best fixed | Pooled picker | Per-row picker | Clairvoyant bound |
+|---|---:|---:|---:|---:|
+| C4 prose | 1,155 | 1,155 | 1,161 (+0.5%) | 1,494 |
+| C4 code | 1,892 | 1,891 | 1,926 (+1.8%) | 2,313 |
+| C4 half prose, half code | 1,545 | 1,535 | 1,697 (+9.8%) | 2,055 |
+| C8 prose | 1,556 | 1,559 | 1,594 (+2.4%) | 2,167 |
+| C8 code | 2,297 | 2,297 | 2,409 (+4.9%) | 2,935 |
+| C8 half prose, half code | 1,977 | 1,977 | 2,225 (+12.5%) | 2,718 |
+
+Per-request widths pay where rows differ, which is the serving case: about +10-12% on mixed
+batches and +2-5% on uniform content, provided packed verification costs what its token total
+costs. Uniform round times are not linear in tokens (C8: 15.2 ms at K5, 19.3 at K6), so the
+packed route's real cost per total is the first thing the design must establish.
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
