@@ -170,11 +170,18 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_engine_real_test
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_deepseek_v4_1_flash_engine_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
-# The host KV tier cases: three Engine starts (RAM and SSD, the SSD reopened, DSpark with RAM).
+# The host KV tier cases: four Engine starts (RAM and SSD, the SSD reopened, DSpark with RAM,
+# system-prompt entries).
 add_test(NAME ninfer_deepseek_v4_1_flash_kv_tiers_real_test
   COMMAND ${NINFER_TEST_LAUNCHER}
     $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --kv-tiers)
 set_tests_properties(ninfer_deepseek_v4_1_flash_kv_tiers_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# Log probabilities under DSpark against plain decode: two Engine starts.
+add_test(NAME ninfer_deepseek_v4_1_flash_dspark_logprobs_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --dspark-logprobs)
+set_tests_properties(ninfer_deepseek_v4_1_flash_dspark_logprobs_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp

@@ -135,7 +135,7 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > drafter histories in per-lane slots, and FP4 compressed-KV and index-key rows in its paged pool,
 > sized by `--kv-capacity` (at most 3,000,000 tokens; `auto` reserves
 > `max_concurrency × ceil(max_context / 64)` pages and rejects totals above 46,875 pages);
-> `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
+> `--kv-dtype` accepts only its default `nvfp4`. Prefill runs the full forward of all 40 layers in
 > sub-chunks of at most 4,096 tokens and is interrupted only at 16,384-token super-chunk
 > boundaries. It serves one to sixteen requests under the same Engine scheduling, retains idle
 > lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; an
@@ -227,14 +227,15 @@ Change these rows:
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
 | `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
 | `--reasoning-effort none\|low\|medium\|high\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` to 75, `max` to 100; `xhigh` is rejected with `reasoning_effort_not_supported` |
-| `--speculation-log`, `--expert-route-profile` | telemetry, unchanged |
+| `--speculation-log` (with `--spec dspark`), `--expert-route-profile` | telemetry in the Flash-Next formats (S25): DeepSeek's timing record carries the round's wall time only, its route snapshots are `[40][192]` with one `iq` codec |
+| `--kv-ram-capacity` (at most 16 GiB), `--kv-disk-*`, `--kv-ram-system-prompts` | the opt-in host tiers (S21b) and RAM-only system-prompt entries (S25) |
 
-Rejected with a typed startup error that names the identity: `--kv-dtype`, `--vision`,
-`--context-checkpoints`, `--capture-context-checkpoint`, `--lm-head-draft`,
-`--dflash-p-less-draft-temperature`, `--dflash-verify-width`, `--kv-ram-capacity`,
-`--kv-ram-system-prompts`, `--kv-disk-*`, `--kv-idle-timeout`, `--kv-idle-headroom`, `--sage`,
-`--xattn-tau`, `--keep-frac`, `--qsa-select-budget` and `--expert-prefill-activation`. The
-identity's activation profile is fixed at A8.
+Rejected with a typed startup error that names the identity: `--kv-dtype` other than its default
+`nvfp4` (the model defines its formats), `--vision`, `--context-checkpoints`,
+`--capture-context-checkpoint`, `--lm-head-draft`, `--dflash-p-less-draft-temperature`,
+`--dflash-verify-width`, `--kv-idle-timeout`, `--kv-idle-headroom`, `--sage`, `--xattn-tau`,
+`--keep-frac`, `--qsa-select-budget` and `--expert-prefill-activation`. The identity's activation
+profile is fixed at A8.
 
 Vision is deferred, not designed. The mmproj (0.97 GB BF16) and `bias_vl` are not ingested in v1;
 the router uses `bias` only, and every token is a text token for Engram. Adding Vision later is a

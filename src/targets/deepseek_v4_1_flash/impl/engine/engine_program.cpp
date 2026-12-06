@@ -18,6 +18,7 @@
 #include "runtime/speculation/batch_policy.h"
 #include "runtime/speculation/chain_round.h"
 #include "runtime/speculation/p_less_calibration.h"
+#include "runtime/speculation/speculation_log.h"
 
 #include <algorithm>
 #include <array>
@@ -77,9 +78,11 @@ ProgramOptions program_options(const EngineOptions& options) {
         .dspark            = options.speculative.backend == SpeculativeBackend::DSpark,
         .expert_helper_pci =
             options.expert_helper_pcis.empty() ? std::string() : options.expert_helper_pcis[0],
-        .expert_residency = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
-                                     : runtime::expert_offload::ExpertResidencyMode::Static,
-        .expert_movement  = resolve_expert_movement(options.expert_residency),
+        .expert_residency     = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
+                                         : runtime::expert_offload::ExpertResidencyMode::Static,
+        .expert_movement      = resolve_expert_movement(options.expert_residency),
+        .proposal_telemetry   = !options.speculation_log_path.empty(),
+        .expert_route_profile = options.expert_route_profile_path,
     };
 }
 
@@ -230,6 +233,15 @@ public:
         // The disk tier entry the lane's state was restored from or extends (0: none). A capture
         // names it, so the disk tier extends that entry instead of storing a second copy.
         std::uint64_t disk_entry_id = 0;
+        // Prefill: the prompt's system-prefix frontier while the lane has not reached it. The step
+        // that reaches it stops there, so every prompt of that system prefix splits its prefill
+        // at the same position, and stores the prefix as a system-prompt entry unless the RAM
+        // tier holds it (capture_system_prefix).
+        std::optional<std::uint32_t> system_frontier;
+        // Restored: the RAM entry was a system-prompt entry (the request's system cache hit).
+        bool system_restored = false;
+        // The request's opaque Engine id, for the speculation log (0 without the log).
+        std::uint64_t request_id = 0;
         // Retained: the Engine-wide order of the lane's last use (larger is more recent).
         std::uint64_t use_tick = 0;
         // The sampled token and its log probabilities, until resolution; then the next input.
@@ -249,6 +261,8 @@ public:
         std::array<TokenId, kDsparkBlock + 1> round_tokens{};
         std::array<float, std::size_t{kDsparkBlock} * runtime::speculation::kPLessCalibrationGrid>
             round_calibration{};
+        // With the speculation log: each executed hop's largest selector probability.
+        std::array<float, kDsparkBlock> round_top1{};
     };
 
     Impl(const LoadedModel& model, const EngineOptions& options, DeviceContext& device_context)
@@ -258,6 +272,12 @@ public:
           ceiling(options.speculative.draft_tokens == 0
                       ? kDsparkBlock
                       : static_cast<std::int32_t>(options.speculative.draft_tokens)),
+          system_prompt_limit(options.kv_ram_system_prompts),
+          // Opened before the Program loads, so an unusable path fails fast.
+          speculation_log(options.speculation_log_path.empty()
+                              ? nullptr
+                              : std::make_unique<runtime::speculation::SpeculationLog>(
+                                    options.speculation_log_path)),
           program(model, program_options(options), device_context) {
         if (options.kv_ram_capacity_bytes != 0) { open_tiers(options); }
     }
@@ -316,7 +336,8 @@ public:
             disk->text_pool          = &program.kv_pool();
             disk->logical_page_bytes = paged_kv_logical_page_bytes(program.kv_pool());
         }
-        tiers = std::make_unique<tier::HostTiers>(options.kv_ram_capacity_bytes, std::move(disk));
+        tiers = std::make_unique<tier::HostTiers>(options.kv_ram_capacity_bytes,
+                                                  options.kv_ram_system_prompts, std::move(disk));
     }
 
     // Opens empty record `entry`'s Program lane for a host restore, Restored, with the plan's
@@ -481,9 +502,12 @@ public:
         entry.generated.clear();
         entry.tokens.clear();
         leave_retention(entry);
-        entry.next_input    = 0;
-        entry.disk_entry_id = 0;
-        entry.use_tick      = 0;
+        entry.next_input      = 0;
+        entry.disk_entry_id   = 0;
+        entry.use_tick        = 0;
+        entry.system_frontier = std::nullopt;
+        entry.system_restored = false;
+        entry.request_id      = 0;
         if (lane) { program.close_lane(*lane); }
     }
 
@@ -659,10 +683,13 @@ public:
             std::span<const TokenId>(decode_inputs).first(live),
             std::span<const std::int32_t>(spec_extents).first(live),
             std::span<const float>(spec_temperatures).first(live), any_masked ? &masks : nullptr);
-        const double seconds = seconds_since(started);
-        const auto width     = static_cast<std::size_t>(result.width);
-        const std::size_t k  = width - 1;
-        std::size_t i        = 0;
+        const double seconds       = seconds_since(started);
+        round_seconds              = seconds;
+        const auto width           = static_cast<std::size_t>(result.width);
+        const std::size_t k        = width - 1;
+        const bool logprobs        = !result.logprobs.empty();
+        constexpr std::size_t kTop = kMaximumTopLogprobs;
+        std::size_t i              = 0;
         for (std::size_t row = 0; row < batch; ++row) {
             if (round.row_errors.at(row)) {
                 round_counts.at(row) = 0;
@@ -683,6 +710,23 @@ public:
                         k * grid, entry.round_calibration.begin());
             std::copy_n(result.tokens.begin() + static_cast<std::ptrdiff_t>(i * width), width,
                         spec_tokens.begin() + static_cast<std::ptrdiff_t>(row * width));
+            if (logprobs) {
+                std::copy_n(result.logprobs.begin() + static_cast<std::ptrdiff_t>(i * width), width,
+                            spec_logprobs.begin() + static_cast<std::ptrdiff_t>(row * width));
+                const auto from = static_cast<std::ptrdiff_t>(i * width * kTop);
+                const auto to   = static_cast<std::ptrdiff_t>(row * width * kTop);
+                std::copy_n(result.top_ids.begin() + from, width * kTop, spec_top_ids.begin() + to);
+                std::copy_n(result.top_logprobs.begin() + from, width * kTop,
+                            spec_top_logprobs.begin() + to);
+            }
+            if (!result.proposal_q.empty()) {
+                constexpr auto kCandidates = static_cast<std::size_t>(ops::kDsparkCandidates);
+                for (std::size_t hop = 0; hop < k; ++hop) {
+                    const auto q =
+                        result.proposal_q.subspan((i * k + hop) * kCandidates, kCandidates);
+                    entry.round_top1.at(hop) = *std::max_element(q.begin(), q.end());
+                }
+            }
             round_counts.at(row)  = result.counts[i];
             entry.phase           = Phase::Sampled;
             pending_members.at(i) = lanes[row];
@@ -694,6 +738,14 @@ public:
         round.tokens        = std::span<const TokenId>(spec_tokens).first(batch * width);
         round.row_counts    = std::span<const std::int32_t>(round_counts).first(batch);
         round.row_stride    = static_cast<std::uint32_t>(width);
+        if (logprobs) {
+            round.logprobs = runtime::RoundLogprobs{
+                .token_logprobs = std::span<const float>(spec_logprobs).first(batch * width),
+                .top_ids = std::span<const TokenId>(spec_top_ids).first(batch * width * kTop),
+                .top_logprobs =
+                    std::span<const float>(spec_top_logprobs).first(batch * width * kTop),
+            };
+        }
         return round;
     }
 
@@ -724,31 +776,97 @@ public:
         entry.sampled.token = entry.round_tokens.at(published - 1);
     }
 
+    // Stores the lane's state at its system-prefix frontier F (its position now) as a system-prompt
+    // RAM entry: the pages of positions [0, F), the ledger (the prompt's first F tokens and the
+    // user token after them) and the live image with a fresh DSpark calibration, which is exactly
+    // the state a cold prefill of the prefix leaves (prefill splits at F either way). Nothing is
+    // stored for a request that may not write the cache or when the tier holds the prefix; a
+    // failed store is a counted drop. The image is copied on the device stream before the lane's
+    // next forward, and that forward also waits for the tier's page copies, since it writes the
+    // last page's rows at F and later.
+    void capture_system_prefix(LaneRecord& entry) {
+        if (!entry.cache_write || !entry.allow_reuse) { return; }
+        const Lane lane     = entry.lane.value();
+        const auto frontier = static_cast<std::uint32_t>(entry.appended);
+        const std::span<const TokenId> ledger =
+            std::span<const TokenId>(entry.prompt).first(static_cast<std::size_t>(frontier) + 1);
+        const tier::PrefixHash128 hash = tier::token_prefix_hash_at(ledger, frontier);
+        if (tiers->ram().has_system_prompt(tier::PrefixQuery{.tokens = ledger}, frontier, hash)) {
+            return;
+        }
+        TierLane& images = tier_lanes.at(entry_lane(entry));
+        try {
+            // The tier's host copy of the lane's previous image must be done before it is
+            // overwritten.
+            CUDA_CHECK(cudaEventSynchronize(images.fence.get()));
+            save_continuation_image(program, lane, SlotImage::Live,
+                                    runtime::speculation::PLessRequestCalibration{}, images.live,
+                                    device.stream);
+            CUDA_CHECK(cudaEventRecord(images.fence.get(), device.stream));
+            tier::RamCaptureSource source;
+            source.system_prompt             = true;
+            source.execution_frontier        = frontier;
+            source.ledger_frontier           = frontier + 1;
+            source.text_kv_valid             = frontier;
+            source.ledger                    = ledger;
+            source.hash_f                    = hash;
+            source.text                      = &program.kv_pages(lane);
+            source.text_pool                 = &program.kv_pool();
+            source.text_pages                = static_cast<std::uint32_t>(pages_for(frontier));
+            source.continuation              = images.live;
+            source.current_state.copies_done = images.fence.get();
+            source.stream                    = device.copy_stream;
+            device.order_copy_after_compute();
+            const tier::RamStoreResult stored = tiers->store(source, true, {});
+            if (stored.outcome == tier::RamStoreOutcome::Captured) {
+                tiers->ram().wait_entry_copies_on_stream(stored.entry_id, device.stream);
+            } else if (stored.outcome == tier::RamStoreOutcome::Oversize) {
+                tiers->ram().record_drop();
+            }
+        } catch (const std::bad_alloc&) { tiers->ram().record_drop(); }
+    }
+
+    // Appends the next super-chunk of the lane's prompt (Program::kSuperChunkTokens), split at
+    // the system-prefix frontier when it falls inside it.
     [[nodiscard]] runtime::PrefillStepResult run_prefill_step(LaneRecord& entry) {
         if (entry.phase != Phase::Prefill || !entry.lane || entry.appended >= entry.prompt.size()) {
             throw std::logic_error("deepseek-v4.1-flash lane has no prompt left to prefill");
         }
-        const auto started = Clock::now();
-        const std::span<const TokenId> remaining =
-            std::span<const TokenId>(entry.prompt).subspan(entry.appended);
+        const auto started      = Clock::now();
+        const std::size_t begin = entry.appended;
+        const std::size_t end =
+            std::min(entry.prompt.size(), begin + std::size_t{Program::kSuperChunkTokens});
         // Only the step that completes the prompt samples, under the session's first mask.
         const std::uint8_t row_masked[] = {static_cast<std::uint8_t>(masked(entry) ? 1 : 0)};
         prefill_rows.at(0)              = entry_lane(entry);
         const RoundMasks masks{.masked = row_masked,
                                .fill   = mask_fill(std::span(prefill_rows).first(1))};
-        const PrefillStep step =
-            program.prefill_step(*entry.lane, remaining, row_masked[0] != 0 ? &masks : nullptr);
+        PrefillStep step;
+        do {
+            std::size_t stop = end;
+            if (entry.system_frontier) {
+                stop = std::min(stop, std::size_t{*entry.system_frontier});
+            }
+            step = program.prefill_step(
+                *entry.lane, std::span<const TokenId>(entry.prompt).subspan(entry.appended),
+                row_masked[0] != 0 ? &masks : nullptr,
+                static_cast<std::int32_t>(stop - entry.appended));
+            entry.appended += static_cast<std::size_t>(step.consumed);
+            if (entry.system_frontier && entry.appended == *entry.system_frontier) {
+                capture_system_prefix(entry);
+                entry.system_frontier.reset();
+            }
+        } while (!step.complete && entry.appended < end);
         if (step.complete && row_masked[0] != 0) {
             if (const std::exception_ptr error = program.mask_errors()[0]) {
                 std::rethrow_exception(error);
             }
         }
-        entry.appended += static_cast<std::size_t>(step.consumed);
         entry.timings.prefill_seconds += seconds_since(started);
 
         runtime::PrefillStepResult result;
         result.summary                 = entry.begin;
-        result.processed_prompt_tokens = static_cast<std::uint32_t>(step.consumed);
+        result.processed_prompt_tokens = static_cast<std::uint32_t>(entry.appended - begin);
         // The prompt was copied when the lane opened; no host payload outlives it.
         result.host_input_consumed = true;
         result.complete            = step.complete;
@@ -788,6 +906,42 @@ public:
         if (tiers) { tier_lanes[static_cast<std::size_t>(entry_lane(entry))].current = false; }
     }
 
+    // Writes one settled round's records to the speculation log: a round record per row and the
+    // batch's timing record (its round time only; DeepSeek measures no transfer counters). A plain
+    // round of the DSpark Engine is a K0 round.
+    void log_round(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> published,
+                   bool speculative) noexcept {
+        namespace spec = runtime::speculation;
+        std::array<spec::SpeculationLogRecord, kMaxLanes + 1> logged;
+        const std::uint64_t batch = ++logged_batch;
+        const std::size_t k       = speculative ? static_cast<std::size_t>(spec_width) - 1 : 0;
+        const bool helper         = !program.options().expert_helper_pci.empty();
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            const LaneRecord& entry = records.at(lanes[row]);
+            const auto count        = static_cast<std::int32_t>(published[row]);
+            spec::LoggedSpeculationRound item{
+                .request     = entry.request_id,
+                .batch       = batch,
+                .concurrency = lanes.size(),
+                .helper      = helper,
+                .k           = k,
+                .extent      = speculative ? entry.round_extent : 0,
+                .accepted    = speculative ? std::min(entry.round_accepted, count) : 0,
+                .published   = count,
+                .full_walk   = count == (speculative ? entry.round_count : 1),
+                .sampler = spec::logged_sampler(entry.sampling.temperature, entry.sampling.p_less)};
+            std::copy_n(entry.round_top1.begin(), k, item.top1.begin());
+            logged.at(row) = item;
+        }
+        logged.at(lanes.size()) = spec::LoggedRoundTiming{.batch       = batch,
+                                                          .concurrency = lanes.size(),
+                                                          .k           = k,
+                                                          .helper      = helper,
+                                                          .replay_ms   = round_seconds * 1e3,
+                                                          .transfers   = false};
+        speculation_log->submit(std::span(logged).first(lanes.size() + 1));
+    }
+
     DeviceContext& device;
     const std::uint32_t capacity;
     // The last use_tick handed out.
@@ -795,6 +949,13 @@ public:
     const bool dspark;
     const bool adaptive;
     const std::int32_t ceiling;
+    // --kv-ram-system-prompts: the RAM tier's system-prompt entries at most (0: none).
+    const std::uint32_t system_prompt_limit;
+    // --speculation-log (null without it); its batch counter, and the wall time of the pending
+    // round's Program call.
+    std::unique_ptr<runtime::speculation::SpeculationLog> speculation_log;
+    std::uint64_t logged_batch = 0;
+    double round_seconds       = 0.0;
     Program program;
     // The host KV tiers (kv_tiers_impl.h), with --kv-ram-capacity only. The images outlive the
     // tiers, whose copies read and write them; the disk tier reads the RAM tier.
@@ -807,6 +968,13 @@ public:
     std::size_t spec_reference = 0;
     std::int32_t spec_width    = 0;
     std::array<TokenId, std::size_t{kMaxLanes} * (kDsparkBlock + 1)> spec_tokens{};
+    // The pending DSpark round's log probabilities, rows in the executor's order, when a row
+    // reports them (RoundLogprobs: [B][width] and [B][width][kMaximumTopLogprobs]).
+    std::array<float, std::size_t{kMaxLanes} * (kDsparkBlock + 1)> spec_logprobs{};
+    std::array<TokenId, std::size_t{kMaxLanes} * (kDsparkBlock + 1) * kMaximumTopLogprobs>
+        spec_top_ids{};
+    std::array<float, std::size_t{kMaxLanes} * (kDsparkBlock + 1) * kMaximumTopLogprobs>
+        spec_top_logprobs{};
     std::array<std::int32_t, kMaxLanes> spec_extents{};
     std::array<float, kMaxLanes> spec_temperatures{};
     std::array<std::uint8_t, kMaxLanes> spec_masked{};
@@ -1104,11 +1272,18 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
         entry.stats.rounds_per_draft.assign(static_cast<std::size_t>(kDsparkBlock) + 1, 0);
     }
     entry.begin = runtime::BeginSummary{
-        .prompt_tokens        = base.summary_.prompt_tokens,
-        .reused_prompt_tokens = reuse,
-        .prefix_reuse_path    = owned.summary().disk_reuse_path,
-        .prefix_reuse_source  = owned.summary().reuse_source,
+        .prompt_tokens                  = base.summary_.prompt_tokens,
+        .reused_prompt_tokens           = reuse,
+        .prefix_reuse_path              = owned.summary().disk_reuse_path,
+        .prefix_reuse_source            = owned.summary().reuse_source,
+        .system_prompt_cache_hit_tokens = entry.system_restored ? reuse : 0U,
     };
+    entry.system_restored = false;
+    entry.system_frontier.reset();
+    if (impl_->tiers && impl_->system_prompt_limit != 0) {
+        const std::optional<std::uint32_t> frontier = owned_prompt.system_prompt_frontier();
+        if (frontier && *frontier > reuse) { entry.system_frontier = frontier; }
+    }
     entry.phase = Impl::Phase::Prefill;
     try {
         return impl_->run_prefill_step(entry);
@@ -1125,10 +1300,12 @@ runtime::PrefillStepResult EngineProgram::advance_prefill_lane(std::uint32_t lan
 
 runtime::BatchedGeneratedRound
 EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
-                            std::span<const runtime::RoundBudget> budgets) {
+                            std::span<const runtime::RoundBudget> budgets,
+                            std::span<const std::uint64_t> request_ids) {
     Impl& self = *impl_;
     if (lanes.empty() || lanes.size() > static_cast<std::size_t>(self.program.lanes()) ||
-        budgets.size() != lanes.size()) {
+        budgets.size() != lanes.size() ||
+        (!request_ids.empty() && request_ids.size() != lanes.size())) {
         throw std::invalid_argument("deepseek-v4.1-flash decode membership is invalid");
     }
     if (self.pending_size != 0) {
@@ -1153,8 +1330,10 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         self.decode_lanes.at(row)  = *entry.lane;
         self.decode_inputs.at(row) = entry.sampled.token;
         logprobs                   = logprobs || entry.token_logprobs;
+        entry.request_id           = request_ids.empty() ? 0 : request_ids[row];
     }
-    if (self.dspark && !logprobs) {
+    // A DSpark round reports each licensed token's log probability from its verify column.
+    if (self.dspark) {
         if (std::optional<runtime::BatchedGeneratedRound> round =
                 self.speculative_round(lanes, budgets)) {
             return *round;
@@ -1170,6 +1349,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
                         std::span<SampledToken>(self.decode_next).first(batch),
                         any_masked ? &masks : nullptr);
     const double seconds = seconds_since(started);
+    self.round_seconds   = seconds;
     runtime::BatchedGeneratedRound round;
     // A mask failure other than a RequestError is a broken invariant: it fails the Engine before
     // any record changes.
@@ -1220,6 +1400,28 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         };
     }
     return round;
+}
+
+bool EngineProgram::speculation_logging() const noexcept {
+    return impl_->speculation_log != nullptr;
+}
+
+void EngineProgram::log_request_completion(std::uint64_t request, std::uint32_t prompt_tokens,
+                                           std::size_t output_tokens,
+                                           const ResolvedSamplingParameters& sampling,
+                                           std::optional<FinishReason> reason) noexcept {
+    namespace spec = runtime::speculation;
+    if (!impl_->speculation_log) { return; }
+    const spec::SpeculationLogRecord record = spec::LoggedSpeculationRequest{
+        .request       = request,
+        .prompt_tokens = prompt_tokens,
+        .output_tokens = output_tokens,
+        .sampler       = spec::logged_sampler(sampling.temperature, sampling.p_less),
+        .temperature   = sampling.temperature,
+        .outcome       = !reason                              ? spec::LoggedOutcome::Failed
+                         : *reason == FinishReason::Cancelled ? spec::LoggedOutcome::Cancelled
+                                                              : spec::LoggedOutcome::Completed};
+    impl_->speculation_log->submit(std::span(&record, 1));
 }
 
 std::uint32_t EngineProgram::prefill_remaining_tokens(std::uint32_t lane) const {
@@ -1277,8 +1479,9 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
             throw std::logic_error("deepseek-v4.1-flash publication is not a valid round prefix");
         }
     }
-    self.pending_size      = 0;
     const bool speculative = std::exchange(self.pending_speculative, false);
+    if (self.speculation_log) { self.log_round(lanes, accepted_tokens, speculative); }
+    self.pending_size = 0;
     if (speculative) {
         std::array<std::int32_t, kMaxLanes> published{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {

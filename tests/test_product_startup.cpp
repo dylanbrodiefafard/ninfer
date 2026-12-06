@@ -68,7 +68,7 @@ void check_deepseek_capacity() {
     options.max_concurrency = 17;
     rejects(options, "--max-concurrency");
 
-    // The RAM tier is opt-in up to 16 GiB; system-prompt entries and idle eviction stay off.
+    // The RAM tier is opt-in up to 16 GiB with system-prompt entries; idle eviction stays off.
     options.max_concurrency       = 4;
     options.kv_capacity           = KvCapacityPolicy::explicit_capacity(3000000);
     options.kv_ram_capacity_bytes = std::size_t{16} << 30;
@@ -76,11 +76,23 @@ void check_deepseek_capacity() {
     ++options.kv_ram_capacity_bytes;
     rejects(options, "--kv-ram-capacity must be at most");
     options.kv_ram_capacity_bytes = std::size_t{8} << 30;
-    options.kv_ram_system_prompts = 1;
-    rejects(options, "--kv-ram-system-prompts");
-    options.kv_ram_system_prompts = 0;
-    options.kv_idle_timeout       = 30;
+    options.kv_ram_system_prompts = 16;
+    DeepSeek::validate_options(options);
+    options.kv_idle_timeout = 30;
     rejects(options, "--kv-idle-timeout");
+    options.kv_idle_timeout.reset();
+
+    // The default nvfp4 KV format selects nothing; another format is rejected.
+    options.kv_cache = KvCacheStorage::BFloat16;
+    rejects(options, "--kv-dtype");
+    options.kv_cache = KvCacheStorage::Nvfp4;
+
+    // Telemetry: the speculation log needs DSpark, the route profile does not.
+    options.speculation_log_path      = "speculation.jsonl";
+    options.expert_route_profile_path = "routes.json";
+    DeepSeek::validate_options(options);
+    options.speculative = {};
+    rejects(options, "--speculation-log without --spec dspark");
 }
 
 void check_flash_next_concurrency() {

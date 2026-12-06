@@ -19,9 +19,13 @@
 //   admission_capacity                         {lanes, kv_capacity_tokens / 64, 0}
 //   start_prefill_lane, advance_prefill_lane   open_lane, reopen_lane (retained) or the fork's
 //                                              lane, then prefill_step (one super-chunk of
-//                                              16,384 tokens) per call; the session's mask is
-//                                              armed before the completing step
-//   decode_batch                               mask arming and one compact Program::decode
+//                                              16,384 tokens, split at a system-prefix frontier)
+//                                              per call; the session's mask is armed before the
+//                                              completing step
+//   decode_batch                               mask arming and one compact Program::decode, or
+//                                              with DSpark one Program::speculate round whose
+//                                              verify columns also give the licensed tokens'
+//                                              log probabilities
 //   resolve_prefill_lane, resolve_pending_batch the published token becomes the next input; a
 //                                              terminal row retains its Program lane
 //                                              (Program::retain_lane) or closes it
@@ -38,6 +42,7 @@
 //                                              restore opens an empty lane (open_lane) and
 //                                              its first prefill step loads the image
 //                                              (kv_tiers_impl.h)
+//   speculation_logging, log_request_completion the speculation log (--speculation-log)
 //   windows, live suspension, mixed prefill, context checkpoints
 //                                              absent: chunked execution is off
 //
@@ -57,6 +62,15 @@
 // tokens alone; a later prompt that extends an entry's frontier or turn checkpoint by
 // minimum_held_append() tokens restores it into an empty lane, bitwise the state the retained lane
 // held. Chunked execution stays off: retention, capture and restore follow request completion.
+//
+// System-prompt entries (--kv-ram-system-prompts N with the RAM tier): a chat prompt that opens
+// with a system turn and a user turn names its system-prefix frontier F
+// (PreparedPrompt::system_prompt_frontier). Its prefill splits at F, and when the tier holds no
+// entry of that prefix the step stores the lane's state there (its pages of [0, F), the ledger and
+// the live image with a fresh DSpark calibration: the append-only pool needs no page copy) as one
+// of at most N RAM-only system-prompt entries, which later conversations restore without
+// consuming them. Because every prompt of that prefix splits at F, a conversation resumed from the
+// entry continues exactly as its cold prefill would.
 
 #include "ninfer/types.h"
 #include "runtime/contract/transient_region.h"
@@ -237,9 +251,21 @@ public:
                        const OutputSession* output = nullptr);
     [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane,
                                                                   runtime::PrefillPace pace);
+    // `request_ids` (one per row, or empty) are the rows' opaque Engine ids, which the speculation
+    // log records.
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
-                 std::span<const runtime::RoundBudget> budgets);
+                 std::span<const runtime::RoundBudget> budgets,
+                 std::span<const std::uint64_t> request_ids = {});
+    // Whether the Engine writes the speculation log (--speculation-log); the executor then passes
+    // request ids to decode_batch and reports every request's completion.
+    [[nodiscard]] bool speculation_logging() const noexcept;
+    // Appends a request record to the speculation log (nothing without it); a null reason is a
+    // failed request.
+    void log_request_completion(std::uint64_t request, std::uint32_t prompt_tokens,
+                                std::size_t output_tokens,
+                                const ResolvedSamplingParameters& sampling,
+                                std::optional<FinishReason> reason) noexcept;
     [[nodiscard]] std::uint32_t prefill_remaining_tokens(std::uint32_t lane) const;
 
     [[nodiscard]] bool prefill_suspendable(std::uint32_t /*lane*/) const noexcept { return false; }
@@ -442,10 +468,10 @@ struct Package {
 
     // The presets of requests that opt out of p-less sampling (package.cpp).
     [[nodiscard]] static ModelSamplingDefaults sampling_defaults();
-    // Rejects the options plans/deepseek-v4.1-flash.md Section 1.4 rejects and those of later
-    // stages (an expert helper, speculation, constrained output is per request), a missing
-    // Engram tier, and bounds outside the Program's; std::invalid_argument names the option and
-    // the identity.
+    // Rejects the options plans/deepseek-v4.1-flash.md Section 1.4 rejects (among them a
+    // speculative backend other than DSpark, a KV dtype other than the default nvfp4, idle KV
+    // eviction and a speculation log without DSpark), a missing Engram tier, and bounds outside
+    // the Program's; std::invalid_argument names the option and the identity.
     static void validate_options(const EngineOptions& options);
     // Binds and materializes the dense model; the reader must outlive the call only.
     [[nodiscard]] static std::unique_ptr<LoadedModel>

@@ -1,8 +1,8 @@
 // The DeepSeek-V4.1-Flash output session the Engine drives: reasoning and content publication,
 // stop tokens and stop strings, model-stop and close eligibility, the reasoning-token budget
 // that forces the close, and constrained output (response formats rendered into the prompt,
-// grammar masks, schema-checked DSML calls). Binds the vocabulary of the artifact named by
-// NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and skips without it.
+// grammar masks, schema-checked DSML calls), and the system prefix a prepared chat names. Binds
+// the vocabulary of the artifact named by NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and skips without it.
 
 #include "vocabulary.h"
 
@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -115,6 +116,59 @@ std::string decode(const fi::Tokenizer& tokenizer, std::span<const ninfer::Token
     std::string text;
     for (const ninfer::TokenId id : ids) { text += tokenizer.token_bytes(id); }
     return text;
+}
+
+ninfer::ChatMessage text_message(ninfer::ChatRole role, std::string text) {
+    return ninfer::ChatMessage{.role  = role,
+                               .parts = {ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text,
+                                                             .text = std::move(text)}},
+                               .reasoning_content = {},
+                               .tool_calls        = {},
+                               .tool_call_id      = {}};
+}
+
+// The system prefix of a chat that opens with a system turn and a user turn: it ends before the
+// first user token and is shared by conversations that differ only after it.
+void system_prefix(const ds::Frontend& frontend) {
+    const std::string tool =
+        R"({"type":"function","function":{"name":"read_file","description":"Read a file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}})";
+    const auto agent = [&](std::vector<std::string> turns) {
+        ninfer::PromptInput input;
+        input.messages.push_back(
+            text_message(ninfer::ChatRole::System, "You are a careful coding agent."));
+        for (std::size_t turn = 0; turn < turns.size(); ++turn) {
+            input.messages.push_back(
+                text_message(turn % 2 == 0 ? ninfer::ChatRole::User : ninfer::ChatRole::Assistant,
+                             std::move(turns[turn])));
+        }
+        input.options.enable_thinking = true;
+        input.options.tool_jsons      = {tool};
+        return frontend.prepare(std::move(input));
+    };
+    const ds::PreparedPrompt first  = agent({"List the files."});
+    const ds::PreparedPrompt second = agent({"Fix the build.", "Done.", "Now the tests."});
+    const std::optional<std::uint32_t> frontier = first.system_prompt_frontier();
+    check(frontier.has_value() && *frontier > 2 && first.token_ids()[*frontier] == fi::kUserToken &&
+              second.system_prompt_frontier() == frontier &&
+              std::equal(first.token_ids().begin(), first.token_ids().begin() + *frontier,
+                         second.token_ids().begin()),
+          "two conversations of one system turn and tools share the prefix before the user");
+    ninfer::PromptInput tools_only        = user_prompt("List the files.", true);
+    tools_only.options.tool_jsons         = {tool};
+    const ds::PreparedPrompt inserted     = frontend.prepare(std::move(tools_only));
+    const std::optional<std::uint32_t> at = inserted.system_prompt_frontier();
+    check(at.has_value() && inserted.token_ids()[*at] == fi::kUserToken,
+          "the system turn inserted to carry tools is a system prefix");
+    check(!frontend.prepare(user_prompt("Hi", true)).system_prompt_frontier() &&
+              !frontend.prepare_tokens({fi::kBosToken, fi::kUserToken, 100, fi::kAssistantToken})
+                   .system_prompt_frontier(),
+          "a chat without a system turn and a token prompt have no system prefix");
+    ninfer::PromptInput assistant_first;
+    assistant_first.messages = {text_message(ninfer::ChatRole::System, "Be brief."),
+                                text_message(ninfer::ChatRole::Assistant, "Hello."),
+                                text_message(ninfer::ChatRole::User, "Hi")};
+    check(!frontend.prepare(std::move(assistant_first)).system_prompt_frontier(),
+          "a system turn not followed by a user turn has no system prefix");
 }
 
 // Constrained output through Frontend::prepare: response formats, the grammar's reasoning and
@@ -409,6 +463,7 @@ int main() {
               "a disabled EOS inside one round continues the turn: '" + text + "'");
     }
     constrained_output(frontend, *tokenizer);
+    system_prefix(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
 }

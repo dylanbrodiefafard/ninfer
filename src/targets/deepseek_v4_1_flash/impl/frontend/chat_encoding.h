@@ -90,6 +90,9 @@ struct ChatEncodingOptions {
 struct RenderedPrompt {
     std::string text;
     std::vector<ByteSpan> literal_spans;
+    // The conversation opens with a system turn (with the tools and response format it carries)
+    // followed by a user turn: the prompt's system prefix ends before its first user token.
+    bool system_prefix = false;
 };
 
 // The prompt of a conversation, from BOS through the generation header when the

@@ -60,7 +60,7 @@ are not evidence for helper mode.
 ## Traffic-derived tuning
 
 Collect ordinary local traffic with `--speculation-log PATH` and `--expert-route-profile PATH`.
-See the [serving telemetry contract](../serving.md#flash-next-traffic-telemetry). The former
+See the [serving telemetry contract](../serving.md#speculation-and-route-telemetry). The former
 appends settled DFlash2 lane-round/request statistics without publishing any token IDs or text;
 the latter keeps every five-minute cumulative routed-set snapshot of each process start. Collection does not
 change K, drafter temperature, expert ownership or request scheduling.

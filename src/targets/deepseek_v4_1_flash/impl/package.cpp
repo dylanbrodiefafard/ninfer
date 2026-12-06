@@ -54,8 +54,9 @@ void Package::validate_options(const EngineOptions& options) {
         throw std::invalid_argument("DeepSeek --max-concurrency must be in [1," +
                                     std::to_string(kMaxLanes) + "]");
     }
+    // The model defines its KV and state formats; the default nvfp4 selects nothing for it.
     reject(options.kv_cache != KvCacheStorage::Nvfp4,
-           "--kv-dtype (the state codecs are fixed by the model)");
+           "--kv-dtype other than the default nvfp4 (the model defines its KV and state formats)");
     reject(options.enable_vision, "Vision (--vision)");
     reject(!options.context_checkpoint_marks.empty(),
            "context checkpoints (--context-checkpoints)");
@@ -78,10 +79,8 @@ void Package::validate_options(const EngineOptions& options) {
         throw std::invalid_argument(
             "deepseek-v4.1-flash/gsq-rco-coder --kv-ram-capacity must be at most 16384 MiB");
     }
-    reject(options.kv_ram_system_prompts != 0,
-           "system-prompt RAM entries (--kv-ram-system-prompts)");
-    // The Engine checks that the SSD tier has the RAM tier in front of it
-    // (validate_kv_disk_options).
+    // The Engine checks that system-prompt entries (--kv-ram-system-prompts) and the SSD tier have
+    // the RAM tier (validate_kv_system_prompt_options, validate_kv_disk_options).
     reject(options.kv_idle_timeout.has_value() || options.kv_idle_headroom.has_value(),
            "idle KV eviction (--kv-idle-timeout, --kv-idle-headroom)");
     reject(options.sage_attn || options.keep_frac < 1.0F || options.xattn_tau < 1.0F,
@@ -106,8 +105,8 @@ void Package::validate_options(const EngineOptions& options) {
     reject(options.expert_residency.x4_starts.has_value() && options.expert_helper_pcis.empty(),
            "--expert-residency-x4-rate without --expert-helper-pci");
     static_cast<void>(resolve_expert_movement(options.expert_residency));
-    reject(!options.expert_route_profile_path.empty(), "--expert-route-profile yet");
-    reject(!options.speculation_log_path.empty(), "--speculation-log");
+    reject(!options.speculation_log_path.empty() && spec.backend != SpeculativeBackend::DSpark,
+           "--speculation-log without --spec dspark");
     reject(!options.use_cuda_graph, "eager decode (--no-cuda-graph)");
     if (options.ngram_table_path.empty()) {
         throw std::invalid_argument(

@@ -961,6 +961,11 @@ ExpertPlacement::~ExpertPlacement() {
     }
 }
 
+bool ExpertPlacement::host_resident(std::int32_t record) const {
+    if (directory_) { return directory_->location(record) == eo::ExpertLocation::Ram; }
+    return plan_.tiers.at(static_cast<std::size_t>(record)) == ExpertTier::Host;
+}
+
 std::uint64_t ExpertPlacement::slack_bytes() noexcept {
     std::uint64_t bytes = 0;
     for (const std::size_t record : class_bytes()) {

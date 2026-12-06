@@ -1,7 +1,8 @@
 #pragma once
 
-// Compiled routed-expert lookup counts (tokens naming each expert, per layer); placement
-// policy only, not model weights. Generator: tools/convert/deepseek_v4_1_flash/route_counts.py.
+// Compiled routed-expert lookup counts per layer (dump tokens naming each expert, or served
+// rounds' distinct hits); placement policy only, not model weights. Generator:
+// tools/convert/deepseek_v4_1_flash/route_counts.py.
 // Sources:
 // /ssdpool2nvme/local_llm/ninfer-dylan/out/sol/deepseek-v41/m0/dumps/teacher/routes.i16
 //   66127 tokens, SHA256=5d7fb97037714a1cf196006f4e35f7397d8909a44ca403afcbaa5d6b8380705c

@@ -48,7 +48,25 @@
 //     publish the same tokens with the same per-position acceptance, so the image carried the rings
 //     and the p-less calibration.
 //
+//   - system-prompt entries (--kv-ram-system-prompts 2): a chat that opens with a long system
+//     turn and tools stores its system prefix; another conversation of that system turn restores
+//     it without consuming it (a system cache hit of the prefix length) and equals its cold run
+//     bitwise, since every prompt of a system prefix splits its prefill there; a third distinct
+//     system turn past the limit evicts the least recently restored entry.
+//
 // Every tier Engine reports no execution window: chunked execution stays off with RAM on.
+//
+// With --dspark-logprobs it checks log probabilities under DSpark: a plain Engine's greedy run
+// with five alternatives per token is the reference; on an adaptive DSpark Engine the same request
+// drafts and accepts, publishes the same tokens with and without logprobs, every record names its
+// token as the verify column's argmax, and the log probabilities match the plain decode's within
+// the route tolerance; a logprob request batched with a plain one leaves both speculating.
+//
+// With --telemetry DIR an adaptive DSpark Engine writes DIR/speculation.jsonl and route profile
+// snapshots beside DIR/routes.json while it serves a solo and a three-request batch; once it is
+// destroyed, the log's sessions, rounds, batch timings and request records and the newest
+// snapshot's identity, shape and counts are checked. The files stay in DIR for the analyzer and
+// route_counts.py.
 //
 // The disk directory is created under TMPDIR (the disk tier tests run on the NVMe project pool).
 //
@@ -69,6 +87,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -567,6 +586,94 @@ void dspark(ninfer::Engine& engine) {
     }
 }
 
+// Greedy raw output with five ranked alternatives, so every published token carries its record.
+ninfer::RequestOptions observed(std::uint32_t outputs) {
+    ninfer::RequestOptions options = greedy(outputs);
+    options.output.raw             = true;
+    options.output.top_logprobs    = 5;
+    return options;
+}
+
+// Every published token's record of a greedy request: aligned with the tokens, a finite log
+// probability of at most zero, five alternatives in descending order and, since greedy publishes
+// each distribution's argmax (lowest id on ties, as the ranking), the token itself first with its
+// own log probability.
+void require_greedy_records(const ninfer::GenerationResult& result, const std::string& label) {
+    require(result.content_logprobs.size() == result.generated_token_ids.size(),
+            label + ": a published token has no logprob record");
+    for (std::size_t i = 0; i < result.content_logprobs.size(); ++i) {
+        const ninfer::TokenLogprob& record = result.content_logprobs[i];
+        const auto top                     = record.alternatives();
+        require(record.token == result.generated_token_ids[i] && std::isfinite(record.logprob) &&
+                    record.logprob <= 0.0F && top.size() == 5 && top[0].token == record.token &&
+                    top[0].logprob == record.logprob &&
+                    std::is_sorted(
+                        top.begin(), top.end(),
+                        [](const ninfer::TokenAlternative& a, const ninfer::TokenAlternative& b) {
+                            return a.logprob > b.logprob;
+                        }),
+                label + ": record " + std::to_string(i) + " is not the greedy token's");
+    }
+}
+
+// Log probabilities under DSpark against `reference`, a plain Engine's observed(kLogprobOutputs)
+// run of the same prompt. A record from the wrong verify column or row would miss by nats; the
+// verify route's arithmetic differs from decode's by the route floor.
+constexpr std::uint32_t kLogprobOutputs = 96;
+
+Tokens logprob_prompt() { return prompt_tokens(kShortPrompt, 950); }
+
+void dspark_logprobs(ninfer::Engine& engine, const ninfer::GenerationResult& reference,
+                     bool same_placement) {
+    const ninfer::GenerationResult plain =
+        run(engine, logprob_prompt(), greedy(kLogprobOutputs), "DSpark without logprobs");
+    const ninfer::GenerationResult reported =
+        run(engine, logprob_prompt(), observed(kLogprobOutputs), "DSpark logprobs");
+    for (const ninfer::GenerationResult* result : {&plain, &reported}) {
+        require(result->speculative.rounds > 0 && result->speculative.drafted_tokens > 0 &&
+                    result->speculative.accepted_tokens > 0,
+                "a DSpark request did not draft and accept");
+    }
+    require_equal(reported.generated_token_ids, plain.generated_token_ids,
+                  "DSpark with logprobs against without");
+    require(reported.speculative.accepted_per_position == plain.speculative.accepted_per_position,
+            "logprobs changed DSpark acceptance");
+    require_greedy_records(reported, "DSpark logprobs");
+    const auto agree = static_cast<std::size_t>(
+        std::ranges::mismatch(reported.generated_token_ids, reference.generated_token_ids).in1 -
+        reported.generated_token_ids.begin());
+    require(!same_placement || agree > 0, "DSpark's first token differs from plain decode's");
+    double total = 0.0;
+    double worst = 0.0;
+    for (std::size_t i = 0; i < agree; ++i) {
+        const double difference =
+            std::abs(static_cast<double>(reported.content_logprobs[i].logprob) -
+                     static_cast<double>(reference.content_logprobs[i].logprob));
+        total += difference;
+        worst = std::max(worst, difference);
+    }
+    const double mean = agree == 0 ? 0.0 : total / static_cast<double>(agree);
+    require(worst <= 0.5 && mean <= 0.05,
+            "DSpark logprobs differ from plain decode's: mean " + std::to_string(mean) + ", max " +
+                std::to_string(worst) + " over " + std::to_string(agree) + " tokens");
+    std::cout << "DSpark logprobs: " << reported.speculative.rounds << " rounds, "
+              << reported.speculative.accepted_tokens << " accepted drafts; against plain decode "
+              << agree << " equal tokens, mean |dlogprob| " << mean << ", max " << worst << '\n';
+
+    // A logprob request no longer turns speculation off for its batch.
+    ninfer::GenerationHandle with =
+        engine.submit(engine.prepare_tokens(prompt_tokens(kShortPrompt, 951), false), observed(64));
+    ninfer::GenerationHandle without =
+        engine.submit(engine.prepare_tokens(prompt_tokens(kShortPrompt, 952), false), greedy(64));
+    const ninfer::GenerationResult batched_with    = with.wait();
+    const ninfer::GenerationResult batched_without = without.wait();
+    require(batched_with.speculative.drafted_tokens > 0 &&
+                batched_without.speculative.drafted_tokens > 0,
+            "a logprob request turned DSpark off for its batch");
+    require_greedy_records(batched_with, "batched DSpark logprobs");
+    std::cout << "DSpark logprobs: a batched logprob request and a plain one both drafted\n";
+}
+
 // The host KV tier Engines: two lanes over a pool of one context, the RAM tier and, with a
 // directory, the SSD tier.
 ninfer::EngineOptions tier_options(const char* artifact, const char* engram,
@@ -723,6 +830,88 @@ void cancelled_eviction(ninfer::Engine& engine, const TierPrompts& prompts,
     static_cast<void>(settled_stats(engine));
 }
 
+// A chat of a long system turn with tools, then `task` as the user turn (thinking off).
+ninfer::PromptInput agent_chat(std::uint32_t system_seed, const std::string& task) {
+    std::string system = "You are a coding agent working in a large C++ repository.\n";
+    for (std::uint32_t rule = 0; rule < 260; ++rule) {
+        system += "Rule " + std::to_string(system_seed * 1000 + rule) +
+                  ": keep every change reviewed, tested and documented before it lands.\n";
+    }
+    ninfer::PromptInput input;
+    input.messages = {
+        ninfer::ChatMessage{.role  = ninfer::ChatRole::System,
+                            .parts = {ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text,
+                                                          .text = std::move(system)}}},
+        ninfer::ChatMessage{
+            .role  = ninfer::ChatRole::User,
+            .parts = {ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = task}}}};
+    input.options.enable_thinking = false;
+    input.options.tool_jsons      = {
+        R"({"type":"function","function":{"name":"read_file","description":"Read a text file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}})"};
+    return input;
+}
+
+ninfer::GenerationResult chat_turn(ninfer::Engine& engine, const ninfer::PromptInput& input,
+                                   ninfer::RequestOptions options, const std::string& label) {
+    const std::uint32_t outputs     = options.execution.requested_output_tokens;
+    ninfer::GenerationResult result = engine.generate(engine.prepare(input), std::move(options));
+    require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
+                result.generated_token_ids.size() == outputs,
+            label + ": output limit");
+    return result;
+}
+
+// System-prompt entries on a tier Engine with --kv-ram-system-prompts 2. The system turn is
+// about 5,000 tokens, so every prompt's prefill (system prefix and user turn) is one super-chunk.
+void system_prompts(ninfer::Engine& engine, bool same_placement) {
+    const ninfer::PromptInput first   = agent_chat(1, "List the build targets.");
+    const ninfer::PromptInput second  = agent_chat(1, "Explain why the unit tests fail.");
+    const ninfer::PromptInput third   = agent_chat(1, "Summarize the README.");
+    ninfer::RequestOptions cold       = greedy(kShortOutputs);
+    cold.execution.allow_prefix_reuse = false;
+    // A request without prefix reuse splits at the system prefix but stores nothing.
+    const Tokens second_cold =
+        chat_turn(engine, second, cold, "cold system-prompt turn").generated_token_ids;
+    require(engine.runtime_stats().kv_ram_system_prompt_entries == 0,
+            "a request without prefix reuse stored its system prefix");
+    const ninfer::GenerationResult stored =
+        chat_turn(engine, first, greedy(kShortOutputs), "system prefix capture");
+    require(stored.reused_prompt_tokens == 0 && stored.system_prompt_cache_hit_tokens == 0 &&
+                engine.runtime_stats().kv_ram_system_prompt_entries == 1,
+            "the first conversation did not store its system prefix");
+    // Neither the retained first conversation's frontier nor its turn checkpoint is a prefix of
+    // the second, so only the system entry matches.
+    const ninfer::GenerationResult hit =
+        chat_turn(engine, second, greedy(kShortOutputs), "system prefix restore");
+    require(hit.prefix_reuse_source == ninfer::PrefixReuseSource::HostRam &&
+                hit.prefix_reuse_path == ninfer::PrefixReusePath::AppendAtFrontier &&
+                hit.reused_prompt_tokens > 2000 &&
+                hit.system_prompt_cache_hit_tokens == hit.reused_prompt_tokens,
+            "the second conversation reused " + std::to_string(hit.reused_prompt_tokens) +
+                " tokens (system hit " + std::to_string(hit.system_prompt_cache_hit_tokens) +
+                "), not the system prefix");
+    if (same_placement) {
+        require_equal(hit.generated_token_ids, second_cold,
+                      "system prefix restore against the cold conversation");
+    }
+    const ninfer::GenerationResult again =
+        chat_turn(engine, third, greedy(kShortOutputs), "second system prefix restore");
+    require(again.system_prompt_cache_hit_tokens == hit.system_prompt_cache_hit_tokens,
+            "a restore consumed the system-prompt entry");
+    (void)chat_turn(engine, agent_chat(2, "List the build targets."), greedy(1),
+                    "second system turn");
+    (void)chat_turn(engine, agent_chat(3, "List the build targets."), greedy(1),
+                    "third system turn");
+    const ninfer::RuntimeStats stats = settled_stats(engine);
+    require(stats.kv_ram_system_prompt_entries == 2 && stats.kv_ram_system_prompt_restores >= 2 &&
+                stats.kv_ram_system_prompt_evictions >= 1,
+            "the system-prompt limit did not hold two entries and evict the least recent");
+    std::cout << "system prompts: a " << hit.system_prompt_cache_hit_tokens
+              << "-token prefix restored twice"
+              << (same_placement ? ", equal to the cold conversation" : "")
+              << "; the limit evicted the least recent entry\n";
+}
+
 // Removes the test's disk directory however the test ends.
 struct TemporaryDirectory {
     explicit TemporaryDirectory(std::filesystem::path where) : path(std::move(where)) {
@@ -816,6 +1005,140 @@ void kv_tiers(const char* artifact, const char* engram) {
         std::cout << "DSpark RAM tier: frontier, turn checkpoint and p-less continuation restored"
                   << (stable_arithmetic(options) ? ", equal to their references\n" : "\n");
     }
+    {
+        ninfer::EngineOptions options = tier_options(artifact, engram, {});
+        options.kv_ram_system_prompts = 2;
+        ninfer::Engine engine(options);
+        system_prompts(engine, stable_arithmetic(options));
+    }
+}
+
+// DSpark Engine options: adaptive drafting under a K5 ceiling.
+ninfer::EngineOptions dspark_options(const char* artifact, const char* engram) {
+    ninfer::EngineOptions options      = engine_options(artifact, engram, kLanes * kContext);
+    options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
+    options.speculative.draft_tokens   = 5;
+    options.speculative.adaptive_draft = true;
+    return options;
+}
+
+void logprobs(const char* artifact, const char* engram) {
+    ninfer::GenerationResult reference;
+    {
+        const ninfer::EngineOptions options = engine_options(artifact, engram, kLanes * kContext);
+        ninfer::Engine engine(options);
+        reference = run(engine, logprob_prompt(), observed(kLogprobOutputs), "plain logprobs");
+        require_greedy_records(reference, "plain decode logprobs");
+    }
+    const ninfer::EngineOptions options = dspark_options(artifact, engram);
+    ninfer::Engine engine(options);
+    dspark_logprobs(engine, reference, stable_arithmetic(options));
+}
+
+// The JSONL records of `path`, which must all parse.
+std::vector<nlohmann::json> jsonl(const std::filesystem::path& path) {
+    std::ifstream input(path);
+    require(input.good(), "cannot read " + path.string());
+    std::vector<nlohmann::json> rows;
+    for (std::string line; std::getline(input, line);) {
+        rows.push_back(nlohmann::json::parse(line));
+    }
+    return rows;
+}
+
+void telemetry(const char* artifact, const char* engram, const std::filesystem::path& directory) {
+    const std::filesystem::path log  = directory / "speculation.jsonl";
+    const std::filesystem::path stem = directory / "routes.json";
+    require(std::filesystem::is_directory(directory) && !std::filesystem::exists(log),
+            "--telemetry needs an existing directory without a speculation log");
+    std::uint64_t requests = 0;
+    {
+        ninfer::EngineOptions options     = dspark_options(artifact, engram);
+        options.speculation_log_path      = log;
+        options.expert_route_profile_path = stem;
+        ninfer::Engine engine(options);
+        (void)run(engine, prompt_tokens(kShortPrompt, 960), greedy(64), "logged solo request");
+        ++requests;
+        std::vector<ninfer::GenerationHandle> handles;
+        handles.push_back(engine.submit(
+            engine.prepare_tokens(prompt_tokens(kShortPrompt, 961), false), p_less(64, 31)));
+        handles.push_back(engine.submit(
+            engine.prepare_tokens(prompt_tokens(kShortPrompt, 962), false), observed(64)));
+        handles.push_back(engine.submit(
+            engine.prepare_tokens(prompt_tokens(kShortPrompt, 963), false), greedy(64)));
+        for (ninfer::GenerationHandle& handle : handles) {
+            require(handle.wait().generated_token_ids.size() == 64, "logged batch: output limit");
+            ++requests;
+        }
+    }
+    // The Engine is gone: the writer drained its queue and the Program wrote its final snapshot.
+    const std::vector<nlohmann::json> rows = jsonl(log);
+    require(!rows.empty() && rows.front() == nlohmann::json{{"type", "session"}, {"version", 1}},
+            "the speculation log does not open with its session");
+    std::uint64_t request_records = 0, round_records = 0, timing_records = 0, drafted = 0;
+    std::size_t widest = 0;
+    for (const nlohmann::json& row : rows) {
+        const std::string type = row.at("type");
+        if (type == "request") {
+            require(row.at("outcome") == 0 && row.at("output_tokens") == 64,
+                    "a request record is not a completed 64-token request");
+            ++request_records;
+        } else if (type == "round") {
+            const auto k = row.at("k").get<std::size_t>();
+            require(row.at("id").get<std::uint64_t>() > 0 && k <= 5 && row.at("top1").size() == k &&
+                        row.at("published").get<int>() <= row.at("extent").get<int>() + 1,
+                    "a round record is malformed: " + row.dump());
+            drafted += k;
+            widest = std::max(widest, row.at("c").get<std::size_t>());
+            ++round_records;
+        } else if (type == "timing") {
+            require(row.at("replay_ms").get<double>() > 0 && !row.contains("tail_misses") &&
+                        row.at("valid") == true,
+                    "a timing record is malformed: " + row.dump());
+            ++timing_records;
+        } else {
+            require(type == "drops" && row.at("count") == 0, "unexpected record: " + row.dump());
+        }
+    }
+    require(request_records == requests && round_records > timing_records && timing_records > 0 &&
+                drafted > 0 && widest >= 2,
+            "the speculation log lacks requests, rounds, timings or a batched round");
+    // The newest snapshot of the start's directory (stem.<seconds>-<unique>).
+    std::filesystem::path newest;
+    std::size_t snapshots = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        if (!entry.is_directory() ||
+            !entry.path().filename().string().starts_with("routes.json.")) {
+            continue;
+        }
+        for (const auto& file : std::filesystem::directory_iterator(entry.path())) {
+            if (file.path().extension() != ".json") { continue; }
+            ++snapshots;
+            if (newest.empty() || file.path().filename() > newest.filename()) {
+                newest = file.path();
+            }
+        }
+    }
+    require(snapshots >= 2, "the route profile lacks its startup and shutdown snapshots");
+    std::ifstream input(newest);
+    const nlohmann::json profile = nlohmann::json::parse(input);
+    std::uint64_t lookups        = 0;
+    const auto& matrix           = profile.at("decode_lookups");
+    require(matrix.size() == 40, "the route profile is not [40][192]");
+    for (const auto& layer : matrix) {
+        require(layer.size() == 192, "the route profile is not [40][192]");
+        for (const auto& count : layer) { lookups += count.get<std::uint64_t>(); }
+    }
+    require(profile.at("identity") == nlohmann::json{{"model_id", "deepseek-v4.1-flash"},
+                                                     {"weights_id", "gsq-rco-coder"}} &&
+                profile.at("rounds").get<std::uint64_t>() > 0 && lookups > 0 &&
+                profile.at("codecs").at("iq").at("decode_lookups") == lookups &&
+                !profile.contains("movement"),
+            "the route profile's identity, rounds or counts are wrong");
+    std::cout << "telemetry: " << round_records << " round, " << timing_records << " timing and "
+              << request_records << " request records; " << snapshots
+              << " route snapshots, the newest with " << lookups << " lookups over "
+              << profile.at("rounds") << " rounds\n";
 }
 
 } // namespace
@@ -828,14 +1151,20 @@ int main(int argc, char** argv) {
                      "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM are required\n";
         return 77;
     }
-    const bool tiers = argc == 2 && std::string_view(argv[1]) == "--kv-tiers";
-    if (argc > 1 && !tiers) {
-        std::cerr << "usage: " << argv[0] << " [--kv-tiers]\n";
+    const std::string_view mode = argc >= 2 ? std::string_view(argv[1]) : std::string_view();
+    const bool tiers            = argc == 2 && mode == "--kv-tiers";
+    const bool logprob_mode     = argc == 2 && mode == "--dspark-logprobs";
+    const bool telemetry_mode   = argc == 3 && mode == "--telemetry";
+    if (argc > 1 && !tiers && !logprob_mode && !telemetry_mode) {
+        std::cerr << "usage: " << argv[0]
+                  << " [--kv-tiers | --dspark-logprobs | --telemetry DIR]\n";
         return 2;
     }
     try {
-        if (tiers) {
-            kv_tiers(artifact, engram);
+        if (tiers || logprob_mode || telemetry_mode) {
+            if (tiers) { kv_tiers(artifact, engram); }
+            if (logprob_mode) { logprobs(artifact, engram); }
+            if (telemetry_mode) { telemetry(artifact, engram, argv[2]); }
             std::cout << "PASS\n";
             return 0;
         }
@@ -854,10 +1183,7 @@ int main(int argc, char** argv) {
         }
         capacity_waits(artifact, engram);
         {
-            ninfer::EngineOptions options    = engine_options(artifact, engram, kLanes * kContext);
-            options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
-            options.speculative.draft_tokens = 5;
-            options.speculative.adaptive_draft = true;
+            const ninfer::EngineOptions options = dspark_options(artifact, engram);
             ninfer::Engine engine(options);
             dspark(engine);
             concurrency(engine, stable_arithmetic(options));

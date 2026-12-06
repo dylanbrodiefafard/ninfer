@@ -193,8 +193,8 @@ The RTX 5090 tree investigation is in
 | `--expert-residency-gen5-rate N` | adaptive only: 5090 <-> RAM exchanges started per settled boundary (0 stops them) | `1` |
 | `--expert-residency-x4-rate N` | adaptive with a helper only: exchanges touching the helper started per settled boundary (0 stops them) | `1` |
 | `--expert-residency-gate on\|off` | Flash-Next adaptive only: with `on`, start 5090 <-> helper exchanges only while the helper's busy time exceeds the 5090's by 5%. Rejected for DeepSeek, which never plans direct exchanges between GPUs | `on` |
-| `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
-| `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL to a regular file (not a symlink); see [format and collection](serving.md#flash-next-traffic-telemetry) | unset |
+| `--expert-route-profile PATH` | Flash-Next and DeepSeek-V4.1-Flash: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH`; see [format and collection](serving.md#speculation-and-route-telemetry) | unset |
+| `--speculation-log PATH` | Flash-Next DFlash2 or DeepSeek-V4.1-Flash DSpark: append numeric lane-round, batch-timing and request statistics as JSONL to a regular file (not a symlink); see [format and collection](serving.md#speculation-and-route-telemetry) | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. Other targets reject it | `a8` |
 | `--capture-context-checkpoint` | pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
@@ -331,8 +331,8 @@ mirrored expert runs on the RTX 5090 instead. KV takes the lowest extents back f
 they hold, so both classes shrink as the KV pool fills. KV/cache pressure does not itself change
 helper ownership; adaptive residency can change it based on live lookups.
 DeepSeek does not maintain mirrors or flex slots; adaptive residency exchanges records between host
-RAM and either GPU's fixed slots. Flash-Next's `--expert-route-profile PATH` writes statistics and
-is **not** a helper placement input flag.
+RAM and either GPU's fixed slots. `--expert-route-profile PATH` writes statistics and is **not** a
+helper placement input flag.
 There is no runtime profile JSON sidecar. Startup verifies byte-preserving uploads and a
 cross-device nonce before readiness; missing/unsupported devices, allocation, registration or
 exchange errors fail startup without CUDA-only fallback. Startup sizes the helper's expert bank
@@ -362,7 +362,8 @@ numerical comparisons and diagnostics. The prepared prompt must fit
 `--max-context`; generation stops at the remaining context capacity when necessary.
 
 DeepSeek-V4.1-Flash caps `--max-context` at 1,048,576 tokens and `--kv-capacity` at 3,000,000
-shared tokens. It uses model-defined state formats, not `--kv-dtype`. Auto reserves one max
+shared tokens. The model defines its KV and state formats, so `--kv-dtype` accepts only its
+default `nvfp4`, which selects nothing for DeepSeek; `bf16` and `int8` are rejected. Auto reserves one max
 context rounded up to 64-token pages for each lane (one lane in the CLI). In
 [`ninfer-serve`](serving.md#execution-behavior), DeepSeek allows `--max-concurrency 1..16`;
 Qwen remains at `1..12`. If the total exceeds 46,875 pages (3,000,000 tokens), choose an
@@ -378,8 +379,10 @@ regenerated reply) prefills from there; one that diverges earlier runs cold.
 The RAM tier is opt-in: `--kv-ram-capacity N` (8192 MiB recommended, at most 16384) stores a
 retained lane in pinned host RAM before admission releases it, and a later prompt that extends its
 frontier or turn checkpoint restores it exactly; `--kv-disk-capacity` and `--kv-disk-location` add
-the SSD tier behind it ([serving](serving.md#execution-behavior)). `--kv-ram-system-prompts`,
-`--kv-idle-timeout` and `--kv-idle-headroom` are rejected.
+the SSD tier behind it ([serving](serving.md#execution-behavior)). `--kv-ram-system-prompts N`
+keeps up to N RAM-only system-prefix entries, so a new conversation that shares only the system
+turn and tools prefills only its own turns. `--kv-idle-timeout` and `--kv-idle-headroom` are
+rejected.
 
 **qwen3.8-27b.** `--kv-capacity N` controls the shared physical Main Text KV pool independently
 and is rounded up to the 64-token page size. `--kv-capacity auto` loads the selected weights,
