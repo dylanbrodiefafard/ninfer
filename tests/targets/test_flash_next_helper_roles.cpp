@@ -177,11 +177,12 @@ int main() {
                                                         ExpertHelperRoles::Ordered);
                   }),
                   "ordered accepted a chipset hot helper against a faster CPU path");
-            check(reject_deepseek(tree.path(), reversed, {},
-                                  "not GPU-qualified; expert-helper roles:"),
-                  "DeepSeek did not refuse a valid two-helper topology at the qualification gate");
+            const auto deepseek =
+                validate_expert_helper_option(reversed, {}, "deepseek-v4.1-flash", tree.path());
+            check(deepseek && deepseek->hot == 1 && deepseek->cold() == 0,
+                  "DeepSeek did not admit a valid two-helper topology with the CPU helper hot");
             check(reject_deepseek(tree.path(), reversed, ExpertHelperRoles::Ordered, "is slower"),
-                  "DeepSeek did not validate ordered roles before the qualification gate");
+                  "DeepSeek accepted ordered roles with a slower hot helper");
             check(!validate_expert_helper_option({&chipset, 1}, {}, "deepseek-v4.1-flash",
                                                  tree.path()),
                   "DeepSeek one-helper startup unexpectedly resolved roles");
@@ -196,8 +197,9 @@ int main() {
                 "DeepSeek accepted equal path capacity despite the wrong link class");
             add_chain(tree.path(), cpu_chain("0000:00:01.5", "16", 0x40));
             add_chain(tree.path(), cpu_chain("0000:00:01.6", "8", 0x50));
-            check(reject_deepseek(tree.path(), {"0000:42:00.0", "0000:52:00.0"}, {},
-                                  "not GPU-qualified"),
+            const std::vector<std::string> fast{"0000:42:00.0", "0000:52:00.0"};
+            check(validate_expert_helper_option(fast, {}, "deepseek-v4.1-flash", tree.path())
+                      .has_value(),
                   "DeepSeek refused independent paths faster than the minimum classes");
             add_chain(tree.path(), cpu_chain("0000:00:01.5", "16", 0x60));
             check(reject_deepseek(tree.path(), {"0000:42:00.0", "0000:62:00.0"}, {},
