@@ -4812,12 +4812,173 @@ fusion. S13d stays conditional on its prose result.
 3. Pair-fused mailbox control (S13e `5753f64f4`).
 4. Pair adaptive residency (S12o `67115f77e`) and KV-backed 5090 flex mirrors (S12n
    `7bd27966d`, off by default; lost 0.4–4.5% with one helper).
-5. S13d decision on the pair; L2 prefetch re-priced with measured pair acquire windows.
+5. S13d decision on the pair (not merged on `deepseek-pair`; see the runbook below); L2
+   prefetch re-priced with measured pair acquire windows.
 6. DSpark re-priced on the pair.
 7. K13 packed concurrent prefill (`deepseek-s11c`; modeled 1.3× for two helpers).
 8. C1-only singleton down epilogue (S13b; −0.3 to −1.8% helper chain latency at B1 in the
    standalone test); dispatch it only at batch width 1.
 9. Served C16 qualification on the final topology, then product limits.
+
+**Pair bring-up runbook (2026-12-05).** Branch `deepseek-pair` (worktree
+`out/worktrees/deepseek-pair`, from `5a783153b`) holds every pair-only item, merged so the day
+the second R9700 is installed is spent on GPU qualification. Scripts live in that worktree's
+`out/tmp-pair/` (ignored by git; they reference only that worktree, `/build` and `/ai`); the
+P5 code and prose panels (16 each) and the S12k served prompts are copied into it, so no other
+stage worktree is needed. Every step below is a locked GPU step through `gpu-step.sh`, which takes
+the 5090 queue lock, the R9700 coordination lock and the build lock, waits for six idle samples
+(the 5090 through `docker exec ninfer-builder-dual-gpu nvidia-smi`, the R9700s through sysfs),
+checks host RAM and `GPU-STOP`, and runs its command in the container under `nice -n -10`.
+
+Branch contents, in first-parent order (A/B arms are adjacent commits):
+
+| Commit | Item | Default |
+|---|---|---|
+| `f0f345293` | pair admission: startup refuses only links below Gen5 x8 hot / Gen4 x4 cold | — |
+| `90e3a0ac4` | S12j static pair, symmetric mirrors; C16-wide partition and Mapped import | static pair |
+| `847a23938` | S12n KV-backed flex mirrors | off (`--expert-flex-mirrors`) |
+| `76d6ac897` | S13e fused pair publish and acquire+join | on (pair decode) |
+| `9b5e4593a` | S15e fused route selection at T ≤ 8 | on (pair decode) |
+| `89ddc4442` | S12o adaptive pair residency | off (`--expert-residency adaptive`) |
+| `87a36a449` | S16a R9700 import/group fusion (pair Mapped and Split48 routes) | on |
+| `8941606bf` | S16b captured index hoist | on |
+| (next) | contract text and this runbook | — |
+
+Not on the branch: S13d (its prearmed narrow wire is a one-helper mailbox layout that S13e's
+fused pair publication bypasses; a pair version would be new design inside
+`iq_pair_mailbox_publish`, and it lost prose up to 3.9% on one helper) and S15b (one-helper
+fused route select; S15e carries the same ranking kernel, NaN-last fix included, into the pair
+publish, and pair P5 cannot exercise the one-helper path). K13 packed concurrent prefill
+(`deepseek-s11c`) is 23 staged files on `632e64420`, 109 commits behind; it touches sparse MQA,
+the shared executor, Forward and Program and needs a full re-port (after S13a, C16 and the pair
+merges) plus helper-on packed P5, real Engine and sparse-MQA GPU checks before any pair timing.
+Modeled 1.3× burst TTFT on the pair; it is not part of the first night.
+
+**Before the window (CPU, any time).** Build the A/B arms (P5 only) and the head (all targets)
+with `out/tmp-pair/build.sh`, one build at a time (about 12 min per P5 arm and 30 min for the
+full head at `-j 8`):
+
+```
+cd /ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-pair
+out/tmp-pair/build.sh                                         # /build/deepseek-pair (head)
+for r in 847a23938 76d6ac897 9b5e4593a 89ddc4442 87a36a449; do out/tmp-pair/build.sh --rev $r ninfer_deepseek_v4_1_flash_p5; done
+```
+
+`--rev` exports the commit to `out/tmp-pair/src-<rev>` and builds `/build/deepseek-pair-<rev>`.
+The head build is `8941606bf`'s arm (the runbook commit changes only text).
+
+**Step 0: install and container (no GPU process, about 10 min).** Stop the production server.
+Read the new card from KFD sysfs (no GPU context): `out/tmp-pair/find-helpers.sh` prints each
+gfx1201 node's ROCm UUID, PCI address, render node and current link. Cross-check the UUID with
+`/opt/rocm/bin/rocminfo | grep -E 'Uuid|gfx1201|BDFID'` (rocminfo prints the BDF as a decimal
+`BDFID`: bus × 256 + device × 8 + function). Never use the iGPU at
+`7c:00.0`. Then recreate the builder with both helper render nodes, keeping `/src`, `/models`,
+`/ai`, the `/build` volume and production's proxy alias and address:
+
+```
+out/tmp-pair/recreate-container.sh GPU-<second uuid>
+export PAIR_COLD_PCI=<second pci> PAIR_COLD_UUID=GPU-<second uuid>
+export NINFER_GPU_NO_START=<ISO date> NINFER_GPU_FINISH=<ISO date>   # the authorized window
+```
+
+`recreate-container.sh` runs `scripts/dev-setup-dual-gpu.sh` with
+`NINFER_DUAL_HELPER_ROCM_UUID=GPU-c2146e1b61370523,<second>`, `NINFER_DUAL_SERVE_NETWORK=proxy`,
+`NINFER_DUAL_SERVE_ALIAS=ninfer` and `NINFER_DUAL_SERVE_IP=172.20.0.19`, and prints the
+container's visible-device variables, devices and networks for a check. Put the new card's
+render node and UUID into production's own startup before restarting it.
+
+**Step 1: link and both mailboxes (about 15 min, never cut).** The hot card must be on a
+Gen5 x8 or wider CPU root and the cold one at least Gen4 x4 on an independent path (startup
+refuses otherwise, and `find-helpers.sh` shows the trained links). The mailbox transport test
+against each card in turn (`ninfer_expert_mailbox_test` alone honors
+`NINFER_EXPERT_MAILBOX_HELPER_PCI`; its siblings use the hot card), then the HIP and pair Ops
+(CUDA mapped-host mock and exact oracles), then memcheck on the pair mailbox; never racecheck
+cross-device mailbox code:
+
+```
+for pci in 0000:13:00.0 $PAIR_COLD_PCI; do
+  out/tmp-pair/gpu-step.sh pair 600 env NINFER_EXPERT_MAILBOX_HELPER_PCI=$pci \
+    ctest --test-dir /build/deepseek-pair -R '^ninfer_expert_mailbox_test$' --output-on-failure
+done
+out/tmp-pair/gpu-step.sh pair 900 ctest --test-dir /build/deepseek-pair --output-on-failure \
+  -L hip -E 'real|flash_next|^ninfer_expert_mailbox_test$'
+out/tmp-pair/gpu-step.sh pair 600 ctest --test-dir /build/deepseek-pair --output-on-failure \
+  -R 'ninfer_iq_(pair_mailbox|pair_round_partition|expert_partition|clamped_experts)_test'
+out/tmp-pair/gpu-step.sh pair 900 compute-sanitizer --tool memcheck \
+  /build/deepseek-pair/tests/ninfer_iq_pair_mailbox_test
+```
+
+Pass: every case passes on both cards (word atomicity runs 60 s per direction), and memcheck
+reports no error. Stop the night on any failure here.
+
+**Step 2: static pair correctness (about 20 min, never cut).** P5 with both helpers, ranked
+band placement, static residency, 16 lanes, 1,100-token prompts, 32 steps, no timing: graph
+against eager bit identity (B1/B4/B16 and verify W4), batched and verify columns against solo
+within the route floor (mean KL 0.025, top-1 0.95), greedy samples against argmax, and the 7,680
+settled records. Then the pair against one helper on the same build (code only), the
+cross-topology KL, which changes which records are rounded to BF16 and so is not bitwise:
+
+```
+out/tmp-pair/gpu-step.sh pair 900 out/tmp-pair/p5.sh check static code deepseek-pair
+out/tmp-pair/gpu-step.sh pair 900 out/tmp-pair/p5.sh check static prose deepseek-pair
+out/tmp-pair/gpu-step.sh pair 900 out/tmp-pair/p5.sh check topo-pair code deepseek-pair \
+  --logit-output out/tmp-pair/runs/topo-pair/pair.logits
+out/tmp-pair/gpu-step.sh single 900 out/tmp-pair/p5.sh check topo-single code deepseek-pair \
+  --logit-output out/tmp-pair/runs/topo-single/single.logits
+out/tmp-pair/venv/bin/python out/tmp-pair/topology-kl.py out/tmp-pair/runs/topo-single/single.logits \
+  out/tmp-pair/runs/topo-pair/pair.logits
+```
+
+**Step 3: pair P5 ABBA, ranked by expected value.** Each item is A1 B1 B2 A2 teacher-forced
+timing over 16 lanes at B1/B4/B8/B12/B16, p-less 1.5, 128 rounds per cell, code then prose
+(`report.py` applies the merge rule: both paired differences positive and their mean beyond the
+larger within-arm drift in every cell, none slower). About 8 min code and 13 min prose per item.
+
+| Rank | Item | A arm | B arm | Extra | Cut? |
+|---:|---|---|---|---|---|
+| 1 | S15e fused route select | `deepseek-pair-76d6ac897` | `deepseek-pair-9b5e4593a` | — | no |
+| 2 | S16a import/group fusion | `deepseek-pair-89ddc4442` | `deepseek-pair-87a36a449` | — | no |
+| 3 | S12o adaptive residency (prose first) | `deepseek-pair` static | `deepseek-pair` adaptive | `PAIR_B_ARGS='--expert-residency adaptive'` | no |
+| 4 | S13e fused control | `deepseek-pair-847a23938` | `deepseek-pair-76d6ac897` | — | yes, first optional |
+| 5 | S16b index hoist | `deepseek-pair-87a36a449` | `deepseek-pair` | — | yes |
+| 6 | S12n flex mirrors at 3M KV | `deepseek-pair` | `deepseek-pair` flex | `--kv-capacity 3000000`, `PAIR_B_ARGS=--expert-flex-mirrors` | yes, cut first |
+
+```
+out/tmp-pair/gpu-step.sh pair 1200 out/tmp-pair/p5.sh abba s15e code deepseek-pair-76d6ac897 deepseek-pair-9b5e4593a
+out/tmp-pair/gpu-step.sh pair 1500 out/tmp-pair/p5.sh abba s15e prose deepseek-pair-76d6ac897 deepseek-pair-9b5e4593a
+out/tmp-pair/gpu-step.sh pair 1500 env PAIR_B_ARGS='--expert-residency adaptive' \
+  out/tmp-pair/p5.sh abba s12o prose deepseek-pair deepseek-pair
+out/tmp-pair/gpu-step.sh pair 1500 env PAIR_B_ARGS=--expert-flex-mirrors \
+  out/tmp-pair/p5.sh abba s12n code deepseek-pair deepseek-pair --kv-capacity 3000000
+```
+
+and likewise for the other rows. Items are stacked: an arm includes every earlier commit, so a
+rejected item is reverted (`git revert -m 1 <merge>`) and later arms are rebuilt before their
+own ABBA. S15e has the most direct per-layer saving (the router Op leaves the critical path at
+B1–B8), S16a won code on one helper at every width with prose inside drift, and S12o decides
+the production residency mode: the one-helper prose panel was tail-bound and the pair can hold
+every record. S13e is the design base for S15e and is kept unless it is slower beyond drift.
+S16b won only code B1/B4 on one helper; S12n lost 0.4–4.5% with one helper.
+
+**Step 4: served C16 (about 25 min, never cut).** Fresh servers on the head build with the
+residency chosen in step 3, C16, 8,192 max context, 131,072 shared KV tokens, speculation off,
+p-less 1.5, seed 7711, 512-token cap: eight code warm waves then two measured, 24 prose warm
+waves then two measured; the measured mean decode width must be at least 15.84:
+
+```
+out/tmp-pair/gpu-step.sh pair 2400 out/tmp-pair/serve/serve-run.sh c16 deepseek-pair static code:8:2 prose:24:2
+```
+
+Compare with the one-helper S14a record (code 483.3, prose 433.3 client tok/s).
+
+**Budget.** Core (steps 0–2, ranks 1–3 and step 4): about 2 h 10 min of locked GPU time
+including startup and teardown. Optional ranks 4–6 add about 1 h 10 min; run them in rank
+order while the window allows, and cut from the bottom. Record every result (pass/fail, gains
+and drifts, GPU time) under a dated night-window section here, then merge only qualified items.
+
+**Afterwards.** DSpark re-pricing on the pair, the S13b C1-only singleton down epilogue
+(dispatch only at width 1), the K13 re-port, per-layer acquire traces for both helpers, the
+3M/DSpark smoke on the pair and product limits follow, in the order of the list above.
 
 **Round-3 targets (2026-12-03).** A Fable review of the S14d profile (`deepseek-s14d`
 `260132b23`) ranked items 1–6. Those items are bit-identical and transfer to two helpers. The

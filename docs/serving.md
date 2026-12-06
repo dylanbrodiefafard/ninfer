@@ -957,7 +957,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | qwen3.8-flash-next: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. deepseek-v4.1-flash: N MiB of unlocked host RAM holding the Engram table's highest-ranked rows (`off` holds none). qwen3.8-27b rejects it | `off`; deepseek-v4.1-flash 4096 |
-| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`. Repeatable once with a distinct address; two addresses resolve roles but two-helper execution is refused ([CLI](cli.md#experimental-flash-next-expert-helper)) | unset |
+| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`. Repeatable once with a distinct address; two addresses resolve roles; Flash-Next refuses two-helper execution and DeepSeek runs it, unqualified, on qualifying links ([CLI](cli.md#experimental-flash-next-expert-helper)) | unset |
 | `--expert-helper-roles auto\|ordered` | With two `--expert-helper-pci` addresses only (rejected otherwise): the hot-helper rule ([CLI](cli.md#experimental-flash-next-expert-helper)) | `auto` with two addresses |
 | `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
@@ -1184,9 +1184,9 @@ The address must be a complete hexadecimal domain:bus:device.function (device 00
 0–7); it is normalized to lowercase. Empty/malformed addresses, a different model identity or
 an OFF build are rejected. There is no request JSON field or per-request toggle; OpenAI and
 Anthropic schemas are unchanged. Omitting the flag keeps expert computation on the CUDA path.
-A second address resolves the hot and cold roles but does not enable two-helper execution.
-DeepSeek validates the PCIe link classes and refuses before creating a device context or uploading
-weights; see [CLI](cli.md#experimental-flash-next-expert-helper). The server environment needs
+A second address resolves the hot and cold roles. Flash-Next does not enable two-helper
+execution; DeepSeek validates the PCIe link classes before creating a device context or uploading
+weights and then runs the unqualified pair; see [CLI](cli.md#experimental-flash-next-expert-helper). The server environment needs
 `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` and `HIP_VISIBLE_DEVICES=0`: HIP also honors
 `CUDA_VISIBLE_DEVICES` as its device filter, which hides the R9700 when it selects the NVIDIA
 primary (see [CLI](cli.md#experimental-flash-next-expert-helper)). `--expert-residency adaptive`

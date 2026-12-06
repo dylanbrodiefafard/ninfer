@@ -404,8 +404,9 @@ a subset of the routed experts in decode, verification and prefill; one RTX 5090
 remains the primary. Routing, shared experts, the draft network and all request state stay on
 CUDA. This is not a general ROCm port or
 a multi-GPU Engine. The flag defaults off; ordinary OFF builds discover no HIP toolchain and
-reject the option explicitly. A second address is accepted for startup validation only;
-[two-helper execution is refused](docs/cli.md#experimental-flash-next-expert-helper).
+reject the option explicitly. A second address resolves the helper roles; Flash-Next
+[refuses two-helper execution](docs/cli.md#experimental-flash-next-expert-helper) and
+DeepSeek runs its not yet qualified pair on qualifying links.
 See the [dual-card build recipe](docs/maintainer/code-quality.md#opt-in-dual-card-development-container).
 
 Dual-card runs need `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` (the `Uuid` of the `gfx1201` agent

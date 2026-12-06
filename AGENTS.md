@@ -155,7 +155,8 @@ at settled boundaries, following volume-decayed counts of distinct routed record
 decode/verification forward. The intended deployment uses the 5090 and two R9700s. Its
 unqualified no-tail adaptive candidate exchanges same-class records between the three cards via
 pinned staging and refills peer mirrors using the same traffic counts. Two-helper execution
-remains refused before device allocation until hardware qualification. The experimental opt-in
+starts only on independent paths of at least Gen5 x8 hot and Gen4 x4 cold capacity and is not
+yet hardware-qualified (plans/deepseek-v4.1-flash.md Section 8.4). The experimental opt-in
 `--expert-flex-mirrors` lends wholly unreserved KV extents to primary copies of helper records
 with static helper residency or the adaptive pair candidate. KV admission retires those copies
 before reusing the pages. Prefill uses only durable records. With a helper, earlier traffic can
