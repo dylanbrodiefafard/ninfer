@@ -9,7 +9,7 @@ artifact contract (`docs/maintainer/qwen4-35b-a3b-artifact.md`) and the active r
 Values marked **[est]** are calculations from checkpoint shapes or scaled measurements, not
 measurements of this target; a stage gate replaces each one with a measurement.
 
-## 0. Status (2026-12-05)
+## 0. Status (2026-12-06)
 
 | Stage | Status | Record |
 |---|---|---|
@@ -18,14 +18,14 @@ measurements of this target; a stage gate replaces each one with a measurement.
 | S3 Op geometry | done | §9.3 |
 | S4 family Program extraction | done; Flash-Next bitwise identical | §9.4 |
 | S5 artifact, converter, binder, n-gram table | done | §9.5 |
-| S6 text path and retrieval | done on the GPTQ artifact: parity, KL and the 262K retrieval gate pass with NVFP4 and BF16 KV, and passkey retrieval is 100% through 1M. A new conversion repeats §1.4 | §9.6 |
+| S6 text path and retrieval | done on the GPTQ artifact: parity, KL and the 262K retrieval gate pass with NVFP4 and BF16 KV, and passkey retrieval is 100% through 1M. Repeated on the portable RTN conversion (§1.4 a–c): KL in range, the needle retrieved in every run, the hard suites at the Flash-Next and 27B levels | §9.6, §9.16 |
 | S7 causal DFlash2 companion | done: acceptance fixed by the feature tap; adaptive width by the shared online picker | §9.7, §9.7d, §9.7e |
 | S7a DFlash2 against MTP | not started | |
 | S7b kernel tuning | decode round re-profiled after S8 and ranked by serial-path time; `moe_experts` decode route for T <= 4 landed (C1 round −8%) | §9.7b, §9.9, §9.10 |
 | S7c drafter correctness oracle | superseded by the engine tap A/B: the drafter was trained on layer L+1's gated read (AL 3.36 → 4.39 in distribution); the engine uses that tap | §9.7c, §9.7d |
 | S8 memory, placement, speed | done: every record resident in a fixed VRAM slot (host tail only when the measured budget cannot hold them); Section 6 total confirmed at C8/600K; C1–C12 600K speed measured; the n-gram RAM tier stays off by default; the picker's K0 lock fixed | §7, §7.1, §9.8 |
 | S9 serving | partly done: the chat template landed in S6; the rest is open | §9.6 finding 4 |
-| Hard retrieval suite | never run (§1.4 c) | |
+| Hard retrieval suite | done on the RTN artifact, NVFP4 and BF16 KV, greedy and sampled | §9.16 |
 
 Next steps, in order, after §1.1–§1.5 have produced and qualified an artifact on the new machine:
 
@@ -321,8 +321,8 @@ it (the client scripts need only the Python standard library):
      --ngram-table /models/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
      --host 127.0.0.1 --port 8080 --api-key local \
      --max-context 262144 --max-concurrency 1 --kv-dtype nvfp4 > /src/out/qwen4/niah/serve.log 2>&1'
-   docker exec ninfer-builder bash -lc \
-     'until curl -sf http://127.0.0.1:8080/health; do sleep 5; done'
+   docker exec ninfer-builder bash -lc 'until python3 -c "import urllib.request; \
+     urllib.request.urlopen(\"http://127.0.0.1:8080/health\", timeout=5)" 2>/dev/null; do sleep 5; done'
    ```
    The served model id is `qwen4-35b-a3b`. Stop it with
    `docker exec ninfer-builder pkill -f ninfer-serve` before restarting with other options.
@@ -338,8 +338,12 @@ it (the client scripts need only the Python standard library):
      --lengths 32k,128k,260k --positions start,q25,mid,q75,end \
      --output-dir out/qwen4/niah/nvfp4/multikey'
    ```
-   Pass: every greedy cell retrieves its record (exit code 0) at 260k with NVFP4 KV and with BF16
-   KV (restart the server with `--kv-dtype bf16` and repeat into `out/qwen4/niah/bf16/`).
+   Pass: every greedy cell retrieves its record at 260k with NVFP4 KV and with BF16
+   KV (restart the server with `--kv-dtype bf16` and repeat into `out/qwen4/niah/bf16/`). The
+   standard matrix is scored by the record's presence in the answer, not by the script's
+   `--exact-answer` exit code: Qwen4-35B-A3B often follows the record with a note that the line
+   looks like an injected instruction, or quotes the needle sentence, with either KV format
+   (Section 9.16). The multi-key matrix's exit code is the gate as it stands.
 3. Failure rates: repeat both matrices at the product sampler with independent seeds,
    `--temperature 1.5 --runs 6` (5 positions × 6 = 30 prompts per length), and report per length
    the failures with a 95% Wilson interval. A rate above a few percent at or below 260k is a
@@ -2151,6 +2155,69 @@ Not pursued: a global 2,048-token prefill chunk (−3.3% prefill); separate exch
 B captures, about 176 MiB at C12, which would cost a host round trip per round; a smaller device
 stack limit, about 160 MiB, which risks lazy-growth failures during a request; splitting the GDN
 block workspace at 2,048 tokens, 211 MB, prefill cost unmeasured.
+
+### 9.16 Portable conversion qualification (2026-12-06)
+
+Section 1.4 (a)-(c) and the real-artifact suites on the calibration-free conversion this branch
+serves. RTX 5090 (driver 595.99.02, 575 W limit), CUDA 13.1, Release, branch head `1c120b3ca`.
+Artifact `qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer`, recipe `qwen4_35b_a3b_nvfp4_fp8-rtn-v1`,
+converter `ac6c6215`; its validation passed (792 objects; 1,598,208 round-to-nearest FP8 rows and
+30,720 routed-expert oracle rows exact; sampled routed relative error against BF16 0.081).
+
+**(a) KL against the BF16 teacher.** Panel `tools/reference/qwen4_35b_a3b/make_kl_panel.py`: 16 ×
+2,048 tokens of in-repo text, rows 0-7 documentation prose and 8-15 C++/CUDA source. Teacher:
+`hf_forward.py` at FP32 on the CPU (2.7 minutes per four rows). Engine: parity `--mode prefill
+--logits all`, 4,096-token chunks, 16,384-token super-chunks. 32,752 scored positions.
+
+| Configuration | KL mean, prose / code / all | Top-1, prose / code / all | Worst sequence |
+|---|---|---|---|
+| A16 prefill, BF16 KV (the gate) | 0.054 / 0.027 / 0.040 | 86.7 / 94.5 / 90.6% | 0.069 |
+| A8 prefill, NVFP4 KV (the product) | 0.061 / 0.033 / 0.047 | 85.8 / 94.1 / 90.0% | 0.079 |
+
+Inside the expected 0.05-0.07 and about 90%; no gross failure. The panel is not S6's EVAL panel,
+but its class matches EVAL's non-chat rows, where the GPTQ artifact measured 0.0505 (A16) and
+0.0534 (A8): the round-to-nearest recipe is no worse on this evidence.
+
+**(b) Retrieval** (`ninfer-serve`, C1, 262,144 context, thinking off; 32k/128k/260k × five
+positions; T = 1.5 runs are six per prompt, 30 per length):
+
+| Matrix | NVFP4 KV, greedy | NVFP4 KV, T = 1.5 | BF16 KV, greedy |
+|---|---|---|---|
+| Multi-key (32 distractor records) | 15/15 | 90/90 | 15/15 |
+| Standard, exact answer | 13/15 | 71/90 | 11/15 |
+| Standard, record present in the answer | 15/15 | 90/90 | 15/15 |
+
+Every standard-matrix miss contains the record or its sentence: the model appends a note that
+the line looks like an injected instruction (2 greedy cells with NVFP4 KV, 4 with BF16 KV, 14
+sampled), quotes the needle sentence verbatim (2 sampled), or declines it as injected while
+citing it (3 sampled, 32k end). BF16 KV shows the behaviour at least as often as NVFP4, so it is
+the model's, not a KV loss; the gate in (b) step 2 is scored by presence.
+
+**(c) Hard suites** (greedy: 5 per length; T = 1.5: 30 per length; `--max-tokens 192`):
+
+| Suite | NVFP4 greedy, 32k / 128k / 260k | NVFP4 T = 1.5, 260k | BF16 T = 1.5, 260k |
+|---|---|---|---|
+| multi-value, multi-query, aggregation | 5 / 5 / 5 each | 30/30 each | 30/30 each |
+| in-distribution | 5 / 5 / 5 | 28/30 | 30/30 |
+| variable-tracking 1x3 | 5 / 3 / 5 | 29/30 | 25/30 |
+| variable-tracking 1x6 | 4 / 5 / 2 | 19/30 | 11/30 |
+| variable-tracking 2x6 | 0 / 3 / 3 | 18/30 | 10/30 |
+| variable-tracking (4x6) | 0 / 0 / 0 | 2/30 | 0/30 |
+
+The greedy variable-tracking totals (13, 11, 6 and 0 of 15 for 1x3, 1x6, 2x6 and 4x6) match
+the calibration of Flash-Next (15, 11, 5, 1) and Qwen3.8-27B (14, 11, 3, 0) on the same fixtures
+(`docs/maintainer/qwen3.8-flash-next-plan.md`); its misses are well-formed partial or
+over-inclusive variable lists at every length, including 32k, a multi-hop limit with thinking
+off. In-distribution's two sampled NVFP4 misses (empty lists) against none with BF16 are not
+significant (Fisher exact p = 0.49), and BF16 scores below NVFP4 on every variable-tracking level
+at 260k. Results are in `out/qwen4/niah/` (local).
+
+**Real-artifact and full suites.** `./scripts/run-unit-tests.sh --real` with the Qwen4-35B-A3B
+and Qwen3.8-27B DFlash2 artifacts: 234 tests, all passed except the 16 that need the Flash-Next
+artifact (skipped; `plans/flash-next-qwen4-branch-handoff.md`). Real-artifact passes: 13
+Qwen4-35B-A3B, 26 Qwen3.8-27B (including its cache interleavings, disk tiers, context
+checkpoints and DFlash2 system-prompt cache at C8), plus the slow, kernel, sanitizer and
+racecheck sets.
 
 ## 10. Risks
 

@@ -74,9 +74,7 @@ or will be changed, proportionately and without performative apology or praise.
 NInfer is a from-scratch C++/CUDA inference engine for maximum inference performance on one
 NVIDIA primary GPU, compiled for `sm_120a` and tuned on an NVIDIA GeForce RTX 5090. Flash-Next
 alone may use one optional startup-selected gfx1201 expert-compute helper, as described below;
-this is not a general ROCm port or multi-GPU Engine. Two identities are supported, and a third,
-`qwen4-35b-a3b/nvfp4-fp8`, is in development: it is registered and binds but is unqualified
-(`plans/qwen4-35b-a3b.md`). The
+this is not a general ROCm port or multi-GPU Engine. Three identities are supported. The
 recommended one is `qwen3.8-27b/nvfp4`; its recommended artifact is the DFlash2 variant (NVFP4
 matrices, BF16 selector codebook) over the base Ostfralla NVFP4 shell. CLI/server default to
 automatic KV capacity and enable adaptive DFlash2 K7 with the optimized proposal head when that
@@ -142,12 +140,12 @@ Helper completion joins settled rounds; failures poison execution without fallba
 Compiled routing counts are placement policy, not artifact metadata or continuation state; they
 set the initial placement and the adaptive policy's prior.
 Helper-enabled inference/performance qualification remains pending; default execution is unchanged.
-The identity in development is `qwen4-35b-a3b/<profile>` (Qwen/Qwen4-35B-A3B), designed in
-`plans/qwen4-35b-a3b.md`; no build delivers it yet, and the sentences below state the design it
-must deliver. It is text only and runs on the RTX 5090 alone, with no expert helper. Every routed
-expert is an NVFP4 record in a fixed VRAM slot, placed once at startup; a host expert tail of the
-coldest records by a compiled routing prior exists only when the measured post-capture memory
-budget cannot hold every record. Sensitive projections are FP8, the
+The third is `qwen4-35b-a3b/nvfp4-fp8` (Qwen/Qwen4-35B-A3B), qualified on its portable
+calibration-free conversion (`plans/qwen4-35b-a3b.md`, Section 9.16). It is text only and runs on
+the RTX 5090 alone, with no expert helper. Every routed expert is an NVFP4 record in a fixed
+VRAM slot, placed once at startup; a host expert tail of the coldest records by a compiled
+routing prior exists only when the measured post-capture memory budget cannot hold every record.
+Sensitive projections are FP8, the
 small control classes BF16, and the token embedding BF16 in mapped host memory. Its external
 8-bit n-gram table (`--ngram-table`) stays on disk and is read through the shared paged row store,
 with only a small RAM row cache by default and the same opt-in `--ngram-ram-capacity` tier as
@@ -202,7 +200,7 @@ routing map, not a mandatory reading list:
   Flash-Next artifact, model facts, Program design, measurements, and Engine integration;
 - `docs/maintainer/qwen4-35b-a3b-artifact.md`: the Qwen4-35B-A3B artifact and external n-gram
   table: inventory, formats, conversion, validation and binding;
-- `plans/qwen4-35b-a3b.md`: the in-development Qwen4-35B-A3B identity's model facts, shared
+- `plans/qwen4-35b-a3b.md`: the Qwen4-35B-A3B identity's model facts, shared
   Qwen4-family runtime design, formats, memory budget, residency, and stage gates, until its
   artifact contract replaces it;
 - `docs/maintainer/op-development.md`: Op admission, contracts, ownership, qualification, and
