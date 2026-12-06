@@ -34,8 +34,8 @@ namespace ninfer::ops {
  * not written while the call runs. The oracle evaluates the sum in FP64 from the represented BF16
  * inputs. Accumulation is FP32: T=1 at the value and key shapes (2560 and 10240 rows at K = 2560,
  * 2048 and 8192 rows at K = 2048) uses IEEE FP32 fused multiply-adds (a GEMV); every other point
- * uses tensor-core MMA accumulators (a small-T route for T <= 48, a GEMM beyond and for T >= 2 at
- * the key shapes), in route-specific reduction orders. FP32
+ * uses tensor-core MMA accumulators (a small-T route up to 192-512 tokens by shape, a GEMM beyond
+ * and for T >= 2 at the key shapes), in route-specific reduction orders. FP32
  * outputs store the accumulator unrounded; BF16 outputs round it once to nearest even.
  * No workspace or persistent state. Invalid arguments throw std::invalid_argument. Asynchronous
  * on stream and graph-capturable for a fixed T.

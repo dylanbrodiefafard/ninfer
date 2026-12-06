@@ -20,13 +20,20 @@ namespace {
 // Routes, by output rows N and tokens T (public-Op measurements on RTX 5090 in bench/README.md, at
 // K = 2560; the K = 2048 shapes of Qwen4-35B-A3B take the route of their K = 2560 counterpart,
 // unmeasured):
-//   - small-T MMA (below) for T <= 48 at N in {64, 96, 128, 288, 512, 544}, T = 1 included, and
-//     for T = 2..48 at the value shapes N = 2560 (K = 2560) and N = 2048 (K = 2048);
+//   - small-T MMA (below), T = 1 included, for T <= 512 at N in {64, 96, 128, 288} and T <= 384 at
+//     N in {512, 544}, and for T = 2..192 at the value shapes N = 2560 (K = 2560) and N = 2048
+//     (K = 2048);
 //   - the GEMV for T = 1 at the value shapes and the key shapes N = 10240 (K = 2560) and N = 8192
 //     (K = 2048); at K = 2560 it reads the weight at 73% and 89% of the sustained DRAM roof;
-//   - the tensor-core GEMM for T > 48, and for every T >= 2 at the key shapes, where it reads the
-//     50 MiB K = 2560 weight at 74% of the roof.
-constexpr std::int32_t kSmallTMaxTokens = 48;
+//   - the tensor-core GEMM beyond those token counts, and for every T >= 2 at the key shapes, where
+//     it reads the 50 MiB K = 2560 weight at 74% of the roof.
+// The small-T limits are the measured crossovers. Below them the GEMM launches too few CTAs (one
+// 128-token tile per 32 or 64 output rows: 3 to 40 CTAs) and costs 29-47 us per call whatever T
+// is, which verification batches above 48 tokens (C >= 7 lanes of K >= 6 drafts) and short
+// prefill chunks hit.
+constexpr std::int32_t kSmallTNarrowMaxTokens = 512;
+constexpr std::int32_t kSmallTWideMaxTokens   = 384;
+constexpr std::int32_t kSmallTWholeMaxTokens  = 192;
 
 // T=1 at the value and key shapes: one GEMV CTA per four output rows. Eight warps, two per row
 // interleaving 256-value halves of each 512-value K phase (2560 = 5 phases, 2048 = 4).
@@ -69,10 +76,11 @@ struct SmallTSchedule {
     static constexpr int kRowsPerCta              = 8 * RowTiles;
 };
 
-// Measured schedules. Each keeps its launch within one wave of the 170 SMs: Narrow launches
-// N/8 * div_up(T,16) CTAs (N below 512 for every T <= 48, N in {512, 544} for T <= 32), Wide
-// N/16 * div_up(T,16) (N in {512, 544}, T = 33..48), and Whole N/16 = 160 (N = 2560, T = 2..48;
-// 128 at N = 2048). The N = 288 Narrow launch reaches 108 CTAs at T = 48.
+// Measured schedules. Narrow launches N/8 * div_up(T,16) CTAs (N below 512 for every
+// T <= kSmallTNarrowMaxTokens, N in {512, 544} for T <= 32), Wide N/16 * div_up(T,16) (N in
+// {512, 544}, T = 33..kSmallTWideMaxTokens), and Whole N/16 * div_up(T,48) (N = 2560: 160 CTAs per
+// 48 tokens; 128 at N = 2048). Through T = 48 each launch fits one wave of the 170 SMs; beyond, a
+// launch spans several waves and each further token tile re-reads its CTA's weight rows from L2.
 using SmallTNarrow = SmallTSchedule<1, 8, SmallTTokenSplit::PerTile>;
 using SmallTWide   = SmallTSchedule<2, 8, SmallTTokenSplit::PerTile>;
 using SmallTWhole  = SmallTSchedule<2, 8, SmallTTokenSplit::Whole>;
@@ -374,14 +382,14 @@ void launch_small_t_tiles(const __nv_bfloat16* x, const __nv_bfloat16* weight, E
     CUDA_CHECK(cudaGetLastError());
 }
 
-// Precondition: 1 <= tokens <= kSmallTMaxTokens.
+// Precondition: 1 <= tokens <= the schedule's small-T limit. A Whole schedule covers up to three
+// token tiles per CTA and splits more tokens across the grid's y dimension in groups of three.
 template <class Geometry, class Schedule, class Element>
 void launch_small_t(const __nv_bfloat16* x, const __nv_bfloat16* weight, Element* y,
                     std::int32_t tokens, cudaStream_t stream) {
     if constexpr (Schedule::kTokenSplit == SmallTTokenSplit::PerTile) {
         launch_small_t_tiles<Geometry, Schedule, 1>(x, weight, y, tokens, stream);
     } else {
-        static_assert(kSmallTMaxTokens == 3 * kSmallTTokenTile);
         if (tokens <= kSmallTTokenTile) {
             launch_small_t_tiles<Geometry, Schedule, 1>(x, weight, y, tokens, stream);
         } else if (tokens <= 2 * kSmallTTokenTile) {
@@ -435,13 +443,13 @@ void launch_problem(const __nv_bfloat16* x, const __nv_bfloat16* weight, Element
     } else if constexpr (N == 2560 || N == 2048) {
         if (tokens == 1) {
             launch_decode<Geometry>(x, weight, y, stream);
-        } else if (tokens <= kSmallTMaxTokens) {
+        } else if (tokens <= kSmallTWholeMaxTokens) {
             launch_small_t<Geometry, SmallTWhole>(x, weight, y, tokens, stream);
         } else {
             launch_gemm<Geometry>(x, weight, y, tokens, stream);
         }
     } else if constexpr (N < 512) {
-        if (tokens <= kSmallTMaxTokens) {
+        if (tokens <= kSmallTNarrowMaxTokens) {
             launch_small_t<Geometry, SmallTNarrow>(x, weight, y, tokens, stream);
         } else {
             launch_gemm<Geometry>(x, weight, y, tokens, stream);
@@ -449,7 +457,7 @@ void launch_problem(const __nv_bfloat16* x, const __nv_bfloat16* weight, Element
     } else {
         if (tokens <= 2 * kSmallTTokenTile) {
             launch_small_t<Geometry, SmallTNarrow>(x, weight, y, tokens, stream);
-        } else if (tokens <= kSmallTMaxTokens) {
+        } else if (tokens <= kSmallTWideMaxTokens) {
             launch_small_t<Geometry, SmallTWide>(x, weight, y, tokens, stream);
         } else {
             launch_gemm<Geometry>(x, weight, y, tokens, stream);

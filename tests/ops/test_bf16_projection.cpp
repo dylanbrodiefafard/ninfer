@@ -125,12 +125,15 @@ int main() {
     if (require_cuda() != 0) { return 1; }
     try {
         int failures = 0;
-        // Routes: the small-T MMA for T <= 48 (T = 1 too below 2560 rows; tiles of 16 tokens, and
-        // 512/544 rows widen their CTAs above 32 tokens), the GEMV for T = 1 at 2560 and 10240
-        // rows, and the GEMM beyond (128-token tiles; every T >= 2 at 10240 rows).
+        // Routes: the small-T MMA (T = 1 too below 2560 rows; tiles of 16 tokens, and 512/544 rows
+        // widen their CTAs above 32 tokens) through 512 tokens below 512 rows, 384 at 512/544 rows
+        // and 192 at 2560 rows (whole-T CTAs of up to 48 tokens, more across the grid), the GEMV
+        // for T = 1 at 2560 and 10240 rows, and the GEMM beyond (128-token tiles; every T >= 2 at
+        // 10240 rows).
         for (const std::int32_t rows : {96, 128, 512, 544, 2560}) {
             for (const std::int32_t tokens :
-                 {1, 2, 3, 4, 8, 15, 16, 17, 20, 32, 33, 47, 48, 49, 128, 300}) {
+                 {1,  2,  3,  4,  8,   15,  16,  17,  20,  32,  33,  47, 48,
+                  49, 56, 96, 97, 128, 192, 193, 300, 384, 385, 512, 513}) {
                 failures += run_case(rows, tokens, 17U * static_cast<std::uint32_t>(rows + tokens));
             }
         }
@@ -139,14 +142,15 @@ int main() {
         }
         // Each small-T schedule (per-tile 8-row, per-tile 16-row, whole-T) with 16-byte operands.
         for (const auto& [rows, tokens] :
-             {std::pair{96, 20}, std::pair{128, 1}, std::pair{544, 16}, std::pair{544, 33},
-              std::pair{512, 40}, std::pair{2560, 16}, std::pair{2560, 17}, std::pair{2560, 40}}) {
+             {std::pair{96, 20}, std::pair{96, 300}, std::pair{128, 1}, std::pair{544, 16},
+              std::pair{544, 33}, std::pair{512, 40}, std::pair{512, 200}, std::pair{2560, 16},
+              std::pair{2560, 17}, std::pair{2560, 40}, std::pair{2560, 100}}) {
             failures += run_case(rows, tokens, 5U + static_cast<std::uint32_t>(rows + tokens),
                                  OperandPlacement::Offset16);
         }
-        // Qwen4-35B-A3B GDN a|b gates [64,2048]: the narrow small-T MMA through T=48 and the GEMM
+        // Qwen4-35B-A3B GDN a|b gates [64,2048]: the narrow small-T MMA through T=512 and the GEMM
         // beyond, at both operand placements.
-        for (const std::int32_t tokens : {1, 2, 8, 16, 17, 48, 49, 128, 300}) {
+        for (const std::int32_t tokens : {1, 2, 8, 16, 17, 48, 49, 128, 300, 512, 513}) {
             failures += run_case(64, tokens, 29U + static_cast<std::uint32_t>(tokens),
                                  OperandPlacement::Aligned256, 2048);
         }
@@ -155,7 +159,7 @@ int main() {
         // control [288] and PLE value [2048] (FP32) on every route, PLE key [8192] on the GEMV and
         // GEMM.
         for (const std::int32_t rows : {128, 288, 512, 2048}) {
-            for (const std::int32_t tokens : {1, 2, 16, 17, 33, 48, 49, 300}) {
+            for (const std::int32_t tokens : {1, 2, 16, 17, 33, 48, 49, 96, 193, 300, 385, 513}) {
                 failures += run_case(rows, tokens, 37U * static_cast<std::uint32_t>(rows + tokens),
                                      OperandPlacement::Aligned256, 2048);
             }

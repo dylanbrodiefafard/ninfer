@@ -281,10 +281,12 @@ cmake --build build --parallel 4 --target ninfer_bf16_projection_bench
 ./build/bench/ninfer_bf16_projection_bench --rows 96,544 --tokens 4,20
 ```
 
-RTX 5090, CUDA 13.1, median µs per call. The small-T MMA serves T <= 48 (including T = 1 below
-2560 rows); the GEMV serves T = 1 at 2560 and 10240 rows; the tensor-core GEMM serves T > 48 and
+RTX 5090, CUDA 13.1, median µs per call. The small-T MMA serves T <= 48 in this table (including
+T = 1 below 2560 rows); the GEMV serves T = 1 at 2560 and 10240 rows; the tensor-core GEMM serves
 every T >= 2 at 10240 rows, where it already reads the weight at 74% of the roof. Before is the
-GEMV at T = 1 and the GEMM at every T >= 2.
+GEMV at T = 1 and the GEMM at every T >= 2. Beyond 48 tokens the small-T route now extends to its
+measured crossover with the GEMM (512 tokens below 512 rows, 384 at 512 and 544 rows, 192 at 2560
+rows); the T=49 column shows the GEMM it replaces there.
 
 | N | route | T=1 | T=2 | T=4 | T=8 | T=16 | T=17 | T=20 | T=32 | T=33 | T=48 | T=49 (GEMM) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -303,6 +305,22 @@ GEMV at T = 1 and the GEMM at every T >= 2.
 The small-T rows are close to flat in T. Their floor is the launch and DRAM latency of a
 sub-3 MB weight (the byte roof is 0.3-1.9 µs at N <= 544) and 7.9-8.3 µs of weight stream at
 N = 2560.
+
+Above 48 tokens (the verification band at C >= 7 lanes of K >= 6 drafts, and short prefill
+chunks), the GEMM launches one 128-token tile per 32 or 64 output rows, 3 to 40 CTAs, and costs
+29-47 µs per call whatever T is. Small-T against the GEMM, µs per call:
+
+| N | T=64 | T=96 | T=128 | T=192 | T=256 | T=384 | T=512 |
+|---|---|---|---|---|---|---|---|
+| 96 | 2.94 / 30.8 | 2.94 / 31.0 | 3.20 / 29.4 | 3.84 / 31.0 | 5.63 / 29.6 | 6.53 / 29.4 | 9.60 / 29.4 |
+| 128 | 2.94 / 45.7 | 3.20 / 45.8 | 3.71 / 46.1 | 5.63 / 46.3 | 6.27 / 46.2 | 9.73 / 44.3 | 12.2 / 44.3 |
+| 512 | 4.99 / 43.9 | 9.22 / 46.5 | 9.86 / 46.7 | 14.2 / 46.7 | 16.6 / 46.7 | 24.1 / 46.8 | 30.6 / 44.7 |
+| 544 | 5.38 / 29.6 | 9.47 / 29.7 | 10.1 / 28.3 | 14.7 / 31.1 | 18.4 / 29.7 | 25.1 / 29.8 | 32.6 / 29.9 |
+| 2560 | 17.2 / 46.8 | 21.0 / 47.1 | 28.0 / 47.1 | 38.5 / 47.1 | 50.8 / 47.1 | 70.8 / 47.5 | 91.1 / 48.3 |
+
+In Qwen4-35B-A3B Engine rounds (lanes-bench, p-less, 4,096-token prompts, two interleaved
+repeats) the extension shortens C8 K6 and K7 rounds by 11% (20.25 to 18.0 ms, 21.4 to 19.1 ms),
+C12 K4 by 9.5% and C12 K7 by 7.5%; C8 K3 (32 tokens) is unchanged.
 
 On RTX 5090 / `sm_120a`, CUDA 13.1, Release (`-O3`), the default cold-L2, 16-distinct-weight
 chain (5 warmups, 41 replays) measured the following medians. Each column adds one improvement;
