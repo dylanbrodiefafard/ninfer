@@ -42,6 +42,8 @@ namespace ninfer::targets::deepseek_v4_1_flash {
 // most 128 columns of each lane) or the prefill staging transaction (one lane, any T up to the
 // workspace's).
 enum class WindowWrite : std::uint8_t { Append, Stage };
+// P5 can price the partition launch without changing the actual consuming side.
+enum class MirrorDispatch : std::uint8_t { UseCopies, DurableOnly, PartitionOnly };
 
 // Whether a forward captures the DSpark drafter's features (the stream means of the residual
 // entering layers 37..39) of its last columns.
@@ -192,7 +194,8 @@ class Forward {
 public:
     Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
             std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
-            runtime::expert_offload::ExpertHelperSet* helpers, Tensor route_counts);
+            runtime::expert_offload::ExpertHelperSet* helpers, Tensor route_counts,
+            MirrorDispatch mirror_dispatch);
 
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -297,6 +300,9 @@ private:
     const ExpertPlacement& experts_;
     State& state_;
     Tensor route_counts_;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    MirrorDispatch mirror_dispatch_;
+#endif
     std::size_t helper_count_ = 0;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     struct Helper {

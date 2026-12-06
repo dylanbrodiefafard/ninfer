@@ -241,8 +241,12 @@ Forward::ExpertWorkspace expert_workspace(const ExpertPlacement& experts) {
 
 Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
                  std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
-                 runtime::expert_offload::ExpertHelperSet* helpers, Tensor route_counts)
+                 runtime::expert_offload::ExpertHelperSet* helpers, Tensor route_counts,
+                 MirrorDispatch mirror_dispatch)
     : model_(model), experts_(experts), state_(state), route_counts_(route_counts),
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+      mirror_dispatch_(mirror_dispatch),
+#endif
       helper_count_(experts.prefill_request_counts().size()), max_tokens_(max_tokens),
       head_columns_(head_columns), capture_(capture),
       arena_(workspace_bytes(state, max_tokens, head_columns, capture, expert_workspace(experts))) {
@@ -264,6 +268,7 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
         helpers_[i]  = {.device = &helper, .view = helper.cuda_view()};
     }
 #else
+    static_cast<void>(mirror_dispatch);
     if (helpers != nullptr) {
         throw std::invalid_argument("DeepSeek forward: helpers require HIP");
     }
@@ -410,7 +415,12 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
     }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    const bool choose_side = window == WindowWrite::Append && experts_.has_active_mirrors();
+    // MirrorDispatch prices the separate partition launch: PartitionOnly runs it but publishes
+    // durable masks. The pair's fused publication has no separate launch (Program rejects
+    // PartitionOnly with two helpers), so there `choose_side` alone selects mirror dispatch.
+    const bool partition   = window == WindowWrite::Append && experts_.has_active_mirrors() &&
+                             mirror_dispatch_ != MirrorDispatch::DurableOnly;
+    const bool choose_side = partition && mirror_dispatch_ == MirrorDispatch::UseCopies;
     std::optional<ops::IqPairMailbox> pair_mailbox;
     if (window == WindowWrite::Append && helper_count_ == kMaxExpertHelpers) {
         const auto bank = [&](std::size_t i) {
@@ -583,7 +593,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                                                  *pair_mailbox, wire_layer, stream);
                 }
             } else {
-                if (choose_side) {
+                if (partition) {
                     ops::iq_pair_round_partition(ids, experts_.mirror_eligibility(layer),
                                                  experts_.pair_round_cost(layer), b.pair_partition,
                                                  stream);

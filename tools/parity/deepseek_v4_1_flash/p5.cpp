@@ -84,7 +84,9 @@ constexpr std::string_view kUsage =
   --teacher-forced-speed  feed R panel continuation tokens per lane, ignoring sampled IDs
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
   --pair-placement MODE        band (default), interleaved, or symmetric-mirrors
-  --expert-flex-mirrors        seed primary KV-backed mirrors of static helper records
+  --expert-flex-mirrors        seed primary KV-backed mirrors of helper records
+  --mirror-dispatch MODE       use (default), durable, or partition-only; keeps the seeded copies
+  --live-flex-speed            service flex at each timed decode boundary (default holds refill)
   --kv-capacity N              pool tokens (49152 by default; 196608 with flex)
   --flex-pressure-test         also check full reservation, route floor and idle refill
   --expert-residency adaptive  move records while serving (default static)
@@ -116,6 +118,8 @@ struct Options {
     bool exchange_test                         = false;
     bool flex_mirrors                          = false;
     bool flex_pressure                         = false;
+    bool live_flex_speed                       = false;
+    ds::MirrorDispatch mirror_dispatch         = ds::MirrorDispatch::UseCopies;
     std::optional<std::int64_t> kv_capacity;
     std::optional<double> half_life;
     std::optional<double> hysteresis;
@@ -162,6 +166,18 @@ Options parse(int argc, char** argv) {
             }
         } else if (a == "--expert-flex-mirrors") {
             o.flex_mirrors = true;
+        } else if (a == "--mirror-dispatch") {
+            const auto mode = take();
+            if (mode == "durable") {
+                o.mirror_dispatch = ds::MirrorDispatch::DurableOnly;
+            } else if (mode == "partition-only") {
+                o.mirror_dispatch = ds::MirrorDispatch::PartitionOnly;
+            } else if (mode != "use") {
+                throw std::invalid_argument(
+                    "--mirror-dispatch must be use, durable or partition-only");
+            }
+        } else if (a == "--live-flex-speed") {
+            o.live_flex_speed = true;
         } else if (a == "--flex-pressure-test") {
             o.flex_pressure = true;
         } else if (a == "--kv-capacity") {
@@ -185,14 +201,23 @@ Options parse(int argc, char** argv) {
         }
     }
     if (o.exchange_test) { o.adaptive = true; }
-    if (o.pair_placement != ds::ExpertPairPlacementMode::RankedBand &&
-        (o.helper_pcis.size() != 2 || o.adaptive)) {
-        throw std::invalid_argument(
-            "interleaved placement requires two helpers and static residency");
+    const bool use_pair = o.helper_pcis.size() == 2;
+    if (!use_pair && o.pair_placement != ds::ExpertPairPlacementMode::RankedBand) {
+        throw std::invalid_argument("interleaved placement requires two helpers");
     }
-    if ((o.flex_mirrors && (o.adaptive || o.helper_pcis.empty())) ||
-        (o.flex_pressure && !o.flex_mirrors)) {
-        throw std::invalid_argument("P5 flex needs a static helper; the pressure test needs flex");
+    if (use_pair && (o.exchange_test || o.hysteresis)) {
+        throw std::invalid_argument(
+            "scripted RAM moves and RAM hysteresis are interim-layout controls");
+    }
+    if ((o.flex_mirrors && (o.helper_pcis.empty() || (o.adaptive && !use_pair))) ||
+        ((o.flex_pressure || o.live_flex_speed) && !o.flex_mirrors)) {
+        throw std::invalid_argument(
+            "P5 needs static helpers or an adaptive pair for flex; the flex tests require flex");
+    }
+    if (o.mirror_dispatch != ds::MirrorDispatch::UseCopies &&
+        ((o.pair_placement != ds::ExpertPairPlacementMode::SymmetricMirrors && !o.flex_mirrors) ||
+         o.adaptive || o.live_flex_speed)) {
+        throw std::invalid_argument("the P5 mirror dispatch controls need held, static copies");
     }
     if (o.kv_capacity &&
         (*o.kv_capacity < 4096 || *o.kv_capacity > std::int64_t{o.lanes} * ds::kMaxContext ||
@@ -423,7 +448,7 @@ Distance compare_verified(const Run& ref, std::span<const std::int32_t> ids, con
 }
 
 double speed(ds::Program& program, const std::vector<Stream>& streams, std::int32_t batch,
-             std::int32_t rounds) {
+             std::int32_t rounds, bool live_flex_speed) {
     ds::LaneSampling sampling;
     sampling.temperature = 1.5F;
     sampling.p_less      = true;
@@ -462,6 +487,7 @@ double speed(ds::Program& program, const std::vector<Stream>& streams, std::int3
             program.decode(lanes, tokens, next);
             for (std::size_t i = 0; i < lanes.size(); ++i) { tokens[i] = next[i].token; }
         }
+        if (live_flex_speed) { program.poll_decode_expert_refill(); }
     };
     decode(0); // Warm up using the first input block, outside the timed interval.
     const auto start = std::chrono::steady_clock::now();
@@ -476,11 +502,9 @@ double speed(ds::Program& program, const std::vector<Stream>& streams, std::int3
 // every forward of the cells reads one residency; static residency runs them as they are.
 template <typename F>
 void held(ds::Program& program, F&& cells) {
-    if (program.expert_movement() == nullptr) {
-        cells();
-        return;
+    if (program.expert_movement() != nullptr || !program.experts().pair_records().empty()) {
+        program.settle_expert_movement();
     }
-    program.settle_expert_movement();
     program.hold_expert_movement(true);
     try {
         cells();
@@ -712,7 +736,8 @@ int run(const Options& o) {
                                .expert_helper_pcis  = o.helper_pcis,
                                .expert_helper_roles = std::nullopt,
                                .pair_placement      = o.pair_placement,
-                               .expert_flex_mirrors = o.flex_mirrors};
+                               .expert_flex_mirrors = o.flex_mirrors,
+                               .mirror_dispatch     = o.mirror_dispatch};
     if (o.adaptive) {
         options.expert_residency = eo::ExpertResidencyMode::Adaptive;
         if (o.half_life) {
@@ -820,7 +845,12 @@ int run(const Options& o) {
                               : "speed_p_less_1_5_tok_s";
         for (const std::int32_t b : {1, 4, 8, kBaselineLanes, ds::kMaxLanes}) {
             if (b > o.lanes) { break; }
-            summary[key][std::to_string(b)] = speed(program, streams, b, o.speed_rounds);
+            const auto slices  = program.flex_slices_submitted();
+            const auto cell    = std::to_string(b);
+            summary[key][cell] = speed(program, streams, b, o.speed_rounds, o.live_flex_speed);
+            if (o.flex_mirrors) {
+                summary["speed_flex_slices"][cell] = program.flex_slices_submitted() - slices;
+            }
         }
     }
     if (o.flex_pressure) {
@@ -865,6 +895,10 @@ int run(const Options& o) {
                                                 {"completed_helper_ram", stats.completed[1]},
                                                 {"commits", stats.commits},
                                                 {"dropped", stats.dropped}};
+        program.settle_expert_movement();
+        summary["movement"]["verified_records"] = program.verify_expert_residency();
+    } else if (!program.experts().pair_records().empty()) {
+        if (!o.live_flex_speed) { program.poll_decode_expert_refill(); }
         program.settle_expert_movement();
         summary["movement"]["verified_records"] = program.verify_expert_residency();
     }

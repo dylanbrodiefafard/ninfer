@@ -82,12 +82,19 @@ void Package::validate_options(const EngineOptions& options) {
     static_cast<void>(validate_expert_helper_option(
         options.expert_helper_pcis, options.expert_helper_roles, Package::model_id));
     if (options.expert_flex_mirrors && (options.expert_helper_pcis.empty() ||
-                                        options.expert_residency.mode != ExpertResidency::Static)) {
+                                        (options.expert_residency.mode != ExpertResidency::Static &&
+                                         options.expert_helper_pcis.size() != kMaxExpertHelpers))) {
         throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder: --expert-flex-mirrors "
-                                    "needs a static expert helper");
+                                    "needs static helpers or an adaptive pair");
     }
-    // The policy plans no 5090 <-> helper exchange, so the gate that paces them has no meaning.
+    // The DeepSeek policies do not use Flash-Next's round-wide criticality gate.
     reject(options.expert_residency.criticality_gate.has_value(), "--expert-residency-gate");
+    if (options.expert_helper_pcis.size() == kMaxExpertHelpers) {
+        reject(options.expert_residency.hysteresis.has_value() ||
+                   options.expert_residency.gen5_starts.has_value() ||
+                   options.expert_residency.x4_starts.has_value(),
+               "host-tail residency tuning on a helper pair");
+    }
     if (options.expert_residency.tuned() &&
         options.expert_residency.mode != ExpertResidency::Adaptive) {
         throw std::invalid_argument(

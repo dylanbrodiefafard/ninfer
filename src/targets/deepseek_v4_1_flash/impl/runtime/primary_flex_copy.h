@@ -16,7 +16,7 @@ namespace ninfer::targets::deepseek_v4_1_flash {
 class ExpertPlacement;
 
 // A single host-staged IQ readback and CUDA fill. The set owns the registered staging and
-// immutable helper banks. Program settles CUDA writes before destroying this endpoint and its
+// helper banks. Program settles CUDA writes before destroying this endpoint and its
 // backing. The set drains or retains its own HIP DMA backing.
 class PrimaryFlexCopy final : public FlexMirrorIo {
 public:

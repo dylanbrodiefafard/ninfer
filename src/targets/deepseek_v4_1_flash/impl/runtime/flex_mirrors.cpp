@@ -87,6 +87,14 @@ std::byte* FlexMirrors::address(std::size_t record) const {
     return slot ? slots_[*slot].address : nullptr;
 }
 
+void FlexMirrors::rebind_unmirrored(std::size_t record, FlexMirrorRecord replacement) {
+    if (refill_ || slot_of_.at(record)) {
+        throw std::logic_error("IQ flex: cannot change an active record's owner");
+    }
+    records_[record] = replacement;
+    request_search();
+}
+
 void FlexMirrors::observe(std::span<const std::int64_t> counts) {
     if (counts.size() != counts_.size()) { throw std::invalid_argument("IQ flex: count shape"); }
     double lookups = 0;
@@ -100,6 +108,12 @@ void FlexMirrors::observe(std::span<const std::int64_t> counts) {
         scores_[r] = decay * scores_[r] + static_cast<double>(counts[r] - counts_[r]);
         counts_[r] = counts[r];
     }
+    request_search();
+}
+
+void FlexMirrors::observe_scores(std::span<const double> scores) {
+    if (scores.size() != scores_.size()) { throw std::invalid_argument("IQ flex: score shape"); }
+    std::ranges::copy(scores, scores_.begin());
     request_search();
 }
 

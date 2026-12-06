@@ -48,7 +48,7 @@ public:
 
 enum class FlexRefillPhase : std::uint8_t { Decode, Idle };
 
-// The primary flex slot directory, independent of the helper bank's immutable durable inventory.
+// The primary flex slot directory borrows KV ranges independently of the durable banks.
 // Once seeded and uploaded, every method runs on the inference worker at settled boundaries.
 // The caller synchronizes KV readers before lending an entirely free extent or reclaiming loans.
 class FlexMirrors {
@@ -64,9 +64,16 @@ public:
 
     [[nodiscard]] std::size_t published() const noexcept { return published_; }
 
+    [[nodiscard]] bool refilling() const noexcept { return refill_.has_value(); }
+
+    // A pair exchange cannot touch a flex-held record or share its staging with a refill.
+    void rebind_unmirrored(std::size_t record, FlexMirrorRecord replacement);
+
     // `counts` is a lifetime distinct-routed-record snapshot, including all executed verify
     // columns and excluding prefill. New traffic replaces the startup prior by lookup volume.
     void observe(std::span<const std::int64_t> counts);
+    // An adaptive pair already decays the same counts for durable moves and peer copies.
+    void observe_scores(std::span<const double> scores);
 
     // At most one new slice can start per call, and only with credit. May retire a ticket or
     // publish a completed copy without credit. Returns whether the phase has work for later

@@ -816,8 +816,8 @@ independent of context (about 60 MB for selection at any context, §5.1).
     that rule or paying the extra read by default.
   - Failures poison the Engine with no fallback; S10 orders both mailboxes as in §8.2.
 - **Interim adaptive residency (S11a).** The host-tail policy below describes the single-card and
-  one-helper bring-up layouts. The no-tail pair uses the
-  [S12j design](#s12j-two-helper-program-and-adaptive-layer-balance).
+  one-helper bring-up layouts. The no-tail pair uses
+  [S12o adaptive pair residency](#s12o-adaptive-pair-residency) over the S12j and S12n mirrors.
   `--expert-residency adaptive` starts from the same solver and
   compiled prior as static. The shared `src/runtime/expert_offload` policy makes settled,
   same-class exchanges between pinned RAM and either GPU. It never exchanges directly between
@@ -1462,6 +1462,7 @@ for a user decision before S7c (helper work) or S9 (DSpark integration), whichev
 | **S10b** static pair | integrate the CPU-reviewed IQ bank and dual-mailbox wiring; qualify the installed 5090 and hot helper at Gen5 x8 and the cold helper at Gen4 x4 | CPU ownership and round mocks; P5, dual-mailbox failure/drain, Engine and served static pair checks | hardware qualification only: 5090 + both R9700s | CPU integration before installation; execution refusal until qualified |
 | **S12j** mirror-first adaptive pair | [design and replay](#s12j-two-helper-program-and-adaptive-layer-balance): upload-seeded helper mirrors, then durable moves if justified; no tail | held-out replay, P5, Engine and served code/prose | hardware qualification only: 5090 + both R9700s | establish static S10b before qualifying pair mirrors or movement |
 | **S12n** reclaimable primary flex | [KV loan, single-copy refill, and results](#s12n-primary-flex-mirrors): same partition for one or two helpers | CPU and CUDA oracles, P5 pressure/refill, served ABBA | 5090 + one R9700 | correctness passed; opt-in only, pair admission remains closed |
+| **S12o** adaptive pair residency | [Three-side timing and settled same-class exchanges](#s12o-adaptive-pair-residency) | exact CPU decisions, bank and flex mocks, P5 controls | CPU first; hardware qualification needs both R9700s | no change to pair admission or default residency |
 | **S11** speed qualification and levers | per-batch K tables per placement under p-less 1.5 at C1–C12; L2 prefetch; the confidence-scheduler evaluation from S9 logs; the Engram 4 GiB against 16 GiB measurement; adaptive residency | no regression of P3–P5; speed at the claimed scope | per the qualification time budget (1–2 h per run) | after S9 (interim), again after S10 |
 | **Post-v1** | decoder bounded replay as an opt-in `--prefill-mode`, qualified against the full forward on coding prompts (D1); exact truncation reuse (§4.6) after the reference confirms it | its own qualification | | after S11 |
 
@@ -2108,7 +2109,8 @@ two entries and request indices advance independently; an entry is reused only a
 response is consumed. Start with the current full-width A8 DMA path and serialized DeepSeek
 sub-chunks. Use per-column route masks to omit an absent addition. Column-compacted cold prefill
 (send only columns with a cold route) is the first S10b lever if the chipset limits prefill;
-it is not part of the baseline. No mirrors (§4.5–§4.6) or S11 adaptive movement.
+it is not part of the baseline. Prefill does not use mirrors. S11a host-tail movement does not
+apply to the pair.
 
 **Failure and settlement.** Before the primary enqueue, a partial start or hot launch failure
 cancels every started round before draining. A cold launch failing after enqueue immediately
@@ -2203,40 +2205,11 @@ capacity and its memory budget (CPU feasibility on branch `deepseek-s12k`). At f
 P loses about 1.27 GB of durable slots versus the nominal 1.57M-token plan and lends nothing.
 C16 is a separate feasibility decision on that branch, not assumed here.
 
-**Deferred durable reallocation (out of CPU stage 1 and flex qualification).** Use a bounded sample of route sets and volume-decayed
-distinct-hit counts by layer and executed shape to rank candidates in **both** directions. The
-DeepSeek target owns the cost model and decision. Start from the S10 prior and its C1-weighted
-mix; live frequencies replace the prior where supported. For each trial map score the weighted
-mean across recent rounds of the **sum over layers of the maximum** of the three branch times,
-plus nonoverlapped publication and collection costs. Repartition the sampled route sets under
-that map; price actual distinct bytes, column work, shared expert on P, bank reach, compact
-columns and effective links. Keep C1 and full-width prefill as no-material-regression gates.
-Count all executed verify columns; do not train decode on prefill. Require gain above model noise
-and amortization of copy/publication cost within a conservative supported horizon. Use a per-record
-cooldown, stable order for ties and one in-flight copy; recheck gain, copy availability and
-snapshot generation at publication. Neither a live timing gate, a multi-epoch critical-card
-vote nor a new ready-word poller is needed. Timing calibrates the model, not individual moves.
-
-Make `P↔H1` the primary DMA edge. Use the shared Flash-Next mirror-refill primitive:
-**copy into an unpublished slot → publish the checked second copy → change durable owner and
-retire the redundant copy when useful**. Use compatible fixed slots on P and carve H1 slack into
-class slots at startup. Slot capacities by class are fixed; the number of durable owners per
-class and card may vary as free and mirror slots change roles. A free destination needs no return leg. If both sides are full, use
-an H1 fixed spare or drop a redundant H1 mirror of the same class first; move P to H1, then use
-the retired P slot for the reciprocal move. Skip if no legal intermediate assignment exists or
-no slot is available. Price both the final and intermediate assignments; do not require three
-cards to swap simultaneously or fix their class split for the full session. Charge any movement
-spares to the comparison control. H1↔H2 can change owner or serving side using an existing copy
-with no DMA. P↔H2 or H1↔H2 copies involving H2 are **idle-only**, permanently; no Engram-pressure
-scheduler and no direct peer DMA. Use the existing idle service boundary only when no request or
-Engram reads are running and no queued work is ready. Finish an already issued bounded H2 slice
-before starting the next request's Engram gather; do not submit another slice after work arrives.
-
-**Flex is the first runtime copy feature.** H1↔H2 startup mirrors need no runtime DMA,
-refill or reclaim. [S12n](#s12n-primary-flex-mirrors) introduces copy/publish/retire for a primary
-copy without changing durable ownership. Live DMA pacing is provisional until the hardware
-measures available service headroom; future durable movement must budget both traversed links
-and charge every submitted byte, including abandoned staging.
+**Durable reallocation and runtime mirrors.** [S12o](#s12o-adaptive-pair-residency) specifies the
+CPU candidate. It uses measured per-layer branch times and decayed distinct hits, not S12e's
+one-way whole-round gate. The initial candidate keeps prefill owner counts per layer and per
+bank fixed and admits no live cold-link transfer. Price richer counterfactual placement or
+expanding the active edges only after the paired calibration and controls.
 
 **S10b and shared ownership.** After replay and review, integrate S10b's CPU-reviewed
 `815895757`, `c7b795c7c`, `473d2437f` with S12b behind the existing pre-context refusal, rather
@@ -2253,9 +2226,9 @@ on failure, and retention of undrainable backing. CPU mocks cannot qualify mappi
 watchdog behavior on the installed hardware.
 
 Reuse `src/runtime/expert_offload` for helper lifecycle, directory and copy/fence machinery.
-Give the shared device path a role-qualified publication API instead of routing every helper
-write to `hot()`: bank copy and bank-entry writes return completion tickets tagged by bank and
-stream. Check pre-state against host shadows of **all** address and exclusion tables before each
+The S12o device path uses each role's own scoped bank-copy tickets and observes each
+bank-entry write synchronously on the consuming stream, rather than routing writes to `hot()`.
+Check pre-state against host shadows of **all** address and exclusion tables before each
 publish or retire. Tables and masks have stable graph addresses. Start no forward with an
 incomplete table update; observe completion on both HIP execution streams and CUDA before
 publishing the host snapshot or freeing the former slot. Check encoded bytes before exposing a
@@ -2421,7 +2394,8 @@ or actual chipset contention. The symmetric interleaved assignment is a trial, n
 
 ###### S12n primary flex mirrors
 
-`--expert-flex-mirrors` opts DeepSeek into primary mirrors with static helper residency. With
+`--expert-flex-mirrors` opts DeepSeek into primary mirrors with static helpers or an
+[S12o adaptive pair](#s12o-adaptive-pair-residency). With
 one R9700 the primary can take work when the helper is the predicted bottleneck; with two it can
 also compete with the existing peer copy. It is not a two-helper admission change. Prefill uses
 only durable owners. With no published copies on any side, dispatch uses the durable-only graph
@@ -2551,6 +2525,125 @@ the FFN coefficients on a side stream right after the attention write, with pers
 so S15e's own pair-only coefficient fork was dropped in the merge; the fused publication only
 replaces the router Op. The width cut follows the one-helper crossover; the pair's exact CUDA oracle, sanitizer runs, and static code and prose
 P5 ABBA on the physical pair are pending. No two-helper speed or admission claim is made.
+
+###### S12o adaptive pair residency
+
+**Placement and ownership.** DeepSeek's deployment target is the 5090 with both R9700s; the
+other layouts remain unmodified bring-up controls until the pair qualifies. Static is unchanged
+and remains the default. The adaptive Engine candidate starts from S10's compiled counts with
+S12j's symmetric interleaved mirrors. Reserve one rotating unpublished slot per IQ record class
+on each card, deducted before solving its durable and mirror budgets. Prefill uses durable
+owners. Adaptive candidates exchange two unmirrored records on different sides of the same
+layer (therefore the same class), keeping each side's number of durable records and prefill
+mailbox tickets unchanged. If the better serving side already has a published copy, the S12j/S12n
+partition can redirect it without a durable move. A record with any published mirror is
+ineligible for durable movement. KV reclaim, flex replacement, or peer replacement can make it
+eligible again by retiring its last mirror. The balancer does not evict a mirror on purpose to
+unlock a swap: that could sacrifice the partition's best serving side without a measured
+benefit and would require pricing a combined placement change.
+
+**Decision.** Count distinct routed records over executed decode and verification columns (not
+prefill). Pair and flex share a score computed from settled lifetime count snapshots. The
+score starts from the compiled counts and decays with a default half-life of 1,048,576 distinct
+lookups. Sample S12b `RoundSides` in separate role-indexed stamp buffers every eight forwards.
+Require at least four valid samples in the observation window (normally 64 forwards). The local
+branch spans H2 publication through H1 acquire entry on the P clock. Estimate each helper's
+hidden branch from HIP service with a compact-wire floor; a material ordered wait supplies a
+P-clock lower bound on its response time. A SKIP contributes no helper busy time. The estimator
+does not align clocks or measure hidden slack directly. Startup Op rates price a swap's change
+in expected record reads on each card. At C1, charge each helper for creating a packet or credit
+it for removing a singleton, proportional to the sampled empty or singleton rate on that layer.
+Use a per-slot fixed coefficient estimated from that slot's exposed singleton response time
+minus modeled record and wire time. Require 16 samples to update the coefficient; sparse epochs
+keep the last qualified estimate, or the startup coefficient until the first qualified epoch.
+Sampling only exposed singleton packets biases the estimate toward slower responses and does
+not measure hidden service. The primary's shared branch already runs even without local routes,
+so no first-packet charge applies to it. Compact widths and packet composition are not
+re-simulated. With owners fixed, the two cost branches are monotone in opposite directions in
+the score difference. Sort scores per side and walk the crossing and tied interval in linear
+time per edge, for O(records × log records) time per layer. The swap lowers the affected layer's maximum, not the
+maximum over whole-round side totals. Any card may be the critical source.
+Require improvement over 2.5 µs, 5% of the measured bottleneck and amortized serial copy time
+within 2,048 forwards. Break ties by record code; guard exchanged records for one quarter of the
+count half-life. Recheck against current eligibility and timing before publishing; discard a
+superseded result. Do not compound changes against one measured baseline. These are provisional
+policy bounds, not hardware-calibrated predictions or convergence claims.
+
+**Settlement.** The shared record-class mover stages both reciprocal legs (or a single peer
+mirror refill) using one CUDA-pinned record registered on both helpers. The driver stack tested
+in S12l2 cannot export 5090 device memory as DMA-BUF; no pair edge uses peer DMA. H1↔H2 stages
+through host just like P↔H1 and P↔H2. Read and validate the encoded parts before filling an
+unpublished destination in at most 1 MiB slices. Idle transactions also read back and checksum
+each destination before it can be published. Only P↔H1 can issue live, at most one slice per
+eight settled decode/verify rounds shared with flex refill; the live path checks the staged
+source and the write fence but does not read back the destination. H2 copies and peer refills
+are idle-only. Join the issued slice within its original 30 s deadline and discard an
+unfinished idle transaction before restarting Engram reads; prefill also interrupts live work.
+Both old durable copies survive until both new copies are ready. Verify the primary and both
+bank tables and apply the flex rebind before the first device write. Write the graph-stable
+address, durable-mask and eligibility tables, and join each changed stream before publishing
+the host snapshot or reusing retired slots. A copy timeout, checksum mismatch or publication
+failure poisons the worker. No forward can see a partially
+published exchange. Peer mirror replacement uses the same counts, same class and a 1.25× plus
+16-lookup margin over the incumbent. An adaptive pair and its flex tier serialize use of
+staging; a durable exchange rebinds future flex eligibility to the new durable bank. KV reclaim
+never waits on pair DMA into a flex extent: pair DMA targets fixed slots only. KV retires flex
+copies using S12n's existing fence, even when pair work or prefill is pending.
+
+**Dispatch and S12n attribution.** Decode and verify keep the S12j/S12n partition as the sole
+serving-side decision whenever copies are eligible. No copies takes the durable-only graph.
+Do not add a busy-time dispatch bypass yet: measured means used to plan durable moves are not a
+safe substitute for the routed set, and S12n's served A/B did not isolate the cost. The S12n P5
+qualification ran with speed disabled. Use P5 at a fixed placement and KV budget with seeded
+copies: `--mirror-dispatch durable` bypasses the partition, `partition-only` executes it but
+consumes durable masks, and `use` consumes the partition. `partition-only − durable` prices the
+per-layer partition with durable execution; `use − partition-only` includes the dispatch
+change and the consequent sampled trajectory. Pair qualification and default changes remain
+subject to S12j's gates. On `deepseek-pair`, pair decode uses S13e's fused publication, which
+selects the partition inside the publish launch; `partition-only` has no separate launch to
+price there, so the Program refuses it with two helpers (`durable` and `use` remain).
+
+**One-helper P5 attribution (2026-12-02).** RTX 5090 and R9700 at `0000:13:00.0`, CUDA 13.1,
+HIP `gfx1201`, GSQ-RCO Coder and IQ4_NL Engram. Static S12n flex placement at 1,572,864 KV
+tokens, 1,100-token input cap, 32 parity steps and 192 speed rounds per batch, p-less 1.5.
+Separate ABBA processes over 12 S7b code and 12 S12c prose streams; each contrast is the change in
+mean aggregate decode tok/s between the two pairs of arms (no prefill). All processes
+reported 23,524,300,800 primary bytes, 32,494,325,760 helper bytes, 10,018,068,480 host bytes,
+and 120 seeded mirrors; all passed their P5 parity gates. The `durable` and `partition-only`
+Distance JSON fingerprints matched in each panel, not a bitwise cross-process proof. The
+`use` fingerprints differed from `partition-only`, as expected when sums and routing change.
+
+| Panel and contrast | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code: `durable` → `partition-only` | −1.46% | −1.25% | −0.94% | −0.79% |
+| Prose: `durable` → `partition-only` | −0.56% | −0.29% | −0.19% | −0.40% |
+| Code: `partition-only` → `use` | +5.47% | −4.61% | +0.26% | +1.53% |
+| Prose: `partition-only` → `use` | +14.30% | +1.02% | −1.19% | −5.31% |
+| Code: `use` → live refill | −0.14% | +4.97% | −6.18% | −2.77% |
+| Prose: `use` → live refill | −0.03% | −1.54% | −0.23% | +4.20% |
+
+Partition overhead is measurable but smaller than the dispatch/trajectory swing at several
+shapes. That swing can improve or degrade throughput; a launch-only explanation of S12n's
+served result is insufficient, and these P5 contrasts do not decompose served throughput.
+Live arms issued 24 slices per batch; held arms issued zero. Each live batch starts from the
+preceding batch's flex state, so these sequential results include changes in placement and
+trajectory, not isolated DMA service. No dispatch bypass or default change follows.
+
+**CPU review evidence (2026-12-02).** Release `-Werror` builds with HIP on and off, CUDA 13.1
+(`sm_120a`) and HIP `gfx1201`. The 13 focused HIP-build and six CUDA-only-build CPU cases
+passed with devices hidden. The sorted search matched exhaustive enumeration on synthetic
+full-model placement epochs with fixed mirrors and cases where copy payback changes which
+exchange wins; singleton tests cover per-slot first-packet creation and removal.
+The pair mock covers every directed decision, all three copy edges, reversal with slot reuse,
+stale plans, delayed completion, peer refill, flex exclusion/rebind, and no publication after
+source or destination checksum failure, deadline or table fault. The existing exact partition
+and Flash-Next offload CPU tests passed. No two-helper GPU qualification has run.
+
+On one Ryzen 9 7950X3D core, GCC 13.3 `-O3`, 350 synthetic full-model searches per arm (40 layers
+× 192 experts, evenly split; first-packet terms disabled for a like-for-like comparison),
+decode search median fell from 1.52–1.53 ms to 42 µs and idle search from 3.10–3.11 ms to 72 µs,
+with matching selected pairs. This times the search only, not the full observation or movement
+boundary.
 
 #### S11a adaptive expert residency
 
