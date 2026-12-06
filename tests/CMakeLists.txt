@@ -497,6 +497,11 @@ ninfer_add_test(ninfer_http_error_handler_test
   LIBRARIES ninfer_serve)
 target_include_directories(ninfer_http_error_handler_test PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+ninfer_add_test(ninfer_http_worker_pool_test
+  SOURCES test_http_worker_pool.cpp
+  LIBRARIES ninfer_serve)
+target_include_directories(ninfer_http_worker_pool_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
 ninfer_add_test(ninfer_serve_metrics_test
   SOURCES test_serve_metrics.cpp
   LIBRARIES ninfer_serve)
