@@ -2042,7 +2042,7 @@ remaining caveats: their prompts and sampling are not ours, and they timed from 
 
 The shared picker gives every row of a batch one width (`adaptive_assign_live_k`). Whether
 per-request widths can pay was estimated offline before any design
-(`out/qwen4/g5/headroom.py`). Data: lanes-bench fixed arms K1-K7 at C4 and C8, p-less, 4,096-token
+(`plans/qwen4-per-request-draft-width/replay.py`). Data: lanes-bench fixed arms K1-K7 at C4 and C8, p-less, 4,096-token
 prompts, 768 outputs, prose (`prompts.i32`) and code (`prompts_code.i32`), with speculation logs.
 Model: a round costs the median measured `replay_ms` of the uniform arms at that C, interpolated
 in total verify tokens, so per-row widths assume packed (ragged) verification whose cost follows
@@ -2068,7 +2068,7 @@ packed route's real cost per total is the first thing the design must establish.
 
 ### 9.14 Verification-band route crossovers (2026-12-06)
 
-The per-request width design (`out/qwen4/designs/per_request_width_design.md`) traced the steps in
+The per-request width design (`plans/qwen4-per-request-draft-width.md`) traced the steps in
 C8 round time (§9.13) to Op routes tuned for decode (T <= 12) and prefill (T >= 512), while
 verification at C >= 5 runs 33-96 tokens. Two were fixed; both are measured in Engine rounds
 (lanes-bench, fixed arms, p-less, 4,096-token prompts, two interleaved repeats, `replay_ms`):
@@ -2106,7 +2106,7 @@ per-row picker over the best fixed arm: C4 prose +2.6%, code +2.2%, half/half +6
 against 1,556 / 2,297 / 1,977 before the fixes). That is before the packed route's own shape cost
 (the design predicts +0.5-1.3% per round) and with a replay estimator that saw full K7 walks.
 The design's acceptance bar is +6% on mixed content at C4 and C8 with no cell below -1%
-(`out/qwen4/designs/per_request_width_design.md`, about 4K changed lines); C8 already misses it
+(`plans/qwen4-per-request-draft-width.md`, about 4K changed lines); C8 already misses it
 in replay. Not pursued: the batch-wide picker stays. Revisit if serving logs show batches whose
 rows differ more than half prose, half code.
 
