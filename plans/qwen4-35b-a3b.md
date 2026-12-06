@@ -2107,8 +2107,9 @@ against 1,556 / 2,297 / 1,977 before the fixes). That is before the packed route
 (the design predicts +0.5-1.3% per round) and with a replay estimator that saw full K7 walks.
 The design's acceptance bar is +6% on mixed content at C4 and C8 with no cell below -1%
 (`plans/qwen4-per-request-draft-width.md`, about 4K changed lines); C8 already misses it
-in replay. Not pursued: the batch-wide picker stays. Revisit if serving logs show batches whose
-rows differ more than half prose, half code.
+in replay. Deferred, to be implemented later: the batch-wide picker stays until then, and the
+replay is rerun first on the then-current build and on serving logs, since batches whose rows
+differ more than half prose, half code raise the gain.
 
 ### 9.15 VRAM: automatic pool beside every resident record (2026-12-06)
 

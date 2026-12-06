@@ -1,12 +1,13 @@
 # Per-request DFlash2 draft width at C > 1 (Qwen4-35B-A3B): design
 
-**Status: not pursued (2026-12-06).** On the faster verification baseline the offline replay
-gains +4.8% to +6.6% on mixed batches and +0.8% to +3.9% on uniform content, below this design's
-own +6% bar at C8 before the packed route's cost (Section 7). The batch-wide picker stays. The
-decision and the regenerated numbers are in `plans/qwen4-35b-a3b.md` §9.13 and §9.14. Revisit if
-serving logs show batches whose rows differ more than half prose, half code; the replay that
-decides it is `qwen4-per-request-draft-width/collect.sh` then `replay.py`, the `headroom.py` this
-design refers to.
+**Status: deferred (2026-12-06), to be implemented later.** On the faster verification baseline
+the offline replay gains +4.8% to +6.6% on mixed batches and +0.8% to +3.9% on uniform content,
+below this design's own +6% bar at C8 before the packed route's cost (Section 7), so the
+batch-wide picker stays until then. The regenerated numbers are in `plans/qwen4-35b-a3b.md` §9.13
+and §9.14. Before implementing, rerun the replay on the then-current build and on serving logs
+(`qwen4-per-request-draft-width/collect.sh`, then `replay.py`, the `headroom.py` this design
+refers to): faster verification rounds and batches whose rows differ more than half prose, half
+code both raise the gain.
 
 Date 2026-12-06. Branch `qwen4-35b-a3b` at `6f6f91271`. Target `qwen4-35b-a3b/nvfp4-fp8`, RTX 5090,
 `sm_120a`, CUDA 13.1. Design only: nothing under `src/`, `include/`, `tests/` or `tools/` was
