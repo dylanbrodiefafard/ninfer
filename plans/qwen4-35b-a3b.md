@@ -1991,6 +1991,31 @@ selection, and short-context prefill stays behind upstream by that choice. QSA s
 only at long context; its design is in `out/qwen4/designs/qsa_select_design.md` (fused INT8-bound
 scan with exact FP32 decisions; first step: run its probe on real dumped keys).
 
+### 9.12 Published numbers from other engines (collected 2026-12-06)
+
+Community reports for Qwen4-35B-A3B on one RTX 5090 32 GB. None uses our prompts, sampling or
+thinking setting, so they set the order of magnitude to beat, not a like-for-like ranking.
+Sources: the `lifeidle/Qwen4-35B-A3B-Benchmarks` matrix (its BENCHMARKS.en.md), Basalt PR #1263,
+the `BlackwellBoy/Qwen4-35B-A3B-BE` model card (Basalt, measured from a second machine) and the
+Unsloth Qwen4 guide.
+
+| Engine, format | C1 decode tok/s | Concurrent total tok/s | Prefill tok/s |
+|---|---|---|---|
+| Basalt, NVFP4 + MTP | 351 chat, 439 structured, 298 prose (242 without MTP); BE card: 445 short prompt, 388 at 30K, 359 at 128K, 348 at 240K | 437 / 516 / 751 / 1,040 at 2 / 4 / 8 / 16 users, including time to first token | 16,390 at 16.7K |
+| SGLang, NVFP4 + DFlash2 | 512.1 in the launch showcase (simulated acceptance); 248.7 in the official run | not published | not published |
+| llama.cpp, UD-Q4_K_XL + MTP | 224 code, 205 prose (175 / 169 without MTP) | not published | about 3,500 at 256K |
+| Strata 0.2.26 Ultra | 157 / 133 at 44K / 176K | not published | 3,120 / 1,920 |
+
+For scale, seppia (UD-IQ4_XS + DFlash2) reports a peak of 854 tok/s on short HumanEval prompts on
+an RTX 4090; there is no 5090 figure. A post claiming 952 tok/s on a 5090 has no traceable source.
+
+Ours, on the same machine: C1 chat with thinking, fixed K7, greedy, 430-1,004 tok/s (§9.7e);
+C1 docs prose 400-490 tok/s; plain decode 257 tok/s at C1; best fixed arm 1,505 tok/s at C8 and
+1,850 at C12 (§9.8). Decode is ahead of every published number. Prefill is not: 10.3K at 4K and
+12.0K at 32K (parity bench, §9.8) against Basalt's 16.4K at 16.7K, under the keep-precision
+decision (§9.11). A like-for-like run of Basalt's protocol (short, 30K, 128K and 240K prompts,
+thinking off, time to first token) is the evidence goal 1 needs before any claim.
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
