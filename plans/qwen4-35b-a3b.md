@@ -2009,12 +2009,29 @@ Unsloth Qwen4 guide.
 For scale, seppia (UD-IQ4_XS + DFlash2) reports a peak of 854 tok/s on short HumanEval prompts on
 an RTX 4090; there is no 5090 figure. A post claiming 952 tok/s on a 5090 has no traceable source.
 
-Ours, on the same machine: C1 chat with thinking, fixed K7, greedy, 430-1,004 tok/s (§9.7e);
-C1 docs prose 400-490 tok/s; plain decode 257 tok/s at C1; best fixed arm 1,505 tok/s at C8 and
-1,850 at C12 (§9.8). Decode is ahead of every published number. Prefill is not: 10.3K at 4K and
-12.0K at 32K (parity bench, §9.8) against Basalt's 16.4K at 16.7K, under the keep-precision
-decision (§9.11). A like-for-like run of Basalt's protocol (short, 30K, 128K and 240K prompts,
-thinking off, time to first token) is the evidence goal 1 needs before any claim.
+**Basalt's protocol on our server** (2026-12-06, `ninfer-serve` at `152cfde52` with the product
+defaults: adaptive DFlash2 up to K7, NVFP4 KV, p-less sampling; one user, thinking off, a new
+prompt every time, streamed from the same machine; short prompts are the six §9.7d chat prompts,
+the long ones the `long_niah_32k/128k/240k` haystacks asking for a summary, 1,024 outputs).
+
+| Prompt | Decode tok/s, ours | Basalt | First token, ours | Basalt |
+|---|---|---|---|---|
+| Short | 848 median (523-926, 6 prompts) | 445 (341-555) | 0.03 s | 0.1 s |
+| 32K | 447 (434-460, 3 runs) | 388 at about 30K | 1.8-2.4 s (18K tok/s) | 7 s |
+| 128K | 423 (408-464, 3 runs) | 359 | 7.8 s (16.6K tok/s) | 18 s |
+| 240K | 421 (1 run; the other stopped after 13 tokens) | 348 | 15.8 s (15.2K tok/s) | 32 s |
+
+Concurrent short prompts, total output tokens over wall time including time to first token (two
+repeats): 709-778 at one user, 858-1,031 at 2, 1,224-1,263 at 4 and 1,369-1,473 at 8, against
+Basalt's 437 / 516 / 751 at 2 / 4 / 8. Our short outputs end early (84-1,024 tokens), so the
+wall time includes each batch's tail of one or two lanes; Basalt does not state its output
+lengths.
+
+Decode leads every published number at every prompt length and user count, by 1.2x at long
+context and 1.9x on short prompts. Time to first token is 2-4x shorter than Basalt's at every
+length; their PR's 16.4K tok/s prefill at 16.7K matches our 15-18K at 32-240K, so prefill is not
+behind Basalt. It stays behind upstream ninfer's lower-precision 45.7K at 7.7K (§9.11). The
+remaining caveats: their prompts and sampling are not ours, and they timed from a second machine.
 
 ## 10. Risks
 
