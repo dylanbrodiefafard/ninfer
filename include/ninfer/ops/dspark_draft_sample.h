@@ -21,7 +21,7 @@ inline constexpr std::int32_t kDsparkMarkovRank      = 256;
 inline constexpr std::int32_t kDsparkCandidates      = 16;
 inline constexpr std::int32_t kDsparkHidden          = 5120;
 inline constexpr std::int32_t kDsparkConfidenceWidth = kDsparkHidden + kDsparkMarkovRank;
-inline constexpr std::int32_t kDsparkMaxBatch        = 16;
+inline constexpr std::int32_t kDsparkMaxBatch        = 20;
 // The RNG purpose of the draft draws (distinct from every SamplePurpose and from DFlash2's 16).
 inline constexpr int kDsparkDraftSamplePurpose = 17;
 

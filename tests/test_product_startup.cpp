@@ -35,37 +35,40 @@ void check_deepseek_capacity() {
 
     EngineOptions options;
     options.ngram_table_path         = "engram.ninfer";
-    options.max_concurrency          = 3;
+    options.max_concurrency          = 4;
     options.max_context              = 1000000;
     options.kv_capacity              = KvCapacityPolicy::automatic();
     options.speculative.backend      = SpeculativeBackend::DSpark;
     options.speculative.draft_tokens = 5;
-    DeepSeek::validate_options(options); // Three 15,625-page contexts exactly fill the pool.
-    if (kv_capacity_pages(options) != 46875) {
-        throw std::runtime_error("DeepSeek auto did not reach the 3M ceiling");
+    DeepSeek::validate_options(options); // Four 15,625-page contexts exactly fill the pool.
+    if (kv_capacity_pages(options) != 62500) {
+        throw std::runtime_error("DeepSeek auto did not reach the 4M ceiling");
     }
     ++options.max_context;
     rejects(options, "--kv-capacity auto");
 
-    options.max_concurrency = 16;
-    options.max_context     = 187455;
+    options.max_concurrency = 20;
+    options.max_context     = 199999;
     DeepSeek::validate_options(options);
-    if (kv_capacity_pages(options) != 46864) {
+    if (kv_capacity_pages(options) != 62500) {
         throw std::runtime_error("DeepSeek auto did not fund a partial last page per lane");
     }
     ++options.max_context;
     DeepSeek::validate_options(options);
     ++options.max_context;
-    // A single extra token per lane needs 16 more pages, but only 11 remain.
+    // A single extra token per lane needs 20 more pages, and none remain.
     rejects(options, "--kv-capacity auto");
-    options.max_context = 187500;
+    // 16 x 250,000 is exactly 4M tokens, but each lane's 3,906.25 pages round up past the pool.
+    options.max_concurrency = 16;
+    options.max_context     = 250000;
     rejects(options, "--kv-capacity auto");
-    options.max_context = 1048576;
-    options.kv_capacity = KvCapacityPolicy::explicit_capacity(3000000);
+    options.max_concurrency = 20;
+    options.max_context     = 1048576;
+    options.kv_capacity     = KvCapacityPolicy::explicit_capacity(4000000);
     DeepSeek::validate_options(options);
-    options.kv_capacity = KvCapacityPolicy::explicit_capacity(3000001);
+    options.kv_capacity = KvCapacityPolicy::explicit_capacity(4000001);
     rejects(options, "--kv-capacity must be at most");
-    options.max_concurrency = 17;
+    options.max_concurrency = 21;
     rejects(options, "--max-concurrency");
 }
 

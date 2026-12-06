@@ -79,10 +79,12 @@ __device__ __forceinline__ int dspark_hop_token(const int* __restrict__ anchors,
  * Score and chunk top-16 of one hop for every row.
  *
  * Grid: kDsparkChunks CTAs, CTA c covering Markov rows [512 c, min(512 c + 512, V)). Block: 256
- * threads (8 warps). Shared memory: emb FP32 [MaxBatch][256] (each row's W1[:, y_i]) and z
- * FP32 [MaxBatch][512], 36 KiB for up to twelve rows or 48 KiB for up to sixteen. Keeping the
- * smaller tile for B <= 12 preserves its register and shared-memory footprint. Phase 1: thread k
- * stages rank k of every row's embedding;
+ * threads (8 warps). Dynamic shared memory (dspark_markov_topk_shared_bytes): emb FP32
+ * [MaxBatch][256] (each row's W1[:, y_i]) followed by z FP32 [MaxBatch][512], 3 KiB per row:
+ * 36 KiB for the twelve-row tile, 48 KiB for sixteen and 60 KiB for twenty (above the 48 KiB
+ * default, so its launcher raises the kernel's limit; one CTA fits an SM's 100 KiB). Each wider
+ * tile serves only the batches the narrower one cannot, so B <= 12 and B <= 16 keep their register
+ * and shared-memory footprint. Phase 1: thread k stages rank k of every row's embedding;
  * __syncthreads. Phase 2: warp w scores rows base + g (base = 8 w + 64 j, g = lane / 4) with
  * lane quarter q = lane % 4 reading the 16-byte groups 4 m + q (m < 8) of the W2 row, so the
  * eight rows of a warp read one contiguous 4 KiB span; the four quarter sums of each batch row
@@ -92,14 +94,22 @@ __device__ __forceinline__ int dspark_hop_token(const int* __restrict__ anchors,
  * The W2 row offset v * 32 (uint4) stays below 2^22; U's column offset (i + 5 b) V below 2^24.
  */
 template <int MaxBatch>
+constexpr std::size_t dspark_markov_topk_shared_bytes() {
+    return static_cast<std::size_t>(MaxBatch) * (kDsparkMarkovRank + kDsparkChunkRows) *
+           sizeof(float);
+}
+
+template <int MaxBatch>
 __global__ void __launch_bounds__(kDsparkScoreThreads)
     dspark_markov_topk_kernel(const float* __restrict__ head_logits,
                               const uint4* __restrict__ markov_head,
                               const __nv_bfloat16* __restrict__ markov_embed,
                               const int* __restrict__ anchors, const int* __restrict__ drafts,
                               int hops, int hop, int batch, std::uint64_t* __restrict__ cand) {
-    __shared__ float4 emb[MaxBatch][kDsparkMarkovRank / 4];
-    __shared__ float z[MaxBatch][kDsparkChunkRows];
+    extern __shared__ float4 dspark_score_shared[];
+    auto* emb = reinterpret_cast<float4(*)[kDsparkMarkovRank / 4]>(dspark_score_shared);
+    auto* z   = reinterpret_cast<float (*)[kDsparkChunkRows]>(dspark_score_shared +
+                                                              MaxBatch * (kDsparkMarkovRank / 4));
     const int tid   = static_cast<int>(threadIdx.x);
     const int chunk = static_cast<int>(blockIdx.x);
     const int row0  = chunk * kDsparkChunkRows;

@@ -3281,7 +3281,7 @@ struct PrefillScheduleProbe {
 
 // Gates hold complete round boundaries so all admissions and a middle-lane cancellation
 // have deterministic membership, independent of worker/client thread timing.
-constexpr std::uint32_t kFullBatch = 16;
+constexpr std::uint32_t kFullBatch = ninfer::kMaximumConcurrency;
 
 class FullBatchProgram final : public PrefillScheduleProgram {
 public:
@@ -3383,7 +3383,7 @@ int run_full_batch_compaction(Frontend& frontend) {
     std::vector<std::uint32_t> expected(kFullBatch);
     std::iota(expected.begin(), expected.end(), 0U);
     failures += check(program.full_members == expected && program.compact_seen,
-                      "full C16 round or last lane after middle-lane cancellation was lost");
+                      "full-width round or last lane after middle-lane cancellation was lost");
     return failures;
 }
 

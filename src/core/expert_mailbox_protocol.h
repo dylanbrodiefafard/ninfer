@@ -11,8 +11,8 @@ inline constexpr std::uint32_t kExpertWireVersion = 6;
 // Expert layers one mailbox can serve: the publication word's layer field and the slot table of a
 // ring view. A mailbox allocates slots for its geometry's layers only.
 inline constexpr std::uint32_t kExpertMailboxMaxLayers = 48;
-// Packed columns of the widest round: sixteen requests of eight columns.
-inline constexpr std::uint32_t kExpertMailboxMaxTokens = 128;
+// Packed columns of the widest round: twenty requests of eight columns.
+inline constexpr std::uint32_t kExpertMailboxMaxTokens = 160;
 // Rounds of at least this many packed columns move all T request rows by DMA, whatever the compact
 // count (the measured faster route at 48); narrower rounds copy their populated prefix through
 // the mapped aliases.

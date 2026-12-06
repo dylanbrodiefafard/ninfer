@@ -361,15 +361,15 @@ NVFP4 KV is the default and recommended storage. BF16 and INT8 remain available 
 numerical comparisons and diagnostics. The prepared prompt must fit
 `--max-context`; generation stops at the remaining context capacity when necessary.
 
-DeepSeek-V4.1-Flash caps `--max-context` at 1,048,576 tokens and `--kv-capacity` at 3,000,000
+DeepSeek-V4.1-Flash caps `--max-context` at 1,048,576 tokens and `--kv-capacity` at 4,000,000
 shared tokens. It uses model-defined state formats, not `--kv-dtype`. Auto reserves one max
 context rounded up to 64-token pages for each lane (one lane in the CLI). In
-[`ninfer-serve`](serving.md#execution-behavior), DeepSeek allows `--max-concurrency 1..16`;
-Qwen remains at `1..12`. If the total exceeds 46,875 pages (3,000,000 tokens), choose an
-explicit pool from `--max-context` through 3,000,000, or lower concurrency or context. An explicit
+[`ninfer-serve`](serving.md#execution-behavior), DeepSeek allows `--max-concurrency 1..20`;
+Qwen remains at `1..12`. If the total exceeds 62,500 pages (4,000,000 tokens), choose an
+explicit pool from `--max-context` through 4,000,000, or lower concurrency or context. An explicit
 pool is rounded up once to 64-token pages. DeepSeek admits requests only when it can reserve their
 output through completion. Adaptive DSpark runs
-K0 at unmeasured batch sizes 13–16; an explicit fixed K1–5 is not limited by the adaptive table.
+K0 at unmeasured batch sizes 13–20; an explicit fixed K1–5 is not limited by the adaptive table.
 
 **qwen3.8-27b.** `--kv-capacity N` controls the shared physical Main Text KV pool independently
 and is rounded up to the 64-token page size. `--kv-capacity auto` loads the selected weights,

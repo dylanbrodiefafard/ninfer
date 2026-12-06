@@ -6,7 +6,7 @@
 // cost relative to a K0 round. Measured by ninfer_deepseek_v4_1_flash_dspark on the RTX 5090
 // (static 5090 plus pinned host tail placement, the twelve M0 coding prompts of 1.6k-3.9k tokens,
 // p-less 1.5, draft temperature 0.5, 32 rounds per arm interleaved round by round on the same
-// lanes). Acceptance of 1 over the sample is recorded as 0.999. C13–C16 have no measured drafting
+// lanes). Acceptance of 1 over the sample is recorded as 0.999. C13–C20 have no measured drafting
 // arms: adaptive runs K0 at those widths, while explicit fixed arms are independent of the table.
 
 #include "targets/deepseek_v4_1_flash/impl/config.h"
@@ -121,6 +121,10 @@ inline constexpr std::array<DsparkBatchPolicy, kMaxLanes> kDsparkBatchPolicy = {
     {}, // C14
     {}, // C15
     {}, // C16
+    {}, // C17
+    {}, // C18
+    {}, // C19
+    {}, // C20
 }};
 
 static_assert(runtime::speculation::speculative_rows_valid<kDsparkBlock>(kDsparkBatchPolicy));

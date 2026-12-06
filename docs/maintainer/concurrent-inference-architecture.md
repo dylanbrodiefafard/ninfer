@@ -25,7 +25,7 @@ runtime, operator, and qualification documents.
 
 - One NVIDIA primary GPU, single resident model instance; Flash-Next alone may select one
   gfx1201 expert-compute helper at startup (not a general ROCm port or multi-GPU Engine);
-- `max_concurrency=C` is fixed at startup: `C=1..12` for Qwen or `C=1..16` for DeepSeek-V4.1-Flash;
+- `max_concurrency=C` is fixed at startup: `C=1..12` for Qwen or `C=1..20` for DeepSeek-V4.1-Flash;
 - `0..C` admitted requests at run time;
 - Text and image/video prompts (text only for qwen3.8-flash-next, §1.4);
 - ordinary decoding and engine-wide speculative decoding;

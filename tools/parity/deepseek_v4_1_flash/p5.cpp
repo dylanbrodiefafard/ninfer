@@ -3,15 +3,17 @@
 // Program, then, over teacher-forced token streams cut from the given panels,
 //
 //   - solo:     each stream decoded alone (B = 1, graph replay), the reference;
-//   - batched:  B = 2, 4, 12 and optionally 16 streams in one compact decode batch, against solo;
-//   - eager:    B = 1, 4 and optionally 16 with decode issued eagerly, against the graph runs
-//               (bit-identical required);
+//   - batched:  B = 2, 4, 12 and, with --lanes 16 or 20, 16 and 20 up to the lanes, streams in
+//               one compact decode batch, against solo;
+//   - eager:    B = 1, 4 and, above 12 lanes, every lane with decode issued eagerly, against the
+//               graph runs (bit-identical required);
 //   - verify:   B = 2 streams verified W = 2, 4 and 8 columns at a time with a cycling accepted
 //               count (the rejected columns' state writes must not reach later columns), against
 //               solo; and graph against eager verify (bit-identical required);
 //   - sampling: every greedy decode row's on-device sample against the argmax of its logits;
-//   - speed:    p-less decode at temperature 1.5 at B = 1, 4, 8 and 12, either sampled or fed
-//               the same panel continuations for comparisons that must not feed back samples.
+//   - speed:    p-less decode at temperature 1.5 at B = 1, 4, 8, 12, 16 and 20 up to the lanes (or
+//               the --speed-batches sequence, in its order), either sampled or fed the same panel
+//               continuations for comparisons that must not feed back samples.
 //
 // Gates: bit identity for graph against eager, the argmax for greedy samples, and the route-floor
 // envelope (kRouteFloorKl, kRouteFloorTop1) for batched and verify columns against solo. Writes a
@@ -57,6 +59,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -70,17 +73,20 @@ namespace fs = std::filesystem;
 constexpr std::string_view kUsage =
     R"(usage: ninfer_deepseek_v4_1_flash_p5 --weights PATH --engram-tier PATH --out FILE.json
                                      [--lanes B] [--prompt N] [--steps S] [--speed-rounds R]
-                                     [--teacher-forced-speed] [--expert-helper-pci ADDRESS]
+                                     [--teacher-forced-speed] [--speed-batches B,B,...]
+                                     [--expert-helper-pci ADDRESS]
                                      [--expert-residency static|adaptive] [--half-life LOOKUPS]
                                      [--hysteresis RATIO] [--exchange-test] PANEL.json ...
 
   PANEL.json   one token-id list per lane; its first N + 8 l tokens are the prompt for lane l,
                and the next S tokens are the teacher-forced decode inputs
-  --lanes B    12 (default) or 16
+  --lanes B    12 (default), 16 or 20
   --prompt N   shortest prompt (default 1100)
   --steps S    decode steps per stream (default 32)
   --speed-rounds R  p-less decode rounds per speed cell including one warmup (default 64; 0 skips)
   --teacher-forced-speed  feed R panel continuation tokens per lane, ignoring sampled IDs
+  --speed-batches B,...  speed cells in this order (repeats allowed, each in 1..lanes); the
+               summary keeps each batch's mean and every cell in run order
   --expert-helper-pci ADDRESS  run the routed experts split with this R9700 expert helper
   --expert-residency adaptive  move records while serving (default static)
   --half-life LOOKUPS, --hysteresis RATIO  the adaptive policy's (default the identity's)
@@ -88,6 +94,7 @@ constexpr std::string_view kUsage =
 )";
 
 constexpr std::int32_t kBaselineLanes = 12;
+constexpr std::int32_t kMiddleLanes   = 16;
 // Route-floor envelope for a different route (batched or verify columns against solo decode):
 // the S7a prefill-against-decode floor on P3, mean KL 0.025 and top-1 0.964 (plans/
 // deepseek-v4.1-flash.md Section 8.2), with the top-1 floor rounded down for 64-384-row panels.
@@ -105,6 +112,7 @@ struct Options {
     std::int32_t steps        = 32;
     std::int32_t speed_rounds = 64;
     SpeedInput speed_input    = SpeedInput::Sampled;
+    std::vector<std::int32_t> speed_batches;
     std::vector<std::string> helper_pcis;
     bool adaptive      = false;
     bool exchange_test = false;
@@ -137,6 +145,11 @@ Options parse(int argc, char** argv) {
             o.speed_rounds = std::stoi(take());
         } else if (a == "--teacher-forced-speed") {
             o.speed_input = SpeedInput::TeacherForced;
+        } else if (a == "--speed-batches") {
+            std::istringstream list(take());
+            for (std::string item; std::getline(list, item, ',');) {
+                o.speed_batches.push_back(std::stoi(item));
+            }
         } else if (a == "--expert-helper-pci") {
             ninfer::append_helper_pci(o.helper_pcis, take());
         } else if (a == "--expert-residency") {
@@ -162,10 +175,17 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument(
             "--half-life and --hysteresis need policy-driven adaptive residency");
     }
-    if ((o.lanes != kBaselineLanes && o.lanes != ds::kMaxLanes) || o.weights.empty() ||
-        o.tier.empty() || o.out.empty() || o.panels.size() != static_cast<std::size_t>(o.lanes) ||
-        o.prompt < 1 || o.steps < 8 || o.speed_rounds < 0 ||
-        (o.speed_input == SpeedInput::TeacherForced && o.speed_rounds < 2)) {
+    if (o.speed_batches.empty()) {
+        for (const std::int32_t b : {1, 4, 8, kBaselineLanes, kMiddleLanes, ds::kMaxLanes}) {
+            if (b <= o.lanes) { o.speed_batches.push_back(b); }
+        }
+    }
+    const bool batches_valid = std::ranges::all_of(
+        o.speed_batches, [&](std::int32_t b) { return b >= 1 && b <= o.lanes; });
+    if ((o.lanes != kBaselineLanes && o.lanes != kMiddleLanes && o.lanes != ds::kMaxLanes) ||
+        !batches_valid || o.weights.empty() || o.tier.empty() || o.out.empty() ||
+        o.panels.size() != static_cast<std::size_t>(o.lanes) || o.prompt < 1 || o.steps < 8 ||
+        o.speed_rounds < 0 || (o.speed_input == SpeedInput::TeacherForced && o.speed_rounds < 2)) {
         throw std::invalid_argument("missing or invalid options\n" + std::string(kUsage));
     }
     return o;
@@ -669,7 +689,9 @@ int run(const Options& o) {
         }
     }
     ds::Program program(model, options, device);
-    for (const auto columns : {1, 12}) { check_weight_prologue_edges(program, columns); }
+    check_weight_prologue_edges(program, 1);
+    check_weight_prologue_edges(program, kBaselineLanes);
+    if (o.lanes > kBaselineLanes) { check_weight_prologue_edges(program, o.lanes); }
     nlohmann::json summary;
     const ds::Program::Memory memory = program.memory();
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
@@ -694,14 +716,14 @@ int run(const Options& o) {
     }
     std::vector<std::int32_t> all(static_cast<std::size_t>(o.lanes));
     std::iota(all.begin(), all.end(), 0);
-    for (const std::int32_t b : {2, 4, kBaselineLanes, ds::kMaxLanes}) {
+    for (const std::int32_t b : {2, 4, kBaselineLanes, kMiddleLanes, ds::kMaxLanes}) {
         if (b > o.lanes) { break; }
         const std::span<const std::int32_t> ids(all.data(), static_cast<std::size_t>(b));
         const Run batched                     = decode_run(program, streams, ids, check);
         const Distance floor                  = compare(solo, ids, batched);
         summary["batched"][std::to_string(b)] = floor.json();
         ok                                    = ok && floor.within_route_floor();
-        if (b == 4 || b == ds::kMaxLanes) {
+        if (b == 4 || (b == o.lanes && b > kBaselineLanes)) {
             // Graph and eager runs of one residency: the graph references are rerun held.
             held(program, [&] {
                 const Run graph = decode_run(program, streams, ids, check);
@@ -753,9 +775,15 @@ int run(const Options& o) {
         const char* key = o.speed_input == SpeedInput::TeacherForced
                               ? "speed_teacher_forced_p_less_1_5_tok_s"
                               : "speed_p_less_1_5_tok_s";
-        for (const std::int32_t b : {1, 4, 8, kBaselineLanes, ds::kMaxLanes}) {
-            if (b > o.lanes) { break; }
-            summary[key][std::to_string(b)] = speed(program, streams, b, o.speed_rounds);
+        std::map<std::int32_t, std::vector<double>> rates;
+        for (const std::int32_t b : o.speed_batches) {
+            const double rate = speed(program, streams, b, o.speed_rounds);
+            rates[b].push_back(rate);
+            summary["speed_runs"].push_back({{"batch", b}, {"tok_s", rate}});
+        }
+        for (const auto& [b, runs] : rates) {
+            summary[key][std::to_string(b)] =
+                std::accumulate(runs.begin(), runs.end(), 0.0) / static_cast<double>(runs.size());
         }
     }
     if (eo::ExpertMovement* movement = program.expert_movement()) {

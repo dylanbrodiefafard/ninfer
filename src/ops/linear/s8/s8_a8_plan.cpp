@@ -20,10 +20,11 @@ struct Registered {
 
 // The DeepSeek-V4.1-Flash dense projections, tuned on the RTX 5090 under CUDA graphs with cold
 // weights (plans/deepseek-v4.1-flash.md §5.2). decode_k_split is the fastest of K splits 2..10 at
-// T = 1, 6 and 16 (1 for the head, whose 8,080 row tiles fill the GPU). The staged pair is the
-// faster of (8, 1) and (4, 2) at the verify widths T = 24 and 72, which (4, 2) wins wherever
-// K / 256 is even; (8, 1) is faster at prefill widths for some of those problems, and is the only
-// choice for an odd K / 256 or the large-N problems.
+// T = 1, 6 and 16 (1 for the head, whose 8,080 row tiles fill the GPU); the third decode-band
+// tile (T = 17..24) keeps it. The staged pair is the faster of (8, 1) and (4, 2) at the verify
+// widths T = 24 and 72, which (4, 2) wins wherever K / 256 is even; (8, 1) is faster at prefill
+// widths for some of those problems, and is the only choice for an odd K / 256 or the large-N
+// problems.
 constexpr Registered kRegistered[] = {
     {{QType::GGML_Q5_K, 32768, 1280, 1}, 5, 8, 1},  // attn_q_b
     {kQ5kGroupedOutput, kQ5kGroupedKSplit, 4, 2},   // attn_output_a (grouped)

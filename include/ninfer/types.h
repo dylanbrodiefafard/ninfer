@@ -22,8 +22,9 @@ namespace ninfer {
 
 using TokenId = std::int32_t;
 
-// The Engine transports up to 16 requests; Qwen's request and graph geometry remains at 12.
-inline constexpr std::uint32_t kMaximumConcurrency      = 16;
+// The Engine transports up to 20 requests (DeepSeek-V4.1-Flash); Qwen's request and graph
+// geometry remains at 12.
+inline constexpr std::uint32_t kMaximumConcurrency      = 20;
 inline constexpr std::size_t kMaxContextCheckpointMarks = 16;
 
 // Prefill ladder selected by `--context-checkpoints on`. Each mark is a 4096-token chunk end,

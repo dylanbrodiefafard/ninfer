@@ -23,7 +23,12 @@ inline constexpr int kSamplerGroupTileItems      = kSamplerGroupBlock * kSampler
 inline constexpr int kSamplerPartialsPerGroup    = 25;
 inline constexpr int kSamplerFastCandidates      = 20;
 inline constexpr int kSamplerCandidateCap        = kSamplerFastCandidates;
-inline constexpr int kSamplerMaxColumns          = 16;
+// Verification columns of one speculative row.
+inline constexpr int kSamplerMaxColumns = 16;
+// Columns the multi-block route serves: a sample() batch of up to twenty rows (one decode round of
+// the Engine's widest batch) or one speculative row's at most kSamplerMaxColumns.
+inline constexpr int kSamplerMultiblockMaxColumns = 20;
+static_assert(kSamplerMaxColumns <= kSamplerMultiblockMaxColumns);
 // Enough CTAs to cover the RTX 5090 through the exp-heavy admitted-mass wave,
 // while bounding the device-branch no-op cost for greedy/truncated replay.
 inline constexpr int kSamplerPLessTargetBlocks = 1024;
@@ -44,12 +49,12 @@ __host__ __device__ inline int sampler_p_less_workers_per_column(int partial_blo
     return workers;
 }
 
-// The multi-block route is deliberately finite. A single final merge tile must
-// hold every group candidate and the registered sampling/speculative routes use at most sixteen
-// columns.
+// The multi-block route is deliberately finite. A single final merge tile must hold every group
+// candidate, and the registered sampling and speculative routes use at most
+// kSamplerMultiblockMaxColumns columns.
 __host__ __device__ inline bool sampler_multiblock_ok(int vocab, int cols, int partial_blocks,
                                                       int group_count) {
-    return vocab > kSamplerTileItems && cols > 0 && cols <= kSamplerMaxColumns &&
+    return vocab > kSamplerTileItems && cols > 0 && cols <= kSamplerMultiblockMaxColumns &&
            partial_blocks > 0 && group_count > 0 &&
            (group_count * kSamplerCandidateCap) <= kSamplerGroupTileItems;
 }

@@ -415,8 +415,8 @@ In wire version 6, each decode header is one 64-bit **publication word** (`Exper
 the round sequence
 (bits 63..24, below 2^40), the layer (23..18), the status (17..16: Work, Skip or Failed), the
 packet width (15..8: T for an unsplit round, the half's columns for a pipelined one, §12) and N
-(7..0). The width and count fields also carry the 128-column DeepSeek transport bound; Flash-Next
-packets still have at most 96 columns. One aligned 64-bit system-scope release store publishes a
+(7..0). The width and count fields also carry the 160-column DeepSeek transport bound (twenty
+requests of eight columns); Flash-Next packets still have at most 96 columns. One aligned 64-bit system-scope release store publishes a
 packet, so a consumer's matching poll load returns every field it checks and its payload reads follow the
 acquire fence without another mapped round trip (one R9700 round trip, R ≈ 1.9 µs idle, and one
 5090 round trip, r ≈ 0.63 µs idle, per packet; under a concurrent bulk copy on the same link they

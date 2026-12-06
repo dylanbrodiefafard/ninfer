@@ -182,14 +182,14 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
  * 32-K sub-block's integer dot product exactly and accumulates the scaled sub-block terms in FP32;
  * the criterion bounds the error pointwise by FP32 accumulation over 2 K / 32 terms relative to
  * the sum of term magnitudes, plus BF16 output rounding for a BF16 `out`. A column's result
- * depends only on its own activation and on whether T lies in the decode band (T <= 16) or above
+ * depends only on its own activation and on whether T lies in the decode band (T <= 24) or above
  * it: within either band, it is the same for every T.
  *
  * @param[in] x I8G32 activation [K,T].
  * @param[in] w Registered GGML_Q5_K or W8G32_F16S weight [N,K].
  * @param[out] out FP32 or BF16 [N,T].
  * @param[in] stream CUDA stream on which execution is enqueued.
- * @param[in] prologue Opt-in early weight reads at T <= 16, subject to the
+ * @param[in] prologue Opt-in early weight reads at T <= 24, subject to the
  * `I8G32WeightPrologue` readiness and lifetime requirements.
  */
 void linear(const I8G32Activation& x, const Weight& w, Tensor& out, cudaStream_t stream,

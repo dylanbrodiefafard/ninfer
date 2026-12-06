@@ -33,7 +33,7 @@ enum class KvPressureReason : std::uint8_t { WaitingReplacement, Growth };
 struct KvPressureVictims {
     // Bit i names resident[i] in the snapshot passed to ranked_victims. These are candidate
     // sets, not resource grants: the caller must prove exact complete post-transition fit.
-    std::uint16_t mask               = 0;
+    std::uint32_t mask               = 0;
     std::uint8_t count               = 0;
     std::uint8_t unblocked_count     = 0;
     std::size_t transfer_bytes       = 0;
@@ -41,9 +41,11 @@ struct KvPressureVictims {
     std::uint64_t oldest_queue_order = 0;
 };
 
-static_assert(kMaximumConcurrency <= 16, "KvPressureVictims::mask holds one bit per resident");
+static_assert(kMaximumConcurrency <= 32, "KvPressureVictims::mask holds one bit per resident");
 
-// Every nonempty subset of the eligible residents, ranked: at most 2^kMaximumConcurrency - 1.
+// Every nonempty subset of the eligible residents, ranked: 2^E - 1 sets for E eligible residents.
+// Only a RAM-on target marks a resident suspend_ready, and every RAM-on target admits at most
+// twelve requests, so E <= 12 and the ranking holds at most 4,095 sets.
 struct KvPressureVictimOrder {
     std::vector<KvPressureVictims> sets;
 
@@ -143,18 +145,17 @@ public:
             return result;
         }
         if (reason == KvPressureReason::WaitingReplacement && draining_) { return result; }
-        std::uint16_t eligible = 0;
+        std::uint32_t eligible = 0;
         for (std::size_t i = 0; i < resident.size(); ++i) {
             const auto& r = resident[i];
             if (r.resident && !r.completion_member && r.suspend_ready &&
                 (r.useful_chunk_since_resume || no_executable_work_) &&
                 (reason != KvPressureReason::WaitingReplacement || r.growth_blocked)) {
-                eligible |= static_cast<std::uint16_t>(1U << i);
+                eligible |= 1U << i;
             }
         }
         result.sets.reserve((std::size_t{1} << std::popcount(eligible)) - 1U);
-        for (std::uint16_t mask = eligible; mask != 0;
-             mask               = static_cast<std::uint16_t>((mask - 1U) & eligible)) {
+        for (std::uint32_t mask = eligible; mask != 0; mask = (mask - 1U) & eligible) {
             auto& set              = result.sets.emplace_back();
             set.mask               = mask;
             set.count              = static_cast<std::uint8_t>(std::popcount(mask));

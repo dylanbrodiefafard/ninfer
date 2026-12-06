@@ -11,11 +11,14 @@
 
 namespace ninfer::ops::detail {
 
-// Decode-band launches (T <= 8 kS8A8DecodeMaxTokenTiles) hold every token in one CTA of one
-// 16-row tile with K split over up to kS8A8DecodeMaxKSplit warps; wider launches use the
+// Decode-band launches (T <= 8 kS8A8DecodeMaxTokenTiles = 24, one decode round of up to twenty
+// requests) hold every token in one CTA of one 16-row tile with K split over up to
+// kS8A8DecodeMaxKSplit warps; each further 8-token tile adds one MMA and one activation fragment
+// load per sub-block to every warp over the same weight pass. Wider launches use the
 // activation-staged route with token tiles of up to 8 kS8A8StagedMaxTokenTiles columns and a
-// per-problem (row warps, K split) pair from kS8A8StagedConfigs.
-inline constexpr int kS8A8DecodeMaxTokenTiles = 2;
+// per-problem (row warps, K split) pair from kS8A8StagedConfigs; its CTA count is N / (16 row
+// warps) per token tile, too few to stream the smaller weights at decode widths.
+inline constexpr int kS8A8DecodeMaxTokenTiles = 3;
 inline constexpr int kS8A8DecodeMaxKSplit     = 10;
 inline constexpr int kS8A8StagedMaxTokenTiles = 9;
 

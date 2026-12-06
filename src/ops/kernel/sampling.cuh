@@ -2,7 +2,7 @@
 
 // Implements: include/ninfer/ops/sampling.h
 // Match: contiguous BF16 logits, physical stride >= token domain, and at most
-// sixteen columns on the multi-block route.
+// kSamplerMultiblockMaxColumns (20) columns on the multi-block route.
 // Algorithm assumptions: 256-thread/2-item partial tiles feed bounded top-20
 // merges or full-vocabulary p-less moments through caller-owned workspace;
 // unsupported finite geometries use the single-block fallback.

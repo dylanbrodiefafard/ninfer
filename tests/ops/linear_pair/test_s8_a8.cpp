@@ -27,9 +27,10 @@ constexpr ProblemCase kDsparkGate{
 constexpr ProblemCase kDsparkUp{
     "W8 dspark shexp_up [2304,5120]", QType::W8G32_F16S, 2304, 5120, 1, 206U};
 
-// The decode band's two token tiles (1..8, 9..16) and its first staged width.
-constexpr std::array<std::int32_t, 6> kTokens{1, 2, 8, 9, 16, 17};
-constexpr std::array<std::int32_t, 3> kSanitizerTokens{1, 16, 17};
+// The decode band's three token tiles (1..8, 9..16, 17..24), the widest decode round (20) and the
+// first staged width.
+constexpr std::array<std::int32_t, 9> kTokens{1, 2, 8, 9, 16, 17, 20, 24, 25};
+constexpr std::array<std::int32_t, 5> kSanitizerTokens{1, 16, 17, 24, 25};
 
 } // namespace
 

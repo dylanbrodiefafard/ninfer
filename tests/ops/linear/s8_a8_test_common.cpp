@@ -37,6 +37,9 @@ namespace {
 constexpr double kFp32UnitRoundoff = 1.0 / 16777216.0;
 constexpr double kBf16UnitRoundoff = 1.0 / 256.0;
 
+// The decode band's widest call (three eight-token tiles).
+constexpr std::int32_t kDecodeBandTokens = 24;
+
 struct HostWeight {
     std::vector<std::uint8_t> payload;
     std::uint64_t scale_plane_offset = 0; // W8G32_F16S only
@@ -333,9 +336,10 @@ int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
     for (const std::int32_t t : fp32_tokens) { run(0, t, DType::FP32); }
     for (const std::int32_t t : bf16_tokens) { run(0, t, DType::BF16); }
     for (const std::int32_t t : {1, 73}) { run(kSliceFirst, t, DType::FP32); }
-    // The two token tiles run the same independent FP64 oracle with the dependency wait.
+    // The widest call of each decode-band token tile runs the same independent FP64 oracle with the
+    // dependency wait.
     if (p.groups == 1) {
-        for (const std::int32_t t : {1, 16}) {
+        for (const std::int32_t t : {1, 16, kDecodeBandTokens}) {
             run(kSliceFirst, t, DType::FP32, ops::I8G32WeightPrologue::ImmutableWeights);
             run(kSliceFirst, t, DType::BF16, ops::I8G32WeightPrologue::ImmutableWeights);
         }
@@ -535,12 +539,12 @@ int run_pair(const ProblemCase& first, const ProblemCase& second,
     for (const std::int32_t t : tokens) {
         run(t, DType::FP32);
         // The q_a|kv pair has unequal row counts and uses the early-weight decode path.
-        if (first.n != second.n && (t == 1 || t == 16)) {
+        if (first.n != second.n && (t == 1 || t == 16 || t == kDecodeBandTokens)) {
             run(t, DType::FP32, ops::I8G32WeightPrologue::ImmutableWeights);
         }
-        if (t == 1 || (t > 16 && !bf16_wide)) {
+        if (t == 1 || (t > kDecodeBandTokens && !bf16_wide)) {
             run(t, DType::BF16);
-            bf16_wide = bf16_wide || t > 16;
+            bf16_wide = bf16_wide || t > kDecodeBandTokens;
         }
     }
     cuda_check(cudaStreamDestroy(stream), "stream destroy");

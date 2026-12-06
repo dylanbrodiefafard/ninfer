@@ -110,15 +110,16 @@ constexpr int kW8MaxTokens   = 8;
 
 // Calls of at most this many columns (the helper mailbox's decode and verification rounds) keep
 // items of at most kW8MaxTokens columns; wider calls (prefill sub-chunks) take Wb items.
-constexpr int kW8CallTokens = 96;
+constexpr int kW8CallTokens = kIqHelperRoundMaxTokens;
 
 // The item cap of a call, the widest item its kernels carry: max_tokens itself up to 8 (Simt and
-// W8 at that width), 8 up to kW8CallTokens (per-expert counts in decode and verification rounds
-// are mostly 1 to 3; the few wider experts take several items and reread their records), else 64
-// (Wb). The kernels are specialized by it, so a call does not pay the registers and LDS of paths
-// it cannot take: a kernel's allocation is the maximum over its paths (about 90 VGPRs and 5-13 KB
-// of LDS with Simt alone, up to about 240 VGPRs and 58 KB with every path). A token naming one
-// expert several times can give an expert more columns than max_tokens; its items stay capped.
+// W8 at that width), 8 up to kW8CallTokens (a round of T columns averages T / 32 entries per
+// expert, 5 at the widest round of 160; the few wider experts take several items and reread their
+// records), else 64 (Wb). The kernels are specialized by it, so a call does not pay the registers
+// and LDS of paths it cannot take: a kernel's allocation is the maximum over its paths (about 90
+// VGPRs and 5-13 KB of LDS with Simt alone, up to about 240 VGPRs and 58 KB with every path). A
+// token naming one expert several times can give an expert more columns than max_tokens; its
+// items stay capped.
 constexpr int item_cap(int max_tokens) {
     return max_tokens <= kW8MaxTokens ? max_tokens
                                       : (max_tokens <= kW8CallTokens ? kW8MaxTokens : kItemMaxTokens);

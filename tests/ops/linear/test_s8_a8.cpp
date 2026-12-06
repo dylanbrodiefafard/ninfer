@@ -34,12 +34,13 @@ constexpr std::array kProblems{
     ProblemCase{"W8 dspark main_proj [5120,15360]", QType::W8G32_F16S, 5120, 15360, 1, 113U},
 };
 
-// The P2 widths plus the route boundaries: the decode band ends at T = 16 (its token tile changes
-// at 9), the staged route's token tile grows to 72 columns and then repeats (73, 137).
-constexpr std::array<std::int32_t, 18> kFp32Tokens{1,  2,  3,  4,  6,  8,  9,  12,  16,
-                                                   17, 24, 36, 48, 64, 72, 73, 137, 4096};
-constexpr std::array<std::int32_t, 6> kBf16Tokens{1, 9, 16, 17, 72, 4096};
-constexpr std::array<std::int32_t, 4> kSanitizerTokens{1, 16, 17, 137};
+// The P2 widths plus the route boundaries: the decode band ends at T = 24 (its token tile changes
+// at 9 and 17; 20 is the widest decode round), the staged route's token tile grows to 72 columns
+// and then repeats (73, 137).
+constexpr std::array<std::int32_t, 21> kFp32Tokens{1,  2,  3,  4,  6,  8,  9,  12, 16,  17,  18,
+                                                   20, 24, 25, 36, 48, 64, 72, 73, 137, 4096};
+constexpr std::array<std::int32_t, 8> kBf16Tokens{1, 9, 16, 17, 20, 25, 72, 4096};
+constexpr std::array<std::int32_t, 6> kSanitizerTokens{1, 16, 17, 24, 25, 137};
 
 } // namespace
 

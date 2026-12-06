@@ -22,7 +22,7 @@ algorithm and the CUDA kernel code are not specified here.
 
 ## 1. Requirements
 
-- Active requests share growing KV capacity; the lane count is `1..12` on Qwen and `1..16` on
+- Active requests share growing KV capacity; the lane count is `1..12` on Qwen and `1..20` on
   DeepSeek-V4.1-Flash;
 - A single request may use most of the capacity of the main KV pool; capacity is not split evenly
   per slot;

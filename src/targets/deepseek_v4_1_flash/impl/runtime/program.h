@@ -1,7 +1,7 @@
 #pragma once
 
 // The DeepSeek-V4.1-Flash lane Program (plans/deepseek-v4.1-flash.md Sections 4.1 to 4.4 and 7.4):
-// 1..16 lanes over one paged KV pool, the Forward with its decode and verify CUDA Graphs, on-device
+// 1..20 lanes over one paged KV pool, the Forward with its decode and verify CUDA Graphs, on-device
 // sampling, the Engram feeder and the static RTX 5090 plus pinned host tail expert placement.
 // Prefill is the full 40-layer forward of one lane in sub-chunks; decode appends one token to each
 // lane of a compact batch per forward; verify appends W columns to each lane of a batch.

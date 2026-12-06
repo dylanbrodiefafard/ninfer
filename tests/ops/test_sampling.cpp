@@ -427,10 +427,12 @@ int verify_distribution(const char* label, const std::vector<int>& samples,
     return 0;
 }
 
-int greedy_contract() {
+// The widest batch the multi-block route serves: one decode round of twenty requests.
+constexpr int kMultiblockMaxBatch = 20;
+
+int greedy_contract(int batch) {
     constexpr int physical_rows = 248320;
     constexpr int token_domain  = 248077;
-    constexpr int batch         = 8;
     std::vector<float> logits(static_cast<std::size_t>(physical_rows) * batch, -9.0f);
     for (int row = 0; row < batch; ++row) {
         const std::size_t base = static_cast<std::size_t>(row) * physical_rows;
@@ -931,6 +933,54 @@ int p_less_multiblock_heterogeneous_batch_contract() {
         p_less_oracle.tokens.end()) {
         std::cerr << "p-less multi-block mixed batch row outside oracle support\n";
         ++failures;
+    }
+    return failures;
+}
+
+// A full-width decode round on the multi-block route: even rows draw p-less over a three-token
+// head, odd rows are truncated to one token, each row with its own support.
+int p_less_multiblock_wide_batch_contract() {
+    constexpr int physical_rows = 248320;
+    constexpr int token_domain  = 248077;
+    constexpr int batch         = kMultiblockMaxBatch;
+    std::vector<float> logits(static_cast<std::size_t>(physical_rows) * batch, -20.0f);
+    std::vector<ops::SamplingConfig> configs(batch);
+    std::vector<int> positions(batch);
+    for (int row = 0; row < batch; ++row) {
+        const std::size_t base           = static_cast<std::size_t>(row) * physical_rows;
+        const int head                   = (101 + 12011 * row) % (token_domain - 2);
+        logits[base + head]              = 2.0f;
+        logits[base + head + 1]          = 1.85f;
+        logits[base + head + 2]          = 1.7f;
+        logits[base + token_domain]      = 100.0f;
+        logits[base + physical_rows - 1] = 200.0f;
+        configs[static_cast<std::size_t>(row)].seed =
+            1000003ULL * static_cast<std::uint64_t>(row + 1);
+        if (row % 2 == 0) {
+            configs[static_cast<std::size_t>(row)].temperature = 1.5f;
+            configs[static_cast<std::size_t>(row)].p_less      = 1;
+        } else {
+            configs[static_cast<std::size_t>(row)].temperature = 0.8f;
+            configs[static_cast<std::size_t>(row)].top_k       = 1;
+        }
+        positions[static_cast<std::size_t>(row)] = 5000 + 17 * row;
+    }
+    round_to_bf16(logits);
+
+    const RunResult result = run_batch(logits, physical_rows, token_domain, configs, positions,
+                                       ops::kSamplePurposeDecode);
+    int failures           = result.integrity_failures;
+    for (int row = 0; row < batch; ++row) {
+        const auto first = logits.begin() + static_cast<std::ptrdiff_t>(row) * physical_rows;
+        const Distribution oracle =
+            distribution_oracle(std::vector<float>(first, first + physical_rows), token_domain,
+                                configs[static_cast<std::size_t>(row)]);
+        const int token = result.tokens[static_cast<std::size_t>(row)];
+        if (std::find(oracle.tokens.begin(), oracle.tokens.end(), token) == oracle.tokens.end()) {
+            std::cerr << "p-less multi-block B" << batch << " row " << row
+                      << " sampled outside the oracle support\n";
+            ++failures;
+        }
     }
     return failures;
 }
@@ -1488,12 +1538,14 @@ int run_sanitizer_cases() {
     int failures = 0;
     failures += eligibility_masks(64, 64);
     failures += eligibility_masks(248077, 248320);
-    failures += greedy_contract();
+    failures += greedy_contract(8);
+    failures += greedy_contract(kMultiblockMaxBatch);
     failures += deterministic_stochastic_contract();
     failures += heterogeneous_batch_contract();
     failures += suppressed_token_contract();
     failures += p_less_heterogeneous_batch_contract();
     failures += p_less_multiblock_heterogeneous_batch_contract();
+    failures += p_less_multiblock_wide_batch_contract();
     failures += p_less_suppressed_token_contract();
     failures += p_less_typical_exclude_singleton_runner_up_contract();
     return failures;
@@ -1518,17 +1570,21 @@ int main(int argc, char** argv) {
     failures += eligibility_masks(248077, 248320);
     failures += masked_p_less_distribution(64, 64);
     failures += masked_p_less_distribution(248077, 248320);
-    const std::size_t at_16 = ops::sampling_workspace_capacity_bytes(257, 16, 16);
-    if (ops::sampling_workspace_capacity_bytes(256, 1, 16) != 0 || at_16 == 0 ||
-        ops::sampling_workspace_capacity_bytes(257, 17, 17) != 0 ||
-        ops::sampling_workspace_capacity_bytes(257, 1, 17) != at_16) {
+    const std::size_t at_widest =
+        ops::sampling_workspace_capacity_bytes(257, kMultiblockMaxBatch, kMultiblockMaxBatch);
+    if (ops::sampling_workspace_capacity_bytes(256, 1, kMultiblockMaxBatch) != 0 ||
+        at_widest == 0 ||
+        ops::sampling_workspace_capacity_bytes(257, kMultiblockMaxBatch + 1,
+                                               kMultiblockMaxBatch + 1) != 0 ||
+        ops::sampling_workspace_capacity_bytes(257, 1, kMultiblockMaxBatch + 1) != at_widest) {
         std::cerr << "sampling workspace route boundary contract failed\n";
         ++failures;
     }
     failures +=
         expect_invalid_argument([&] { return ops::sampling_workspace_capacity_bytes(257, 0, 16); },
                                 "sampling workspace accepted an invalid lane interval");
-    failures += greedy_contract();
+    failures += greedy_contract(8);
+    failures += greedy_contract(kMultiblockMaxBatch);
     failures += deterministic_stochastic_contract();
     failures += heterogeneous_batch_contract();
     failures += suppressed_token_contract();
@@ -1541,6 +1597,7 @@ int main(int argc, char** argv) {
     failures += p_less_real_shape_contract();
     failures += p_less_heterogeneous_batch_contract();
     failures += p_less_multiblock_heterogeneous_batch_contract();
+    failures += p_less_multiblock_wide_batch_contract();
     failures += p_less_suppressed_token_contract();
     failures += p_less_suppressed_distribution_contract();
     failures += p_less_suppressed_real_shape_contract();

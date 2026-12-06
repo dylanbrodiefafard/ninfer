@@ -179,8 +179,8 @@ static_assert(kDsparkFirstFeature + kDsparkStages == kLayers);
 // The model's context (YaRN factor 16 over 65,536 positions); the state Ops admit positions
 // below 2^24.
 inline constexpr std::int32_t kMaxContext    = 1'048'576;
-inline constexpr std::int32_t kMaxLanes      = 16;
-inline constexpr std::int32_t kMaxKvCapacity = 3'000'000;
+inline constexpr std::int32_t kMaxLanes      = 20;
+inline constexpr std::int32_t kMaxKvCapacity = 4'000'000;
 static_assert(kMaxKvCapacity % ops::kCompressedPageTokens == 0);
 inline constexpr std::int32_t kMaxKvPages = kMaxKvCapacity / ops::kCompressedPageTokens;
 

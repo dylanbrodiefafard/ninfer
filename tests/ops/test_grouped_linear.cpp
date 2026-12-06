@@ -21,10 +21,10 @@ constexpr ProblemCase kAttnOutputA{
     "Q5_K attn_output_a [8x1024,4096]", QType::GGML_Q5_K, 8192, 4096, 8, 201U};
 constexpr ProblemCase kDsparkOutputA{
     "W8 dspark attn_output_a [8x1024,4096]", QType::W8G32_F16S, 8192, 4096, 8, 202U};
-constexpr std::array<std::int32_t, 18> kFp32Tokens{1,  2,  3,  4,  6,  8,  9,  12,  16,
-                                                   17, 24, 36, 48, 64, 72, 73, 137, 4096};
-constexpr std::array<std::int32_t, 6> kBf16Tokens{1, 9, 16, 17, 72, 4096};
-constexpr std::array<std::int32_t, 4> kSanitizerTokens{1, 16, 17, 137};
+constexpr std::array<std::int32_t, 21> kFp32Tokens{1,  2,  3,  4,  6,  8,  9,  12, 16,  17,  18,
+                                                   20, 24, 25, 36, 48, 64, 72, 73, 137, 4096};
+constexpr std::array<std::int32_t, 8> kBf16Tokens{1, 9, 16, 17, 20, 25, 72, 4096};
+constexpr std::array<std::int32_t, 6> kSanitizerTokens{1, 16, 17, 24, 25, 137};
 
 } // namespace
 
@@ -33,8 +33,8 @@ int main(int argc, char** argv) {
     int failures = 0;
     try {
         const bool sanitizer = ninfer::test::sanitizer_scope(argc, argv);
-        constexpr std::array<std::int32_t, 7> kQuantizedWidths{1, 2, 3, 4, 8, 9, 17};
-        constexpr std::array<std::int32_t, 3> kQuantizedSanitizerWidths{1, 8, 9};
+        constexpr std::array<std::int32_t, 10> kQuantizedWidths{1, 2, 3, 4, 8, 9, 17, 20, 24, 25};
+        constexpr std::array<std::int32_t, 4> kQuantizedSanitizerWidths{1, 8, 9, 20};
         failures += ninfer::test::s8_a8::run_quantized_grouped(
             kAttnOutputA, sanitizer ? std::span<const std::int32_t>(kQuantizedSanitizerWidths)
                                     : std::span<const std::int32_t>(kQuantizedWidths));

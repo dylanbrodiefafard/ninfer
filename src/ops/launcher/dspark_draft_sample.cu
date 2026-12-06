@@ -26,8 +26,18 @@ void dspark_draft_sample_launch(const Tensor& head_logits, const Tensor& residua
     auto* keys                 = static_cast<std::uint64_t*>(candidates);
     auto* draft_ids            = static_cast<int*>(drafts.data);
     constexpr int kNarrowBatch = 12;
-    const auto score           = [&]<int MaxBatch>(int hop) {
-        dspark_markov_topk_kernel<MaxBatch><<<kDsparkChunks, kDsparkScoreThreads, 0, stream>>>(
+    constexpr int kMiddleBatch = 16;
+    static_assert(kNarrowBatch < kMiddleBatch && kMiddleBatch < kDsparkMaxBatch);
+    // The tiles above 48 KiB of shared memory need the opt-in limit; setting it is idempotent and
+    // cheap, and doing it per launch keeps the launcher free of per-device static state.
+    const auto score = [&]<int MaxBatch>(int hop) {
+        constexpr std::size_t shared = dspark_markov_topk_shared_bytes<MaxBatch>();
+        const auto kernel            = dspark_markov_topk_kernel<MaxBatch>;
+        if constexpr (shared > 48 * 1024) {
+            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(shared)));
+        }
+        kernel<<<kDsparkChunks, kDsparkScoreThreads, shared, stream>>>(
             static_cast<const float*>(head_logits.data),
             static_cast<const uint4*>(markov_head.data),
             static_cast<const __nv_bfloat16*>(markov_embed.data),
@@ -37,6 +47,8 @@ void dspark_draft_sample_launch(const Tensor& head_logits, const Tensor& residua
     for (std::int32_t hop = 0; hop < hops; ++hop) {
         if (batch <= kNarrowBatch) {
             score.template operator()<kNarrowBatch>(hop);
+        } else if (batch <= kMiddleBatch) {
+            score.template operator()<kMiddleBatch>(hop);
         } else {
             score.template operator()<kDsparkMaxBatch>(hop);
         }

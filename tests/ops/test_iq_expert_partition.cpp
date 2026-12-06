@@ -1,6 +1,6 @@
 // iq_expert_partition, iq_expert_prefill_routes, iq_expert_prefill_activation and
 // iq_expert_route_counts: exact oracles at the DeepSeek-V4.1-Flash helper-split geometry (192
-// experts, six routes, rounds up to 96 columns, prefill up to 4096; route counts over 40 layers
+// experts, six routes, rounds up to 160 columns, prefill up to 4096; route counts over 40 layers
 // with the Forward's padded layer stride, repeated ids and out-of-range ids).
 // Every output byte is compared with the oracle's; compact columns past the participant count
 // must keep their sentinel bytes. Local sets cover all-local (no participant), none-local and
@@ -303,7 +303,8 @@ int main() {
     try {
         std::mt19937_64 rng(20261129);
         int failures = 0;
-        for (const int tokens : {1, 5, 16, 31, 32, 33, 64, 96, ops::kIqPartitionMaxTokens}) {
+        for (const int tokens :
+             {1, 5, 16, 17, 20, 31, 32, 33, 64, 96, 120, ops::kIqPartitionMaxTokens}) {
             for (const int mode : {0, 1, 2}) {
                 failures += check_partition(tokens, tokens, mode, false, rng);
             }
@@ -316,7 +317,7 @@ int main() {
         for (const int tokens : {1, 37, 4096}) {
             failures += check_prefill_activation(tokens, rng);
         }
-        for (const int tokens : {1, 16, 72, ops::kIqPartitionMaxTokens, 4096}) {
+        for (const int tokens : {1, 16, 20, 72, ops::kIqPartitionMaxTokens, 4096}) {
             failures += check_route_counts(tokens, 40, 3, rng);
             failures += check_route_counts(tokens, 40, kExperts, rng);
         }

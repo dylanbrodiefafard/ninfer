@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/expert_mailbox_protocol.h"
 #include "ninfer/ops/iq_expert_record.h"
 #include "ninfer/ops/moe_helper_signal.h"
 
@@ -19,6 +20,10 @@ namespace ninfer::ops {
 
 // Token capacity of one call: a prefill sub-chunk of up to 4096 columns.
 inline constexpr std::int32_t kIqHelperMaxTokens = 4096;
+// Widest call that keeps per-expert work items of at most eight columns: a decode or verification
+// round, which fits one helper mailbox packet. Wider calls (prefill sub-chunks) take items of up to
+// 64 columns. The choice changes kernels and grids, never a column's result.
+inline constexpr auto kIqHelperRoundMaxTokens = static_cast<std::int32_t>(kExpertMailboxMaxTokens);
 
 // Activation groups per column: the A8 activation is int8 per 32 with one FP32 scale.
 inline constexpr std::int32_t kIqActivationGroup  = 32;

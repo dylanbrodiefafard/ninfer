@@ -425,12 +425,19 @@ int main(int argc, char** argv) {
     try {
         const bool sanitizer = sanitizer_scope(argc, argv);
         const Model model    = make_model(5U);
+        // The widest batch of each score tile (12, 16, 20) and the first of the wider two.
         failures += run_case(
             model,
-            Case{"dspark_draft_sample B=16 K=5 mixed", ops::kDsparkMaxBatch, 5, {1, 0, 2}, 31U});
+            Case{"dspark_draft_sample B=20 K=5 mixed", ops::kDsparkMaxBatch, 5, {1, 0, 2}, 31U});
+        failures +=
+            run_case(model, Case{"dspark_draft_sample B=17 K=5 mixed", 17, 5, {1, 0, 2}, 37U});
+        failures +=
+            run_case(model, Case{"dspark_draft_sample B=16 K=5 mixed", 16, 5, {1, 0, 2}, 31U});
         failures +=
             run_case(model, Case{"dspark_draft_sample B=12 K=5 mixed", 12, 5, {1, 0, 2}, 31U});
         if (!sanitizer) {
+            failures +=
+                run_case(model, Case{"dspark_draft_sample B=13 K=2 mixed", 13, 2, {2, 1}, 38U});
             failures += run_case(model, Case{"dspark_draft_sample B=1 K=5 p-less", 1, 5, {1}, 32U});
             failures += run_case(model, Case{"dspark_draft_sample B=1 K=1 greedy", 1, 1, {0}, 33U});
             failures +=

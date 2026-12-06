@@ -75,8 +75,9 @@ constexpr double kUnitRoundoff = 0x1p-8; // BF16 round to nearest even, relative
 constexpr double kDelta        = 2.0e-3;
 constexpr double kSemantic     = 2.0e-2;
 
-// An extent above the last item cap of 8 (max_tokens 96), whose calls take Wb items.
-constexpr int kWideTokens = 128;
+// An extent above the last item cap of 8 (max_tokens kIqHelperRoundMaxTokens), whose calls take
+// Wb items.
+constexpr int kWideTokens = ops::kIqHelperRoundMaxTokens + 32;
 
 void hip_check(hipError_t status, const char* what) {
     if (status != hipSuccess) {
@@ -567,8 +568,10 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const 
     std::array<bool, kExperts> owned{};
     for (bool& o : owned) { o = std::uniform_int_distribution<int>(0, 9)(rng) < 6; }
 
-    // Decode and verification extents with router-like routing: max_tokens = N.
-    for (const int n : {1, 2, 3, 4, 6, 8, 12, 16, 24, 36, 48, 72}) {
+    // Decode and verification extents with router-like routing: max_tokens = N, up to the widest
+    // round (twenty requests of eight columns), which still takes items of at most eight columns.
+    for (const int n : {1, 2, 3, 4, 6, 8, 12, 16, 17, 20, 24, 36, 48, 72, 96, 120,
+                        ops::kIqHelperRoundMaxTokens}) {
         DeviceCall dev(n);
         Call call;
         call.tokens = n;

@@ -1475,7 +1475,7 @@ void iq_geometry() {
     HipBuffer hx(kTokens * kExpertActivationBytes), hs(kTokens * kScaleBytes),
         hi(kTokens * kRouteBytes), hw(kTokens * kRouteBytes), hn(4), publication(8),
         partials(rows * kResultBytes);
-    for (const auto t : {1U, 5U, 46U, 47U, 48U, 60U, kTokens}) {
+    for (const auto t : {1U, 5U, 17U, 20U, 46U, 47U, 48U, 60U, 120U, 128U, kTokens}) {
         for (const std::uint32_t n : {t, t - 1, 0U}) {
             const std::uint32_t seed                = 0x5a000000U ^ (t << 8U) ^ n;
             const std::array<CudaBuffer*, 4> planes = {&x, &sc, &ids, &weights};

@@ -107,12 +107,13 @@ void write_expert_bank_entry(std::uint64_t* table, std::size_t entries, std::int
 
 namespace {
 // The decode and prefill packet widths at which the IQ helper Op selects distinct kernels or
-// grids (its item cap is the width itself up to 8, then 8 up to 96, then 64), clipped to
-// `capacity`: the widths warm-up runs so every kernel a call of up to `capacity` columns can
-// dispatch has executed once.
+// grids (its item cap is the width itself up to 8, then 8 up to kIqHelperRoundMaxTokens, then
+// 64), clipped to `capacity`: the widths warm-up runs so every kernel a call of up to `capacity`
+// columns can dispatch has executed once.
 std::set<std::uint32_t> iq_kernel_widths(std::uint32_t capacity) {
+    constexpr auto kRound = static_cast<std::uint32_t>(ops::kIqHelperRoundMaxTokens);
     std::set<std::uint32_t> widths;
-    for (const std::uint32_t width : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 96U, 97U}) {
+    for (const std::uint32_t width : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, kRound, kRound + 1}) {
         if (width <= capacity) { widths.insert(width); }
     }
     widths.insert(capacity);

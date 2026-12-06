@@ -209,7 +209,7 @@ std::string usage_text(const char* argv0) {
            "--speculation-log PATH appends numeric Flash-Next DFlash2 statistics as JSONL.\n"
            "deepseek-v4.1-flash/gsq-rco-coder requires --ngram-table (its Engram tier file) and\n"
            "accepts --ngram-ram-capacity off|N (the tier's hot rows; default 4096 MiB).\n"
-           "DeepSeek --max-context is at most 1048576 and --kv-capacity is at most 3000000\n"
+           "DeepSeek --max-context is at most 1048576 and --kv-capacity is at most 4000000\n"
            "tokens. Auto reserves one max context rounded up to 64-token pages.\n"
            "qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and accepts\n"
            "--ngram-ram-capacity off|N (N MiB of unlocked host RAM for a scale-ranked subset of\n"

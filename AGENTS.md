@@ -160,17 +160,17 @@ ring. The primary retains everything else and all request state, and the helper 
 partial rounded to BF16, which the primary adds in FP32 to its unrounded sum of the local routed
 and shared experts. Request state has
 model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (at most
-3,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
-rejects totals above 46,875 pages); `--kv-dtype` is rejected. Prefill runs the full forward in
+4,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
+rejects totals above 62,500 pages); `--kv-dtype` is rejected. Prefill runs the full forward in
 sub-chunks of at most 4,096 tokens, interrupted only at 16,384-token super-chunk boundaries. It
-serves one to sixteen requests under the same Engine scheduling without lane retention, reuse, RAM
+serves one to twenty requests under the same Engine scheduling without lane retention, reuse, RAM
 or SSD tiers, suspension or context checkpoints, and reserves output KV to completion. Its DSpark
-companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–16 run adaptive
+companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–20 run adaptive
 K0. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse
 or Sage attention.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
-instance, and a startup-fixed one to twelve active requests on Qwen or one to sixteen on DeepSeek.
+instance, and a startup-fixed one to twelve active requests on Qwen or one to twenty on DeepSeek.
 The Engine forms one compact decode batch per round boundary with bounded FIFO
 ingress. A short text prefill may interrupt a large prefill at a completed chunk boundary only on a genuinely
 available spare lane with its own feasible resources; the suspended owner retains its lane
