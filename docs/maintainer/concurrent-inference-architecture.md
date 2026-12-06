@@ -163,9 +163,23 @@ lists the mapping) with completion reservation and chunked execution off:
   that completes a prompt of P positions snapshots the fixed slot and DSpark rings as their state
   at P - 1, and the append-only pool needs no page copy to rewind there. `cache_write: false` forks the lane
   (`Program::fork_lane`: slot, DSpark rings and page copies) into another free lane; where no fork can ever fit (one lane, or a pool smaller than the
-  source plus the fork) it plans cold. A cancelled prefill closes its lane. Without host tiers a retained lane's capture
-  stores nothing, `preserve_retained_lane` is unreachable, and admission evicts retained lanes,
-  disposable first, then least recently used.
+  source plus the fork) it plans cold. A cancelled prefill closes its lane. Admission evicts
+  retained lanes, disposable first, then least recently used; `preserve_retained_lane` is
+  unreachable.
+- **Host tiers.** With the opt-in RAM tier, `capture_retained_lane` stores a cache-writing
+  retained lane through `runtime::kv_tiers::store_in_ram` before the executor evicts it: its pages,
+  a token ledger (the retained tokens and the unappended next input; token-only identity) and two
+  continuation images (`impl/engine/continuation_image.h`: a header with the position, Engram
+  history and DSpark calibration, then `Program::save_lane_image`'s slot and rings) of the frontier
+  and, as the entry's TurnClosure rewrite checkpoint, the turn checkpoint. The images go
+  device-to-host on the copy stream into lane-owned pinned buffers behind a per-lane fence that
+  the device stream also waits for. `plan_ram_reuse`/`plan_disk_reuse` match the token-prefix hash
+  chain and require one appended token. `restore_*_entry` opens an empty lane (`Restored`) with the
+  plan's reservation and lets the tier copy the pages and the selected image (frontier, or
+  checkpoint for `RestoreTurnCheckpoint`); `start_prefill_lane` loads it once the executor has
+  waited for the copies. The SSD tier behind RAM is fingerprinted with the artifact's tensor
+  content, the pool geometry and `continuation_state_descriptor` (layout version, image size,
+  DSpark, Engram tier header digest).
 
 ### 1.5 Frontend types from the target instance
 

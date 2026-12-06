@@ -375,7 +375,11 @@ output; a later prompt that extends exactly those tokens by at least one token p
 extension. The lane also keeps a turn checkpoint one token before its prompt's end, so a prompt
 that diverges at the previous prompt's last token (a re-rendered reply, dropped reasoning, a
 regenerated reply) prefills from there; one that diverges earlier runs cold.
-`--kv-ram-capacity`, `--kv-disk-capacity`, `--kv-idle-timeout` and their companions are rejected.
+The RAM tier is opt-in: `--kv-ram-capacity N` (8192 MiB recommended, at most 16384) stores a
+retained lane in pinned host RAM before admission releases it, and a later prompt that extends its
+frontier or turn checkpoint restores it exactly; `--kv-disk-capacity` and `--kv-disk-location` add
+the SSD tier behind it ([serving](serving.md#execution-behavior)). `--kv-ram-system-prompts`,
+`--kv-idle-timeout` and `--kv-idle-headroom` are rejected.
 
 **qwen3.8-27b.** `--kv-capacity N` controls the shared physical Main Text KV pool independently
 and is rounded up to the 64-token page size. `--kv-capacity auto` loads the selected weights,

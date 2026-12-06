@@ -5190,8 +5190,9 @@ Anthropic, p-less 1.5 C4 and greedy sequential (~50–65 min). Greedy turns afte
 reported, not required identical to the cold leg: the retained turn's earlier output was appended
 by decode rounds, the cold one re-prefills it. RAM and SSD variants wait for phases 2–3.
 
-**S21b, shared host KV tiers generalized (2026-12-05, units (a)–(d) landed CPU-checked; (e)–(g)
-not landed).** Branch `deepseek-s21b` off `7211a41d5`; no GPU run (production held both GPUs).
+**S21b, shared host KV tiers generalized and DeepSeek RAM/SSD tiers (2026-12-05, units (a)–(g)
+landed CPU-checked; GPU gates pending).** Branch `deepseek-s21b` off `7211a41d5`; no GPU run
+(production held both GPUs).
 
 *Landed, each a behaviour-preserving commit.*
 - (b) `3dec4bab0`: tier lookups take a `PrefixQuery` (token span, target prefix hash chain,
@@ -5222,23 +5223,37 @@ the generated xgrammar header cannot be analyzed in the tidy container). Opus co
 unpacked before lane state changes, include order, device-spill contract wording, ownership table).
 GPU regression gate (mandatory before merge, ~35–47 min): `out/tmp-s21b/runbook.txt`.
 
-*Remaining (e)–(g), designed.* A DeepSeek continuation image (one owner, 256-byte header: layout
-version, position, Engram history, request-local p-less calibration; then the Program lane image,
-slot plus DSpark rings, about 5.8 MB) for the live state and the turn checkpoint (as the rewrite
-continuation, `TurnClosure`); per-lane pinned images and fences only with the RAM tier; ledger =
-retained tokens plus the unappended last token (0 when none), token-only identity
-(`token_prefix_hash_chain`), backend policy None, `tail_hidden_valid` false so a prompt must extend
-the frontier. Capture at eviction and shutdown only (idle timeout stays rejected), oversize
-dropped, preserve-in-RAM of fork sources still off. The RAM capture's room-making loop becomes the
-shared `kv_tiers::store_in_ram`, used by Flash-Next too. Disk descriptor: layout version, lane
-image bytes, DSpark, SHA-256 of the Engram tier's 4 KiB header page (the 129.5 GB table cannot be
-hashed at startup); S20 must add its prefill mode when it lands. Options: RAM tier opt-in, at most
-16 GiB (recommend 8 GiB), SSD requires it. Before DeepSeek uses the tiers, the RAM tier must check
-the identity mode (a non-empty identity without a codec is dropped at every disk index load).
-Engine tests: RAM evict/restore and SSD restore bitwise, checkpoint images through both tiers,
-cancellation during eviction, the RAM-on, chunked-off executor combination; tool-call gate
-variants (c) RAM and (d) SSD. An unbuilt start (Program lane image save/load, the image codec,
-`store_in_ram`) is saved as `out/tmp-s21b/unit-e-wip.patch` and `out/tmp-s21b/unit-e-wip-files/`.
+*Landed (e)–(g).*
+- `d70c139a6`: the RAM capture's room-making loop is the shared `kv_tiers::store_in_ram` (Flash-Next
+  maps its outcomes unchanged); the disk tier rejects a RAM entry whose identity mode differs from
+  its codec when the entry is noted for spilling (the identity-mode guard).
+- `29c07b812`: `artifact::Reader::all_tensors_content_identity`, Flash-Next's fingerprint input
+  unchanged.
+- `0109c3882`: DeepSeek's tiers. A continuation image (`impl/engine/continuation_image.h`, layout
+  version 1: 256-byte header with position, Engram history and the DSpark p-less calibration, then
+  `Program::save_lane_image`'s slot and DSpark rings, 5.4 MB, 5.8 MB with DSpark) of the frontier
+  and, as the TurnClosure rewrite continuation, of the turn checkpoint; lane-owned pinned images
+  and fences exist only with the RAM tier. Ledger: retained tokens plus the unappended next input
+  (0 when none), token-only identity, backend policy None, no tail logits, so a host plan needs one
+  appended token. Capture at admission eviction, the score path's release and shutdown; disposable
+  lanes and oversize entries are not stored; preserve-in-RAM of fork sources stays off. A restore
+  opens an empty `Restored` lane with the plan's reservation; the tier copies the pages and the
+  selected image (the frontier's, or the checkpoint's for `RestoreTurnCheckpoint`; the other one is
+  never restored, since the request's completed prompt takes a new checkpoint), and the first
+  prefill step loads it. Disk fingerprint: the artifact's tensor content, the pool geometry,
+  `continuation_bytes`, and `continuation_state_descriptor` (layout version, lane image bytes,
+  DSpark, SHA-256 of the Engram tier's 4 KiB header page; the 129.5 GB table is not hashed). Options:
+  RAM opt-in, at most 16 GiB (8 GiB recommended), SSD requires RAM (the Engine's shared check),
+  system-prompt entries and idle eviction rejected. Engine tests: `--kv-tiers`
+  (`ninfer_deepseek_v4_1_flash_kv_tiers_real_test`). Docs and the AGENTS.md contract updated.
+- Left out: S20's prefill mode is not in the target-state descriptor; the merge stage adds it when
+  the S20 and S21b branches meet, so entries written under one prefill mode never restore under the
+  other.
+
+*Checks (e)–(g).* -Werror HIP build; CPU tests; clang-tidy on the changed lines; correctness and
+design reviews (below). GPU gates (`out/tmp-s21b/runbook.txt`): the regression steps 1–4 (step 4 a
+FINGERPRINT check of a directory the base build writes in the step), the DeepSeek tier and suite
+Engine tests, and the tool-call gate's RAM (c) and SSD (d) legs.
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
