@@ -118,7 +118,7 @@ def test_mxfp4_plane_decoder_is_the_segment_value():
     assert np.array_equal(stored.astype(np.float64).view(np.uint64), expected.view(np.uint64))
 
 
-def test_route_counts_sum_dumps_and_served_profiles(tmp_path, monkeypatch):
+def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch):
     dump = tmp_path / "dump"
     dump.mkdir()
     (dump / "meta.json").write_text(json.dumps({"layers": 40, "topk": 6}))
@@ -138,26 +138,22 @@ def test_route_counts_sum_dumps_and_served_profiles(tmp_path, monkeypatch):
         }
         (start / f"routes-{sequence:06d}-1765000000.json").write_text(json.dumps(profile))
     output = tmp_path / "counts.h"
-    argv = [
-        "route_counts.py",
-        "--dump",
-        str(dump),
-        "--profile",
-        str(start),
-        "--output",
-        str(output),
-    ]
-    monkeypatch.setattr(sys, "argv", argv)
-    route_counts.main()
-    text = output.read_text()
-    values = [
-        int(v)
-        for v in text.split("= {")[1].split("};")[0].replace("ULL", "").split(",")
-        if v.strip()
-    ]
-    # Two dump tokens name experts 0..5 of every layer; the newest snapshot adds five hits.
+
+    def counts(*argv: str) -> tuple[list[int], str]:
+        monkeypatch.setattr(sys, "argv", ["route_counts.py", *argv, "--output", str(output)])
+        route_counts.main()
+        text = output.read_text()
+        body = text.split("= {")[1].split("};")[0].replace("ULL", "")
+        return [int(v) for v in body.split(",") if v.strip()], text
+
+    # Two dump tokens name experts 0..5 of every layer.
+    values, _ = counts("--dump", str(dump))
     assert len(values) == 40 * 192 and values[0] == 2 and values[5] == 2 and values[6] == 0
-    assert values[-1] == 5 and "5 served rounds" in text
+    # The newest snapshot of the start holds five hits of the last record.
+    values, text = counts("--profile", str(start))
+    assert sum(values) == 5 and values[-1] == 5 and "5 served rounds" in text
+    with pytest.raises(SystemExit):
+        counts("--dump", str(dump), "--profile", str(start))
 
     flash_next = tmp_path / "flash-next.json"
     flash_next.write_text(

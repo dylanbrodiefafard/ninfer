@@ -625,6 +625,11 @@ private:
     // With a route profile, publishes a cumulative snapshot: always when `force`, otherwise when
     // five minutes have passed since the last one. Requires a settled boundary.
     void write_route_profile(bool force);
+    // With a route profile: reads the lifetime lookups and attributes those since the previous
+    // attribution to the misses when their record now sits in the host tail. Called at every
+    // snapshot and, with adaptive residency, at every completed movement epoch, so a record that
+    // moves is attributed by its location within one epoch. Requires a settled boundary.
+    [[nodiscard]] std::vector<std::int64_t> attribute_route_misses();
 
     const LoadedModel& model_;
     ProgramOptions options_;
@@ -654,6 +659,11 @@ private:
     std::uint64_t route_profile_rounds_   = 0;
     std::chrono::steady_clock::time_point route_profile_started_;
     std::chrono::steady_clock::time_point route_profile_written_;
+    // The lookups attributed so far, I64 [192, 40] on the host, and the misses and their record
+    // bytes among them.
+    std::vector<std::int64_t> route_profile_attributed_;
+    std::uint64_t route_profile_misses_     = 0;
+    std::uint64_t route_profile_miss_bytes_ = 0;
     std::unique_ptr<Forward> forward_;
     // Per-lane penalty counts, I32 [129280, lanes].
     DeviceBuffer token_counts_;

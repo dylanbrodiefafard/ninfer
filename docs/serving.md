@@ -984,13 +984,14 @@ curl http://127.0.0.1:8080/v1/models \
 `--expert-route-profile PATH` records unique `(layer, expert)` jobs per packed decode or
 verification round, not token assignments; prefill is excluded and rejected proposals count.
 Its version-1 JSON contains `identity: {model_id, weights_id}`, `uptime_s`, `rounds`,
-`codecs` (per record codec: `{decode_lookups, decode_misses}`), `hit_rate`, `miss_bytes`, and
+`codecs` (per record codec class: `{decode_lookups, decode_misses}`), `hit_rate`, `miss_bytes`, and
 integer `decode_lookups[layers][experts]` in layer-major order. The identity fixes the shape and
 codecs: Flash-Next writes `codecs: {nvfp4, f3g32}` and `decode_lookups[48][512]`;
-DeepSeek-V4.1-Flash writes `codecs: {iq}` (every IQ record) and `decode_lookups[40][192]` over
-its kept experts, and its misses are lookups of records in the pinned host tail, attributed by
-each record's location at the snapshot (exact with static residency; with adaptive residency
-moves change locations between lookups). The rest of this paragraph describes Flash-Next.
+DeepSeek-V4.1-Flash writes `codecs: {iq}` (all IQ records, whatever each layer's codecs) and
+`decode_lookups[40][192]` over its kept experts. Its misses are lookups of records in the pinned
+host tail: exact with static residency; with adaptive residency each movement epoch's lookups are
+attributed by the record's location at the epoch's end, so only the epoch in which a record moved
+is attributed approximately. The rest of this paragraph describes Flash-Next.
 `hit_rate` is the **global routed-set residency rate**: `(lookups - misses) / lookups` (zero
 before any lookup). With the expert helper enabled, lookups include every distinct helper-owned
 expert routed in that layer/round, and records resident on the helper count as hits.
@@ -1091,7 +1092,8 @@ proxies rather than ranking yields from different adaptive cohorts. Those proxie
 hold recorded draft paths fixed; changing K can alter both the proposal and the p-less block
 verifier's earlier decisions. They screen tuning candidates, not correctness or speed claims.
 Each cell's `round_timing_ms` gives the mean `timing` fields per executed K (`-split` for
-pipelined rounds).
+pipelined rounds). Its built-in round costs are Flash-Next's measurements; for a DeepSeek log the
+acceptance statistics stand alone, and the cost simulations need its own costs (`--costs`).
 Both diagnostics are available with the same flags in the CLI.
 
 ### Scheduling and cache options
@@ -1432,7 +1434,8 @@ BOS, the system turn with its reasoning effort line, declared tools and response
 the first user token. Its prefill step always ends there (an extra step boundary, so the steps
 after it are those of a restored request), and when no entry holds that prefix the
 request stores the lane's state at the split (its pages and one continuation image of 5.8 MB, no
-page copy on the GPU) unless it is disposable or disables prefix reuse. A later conversation
+page copy on the GPU) unless it is disposable, disables prefix reuse or resumed a shorter reused
+prefix. A later conversation
 that shares only the system turn and tools (a new agent or subagent session) restores the entry
 into an empty lane (`reuse_source` `host_ram`, `system_prompt_cache_hit_tokens` the prefix
 length) and prefills only its own turns, exactly as its cold prefill would. Entries are

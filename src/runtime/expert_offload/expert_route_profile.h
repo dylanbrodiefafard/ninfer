@@ -63,7 +63,8 @@ struct ExpertCodecLookups {
     std::uint64_t misses  = 0;
 };
 
-// Owning lifetime decode/verify routed-set totals, layer-major [shape.layers, shape.experts], and
+// Lifetime decode/verify routed-set totals, layer-major [shape.layers, shape.experts] (owned; the
+// shape's and codecs' names are static strings), and
 // the per-codec totals in the target's codec order (Flash-Next: nvfp4, f3g32; DeepSeek: iq).
 // Prefill is excluded; rejected verification proposals are included. `movement` is present with
 // Flash-Next's adaptive residency only.

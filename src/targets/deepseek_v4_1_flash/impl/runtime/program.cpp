@@ -1639,6 +1639,7 @@ bool Program::service_expert_movement(bool counted_round) {
     if (movement_held_) { return false; }
     const bool pending = movement_->service(device_.stream);
     if (movement_->stats().epochs == movement_epochs_logged_) { return pending; }
+    if (!route_profile_directory_.empty()) { static_cast<void>(attribute_route_misses()); }
     // One line per completed epoch: its lookups by where each record sat at its end, and the
     // exchanges completed during it.
     const runtime::expert_offload::ExpertMovementTelemetry telemetry = movement_->take_telemetry();
@@ -1670,39 +1671,47 @@ void Program::finish_counted_round() {
     service_expert_movement(true);
 }
 
+std::vector<std::int64_t> Program::attribute_route_misses() {
+    std::vector<std::int64_t> counts(static_cast<std::size_t>(kLayers) * kExperts);
+    CUDA_CHECK(cudaMemcpyAsync(counts.data(), route_counts_.p, route_counts_.bytes,
+                               cudaMemcpyDeviceToHost, device_.stream));
+    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    route_profile_attributed_.resize(counts.size());
+    for (std::size_t record = 0; record < counts.size(); ++record) {
+        const auto lookups =
+            static_cast<std::uint64_t>(counts[record] - route_profile_attributed_[record]);
+        route_profile_attributed_[record] = counts[record];
+        if (lookups != 0 && experts_->host_resident(static_cast<std::int32_t>(record))) {
+            route_profile_misses_ += lookups;
+            route_profile_miss_bytes_ +=
+                lookups * static_cast<std::uint64_t>(ops::iq_expert_record_bytes(
+                              expert_codecs(static_cast<std::int32_t>(record / kExperts))));
+        }
+    }
+    return counts;
+}
+
 void Program::write_route_profile(bool force) {
     if (route_profile_directory_.empty()) { return; }
     const auto now = std::chrono::steady_clock::now();
     if (!force && now - route_profile_written_ < std::chrono::minutes(5)) { return; }
     require_no_pending_verify();
-    namespace eo = runtime::expert_offload;
-    std::vector<std::int64_t> counts(static_cast<std::size_t>(kLayers) * kExperts);
-    CUDA_CHECK(cudaMemcpyAsync(counts.data(), route_counts_.p, route_counts_.bytes,
-                               cudaMemcpyDeviceToHost, device_.stream));
-    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    namespace eo                           = runtime::expert_offload;
+    const std::vector<std::int64_t> counts = attribute_route_misses();
     eo::ExpertRouteProfile profile;
     profile.shape  = {.model_id   = kModelId,
                       .weights_id = kWeightsId,
                       .layers     = static_cast<std::size_t>(kLayers),
                       .experts    = static_cast<std::size_t>(kExperts)};
     profile.rounds = route_profile_rounds_;
-    profile.decode_lookups.resize(counts.size());
-    // One codec entry for every IQ record. A miss is a lookup of a record in the pinned host tail,
-    // attributed by the record's location now: exact with static residency, approximate with
-    // adaptive residency, whose moves change locations between lookups.
-    eo::ExpertCodecLookups iq{.name = "iq"};
-    for (std::size_t record = 0; record < counts.size(); ++record) {
-        const auto lookups             = static_cast<std::uint64_t>(counts[record]);
-        profile.decode_lookups[record] = lookups;
-        iq.lookups += lookups;
-        if (experts_->host_resident(static_cast<std::int32_t>(record))) {
-            iq.misses += lookups;
-            profile.miss_bytes +=
-                lookups * static_cast<std::uint64_t>(ops::iq_expert_record_bytes(
-                              expert_codecs(static_cast<std::int32_t>(record / kExperts))));
-        }
-    }
-    profile.codecs = {iq};
+    profile.decode_lookups.assign(counts.begin(), counts.end());
+    // One codec entry for all IQ records (each layer's codecs). A miss is a lookup of a record in
+    // the pinned host tail: exact with static residency; with adaptive residency each epoch's
+    // lookups are attributed by the record's location at the epoch's end.
+    eo::ExpertCodecLookups iq{.name = "iq", .misses = route_profile_misses_};
+    for (const std::int64_t lookups : counts) { iq.lookups += static_cast<std::uint64_t>(lookups); }
+    profile.miss_bytes = route_profile_miss_bytes_;
+    profile.codecs     = {iq};
     eo::write_expert_route_profile(
         route_profile_directory_, route_profile_sequence_, profile,
         std::chrono::duration<double>(now - route_profile_started_).count());

@@ -899,6 +899,30 @@ void system_prompts(ninfer::Engine& engine, bool same_placement) {
         chat_turn(engine, third, greedy(kShortOutputs), "second system prefix restore");
     require(again.system_prompt_cache_hit_tokens == hit.system_prompt_cache_hit_tokens,
             "a restore consumed the system-prompt entry");
+    // A conversation whose prompt passes one super-chunk (16,384 tokens) after a cold start at
+    // 0: its cold prefill steps after the system prefix must be the restored request's.
+    std::string long_task = "Review these steps in order.\n";
+    ninfer::PromptInput long_chat;
+    std::size_t long_tokens = 0;
+    for (std::uint32_t step = 0; long_tokens <= 17000; ++step) {
+        for (std::uint32_t line = 0; line < 100; ++line) {
+            long_task += "Step " + std::to_string(step * 100 + line) +
+                         ": inspect the module and report what it does.\n";
+        }
+        long_chat   = agent_chat(1, long_task);
+        long_tokens = engine.prepare(long_chat).token_ids().size();
+    }
+    require(long_tokens + kShortOutputs < kContext, "the long conversation exceeds the context");
+    const Tokens long_cold =
+        chat_turn(engine, long_chat, cold, "cold long conversation").generated_token_ids;
+    const ninfer::GenerationResult long_hit =
+        chat_turn(engine, long_chat, greedy(kShortOutputs), "long conversation restore");
+    require(long_hit.system_prompt_cache_hit_tokens == hit.system_prompt_cache_hit_tokens,
+            "the long conversation did not restore the system prefix");
+    if (same_placement) {
+        require_equal(long_hit.generated_token_ids, long_cold,
+                      "long system prefix restore against its cold conversation");
+    }
     (void)chat_turn(engine, agent_chat(2, "List the build targets."), greedy(1),
                     "second system turn");
     (void)chat_turn(engine, agent_chat(3, "List the build targets."), greedy(1),
@@ -908,8 +932,8 @@ void system_prompts(ninfer::Engine& engine, bool same_placement) {
                 stats.kv_ram_system_prompt_evictions >= 1,
             "the system-prompt limit did not hold two entries and evict the least recent");
     std::cout << "system prompts: a " << hit.system_prompt_cache_hit_tokens
-              << "-token prefix restored twice"
-              << (same_placement ? ", equal to the cold conversation" : "")
+              << "-token prefix restored three times, once under a " << long_tokens
+              << "-token prompt" << (same_placement ? ", equal to the cold conversation" : "")
               << "; the limit evicted the least recent entry\n";
 }
 

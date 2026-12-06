@@ -18,8 +18,8 @@ RequestPlan EngineProgram::plan_ram_reuse(const PreparedPrompt& prompt,
     const std::vector<tier::PrefixHash128> hashes = tier::token_prefix_hash_chain(tokens);
     const std::optional<tier::RamMatch> match =
         impl_->tiers->ram().plan_match(tier::PrefixQuery{.tokens = tokens, .hash_chain = hashes});
-    if (!match || !plan_host_reuse(plan.base_.summary_, PrefixReuseSource::HostRam,
-                                   match->reuse_base, match->reuse)) {
+    if (!match || !plan_host_reuse(plan.base_.summary_, base.system_frontier_,
+                                   PrefixReuseSource::HostRam, match->reuse_base, match->reuse)) {
         return plan;
     }
     plan.base_.summary_.ram_entry_id = match->entry_id;
@@ -36,8 +36,8 @@ RequestPlan EngineProgram::plan_disk_reuse(const PreparedPrompt& prompt,
     const std::optional<tier::DiskMatch> match =
         impl_->tiers->disk()->plan_match(tier::PrefixQuery{.tokens = tokens, .hash_chain = hashes});
     runtime::RequestPlanSummary& summary = plan.base_.summary_;
-    if (!match ||
-        !plan_host_reuse(summary, PrefixReuseSource::HostDisk, match->reuse_base, match->reuse)) {
+    if (!match || !plan_host_reuse(summary, base.system_frontier_, PrefixReuseSource::HostDisk,
+                                   match->reuse_base, match->reuse)) {
         return plan;
     }
     summary.disk_entry_id             = match->entry_id;

@@ -1,6 +1,7 @@
 """Compile DeepSeek-V4.1-Flash routed-expert lookup counts into the target's placement header.
 
-Two kinds of input, summed:
+One kind of input, summed over its sources (the two count different rounds, a dump one column per
+token and a served round every column of its batch, so they are not mixed):
 
 - `--dump DIR`: a route dump directory holding `meta.json` (`layers` 40, `topk` 6) and
   `routes.i16`, the int16 [tokens, 40, 6] routed-expert ids (kept-expert order, 0..191) of every
@@ -15,7 +16,7 @@ Two kinds of input, summed:
 The header holds count[layer][expert]. The counts are placement policy only, not model weights.
 
     python3 -I tools/convert/deepseek_v4_1_flash/route_counts.py \
-        [--dump DIR ...] [--profile PATH ...] \
+        (--dump DIR ... | --profile PATH ...) \
         --output src/targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h
 """
 
@@ -84,8 +85,8 @@ def main() -> None:
     parser.add_argument("--profile", type=Path, action="append", default=[])
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if not args.dump and not args.profile:
-        parser.error("give at least one --dump or --profile")
+    if bool(args.dump) == bool(args.profile):
+        parser.error("give --dump directories or --profile snapshots, not both")
 
     counts = np.zeros((LAYERS, EXPERTS), dtype=np.uint64)
     sources = []

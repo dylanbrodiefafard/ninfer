@@ -145,6 +145,17 @@ std::uint64_t prefill_steps(std::uint32_t tokens) noexcept {
     return std::max<std::uint64_t>(1, (tokens + kStep - 1) / kStep);
 }
 
+// Prefill steps of a prompt of `prompt` tokens that reuses `reuse` of them: a step ends at the
+// system frontier when the prefill starts before it (run_prefill_step), and a user token always
+// follows the frontier.
+std::uint64_t prefill_steps(std::uint32_t prompt, std::uint32_t reuse,
+                            std::optional<std::uint32_t> system_frontier) noexcept {
+    if (system_frontier && *system_frontier > reuse) {
+        return prefill_steps(*system_frontier - reuse) + prefill_steps(prompt - *system_frontier);
+    }
+    return prefill_steps(prompt - reuse);
+}
+
 // The slot image a VRAM reuse plan resumes from: the retained frontier, or the turn checkpoint.
 SlotImage resume_image(const RequestPlan& plan) noexcept {
     return plan.summary().disk_reuse_path == PrefixReusePath::RestoreTurnCheckpoint
@@ -155,7 +166,8 @@ SlotImage resume_image(const RequestPlan& plan) noexcept {
 // Makes `summary` reuse `reuse_base` prompt tokens of a host tier entry through `path`, when the
 // prompt extends them by Program::minimum_held_append() tokens at least; returns whether it does.
 // The suffix's prefill steps replace the prompt's.
-bool plan_host_reuse(runtime::RequestPlanSummary& summary, PrefixReuseSource source,
+bool plan_host_reuse(runtime::RequestPlanSummary& summary,
+                     std::optional<std::uint32_t> system_frontier, PrefixReuseSource source,
                      std::uint32_t reuse_base, PrefixReusePath path) noexcept {
     if (std::uint64_t{reuse_base} + Program::minimum_held_append() > summary.prompt_tokens) {
         return false;
@@ -163,8 +175,9 @@ bool plan_host_reuse(runtime::RequestPlanSummary& summary, PrefixReuseSource sou
     summary.reuse_source           = source;
     summary.reusable_prompt_tokens = reuse_base;
     summary.disk_reuse_path        = path;
-    summary.service_work_quanta -= prefill_steps(summary.prompt_tokens);
-    summary.service_work_quanta += prefill_steps(summary.prompt_tokens - reuse_base);
+    summary.service_work_quanta -= prefill_steps(summary.prompt_tokens, 0, system_frontier);
+    summary.service_work_quanta +=
+        prefill_steps(summary.prompt_tokens, reuse_base, system_frontier);
     return true;
 }
 
@@ -780,12 +793,15 @@ public:
     // RAM entry: the pages of positions [0, F), the ledger (the prompt's first F tokens and the
     // user token after them) and the live image with a fresh DSpark calibration, which is exactly
     // the state a cold prefill of the prefix leaves (prefill splits at F either way). Nothing is
-    // stored for a request that may not write the cache or when the tier holds the prefix; a
-    // failed store is a counted drop. The image is copied on the device stream before the lane's
+    // stored for a request that may not write the cache, for one that resumed a reused prefix
+    // (its state at F is not a cold prefill's), or when the tier holds the prefix; a failed store
+    // is a counted drop. The image is copied on the device stream before the lane's
     // next forward, and that forward also waits for the tier's page copies, since it writes the
     // last page's rows at F and later.
     void capture_system_prefix(LaneRecord& entry) {
-        if (!entry.cache_write || !entry.allow_reuse) { return; }
+        if (!entry.cache_write || !entry.allow_reuse || entry.begin.reused_prompt_tokens != 0) {
+            return;
+        }
         const Lane lane     = entry.lane.value();
         const auto frontier = static_cast<std::uint32_t>(entry.appended);
         const std::span<const TokenId> ledger =
@@ -1042,9 +1058,12 @@ EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     summary.window_output_tokens = summary.effective_output_tokens;
     summary.transient_bytes      = 0;
     summary.transient_alignment  = 1;
+    if (impl_->tiers && impl_->system_prompt_limit != 0) {
+        base.system_frontier_ = prompt.system_prompt_frontier();
+    }
     // One quantum per prefill step (super-chunk) and per decoded token after the first.
     summary.service_work_quanta =
-        prefill_steps(summary.prompt_tokens) +
+        prefill_steps(summary.prompt_tokens, 0, base.system_frontier_) +
         (summary.effective_output_tokens == 0 ? 0U : summary.effective_output_tokens - 1U);
 
     base.sampling_ = options.sampling;
@@ -1108,9 +1127,10 @@ RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane, const Prepa
     summary.reuse_source                 = PrefixReuseSource::VramResident;
     summary.disk_reuse_path              = reuse_path;
     // The suffix's prefill steps replace the prompt's; finalization is one step at least.
-    summary.service_work_quanta -= prefill_steps(summary.prompt_tokens);
-    summary.service_work_quanta +=
-        prefill_steps(summary.prompt_tokens - summary.reusable_prompt_tokens);
+    summary.service_work_quanta -=
+        prefill_steps(summary.prompt_tokens, 0, plan.base_.system_frontier_);
+    summary.service_work_quanta += prefill_steps(
+        summary.prompt_tokens, summary.reusable_prompt_tokens, plan.base_.system_frontier_);
     return plan;
 }
 
@@ -1276,9 +1296,8 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     };
     entry.system_restored = false;
     entry.system_frontier.reset();
-    if (impl_->tiers && impl_->system_prompt_limit != 0) {
-        const std::optional<std::uint32_t> frontier = owned_prompt.system_prompt_frontier();
-        if (frontier && *frontier > reuse) { entry.system_frontier = frontier; }
+    if (base.system_frontier_ && *base.system_frontier_ > reuse) {
+        entry.system_frontier = base.system_frontier_;
     }
     entry.phase = Impl::Phase::Prefill;
     try {

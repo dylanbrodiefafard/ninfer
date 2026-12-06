@@ -126,6 +126,9 @@ private:
     bool reuse_ = false;
     // False: a disposable turn, which forks a retained lane instead of consuming it.
     bool cache_write_ = true;
+    // With system-prompt entries: the prompt's system-prefix frontier, where a prefill that
+    // starts before it ends a step (PreparedPrompt::system_prompt_frontier).
+    std::optional<std::uint32_t> system_frontier_;
 };
 
 /** A base plan bound to the executor lane it was planned for. */
