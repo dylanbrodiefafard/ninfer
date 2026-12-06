@@ -177,8 +177,8 @@ target_include_directories(ninfer_qwen4_35b_a3b_bind_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 set_tests_properties(ninfer_qwen4_35b_a3b_bind_real_test PROPERTIES SKIP_RETURN_CODE 77)
 # The real-artifact Engine and Program suite again as the Qwen4-35B-A3B leaf (its helper, mirror
-# and F3 modes compile only for Flash-Next). Only the exact-parity, verification-floor and DFlash2
-# modes below are registered: the default suite's B1/B4 teacher-forcing bounds are Flash-Next
+# and F3 modes compile only for Flash-Next, its resident-tail mode only for this leaf). Only the
+# exact-parity, verification-floor and DFlash2 modes below are registered: the default suite's B1/B4 teacher-forcing bounds are Flash-Next
 # measurements. The DFlash2 modes need the companion artifact
 # (docs/maintainer/qwen4-35b-a3b-artifact.md, Section 11); dflash-acceptance's threshold is this
 # leaf's drafter, so Flash-Next does not register it.
@@ -191,8 +191,9 @@ target_include_directories(ninfer_qwen4_35b_a3b_engine_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
 target_compile_definitions(ninfer_qwen4_35b_a3b_engine_real_test PRIVATE
   NINFER_REAL_TEST_ENV="NINFER_QWEN4_35B_A3B")
-foreach(mode IN ITEMS program-parity reuse-parity verify-parity dflash-program dflash-engine
-                     dflash-acceptance dflash-retained dflash-ram-tiers dflash-disk-tiers dflash-live-tiers)
+foreach(mode IN ITEMS program-parity reuse-parity verify-parity resident-tail dflash-program
+                     dflash-engine dflash-acceptance dflash-retained dflash-ram-tiers dflash-disk-tiers
+                     dflash-live-tiers)
   string(REPLACE "-" "_" test_mode "${mode}")
   add_test(NAME ninfer_qwen4_35b_a3b_${test_mode}_real_test
     COMMAND ${NINFER_TEST_LAUNCHER}
@@ -206,6 +207,12 @@ ninfer_add_test(ninfer_qwen4_ngram_table_test
   LIBRARIES ninfer_qwen4_35b_a3b)
 ninfer_qwen4_leaf(ninfer_qwen4_ngram_table_test qwen4_35b_a3b)
 set_tests_properties(ninfer_qwen4_ngram_table_test PROPERTIES LABELS cpu)
+# The resident placement's planner at the Qwen4-35B-A3B geometry (host only).
+ninfer_add_test(ninfer_qwen4_35b_a3b_resident_plan_test
+  SOURCES targets/qwen4_35b_a3b/test_resident_plan.cpp
+  LIBRARIES ninfer_qwen4_35b_a3b)
+ninfer_qwen4_leaf(ninfer_qwen4_35b_a3b_resident_plan_test qwen4_35b_a3b)
+set_tests_properties(ninfer_qwen4_35b_a3b_resident_plan_test PROPERTIES LABELS cpu)
 add_test(NAME ninfer_qwen3_8_flash_next_program_parity_real_test
   COMMAND ${NINFER_TEST_LAUNCHER}
     $<TARGET_FILE:ninfer_qwen3_8_flash_next_engine_real_test> --program-parity)

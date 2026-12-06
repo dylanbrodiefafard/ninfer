@@ -343,6 +343,14 @@ ForwardOptions validated(const ForwardOptions& options) {
         throw std::invalid_argument("qwen4 Forward: window_min_tokens must be at "
                                     "least 2 and expert_window_bytes a multiple of 256");
     }
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    // Windows and staging move records into slots of the cache, which a resident placement does
+    // not have.
+    if (options.expert_window_bytes != 0 || options.expert_staging != ExpertStaging::Disabled) {
+        throw std::invalid_argument("qwen4 Forward: resident experts stream no windows and stage "
+                                    "no records");
+    }
+#endif
     if (options.max_verify_width < 0 || options.max_verify_width > kDflashWidth) {
         throw std::invalid_argument("qwen4 verify capacity must be 0 or in [1,8]");
     }
@@ -512,18 +520,20 @@ std::size_t Forward::device_bytes(const ModelView& model, const ForwardOptions& 
            plan_staging_bytes(checked, state.lanes()) + plan_work_bytes(model, checked, state);
 }
 
-Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
-                 ExpertResidency& experts, const ForwardOptions& options, cudaStream_t stream,
-                 Dflash* drafter
+Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder, ExpertStorage& experts,
+                 const ForwardOptions& options, cudaStream_t stream, Dflash* drafter
 #ifdef NINFER_QWEN4_EXPERT_HELPER
                  ,
                  ExpertHelper* helper
 #endif
                  )
     : model_(model), drafter_(drafter), state_(state), feeder_(feeder),
-      expert_table_(experts.expert_table()), host_table_(experts.host_table()),
-      fill_table_(experts.fill_table()), cache_(experts.cache()),
-      mirror_state_(experts.mirror_state()), options_(validated(options)), stream_(stream),
+      expert_table_(experts.expert_table()),
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
+      host_table_(experts.host_table()), fill_table_(experts.fill_table()), cache_(experts.cache()),
+      mirror_state_(experts.mirror_state()),
+#endif
+      options_(validated(options)), stream_(stream),
 #ifdef NINFER_QWEN4_EXPERT_HELPER
       local_bits_(experts.local_bits()), admission_bits_(experts.admission_bits()), helper_(helper),
       helper_view_(helper ? helper->cuda_view() : ExpertHelperCudaView{}),
@@ -625,13 +635,11 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     // Capture reads no staging contents and needs no idle feeder (thread-local capture mode), so
     // it can run before any request.
-#ifdef NINFER_QWEN4_EXPERT_HELPER
-    if (helper_) {
+    if (measures_graphs()) {
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&graph_memory_.free_before_bytes, &total_bytes));
         graph_memory_.free_after_bytes = graph_memory_.free_before_bytes;
     }
-#endif
     if (options_.logits == LogitColumns::Last) {
         timed_startup_phase("decode-graph-capture", [&] { capture_decode_graphs(); });
     }
@@ -1396,18 +1404,27 @@ void Forward::enqueue_decode_b(std::int32_t rows, const ForwardObserver* observe
     enqueue_sampling(rows, ops::kSamplePurposeDecode);
 }
 
+bool Forward::measures_graphs() const noexcept {
+#if defined(NINFER_QWEN4_RESIDENT_EXPERTS)
+    return true;
+#elif defined(NINFER_QWEN4_EXPERT_HELPER)
+    return helper_ != nullptr;
+#else
+    return false;
+#endif
+}
+
 void Forward::capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecutable& executable,
                             const std::function<void()>& enqueue, cudaStream_t replay_stream) {
-#ifdef NINFER_QWEN4_EXPERT_HELPER
-    if (helper_) {
+    if (measures_graphs()) {
         const auto context = [this] {
-            return "qwen4 helper: CUDA Graph startup at " + std::to_string(state_.lanes()) +
+            return "qwen4 Program: CUDA Graph startup at " + std::to_string(state_.lanes()) +
                    " lanes, verify width " + std::to_string(options_.max_verify_width) + ", " +
                    std::to_string(graph_memory_.count) + " graphs uploaded, " +
                    std::to_string(graph_memory_.free_after_bytes) + " free primary bytes";
         };
         try {
-            if (graph_memory_.free_after_bytes <= kHelperCudaHeadroomBytes) {
+            if (graph_memory_.free_after_bytes <= kPostCaptureHeadroomBytes) {
                 throw StartupMemoryError(context() + ": insufficient CUDA runtime headroom");
             }
             definition.capture(stream_, enqueue);
@@ -1426,7 +1443,6 @@ void Forward::capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecut
         }
         return;
     }
-#endif
     definition.capture(stream_, enqueue);
     executable.instantiate(definition);
     executable.upload(replay_stream);
@@ -1893,6 +1909,22 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         observer->after_route(layer, s.expert_ids);
     }
 
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    // Every record's address is fixed at startup (ResidentExperts): its fixed slot, or for a tail
+    // record its mapped host copy, which the experts read directly.
+    {
+        ops::MoeExpertBank bank = weights.experts;
+        bank.expert_table       = expert_table_.slice(1, layer, 1).view({kMoeExperts});
+        Tensor y                = columns(chunk_.block_output, kHidden, tokens);
+        ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank, profile, y, work_,
+                         stream_);
+        if (chunk.lane < 0 && options_.count_decode_routes) {
+            ops::moe_route_count(s.expert_ids, chunk_.decode_route_counts, layer, stream_);
+        }
+        ops::hyper_connection_inject(residual, y, write_scale, residual, stream_);
+        return;
+    }
+#endif
     if (streamed) {
         // Every sub-chunk of layer l reads window l % 2 (its placement column once planned, its
         // records after the copy); the last one frees it for layer l + 2's copy.

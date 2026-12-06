@@ -242,12 +242,20 @@ public:
             std::int64_t{program.extents().extent_pages()} * ops::kQsaPageTokens;
         idle_headroom_extents = (idle_headroom_tokens + extent_tokens - 1) / extent_tokens;
         if (idle_lanes.enabled()) {
+            std::clog << "idle KV eviction: ";
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
             const FlexDemand& demand = program.flex_demand();
-            std::clog << "idle KV eviction: expert cache flex demand " << demand.slots
+            std::clog << "expert cache flex demand " << demand.slots
                       << " F3 records = " << demand.extents << " extents = " << demand.tokens
-                      << " KV tokens, headroom " << idle_headroom_tokens
+                      << " KV tokens, ";
+            constexpr std::string_view region = "flex region";
+#else
+            constexpr std::string_view region = "pool";
+#endif
+            std::clog << "headroom " << idle_headroom_tokens
                       << " tokens = " << idle_headroom_extents << " extents of " << extent_tokens
-                      << " tokens, flex region " << program.extents().extents() << " extents\n";
+                      << " tokens, " << region << ' ' << program.extents().extents()
+                      << " extents\n";
         }
         const std::size_t image_bytes = program.state().continuation_bytes();
         // start_host_arenas sized the slab from the static image size before the State existed.
@@ -1911,6 +1919,8 @@ MemorySummary EngineProgram::memory_summary() const noexcept {
     out.kv_payload_bytes           = memory.state_bytes;
     out.expert_cache_bytes         = memory.expert_cache_bytes;
     out.expert_cache_flex_bytes    = memory.flex_cache_bytes;
+    out.expert_resident_bytes      = memory.resident_expert_bytes;
+    out.expert_tail_bytes          = memory.tail_expert_bytes;
     out.expert_flex_region_extents = static_cast<std::uint32_t>(impl_->program.extents().extents());
     out.expert_flex_demand_extents =
         static_cast<std::uint32_t>(impl_->program.flex_demand().extents);

@@ -9,6 +9,9 @@
 #include "targets/qwen4/impl/runtime/cuda_event.h"
 #include "targets/qwen4/impl/runtime/expert_residency.h"
 #include "targets/qwen4/impl/runtime/ple_feeder.h"
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+#    include "targets/qwen4/impl/runtime/resident_experts.h"
+#endif
 #include "targets/qwen4/impl/runtime/state.h"
 
 #include "core/arena.h"
@@ -79,6 +82,13 @@ struct ForwardOptions {
     DflashExecution dflash_features = DflashExecution::Disabled;
     // Diagnostic capture of packed verification routes, for expert-admission policy replay.
     bool trace_verify_routes = false;
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    // Count every decode and verification layer call's routed set into decode_route_counts
+    // (ops::moe_route_count, one launch per layer captured in the round graphs), the source of
+    // expert_route_profile(). The slot cache's admit Op counts them in every round; resident
+    // experts run no admission, so they count only when a route profile is recorded.
+    bool count_decode_routes = false;
+#endif
     // Super-chunks of at least window_min_tokens stream each layer's non-resident expert records
     // through one of two VRAM windows of expert_window_bytes (a multiple of 256) and admit
     // nothing; narrower ones take the decode path (admit, fill, commit). The windows are F3 cache
@@ -195,7 +205,10 @@ struct SampledRows {
  * misses' records into their slots on a second stream, moe_experts (resident records from their
  * slots or, when admit could not place them, from mapped host memory while the fill runs, then
  * the admitted misses from their slots once it completes), moe_expert_cache_commit, and inject.
- * The head is the final read-only hyper-connection read and the vocabulary projection.
+ * With resident experts (impl/leaf.h) the MoE runs only the read, routing, moe_experts over the
+ * static table of ResidentExperts and inject, in prefill and rounds alike; the windows and staging
+ * below do not exist. The head is the final read-only hyper-connection read and the vocabulary
+ * projection.
  *
  * A super-chunk of at least window_min_tokens tokens (with windows configured) routes to nearly
  * every expert of each layer, so it admits nothing: layer l's non-resident records are copied once
@@ -276,9 +289,17 @@ struct RoundResults {
     ExpertCudaRoundTimes stamps;
 };
 
+// The routed-expert storage a Forward reads (impl/leaf.h): a resident placement's static table, or
+// the slot cache that admits records on demand.
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+using ExpertStorage = ResidentExperts;
+#else
+using ExpertStorage = ExpertResidency;
+#endif
+
 class Forward {
 public:
-    Forward(const ModelView& model, State& state, PleRowFeeder& feeder, ExpertResidency& experts,
+    Forward(const ModelView& model, State& state, PleRowFeeder& feeder, ExpertStorage& experts,
             const ForwardOptions& options, cudaStream_t stream, Dflash* drafter = nullptr
 #ifdef NINFER_QWEN4_EXPERT_HELPER
             ,
@@ -289,8 +310,8 @@ public:
     // Throws std::invalid_argument unless the options are valid (the constructor's check).
     static void validate(const ForwardOptions& options);
 
-    // With the helper, the graphs the constructor uploaded and the device free bytes before the
-    // first capture and after the last upload; all zero without the helper.
+    // With the helper or a resident placement, the graphs the constructor uploaded and the device
+    // free bytes before the first capture and after the last upload; all zero otherwise.
     [[nodiscard]] const GraphMemory& graph_memory() const noexcept { return graph_memory_; }
 
     // Device bytes reserved before cache planning over `state` (its lane count and capacity):
@@ -882,12 +903,15 @@ private:
     void enqueue_decode_b(std::int32_t rows, const ForwardObserver* observer);
     void capture_decode_graphs();
     // Captures `enqueue` on stream_ into `definition`, instantiates `executable` and uploads it on
-    // replay_stream, the stream its rounds launch it on. With the helper, a capture starts only
-    // while more than kHelperCudaHeadroomBytes are free, and each upload is synchronized and
+    // replay_stream, the stream its rounds launch it on. When measures_graphs(), a capture starts
+    // only while more than kPostCaptureHeadroomBytes are free, and each upload is synchronized and
     // counted in graph_memory_; an allocation failure throws StartupMemoryError with the lane and
     // width context, any other failure propagates.
     void capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecutable& executable,
                        const std::function<void()>& enqueue, cudaStream_t replay_stream);
+    // Whether graph uploads are synchronized and measured (graph_memory_): a helper Program and a
+    // resident placement size their fixed expert slots from the free memory the graphs leave.
+    [[nodiscard]] bool measures_graphs() const noexcept;
     [[nodiscard]] SampledRows sampled_rows(std::int32_t rows) const;
     [[nodiscard]] DecodeIngress& ingress_host() const noexcept;
 #ifdef NINFER_QWEN4_EXPERT_HELPER
@@ -901,7 +925,8 @@ private:
     State& state_;
     PleRowFeeder& feeder_;
     // The expert cache's views: I64 [kMoeExperts,kLayers] tables (column l = layer l) and the
-    // pools.
+    // pools. A resident placement sets only expert_table_ (ResidentExperts); the others stay empty
+    // because its rounds admit, fill and stage nothing.
     Tensor expert_table_;
     Tensor host_table_;
     Tensor fill_table_;

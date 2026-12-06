@@ -17,10 +17,12 @@
 #include <array>
 #include <cstdint>
 
-// The leaf's expert-helper trait: Flash-Next may place experts on an optional gfx1201 helper
-// (impl/runtime/expert_helper.h in the family), with its mirrors, F3 flex refill and residency
-// exchange.
-#define NINFER_QWEN4_LEAF_EXPERT_HELPER 1
+// The leaf's expert traits. The routed records (50.3 GB) exceed the RTX 5090, so a VRAM slot cache
+// admits them from pinned host memory on demand, and Flash-Next may place experts on an optional
+// gfx1201 helper (impl/runtime/expert_helper.h in the family), with its mirrors, F3 flex refill
+// and residency exchange.
+#define NINFER_QWEN4_LEAF_EXPERT_HELPER    1
+#define NINFER_QWEN4_LEAF_RESIDENT_EXPERTS 0
 
 namespace ninfer::targets::qwen3_8_flash_next {
 

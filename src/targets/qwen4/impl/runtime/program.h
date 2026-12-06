@@ -92,9 +92,10 @@ struct ProgramOptions {
     std::int32_t lanes = 1;
     // Tokens of QSA state shared by all lanes (the --kv-capacity pool, rounded up to whole
     // 64-token pages; for example 500K tokens at 4 lanes or 600K at 6). nullopt: lanes *
-    // context_tokens, so every lane can reach the full context. The expert cache takes the device
-    // memory left after it, and the pool lends it whole extents of pages no lane reserves
-    // (KvExpertExtents).
+    // context_tokens, so every lane can reach the full context. The routed-expert records take the
+    // device memory left after it. The slot cache's pool also lends it whole extents of pages no
+    // lane reserves (KvExpertExtents); with resident experts every whole free extent stays with
+    // the pool.
     std::optional<std::int64_t> kv_capacity_tokens;
     // Storage format of the QSA K/V planes; NVFP4G16 (about 11.4 KiB of QSA state per token over
     // the 12 QSA layers) or BF16 (about 28.6 KiB).
@@ -105,15 +106,19 @@ struct ProgramOptions {
     // Each of the two streaming windows holds this fraction of the largest layer's routed-expert
     // records (rounded down to 256 bytes); 0 disables streaming. In [0, 1].
     double expert_window_layers = 1.0;
-    // Expert-cache fixed slot bytes. Auto subtracts kDeviceReserveBytes after planning the
-    // primary-only Forward, or kHelperCudaHeadroomBytes and the planned mapping of the tail store
-    // (registered after the pools) after uploading the helper Forward's graphs. Host memory the
-    // caller registers must be registered before construction, so its mappings are already
-    // outside the measured free bytes. An explicit helper budget must fit beside the same
-    // reserve. Flex slots over idle QSA extents come on top.
+    // Device bytes of routed-expert records. The slot cache's fixed slots: auto subtracts
+    // kDeviceReserveBytes after planning the primary-only Forward, or kPostCaptureHeadroomBytes
+    // and the planned mapping of the tail store (registered after the pools) after uploading the
+    // helper Forward's graphs; flex slots over idle QSA extents come on top. Resident experts:
+    // the cap on the records kept in VRAM, measured like the helper's after the graph upload
+    // (plan_resident_experts); the coldest records by the leaf's placement prior beyond it are
+    // read from host memory. Host memory the caller registers must be registered before
+    // construction, so its mappings are already outside the measured free bytes. An explicit
+    // post-upload budget must fit beside the same reserve.
     std::optional<std::size_t> expert_cache_bytes;
-    // Optional calibration routing count per expert, layer-major [48,512], for the cache's warm
-    // start (ExpertResidency).
+    // Optional calibration routing count per expert, layer-major [layers, kMoeExperts], for the
+    // slot cache's warm start (ExpertResidency). Construction rejects it with resident experts,
+    // whose placement takes the compiled prior.
     std::span<const std::uint64_t> calib_counts;
     // Startup-fixed helper placement, forwarded by Engine or the target parity driver. OFF
     // builds reject a supplied PCI address before allocating lane state; nullopt preserves the
@@ -206,6 +211,10 @@ struct ProgramMemory {
     // Record bytes of the F3 flex slots: QSA pool pages (inside state_bytes) that the pool lends
     // to the cache while no lane reserves them.
     std::size_t flex_cache_bytes = 0;
+    // Resident experts only (ResidentExperts): the records in fixed VRAM slots, and those of the
+    // host tail read through mapped memory. Both zero for the slot cache, whose bytes are above.
+    std::size_t resident_expert_bytes = 0;
+    std::size_t tail_expert_bytes     = 0;
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     std::optional<ExpertHelperMemory> helper;
 #endif
@@ -356,7 +365,7 @@ public:
 
     [[nodiscard]] NgramTable& ngram_table() noexcept { return table_; }
 
-    [[nodiscard]] ExpertResidency& experts() noexcept { return residency_; }
+    [[nodiscard]] ExpertStorage& experts() noexcept { return residency_; }
 
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     // Qualification only: at a settled boundary compare every resident mirror to its master.
@@ -451,6 +460,14 @@ private:
     // Copies the staged eligibility masks of every lane to the device when any was staged since
     // the last upload; enqueued before the sampling call that reads them.
     void upload_masks();
+    // Settles the slot cache's outstanding refill reservation on the compute stream without a host
+    // wait (ExpertResidency::join_refill) before work that reads the expert tables.
+    void settle_expert_refill();
+    // Before a lane maps `pages` more pages, takes KV extents back from the slot cache's flex
+    // slots; after a lane releases pages, lends fully free extents back (KvExpertExtents). Resident
+    // experts have no refill or flex slots, so all three are no-ops for them.
+    void reclaim_kv_pages(std::uint32_t pages);
+    void lend_kv_pages();
 
     NgramTable table_;
     State state_;
@@ -461,13 +478,15 @@ private:
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     std::unique_ptr<ExpertHelper> helper_;
 #endif
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
     ExpertRecords records_;
+#endif
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     // Adaptive residency's executor: destroyed after residency_ (whose commits it drove) and
     // before records_ and helper_, so it drains the x4 copies that touch the RAM pool first.
     std::unique_ptr<ExpertMovement> movement_;
 #endif
-    ExpertResidency residency_;
+    ExpertStorage residency_;
     FlexDemand flex_demand_;
     Forward forward_;
     cudaStream_t stream_;

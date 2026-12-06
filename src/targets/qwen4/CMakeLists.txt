@@ -28,6 +28,10 @@ set(NINFER_QWEN4_CORE_SOURCES
 set(NINFER_QWEN4_PROGRAM_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/program.cpp
   CACHE INTERNAL "")
+# The resident expert placement, for a leaf whose trait enables it (impl/leaf.h).
+set(NINFER_QWEN4_RESIDENT_SOURCES
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/resident_experts.cpp
+  CACHE INTERNAL "")
 # The gfx1201 expert helper, for a leaf whose trait enables it in a HIP-enabled build.
 set(NINFER_QWEN4_HELPER_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_helper.cpp

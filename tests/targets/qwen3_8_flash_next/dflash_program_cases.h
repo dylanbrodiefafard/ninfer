@@ -245,7 +245,10 @@ void dflash_program_cases(const Inputs& inputs) {
                             "rejected graph verification changed complete canonical state");
                 }
             }
-            if (test.k != 0) {
+            // A fixed or forced arm makes the rounds, and so the transactions they reach, a
+            // function of the tokens. The free picker's arms follow measured round times, so its
+            // run checks only the transactions it reaches.
+            if (test.k != 0 && force) {
                 require(partial_once && rejected_pending && rejected_fallback,
                         "DFlash case did not exercise partial, pending and root-only transactions");
             }

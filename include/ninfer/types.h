@@ -950,6 +950,11 @@ struct MemorySummary {
     // second lies inside kv_payload_bytes and is an upper bound, not the current holding.
     std::size_t expert_cache_bytes      = 0;
     std::size_t expert_cache_flex_bytes = 0;
+    // Routed experts of a target that keeps them resident on the GPU (Qwen4-35B-A3B; 0 otherwise):
+    // the record bytes in fixed device slots, and those of the coldest records that the startup
+    // budget could not hold, which the experts read from mapped host memory.
+    std::size_t expert_resident_bytes = 0;
+    std::size_t expert_tail_bytes     = 0;
     // Flash-Next flex region of the KV pool and the cache's static demand for it, in extents
     // (0 otherwise): the extents the pool can lend, and those that hold the admittable F3
     // records beyond the fixed slots, bounded by the region.

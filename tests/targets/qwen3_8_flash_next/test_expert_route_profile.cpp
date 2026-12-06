@@ -35,12 +35,13 @@ int main() {
             }
             return found;
         };
-        write_expert_route_profile(directory, 0, profile, 12.5);
+        write_expert_route_profile(directory, 0, profile, 12.5, "model-a", "weights-a");
         const auto first = only_snapshot();
         std::ifstream input(first);
         const auto json = nlohmann::json::parse(input);
         if (json.at("version") != 1 || json.at("rounds") != 3 ||
-            json.at("identity").at("model_id") != "qwen3.8-flash-next" ||
+            json.at("identity").at("model_id") != "model-a" ||
+            json.at("identity").at("weights_id") != "weights-a" ||
             json.at("decode_lookups").size() != 48 ||
             json.at("decode_lookups").at(0).size() != 512 ||
             json.at("decode_lookups").at(0).at(511).get<std::uint64_t>() != 9007199254740993ULL ||
@@ -51,7 +52,7 @@ int main() {
         input.close();
         profile.decode_lookups[511] = 0;
         profile.rounds              = 4;
-        write_expert_route_profile(directory, 1, profile, 13);
+        write_expert_route_profile(directory, 1, profile, 13, "model-a", "weights-a");
         std::filesystem::path second;
         for (const auto& entry : std::filesystem::directory_iterator(directory)) {
             if (entry.path().filename().string().rfind("routes-000001-", 0) == 0) {
@@ -80,7 +81,7 @@ int main() {
             throw std::runtime_error("route profile history was not kept complete and ordered");
         }
         const auto restarted = reserve_expert_route_profile(stem);
-        write_expert_route_profile(restarted, 0, profile, 0.5);
+        write_expert_route_profile(restarted, 0, profile, 0.5, "model-a", "weights-a");
         std::filesystem::path third;
         for (const auto& entry : std::filesystem::directory_iterator(restarted)) {
             third = entry.path();
@@ -93,7 +94,7 @@ int main() {
         bool rejected = false;
         profile.decode_lookups.clear();
         try {
-            write_expert_route_profile(directory, 2, profile, 0);
+            write_expert_route_profile(directory, 2, profile, 0, "model-a", "weights-a");
         } catch (const std::invalid_argument&) { rejected = true; }
         if (!rejected) { throw std::runtime_error("route profile accepted an invalid shape"); }
         if (!std::filesystem::remove(first) || !std::filesystem::remove(second) ||

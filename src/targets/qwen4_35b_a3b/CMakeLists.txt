@@ -1,11 +1,12 @@
 # Qwen4-35B-A3B target (plans/qwen4-35b-a3b.md, docs/maintainer/qwen4-35b-a3b-artifact.md): a leaf
-# of the Qwen4 family runtime (src/targets/qwen4) without the expert helper. The runtime library
-# holds the leaf's instantiation of the family Program and its binder and is linked by
-# ninfer_engine; the package and its instantiation of the family EngineProgram compile into
-# ninfer_engine like every registered target.
+# of the Qwen4 family runtime (src/targets/qwen4) with resident experts and without the expert
+# helper. The runtime library holds the leaf's instantiation of the family Program and its binder
+# and is linked by ninfer_engine; the package and its instantiation of the family EngineProgram
+# compile into ninfer_engine like every registered target.
 add_library(ninfer_qwen4_35b_a3b STATIC
   ${NINFER_QWEN4_CORE_SOURCES}
   ${NINFER_QWEN4_PROGRAM_SOURCES}
+  ${NINFER_QWEN4_RESIDENT_SOURCES}
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/binder.cpp)
 ninfer_qwen4_leaf(ninfer_qwen4_35b_a3b qwen4_35b_a3b MODEL)
 # LoadedModel retains the frontend resources in the shared Qwen3.6 frontend's resource type.

@@ -935,7 +935,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | qwen3.8-flash-next only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. Other targets reject it | `off` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
-| `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
+| `--expert-route-profile PATH` | Qwen4 family only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH`; Qwen4-35B-A3B records them only while this is set, with one extra launch per layer per round | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
@@ -960,7 +960,9 @@ curl http://127.0.0.1:8080/v1/models \
 verification round, not token assignments; prefill is excluded and rejected proposals count.
 Its version-1 JSON contains `identity: {model_id, weights_id}`, `uptime_s`, `rounds`,
 `codecs: {nvfp4: {decode_lookups, decode_misses}, f3g32: {decode_lookups, decode_misses}}`,
-`hit_rate`, `miss_bytes`, and integer `decode_lookups[48][512]` in layer-major order.
+`hit_rate`, `miss_bytes`, and integer `decode_lookups[layers][experts]` in layer-major order
+(`[48][512]` for Flash-Next, `[40][256]` for Qwen4-35B-A3B, whose misses are the lookups of
+records in its host tail).
 `hit_rate` is the **global routed-set residency rate**: `(lookups - misses) / lookups` (zero
 before any lookup). With the expert helper enabled, lookups include every distinct helper-owned
 expert routed in that layer/round, and those immutable helper-resident records count as hits.

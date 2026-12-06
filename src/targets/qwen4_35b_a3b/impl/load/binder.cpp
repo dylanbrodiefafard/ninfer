@@ -37,9 +37,6 @@ constexpr std::string_view kRecords        = "text/routed_experts/records";
 constexpr std::string_view kMatrixScales   = "text/routed_experts/matrix_scales";
 constexpr std::int32_t kExpertMatrices     = 3; // gate, up, down
 constexpr std::int32_t kRoutedExpertsTotal = kLayers * kMoeExperts;
-constexpr std::string_view kModelId        = "qwen4-35b-a3b";
-// The one storage contract; it fixes every object's format (artifact doc, Section 3.1).
-constexpr std::string_view kWeightsId = "nvfp4-fp8";
 
 constexpr NumericFormat kFp8 = NumericFormat::FP8_E4M3FN_ROW_BF16S;
 

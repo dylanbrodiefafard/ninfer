@@ -10,17 +10,18 @@
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 
-// Free primary bytes a helper Program keeps when it sizes the fixed expert pools from the free
-// memory after its graph set is uploaded (the graphs themselves are measured, not budgeted), on
-// top of the planned device mappings of the host memory registered after the pools are sized
-// (host_registration_device_bytes). Every other later primary allocation comes out of it: the KV
-// disk tier's page staging, the tier streams and events, kernels outside the graphs that load on
-// first launch, and allocation granularity. The expert-helper qualification in
+// Free primary bytes a helper Program or a resident placement (expert_placement.h) keeps when it
+// sizes its fixed expert slots from the free memory after its graph set is uploaded (the graphs
+// themselves are measured, not budgeted), on top of the planned device mappings of the host memory
+// registered after the slots are sized (host_registration_device_bytes). Every other later primary
+// allocation comes out of it: the KV disk tier's page staging, the tier streams and events, kernels
+// outside the graphs that load on first launch, and allocation granularity. The expert-helper
+// qualification in
 // docs/maintainer/qwen3.8-flash-next-plan.md measured 1.8 to 7.8 MiB of growth after startup from
 // C1 to C12 without a KV disk tier, with the registrations planned and measured separately. The
 // disk tier adds about 10 MiB at most (BF16 pages: two device staging pages and the mappings of
 // its pinned restore window and spill bounce), so 32 MiB holds both with a margin of about 14 MiB.
-inline constexpr std::size_t kHelperCudaHeadroomBytes = std::size_t{32} << 20;
+inline constexpr std::size_t kPostCaptureHeadroomBytes = std::size_t{32} << 20;
 
 // The device memory a GPU mapping of host memory registered with cudaHostRegister takes, as
 // HostPinnedArena registers it: base pages (MADV_NOHUGEPAGE), each mapped by one 8-byte GPU
@@ -47,14 +48,15 @@ host_registration_device_bytes(std::size_t host_bytes) noexcept {
            kHostRegistrationMarginBytes;
 }
 
-// Startup could not fit the helper's CUDA Graphs or fixed expert pools in the primary's memory, or
-// a host-memory registration took more device memory than the plan left for its mapping.
+// Startup could not fit the CUDA Graphs or fixed expert slots in the primary's memory, or a
+// host-memory registration took more device memory than the plan left for its mapping.
 class StartupMemoryError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
 
-// The CUDA Graphs a helper Forward uploads at construction: their count and the device-wide free
+// The CUDA Graphs a helper or resident-placement Forward uploads at construction (each upload
+// synchronized and measured): their count and the device-wide free
 // bytes before the first capture and after the last upload. bytes() is the difference, which also
 // includes any other process's allocations in between (zero if free memory grew).
 struct GraphMemory {
@@ -67,26 +69,26 @@ struct GraphMemory {
     }
 };
 
-// The fixed expert-pool budget from `free_bytes`, the device free bytes after the graph set is
+// The fixed expert-slot budget from `free_bytes`, the device free bytes after the graph set is
 // uploaded, which must also leave `mapping_bytes`, the planned device mappings of the host regions
 // registered after this measurement (the sum of their host_registration_device_bytes):
-// requested_bytes, or every byte above kHelperCudaHeadroomBytes plus mapping_bytes when it is
+// requested_bytes, or every byte above kPostCaptureHeadroomBytes plus mapping_bytes when it is
 // empty. Throws StartupMemoryError when free_bytes is below that reserve, when the request
 // exceeds free_bytes minus the reserve, or when the automatic budget would be zero.
-[[nodiscard]] inline std::size_t
-helper_fixed_cache_budget(std::size_t free_bytes, std::optional<std::size_t> requested_bytes,
-                          std::size_t mapping_bytes) {
+[[nodiscard]] inline std::size_t fixed_expert_budget(std::size_t free_bytes,
+                                                     std::optional<std::size_t> requested_bytes,
+                                                     std::size_t mapping_bytes) {
     // Compared without forming headroom + mapping_bytes, which cannot then overflow.
     const bool reserve_fits =
-        mapping_bytes <= free_bytes && free_bytes - mapping_bytes >= kHelperCudaHeadroomBytes;
+        mapping_bytes <= free_bytes && free_bytes - mapping_bytes >= kPostCaptureHeadroomBytes;
     const std::size_t available =
-        reserve_fits ? free_bytes - mapping_bytes - kHelperCudaHeadroomBytes : 0;
+        reserve_fits ? free_bytes - mapping_bytes - kPostCaptureHeadroomBytes : 0;
     if (!reserve_fits || (!requested_bytes && available == 0) ||
         requested_bytes.value_or(0) > available) {
         throw StartupMemoryError(
-            "qwen4 helper: " + std::to_string(free_bytes) +
-            " free primary bytes after CUDA Graph capture cannot fit the fixed expert cache, " +
-            std::to_string(kHelperCudaHeadroomBytes) + " bytes of runtime headroom and " +
+            "qwen4 Program: " + std::to_string(free_bytes) +
+            " free primary bytes after CUDA Graph capture cannot fit the fixed expert slots, " +
+            std::to_string(kPostCaptureHeadroomBytes) + " bytes of runtime headroom and " +
             std::to_string(mapping_bytes) + " bytes of planned host-memory mappings");
     }
     return requested_bytes.value_or(available);
@@ -102,7 +104,7 @@ inline void check_host_registration(std::string_view region, std::size_t host_by
     const std::size_t taken =
         free_before_bytes > free_after_bytes ? free_before_bytes - free_after_bytes : 0;
     if (taken > planned_bytes) {
-        throw StartupMemoryError("Flash-Next: registering " + std::to_string(host_bytes) +
+        throw StartupMemoryError("qwen4 Program: registering " + std::to_string(host_bytes) +
                                  " host bytes of " + std::string(region) + " took " +
                                  std::to_string(taken) + " device bytes, more than the " +
                                  std::to_string(planned_bytes) +

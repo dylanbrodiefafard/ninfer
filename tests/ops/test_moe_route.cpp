@@ -161,6 +161,70 @@ int run_case(const Geometry& geometry, std::int32_t tokens, std::uint32_t seed, 
     return failures;
 }
 
+// moe_route_count against the set definition: three layer calls of T tokens (two on one layer, one
+// replayed from a graph) over counts that start at nonzero values, with heavy repetition among
+// the ids so that most routed experts occur several times in a call.
+int run_count_case(const Geometry& geometry, std::int32_t tokens, std::uint32_t seed,
+                   cudaStream_t stream) {
+    constexpr std::int32_t kLayers = 3;
+    const std::int32_t experts     = geometry.moe.experts;
+    const std::int32_t top_k       = geometry.moe.top_k;
+    const std::size_t id_count     = static_cast<std::size_t>(top_k) * tokens;
+    std::vector<std::int32_t> calls[3];
+    std::uint32_t state = seed;
+    for (auto& ids : calls) {
+        ids.resize(id_count);
+        for (auto& id : ids) {
+            state = state * 1664525U + 1013904223U;
+            // Half the ids from a 13-expert subset, half anywhere, the top expert included.
+            id = (state >> 31) != 0 ? static_cast<std::int32_t>(state % 13U) * 19 % experts
+                                    : static_cast<std::int32_t>((state >> 8) % experts);
+        }
+    }
+    calls[2][0] = experts - 1;
+    std::vector<std::uint64_t> counts(static_cast<std::size_t>(experts) * kLayers);
+    for (std::size_t i = 0; i < counts.size(); ++i) { counts[i] = 1000U + i; }
+    counts[0] = ~std::uint64_t{0}; // wraps to 0 when expert 0 is routed in layer 0
+    constexpr std::int32_t kCallLayer[3] = {0, 0, 2};
+    std::vector<std::uint64_t> expected  = counts;
+    for (std::int32_t call = 0; call < 3; ++call) {
+        std::vector<bool> routed(experts, false);
+        for (const std::int32_t id : calls[call]) { routed[id] = true; }
+        for (std::int32_t e = 0; e < experts; ++e) {
+            if (routed[e]) {
+                expected[static_cast<std::size_t>(kCallLayer[call]) * experts + e] += 1;
+            }
+        }
+    }
+
+    GuardedDeviceBuffer device_ids(id_count * sizeof(std::int32_t));
+    GuardedDeviceBuffer device_counts(counts.size() * sizeof(std::uint64_t));
+    device_counts.copy_from_host(counts.data(), device_counts.bytes());
+    Tensor ids_tensor(device_ids.data(), DType::I32, {top_k, tokens});
+    Tensor counts_tensor(device_counts.data(), DType::I64, {experts, kLayers});
+    for (std::int32_t call = 0; call < 2; ++call) {
+        device_ids.copy_from_host(calls[call].data(), device_ids.bytes());
+        ops::moe_route_count(ids_tensor, counts_tensor, kCallLayer[call], stream);
+        cuda_synchronize(stream);
+    }
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable graph;
+    definition.capture(
+        stream, [&] { ops::moe_route_count(ids_tensor, counts_tensor, kCallLayer[2], stream); });
+    graph.instantiate(definition);
+    device_ids.copy_from_host(calls[2].data(), device_ids.bytes());
+    graph.launch(stream);
+    cuda_synchronize(stream);
+
+    const std::string label =
+        std::string("moe_route_count ") + geometry.name + " T=" + std::to_string(tokens);
+    int failures = verify_exact(
+        label.c_str(), from_device<std::uint64_t>(device_counts.data(), counts.size()), expected);
+    failures += device_ids.verify_guards(label + " ids");
+    failures += device_counts.verify_guards(label + " counts");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -177,6 +241,10 @@ int main() {
                 for (const std::int32_t rows : {1, 5, 12}) {
                     failures += run_case(geometry, width * rows, 143U, context.stream, width, rows);
                 }
+            }
+            for (const std::int32_t tokens : {1, 12, 96, 4099}) {
+                failures += run_count_case(
+                    geometry, tokens, 91U + static_cast<std::uint32_t>(tokens), context.stream);
             }
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " moe_route\n";

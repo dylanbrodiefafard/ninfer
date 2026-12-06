@@ -48,8 +48,12 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
  * States. Every extent is CacheHeld (its pages withheld from the pool, its slots the cache's) or
  * KvLent (its pages returned to the pool, its slots borrowed out of the cache, owner
  * kMoeCacheBorrowedSlot). Construction starts every extent CacheHeld while the pool is still idle;
- * it allocates no device memory. Invariants: a CacheHeld extent has no mapped page, so no lane's
- * block table names it, and a KvLent extent's slots are never admitted or read through the tables.
+ * it allocates no device memory. With resident experts (impl/leaf.h) there is no slot cache: the
+ * region is every whole extent of the pool, each permanently KvLent, flex_addresses() is empty,
+ * and the object serves only lendable_extents() (the idle-eviction measure of whole free extents)
+ * and the tier-copy fences; make_room, give_back and report_held do not exist. Invariants: a
+ * CacheHeld extent has no mapped page, so no lane's block table names it, and a KvLent extent's
+ * slots are never admitted or read through the tables.
  *
  * Ordering. Extent transitions run on the compute stream in call order. make_room settles the
  * one outstanding refill reservation without a host wait (ExpertResidency::join_refill),
@@ -101,6 +105,7 @@ public:
     // the pool refuses anyway, which then fails with the pool's own error. Warm start places
     // lower-value records in the low extents independent of class; live replacements do not
     // relocate records or change this reclaim order.
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
     void make_room(std::uint32_t pages, ExpertResidency& cache);
 
     // Lends fully free KvLent extents back to the cache, highest first, while at least one extent
@@ -115,6 +120,7 @@ public:
     // Tells the cache how many flex slots it holds, for the mirror placement gate. make_room and
     // give_back report after every change; the owner reports once when both objects exist.
     void report_held(ExpertResidency& cache) const;
+#endif
 
     // Joins the event's previous record, including detached host-image copies, into the copy
     // stream, then records its final use of a lane's pages and images. The caller owns the

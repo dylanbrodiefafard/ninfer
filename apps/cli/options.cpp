@@ -193,7 +193,7 @@ std::string usage_text(const char* argv0) {
            "--expert-residency adaptive (with --expert-helper-pci) moves expert records between\n"
            "the 5090, the helper and host RAM while serving; static (default) keeps the startup\n"
            "placement. The --expert-residency-* parameters tune adaptive movement.\n"
-           "--expert-route-profile PATH is Flash-Next only: writes a timestamped per-start\n"
+           "--expert-route-profile PATH is Qwen4 family only: writes a timestamped per-start\n"
            "cumulative decode route snapshots (one file each) beside PATH every five minutes and "
            "at\n"
            "clean shutdown.\n"
@@ -215,7 +215,9 @@ std::string usage_text(const char* argv0) {
            "checkpoints,\n"
            "--vision, --kv-dtype int8, --sage,\n"
            "--keep-frac, --xattn-tau and --no-cuda-graph. --kv-capacity auto reserves\n"
-           "--max-context tokens of QSA state; the expert cache takes the remaining GPU memory.\n";
+           "--max-context tokens of QSA state; the routed experts take the remaining GPU memory\n"
+           "(Flash-Next: its expert cache; Qwen4-35B-A3B: every record resident, the coldest\n"
+           "read from host memory only when they do not fit).\n";
 }
 
 Options parse_options(int argc, char** argv) {

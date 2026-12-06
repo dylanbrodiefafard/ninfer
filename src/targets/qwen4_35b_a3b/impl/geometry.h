@@ -6,6 +6,7 @@
 // checkpoint's config.json (plans/qwen4-35b-a3b.md, Section 2).
 
 #include "targets/qwen4/impl/dflash_feature_tap.h"
+#include "targets/qwen4_35b_a3b/impl/expert_placement_prior.h"
 
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/hyper_connection.h"
@@ -16,10 +17,15 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 
-// The leaf's expert-helper trait: every routed record lives in a fixed VRAM slot; there is no
-// gfx1201 helper, mirror, F3 flex refill or residency exchange.
-#define NINFER_QWEN4_LEAF_EXPERT_HELPER 0
+// The leaf's expert traits. The 10,240 NVFP4 records (16.88 GiB) fit beside the 600K-token NVFP4
+// KV pool at C1-C8 (plans/qwen4-35b-a3b.md, Section 6), so they are resident in fixed VRAM slots,
+// with the coldest remainder by Geometry::expert_placement_prior read from host memory only when
+// the measured budget cannot hold them all; there is no gfx1201 helper, mirror, F3 flex refill or
+// residency exchange.
+#define NINFER_QWEN4_LEAF_EXPERT_HELPER    0
+#define NINFER_QWEN4_LEAF_RESIDENT_EXPERTS 1
 
 namespace ninfer::targets::qwen4_35b_a3b {
 
@@ -53,6 +59,10 @@ struct Geometry {
     static constexpr DflashFeatureTap dflash_feature_tap = DflashFeatureTap::NextMixerRead;
     // The drafter's mask token, which fills the unknown columns of a draft block.
     static constexpr std::int32_t dflash_mask_token = 248077;
+
+    // Decode lookup counts per routed record, layer-major: the resident placement's ranking of the
+    // records a host tail takes, coldest first.
+    static constexpr std::span<const std::uint32_t> expert_placement_prior{kExpertRouteCounts};
 };
 
 } // namespace ninfer::targets::qwen4_35b_a3b

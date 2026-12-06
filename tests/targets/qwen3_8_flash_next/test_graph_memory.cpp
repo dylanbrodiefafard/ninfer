@@ -14,14 +14,14 @@ int main() {
         .count = 20, .free_before_bytes = 2048 * kMiB, .free_after_bytes = 1960 * kMiB};
     constexpr fn::GraphMemory large{
         .count = 312, .free_before_bytes = small.free_before_bytes, .free_after_bytes = 680 * kMiB};
-    auto budget = fn::helper_fixed_cache_budget;
+    auto budget = fn::fixed_expert_budget;
     if (small.bytes() != 88 * kMiB || large.bytes() != 1368 * kMiB ||
         budget(small.free_after_bytes, std::nullopt, 0) !=
-            small.free_after_bytes - fn::kHelperCudaHeadroomBytes ||
+            small.free_after_bytes - fn::kPostCaptureHeadroomBytes ||
         budget(small.free_after_bytes, std::nullopt, 0) -
                 budget(large.free_after_bytes, std::nullopt, 0) !=
             large.bytes() - small.bytes() ||
-        budget(fn::kHelperCudaHeadroomBytes, 0, 0) != 0 ||
+        budget(fn::kPostCaptureHeadroomBytes, 0, 0) != 0 ||
         budget(large.free_after_bytes, 4 * kMiB, 0) != 4 * kMiB) {
         std::cerr << "graph memory and fixed cache do not share the post-upload budget\n";
         return 1;
@@ -56,9 +56,9 @@ int main() {
         } catch (const fn::StartupMemoryError&) { return true; }
         return false;
     };
-    const std::size_t reserve = fn::kHelperCudaHeadroomBytes + planned;
-    if (!rejected(fn::kHelperCudaHeadroomBytes - 1, 0, 0) ||
-        !rejected(fn::kHelperCudaHeadroomBytes, std::nullopt, 0) ||
+    const std::size_t reserve = fn::kPostCaptureHeadroomBytes + planned;
+    if (!rejected(fn::kPostCaptureHeadroomBytes - 1, 0, 0) ||
+        !rejected(fn::kPostCaptureHeadroomBytes, std::nullopt, 0) ||
         !rejected(large.free_after_bytes, std::numeric_limits<std::size_t>::max(), 0) ||
         !rejected(reserve - 1, 0, planned) || !rejected(reserve, std::nullopt, planned) ||
         !rejected(reserve + 4 * kMiB, 4 * kMiB + 1, planned) ||

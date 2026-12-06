@@ -203,17 +203,8 @@ constexpr std::uint32_t kParityContext = 20480;
 constexpr std::uint32_t kParityPrompt  = 17000; // two super-chunks
 constexpr std::uint32_t kParityOutputs = 64;
 
-Tokens program_greedy(const Inputs& inputs, const Tokens& prompt) {
-    ninfer::DeviceContext device(0);
-    const ninfer::artifact::Reader reader(inputs.artifact);
-    const fn::LoadedModel model(reader, device);
-    fn::ProgramOptions options;
-    options.ngram_table        = inputs.ngram_table;
-    options.context_tokens     = static_cast<std::int32_t>(kParityContext);
-    options.lanes              = 1;
-    options.kv_capacity_tokens = kParityContext;
-    fn::Program program(model, options, device);
-
+// One lane's prefill of `prompt` and greedy decode to kParityOutputs tokens.
+Tokens greedy_decode(fn::Program& program, const Tokens& prompt) {
     const std::optional<fn::Lane> lane = program.open_lane(
         static_cast<std::int64_t>(prompt.size()) + kParityOutputs - 1, fn::LaneSampling{});
     require(lane.has_value(), "Program refused the parity lane");
@@ -237,6 +228,23 @@ Tokens program_greedy(const Inputs& inputs, const Tokens& prompt) {
     return out;
 }
 
+fn::ProgramOptions parity_program_options(const Inputs& inputs) {
+    fn::ProgramOptions options;
+    options.ngram_table        = inputs.ngram_table;
+    options.context_tokens     = static_cast<std::int32_t>(kParityContext);
+    options.lanes              = 1;
+    options.kv_capacity_tokens = kParityContext;
+    return options;
+}
+
+Tokens program_greedy(const Inputs& inputs, const Tokens& prompt) {
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const fn::LoadedModel model(reader, device);
+    fn::Program program(model, parity_program_options(inputs), device);
+    return greedy_decode(program, prompt);
+}
+
 void program_parity(const Inputs& inputs) {
     const Tokens prompt   = prompt_tokens(kParityPrompt, 7);
     const Tokens expected = program_greedy(inputs, prompt);
@@ -252,6 +260,31 @@ void program_parity(const Inputs& inputs) {
               << "-token prompt\n";
 }
 
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+// --resident-tail ----------------------------------------------------------------------------
+
+// A record budget below the routed records' bytes moves the coldest records by the placement prior
+// to the host tail, which the experts read through mapped memory: the same bytes through another
+// address, so the prefill and greedy decode must equal the all-resident Program's token for token.
+void resident_tail_parity(const Inputs& inputs) {
+    const Tokens prompt   = prompt_tokens(kParityPrompt, 7);
+    const Tokens expected = program_greedy(inputs, prompt);
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const fn::LoadedModel model(reader, device);
+    fn::ProgramOptions options = parity_program_options(inputs);
+    options.expert_cache_bytes = std::size_t{12} << 30;
+    fn::Program program(model, options, device);
+    const std::int32_t tail_records = program.experts().tail_records();
+    require(tail_records > 0 && program.experts().resident_bytes() <= *options.expert_cache_bytes,
+            "a 12 GiB record budget left no host tail");
+    require_equal(greedy_decode(program, prompt), expected,
+                  "host-tail Program against all-resident greedy decode");
+    std::cout << "resident tail: " << tail_records << " records from host memory, "
+              << expected.size() << " tokens equal after a " << prompt.size() << "-token prompt\n";
+}
+#else
+// The slot cache's F3 flex slots, which resident experts do not have.
 // --flex-refill ------------------------------------------------------------------------------
 
 void flex_refill_parity(const Inputs& inputs) {
@@ -376,6 +409,7 @@ void flex_refill_parity(const Inputs& inputs) {
             "background flex refill changed represented BF16 decode logits");
     std::cout << "flex refill: 32 decode distributions and 33 tokens exactly equal\n";
 }
+#endif
 
 // --reuse-parity -----------------------------------------------------------------------------
 
@@ -2770,8 +2804,13 @@ int main(int argc, char** argv) {
             idle_timeout_suite(inputs);
         } else if (mode == "--idle-headroom") {
             idle_headroom_suite(inputs);
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+        } else if (mode == "--resident-tail") {
+            resident_tail_parity(inputs);
+#else
         } else if (mode == "--flex-refill") {
             flex_refill_parity(inputs);
+#endif
         } else if (mode == "--program-parity") {
             program_parity(inputs);
         } else if (mode == "--reuse-parity") {
@@ -2835,8 +2874,13 @@ int main(int argc, char** argv) {
                    "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"
                    "--live-tiers|--oversize-tiers|--dflash-ram-tiers|--dflash-disk-tiers|"
                    "--dflash-live-tiers|"
-                   "--conversation-bench|--conversation-ram-bench|--mixer-split-diagnostic|--flex-"
-                   "refill|--idle-timeout|--idle-headroom]\n";
+                   "--conversation-bench|--conversation-ram-bench|--mixer-split-diagnostic|"
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+                   "--resident-tail|"
+#else
+                   "--flex-refill|"
+#endif
+                   "--idle-timeout|--idle-headroom]\n";
             return 2;
         }
         return 0;

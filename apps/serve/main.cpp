@@ -103,6 +103,10 @@ int main(int argc, char** argv) {
             capacity << " expert-cache=" << format_bytes(memory.expert_cache_bytes)
                      << "+kv-lendable=" << format_bytes(memory.expert_cache_flex_bytes);
         }
+        if (memory.expert_resident_bytes != 0 || memory.expert_tail_bytes != 0) {
+            capacity << " experts-resident=" << format_bytes(memory.expert_resident_bytes)
+                     << "+host-tail=" << format_bytes(memory.expert_tail_bytes);
+        }
         if (memory.expert_helper) {
             const auto& helper = *memory.expert_helper;
             capacity << " helper-records=" << format_bytes(helper.record_bytes)

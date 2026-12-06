@@ -23,7 +23,7 @@ measurements of this target; a stage gate replaces each one with a measurement.
 | S7a DFlash2 against MTP | not started | |
 | S7b kernel tuning | first decode-round profile with bounds done; no tuning yet | §9.7b |
 | S7c drafter correctness oracle | superseded by the engine tap A/B: the drafter was trained on layer L+1's gated read (AL 3.36 → 4.39 in distribution); the engine uses that tap | §9.7c, §9.7d |
-| S8 memory, placement, speed | not started | |
+| S8 memory, placement, speed | placement done: every record resident in a fixed VRAM slot, an automatic prior-ranked host tail only when the measured budget cannot hold them; the C1–C12 600K speed table and the n-gram RAM tier default are open | §7, §9.8 |
 | S9 serving | partly done: the chat template landed in S6; the rest is open | §9.6 finding 4 |
 | Hard retrieval suite | never run (§1.4 c) | |
 
@@ -41,8 +41,7 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
    - Open: the CPU oracle `tools/reference/qwen4_35b_a3b/dflash2.py` remains unvalidated and is
      no longer needed to decide the tap.
 2. **S8.**
-   - Make the empty-tail fixed-slot placement explicit (§9.6 finding 1) and fix the cold-start
-     misses (§9.6 finding 6).
+   - Placement and the cold-start misses: done (§9.8).
    - Let the adaptive policy turn the drafter off at high concurrency: it loses at C12, and K0
      costs 2–9% (§9.7 finding 3).
    - Measure p-less speed at C1 to C12 at 600K, and decide the n-gram RAM tier default (§7.1).
@@ -610,25 +609,34 @@ The workspace estimate is the least certain row:
 
 ## 7. Expert placement and tail policy
 
-Every routed record occupies a fixed VRAM slot by default; the host tail is empty. A tail is
-configured only when the measured workspace exceeds about 5.5 GiB or the KV capacity exceeds
-about 1.0M shared tokens, and then holds the coldest records by the placement prior.
+The leaf has the resident-experts trait (`NINFER_QWEN4_LEAF_RESIDENT_EXPERTS`,
+`src/targets/qwen4/impl/runtime/resident_experts.*`). Startup uploads the decode and verification
+graphs, measures the free device memory with the record pass's read slots registered, and plans
+the placement against that budget less 32 MiB of runtime headroom (`fixed_expert_budget`, the
+helper's post-capture rule). It then streams every record from the artifact once, straight into
+its fixed VRAM slot, and writes the static expert table that `moe_experts` reads. No expert-cache
+Op runs, no pinned host copy exists, and the QSA pool keeps all its pages.
 
-The cost of a tail makes the empty default the right choice. A mapped host read costs about
-37 us per record (Flash-Next's 42 us per 2.0 MB record scaled to 1.77 MB,
-`docs/maintainer/qwen3.8-flash-next-adaptive-residency.md`). For a 1 GiB tail (607 records,
-5.9%) carrying an assumed 0.5–1.5% of lookups (Flash-Next's coldest 7.9% of records carried
-0.7–0.9% of live lookups):
+A host tail exists only when the budget cannot hold all 10,240 records (16.88 GiB). It is the
+shortest prefix of records, coldest first by the compiled placement prior, whose removal leaves
+the resident records and the tail's own mapping within the budget; the experts read it through
+mapped pinned memory. `ProgramOptions::expert_cache_bytes` caps the resident bytes, for tests.
+Measured (§9.8): 1M NVFP4 tokens at C1 and 600K shared at C8 and C12 leave every record resident;
+only extreme settings such as 1M BF16 tokens need a tail.
 
-| Case | Tail reads | Added time | Share of round [est] |
-|---|---:|---:|---:|
-| C1, no speculation | 1.6–4.8 per token | 0.06–0.18 ms | 2–4% |
-| C1, K7 | 13–38 per round | 0.5–1.4 ms | 8–20% |
-| C8, W4–W8 | 80–200 distinct records per round | 3–7.5 ms | 15–35% |
+The cost of a tail keeps it a fallback. A mapped host read costs about 37 us per record
+(Flash-Next's 42 us per 2.0 MB record scaled to 1.77 MB,
+`docs/maintainer/qwen3.8-flash-next-adaptive-residency.md`); a forced 2,959-record tail (29%)
+took a C1 decode round from 3.73 to 5.23 ms (§9.8).
 
-The placement prior is the CALIB route count per record from the S1 reference harness. Live
-`expert_route_profile` telemetry validates it, because Flash-Next's offline profile predicted a
-0.10% tail share against 0.7–0.9% live.
+The placement prior (`src/targets/qwen4_35b_a3b/impl/expert_placement_prior.h`) is the live
+decode and verification lookup count per record, compiled by
+`tools/convert/qwen4_35b_a3b/generate_expert_placement_prior.py` from `--expert-route-profile`
+snapshots, which the resident build records with `moe_route_count` while the option is set. Live
+counts replace the S1 reference harness's CALIB counts because Flash-Next's offline profile
+predicted a 0.10% tail share against 0.7–0.9% live. In sample, the coldest 10% of records carry
+0.22% of lookups and the coldest 29% carry 2.4%; a second sampling of the same prompts agrees to
+within 0.02 points, but other traffic may differ, as Flash-Next's did.
 
 ### 7.1 N-gram table residency
 
@@ -1310,7 +1318,7 @@ ran on the CPU.
 1. The Section 7 expert placement is not what the planner does. With large KV (BF16 at 600K) it
    silently moves records to a host tail, and with spare memory it reports "F3 over idle QSA
    extents" (S4 finding 4). S8 must make the fixed-slot, empty-tail placement explicit and decide
-   the 1M NVFP4 / C8 budget from the measured 9,972 bytes per token.
+   the 1M NVFP4 / C8 budget from the measured 9,972 bytes per token. Resolved in S8 (§9.8).
 2. Prefill speed (B=1, NVFP4, not tuned): 18K tok/s at 32K, 15.5K at 262K, 11.1K at 614K and
    7.4K at 1M (142 s for a 1M prompt). QSA selection dominates growth with context, as Section 9.3 finding 1
    predicted. S7b should take the `kQsaScoreBytes` or parallel-select decision from these
@@ -1333,9 +1341,10 @@ ran on the CPU.
    run on the same verification path.
 6. Cold-start expert misses: the first decode rounds of a fresh Engine report 30–40 tail misses
    per round (115 MB of link traffic) with no tail configured; a long run settles at 0.3 per round.
-   S8 checks placement telemetry and startup residency.
+   S8 checks placement telemetry and startup residency. Resolved in S8: no misses (§9.8).
 7. `--expert-route-profile` writes the Flash-Next identity and F3 codec fields from family code,
-   so on Qwen4 it would mislabel its snapshots. S8 owns placement telemetry.
+   so on Qwen4 it would mislabel its snapshots. S8 owns placement telemetry. Resolved in S8: the
+   writer takes the leaf's binder identity (§9.8).
 
 ### 9.7 S7 results (2026-12-05)
 
@@ -1683,8 +1692,75 @@ rounds after its last observation), replaces the expired time with that round's,
 measurement round make its arm the incumbent. Second pass with that picker: 965.4, 1016.7,
 948.6, 729.1, 690.3, 442.8 (mean +1.7% against fixed K7; p3 −5.0%, p4 +7.0%), mostly K7 on p0–p2
 and mixed K5–K7 on p3–p4. The first pass still holds K5 until the cold samples expire; the S8
-fixed slots, filled at startup, remove that transient for Qwen4 (Flash-Next keeps a real tail).
+resident placement removes that transient for Qwen4 (§9.8; Flash-Next keeps a real tail).
 
+
+### 9.8 S8 results: resident expert placement (2026-12-05)
+
+**Delivered.** Section 7's placement, as a compile-time leaf trait: Qwen4-35B-A3B keeps every
+routed record in a fixed VRAM slot behind a static expert table (`ResidentExperts`), with a host
+tail of the coldest records by a compiled prior only when the measured post-capture budget
+requires one; Flash-Next keeps its slot cache. Every per-layer cache Op (admit, fill, stage,
+defer, commit), the streaming windows and the 16.88 GiB pinned host copy are gone from this leaf.
+Route profiling survives through a new Op, `moe_route_count` (the routed-set count of the admit
+Op's step 5), captured only while `--expert-route-profile` is set; profiles carry the leaf's
+binder identity, and the prior generator rejects any other identity.
+
+**Gate.** RTX 5090, CUDA 13.1, Release, `-Werror`; artifact `qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer`;
+baseline the branch head `27031ab6d` (demand cache) built from the same tree.
+
+| Check | Result |
+|---|---|
+| Greedy CLI text against the baseline, six chat prompts × (fixed K7, `--spec none`), 1,024 tokens | byte-identical in 12/12 runs |
+| Forced tail (`expert_cache_bytes` 12 GiB: 2,959 records, 29%), `--resident-tail` real test | 64 greedy tokens equal to all-resident after a 17,000-token prompt |
+| Route counts: one greedy K7 run, resident `moe_route_count` against the baseline's admit-Op counts | `decode_lookups` equal on all 10,240 records (76,810 lookups, 62 rounds) |
+| `moe_route_count` Op test (exact set oracle, both geometries, T up to 4,099, graph replay) | pass |
+| `plan_resident_experts` unit test (minimal coldest tail against a closed form, one to three chunks, explicit cap, infeasible budgets) | pass |
+| Qwen4 real-artifact suite (15 tests, including `resident-tail`); fast unit tests; clang-tidy on the change | 15/15; 174/174; 0 diagnostics |
+
+**Memory** (`free after startup` with every request's KV reserved):
+
+| Configuration | Placement | Free after startup |
+|---|---|---|
+| C1, 1M NVFP4 tokens | all resident | 648 MiB |
+| C8, 600K NVFP4 shared | all resident | 3.75 GiB |
+| C12, 600K NVFP4 shared | all resident | 3.19 GiB |
+| C1, 1M BF16 tokens | 8,385 records (82%) in the host tail | 48 MiB |
+
+**Speed** (lanes-bench, p-less 1.5, 4,096-token prompts, 512 decode tokens; resident runs before
+and after the baseline):
+
+| Measure | Baseline | Resident | Change |
+|---|---:|---:|---:|
+| Plain decode, device ms per round, C1 / C4 / C8 | 4.224 / 5.369 / 6.778 | 3.778 / 4.903 / 6.234 | −10.6 / −8.7 / −8.0% |
+| Plain decode tok/s, C1 / C4 / C8 | 223.8 / 740.3 / 1174.4 | 256.5 / 806.6 / 1266.1 | +14.6 / +8.9 / +7.8% |
+| Adaptive DFlash2, C8 rounds at W3 / W4, ms | 11.046 / 12.426 | 10.170 / 11.649 | −7.9 / −6.3% |
+| Prefill tok/s (parity bench), 4K / 32K prompt | 6,114 / 11,713 | 10,330 / 11,955 | +69 / +2% |
+
+The baseline's cache was warm in decode (at most 0.08 misses per round), so the decode gain is
+the removed control Ops; prefill at 4K gains most because the baseline's first prompt meets an
+empty cache. Adaptive tok/s varies with acceptance under p-less sampling (C8 accepted length
+1.94–2.13 across runs), so its per-round times are the comparison.
+
+**Cold-start chat** (fresh CLI per prompt, greedy, 1,024 tokens, two passes, decode tok/s):
+adaptive against fixed K7 is −14, −14, −5.5, +2, +4 and +3% on p0–p5. The picker no longer locks
+onto K5: K7's first timed round is 6.43 ms, its steady value (the baseline recorded 10.4 ms with a
+cold cache), and it runs K7 in 22 of p0's 29 rounds. The remaining loss on the short prompts is
+the picker's one measurement round per arm (K0–K6) in a fresh Engine, 7 of p0's 29 rounds; a
+server pays it once per batch size.
+
+**Startup.** The record pass takes 2.6 s of a 3.55 s CLI startup.
+
+**Findings.**
+1. The picker's first measurement of each arm costs one-shot requests up to 14%; timing the arms
+   from startup graph replays would remove it, which is picker work, not placement.
+2. No Qwen4 Program reports its graph memory in the Engine's `MemorySummary` (`graphs=0.00 MiB`),
+   although the resident and helper paths measure it.
+3. The prior's out-of-sample check reuses the S7 prompts; Section 7 states the limit.
+4. `dflash-program` failed intermittently on both builds (baseline 6 of 12 runs, resident 17 of
+   19): its free-picker run required every transaction kind, which held under the deterministic
+   K table but not under the timing-driven online picker of `27031ab6d`. The coverage
+   requirement now applies only to fixed and forced arms; the free run keeps its state checks.
 
 ## 10. Risks
 

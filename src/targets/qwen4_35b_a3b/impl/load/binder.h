@@ -15,12 +15,18 @@
 
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 namespace ninfer::artifact {
 class Reader;
 }
 
 namespace ninfer::targets::qwen4_35b_a3b {
+
+// The checkpoint identity the binder accepts. The weights id names the one storage contract,
+// which fixes every object's format (artifact doc, Section 3.1).
+inline constexpr std::string_view kModelId   = "qwen4-35b-a3b";
+inline constexpr std::string_view kWeightsId = "nvfp4-fp8";
 
 /**
  * The resident model: every dense tensor in device memory (materialized from the artifact) except

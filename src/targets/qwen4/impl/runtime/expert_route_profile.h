@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
@@ -46,8 +47,9 @@ struct ExpertMovementTelemetry {
     std::vector<std::uint8_t> locations;
 };
 
-// Owning lifetime decode/verify routed-set totals, layer-major [48,512]. Codec order is
-// NVFP4, F3G32. Prefill is excluded; rejected verification proposals are included. `movement` is
+// Owning lifetime decode/verify routed-set totals, layer-major [kLayers, kMoeExperts]. Codec order
+// is NVFP4, F3G32; a miss is a lookup read from host memory (for resident experts, a lookup of a
+// tail record). Prefill is excluded; rejected verification proposals are included. `movement` is
 // present with adaptive residency only.
 struct ExpertRouteProfile {
     std::vector<std::uint64_t> decode_lookups;
@@ -68,7 +70,10 @@ struct ExpertRouteProfile {
 // existing file, so history is kept only because a single Program owns the unique per-start
 // directory and passes a strictly increasing `sequence`. Invalid shape or I/O failure throws,
 // removes the temporary file and publishes nothing; earlier snapshots stay intact.
+// `model_id` and `weights_id` are the leaf's checkpoint identity (its binder's kModelId and
+// kWeightsId), recorded so that a consumer can reject another model's profile.
 void write_expert_route_profile(const std::filesystem::path& directory, std::uint64_t sequence,
-                                const ExpertRouteProfile& profile, double uptime_s);
+                                const ExpertRouteProfile& profile, double uptime_s,
+                                std::string_view model_id, std::string_view weights_id);
 
 } // namespace ninfer::targets::NINFER_QWEN4_LEAF_NS

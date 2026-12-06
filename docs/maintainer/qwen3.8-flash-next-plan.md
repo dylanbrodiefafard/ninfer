@@ -2266,7 +2266,7 @@ not the placement or pinned-pool addresses. Startup fills those tables and uploa
 masks after sizing P and H; no graph replays until the single expert record pass and warm start
 are complete. Flex slots still come only from idle whole KV extents and are counted once, in KV.
 Auto sizing gives the fixed pools every free byte after graph upload except 32 MiB of runtime
-headroom (`kHelperCudaHeadroomBytes`) and the planned device mapping of the pinned host memory
+headroom (`kPostCaptureHeadroomBytes`) and the planned device mapping of the pinned host memory
 registered after the pools are sized, rounded down to whole records. CUDA maps registered host
 memory into the GPU's address space with one 8-byte page-table entry per 4 KiB page
 (`HostPinnedArena` registers base pages), so each region costs 2 MiB of VRAM per GiB. The helper

@@ -53,4 +53,26 @@ void moe_route(const Tensor& logits, Tensor& expert_ids, Tensor& route_weights,
                Tensor& shared_scale, const Tensor& valid_columns, std::int32_t packed_width,
                cudaStream_t stream);
 
+/**
+ * Op: moe_route_count
+ *
+ * Counts one layer call's routed set: with R = { expert_ids[j,t] : 0 <= j < k, 0 <= t < T },
+ *
+ *   route_counts[e, layer] += 1   for every e in R,
+ *
+ * wrapping modulo 2^64, and leaves every other entry unchanged. An expert routed by several
+ * (token, j) pairs counts once, the one record read a routed-expert call makes for it. Packed
+ * padding columns of moe_route repeat their row's last valid column, so they leave R unchanged.
+ *
+ * expert_ids is I32 [k,T] as moe_route writes it, every id in [0,E); route_counts is I64 [E,L],
+ * contiguous, with E and k those of one registered MoeGeometry (Flash-Next: E = 512, k = 10;
+ * Qwen4: E = 256, k = 8), L >= 1 and 0 <= layer < L; T >= 1 with k T < 2^31. Both are 16-byte
+ * aligned and disjoint. Ids outside [0,E) are undefined behavior. Calls sharing route_counts run
+ * in stream order. Exact integer arithmetic; no workspace. Asynchronous on stream and
+ * graph-capturable for fixed T and layer. Invalid host-visible arguments throw
+ * std::invalid_argument.
+ */
+void moe_route_count(const Tensor& expert_ids, Tensor& route_counts, std::int32_t layer,
+                     cudaStream_t stream);
+
 } // namespace ninfer::ops

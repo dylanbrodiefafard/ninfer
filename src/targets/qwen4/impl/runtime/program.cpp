@@ -100,6 +100,12 @@ std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
                                     "expert helper");
     }
 #endif
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    // The slot cache's warm start; the resident placement ranks records by the compiled prior.
+    if (!options.calib_counts.empty()) {
+        throw std::invalid_argument("qwen4 Program: resident experts take no calibration counts");
+    }
+#endif
     const NgramHashConstants& stored          = table.constants();
     const NgramHashConstants& model_constants = model.ngram_constants();
     if (stored.multipliers != model_constants.multipliers ||
@@ -177,6 +183,12 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
     forward.expert_window_bytes =
         static_cast<std::size_t>(options.expert_window_layers * static_cast<double>(largest)) /
         kAlignment * kAlignment;
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    // Windows and staging fill cache slots; resident records need neither.
+    forward.expert_window_bytes = 0;
+    forward.expert_staging      = ExpertStaging::Disabled;
+    forward.count_decode_routes = !options.expert_route_profile_path.empty();
+#endif
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     if (options.expert_helper_pci) {
         // The fixed F3 slots are the pinned tier, which a streaming window must never borrow, and
@@ -194,6 +206,7 @@ std::int32_t feeder_tokens(const LoadedModel& model, const ProgramOptions& optio
     return options.forward.super_chunk_tokens;
 }
 
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
 // The primary-only path still budgets for a Forward that has yet to be allocated. Its host store
 // and the caller's host regions are registered before this measurement, so their mappings are
 // already outside the free bytes.
@@ -217,6 +230,7 @@ ExpertSlotPlan primary_only_slot_plan(const LoadedModel& model, const ProgramOpt
     }
     return plan_expert_slots(budget, model.expert_records().codec_counts());
 }
+#endif
 
 #ifdef NINFER_QWEN4_EXPERT_HELPER
 // T as U32 [48,16] bitsets: the records the 5090 computes (P union T) that are not pinned, which
@@ -262,7 +276,7 @@ std::pair<ExpertSlotPlan, std::size_t> plan_helper_fixed_slots(const LoadedModel
     std::size_t tail_mapping = 0;
     for (;;) {
         const auto fixed = plan_expert_slots(
-            helper_fixed_cache_budget(free_bytes, options.expert_cache_bytes, tail_mapping),
+            fixed_expert_budget(free_bytes, options.expert_cache_bytes, tail_mapping),
             codec_counts);
         const std::size_t needed = tail_store_mapping_bytes(
             model, helper.plan(model, fixed, primary_flex_slots), options.expert_residency);
@@ -502,6 +516,7 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
 }
 #endif
 
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
 // A primary-only Program shares the model's complete host store.
 ExpertRecords load_primary_expert_records(const LoadedModel& model, const ProgramOptions& options) {
     // Serialize the dense and routed reads and their progress callbacks.
@@ -512,6 +527,30 @@ ExpertRecords load_primary_expert_records(const LoadedModel& model, const Progra
                          {},
                          {}};
 }
+#else
+// Places the records once the decode graphs are uploaded (ResidentExperts): the record pass's read
+// slots are registered first, so the measured free bytes exclude their mapping. Dense and routed
+// reads are serialized, as for the host store.
+void place_resident_experts(ResidentExperts& experts, const LoadedModel& model,
+                            const ProgramOptions& options, DeviceContext& device) {
+    model.finish_dense_load();
+    artifact::PinnedReadBuffers staging;
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    std::size_t free_bytes  = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const ExpertRecordSource& source = model.expert_records();
+    const ResidentExpertPlan plan = plan_resident_experts(source.codecs(), kExpertPlacementPrior,
+                                                          free_bytes, options.expert_cache_bytes);
+    const artifact::LoadProgress progress{.callback = options.load_progress};
+    timed_startup_phase("expert-record-pass", [&] {
+        experts.place(source, plan, staging, device, options.load_progress ? &progress : nullptr);
+    });
+    std::cerr << "qwen4 resident experts: " << plan.resident_bytes << " bytes in VRAM, "
+              << plan.tail_records << " records (" << plan.tail_bytes
+              << " bytes) read from host memory\n";
+}
+#endif
 
 void validate_sampling(const LaneSampling& sampling) {
     if (!std::isfinite(sampling.temperature) || !std::isfinite(sampling.top_p) ||
@@ -655,6 +694,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                          : ExpertResidency(
                                records_.host(), primary_only_slot_plan(model, options, state_),
                                extents_.flex_addresses(), options.calib_counts, device.stream)),
+#elif defined(NINFER_QWEN4_RESIDENT_EXPERTS)
+      residency_(model.expert_records().layers(), device.stream),
 #else
       records_(load_primary_expert_records(model, options)),
       residency_(records_.host(), primary_only_slot_plan(model, options, state_),
@@ -782,11 +823,15 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                   << " tail-F3=" << residency_.admittable_f3_records() << '\n';
     }
 #endif
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    place_resident_experts(residency_, model, options, device);
+#else
     flex_demand_ =
         plan_flex_demand(residency_.admittable_f3_records(), residency_.admit_fixed_f3_slots(),
                          extents_.slots_per_extent(), extents_.extents(),
                          std::int64_t{extents_.extent_pages()} * ops::kQsaPageTokens);
     extents_.report_held(residency_);
+#endif
     write_route_profile(true);
     if (options.ngram_ram_capacity_bytes != 0 && !ngram_loaded) {
         NgramScan scan;
@@ -1043,10 +1088,33 @@ Program::~Program() {
     }
 }
 
+void Program::settle_expert_refill() {
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
+    residency_.join_refill(stream_);
+#endif
+}
+
+void Program::reclaim_kv_pages([[maybe_unused]] std::uint32_t pages) {
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
+    extents_.make_room(pages, residency_);
+#endif
+}
+
+void Program::lend_kv_pages() {
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
+    extents_.give_back(residency_);
+#endif
+}
+
 std::optional<std::chrono::milliseconds> Program::service_expert_refill(bool allow) {
     if (pending_batch_ || pending_speculative_) {
         throw std::logic_error("expert refill requires a settled round");
     }
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    // Resident records never move: no boundary has a refill to run.
+    static_cast<void>(allow);
+    return std::nullopt;
+#else
     // Each boundary consumes the demand state of the round that just ended, so a boundary that
     // ran no decode round (idle, prefill-only) never inherits an older round's misses. A settled
     // round's counted mirror lookups may rank a new mirror candidate.
@@ -1058,11 +1126,11 @@ std::optional<std::chrono::milliseconds> Program::service_expert_refill(bool all
     ExpertResidency::RefillService service = ExpertResidency::RefillService::Idle;
     bool moving                            = false;
     try {
-#ifdef NINFER_QWEN4_EXPERT_HELPER
+#    ifdef NINFER_QWEN4_EXPERT_HELPER
         // Movement commits come first: refill then selects against the committed residency.
         // Movement is not gated by `allow`: it needs only this settled boundary (§17.4).
         if (movement_) { moving = movement_->service(priority); }
-#endif
+#    endif
         service = residency_.service_refill(priority, copy_stream_, allow && !demand.misses);
     } catch (...) {
         forward_.join_priority_stream();
@@ -1077,6 +1145,7 @@ std::optional<std::chrono::milliseconds> Program::service_expert_refill(bool all
     const auto delay   = refill_drain_poll_;
     refill_drain_poll_ = std::min(2 * refill_drain_poll_, kRefillDrainPollMax);
     return delay;
+#endif
 }
 
 void Program::write_route_profile(bool force) {
@@ -1087,12 +1156,16 @@ void Program::write_route_profile(bool force) {
         throw std::logic_error("expert route profile requires a settled round");
     }
     ExpertRouteProfile profile = forward_.expert_route_profile();
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    residency_.attribute_lookups(profile);
+#endif
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     if (movement_) { profile.movement = movement_->take_telemetry(); }
     try {
 #endif
         write_expert_route_profile(expert_route_profile_path_, route_profile_sequence_, profile,
-                                   std::chrono::duration<double>(now - profile_started_).count());
+                                   std::chrono::duration<double>(now - profile_started_).count(),
+                                   kModelId, kWeightsId);
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     } catch (...) {
         // The next snapshot carries the epochs this one could not.
@@ -1125,7 +1198,7 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
     validate_sampling(sampling);
     if (!state_.can_open(reserve_tokens)) { return std::nullopt; }
     // can_open bounds reserve_tokens by the lane capacity, which fits a page count.
-    extents_.make_room(pages_for_tokens(static_cast<std::uint32_t>(reserve_tokens)), residency_);
+    reclaim_kv_pages(pages_for_tokens(static_cast<std::uint32_t>(reserve_tokens)));
     const std::optional<std::int32_t> lane = state_.open(reserve_tokens, stream_);
     if (!lane.has_value()) { return std::nullopt; }
     feeder_.reset(*lane);
@@ -1141,7 +1214,7 @@ void Program::close_lane(Lane lane) {
     feeder_.reset(lane);
     state_.close(lane, stream_);
     control = LaneControl{};
-    extents_.give_back(residency_);
+    lend_kv_pages();
 }
 
 void Program::resize_lane(Lane lane, std::int32_t frontier, std::int64_t reserve_tokens) {
@@ -1152,10 +1225,10 @@ void Program::resize_lane(Lane lane, std::int32_t frontier, std::int64_t reserve
         frontier <= reserve_tokens && frontier <= state_.committed(lane)) {
         const std::uint32_t pages  = pages_for_tokens(static_cast<std::uint32_t>(reserve_tokens));
         const std::uint32_t mapped = state_.pages(lane).mapped_page_count();
-        if (pages > mapped) { extents_.make_room(pages - mapped, residency_); }
+        if (pages > mapped) { reclaim_kv_pages(pages - mapped); }
     }
     state_.resize(lane, frontier, reserve_tokens, stream_);
-    extents_.give_back(residency_);
+    lend_kv_pages();
 }
 
 void Program::reuse_lane(Lane lane, std::int64_t reserve_tokens,
@@ -1287,7 +1360,7 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
     }
     // Settle the refill reservation without a host wait. An abandoned HIP readback owns only
     // its staging, so prefill can proceed without it.
-    residency_.join_refill(stream_);
+    settle_expert_refill();
     PrefillStep step;
     step.consumed =
         forward_.prefill_step(lane, remaining, LogitsSink{}, nullptr, token_limit, tail);
@@ -1304,7 +1377,7 @@ PrefillStep Program::finish_prompt(Lane lane) {
     if (control.phase != LanePhase::Prompt || state_.committed(lane) == 0) {
         throw std::logic_error("qwen4 finalization requires a complete prompt frontier");
     }
-    residency_.join_refill(stream_);
+    settle_expert_refill();
     PrefillStep step;
     step.complete = true;
     upload_masks();
@@ -1379,7 +1452,7 @@ std::vector<float> Program::score(std::span<const std::int32_t> tokens) {
                                  " tokens, or they exceed one lane's context");
     }
     try {
-        residency_.join_refill(stream_);
+        settle_expert_refill();
         std::vector<float> scores = forward_.score(*lane, tokens);
         close_lane(*lane);
         return scores;
@@ -1399,10 +1472,15 @@ ProgramMemory Program::memory() const noexcept {
             ,
         .workspace_bytes = forward_.workspace_bytes() + (dflash_ ? dflash_->workspace_bytes() : 0),
         .window_bytes    = forward_.window_bytes(),
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+        .resident_expert_bytes = residency_.resident_bytes(),
+        .tail_expert_bytes     = residency_.tail_bytes(),
+#else
         .expert_cache_bytes = residency_.plan().bytes(),
         .flex_cache_bytes =
             static_cast<std::size_t>(residency_.flex_slots()) *
             static_cast<std::size_t>(expert_record_bytes(ops::MoeExpertCodec::F3G32)),
+#endif
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         .helper = helper_ ? std::optional<ExpertHelperMemory>(helper_->memory()) : std::nullopt,
 #endif

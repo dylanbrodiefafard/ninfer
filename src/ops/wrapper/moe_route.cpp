@@ -4,6 +4,7 @@
 
 #include "ops/launcher/moe_route.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 
@@ -64,6 +65,32 @@ void moe_route(const Tensor& logits, Tensor& expert_ids, Tensor& route_weights,
         static_cast<std::int32_t*>(expert_ids.data), static_cast<float*>(route_weights.data),
         static_cast<float*>(shared_scale.data), tokens,
         static_cast<const std::int32_t*>(valid_columns.data), packed_width, stream);
+}
+
+void moe_route_count(const Tensor& expert_ids, Tensor& route_counts, std::int32_t layer,
+                     cudaStream_t stream) {
+    const MoeGeometry& geometry =
+        route_counts.ne[0] == kQwen4Moe.experts ? kQwen4Moe : kFlashNextMoe;
+    const std::int32_t tokens = expert_ids.ne[1];
+    const std::int32_t layers = route_counts.ne[1];
+    if (tokens < 1 || !valid(expert_ids, DType::I32, geometry.top_k, tokens) ||
+        std::int64_t{geometry.top_k} * tokens >= (std::int64_t{1} << 31)) {
+        throw std::invalid_argument("moe_route_count: expert_ids must be aligned contiguous I32 "
+                                    "[k,T] with k = 10 (Flash-Next) or 8 (Qwen4), 0 < k T < 2^31");
+    }
+    if (layers < 1 || !valid(route_counts, DType::I64, geometry.experts, layers) || layer < 0 ||
+        layer >= layers) {
+        throw std::invalid_argument("moe_route_count: route_counts must be aligned contiguous I64 "
+                                    "[E,L] with E the ids' geometry and layer in [0,L)");
+    }
+    if (overlaps(expert_ids, route_counts)) {
+        throw std::invalid_argument("moe_route_count: tensors must be disjoint");
+    }
+    detail::moe_route_count_launch(geometry, static_cast<const std::int32_t*>(expert_ids.data),
+                                   tokens,
+                                   static_cast<std::uint64_t*>(route_counts.data) +
+                                       static_cast<std::ptrdiff_t>(layer) * geometry.experts,
+                                   stream);
 }
 
 } // namespace ninfer::ops

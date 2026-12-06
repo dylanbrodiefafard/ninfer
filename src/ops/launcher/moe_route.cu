@@ -107,7 +107,40 @@ __global__ void __launch_bounds__(kWarpsPerCta* kWarpSize)
     if (lane == 0) { shared_scale[token] = sigmoid(row[RouteShape<Geometry>::kSharedGateRow]); }
 }
 
+// Grid (1), block E (one thread per expert, E = 256 or 512). Phase 1: threads clear the E/32-word
+// shared bitset of the routed set (threads below E/32, one word each); barrier. Phase 2: the block
+// strides over the k T ids (coalesced) and sets each id's bit with atomicOr, so repeated ids are
+// race-free; barrier. Phase 3: thread e adds 1 to its counter when bit e is set, a plain
+// read-modify-write that the wrapper's stream-order contract makes exclusive. Id offsets use I32:
+// the wrapper bounds k T below 2^31.
+template <class Geometry>
+__global__ void __launch_bounds__(Geometry::kValue.experts)
+    moe_route_count_kernel(const std::int32_t* __restrict__ expert_ids, std::int32_t ids,
+                           std::uint64_t* __restrict__ layer_counts) {
+    constexpr int kWords = Geometry::kValue.experts / 32;
+    __shared__ unsigned int routed[kWords];
+    const int expert = static_cast<int>(threadIdx.x);
+    if (expert < kWords) { routed[expert] = 0; }
+    __syncthreads();
+    for (std::int32_t i = expert; i < ids; i += Geometry::kValue.experts) {
+        const int id = expert_ids[i];
+        atomicOr(&routed[id / 32], 1U << (id % 32));
+    }
+    __syncthreads();
+    if ((routed[expert / 32] >> (expert % 32) & 1U) != 0) { layer_counts[expert] += 1; }
+}
+
 } // namespace
+
+void moe_route_count_launch(const MoeGeometry& geometry, const std::int32_t* expert_ids,
+                            std::int32_t tokens, std::uint64_t* layer_counts, cudaStream_t stream) {
+    dispatch_moe_geometry(geometry, "moe_route_count", [&]<class Geometry>() {
+        static_assert(Geometry::kValue.experts % 32 == 0 && Geometry::kValue.experts <= 1024);
+        moe_route_count_kernel<Geometry><<<1, Geometry::kValue.experts, 0, stream>>>(
+            expert_ids, Geometry::kValue.top_k * tokens, layer_counts);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void moe_route_launch(const MoeGeometry& geometry, const float* logits, std::int32_t* expert_ids,
                       float* route_weights, float* shared_scale, std::int32_t tokens,

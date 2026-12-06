@@ -194,7 +194,7 @@ The RTX 5090 tree investigation is in
 | `--expert-residency-gen5-rate N` | adaptive only: 5090 <-> RAM exchanges started per settled boundary (0 stops them) | `1` |
 | `--expert-residency-x4-rate N` | adaptive only: exchanges touching the helper started per settled boundary (0 stops them) | `1` |
 | `--expert-residency-gate on\|off` | adaptive only: start 5090 <-> helper exchanges only while the helper's busy time exceeds the 5090's by 5% | `on` |
-| `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
+| `--expert-route-profile PATH` | Qwen4 family only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH`; Qwen4-35B-A3B records them only while this is set, with one extra launch per layer per round | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL to a regular file (not a symlink); see [format and collection](serving.md#flash-next-traffic-telemetry) | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. Other targets reject it | `a8` |
@@ -392,7 +392,15 @@ helper, tail records first; helper mirrors take the lowest empty slots or replac
 mirror). New reservations yield to prefill and the latest decode/verification round's local
 demand misses: a nonzero miss count blocks new refills. Their addresses become visible only
 after the transfer completes. Serve prints both parts on its KV capacity line as
-`expert-cache=<own slots>+kv-lendable=<lendable pool bytes>`, the CLI as `gpu expert cache`. A prompt is processed in 16,384-token super-chunks of `--prefill-chunk`-token
+`expert-cache=<own slots>+kv-lendable=<lendable pool bytes>`, the CLI as `gpu expert cache`.
+Qwen4-35B-A3B has no expert cache: startup streams each of its 10,240 routed-expert records
+(16.88 GiB) once into a fixed VRAM slot, after uploading its graphs and leaving the same 32 MiB of
+runtime slack, and the experts read them in place, with no per-round cache work and no host copy.
+Only when that budget cannot hold every record does startup leave the coldest records, by a
+compiled per-record routing prior, in pinned host memory that the experts read through its
+mapping (each such read crosses PCIe, so a tail slows decode); the pool keeps all of its pages.
+Serve reports the split as `experts-resident=<bytes>+host-tail=<bytes>`, the CLI as
+`gpu routed experts`. A prompt is processed in 16,384-token super-chunks of `--prefill-chunk`-token
 steps; the super-chunk is the unit between which other requests decode and a short prompt may
 start. A complete DFlash2 companion enables adaptive drafting automatically with a full shared
 proposal head and a startup ceiling: K3 for Flash-Next on the primary alone, K5 with

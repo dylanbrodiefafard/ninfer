@@ -18,4 +18,9 @@ void moe_route_launch(const MoeGeometry& geometry, const float* logits, std::int
                       const std::int32_t* valid_columns, std::int32_t packed_width,
                       cudaStream_t stream);
 
+// Trusts the wrapper: geometry is kFlashNextMoe or kQwen4Moe, expert_ids I32 [top_k,tokens] with
+// ids in [0,experts), layer_counts the I64 column [experts] of the call's layer, disjoint.
+void moe_route_count_launch(const MoeGeometry& geometry, const std::int32_t* expert_ids,
+                            std::int32_t tokens, std::uint64_t* layer_counts, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

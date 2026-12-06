@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #include <fcntl.h>
@@ -125,7 +126,8 @@ void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement) 
 } // namespace
 
 void write_expert_route_profile(const std::filesystem::path& directory, std::uint64_t sequence,
-                                const ExpertRouteProfile& profile, double uptime_s) {
+                                const ExpertRouteProfile& profile, double uptime_s,
+                                std::string_view model_id, std::string_view weights_id) {
     if (profile.decode_lookups.size() != kProfileLayers * kProfileExperts) {
         throw std::invalid_argument("expert route profile requires [layers, experts] counts");
     }
@@ -150,10 +152,9 @@ void write_expert_route_profile(const std::filesystem::path& directory, std::uin
         directory / ("." + std::to_string(sequence) + ".routes.tmp");
     try {
         std::ostringstream out;
-        out << std::setprecision(17)
-            << "{\"version\":1,\"identity\":{\"model_id\":\"qwen3.8-flash-next\","
-               "\"weights_id\":\"f3-fp8-nvfp4\"},\"uptime_s\":"
-            << uptime_s << ",\"rounds\":" << profile.rounds
+        out << std::setprecision(17) << "{\"version\":1,\"identity\":{\"model_id\":\"" << model_id
+            << "\",\"weights_id\":\"" << weights_id << "\"},\"uptime_s\":" << uptime_s
+            << ",\"rounds\":" << profile.rounds
             << ",\"codecs\":{\"nvfp4\":{\"decode_lookups\":" << profile.lookups[0]
             << ",\"decode_misses\":" << profile.misses[0]
             << "},\"f3g32\":{\"decode_lookups\":" << profile.lookups[1]

@@ -8,7 +8,8 @@
 //   NINFER_QWEN4_LEAF_NS        the leaf's namespace under ninfer::targets, which holds that
 //                               leaf's instantiation of every family type;
 //   NINFER_QWEN4_LEAF_GEOMETRY  the leaf's geometry header, which defines struct Geometry in that
-//                               namespace and the NINFER_QWEN4_LEAF_EXPERT_HELPER trait (0 or 1);
+//                               namespace and the NINFER_QWEN4_LEAF_EXPERT_HELPER and
+//                               NINFER_QWEN4_LEAF_RESIDENT_EXPERTS traits (0 or 1 each);
 //   NINFER_QWEN4_LEAF_MODEL     for a leaf with a binder, the header of its LoadedModel, the
 //                               resident model the Program reads;
 //   NINFER_QWEN4_LEAF_PACKAGE   for a registered leaf, its package header, which declares the
@@ -27,6 +28,23 @@
 
 #if !defined(NINFER_QWEN4_LEAF_EXPERT_HELPER)
 #    error "the Qwen4 leaf geometry header must define NINFER_QWEN4_LEAF_EXPERT_HELPER (0 or 1)"
+#endif
+#if !defined(NINFER_QWEN4_LEAF_RESIDENT_EXPERTS)
+#    error "the Qwen4 leaf geometry header must define NINFER_QWEN4_LEAF_RESIDENT_EXPERTS (0 or 1)"
+#endif
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS && NINFER_QWEN4_LEAF_EXPERT_HELPER
+#    error "a Qwen4 leaf with resident experts has no expert helper"
+#endif
+
+// The routed-expert placement. A leaf with the resident trait copies every record that fits after
+// the decode graphs are uploaded into a fixed VRAM slot once at startup, and reads the coldest
+// remainder by its Geometry::expert_placement_prior from mapped host memory; the expert table
+// never changes, and rounds run no cache Op (runtime/resident_experts.h). Every other leaf keeps
+// all records in pinned host memory behind the VRAM slot cache that admits them on demand
+// (runtime/expert_residency.h), with F3 flex slots over idle KV extents. As with the helper, the
+// choice is a macro because the two placements give Program and its users different members.
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+#    define NINFER_QWEN4_RESIDENT_EXPERTS 1
 #endif
 
 // The gfx1201 expert helper (optional helper placement, mirrors, F3 flex refill, residency

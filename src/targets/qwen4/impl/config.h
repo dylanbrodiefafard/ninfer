@@ -15,7 +15,9 @@
 #include "ninfer/ops/swa.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 
@@ -115,6 +117,15 @@ inline constexpr std::int32_t kMoeExpertMaskWords = kMoeExperts / 32;
 [[nodiscard]] constexpr std::int64_t expert_record_bytes(ops::MoeExpertCodec codec) {
     return kMoe.record_bytes(codec);
 }
+
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+// The resident placement's prior (leaf.h): a lookup count per record, layer-major, by which a host
+// tail takes the coldest records first.
+inline constexpr std::span<const std::uint32_t> kExpertPlacementPrior =
+    Geometry::expert_placement_prior;
+static_assert(kExpertPlacementPrior.size() == std::size_t{kLayers} * kMoeExperts,
+              "a resident placement ranks every record");
+#endif
 
 // The helper's mailbox layout, bank tables and HIP kernels are fixed to the Flash-Next geometry;
 // only a leaf with that geometry may enable the expert-helper trait.

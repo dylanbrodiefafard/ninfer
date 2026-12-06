@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
 namespace {
 
 constexpr auto kFlexCodec = ops::MoeExpertCodec::F3G32;
@@ -19,6 +20,7 @@ std::size_t plane_page_bytes(const Tensor& plane) {
 }
 
 } // namespace
+#endif
 
 std::uint32_t kv_extent_pages(ops::QsaKvFormat format) {
     switch (format) {
@@ -40,6 +42,13 @@ KvExpertExtents::KvExpertExtents(PagedKVPool& pool, ops::QsaKvFormat format, cud
     if (pool.mapped_pages() != 0 || pool.entitled_pages() != 0 || pool.withheld_pages() != 0) {
         throw std::invalid_argument("KvExpertExtents: the pool must be idle");
     }
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    // No slot cache borrows the pages: every whole extent stays with the pool.
+    const std::uint32_t pages = pool.page_group_count();
+    const std::uint32_t count = pages / extent_pages_;
+    first_page_               = pages - count * extent_pages_;
+    lent_.assign(count, true);
+#else
     const auto record = static_cast<std::size_t>(expert_record_bytes(kFlexCodec));
     std::vector<std::size_t> records_per_plane(pool.plane_count());
     std::size_t per_extent = 0;
@@ -74,6 +83,7 @@ KvExpertExtents::KvExpertExtents(PagedKVPool& pool, ops::QsaKvFormat format, cud
         pool_.withhold_pages(first, extent_pages_);
     }
     lent_.assign(count, false);
+#endif
 }
 
 std::uint32_t KvExpertExtents::extent_first_page(std::size_t extent) const noexcept {
@@ -96,6 +106,7 @@ std::int32_t KvExpertExtents::lendable_extents() const noexcept {
     return count;
 }
 
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
 void KvExpertExtents::make_room(std::uint32_t pages, ExpertResidency& cache) {
     bool borrowed = false;
     for (std::size_t x = 0; x < lent_.size() && pool_.free_pages() < pages; ++x) {
@@ -126,6 +137,8 @@ void KvExpertExtents::report_held(ExpertResidency& cache) const {
     cache.set_flex_held((extents() - lent_extents()) * slots_per_extent_, stream_);
 }
 
+#endif
+
 void KvExpertExtents::record_tier_copy(cudaEvent_t done) const {
     CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, done, 0));
     CUDA_CHECK(cudaEventRecord(done, copy_stream_));
@@ -135,6 +148,7 @@ void KvExpertExtents::wait_tier_copy(cudaEvent_t done) const {
     CUDA_CHECK(cudaStreamWaitEvent(stream_, done, 0));
 }
 
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
 void KvExpertExtents::give_back(ExpertResidency& cache) {
     // Lending x withholds E free pages, so at least E stay free while 2 E are free before it.
     for (std::size_t x = lent_.size(); x-- > 0 && pool_.free_pages() >= 2 * extent_pages_;) {
@@ -148,5 +162,6 @@ void KvExpertExtents::give_back(ExpertResidency& cache) {
     }
     report_held(cache);
 }
+#endif
 
 } // namespace ninfer::targets::NINFER_QWEN4_LEAF_NS

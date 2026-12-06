@@ -551,6 +551,12 @@ Options parse(std::span<char*> args) {
             "--expert-helper-pci uses the compiled placement profile; --calib-counts and "
             "cache trace modes are CUDA-only");
     }
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    if (options.trace_mode || options.lanes_trace_mode) {
+        throw std::invalid_argument("the cache trace modes need a leaf whose expert cache admits "
+                                    "records on demand; this leaf keeps them resident");
+    }
+#endif
     if (options.sequences < 1) { throw std::invalid_argument("--sequences must be positive"); }
     if (options.decode_tokens < 1) { throw std::invalid_argument("--decode must be positive"); }
     if (options.bucket < 1) { throw std::invalid_argument("--bucket must be positive"); }
@@ -800,14 +806,20 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
 }
 
 void print_plan(fn::Program& program) {
-    const fn::ExpertSlotPlan& slots = program.experts().plan();
     std::cerr << program.lanes() << " lanes, QSA pool " << program.kv_capacity_tokens()
               << " tokens, state " << program.state().device_bytes() << " B, activations "
               << program.forward().activation_bytes() << " B, workspace "
-              << program.forward().workspace_bytes() << " B, streaming windows "
-              << program.forward().window_bytes() << " B, expert slots " << slots.slots[0]
-              << " NVFP4 + " << slots.slots[1] << " F3 (" << slots.bytes() << " B) + "
-              << program.experts().flex_slots() << " F3 over idle QSA extents\n";
+              << program.forward().workspace_bytes() << " B, ";
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    std::cerr << "resident experts " << program.experts().resident_bytes() << " B, host tail "
+              << program.experts().tail_records() << " records (" << program.experts().tail_bytes()
+              << " B)\n";
+#else
+    const fn::ExpertSlotPlan& slots = program.experts().plan();
+    std::cerr << "streaming windows " << program.forward().window_bytes() << " B, expert slots "
+              << slots.slots[0] << " NVFP4 + " << slots.slots[1] << " F3 (" << slots.bytes()
+              << " B) + " << program.experts().flex_slots() << " F3 over idle QSA extents\n";
+#endif
 }
 
 double seconds_since(std::chrono::steady_clock::time_point start) {
@@ -1040,6 +1052,7 @@ std::vector<T> download(const ninfer::Tensor& tensor, cudaStream_t stream) {
     return host;
 }
 
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
 template <class T>
 void write_npy(const std::filesystem::path& path, std::string_view descr,
                std::span<const std::int64_t> shape, std::span<const T> values) {
@@ -1169,6 +1182,7 @@ int run_trace(const Options& options, std::span<const std::int32_t> stream_token
     if (!report) { throw std::runtime_error("cannot write trace.json"); }
     return 0;
 }
+#endif
 
 // FNV-1a over a BF16 column: equality of logits across runs without keeping them.
 std::uint64_t fingerprint(std::span<const std::uint16_t> values) {
@@ -1842,6 +1856,7 @@ int run_lanes_check(const Options& options, std::span<const std::int32_t> stream
 #include "lanes_bench.h"
 #include "dflash_acceptance.h"
 
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
 // lanes-trace: the expert-cache trace of lane-batched decode, for policy replay. Per concurrency C
 // of --lanes (each with its own Program and shared QSA pool), C lanes prefilled with prompts
 // i + --prompt-offset, then --decode greedy rounds run through eager plain decode or captured
@@ -1978,6 +1993,7 @@ int run_lanes_trace(const Options& options, std::span<const std::int32_t> stream
     }
     return 0;
 }
+#endif
 
 // lanes-time (the usage text): fixed-work, teacher-forced speculative rounds at a fixed K for
 // same-work A/B timing of builds, helper or not. Per concurrency C of --lanes, <out>/c<C>/
@@ -2314,7 +2330,9 @@ int run(const Options& options) {
     }
     if (options.lanes_bench_mode) { return run_lanes_bench(options, all_tokens); }
     if (options.dflash_acceptance_mode) { return run_dflash_acceptance(options, token_file); }
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
     if (options.lanes_trace_mode) { return run_lanes_trace(options, all_tokens); }
+#endif
     if (options.lanes_time_mode) { return run_lanes_time(options, all_tokens); }
     if (options.pipeline_check_mode) {
 #ifdef NINFER_QWEN4_EXPERT_HELPER
@@ -2328,7 +2346,9 @@ int run(const Options& options) {
 #endif
         return run_pipeline_check(options, all_tokens);
     }
+#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
     if (options.trace_mode) { return run_trace(options, all_tokens); }
+#endif
     const auto length =
         static_cast<std::int32_t>(all_tokens.size() / static_cast<std::size_t>(sequences));
     const bool prefill_mode = !options.split_mode && !options.retrieval_mode;

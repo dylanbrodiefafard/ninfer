@@ -284,6 +284,11 @@ void print_generation_summary(const ninfer::GenerationResult& result,
                                              format_bytes(memory.expert_cache_flex_bytes) +
                                              " of idle KV pages");
     }
+    if (memory.expert_resident_bytes != 0 || memory.expert_tail_bytes != 0) {
+        print_metric("gpu routed experts",
+                     format_bytes(memory.expert_resident_bytes) + " resident + " +
+                         format_bytes(memory.expert_tail_bytes) + " read from host memory");
+    }
     if (memory.expert_helper) {
         const auto& helper = *memory.expert_helper;
         print_metric("helper GPU records", format_bytes(helper.record_bytes));
