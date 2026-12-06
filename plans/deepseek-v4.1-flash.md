@@ -201,7 +201,7 @@ Change these rows:
 | `README.md`, executable `--help` | the third identity, its artifact and companion sources, the helpers and the Engram table |
 | `docs/README.md` | links to the two new maintainer references |
 | `docs/cli.md` | per-identity option tables (§1.4); repeatable `--expert-helper-pci`; `--spec dspark`; the identity's `--reasoning-effort` values and default |
-| `docs/serving.md` | identity-dependent rejections (images), the identity's constrained-output and DSML tool-grammar behavior (§4.7), `reasoning_effort` values `none`/`low`/`medium`/`high`/`max` with `medium` mapped to 50 and `xhigh` to `max`, DSML tool calls mapped onto the existing OpenAI and Anthropic tool-call schema |
+| `docs/serving.md` | identity-dependent rejections (images), the identity's constrained-output and DSML tool-grammar behavior (§4.7), `reasoning_effort` values `none`/`low`/`medium`/`high`/`xhigh`/`max` with `medium` mapped to 50 and `xhigh` to `max`, DSML tool calls mapped onto the existing OpenAI and Anthropic tool-call schema |
 | `docs/performance.md` | the methodology and results once S11 measures them |
 | `docs/maintainer/concurrent-inference-architecture.md` | frontend types taken from the instance; DSpark chain rounds; lanes with model-defined state; the shared speculative policy owner |
 | `docs/maintainer/paged-kv-cache.md` | the DeepSeek pool planes, per-lane fixed slots and verify and prefill transactions (§4.2) |
@@ -225,7 +225,7 @@ Change these rows:
 | `--spec none\|dspark`, `--draft-tokens 1..5`, `--adaptive-draft` | DSpark when the companion is present, otherwise off |
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
 | `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
-| `--reasoning-effort none\|low\|medium\|high\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` to 75, `max` to 100; `xhigh` is an alias of `max` |
+| `--reasoning-effort none\|low\|medium\|high\|xhigh\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` to 75, `max` to 100; `xhigh` is an alias of `max` |
 | `--speculation-log`, `--expert-route-profile` | telemetry, unchanged |
 
 Rejected with a typed startup error that names the identity: `--kv-dtype`, `--vision`,
@@ -1516,7 +1516,7 @@ the end of the current merge train, S7c for S4 and S6b, S10b for the second R970
   8 and 12 (S7a eager C1: 25–27).
 - Engine: four concurrent greedy requests equal their solo runs; capacity waits, decode and
   prefill cancellation, the reasoning budget's forced close and scoring pass. The server smoke
-  (chat, OpenAI and Anthropic tool calls, streaming, `xhigh` rejected) passes.
+  (chat, OpenAI and Anthropic tool calls, streaming, `xhigh` rejected as the contract then required) passes.
 - Served decode, p-less 1.5, 256-token chat replies with thinking, aggregate over the run
   (including prefill and queueing): 16.3, 37.6, 42.9 and 56.5 tok/s at C1, C4, C8 and C12; per-request
   decode is 21 tok/s at C1 and the steady C12 rate 60–65 tok/s. A CLI A/B at C1 gives 29 tok/s
