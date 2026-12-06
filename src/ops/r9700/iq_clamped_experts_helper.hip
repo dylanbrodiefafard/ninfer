@@ -1746,15 +1746,12 @@ __device__ __forceinline__ void down_item_blocks(DownLds<Codec<CodecId>, Cap>& l
                                                  int row_block, int first, int tokens, GlobalBytes plane,
                                                  const TableStage<Codec<CodecId>, DownShape::kThreads, (Cap > 1)>& tables, bool store_tables) {
     using Sh        = DownShape;
-    using C         = Codec<CodecId>;
     const int tid   = static_cast<int>(threadIdx.x);
     const int wave  = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int lane  = tid & 31;
     const int local = wave % Sh::kTiles;
     const int ks    = wave / Sh::kTiles;
-    const int tile  = row_block * Sh::kTiles + local;
-    const GlobalBytes chunks =
-        plane + (static_cast<std::size_t>(tile) * Sh::kKb + Sh::kb_begin(ks)) * C::kBytes;
+    const GlobalBytes chunks = plane + wave_chunk_offset<CodecId>(row_block);
 
     if (tid < tokens) { lds.entry[tid] = p.order[first + tid]; }
     if (store_tables) { tables.store(lds.tables); }
