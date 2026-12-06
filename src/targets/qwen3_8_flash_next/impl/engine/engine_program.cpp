@@ -263,15 +263,9 @@ public:
         }
         if (options.kv_disk_capacity_bytes != 0) {
             const artifact::Reader reader(options.artifact_path);
-            std::vector<artifact::TensorContentSelection> tensors;
-            for (const auto& object : reader.objects()) {
-                if (const auto* tensor = std::get_if<artifact::TensorDescriptor>(&object)) {
-                    tensors.push_back({tensor->name, std::nullopt});
-                }
-            }
             auto fingerprint = tier::make_disk_fingerprint(
                 reader.identity().model_id, reader.identity().weights_id,
-                reader.tensor_content_identity(tensors), options.kv_cache,
+                reader.all_tensors_content_identity(), options.kv_cache,
                 options.speculative.backend, program.state().pool(), nullptr, nullptr, nullptr);
             // The continuation's numerical identity also binds the external n-gram table and the
             // QSA selection budget.
