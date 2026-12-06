@@ -628,7 +628,8 @@ private:
     // With a route profile: reads the lifetime lookups and attributes those since the previous
     // attribution to the misses when their record now sits in the host tail. Called at every
     // snapshot and, with adaptive residency, at every completed movement epoch, so a record that
-    // moves is attributed by its location within one epoch. Requires a settled boundary.
+    // moves is attributed by its location when the epoch is serviced, after the commits made by
+    // then; only the lookups around a move are misattributed. Requires a settled boundary.
     [[nodiscard]] std::vector<std::int64_t> attribute_route_misses();
 
     const LoadedModel& model_;

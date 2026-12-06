@@ -1707,7 +1707,7 @@ void Program::write_route_profile(bool force) {
     profile.decode_lookups.assign(counts.begin(), counts.end());
     // One codec entry for all IQ records (each layer's codecs). A miss is a lookup of a record in
     // the pinned host tail: exact with static residency; with adaptive residency each epoch's
-    // lookups are attributed by the record's location at the epoch's end.
+    // lookups are attributed by the record's location when the epoch is serviced.
     eo::ExpertCodecLookups iq{.name = "iq", .misses = route_profile_misses_};
     for (const std::int64_t lookups : counts) { iq.lookups += static_cast<std::uint64_t>(lookups); }
     profile.miss_bytes = route_profile_miss_bytes_;

@@ -86,7 +86,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if bool(args.dump) == bool(args.profile):
-        parser.error("give --dump directories or --profile snapshots, not both")
+        parser.error("give either --dump directories or --profile snapshots")
 
     counts = np.zeros((LAYERS, EXPERTS), dtype=np.uint64)
     sources = []

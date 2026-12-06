@@ -990,8 +990,8 @@ codecs: Flash-Next writes `codecs: {nvfp4, f3g32}` and `decode_lookups[48][512]`
 DeepSeek-V4.1-Flash writes `codecs: {iq}` (all IQ records, whatever each layer's codecs) and
 `decode_lookups[40][192]` over its kept experts. Its misses are lookups of records in the pinned
 host tail: exact with static residency; with adaptive residency each movement epoch's lookups are
-attributed by the record's location at the epoch's end, so only the epoch in which a record moved
-is attributed approximately. The rest of this paragraph describes Flash-Next.
+attributed by the record's location when the epoch is serviced, so only the lookups around a move
+are attributed approximately. The rest of this paragraph describes Flash-Next.
 `hit_rate` is the **global routed-set residency rate**: `(lookups - misses) / lookups` (zero
 before any lookup). With the expert helper enabled, lookups include every distinct helper-owned
 expert routed in that layer/round, and records resident on the helper count as hits.
