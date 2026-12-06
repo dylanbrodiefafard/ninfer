@@ -407,6 +407,7 @@ endif()
 # readiness. They depend on core containers only; targets supply their identity codecs and
 # continuation images.
 add_library(ninfer_kv_tiers STATIC
+  runtime/kv_tiers/host_tiers.cpp
   runtime/kv_tiers/kv_disk_cache.cpp
   runtime/kv_tiers/kv_ram_cache.cpp
   runtime/kv_tiers/prefix_identity.cpp

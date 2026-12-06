@@ -138,9 +138,10 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
 > sub-chunks of at most 4,096 tokens and is interrupted only at 16,384-token super-chunk
 > boundaries. It serves one to sixteen requests under the same Engine scheduling, retains idle
-> lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; it
-> has no RAM or SSD continuation tier, idle-timeout eviction, live suspension or context
-> checkpoint, and reserves output KV to completion. Its optional DSpark companion, converted from
+> lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; an
+> opt-in RAM tier (SSD behind it) stores retained lanes before their release (S21b); it has no
+> idle-timeout eviction, live suspension or context checkpoint, and reserves output KV to
+> completion. Its optional DSpark companion, converted from
 > the base checkpoint's `mtp.*` tensors, enables chain-only K1–5 speculation with block
 > verification of its recorded 16-candidate proposal law under the running placement's measured
 > per-batch table; without it the identity runs without speculation. Reasoning effort is the
@@ -5224,6 +5225,17 @@ unpacked before lane state changes, include order, device-spill contract wording
 GPU regression gate (mandatory before merge, ~35–47 min): `out/tmp-s21b/runbook.txt`.
 
 *Landed (e)–(g).*
+- Review fixes (follow-up commit): the target-neutral `kv_tiers::HostTiers` owns the RAM and SSD
+  tiers, the pending disk ticket and the copy-hold fence, and registers captured entries for
+  spilling (`store`); DeepSeek's EngineProgram forwards to it in one line each. Flash-Next keeps
+  its own glue for now (its capture interleaves live-credit and extent bookkeeping between the
+  store and the spill note); moving it onto `HostTiers` is a byte-identical refactor that needs
+  the Flash-Next tier GPU tests and is left for the merge stage. Images are copied once per
+  retention on the device stream; the restored position and Engram history length are checked
+  against the plan; the Engram identity is the tier header's value-relevant members (format,
+  version, codec, artifact binding, source table) as parsed by `EngramFeeder`, so a re-ranked hot
+  section keeps the SSD tier. The SSD tier hashes the whole artifact at every start with it (as
+  Flash-Next does); its startup cost is to be measured in the GPU step.
 - `d70c139a6`: the RAM capture's room-making loop is the shared `kv_tiers::store_in_ram` (Flash-Next
   maps its outcomes unchanged); the disk tier rejects a RAM entry whose identity mode differs from
   its codec when the entry is noted for spilling (the identity-mode guard).
@@ -5242,7 +5254,7 @@ GPU regression gate (mandatory before merge, ~35–47 min): `out/tmp-s21b/runboo
   never restored, since the request's completed prompt takes a new checkpoint), and the first
   prefill step loads it. Disk fingerprint: the artifact's tensor content, the pool geometry,
   `continuation_bytes`, and `continuation_state_descriptor` (layout version, lane image bytes,
-  DSpark, SHA-256 of the Engram tier's 4 KiB header page; the 129.5 GB table is not hashed). Options:
+  DSpark, calibration grid, the Engram tier's content identity; the 129.5 GB table is not hashed). Options:
   RAM opt-in, at most 16 GiB (8 GiB recommended), SSD requires RAM (the Engine's shared check),
   system-prompt entries and idle eviction rejected. Engine tests: `--kv-tiers`
   (`ninfer_deepseek_v4_1_flash_kv_tiers_real_test`). Docs and the AGENTS.md contract updated.

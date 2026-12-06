@@ -37,13 +37,18 @@
 //     extends it equals the cold request of the whole prompt bitwise;
 //   - RAM turn checkpoint: after a 300-token reply, the retained lane evicted to RAM and restored
 //     at its checkpoint for the regenerated prompt equals the cold prompt bitwise;
-//   - cancellation during eviction: a request cancelled once its admission has stored a retained
-//     lane in RAM, while another request decodes, ends cancelled; the other request reaches its
-//     limit, the stored lane is restored for its continuation and a later request reproduces its
-//     reference;
+//   - cancellation after an eviction: a request cancelled once its admission has stored a retained
+//     lane in RAM (its own restore may still be in flight), while another request decodes, ends
+//     cancelled; the other request reaches its limit, the stored lane is restored for its
+//     continuation and a later request reproduces its reference;
 //   - SSD: a second Engine over the first one's disk directory (written at its shutdown) restores
 //     a frontier and a turn checkpoint from disk, each equal to its cold request bitwise;
-//   - a DSpark Engine repeats the RAM frontier case (its rings and calibration in the image).
+//   - a DSpark Engine repeats both RAM cases, and continues a p-less multi-token reply once as a
+//     disposable fork of the retained lane and once from RAM after the lane's eviction: both
+//     publish the same tokens with the same per-position acceptance, so the image carried the rings
+//     and the p-less calibration.
+//
+// Every tier Engine reports no execution window: chunked execution stays off with RAM on.
 //
 // The disk directory is created under TMPDIR (the disk tier tests run on the NVMe project pool).
 //
@@ -640,6 +645,45 @@ void ram_tier(ninfer::Engine& engine, const TierPrompts& prompts, const Tokens& 
     }
 }
 
+// The engine's published stats once no request is running or waiting.
+ninfer::RuntimeStats settled_stats(ninfer::Engine& engine) {
+    for (int i = 0; i < 1000; ++i) {
+        const ninfer::RuntimeStats stats = engine.runtime_stats();
+        if (stats.running_requests == 0 && stats.waiting_requests == 0) { return stats; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    throw std::runtime_error("requests still hold lanes after their results");
+}
+
+// A p-less DSpark reply continued by a disposable turn that forks the retained lane, then, once
+// that lane has been evicted, from the RAM tier: the same tokens and per-position acceptance.
+void dspark_calibration(ninfer::Engine& engine, bool same_placement) {
+    const Tokens first                = prompt_tokens(2000, 1050);
+    ninfer::RequestOptions reply      = p_less(64, 51);
+    reply.stop.include_model_defaults = false;
+    ninfer::RequestOptions next       = p_less(kShortOutputs, 52);
+    next.stop.include_model_defaults  = false;
+    const Tokens output    = run(engine, first, reply, "DSpark p-less turn").generated_token_ids;
+    const Tokens tail      = suffix_tokens(200, 1051);
+    const Tokens continued = concat({&first, &output, &tail});
+    const std::size_t frontier              = first.size() + output.size() - 1;
+    ninfer::RequestOptions forked           = next;
+    forked.execution.cache_write            = false;
+    const ninfer::GenerationResult resident = run(engine, continued, forked, "DSpark VRAM turn 2");
+    require_reused(resident, frontier, "DSpark VRAM turn 2");
+    evict_all(engine, 1060);
+    const ninfer::GenerationResult restored = run(engine, continued, next, "DSpark RAM turn 2");
+    require_host_reuse(restored, ninfer::PrefixReuseSource::HostRam,
+                       ninfer::PrefixReusePath::AppendAtFrontier, frontier, "DSpark RAM turn 2");
+    if (!same_placement) { return; }
+    require_equal(restored.generated_token_ids, resident.generated_token_ids,
+                  "DSpark RAM turn 2 against its VRAM fork");
+    require(restored.speculative.accepted_per_position ==
+                    resident.speculative.accepted_per_position &&
+                restored.speculative.rounds == resident.speculative.rounds,
+            "DSpark RAM turn 2 accepted differently from its VRAM fork");
+}
+
 void cancelled_eviction(ninfer::Engine& engine, const TierPrompts& prompts,
                         const Tokens& whole_reference, bool same_placement) {
     (void)run(engine, prompts.head, greedy(1), "stored turn");
@@ -676,15 +720,35 @@ void cancelled_eviction(ninfer::Engine& engine, const TierPrompts& prompts,
     if (same_placement) {
         require_equal(replay, whole_reference, "request after the cancelled eviction");
     }
-    const ninfer::RuntimeStats stats = engine.runtime_stats();
-    require(stats.running_requests == 0 && stats.waiting_requests == 0,
-            "the cancelled eviction left a lane held");
+    static_cast<void>(settled_stats(engine));
+}
+
+// Removes the test's disk directory however the test ends.
+struct TemporaryDirectory {
+    explicit TemporaryDirectory(std::filesystem::path where) : path(std::move(where)) {
+        std::filesystem::create_directories(path);
+    }
+
+    TemporaryDirectory(const TemporaryDirectory&)            = delete;
+    TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+
+    ~TemporaryDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+
+    std::filesystem::path path;
+};
+
+void require_no_windows(ninfer::Engine& engine) {
+    require(engine.runtime_stats().kv_execution_window_tokens == 0,
+            "a DeepSeek Engine with the RAM tier reports execution windows");
 }
 
 void kv_tiers(const char* artifact, const char* engram) {
-    const std::filesystem::path disk = std::filesystem::temp_directory_path() /
-                                       ("deepseek-kv-tiers-" + std::to_string(::getpid()));
-    std::filesystem::create_directories(disk);
+    const TemporaryDirectory directory(std::filesystem::temp_directory_path() /
+                                       ("deepseek-kv-tiers-" + std::to_string(::getpid())));
+    const std::filesystem::path& disk = directory.path;
     const TierPrompts ram_prompts(1000);
     const TierPrompts disk_prompts(1010);
     Tokens ram_whole, ram_checkpoint, disk_whole, disk_checkpoint;
@@ -693,6 +757,7 @@ void kv_tiers(const char* artifact, const char* engram) {
         const ninfer::EngineOptions options = tier_options(artifact, engram, disk);
         same_placement                      = stable_arithmetic(options);
         ninfer::Engine engine(options);
+        require_no_windows(engine);
         const ninfer::RequestOptions cold = cold_greedy(kShortOutputs);
         ram_whole      = run(engine, ram_prompts.whole, cold, "cold whole").generated_token_ids;
         ram_checkpoint = run(engine, ram_prompts.checkpoint_prompt, cold, "cold checkpoint prompt")
@@ -705,7 +770,7 @@ void kv_tiers(const char* artifact, const char* engram) {
         std::cout << "RAM tier: frontier and turn checkpoint restored"
                   << (same_placement ? ", equal to the cold requests\n" : "\n");
         cancelled_eviction(engine, ram_prompts, ram_whole, same_placement);
-        std::cout << "RAM tier: cancellation during eviction\n";
+        std::cout << "RAM tier: cancellation after an eviction\n";
         // Retained at shutdown, which stores both lanes and writes every RAM entry to disk.
         (void)run(engine, disk_prompts.checkpoint_prompt, greedy(300), "SSD checkpoint turn");
         (void)run(engine, disk_prompts.head, greedy(1), "SSD frontier turn");
@@ -738,15 +803,19 @@ void kv_tiers(const char* artifact, const char* engram) {
         options.speculative.draft_tokens   = 5;
         options.speculative.adaptive_draft = true;
         ninfer::Engine engine(options);
+        require_no_windows(engine);
         const TierPrompts prompts(1030);
-        const Tokens reference =
-            run(engine, prompts.whole, cold_greedy(kShortOutputs), "DSpark cold whole")
+        const ninfer::RequestOptions cold = cold_greedy(kShortOutputs);
+        const Tokens whole =
+            run(engine, prompts.whole, cold, "DSpark cold whole").generated_token_ids;
+        const Tokens checkpoint =
+            run(engine, prompts.checkpoint_prompt, cold, "DSpark cold checkpoint prompt")
                 .generated_token_ids;
-        ram_tier(engine, prompts, reference, {}, stable_arithmetic(options), 1040);
-        std::cout << "DSpark RAM tier: frontier restored"
-                  << (stable_arithmetic(options) ? ", equal to the cold request\n" : "\n");
+        ram_tier(engine, prompts, whole, checkpoint, stable_arithmetic(options), 1040);
+        dspark_calibration(engine, stable_arithmetic(options));
+        std::cout << "DSpark RAM tier: frontier, turn checkpoint and p-less continuation restored"
+                  << (stable_arithmetic(options) ? ", equal to their references\n" : "\n");
     }
-    std::filesystem::remove_all(disk);
 }
 
 } // namespace

@@ -561,40 +561,35 @@ Program::ImageControl Program::save_lane_image(Lane lane, SlotImage image, void*
     if (lane < 0 || lane >= options_.lanes || !lanes_[static_cast<std::size_t>(lane)].open) {
         throw std::invalid_argument("DeepSeek program: a lane image of a closed lane");
     }
-    const LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
-    if (image == SlotImage::Checkpoint && !l.checkpoint) {
+    const LaneControl& l                       = lanes_[static_cast<std::size_t>(lane)];
+    const std::optional<std::int64_t> position = resume_position(l, image);
+    if (!position) {
         throw std::invalid_argument("DeepSeek program: the lane has no turn checkpoint");
     }
     auto* out = static_cast<std::byte*>(host);
     state_->save_slot(image, lane, out, stream);
     if (dspark_) { dspark_->save_rings(image, lane, out + State::lane_slot_bytes(), stream); }
-    return image == SlotImage::Live
-               ? ImageControl{.position = l.position, .history = l.history}
-               : ImageControl{.position = *l.checkpoint, .history = l.checkpoint_history};
+    return ImageControl{.position = *position,
+                        .history  = image == SlotImage::Live ? l.history : l.checkpoint_history};
 }
 
-void Program::load_lane_image(Lane lane, SlotImage image, const void* host,
-                              const ImageControl& control) {
+void Program::load_lane_image(Lane lane, const void* host, const ImageControl& control) {
     require_no_pending_verify();
     LaneControl& l = open_control(lane);
-    if (control.position < 1 ||
-        control.history.size() > static_cast<std::size_t>(kEngramMaxNgram - 1) ||
-        (image == SlotImage::Live && control.position + minimum_held_append() > l.reserved)) {
+    const auto held_history =
+        static_cast<std::size_t>(std::min<std::int64_t>(control.position, kEngramMaxNgram - 1));
+    if (control.position < 1 || control.history.size() != held_history ||
+        control.position + minimum_held_append() > l.reserved) {
         throw std::invalid_argument(
-            "DeepSeek program: a lane image outside the lane's reservation");
+            "DeepSeek program: a lane image outside the lane's reservation or history");
     }
     cudaStream_t s = device_.stream;
     const auto* in = static_cast<const std::byte*>(host);
-    state_->load_slot(image, lane, in, s);
-    if (dspark_) { dspark_->load_rings(image, lane, in + State::lane_slot_bytes(), s); }
+    state_->load_slot(SlotImage::Live, lane, in, s);
+    if (dspark_) { dspark_->load_rings(SlotImage::Live, lane, in + State::lane_slot_bytes(), s); }
     CUDA_CHECK(cudaStreamSynchronize(s));
-    if (image == SlotImage::Live) {
-        l.position = control.position;
-        l.history  = control.history;
-    } else {
-        l.checkpoint         = control.position;
-        l.checkpoint_history = control.history;
-    }
+    l.position = control.position;
+    l.history  = control.history;
 }
 
 PagedKVAllocation& Program::kv_pages(Lane lane) {

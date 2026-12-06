@@ -160,7 +160,7 @@ The RTX 5090 tree investigation is in
 | `--max-context N` | per-sequence logical context ceiling | `2048` |
 | `--kv-capacity N\|auto` | explicit shared KV capacity, or automatic sizing for the selected target (see [Context and memory](#context-and-memory)) | `auto` |
 | `--kv-capacity-headroom MiB` | device memory qwen3.8-27b leaves free when sizing `--kv-capacity auto`; requires `auto` | `32` |
-| `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
+| `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes; Qwen targets also use it for live suspension and output windows up to 8192 tokens; DeepSeek-V4.1-Flash: retained lanes only, at most 16384 (8192 recommended) | `off` |
 | `--kv-idle-timeout SECONDS` | Flash-Next RAM tier: evict retained idle lanes after this many seconds, except the most recently idle lane; `0` disables | `30` with Flash-Next RAM enabled; otherwise `0` |
 | `--kv-idle-headroom TOKENS` | Flash-Next idle expiry stops once the expert cache can hold its flex demand plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-ram-system-prompts N` | Retain up to N rendered system prefixes inside the RAM budget; nonzero requires RAM capacity | `0` |

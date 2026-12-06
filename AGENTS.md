@@ -175,8 +175,8 @@ lane before admission releases it, in the shared tiers of `src/runtime/kv_tiers`
 identity: its pages, its tokens and opaque continuation images (slot, DSpark rings, Engram history
 and calibration) of its frontier and turn checkpoint; a later prompt extending either restores it
 into an empty lane bitwise. The SSD tier behind it (`--kv-disk-*`) is keyed by the artifact's
-tensor content, the page geometry, the continuation layout and the Engram tier header, and written
-at shutdown. Chunked execution stays off; it has no idle eviction, suspension, system-prompt entries
+tensor content, the page geometry, the continuation layout and the Engram tier's content identity,
+written behind while idle or when RAM needs room and completed at shutdown. Chunked execution stays off; it has no idle eviction, suspension, system-prompt entries
 or context-checkpoint ladder. Its DSpark
 companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–16 run adaptive
 K0. JSON-schema, `json_object` and grammar output constraints and declared tool schemas

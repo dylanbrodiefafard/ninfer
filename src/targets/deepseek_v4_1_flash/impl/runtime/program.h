@@ -344,49 +344,50 @@ public:
     //
     // The prefill_step that completes a prompt of P positions also snapshots the lane's fixed slot
     // and DSpark rings as their state at frontier P - 1 into the lane's checkpoint image (about
-    // 5.6 MB of device copies), with the Engram history there. The pages need no copy: the pool
-    // is append-only, and rows at positions P - 1 and later stay invisible until a forward at
-    // those positions rewrites them. So a later request whose prompt shares only the first P - 1
-    // tokens (a re-rendered generation opener, a turn whose reasoning was dropped, a regenerated
-    // reply) resumes there exactly. A prompt of one token takes none. The checkpoint lasts until
-    // the next completed prompt or the lane's close.
+    // 5.8 MB of device copies, 5.4 MB without DSpark), with the Engram history there. The pages
+    // need no copy: the pool is append-only, and rows at positions P - 1 and later stay invisible
+    // until a forward at those positions rewrites them. So a later request whose prompt shares only
+    // the first P - 1 tokens (a re-rendered generation opener, a turn whose reasoning was dropped,
+    // a regenerated reply) resumes there exactly. A prompt of one token takes none. The checkpoint
+    // lasts until the next completed prompt or the lane's close.
 
     // The lane's turn checkpoint position, if any.
     [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
 
     // ---- Lane images in host memory (the host KV tiers) -----------------------------------
     //
-    // A lane image's device state, its slot and (with DSpark) its rings, as host bytes, and the
-    // host control that resumes it. The pages travel separately (kv_pool, kv_pages); an image is
-    // exact at its position because the pool is append-only.
+    // A lane image is a lane's device state at one frontier, its slot and (with DSpark) its
+    // rings, as host bytes, with the host control that resumes it. The pages travel separately
+    // (kv_pool, kv_pages). A checkpoint image stays valid beside the frontier's pages because the
+    // pool is append-only: the pages up to the checkpoint are unchanged.
 
     struct ImageControl {
         std::int64_t position = 0;
-        // The Engram history at `position`: at most the last three tokens, oldest first.
+        // The Engram history at `position`: its last min(position, 3) tokens, oldest first.
         std::vector<std::int32_t> history;
     };
 
     // Bytes of one lane image: State::lane_slot_bytes(), then Dspark::lane_ring_bytes() with
     // DSpark.
     [[nodiscard]] std::size_t lane_image_bytes() const noexcept;
-    // Enqueues on `stream` the copy of open lane `lane`'s image `image` into `host`
-    // (lane_image_bytes() bytes) and returns that image's control. The caller orders `stream`
-    // after the device stream's last write of the lane and keeps the lane unchanged and `host`
-    // alive until the copy completes. std::invalid_argument for a closed lane or an absent
-    // checkpoint.
+    // Enqueues on `stream` the copy of open lane `lane`'s image `image` (its live state or its
+    // turn checkpoint) into `host` (lane_image_bytes() bytes) and returns that image's control.
+    // The caller orders `stream` after the device stream's last write of the lane and keeps the
+    // lane unchanged and `host` alive until the copy completes. std::invalid_argument for a
+    // closed lane or an absent checkpoint.
     [[nodiscard]] ImageControl save_lane_image(Lane lane, SlotImage image, void* host,
                                                cudaStream_t stream) const;
-    // Copies `host` (a save_lane_image image) over image `image` of open lane `lane` and makes
-    // `control` that image's: Live sets the lane's position and Engram history (its reservation
-    // must exceed the position by minimum_held_append()), Checkpoint its turn checkpoint.
-    // Returns with the copy complete. std::invalid_argument for a closed lane, a position beyond
-    // the reservation or a history longer than three tokens.
-    void load_lane_image(Lane lane, SlotImage image, const void* host, const ImageControl& control);
+    // Copies `host` (a save_lane_image image) over open lane `lane`'s live state and makes
+    // `control` its position and Engram history; the reservation must exceed the position by
+    // minimum_held_append(). Returns with the copy complete. std::invalid_argument for a closed
+    // lane, a position beyond the reservation or a history other than the position's last
+    // min(position, 3) tokens.
+    void load_lane_image(Lane lane, const void* host, const ImageControl& control);
 
-    // The shared page pool and an open lane's allocation in it, which the tiers copy pages
-    // through; std::invalid_argument for a closed lane.
+    // The shared page pool, which the tiers copy pages through.
     [[nodiscard]] PagedKVPool& kv_pool() noexcept { return state_->pool(); }
 
+    // An open lane's allocation in the pool; std::invalid_argument for a closed lane.
     [[nodiscard]] PagedKVAllocation& kv_pages(Lane lane);
 
     // Replaces the lane's sampling from its next sampled token on; std::invalid_argument for
@@ -440,6 +441,11 @@ public:
     void commit_verify(std::span<const std::int32_t> accepted);
 
     [[nodiscard]] bool dspark() const noexcept { return dspark_ != nullptr; }
+
+    // The Engram tier file's content identity (EngramFeeder::content_identity).
+    [[nodiscard]] const std::string& engram_identity() const noexcept {
+        return feeder_->content_identity();
+    }
 
     /**
      * One DSpark chain round (options().dspark): row b (lane lanes[b], distinct and open, whose

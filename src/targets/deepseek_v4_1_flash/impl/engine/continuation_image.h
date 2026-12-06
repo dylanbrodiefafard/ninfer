@@ -23,7 +23,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <string>
 #include <vector>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
@@ -34,26 +33,26 @@ inline constexpr std::size_t kContinuationHeaderBytes     = 256;
 // Bytes of one continuation image of `program`'s lanes.
 [[nodiscard]] std::size_t continuation_image_bytes(const Program& program) noexcept;
 
-// Writes image `image` of open Program lane `lane`, with `calibration`, into `out`
-// (continuation_image_bytes): the header now, the lane image by a copy enqueued on `stream` (see
-// Program::save_lane_image for the caller's ordering and lifetime duties). Returns the image's
-// position. std::invalid_argument for a wrong-sized `out` and as save_lane_image.
-std::int64_t
-save_continuation_image(const Program& program, Lane lane, SlotImage image,
-                        const runtime::speculation::PLessRequestCalibration& calibration,
-                        std::span<std::byte> out, cudaStream_t stream);
+// Writes image `image` of open Program lane `lane` (its live state or its turn checkpoint), with
+// `calibration`, into `out` (continuation_image_bytes): the header now, the lane image by a copy
+// enqueued on `stream` (see Program::save_lane_image for the caller's ordering and lifetime
+// duties). std::invalid_argument for a wrong-sized `out` and as save_lane_image.
+void save_continuation_image(const Program& program, Lane lane, SlotImage image,
+                             const runtime::speculation::PLessRequestCalibration& calibration,
+                             std::span<std::byte> out, cudaStream_t stream);
 
-// Loads `in` (a save_continuation_image image whose copies have landed) into image `image` of open
-// Program lane `lane` (Program::load_lane_image) and returns its calibration. std::invalid_argument
-// for a wrong size, magic, layout version or history length; load_lane_image's checks apply.
-runtime::speculation::PLessRequestCalibration
-load_continuation_image(Program& program, Lane lane, SlotImage image,
-                        std::span<const std::byte> in);
+// Loads `in` (a save_continuation_image image whose copies have landed) as open Program lane
+// `lane`'s live state (Program::load_lane_image) and returns its calibration. std::invalid_argument
+// for a wrong size, magic or layout version, a position other than `expected_position`, and as
+// load_lane_image.
+[[nodiscard]] runtime::speculation::PLessRequestCalibration
+load_continuation_image(Program& program, Lane lane, std::span<const std::byte> in,
+                        std::int64_t expected_position);
 
 // The disk fingerprint's target-state descriptor of `program`'s continuations: the layout version,
-// the lane image size, whether DSpark rings are part of it, and `engram_identity`, the identity of
-// the Engram tier file whose rows the stored state was computed from.
-[[nodiscard]] std::vector<std::uint8_t>
-continuation_state_descriptor(const Program& program, const std::string& engram_identity);
+// the lane image size, whether DSpark rings are part of it, the calibration grid, and the Engram
+// tier's content identity (Program::engram_identity), whose rows the stored state was computed
+// from.
+[[nodiscard]] std::vector<std::uint8_t> continuation_state_descriptor(const Program& program);
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

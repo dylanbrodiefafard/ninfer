@@ -13,11 +13,8 @@
 #include "core/device.h"
 #include "core/host_memory.h"
 #include "core/paged_kv_cache.h"
-#include "core/paged_row_store.h"
-#include "runtime/kv_tiers/kv_disk_cache.h"
-#include "runtime/kv_tiers/kv_ram_cache.h"
+#include "runtime/kv_tiers/host_tiers.h"
 #include "runtime/kv_tiers/prefix_identity.h"
-#include "runtime/kv_tiers/ram_store.h"
 #include "runtime/speculation/batch_policy.h"
 #include "runtime/speculation/chain_round.h"
 #include "runtime/speculation/p_less_calibration.h"
@@ -27,16 +24,12 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
-#include <filesystem>
-#include <fstream>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <openssl/evp.h>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
@@ -156,33 +149,6 @@ SlotImage resume_image(const RequestPlan& plan) noexcept {
                : SlotImage::Live;
 }
 
-// The identity of the Engram tier file whose rows a stored continuation was computed from: the
-// SHA-256 of its header page, which records the source table's digest, the artifact binding and
-// the hot-row ranking (docs/maintainer/deepseek-v4.1-flash-artifact.md Section 7).
-std::string engram_identity(const std::filesystem::path& tier_file) {
-    std::array<char, kRowStorePageBytes> header{};
-    std::ifstream file(tier_file, std::ios::binary);
-    if (!file.read(header.data(), static_cast<std::streamsize>(header.size()))) {
-        throw std::runtime_error("cannot read the Engram tier header for the KV disk "
-                                 "fingerprint: " +
-                                 tier_file.string());
-    }
-    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned bytes = 0;
-    if (EVP_Digest(header.data(), header.size(), digest.data(), &bytes, EVP_sha256(), nullptr) !=
-            1 ||
-        bytes != 32) {
-        throw std::runtime_error("cannot hash the Engram tier header");
-    }
-    constexpr std::string_view hex = "0123456789abcdef";
-    std::string result             = "sha256:";
-    for (unsigned i = 0; i < bytes; ++i) {
-        result += hex[digest.at(i) >> 4U];
-        result += hex[digest.at(i) & 15U];
-    }
-    return result;
-}
-
 // Makes `summary` reuse `reuse_base` prompt tokens of a host tier entry through `path`, when the
 // prompt extends them by Program::minimum_held_append() tokens at least; returns whether it does.
 // The suffix's prefill steps replace the prompt's.
@@ -300,11 +266,9 @@ public:
     Impl& operator=(const Impl&) = delete;
 
     ~Impl() {
-        // The tiers' copies read the lanes' pages and images: they finish before the tiers stop,
-        // and the disk tier, which reads the RAM tier, stops first.
-        if (ram) { device.synchronize_all(); }
-        disk.reset();
-        ram.reset();
+        // The tiers' copies read the lanes' pages and images: they finish before the tiers stop.
+        if (tiers) { device.synchronize_all(); }
+        tiers.reset();
     }
 
     // Opens the RAM tier of options.kv_ram_capacity_bytes and, with a disk capacity, the SSD
@@ -326,34 +290,33 @@ public:
         }
         tier_images = std::make_unique<HostPinnedArena>(slab_bytes);
         auto* base  = static_cast<std::byte*>(tier_images->base());
-        for (std::size_t lane = 0; lane < static_cast<std::size_t>(program.lanes()); ++lane) {
-            TierLane& images  = tier_lanes.at(lane);
-            images.live       = {base + 2 * lane * image_bytes, image_bytes};
-            images.checkpoint = {base + (2 * lane + 1) * image_bytes, image_bytes};
+        tier_lanes  = std::vector<TierLane>(static_cast<std::size_t>(program.lanes()));
+        for (std::size_t lane = 0; lane < tier_lanes.size(); ++lane) {
+            tier_lanes[lane].live       = {base + 2 * lane * image_bytes, image_bytes};
+            tier_lanes[lane].checkpoint = {base + (2 * lane + 1) * image_bytes, image_bytes};
         }
-        ram = std::make_unique<tier::KVRamCache>(options.kv_ram_capacity_bytes);
-        if (options.kv_disk_capacity_bytes == 0) { return; }
-        // Entries are keyed by the artifact's numerical content, the page geometry and the
-        // continuation layout with the Engram tier file it was computed from; DSpark is part of
-        // the layout (continuation_state_descriptor), not a backend the tiers know.
-        const artifact::Reader reader(options.artifact_path);
-        tier::DiskFingerprint fingerprint = tier::make_disk_fingerprint(
-            reader.identity().model_id, reader.identity().weights_id,
-            reader.all_tensors_content_identity(), options.kv_cache, SpeculativeBackend::None,
-            program.kv_pool(), nullptr, nullptr, nullptr);
-        fingerprint.continuation_bytes = image_bytes;
-        fingerprint.target_state =
-            continuation_state_descriptor(program, engram_identity(options.ngram_table_path));
-        tier::DiskOpenConfig config;
-        config.location           = options.kv_disk_location;
-        config.capacity_bytes     = options.kv_disk_capacity_bytes;
-        config.compress           = options.kv_disk_compress;
-        config.max_context        = options.max_context;
-        config.ram                = ram.get();
-        config.fingerprint        = std::move(fingerprint);
-        config.text_pool          = &program.kv_pool();
-        config.logical_page_bytes = paged_kv_logical_page_bytes(program.kv_pool());
-        disk                      = std::make_unique<tier::KVDiskCache>(std::move(config));
+        std::optional<tier::DiskOpenConfig> disk;
+        if (options.kv_disk_capacity_bytes != 0) {
+            // Entries are keyed by the artifact's numerical content, the page geometry and the
+            // continuation layout with the Engram tier it was computed from; DSpark is part of
+            // the layout (continuation_state_descriptor), not a backend the tiers know.
+            const artifact::Reader reader(options.artifact_path);
+            tier::DiskFingerprint fingerprint = tier::make_disk_fingerprint(
+                reader.identity().model_id, reader.identity().weights_id,
+                reader.all_tensors_content_identity(), options.kv_cache, SpeculativeBackend::None,
+                program.kv_pool(), nullptr, nullptr, nullptr);
+            fingerprint.continuation_bytes = image_bytes;
+            fingerprint.target_state       = continuation_state_descriptor(program);
+            disk.emplace();
+            disk->location           = options.kv_disk_location;
+            disk->capacity_bytes     = options.kv_disk_capacity_bytes;
+            disk->compress           = options.kv_disk_compress;
+            disk->max_context        = options.max_context;
+            disk->fingerprint        = std::move(fingerprint);
+            disk->text_pool          = &program.kv_pool();
+            disk->logical_page_bytes = paged_kv_logical_page_bytes(program.kv_pool());
+        }
+        tiers = std::make_unique<tier::HostTiers>(options.kv_ram_capacity_bytes, std::move(disk));
     }
 
     // Opens empty record `entry`'s Program lane for a host restore, Restored, with the plan's
@@ -366,6 +329,8 @@ public:
                 "deepseek-v4.1-flash admitted a restore the Program cannot open");
         }
         entry.phase = Phase::Restored;
+        // The restore overwrites the live image.
+        leave_retention(entry);
         return *entry.lane;
     }
 
@@ -376,7 +341,8 @@ public:
     load_restored_image(LaneRecord& entry) {
         TierLane& images = tier_lanes.at(entry_lane(entry));
         CUDA_CHECK(cudaEventSynchronize(images.fence.get()));
-        return load_continuation_image(program, entry.lane.value(), SlotImage::Live, images.live);
+        return load_continuation_image(program, entry.lane.value(), images.live,
+                                       static_cast<std::int64_t>(entry.tokens.size()));
     }
 
     enum class CaptureOutcome : std::uint8_t { Stored, Deferred, Dropped };
@@ -388,26 +354,19 @@ public:
      * to the entry. A disposable lane and an entry larger than the tier are not stored (the
      * latter is a counted drop, as is a failed allocation). Making room evicts RAM entries
      * outside `keep` (tier::store_in_ram). Without `may_block` nothing waits: a capture whose
-     * images a previous capture still reads, or whose room needs a pending copy or disk spill,
-     * is deferred. The lane is unchanged; the device stream orders its later writes after the
-     * image copies.
+     * images a previous capture of another retention still reads, or whose room needs a pending
+     * copy or disk spill, is deferred. The images of one retention are copied once (the lane is
+     * immutable while retained), on the device stream, which orders the lane's later writes
+     * after them.
      */
     [[nodiscard]] CaptureOutcome capture(LaneRecord& entry, std::uint64_t* id, bool may_block,
                                          std::span<const std::uint64_t> keep) {
         if (id != nullptr) { *id = 0; }
-        if (!ram || entry.phase != Phase::Retained || !entry.lane || !entry.cache_write) {
+        if (!tiers || entry.phase != Phase::Retained || !entry.lane || !entry.cache_write) {
             return CaptureOutcome::Dropped;
         }
         TierLane& images = tier_lanes.at(entry_lane(entry));
         try {
-            if (may_block) {
-                CUDA_CHECK(cudaEventSynchronize(images.fence.get()));
-            } else if (const cudaError_t status = cudaEventQuery(images.fence.get());
-                       status == cudaErrorNotReady) {
-                return CaptureOutcome::Deferred;
-            } else {
-                CUDA_CHECK(status);
-            }
             const Lane lane     = *entry.lane;
             const auto frontier = static_cast<std::uint32_t>(entry.tokens.size());
             const std::optional<std::int64_t> checkpoint = program.checkpoint(lane);
@@ -415,20 +374,28 @@ public:
             if (program.position(lane) != frontier) {
                 throw std::logic_error("deepseek-v4.1-flash retained lane differs from its tokens");
             }
+            if (!images.current) {
+                if (may_block) {
+                    CUDA_CHECK(cudaEventSynchronize(images.fence.get()));
+                } else if (const cudaError_t status = cudaEventQuery(images.fence.get());
+                           status == cudaErrorNotReady) {
+                    return CaptureOutcome::Deferred;
+                } else {
+                    CUDA_CHECK(status);
+                }
+                // On the device stream: the lane's later writes follow the copies without
+                // waiting for unrelated copy-stream work such as a disk restore's windows.
+                save_continuation_image(program, lane, SlotImage::Live, entry.calibration,
+                                        images.live, device.stream);
+                if (with_checkpoint) {
+                    save_continuation_image(program, lane, SlotImage::Checkpoint, entry.calibration,
+                                            images.checkpoint, device.stream);
+                }
+                CUDA_CHECK(cudaEventRecord(images.fence.get(), device.stream));
+                images.current = true;
+            }
             std::vector<TokenId> ledger(entry.tokens);
             ledger.push_back(entry.next_input);
-            device.order_copy_after_compute();
-            static_cast<void>(save_continuation_image(program, lane, SlotImage::Live,
-                                                      entry.calibration, images.live,
-                                                      device.copy_stream));
-            if (with_checkpoint) {
-                static_cast<void>(save_continuation_image(program, lane, SlotImage::Checkpoint,
-                                                          entry.calibration, images.checkpoint,
-                                                          device.copy_stream));
-            }
-            CUDA_CHECK(cudaEventRecord(images.fence.get(), device.copy_stream));
-            CUDA_CHECK(cudaStreamWaitEvent(device.stream, images.fence.get(), 0));
-
             tier::RamCaptureSource source;
             source.execution_frontier        = frontier;
             source.ledger_frontier           = frontier + 1;
@@ -450,18 +417,15 @@ public:
             }
             source.disk_entry_id = entry.disk_entry_id;
             source.stream        = device.copy_stream;
-            const tier::RamStoreResult stored =
-                tier::store_in_ram(*ram, disk.get(), source, may_block, keep);
+            // The tier's page copies run on the copy stream after the lane's last write.
+            device.order_copy_after_compute();
+            const tier::RamStoreResult stored = tiers->store(source, may_block, keep);
             switch (stored.outcome) {
             case tier::RamStoreOutcome::Captured:
                 if (id != nullptr) { *id = stored.entry_id; }
-                if (disk) {
-                    disk->note_ram_resident(stored.entry_id, entry.disk_entry_id);
-                    if (!tiers_shutdown) { disk->request_idle_spill(); }
-                }
                 return CaptureOutcome::Stored;
             case tier::RamStoreOutcome::Oversize:
-                ram->record_drop();
+                tiers->ram().record_drop();
                 return CaptureOutcome::Dropped;
             case tier::RamStoreOutcome::Deferred:
                 return CaptureOutcome::Deferred;
@@ -470,7 +434,7 @@ public:
             }
             throw std::logic_error("deepseek-v4.1-flash RAM store outcome is invalid");
         } catch (const std::bad_alloc&) {
-            ram->record_drop();
+            tiers->ram().record_drop();
             return CaptureOutcome::Dropped;
         }
     }
@@ -516,6 +480,7 @@ public:
         entry.prompt.clear();
         entry.generated.clear();
         entry.tokens.clear();
+        leave_retention(entry);
         entry.next_input    = 0;
         entry.disk_entry_id = 0;
         entry.use_tick      = 0;
@@ -578,7 +543,7 @@ public:
             }
             if (victim == nullptr) { return; }
             if (capture(*victim, nullptr, true, {}) == CaptureOutcome::Stored) {
-                ram->wait_pending_copies();
+                tiers->wait_ram_copies();
             }
             close(*victim);
         }
@@ -813,7 +778,15 @@ public:
         std::span<std::byte> live;
         std::span<std::byte> checkpoint;
         CudaEvent fence{cudaEventDisableTiming};
+        // The images hold the lane's current retention (cleared when it leaves retention or a
+        // restore overwrites the live image).
+        bool current = false;
     };
+
+    // Ends the record's retention for the images: a later capture copies them again.
+    void leave_retention(LaneRecord& entry) noexcept {
+        if (tiers) { tier_lanes[static_cast<std::size_t>(entry_lane(entry))].current = false; }
+    }
 
     DeviceContext& device;
     const std::uint32_t capacity;
@@ -826,13 +799,8 @@ public:
     // The host KV tiers (kv_tiers_impl.h), with --kv-ram-capacity only. The images outlive the
     // tiers, whose copies read and write them; the disk tier reads the RAM tier.
     std::unique_ptr<HostPinnedArena> tier_images;
-    std::array<TierLane, kMaxLanes> tier_lanes{};
-    std::unique_ptr<tier::KVRamCache> ram;
-    std::unique_ptr<tier::KVDiskCache> disk;
-    // The pending disk restore's ticket (0: none), released once compute waits for its copies.
-    std::uint64_t pending_disk_ticket = 0;
-    bool tiers_shutdown               = false;
-    CudaEvent copy_cancel{cudaEventDisableTiming};
+    std::vector<TierLane> tier_lanes;
+    std::unique_ptr<tier::HostTiers> tiers;
     // The pending round is a DSpark round of verify width spec_width.
     bool pending_speculative = false;
     // The batch-table row (batch size - 1) of the pending DSpark round.
@@ -1108,6 +1076,7 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
             !consumes_retained_lane(lane, owned) || !holds_prefix()) {
             throw std::logic_error("deepseek-v4.1-flash retained plan lost its source");
         }
+        impl_->leave_retention(entry);
         if (!impl_->program.reopen_lane(*entry.lane, resume_image(owned), base.reserve_tokens_,
                                         entry.sampling)) {
             throw std::logic_error("deepseek-v4.1-flash admitted a continuation without pages");

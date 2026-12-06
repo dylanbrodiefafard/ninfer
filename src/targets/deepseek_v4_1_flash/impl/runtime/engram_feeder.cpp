@@ -31,6 +31,7 @@ std::int64_t header_integer(const nlohmann::json& value, const char* name) {
 struct TierHeader {
     PagedRowLayout layout;
     RankedRows hot;
+    std::string content_identity;
 };
 
 TierHeader parse_header(const PagedRowFile& file, const std::string& binding) {
@@ -64,6 +65,14 @@ TierHeader parse_header(const PagedRowFile& file, const std::string& binding) {
                                  .entries             = header_integer(hot.at("rows"), "hot.rows"),
                                  .entries_per_page    = kHotRowsPerPage,
                                  .record_offset_bytes = kHotRecordOffset},
+            // The members that determine every row's value; the hot-row ranking only places
+            // rows in RAM.
+            .content_identity = nlohmann::json{{"format", json.at("format")},
+                                               {"version", json.at("version")},
+                                               {"row_codec", json.at("row_codec")},
+                                               {"artifact_binding", json.at("artifact_binding")},
+                                               {"source", json.at("source")}}
+                                    .dump(),
         };
         if (header_integer(json.at("pages"), "pages") != header.layout.body_pages()) {
             throw std::runtime_error("page count differs from the row count");
@@ -97,7 +106,8 @@ EngramFeeder::EngramFeeder(const std::filesystem::path& tier, const std::string&
     } catch (const std::runtime_error& error) {
         throw std::runtime_error("Engram tier " + file.name() + ": " + error.what());
     }
-    store_ = std::make_unique<PagedRowStore>(
+    content_identity_ = std::move(header.content_identity);
+    store_            = std::make_unique<PagedRowStore>(
         std::move(file), PagedRowStore::Options{.layout = header.layout, .io_threads = kIoThreads});
     if (ram_capacity_bytes > 0 && header.hot.entries > 0) {
         resident_rows_ = std::min(store_->resident_slots(ram_capacity_bytes), header.hot.entries);

@@ -103,15 +103,9 @@ public:
     void load_slot(SlotImage image, std::int32_t lane, const void* host, cudaStream_t stream);
 
     // The pool and a lane's allocation in it (the host KV tiers copy pages through them).
-    [[nodiscard]] const PagedKVPool& pool() const noexcept { return *pool_; }
-
     [[nodiscard]] PagedKVPool& pool() noexcept { return *pool_; }
 
     [[nodiscard]] PagedKVAllocation& pages(std::int32_t lane) { return allocation(lane); }
-
-    [[nodiscard]] const PagedKVAllocation& pages(std::int32_t lane) const {
-        return allocation(lane);
-    }
 
     [[nodiscard]] const ops::SwaRing& ring(std::int32_t layer) const {
         return rings_.at(static_cast<std::size_t>(layer));
