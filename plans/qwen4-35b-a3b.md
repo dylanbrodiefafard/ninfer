@@ -1940,6 +1940,31 @@ p-less, 4,096-token prose prompts, 512 outputs; identical generated tokens per p
   projection, and every small kernel of the round (MoE segments included) runs slightly slower in
   the branched graph. Speculative rounds have the T >= 4 shape, so the branch loses where the
   product runs.
+- **MoE stream route for five to eight tokens (2026-12-06).** A third decode-route class beside the
+  burst kernels (`out/qwen4/designs/moe_verify_design.md`): each warp streams whole tiles through a
+  rolling register window of 2-3 chunks, one CTA per (expert group, span of 4 or 8 tiles), group
+  derivation in registers, last-arriver span merge, and the shared expert's FP8 rows (1.8x an
+  NVFP4 tile) split across twice the warps. It passed the oracle suite and compute-sanitizer, and
+  the Op bench (`moe_experts_bench --suite decode --geometry qwen4 [--lanes L]`, cold L2) put it
+  10-15% ahead of the queued route (1x8: 59.4 against 69.6 us; 8x1: 81.9 against 94.2 us). Engine
+  rounds disagree. The Op's real cost, measured as (round time - round time of a build whose
+  `moe_experts` returns at once for T = 5..8) / 40 layers, two interleaved repeats each: C8
+  decode queued 60.0, stream 63.6 us per layer (rounds 6.17 against 6.31 ms); C1 fixed K7
+  queued 51.9, stream 52.8 us (6.44 against 6.48 ms); C2 K3 and C6 decode +2.2% per round for
+  the stream route; the T = 4 control identical. Rejected. Evidence gathered on the way:
+  - The bench overstates the queued route by about 1.5x (94 against 60 us at 8x1) and does not
+    rank decode routes reliably; nsys node tracing does not either (per traced kernel it adds
+    roughly 3 us, which favours the route with fewer kernels). Engine round-time subtraction is
+    the measurement for MoE decode work.
+  - A no-compute read of the same chunk pattern streams at 1.52-1.58 TB/s and the same pattern
+    with full NVFP4 decode and BF16 MMAs at about 1.44 TB/s (microbenchmark, all 68 MB of a 1x8
+    call in one kernel, 45 us), so the A16 decode (about 600 instructions per 2,304-byte chunk,
+    mostly LOP3/PRMT/HMUL2) does not bound the band by itself. What bounded the stream kernels
+    was per-warp latency at about 7 resident warps per SM, the shared expert's longer FP8 rows
+    (6.5 us of gate|up), the last-arriver merge (2 us) and a 128-register cap that spilled the
+    down kernel.
+  - Prefetching each group's down span into L2 from finished gate|up CTAs (a bulk L2 prefetch in
+    the DRAM-idle gate|up tail) made every shape 4-12% slower.
 
 ### 9.11 Prefill at working contexts (2026-12-05)
 
