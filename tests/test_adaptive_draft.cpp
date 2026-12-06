@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <utility>
@@ -47,13 +48,25 @@ void plant_r(rt::AdaptiveDraftState& state, std::uint32_t live_k, std::initializ
     }
 }
 
-void plant_t(rt::AdaptiveRoundTimeState& st, std::uint32_t k, float seconds,
-             std::uint32_t L = 512) {
-    rt::adaptive_observe_round_time(st, k, seconds, L);
+// Plants a Measured cell: two equal rounds of arm k at `rows` rows.
+void plant_t(rt::AdaptiveRoundTimeModel& model, std::uint32_t k, float seconds,
+             std::uint32_t L = 512, std::uint32_t rows = 1) {
+    rt::adaptive_observe_round_time(model, rows, k, seconds, L);
+    rt::adaptive_observe_round_time(model, rows, k, seconds, L);
+}
+
+float t_hat(const rt::AdaptiveRoundTimeModel& model, std::uint32_t k, std::uint32_t L = 512,
+            std::uint32_t rows = 1) {
+    return rt::adaptive_round_time(model, rows, k, L).seconds;
+}
+
+rt::AdaptiveTimeSource source_of(const rt::AdaptiveRoundTimeModel& model, std::uint32_t k,
+                                 std::uint32_t rows = 1) {
+    return rt::adaptive_round_time(model, rows, k, 512).source;
 }
 
 rt::AdaptiveDraftConfig cfg_of(std::span<const std::uint32_t> ks,
-                               const rt::AdaptiveRoundTimeState& t, std::uint32_t L = 512,
+                               const rt::AdaptiveRoundTimeModel& t, std::uint32_t L = 512,
                                float sw = 0.0f) {
     rt::AdaptiveDraftConfig cfg;
     cfg.captured_ks    = ks;
@@ -109,20 +122,19 @@ void test_pcur_zero_skips_update() {
     rt::seed_adaptive_draft_state(state, 4, rt::AdaptiveDraftLaw::Greedy);
     const auto before        = state;
     const std::uint32_t ks[] = {3, 4, 5};
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     auto cfg = cfg_of(ks, t);
     expect(rt::adaptive_draft_next(cfg, state, 0, 0, 5, 4, false) == 4, "pcur==0 keeps live_k");
     expect(state.observed == before.observed && state.r_seen == 0, "pcur==0 skips hop update");
 }
 
 void test_t_ols_shared_slope() {
-    rt::AdaptiveRoundTimeState st;
+    rt::AdaptiveRoundTimeModel st;
     plant_t(st, 4, 0.020f, 0);
-    plant_t(st, 4, 0.030f, 1000);
-    expect_near(rt::adaptive_t_hat(st, 4, 500), 0.025f, 1e-5f,
-                "T(4,L) interpolates two observations");
+    rt::adaptive_observe_round_time(st, 1, 4, 0.030f, 1000);
+    expect_near(t_hat(st, 4, 500), 0.025f, 1e-5f, "T(4,L) interpolates two observation lengths");
     plant_t(st, 5, 0.040f, 0);
-    const float t5 = rt::adaptive_t_hat(st, 5, 1000);
+    const float t5 = t_hat(st, 5, 1000);
     expect(t5 > 0.040f, "unobserved L for k=5 uses the shared slope from k=4");
     expect_near(t5 - 0.040f, 0.010f, 2e-3f, "shared c ≈ 0.010 / 1000 tokens");
 }
@@ -130,16 +142,16 @@ void test_t_ols_shared_slope() {
 void test_cold_start_runs_smallest_k() {
     rt::AdaptiveDraftState state;
     rt::seed_adaptive_draft_state(state, rt::kAdaptiveNoArm, rt::AdaptiveDraftLaw::Greedy);
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     const std::uint32_t ks[] = {3, 4, 5};
     auto cfg                 = cfg_of(ks, t);
-    expect(pick(cfg, state) == 3, "no T and no hops → captured.front()");
+    expect(pick(cfg, state) == 3, "a cold engine runs the smallest drafting chain arm first");
 }
 
 void test_measured_expensive_k5_is_dominated() {
     rt::AdaptiveDraftState state;
     plant_r(state, 4, {0.778f, 0.717f, 0.695f, 0.727f});
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 3, 0.05586f);
     plant_t(t, 4, 0.04931f);
     plant_t(t, 5, 0.07270f);
@@ -148,63 +160,85 @@ void test_measured_expensive_k5_is_dominated() {
     expect(pick(cfg, state, 5, 4) == 4, "AIME C=4 T(5) cannot be paid by q4 <= q3");
 }
 
-void test_unmeasured_k5_is_probed_at_most_once_then_dropped() {
+// k=5 has no cell: the line through k=3 and k=4 predicts it, and the model's error band leaves it
+// competitive, so it runs once; its measurement then replaces the prediction.
+void test_modelled_competitive_arm_is_tried_then_dropped() {
     rt::AdaptiveDraftState state;
     plant_r(state, 4, {0.778f, 0.717f, 0.695f, 0.727f});
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 3, 0.05586f);
     plant_t(t, 4, 0.04931f);
     const std::uint32_t ks[] = {3, 4, 5};
     auto cfg                 = cfg_of(ks, t);
-    expect(pick(cfg, state, 5, 4) == 5, "optimistic equal-T extra hop allows one k=5 probe");
+    expect(source_of(t, 5) == rt::AdaptiveTimeSource::Modelled, "k=5 is predicted, not unknown");
+    expect(pick(cfg, state, 5, 4) == 5, "a modelled arm the band cannot exclude runs once");
     plant_t(t, 5, 0.07270f);
     expect(pick(cfg, state, 5, 5) == 4, "after T(5) is measured the arm is dominated");
 }
 
-void test_unmeasured_arm_is_probed_despite_slower_short_arms() {
-    // Round time is not monotone in k (A16-era C=6: k=1/2 rounds cost more than k=3..5; A8 C=4:
-    // k=4 is cheapest). Measured arms must not hide unmeasured, faster ones.
-    rt::AdaptiveDraftState state;
-    plant_r(state, 2, {0.61f, 0.40f});
-    rt::AdaptiveRoundTimeState t;
-    plant_t(t, 1, 0.036f);
-    plant_t(t, 2, 0.041f);
-    const std::uint32_t ks[] = {1, 2, 3, 4, 5};
-    auto cfg                 = cfg_of(ks, t);
-    expect(pick(cfg, state, 5, 1) == 3, "first unmeasured arm is probed");
-    plant_t(t, 3, 0.022f);
-    expect(pick(cfg, state, 5, 3) == 4, "each unmeasured arm is measured once");
-    plant_t(t, 4, 0.024f);
-    plant_t(t, 5, 0.027f);
-    plant_r(state, 5, {0.61f, 0.40f, 0.40f, 0.40f, 0.40f});
-    expect(pick(cfg, state, 5, 5) == 3, "then argmax E[Y]/T over measured arms");
-}
-
-void test_dominated_arm_is_measured_once_then_dropped() {
+// A modelled arm whose optimistic rate is below the best arm's is never run for timing: k=5 adds
+// no expected token over k=3 here and the line predicts it slower.
+void test_modelled_dominated_arm_is_not_run() {
     rt::AdaptiveDraftState state;
     plant_r(state, 4, {0.80f, 0.70f, 0.60f, 0.0f});
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 3, 0.020f);
     plant_t(t, 4, 0.024f);
     const std::uint32_t ks[] = {3, 4, 5};
     auto cfg                 = cfg_of(ks, t);
-    expect(pick(cfg, state, 5, 4) == 5, "an unmeasured arm has no T bound: probe k=5 once");
-    plant_t(t, 5, 0.028f);
-    expect(pick(cfg, state, 5, 5) == 3, "dead last hop and rising T: lock 3 after measuring");
+    expect(pick(cfg, state, 5, 4) == 3, "a dominated modelled arm is not run");
 }
 
-void test_unmeasured_k4_probed_at_most_once() {
+// With one chain cell and no other batch size, nothing models the other chain arms: the largest
+// runs next, bracketing the line, and the arm between is then modelled.
+void test_bootstrap_brackets_the_chain_arms() {
     rt::AdaptiveDraftState state;
     plant_r(state, 3, {0.90f, 0.90f, 0.90f});
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 3, 0.020f);
     const std::uint32_t ks[] = {3, 4, 5};
     auto cfg                 = cfg_of(ks, t);
-    expect(pick(cfg, state, 5, 3) == 4, "T(3) known, equal-T extra hop probes k=4 once");
-    plant_t(t, 4, 0.040f);
-    expect(pick(cfg, state, 5, 4) == 5, "k=5 is still measured once");
+    expect(source_of(t, 4) == rt::AdaptiveTimeSource::Unknown, "one cell models nothing");
+    expect(pick(cfg, state, 5, 3) == 5, "the largest chain arm runs after the smallest");
     plant_t(t, 5, 0.060f);
-    expect(pick(cfg, state, 5, 5) == 3, "after expensive T(4)/T(5) both arms are dominated");
+    expect(source_of(t, 4) == rt::AdaptiveTimeSource::Modelled, "the bracket models k=4");
+    expect(pick(cfg, state, 5, 5) == 3, "after expensive T(5) the shortest arm wins");
+}
+
+// Round time that is not smooth in k (A16-era C=6: k=1/2 rounds cost more than k=3..5; A8 C=4:
+// k=4 is cheapest). In a closed loop the error band widens, every competitive arm is measured
+// within a bounded number of rounds, and the choice settles on the true argmax.
+void test_non_smooth_round_time_settles_on_true_argmax() {
+    const std::uint32_t ks[] = {1, 2, 3, 4, 5};
+    const float truth[]      = {0.0f, 0.036f, 0.041f, 0.022f, 0.020f, 0.027f};
+    rt::AdaptiveDraftState state;
+    plant_r(state, 5, {0.61f, 0.40f, 0.40f, 0.40f, 0.40f});
+    const rt::AdaptiveDraftState* rows[] = {&state};
+    const std::uint32_t caps[]           = {5};
+    std::uint32_t best                   = 0;
+    float best_rate                      = -1.0f;
+    for (const std::uint32_t k : ks) {
+        const float rate = rt::detail::row_sum_e(rows, caps, k, nullptr) / truth[k];
+        if (rate > best_rate) {
+            best_rate = rate;
+            best      = k;
+        }
+    }
+    rt::AdaptiveRoundTimeModel t;
+    rt::AdaptiveBatchKState batch;
+    std::uint32_t arm = 0;
+    for (int round = 0; round < 64; ++round) {
+        arm = rt::adaptive_batch_next(batch, rows, caps, ks, &t, 512, nullptr, 0.0f);
+        rt::adaptive_observe_round_time(t, 1, arm, truth[arm], 512);
+    }
+    expect(arm == best && !batch.measuring, "a non-smooth table settles on the measured argmax");
+    for (const std::uint32_t k : ks) {
+        const float rate = rt::detail::row_sum_e(rows, caps, k, nullptr) / truth[k];
+        if (rate >= 0.9f * best_rate) {
+            expect(source_of(t, k) == rt::AdaptiveTimeSource::Measured,
+                   "every arm within 10% of the best is measured");
+        }
+    }
 }
 
 // MTP keeps the truncated sum: unseen hops add nothing, so a request without hops takes the
@@ -216,7 +250,7 @@ void test_mtp_unseen_hop_stops_expected_tokens() {
                 1e-5f, "MTP: unseen r3,r4 do not add tokens");
     rt::AdaptiveDraftState state;
     rt::seed_adaptive_draft_state(state, rt::kAdaptiveNoArm, rt::AdaptiveDraftLaw::Greedy);
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 3, 0.056f);
     plant_t(t, 4, 0.049f);
     plant_t(t, 5, 0.055f);
@@ -228,7 +262,7 @@ void test_mtp_unseen_hop_stops_expected_tokens() {
 void test_ties_keep_smaller_k() {
     rt::AdaptiveDraftState state;
     plant_r(state, 5, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 3, 0.020f);
     plant_t(t, 4, 0.020f);
     plant_t(t, 5, 0.020f);
@@ -240,7 +274,7 @@ void test_ties_keep_smaller_k() {
 void test_switch_cost_holds_live_k() {
     rt::AdaptiveDraftState state;
     plant_r(state, 4, {0.50f, 0.50f, 0.50f, 0.50f});
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 3, 0.0190f);
     plant_t(t, 4, 0.0197f);
     plant_t(t, 5, 0.0400f);
@@ -254,7 +288,7 @@ void test_switch_cost_holds_live_k() {
 void test_stationary_late_hop_does_not_force_k5() {
     rt::AdaptiveDraftState state;
     rt::seed_adaptive_draft_state(state, 4, rt::AdaptiveDraftLaw::Greedy);
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 3, 0.022f);
     plant_t(t, 4, 0.020f);
     plant_t(t, 5, 0.040f);
@@ -268,10 +302,10 @@ void test_stationary_late_hop_does_not_force_k5() {
 
 void test_batch_sum_e_over_t() {
     const std::uint32_t captured[] = {3, 4, 5};
-    rt::AdaptiveRoundTimeState t;
-    plant_t(t, 3, 0.83f);
-    plant_t(t, 4, 0.93f);
-    plant_t(t, 5, 1.20f);
+    rt::AdaptiveRoundTimeModel t;
+    plant_t(t, 3, 0.83f, 512, 2);
+    plant_t(t, 4, 0.93f, 512, 2);
+    plant_t(t, 5, 1.20f, 512, 2);
     rt::AdaptiveDraftState hot;
     rt::AdaptiveDraftState cold;
     plant_r(hot, 4, {0.90f, 0.94f, 0.88f, 0.88f});
@@ -284,7 +318,7 @@ void test_batch_sum_e_over_t() {
     std::uint32_t want         = 3;
     for (std::uint32_t k : {3U, 4U, 5U}) {
         const float e  = rt::detail::expected_tokens(hot, k) + rt::detail::expected_tokens(cold, k);
-        const float tk = rt::adaptive_t_hat(t, k, 512);
+        const float tk = t_hat(t, k, 512, 2);
         const float sc = e / tk;
         if (sc > best_s) {
             best_s = sc;
@@ -296,10 +330,10 @@ void test_batch_sum_e_over_t() {
 
 void test_batch_row_budget_clips_expected_tokens() {
     const std::uint32_t captured[] = {3, 4, 5};
-    rt::AdaptiveRoundTimeState t;
-    plant_t(t, 3, 0.95f);
-    plant_t(t, 4, 0.93f);
-    plant_t(t, 5, 1.00f);
+    rt::AdaptiveRoundTimeModel t;
+    plant_t(t, 3, 0.95f, 512, 2);
+    plant_t(t, 4, 0.93f, 512, 2);
+    plant_t(t, 5, 1.00f, 512, 2);
     rt::AdaptiveDraftState hot;
     plant_r(hot, 5, {0.90f, 0.94f, 0.88f, 0.88f, 0.76f});
     const rt::AdaptiveDraftState* mid[] = {&hot, &hot};
@@ -311,7 +345,7 @@ void test_batch_row_budget_clips_expected_tokens() {
     for (std::uint32_t k : {3U, 4U, 5U}) {
         const float e  = rt::detail::expected_tokens(hot, std::min(k, 5U)) +
                          rt::detail::expected_tokens(hot, std::min(k, 3U));
-        const float sc = e / rt::adaptive_t_hat(t, k, 512);
+        const float sc = e / t_hat(t, k, 512, 2);
         if (sc > best_s) {
             best_s = sc;
             want   = k;
@@ -322,10 +356,10 @@ void test_batch_row_budget_clips_expected_tokens() {
 
 void test_batch_next_writes_executed_k() {
     const std::uint32_t captured[] = {3, 4, 5};
-    rt::AdaptiveRoundTimeState t;
-    plant_t(t, 3, 0.056f);
-    plant_t(t, 4, 0.049f);
-    plant_t(t, 5, 0.073f);
+    rt::AdaptiveRoundTimeModel t;
+    plant_t(t, 3, 0.056f, 512, 2);
+    plant_t(t, 4, 0.049f, 512, 2);
+    plant_t(t, 5, 0.073f, 512, 2);
     rt::AdaptiveDraftState a;
     rt::AdaptiveDraftState b;
     plant_r(a, 3, {0.778f, 0.717f, 0.695f, 0.727f});
@@ -344,7 +378,7 @@ void test_batch_next_writes_executed_k() {
 void test_budget_clamp() {
     rt::AdaptiveDraftState state;
     plant_r(state, 5, {0.9f, 0.8f, 0.7f, 0.6f, 0.5f});
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 3, 0.02f);
     plant_t(t, 4, 0.02f);
     plant_t(t, 5, 0.02f);
@@ -355,11 +389,11 @@ void test_budget_clamp() {
 }
 
 void test_t_survives_request_seed() {
-    rt::AdaptiveRoundTimeState st;
+    rt::AdaptiveRoundTimeModel st;
     plant_t(st, 4, 0.015f);
     rt::AdaptiveDraftState state;
     rt::seed_adaptive_draft_state(state, rt::kAdaptiveNoArm, rt::AdaptiveDraftLaw::Greedy);
-    expect(rt::adaptive_t_measured(st, 4) && state.r_seen == 0,
+    expect(source_of(st, 4) == rt::AdaptiveTimeSource::Measured && state.r_seen == 0,
            "T is server-global; hop posterior is per-request");
 }
 
@@ -410,8 +444,9 @@ void test_hop_exploration_rows_alone_update_the_table() {
            "a full exploration row counts trials up to the failing hop");
     expect(state.rounds_at_k == 1, "exploration rounds do not count toward the incumbent k");
     // Exact hierarchy after that single row.
-    const float p0       = (0.0f + 4.0f * 0.35f) / (1.0f + 4.0f);
-    const float p2       = (1.0f + 4.0f * 0.35f) / (1.0f + 4.0f);
+    const float w        = rt::kAdaptivePooledHazardTrials;
+    const float p0       = (0.0f + w * 0.35f) / (1.0f + w);
+    const float p2       = (1.0f + w * 0.35f) / (1.0f + w);
     const float pr[]     = {p0, p0, p2, 0.35f, 0.35f};
     const float expected = pr[0] + pr[1] + pr[2];
     const float a        = rt::kAdaptiveBlockRatioPrior;
@@ -448,7 +483,7 @@ void test_hop_block_ratio_shares_strength_across_hops() {
 
 void test_hop_picker_prefers_better_shorter_block() {
     const std::uint32_t captured[] = {4, 5};
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 4, 0.010f);
     plant_t(t, 5, 0.010f);
     rt::AdaptiveHopRates rates;
@@ -506,7 +541,7 @@ void test_hop_decay_relaxes_unreached_hops() {
     for (int round = 0; round < 200; ++round) {
         rt::adaptive_record_round(state, 0, 3, 3, &rates, false);
     }
-    expect(state.hazard_failures[5] < 0.01f && state.hazard_expected[5] < 0.01f,
+    expect(state.hazard_failures[5] < 0.01f && state.hazard_exposure[5] < 0.01f,
            "a hop the picker stops reaching decays back to its prior");
 }
 
@@ -529,7 +564,7 @@ void test_hop_easy_content_does_not_saturate_unseen_hops() {
 }
 
 void test_hop_model_warm_server_new_request_is_not_locked_short() {
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 3, 0.0150f);
     plant_t(t, 4, 0.0155f);
     plant_t(t, 5, 0.0160f);
@@ -555,14 +590,14 @@ void test_hop_model_warm_server_new_request_is_not_locked_short() {
 // One greedy row with an unconstrained budget at length 512, the planted T length. Returns 0 for an
 // ordinary round; the arm sets of these cases have no K0 arm.
 std::uint32_t explore_one_row(rt::AdaptiveHopRates& rates, std::span<const std::uint32_t> ks,
-                              const rt::AdaptiveRoundTimeState& t, std::uint32_t cap_k) {
+                              const rt::AdaptiveRoundTimeModel& t, std::uint32_t cap_k) {
     const rt::AdaptiveDraftLaw laws[] = {rt::AdaptiveDraftLaw::Greedy};
     const std::uint32_t caps[]        = {cap_k};
     return rt::adaptive_explore_k(rates, ks, t, cap_k, laws, caps, 512).value_or(0);
 }
 
 void test_exploration_trigger_is_uniform_and_capped() {
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     for (std::uint32_t k = 3; k <= 7; ++k) { plant_t(t, k, 0.015f); }
     const std::uint32_t ks[] = {3, 4, 5, 6, 7};
     rt::AdaptiveHopRates rates;
@@ -585,19 +620,19 @@ void test_exploration_trigger_is_uniform_and_capped() {
         same = same && explore_one_row(replay, ks, t, 7) == explore_one_row(again, ks, t, 7);
     }
     expect(same, "the trigger is a deterministic function of the decision counter");
-    rt::AdaptiveRoundTimeState partial;
+    rt::AdaptiveRoundTimeModel partial;
     plant_t(partial, 3, 0.015f);
     rt::AdaptiveHopRates probe;
-    std::uint32_t during_probe = 0;
-    for (int i = 0; i < 4000; ++i) { during_probe += explore_one_row(probe, ks, partial, 7); }
-    expect(during_probe == 0, "no exploration while a k within the cap is unmeasured");
+    std::array<std::uint32_t, 8> unknown{};
+    for (int i = 0; i < 64000; ++i) { ++unknown[explore_one_row(probe, ks, partial, 7)]; }
+    expect(unknown[7] > 300, "an arm without a time estimate still explores, unthinned");
 }
 
 void test_exploration_thins_dominated_arms() {
     // k=7 costs three k=3 rounds. Under the neutral hazard prior its expected tokens rise only
     // about 18%, so its rate is about 40% of k=3's: it still explores, to keep its T and hazards
     // refreshed, but at an eighth of a competitive arm's share.
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     for (std::uint32_t k = 3; k <= 5; ++k) { plant_t(t, k, 0.015f); }
     plant_t(t, 7, 0.045f);
     const std::uint32_t ks[] = {3, 4, 5, 7};
@@ -618,8 +653,43 @@ void test_content_sums_decay_before_adding() {
     rt::adaptive_record_round(state, 0, 3, 3, &rates, false);
     expect_near(state.hazard_failures[0], 1.0f + rt::kAdaptiveDiscount, 1e-6f,
                 "two failures: d * 1 + 1 (decay, then add)");
-    expect_near(state.hazard_expected[0], 0.35f * (1.0f + rt::kAdaptiveDiscount), 1e-6f,
-                "expected failures accumulate the hazard in force before each round");
+    expect_near(state.hazard_exposure[0], 1.0f + rt::kAdaptiveDiscount, 1e-6f,
+                "exposure accumulates the hazard ratio in force before each round (1 on a "
+                "fresh table)");
+}
+
+// A move of the engine-global table rescales a request's prediction only through its prior and
+// the arm's hazard ratio, never its accumulated evidence: one exploration round of twelve rows
+// with ten first-hop rejections moves the pooled hazard, and a request with fifteen rounds of
+// history still predicts nearly the same E[Y] of a one-token arm, so a batch of such requests
+// does not fall to K0. The table move is the one the first exploration round of a Qwen4 Program
+// made in the logged K0 locks.
+void test_table_move_keeps_request_evidence() {
+    rt::AdaptiveHopRates rates;
+    rt::AdaptiveDraftState state;
+    rt::seed_adaptive_draft_state(state, 3, rt::AdaptiveDraftLaw::PLess);
+    for (int round = 0; round < 15; ++round) {
+        rt::adaptive_record_round(state, round % 3 == 0 ? 0U : 3U, 3, 3, &rates, false);
+    }
+    const float before = rt::detail::hop_expected_tokens(state, rates, 1, 1);
+    explore_rows(rates, rt::AdaptiveDraftLaw::PLess, 3, 0, 10);
+    explore_rows(rates, rt::AdaptiveDraftLaw::PLess, 3, 3, 2);
+    expect(rt::adaptive_pooled_hazard(rates, rt::AdaptiveDraftLaw::PLess, 0) > 0.5f,
+           "the exploration round moved the pooled first-hop hazard");
+    const float after = rt::detail::hop_expected_tokens(state, rates, 1, 1);
+    expect(std::fabs(after - before) <= 0.02f * before,
+           "a table move leaves the request's prediction within 2%");
+
+    rt::AdaptiveRoundTimeModel t;
+    const std::uint32_t arms[] = {0, 1, 2, 3};
+    for (const std::uint32_t arm : arms) { plant_t(t, arm, 0.0060f + 0.0004f * arm); }
+    std::array<const rt::AdaptiveDraftState*, 12> rows{};
+    rows.fill(&state);
+    std::array<std::uint32_t, 12> caps{};
+    caps.fill(3);
+    rt::AdaptiveBatchKState batch;
+    expect(rt::adaptive_batch_next(batch, rows, caps, arms, &t, 4096, &rates, 0.0f) != 0,
+           "the batch does not fall to K0 after the table move");
 }
 
 // Records one ordinary (non-exploration) round of an arm for a fresh request.
@@ -667,7 +737,7 @@ void test_picker_learns_tree_against_round_time() {
     rt::AdaptiveDraftState state;
     rt::seed_adaptive_draft_state(state, 7, rt::AdaptiveDraftLaw::Greedy);
 
-    rt::AdaptiveRoundTimeState cheap;
+    rt::AdaptiveRoundTimeModel cheap;
     plant_t(cheap, 5, 0.0150f);
     plant_t(cheap, 7, 0.0155f);
     plant_t(cheap, tree, 0.0165f);
@@ -675,7 +745,7 @@ void test_picker_learns_tree_against_round_time() {
     cfg.hop_rates = &rates;
     expect(pick(cfg, state, 7, 7) == tree, "a cheap tree round with a lower hazard wins");
 
-    rt::AdaptiveRoundTimeState expensive;
+    rt::AdaptiveRoundTimeModel expensive;
     plant_t(expensive, 5, 0.0150f);
     plant_t(expensive, 7, 0.0155f);
     plant_t(expensive, tree, 0.0400f);
@@ -699,18 +769,17 @@ void test_arm_budget_clamp_and_snap() {
 }
 
 void test_round_time_forgets_old_level() {
-    rt::AdaptiveRoundTimeState st;
+    rt::AdaptiveRoundTimeModel st;
     for (int r = 0; r < 4000; ++r) { plant_t(st, 4, 0.020f); }
     for (int r = 0; r < 4000; ++r) { plant_t(st, 4, 0.030f); }
-    expect_near(rt::adaptive_t_hat(st, 4, 512), 0.030f, 3e-4f,
-                "round time tracks a sustained level shift");
+    expect_near(t_hat(st, 4, 512), 0.030f, 3e-4f, "round time tracks a sustained level shift");
 }
 
-// Arm 0 drafts nothing: its E[Y] is the root of every row, it is measured first on a cold batch
-// size like any other arm, and it wins once every drafting arm's hops are poor and cost time.
+// Arm 0 drafts nothing: its E[Y] is the root of every row, a cold batch size runs the smallest
+// drafting chain arm first, and arm 0 wins once every drafting arm's hops are poor and cost time.
 void test_k0_is_a_selectable_arm() {
     const std::uint32_t arms[] = {0, 1, 2, 3};
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     rt::AdaptiveHopRates rates;
     rt::AdaptiveDraftState poor;
     rt::seed_adaptive_draft_state(poor, rt::kAdaptiveNoArm, rt::AdaptiveDraftLaw::Greedy);
@@ -718,15 +787,16 @@ void test_k0_is_a_selectable_arm() {
     const std::uint32_t caps[]           = {3, 3};
     rt::AdaptiveBatchKState batch;
     expect(batch.live_k == rt::kAdaptiveNoArm, "a batch size starts with no live arm");
-    expect(rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, 0.0f) == 0,
-           "a cold batch size measures K0 first");
-    for (const std::uint32_t arm : arms) { plant_t(t, arm, 0.010f + 0.004f * arm); }
+    expect(rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, 0.0f) == 1 &&
+               batch.measuring,
+           "a cold engine runs the smallest drafting chain arm first");
+    for (const std::uint32_t arm : arms) { plant_t(t, arm, 0.010f + 0.004f * arm, 512, 2); }
     expect_near(rt::detail::row_sum_e(rows, caps, 0, &rates), 2.0f, 1e-6f,
                 "K0 yields one root token per row");
     // Content factors far above one on every hop: drafted tokens are almost always rejected.
     for (std::uint32_t i = 0; i < rt::kAdaptiveMaxHops; ++i) {
         poor.hazard_failures[i] = 1000.0f;
-        poor.hazard_expected[i] = 1.0f;
+        poor.hazard_exposure[i] = 1.0f;
     }
     expect(rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, 0.0f) == 0,
            "K0 wins when no drafting arm repays its round time");
@@ -749,7 +819,7 @@ void test_capped_row_counts_its_root() {
 // Exploration distinguishes "no override" from an override to K0.
 void test_exploration_can_draw_k0() {
     const std::uint32_t arms[] = {0, 1};
-    rt::AdaptiveRoundTimeState t;
+    rt::AdaptiveRoundTimeModel t;
     plant_t(t, 0, 0.010f);
     plant_t(t, 1, 0.010f);
     rt::AdaptiveHopRates rates;
@@ -780,32 +850,23 @@ void test_k0_round_does_not_decay_hop_tables() {
     expect(rates.trials[0][3][0] == before, "a K0 exploration round leaves the hop table");
 }
 
-// Qwen4-35B-A3B at C=1: a cold batch size measures K0..K7 in order, ending on K7. The round
-// times are the measured device times of those widths, and hop hazards sit at the prior
-// (conditional acceptance about 0.65 at every hop, as measured), which makes K7 a losing arm.
-// Measurement rounds confer no incumbency, so the first selection is the E[Y]/T argmax with or
-// without a switch margin; a margin then holds that arm.
-void test_measurement_rounds_confer_no_incumbency() {
+// Qwen4-35B-A3B at C=1, cold: the measured device times of K0..K7, nearly linear in verify tokens,
+// and hop hazards at the prior. The first two rounds run K1 and K7 with no incumbency; from then on
+// every arm has an estimate, so no round is forced, and the loop settles on the true argmax
+// within a few rounds, with or without a switch margin.
+void test_cold_engine_runs_two_bracket_rounds_then_selects() {
     const std::uint32_t arms[] = {0, 1, 2, 3, 4, 5, 6, 7};
     const float seconds[]      = {0.00414f, 0.00513f, 0.00551f, 0.00586f,
                                   0.00617f, 0.00640f, 0.00653f, 0.00701f};
     for (const float margin : {0.0f, 0.001f}) {
-        rt::AdaptiveRoundTimeState t;
+        rt::AdaptiveRoundTimeModel t;
         rt::AdaptiveHopRates rates;
         rt::AdaptiveDraftState state;
         rt::seed_adaptive_draft_state(state, rt::kAdaptiveNoArm, rt::AdaptiveDraftLaw::PLess);
         const rt::AdaptiveDraftState* rows[] = {&state};
         const std::uint32_t caps[]           = {7};
-        rt::AdaptiveBatchKState batch;
-        for (const std::uint32_t arm : arms) {
-            expect(rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, margin) ==
-                           arm &&
-                       batch.measuring,
-                   "a cold batch size measures each arm once, in order");
-            plant_t(t, arm, seconds[arm]);
-        }
-        std::uint32_t best = 0;
-        float best_rate    = -1.0f;
+        std::uint32_t best                   = 0;
+        float best_rate                      = -1.0f;
         for (const std::uint32_t arm : arms) {
             const float rate = rt::detail::row_sum_e(rows, caps, arm, &rates) / seconds[arm];
             if (rate > best_rate) {
@@ -813,45 +874,119 @@ void test_measurement_rounds_confer_no_incumbency() {
                 best      = arm;
             }
         }
-        expect(best != 7, "the planted times and hazards make K7 a losing arm");
-        expect(rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, margin) == best &&
-                   !batch.measuring,
-               "the first selection after the measurement pass is the argmax arm");
-        plant_t(t, best, seconds[best]);
-        expect(rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, margin) == best,
-               "the selected arm stays the incumbent");
+        rt::AdaptiveBatchKState batch;
+        for (const std::uint32_t bracket : {1U, 7U}) {
+            expect(rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, margin) ==
+                           bracket &&
+                       batch.measuring,
+                   "a cold engine runs the smallest, then the largest drafting chain arm");
+            rt::adaptive_observe_round_time(t, 1, bracket, seconds[bracket], 512);
+        }
+        for (const std::uint32_t arm : arms) {
+            expect(source_of(t, arm) != rt::AdaptiveTimeSource::Unknown,
+                   "after the two bracket rounds every arm has an estimate");
+        }
+        std::uint32_t arm = 0;
+        int settled       = -1;
+        for (int round = 0; round < 64; ++round) {
+            arm = rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, margin);
+            rt::adaptive_observe_round_time(t, 1, arm, seconds[arm], 512);
+            if (arm != best) {
+                settled = -1;
+            } else if (settled < 0) {
+                settled = round;
+            }
+        }
+        expect(settled >= 0 && settled <= 12,
+               "the loop settles on the true argmax within 12 rounds");
     }
 }
 
+// Batch size 8 has a line, batch size 7 has no cell: the first round at 7 is not forced, its arm is
+// the argmax under the transferred line, and its sample then anchors the transfer.
+void test_new_batch_size_transfers_the_nearest_line() {
+    const std::uint32_t arms[] = {1, 2, 3, 4};
+    rt::AdaptiveRoundTimeModel t;
+    for (const std::uint32_t arm : arms) { plant_t(t, arm, 0.010f + 0.002f * arm, 512, 8); }
+    rt::AdaptiveHopRates rates;
+    rt::AdaptiveDraftState state;
+    rt::seed_adaptive_draft_state(state, rt::kAdaptiveNoArm, rt::AdaptiveDraftLaw::Greedy);
+    std::array<const rt::AdaptiveDraftState*, 7> rows{};
+    rows.fill(&state);
+    std::array<std::uint32_t, 7> caps{};
+    caps.fill(4);
+    // Same total verify tokens: 7 rows at v = k + 1 equal 8 rows at v' = 7 (k + 1) / 8.
+    const float want3 = 0.010f + 0.002f * (7.0f * 4.0f / 8.0f - 1.0f);
+    expect_near(rt::adaptive_round_time(t, 7, 3, 512).seconds, want3, 1e-6f,
+                "the transferred line is evaluated at equal total verify tokens");
+    std::uint32_t best = 0;
+    float best_rate    = -1.0f;
+    for (const std::uint32_t arm : arms) {
+        const float rate = rt::detail::row_sum_e(rows, caps, arm, &rates) /
+                           rt::adaptive_round_time(t, 7, arm, 512).optimistic_seconds;
+        if (rate > best_rate) {
+            best_rate = rate;
+            best      = arm;
+        }
+    }
+    rt::AdaptiveBatchKState batch;
+    const std::uint32_t first =
+        rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, 0);
+    expect(first == best, "the first round at a new batch size runs the transferred argmax");
+    rt::adaptive_observe_round_time(t, 7, first, 1.2f * t_hat(t, first, 512, 7), 512);
+    const std::uint32_t other = first == 1 ? 2U : 1U;
+    expect(t_hat(t, other, 512, 7) > rt::adaptive_round_time(t, 8, other, 512).seconds,
+           "one slow sample at the new batch size shifts its other transferred arms");
+}
+
+// One slow first round (a delay after prefill) does not stick: the second sample of a
+// Provisional cell keeps the smaller one, and until then the cell's optimistic time is the line's.
+void test_provisional_cell_keeps_the_smaller_sample() {
+    rt::AdaptiveRoundTimeModel t;
+    plant_t(t, 1, 0.010f);
+    plant_t(t, 2, 0.011f);
+    plant_t(t, 4, 0.013f);
+    rt::adaptive_observe_round_time(t, 1, 3, 0.015f, 512);
+    const auto slow = rt::adaptive_round_time(t, 1, 3, 512);
+    expect(slow.source == rt::AdaptiveTimeSource::Provisional, "one sample is provisional");
+    expect_near(slow.optimistic_seconds, 0.012f, 2e-4f,
+                "a provisional cell may not exclude an arm the line predicts faster");
+    rt::adaptive_observe_round_time(t, 1, 3, 0.012f, 512);
+    const auto confirmed = rt::adaptive_round_time(t, 1, 3, 512);
+    expect(confirmed.source == rt::AdaptiveTimeSource::Measured &&
+               std::fabs(confirmed.seconds - 0.012f) < 1e-6f,
+           "the second sample leaves the cell at the smaller value, Measured");
+}
+
 // An arm timed once while the expert cache was cold (Qwen4-35B-A3B K7: 10.36 ms against a warm
-// 6.9 ms) must not keep that time: once its evidence expires the batch measures it again, and the
-// new round replaces the old one rather than averaging with it.
-void test_expired_round_time_is_measured_again() {
-    const std::uint32_t arms[] = {5, 7};
-    rt::AdaptiveRoundTimeState t;
+// 6.9 ms) must not keep that time: once its cell expires the arm falls back to the line through
+// the fresh cells without a forced round. A tree arm, which no line models, is still measured.
+void test_expired_cell_falls_back_to_the_model() {
+    const std::uint32_t tree   = rt::adaptive_tree_arm(7);
+    const std::uint32_t arms[] = {3, 5, 7, tree};
+    rt::AdaptiveRoundTimeModel t;
+    rt::adaptive_observe_round_time(t, 1, tree, 0.0080f, 512);
+    rt::adaptive_observe_round_time(t, 1, 7, 0.01036f, 512);
+    std::uint32_t rounds = 0;
+    while (source_of(t, 7) != rt::AdaptiveTimeSource::Modelled) {
+        rt::adaptive_observe_round_time(t, 1, rounds % 2 == 0 ? 3U : 5U,
+                                        rounds % 2 == 0 ? 0.00586f : 0.00640f, 512);
+        ++rounds;
+    }
+    expect(rounds > 600 && rounds < 800, "one observation expires after about 710 rounds");
+    expect_near(t_hat(t, 7, 512), 0.00694f, 1e-5f, "the expired arm takes the line's value");
+    expect(source_of(t, tree) == rt::AdaptiveTimeSource::Unknown,
+           "an expired tree arm has no model");
     rt::AdaptiveHopRates rates;
     rt::AdaptiveDraftState state;
     rt::seed_adaptive_draft_state(state, rt::kAdaptiveNoArm, rt::AdaptiveDraftLaw::Greedy);
     const rt::AdaptiveDraftState* rows[] = {&state};
     const std::uint32_t caps[]           = {7};
     rt::AdaptiveBatchKState batch;
-    plant_t(t, 7, 0.01036f);
-    std::uint32_t rounds = 0;
-    while (rt::adaptive_t_measured(t, 7)) {
-        plant_t(t, 5, 0.00612f);
-        ++rounds;
-    }
-    expect(rounds > 600 && rounds < 800, "one observation expires after about 710 rounds");
-    expect(rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, 0.0f) == 7 &&
+    expect(rt::adaptive_batch_next(batch, rows, caps, arms, &t, 512, &rates, 0.0f) == tree &&
                batch.measuring,
-           "an arm whose evidence expired is measured again");
-    plant_t(t, 7, 0.00690f);
-    expect_near(rt::adaptive_t_hat(t, 7, 512), 0.00690f, 1e-6f,
-                "the new measurement replaces the expired one");
-    expect_near(rt::adaptive_t_hat(t, 5, 512), 0.00612f, 1e-6f,
-                "the incumbent's continuous evidence never expires");
+           "an unknown tree arm is measured");
 }
-
 
 } // namespace
 
@@ -862,10 +997,10 @@ int main() {
     test_t_ols_shared_slope();
     test_cold_start_runs_smallest_k();
     test_measured_expensive_k5_is_dominated();
-    test_unmeasured_k5_is_probed_at_most_once_then_dropped();
-    test_unmeasured_arm_is_probed_despite_slower_short_arms();
-    test_dominated_arm_is_measured_once_then_dropped();
-    test_unmeasured_k4_probed_at_most_once();
+    test_modelled_competitive_arm_is_tried_then_dropped();
+    test_modelled_dominated_arm_is_not_run();
+    test_bootstrap_brackets_the_chain_arms();
+    test_non_smooth_round_time_settles_on_true_argmax();
     test_mtp_unseen_hop_stops_expected_tokens();
     test_ties_keep_smaller_k();
     test_switch_cost_holds_live_k();
@@ -887,6 +1022,7 @@ int main() {
     test_exploration_trigger_is_uniform_and_capped();
     test_exploration_thins_dominated_arms();
     test_content_sums_decay_before_adding();
+    test_table_move_keeps_request_evidence();
     test_tree_arm_starts_at_its_chain_hazard();
     test_tree_cells_learn_from_ordinary_tree_rounds_only();
     test_picker_learns_tree_against_round_time();
@@ -896,8 +1032,10 @@ int main() {
     test_capped_row_counts_its_root();
     test_exploration_can_draw_k0();
     test_k0_round_does_not_decay_hop_tables();
-    test_measurement_rounds_confer_no_incumbency();
-    test_expired_round_time_is_measured_again();
+    test_cold_engine_runs_two_bracket_rounds_then_selects();
+    test_new_batch_size_transfers_the_nearest_line();
+    test_provisional_cell_keeps_the_smaller_sample();
+    test_expired_cell_falls_back_to_the_model();
     if (failures != 0) {
         std::cerr << failures << " adaptive draft host checks failed\n";
         return 1;

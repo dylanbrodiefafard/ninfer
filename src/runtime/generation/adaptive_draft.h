@@ -24,12 +24,20 @@
 //            all of its hops (prior ratio 1);
 //   H_{k,i}  = (failures + b * rho_k * P_i) / (trials + b).
 // Exploration runs one round in kAdaptiveExploreEvery.
-// c_i is the request's content factor on H: discounted failures over discounted expected
-// failures sum(H) at hop i, using H in force before each round. Every round the request takes
-// part in decays all hops, including a round in which it drafts nothing (arm 0, or no budget),
-// so a hop the picker stops reaching relaxes to its prior, and that prior inherits half of
-// c_{i-1}'s departure from 1; otherwise a run of rejections that makes arm 0 win would hold the
-// request there, since arm 0 produces no observation. c only predicts; it never feeds H.
+// A request predicts its own hazard of hop i in absolute units: theta_i = (F_i + p_i) /
+// (X_i + 1/P_i), and the hazard of an arm's hop i is theta_i * rho, where rho = H/P is that
+// arm's hazard ratio to the pooled hazard at the hop. F_i is the request's discounted failures
+// and X_i its discounted exposure, the sum of rho over its trials at the ratio in force before
+// each round; the prior, one expected failure at P_i, has weight 1/P_i trials and factor p_i, which
+// inherits half of the previous hop's departure theta_{i-1}/P_{i-1} - 1. With a constant table
+// this equals a content factor of failures over expected failures sum(H) applied to H; keeping
+// exposure instead means a move of the engine-global table changes a request's prediction only
+// through its prior and rho, never by rescaling the evidence it has accumulated (a move of P after
+// one exploration round would otherwise rescale every request at once and could make arm 0 win
+// everywhere). Every round the request takes part in decays all hops, including a round in which
+// it drafts nothing (arm 0, or no budget), so a hop the picker stops reaching relaxes to its prior;
+// otherwise a run of rejections that makes arm 0 win would hold the request there, since arm 0
+// produces no observation. A request's evidence only predicts; it never feeds H.
 //
 // MTP pooled model. MTP drafts autoregressively, so hop i does not depend on k: r_i is a
 // discounted Beta, updated only when the prefix reached i, and E[Y] truncates at the first
@@ -41,26 +49,43 @@
 // best-first draft tree, arm id kAdaptiveTreeArmBase + k. A tree round accepts the deepest
 // target-licensed root path, so its depth hazard H_tree[law][i] is learned from exploration rounds
 // like the chain cells and shrinks toward the chain hazard of the same block length. Chain and
-// tree arms share the request's content factor c. Which arm wins at a batch size is learned:
+// tree arms share the request's hazard evidence. Which arm wins at a batch size is learned:
 // round time differs by batch size and the tree's extra verify tokens are cheap only while the
 // packed verify stays memory-bound.
 //
-// T(arm,C,L) = a_{C,arm} + c_C L from exponentially forgetting least squares (shared slope,
-// per-arm intercept), one table per batch size. Every round at a batch size discounts every arm's
-// statistics in its table by kAdaptiveTimeDiscount, so an arm's weight says how recent its
-// evidence is, and round time tracks drift in load, context and expert-cache state. An arm whose
-// weight is below kAdaptiveTimeFreshWeight counts as unmeasured: its evidence has expired, and
-// its next observation replaces it. Before exploitation each captured arm within the cap without
-// fresh evidence gets one measurement round, which runs it without making it the incumbent; then
-// argmax E[Y]/T, where E[Y] sums every row's expected published tokens (a row
-// whose cap allows no draft still publishes its root). Every arm but the incumbent has the
-// Program's switch margin added to its T, a hysteresis against changing arms on a coin-flip lead
-// that each Program sizes to what changing arms costs it and to its round times. Ties keep the
-// smaller arm id.
+// Round time. Each batch size C keeps an exponentially forgetting least-squares table, a cell per
+// arm: T(arm,C,L) = a_{C,arm} + c_C L (shared slope over context length L, per-arm intercept).
+// Every round at a batch size discounts every cell of its table by kAdaptiveTimeDiscount, so a
+// cell's weight says how recent its evidence is; a cell below kAdaptiveTimeFreshWeight has
+// expired. A cell with weight at least kAdaptiveTimeMeasuredWeight is Measured. A fresh cell
+// below it (one sample's worth) is Provisional: delays are one-sided, so its second sample keeps
+// the smaller of the two, and until then it may not exclude an arm that the batch size's own line
+// through its other cells predicts faster. An arm without a fresh cell is Modelled from the
+// evidence of every batch size: an unweighted least-squares line T = alpha + beta v through the
+// batch size's fresh drafting chain cells, v = k + 1 verify tokens per row (round time is close
+// to linear in verify tokens at a fixed batch size); without two such cells, the nearest batch
+// size with a line (ties to the larger) evaluated at the same total verify tokens C v / C',
+// shifted by the residual of this batch size's one fresh drafting chain cell when it has one.
+// Arm 0 takes the line at v = 1 minus the tracked drafter pass that it skips. Selection divides by
+// a Modelled value times (1 - kAdaptiveTimeOptimismSigmas sigma), sigma the root mean square of
+// the model's recent relative errors against the rounds that followed its predictions, so an arm
+// runs without measurement exactly when the model cannot exclude that it is the best, and its
+// measurement then replaces the prediction. A target whose round time is not smooth in k keeps a
+// large sigma and measures every competitive arm. An arm nothing models (no batch size has a line
+// yet, or a tree arm without a fresh cell) is Unknown and runs first, in bootstrap order: the
+// smallest drafting chain arm within the cap, then the largest (two cells that bracket the
+// others), then the rest in arm order. A cold engine therefore runs two forced rounds, a new batch
+// size none, and an expired cell falls back to the model. Then argmax E[Y]/T, where E[Y] sums
+// every row's expected published tokens (a row whose cap allows no draft still publishes its
+// root). A round whose arm is not Measured has no incumbency in the next selection. Every arm but
+// the incumbent has the Program's switch margin added to its T, a hysteresis against changing arms
+// on a coin-flip lead that each Program sizes to what changing arms costs it and to its round
+// times. Ties keep the smaller arm id.
 
 #include "ninfer/types.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -85,17 +110,26 @@ inline constexpr float kAdaptiveHazardInherit        = 0.5f;
 inline constexpr float kAdaptiveMaxHopRate           = 0.995f;
 inline constexpr std::uint32_t kAdaptiveExploreEvery = 32;
 inline constexpr float kAdaptivePooledHazardPrior    = 0.35f;
-inline constexpr float kAdaptivePooledHazardTrials   = 4.0f;
-inline constexpr float kAdaptiveBlockRatioPrior      = 64.0f; // expected failures
-inline constexpr float kAdaptiveCellPriorTrials      = 256.0f;
-inline constexpr float kAdaptiveCellDiscount         = 1.0f - 1.0f / 8192.0f;
-inline constexpr float kAdaptivePooledDiscount       = 1.0f - 1.0f / 1024.0f;
+// More than one full batch (twelve rows), so a single exploration round cannot outweigh the prior.
+inline constexpr float kAdaptivePooledHazardTrials = 16.0f;
+inline constexpr float kAdaptiveBlockRatioPrior    = 64.0f; // expected failures
+inline constexpr float kAdaptiveCellPriorTrials    = 256.0f;
+inline constexpr float kAdaptiveCellDiscount       = 1.0f - 1.0f / 8192.0f;
+inline constexpr float kAdaptivePooledDiscount     = 1.0f - 1.0f / 1024.0f;
 // The tree arm has one depth cell per hop and no cross-k pooling, so it leaves the chain prior
 // on less evidence than a chain cell.
 inline constexpr float kAdaptiveTreePriorTrials = 16.0f;
 // Per round at a batch size; one observation expires after about 710 further rounds there.
 inline constexpr double kAdaptiveTimeDiscount    = 1.0 - 1.0 / 512.0;
 inline constexpr double kAdaptiveTimeFreshWeight = 0.25;
+// Round-time model (see the header). The prior error, one pseudo-residual of 10%, lies above the
+// worst leave-one-out error measured on Qwen4-35B-A3B (6-8%), so a cold engine starts with a
+// +-20% band; the decay keeps a memory of about ten residuals.
+inline constexpr double kAdaptiveTimeMeasuredWeight  = 1.5;
+inline constexpr double kAdaptiveTimeModelPriorError = 0.10;
+inline constexpr double kAdaptiveTimeModelErrorDecay = 0.9;
+inline constexpr double kAdaptiveTimeOptimismSigmas  = 2.0;
+inline constexpr double kAdaptiveTimeOptimismFloor   = 0.5;
 
 [[nodiscard]] constexpr std::uint32_t adaptive_tree_arm(std::uint32_t k) noexcept {
     return kAdaptiveTreeArmBase + k;
@@ -128,17 +162,18 @@ struct AdaptiveHopRates {
 
 struct AdaptiveDraftState {
     std::uint32_t live_k = kAdaptiveNoArm;
-    // live_k runs as a measurement round, so it is not the incumbent of the next selection.
-    bool measuring                          = false;
-    std::uint32_t rounds_at_k               = 0;
-    std::uint32_t observed                  = 0;
-    float alpha[kAdaptiveMaxHops]           = {};
-    float beta[kAdaptiveMaxHops]            = {};
-    std::uint16_t r_seen                    = 0;
-    std::uint64_t rounds_hist[16]           = {};
-    AdaptiveDraftLaw law                    = AdaptiveDraftLaw::Greedy;
+    // live_k's round time is not Measured, so it is not the incumbent of the next selection.
+    bool measuring                = false;
+    std::uint32_t rounds_at_k     = 0;
+    std::uint32_t observed        = 0;
+    float alpha[kAdaptiveMaxHops] = {};
+    float beta[kAdaptiveMaxHops]  = {};
+    std::uint16_t r_seen          = 0;
+    std::uint64_t rounds_hist[16] = {};
+    AdaptiveDraftLaw law          = AdaptiveDraftLaw::Greedy;
+    // Discounted failures and exposure (sum of the hazard ratio rho) per hop (see the header).
     float hazard_failures[kAdaptiveMaxHops] = {};
-    float hazard_expected[kAdaptiveMaxHops] = {};
+    float hazard_exposure[kAdaptiveMaxHops] = {};
 };
 
 // Exponentially forgetting least-squares statistics per arm: n is the discounted observation
@@ -151,16 +186,40 @@ struct AdaptiveRoundTimeState {
     double Sxy[kAdaptiveTBins]    = {};
 };
 
+// Round-time evidence of one Program: one table per batch size (index rows - 1), the model's
+// tracked relative error and the drafter pass that arm 0 skips. Engine state, never request or
+// continuation state.
+struct AdaptiveRoundTimeModel {
+    std::array<AdaptiveRoundTimeState, kMaximumConcurrency> by_batch{};
+    // Exponentially weighted squared relative error of Modelled estimates against the rounds that
+    // followed them, and its weight.
+    double residual_sq_sum = kAdaptiveTimeModelPriorError * kAdaptiveTimeModelPriorError;
+    double residual_weight = 1.0;
+    // Exponentially weighted (own line at one verify token per row) - (arm-0 round), seconds,
+    // and its weight.
+    double drafter_seconds_sum = 0.0;
+    double drafter_weight      = 0.0;
+};
+
+enum class AdaptiveTimeSource : std::uint8_t { Unknown, Modelled, Provisional, Measured };
+
+struct AdaptiveTimeEstimate {
+    float seconds             = 0.0f; // point estimate
+    float optimistic_seconds  = 0.0f; // what selection divides by
+    AdaptiveTimeSource source = AdaptiveTimeSource::Unknown;
+};
+
 struct AdaptiveBatchKState {
     std::uint32_t live_k = kAdaptiveNoArm;
-    // live_k runs as a measurement round, so it is not the incumbent of the next selection.
+    // live_k's round time is not Measured, so it is not the incumbent of the next selection.
     bool measuring            = false;
     std::uint32_t rounds_at_k = 0;
 };
 
 struct AdaptiveDraftConfig {
     std::span<const std::uint32_t> captured_ks;
-    const AdaptiveRoundTimeState* round_time = nullptr;
+    // The Program's round-time model; the batch size is the number of rows selected over.
+    const AdaptiveRoundTimeModel* round_time = nullptr;
     std::uint32_t length_tokens              = 0;
     // Added to the T of every arm but the incumbent (see the header).
     float switch_seconds        = 0.0f;
@@ -252,41 +311,19 @@ inline void seed_adaptive_draft_state(AdaptiveDraftState& state, std::uint32_t l
     return std::min(h, 1.0f);
 }
 
+// rho: an arm's hop-i hazard over the pooled hazard of the hop its block length reads.
+[[nodiscard]] inline float adaptive_hop_ratio(const AdaptiveHopRates& rates, AdaptiveDraftLaw law,
+                                              std::uint32_t arm, std::uint32_t hop) {
+    const std::uint32_t kk = std::clamp(adaptive_arm_k(arm), 1U, kAdaptiveHopTableMaxK);
+    return adaptive_hop_hazard(rates, law, arm, hop) /
+           adaptive_pooled_hazard(rates, law, std::min(hop, kk - 1U));
+}
+
 [[nodiscard]] inline std::uint64_t adaptive_explore_hash(std::uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
     return x ^ (x >> 31);
-}
-
-// Records one round of `arm` at this table's batch size: every arm's evidence decays by one round,
-// then the round joins its arm's statistics, or replaces them when they have expired.
-inline void adaptive_observe_round_time(AdaptiveRoundTimeState& st, std::uint32_t arm,
-                                        float seconds, std::uint32_t length_tokens) {
-    if (arm >= kAdaptiveTBins || !(seconds > 0.0f)) { return; }
-    for (std::uint32_t bin = 0; bin < kAdaptiveTBins; ++bin) {
-        st.n[bin] *= kAdaptiveTimeDiscount;
-        st.Sxx[bin] *= kAdaptiveTimeDiscount;
-        st.Sxy[bin] *= kAdaptiveTimeDiscount;
-    }
-    const double L = static_cast<double>(length_tokens);
-    const double T = static_cast<double>(seconds);
-    if (!(st.n[arm] >= kAdaptiveTimeFreshWeight)) {
-        st.n[arm]      = 1.0;
-        st.mean_L[arm] = L;
-        st.mean_T[arm] = T;
-        st.Sxx[arm]    = 0.0;
-        st.Sxy[arm]    = 0.0;
-        return;
-    }
-    // Exponentially weighted Welford update on the discounted weight.
-    st.n[arm] += 1.0;
-    const double dL = L - st.mean_L[arm];
-    const double dT = T - st.mean_T[arm];
-    st.mean_L[arm] += dL / st.n[arm];
-    st.mean_T[arm] += dT / st.n[arm];
-    st.Sxx[arm] += dL * (L - st.mean_L[arm]);
-    st.Sxy[arm] += dL * (T - st.mean_T[arm]);
 }
 
 namespace detail {
@@ -306,11 +343,12 @@ namespace detail {
     return state.alpha[i] / den;
 }
 
-// Content factor on hop i's rejection hazard; the prior inherits half of c_{i-1}'s departure.
-[[nodiscard]] inline float hazard_factor(const AdaptiveDraftState& state, std::uint32_t i,
-                                         float prior) {
+// The request's hop-i hazard at ratio 1 (theta_i in the header), given the pooled hazard P of
+// that hop and the inherited prior factor.
+[[nodiscard]] inline float request_hazard(const AdaptiveDraftState& state, std::uint32_t i,
+                                          float pooled, float prior) {
     return (state.hazard_failures[i] + kAdaptiveHazardPrior * prior) /
-           (state.hazard_expected[i] + kAdaptiveHazardPrior);
+           (state.hazard_exposure[i] + kAdaptiveHazardPrior / pooled);
 }
 
 // Arm of block length k, of which the row uses the first `extent` hops (tree depths).
@@ -322,11 +360,12 @@ namespace detail {
     float prior           = 1.0f;
     const std::uint32_t n = std::min(extent, kAdaptiveMaxHops);
     for (std::uint32_t i = 0; i < n; ++i) {
-        const float c = hazard_factor(state, i, prior);
-        const float h = adaptive_hop_hazard(rates, state.law, arm, i);
-        run *= std::clamp(1.0f - c * h, 0.0f, kAdaptiveMaxHopRate);
+        const float pooled = adaptive_pooled_hazard(rates, state.law, i);
+        const float theta  = request_hazard(state, i, pooled, prior);
+        run *= std::clamp(1.0f - theta * adaptive_hop_ratio(rates, state.law, arm, i), 0.0f,
+                          kAdaptiveMaxHopRate);
         e += run;
-        prior = 1.0f + kAdaptiveHazardInherit * (c - 1.0f);
+        prior = 1.0f + kAdaptiveHazardInherit * (theta / pooled - 1.0f);
     }
     return e;
 }
@@ -358,16 +397,138 @@ namespace detail {
     return sxy / sxx;
 }
 
-inline void t_lookup(const AdaptiveRoundTimeState* st, std::uint32_t arm, std::uint32_t L, float& t,
-                     bool& measured) {
-    t        = 0.0f;
-    measured = false;
-    if (st == nullptr || arm >= kAdaptiveTBins || !(st->n[arm] > 0.0)) { return; }
-    const double c = pooled_slope(*st);
-    double tt      = st->mean_T[arm] + c * (static_cast<double>(L) - st->mean_L[arm]);
-    if (!(tt > 0.0)) { tt = st->mean_T[arm]; }
-    t        = static_cast<float>(tt);
-    measured = t > 0.0f;
+[[nodiscard]] inline bool cell_fresh(const AdaptiveRoundTimeState& st, std::uint32_t arm) {
+    return arm < kAdaptiveTBins && st.n[arm] >= kAdaptiveTimeFreshWeight;
+}
+
+// A cell's seconds at context length L: its mean moved along the table's shared slope (the mean
+// alone when that is not positive); 0 when the cell has no weight.
+[[nodiscard]] inline double cell_seconds(const AdaptiveRoundTimeState& st, std::uint32_t arm,
+                                         std::uint32_t length_tokens) {
+    if (arm >= kAdaptiveTBins || !(st.n[arm] > 0.0)) { return 0.0; }
+    const double t =
+        st.mean_T[arm] + pooled_slope(st) * (static_cast<double>(length_tokens) - st.mean_L[arm]);
+    return t > 0.0 ? t : st.mean_T[arm];
+}
+
+// Verify tokens per row of chain arm k.
+[[nodiscard]] constexpr double verify_tokens(std::uint32_t k) noexcept {
+    return static_cast<double>(k) + 1.0;
+}
+
+struct TimeLine {
+    double intercept = 0.0;
+    double slope     = 0.0;
+
+    [[nodiscard]] double at(double v) const noexcept { return intercept + slope * v; }
+};
+
+// Unweighted least squares T = alpha + beta v through a table's fresh drafting chain cells at
+// length L, without `exclude`; nullopt below two cells. Unweighted: the line's misfit (2-3% on
+// Qwen4-35B-A3B) dominates a cell's sampling error, so cells are about equally informative.
+[[nodiscard]] inline std::optional<TimeLine> own_line(const AdaptiveRoundTimeState& st,
+                                                      std::uint32_t length_tokens,
+                                                      std::uint32_t exclude = kAdaptiveNoArm) {
+    double sum_v  = 0.0;
+    double sum_t  = 0.0;
+    double sum_vv = 0.0;
+    double sum_vt = 0.0;
+    double cells  = 0.0;
+    for (std::uint32_t arm = 1; arm < kAdaptiveTreeArmBase; ++arm) {
+        if (arm == exclude || !cell_fresh(st, arm)) { continue; }
+        const double t = cell_seconds(st, arm, length_tokens);
+        if (!(t > 0.0)) { continue; }
+        const double v = verify_tokens(arm);
+        sum_v += v;
+        sum_t += t;
+        sum_vv += v * v;
+        sum_vt += v * t;
+        cells += 1.0;
+    }
+    if (cells < 2.0) { return std::nullopt; }
+    const double sxx = sum_vv - sum_v * sum_v / cells;
+    if (!(sxx > 0.0)) { return std::nullopt; }
+    const double slope = (sum_vt - sum_v * sum_t / cells) / sxx;
+    return TimeLine{.intercept = (sum_t - slope * sum_v) / cells, .slope = slope};
+}
+
+// The Modelled seconds of a chain arm at `rows` rows (see the header); 0 when nothing models it.
+[[nodiscard]] inline double modelled_seconds(const AdaptiveRoundTimeModel& model,
+                                             std::uint32_t rows, std::uint32_t arm,
+                                             std::uint32_t length_tokens) {
+    if (adaptive_arm_is_tree(arm)) { return 0.0; }
+    const AdaptiveRoundTimeState& own = model.by_batch[rows - 1];
+    const double v                    = verify_tokens(arm);
+    double t                          = 0.0;
+    if (const auto line = own_line(own, length_tokens)) {
+        t = line->at(v);
+    } else {
+        std::optional<TimeLine> near;
+        double scale = 0.0;
+        for (std::uint32_t d = 1; d < kMaximumConcurrency && !near; ++d) {
+            for (const std::uint32_t other : {rows + d, rows > d ? rows - d : 0U}) {
+                if (other == 0 || other > kMaximumConcurrency) { continue; }
+                near = own_line(model.by_batch[other - 1], length_tokens);
+                if (near) {
+                    scale = static_cast<double>(rows) / static_cast<double>(other);
+                    break;
+                }
+            }
+        }
+        if (!near) { return 0.0; }
+        t = near->at(v * scale);
+        // Without its own line the batch size has at most one fresh drafting chain cell: anchor
+        // the transferred line on it.
+        for (std::uint32_t cell = 1; cell < kAdaptiveTreeArmBase; ++cell) {
+            if (cell_fresh(own, cell)) {
+                t += cell_seconds(own, cell, length_tokens) - near->at(verify_tokens(cell) * scale);
+                break;
+            }
+        }
+    }
+    if (arm == 0 && model.drafter_weight > 0.0) {
+        t -= model.drafter_seconds_sum / model.drafter_weight;
+    }
+    return t > 0.0 ? t : 0.0;
+}
+
+// Records one round in a table: every cell decays by one round, then the round joins its cell;
+// an expired cell restarts from it, and a Provisional cell keeps the smaller of its two samples
+// at equal context length and becomes Measured.
+inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double seconds,
+                         std::uint32_t length_tokens) {
+    for (std::uint32_t bin = 0; bin < kAdaptiveTBins; ++bin) {
+        st.n[bin] *= kAdaptiveTimeDiscount;
+        st.Sxx[bin] *= kAdaptiveTimeDiscount;
+        st.Sxy[bin] *= kAdaptiveTimeDiscount;
+    }
+    const double L = static_cast<double>(length_tokens);
+    if (!(st.n[arm] >= kAdaptiveTimeFreshWeight)) {
+        st.n[arm]      = 1.0;
+        st.mean_L[arm] = L;
+        st.mean_T[arm] = seconds;
+        st.Sxx[arm]    = 0.0;
+        st.Sxy[arm]    = 0.0;
+        return;
+    }
+    if (st.n[arm] < kAdaptiveTimeMeasuredWeight) {
+        if (seconds < cell_seconds(st, arm, length_tokens)) {
+            st.mean_L[arm] = L;
+            st.mean_T[arm] = seconds;
+        }
+        st.n[arm]   = 2.0;
+        st.Sxx[arm] = 0.0;
+        st.Sxy[arm] = 0.0;
+        return;
+    }
+    // Exponentially weighted Welford update on the discounted weight.
+    st.n[arm] += 1.0;
+    const double dL = L - st.mean_L[arm];
+    const double dT = seconds - st.mean_T[arm];
+    st.mean_L[arm] += dL / st.n[arm];
+    st.mean_T[arm] += dT / st.n[arm];
+    st.Sxx[arm] += dL * (L - st.mean_L[arm]);
+    st.Sxy[arm] += dL * (seconds - st.mean_T[arm]);
 }
 
 // The arm itself when its draft window fits the budget, else the largest captured chain arm that
@@ -410,32 +571,70 @@ inline void t_lookup(const AdaptiveRoundTimeState* st, std::uint32_t arm, std::u
 
 } // namespace detail
 
-[[nodiscard]] inline float adaptive_t_hat(const AdaptiveRoundTimeState& st, std::uint32_t k,
-                                          std::uint32_t length_tokens) {
-    float t       = 0.0f;
-    bool measured = false;
-    detail::t_lookup(&st, k, length_tokens, t, measured);
-    (void)measured;
-    return t;
-}
-
-// Whether the arm has unexpired round-time evidence at this batch size.
-[[nodiscard]] inline bool adaptive_t_measured(const AdaptiveRoundTimeState& st, std::uint32_t arm) {
-    return arm < kAdaptiveTBins && st.n[arm] >= kAdaptiveTimeFreshWeight;
-}
-
-// The first captured arm within cap_k without unexpired round-time evidence, which the next
-// round measures; nullopt when every such arm is measured.
-[[nodiscard]] inline std::optional<std::uint32_t>
-adaptive_unmeasured_arm(const AdaptiveRoundTimeState* round_time,
-                        std::span<const std::uint32_t> captured_ks, std::uint32_t cap_k) {
-    for (const std::uint32_t arm : captured_ks) {
-        if (adaptive_arm_k(arm) <= cap_k &&
-            (round_time == nullptr || !adaptive_t_measured(*round_time, arm))) {
-            return arm;
+// The round-time estimate of `arm` at `rows` rows and context length L (see the header).
+[[nodiscard]] inline AdaptiveTimeEstimate adaptive_round_time(const AdaptiveRoundTimeModel& model,
+                                                              std::uint32_t rows, std::uint32_t arm,
+                                                              std::uint32_t length_tokens) {
+    AdaptiveTimeEstimate estimate;
+    if (rows == 0 || rows > kMaximumConcurrency || arm >= kAdaptiveTBins) { return estimate; }
+    const AdaptiveRoundTimeState& table = model.by_batch[rows - 1];
+    if (detail::cell_fresh(table, arm)) {
+        const double t = detail::cell_seconds(table, arm, length_tokens);
+        if (t > 0.0) {
+            estimate.seconds            = static_cast<float>(t);
+            estimate.optimistic_seconds = estimate.seconds;
+            if (table.n[arm] >= kAdaptiveTimeMeasuredWeight) {
+                estimate.source = AdaptiveTimeSource::Measured;
+                return estimate;
+            }
+            estimate.source = AdaptiveTimeSource::Provisional;
+            if (arm > 0 && !adaptive_arm_is_tree(arm)) {
+                if (const auto line = detail::own_line(table, length_tokens, arm)) {
+                    const double modelled = line->at(detail::verify_tokens(arm));
+                    if (modelled > 0.0 && modelled < t) {
+                        estimate.optimistic_seconds = static_cast<float>(modelled);
+                    }
+                }
+            }
+            return estimate;
         }
     }
-    return std::nullopt;
+    const double t = detail::modelled_seconds(model, rows, arm, length_tokens);
+    if (!(t > 0.0)) { return estimate; }
+    const double sigma          = std::sqrt(model.residual_sq_sum / model.residual_weight);
+    estimate.seconds            = static_cast<float>(t);
+    estimate.optimistic_seconds = static_cast<float>(
+        t * std::max(1.0 - kAdaptiveTimeOptimismSigmas * sigma, kAdaptiveTimeOptimismFloor));
+    estimate.source = AdaptiveTimeSource::Modelled;
+    return estimate;
+}
+
+// Records one round of `arm` at `rows` rows: a Modelled prediction's relative error updates the
+// model's error, an arm-0 round against the batch size's own line updates the drafter pass, and
+// the round joins its cell.
+inline void adaptive_observe_round_time(AdaptiveRoundTimeModel& model, std::uint32_t rows,
+                                        std::uint32_t arm, float seconds,
+                                        std::uint32_t length_tokens) {
+    if (rows == 0 || rows > kMaximumConcurrency || arm >= kAdaptiveTBins || !(seconds > 0.0f)) {
+        return;
+    }
+    const double measured = static_cast<double>(seconds);
+    const auto before     = adaptive_round_time(model, rows, arm, length_tokens);
+    if (before.source == AdaptiveTimeSource::Modelled) {
+        const double residual = measured / static_cast<double>(before.seconds) - 1.0;
+        model.residual_sq_sum =
+            kAdaptiveTimeModelErrorDecay * model.residual_sq_sum + residual * residual;
+        model.residual_weight = kAdaptiveTimeModelErrorDecay * model.residual_weight + 1.0;
+    }
+    AdaptiveRoundTimeState& table = model.by_batch[rows - 1];
+    if (arm == 0) {
+        if (const auto line = detail::own_line(table, length_tokens)) {
+            model.drafter_seconds_sum = kAdaptiveTimeModelErrorDecay * model.drafter_seconds_sum +
+                                        line->at(detail::verify_tokens(0)) - measured;
+            model.drafter_weight      = kAdaptiveTimeModelErrorDecay * model.drafter_weight + 1.0;
+        }
+    }
+    detail::observe_cell(table, arm, measured, length_tokens);
 }
 
 inline void adaptive_observe_hops(AdaptiveDraftState& state, std::uint32_t accepted,
@@ -454,18 +653,18 @@ inline void adaptive_observe_hops(AdaptiveDraftState& state, std::uint32_t accep
     }
 }
 
-// Hop i is a trial only when hops < i were accepted. The request's content sums decay every
-// round and accumulate the hazard in force before the round. An exploration round whose row
-// drafted the full block also counts its trials in the global table.
+// Hop i is a trial only when hops < i were accepted. The request's sums decay every round and
+// accumulate failures and the hazard ratio rho in force before the round. An exploration round
+// whose row drafted the full block also counts its trials in the global table.
 inline void adaptive_observe_hazards(AdaptiveDraftState& state, AdaptiveHopRates& rates,
                                      std::uint32_t accepted, std::uint32_t drafted,
                                      std::uint32_t round_arm, bool explored,
                                      float discount = kAdaptiveDiscount) {
-    const std::uint32_t round_k    = adaptive_arm_k(round_arm);
-    const std::uint32_t n          = std::min({drafted, accepted + 1U, kAdaptiveMaxHops});
-    float hazard[kAdaptiveMaxHops] = {};
+    const std::uint32_t round_k   = adaptive_arm_k(round_arm);
+    const std::uint32_t n         = std::min({drafted, accepted + 1U, kAdaptiveMaxHops});
+    float ratio[kAdaptiveMaxHops] = {};
     for (std::uint32_t i = 0; i < n; ++i) {
-        hazard[i] = adaptive_hop_hazard(rates, state.law, round_arm, i);
+        ratio[i] = adaptive_hop_ratio(rates, state.law, round_arm, i);
     }
     const auto l = static_cast<std::uint32_t>(state.law);
     if (adaptive_arm_is_tree(round_arm) && drafted == round_k && round_k <= kAdaptiveHopTableMaxK) {
@@ -503,11 +702,11 @@ inline void adaptive_observe_hazards(AdaptiveDraftState& state, AdaptiveHopRates
     }
     for (std::uint32_t i = 0; i < kAdaptiveMaxHops; ++i) {
         state.hazard_failures[i] *= discount;
-        state.hazard_expected[i] *= discount;
+        state.hazard_exposure[i] *= discount;
     }
     for (std::uint32_t i = 0; i < n; ++i) {
         state.hazard_failures[i] += accepted > i ? 0.0f : 1.0f;
-        state.hazard_expected[i] += hazard[i];
+        state.hazard_exposure[i] += ratio[i];
     }
 }
 
@@ -524,37 +723,36 @@ inline void adaptive_record_round(AdaptiveDraftState& state, std::uint32_t accep
     if (round_k < 16) { state.rounds_hist[round_k] += 1; }
 }
 
-// One round in kAdaptiveExploreEvery draws a uniform captured arm within cap_k, once every such
-// arm has T measured for this batch size, and runs it as a one-round override. Returns nullopt
-// for an ordinary round.
+// One round in kAdaptiveExploreEvery draws a uniform captured arm within cap_k and runs it as a
+// one-round override. Returns nullopt for an ordinary round.
 //
 // A drawn arm whose content-neutral predicted rate is below kAdaptiveExploreBand of the best
 // arm's runs only one draw in kAdaptiveDominatedExploreDivisor. The rate is the sum over rows of
-// E[Y] from the engine-global hazards with every content factor at 1 (each row keeps its
-// sampling law and budget cap), divided by T(arm,C,L). A dominated arm's round costs up to twice
+// E[Y] from the engine-global hazards with no request evidence (each row keeps its
+// sampling law and budget cap), divided by the point estimate of T(arm,C,L); an Unknown arm is
+// never thinned. The batch size is the number of rows. A dominated arm's round costs up to twice
 // a short round at C>=8 for k=7; thinning it keeps its T and hazards refreshed, so a bad estimate
 // still recovers, at an eighth of the cost. The trigger and the draw depend only on the decision
 // counter; the thinning depends on engine-global hazards, round time, sampling laws, budgets and
-// length, never on a request's content factors.
+// length, never on a request's evidence.
 inline constexpr float kAdaptiveExploreBand                     = 0.75f;
 inline constexpr std::uint32_t kAdaptiveDominatedExploreDivisor = 8;
 
 [[nodiscard]] inline std::optional<std::uint32_t>
 adaptive_explore_k(AdaptiveHopRates& rates, std::span<const std::uint32_t> captured_ks,
-                   const AdaptiveRoundTimeState& round_time, std::uint32_t cap_k,
+                   const AdaptiveRoundTimeModel& round_time, std::uint32_t cap_k,
                    std::span<const AdaptiveDraftLaw> row_laws,
                    std::span<const std::uint32_t> row_cap, std::uint32_t length_tokens) {
     std::uint32_t candidates[kAdaptiveTBins] = {};
     float rate[kAdaptiveTBins]               = {};
+    bool timed[kAdaptiveTBins]               = {};
     std::uint32_t count                      = 0;
     float best_rate                          = 0.0f;
+    const auto rows                          = static_cast<std::uint32_t>(row_laws.size());
     for (std::uint32_t arm : captured_ks) {
         if (adaptive_arm_k(arm) > cap_k || arm >= kAdaptiveTBins) { continue; }
-        if (!adaptive_t_measured(round_time, arm)) { return std::nullopt; }
-        float t       = 0.0f;
-        bool measured = false;
-        detail::t_lookup(&round_time, arm, length_tokens, t, measured);
-        float e = 0.0f;
+        const auto t = adaptive_round_time(round_time, rows, arm, length_tokens);
+        float e      = 0.0f;
         for (std::size_t row = 0; row < row_laws.size(); ++row) {
             const std::uint32_t extent = row < row_cap.size()
                                              ? std::min(adaptive_arm_k(arm), row_cap[row])
@@ -563,8 +761,9 @@ adaptive_explore_k(AdaptiveHopRates& rates, std::span<const std::uint32_t> captu
             seed_adaptive_draft_state(neutral, kAdaptiveNoArm, row_laws[row]);
             e += detail::hop_expected_tokens(neutral, rates, arm, extent);
         }
-        rate[count]       = measured && t > 0.0f ? e / t : 0.0f;
-        best_rate         = std::max(best_rate, rate[count]);
+        timed[count] = t.source != AdaptiveTimeSource::Unknown;
+        rate[count]  = timed[count] ? e / t.seconds : 0.0f;
+        if (timed[count]) { best_rate = std::max(best_rate, rate[count]); }
         candidates[count] = arm;
         ++count;
     }
@@ -572,7 +771,7 @@ adaptive_explore_k(AdaptiveHopRates& rates, std::span<const std::uint32_t> captu
     const std::uint64_t h = adaptive_explore_hash(rates.decisions++);
     if ((h % kAdaptiveExploreEvery) != 0) { return std::nullopt; }
     const std::uint64_t pick = (h >> 32) % count;
-    if (rate[pick] < kAdaptiveExploreBand * best_rate &&
+    if (timed[pick] && rate[pick] < kAdaptiveExploreBand * best_rate &&
         ((h >> 16) % kAdaptiveDominatedExploreDivisor) != 0) {
         return std::nullopt;
     }
@@ -596,100 +795,132 @@ inline void adaptive_assign_live_k(std::span<AdaptiveDraftState*> states,
     }
 }
 
-// Round time need not grow smoothly with k: verify routes and tiles change with T=W*C (a C=4
-// k=4 round is cheaper than k=3 or k=5). Shorter arms therefore bound nothing about an
-// unmeasured arm. Returns the first arm within the cap without fresh evidence (T is
-// engine-global per batch size), else argmax E[Y]/T with the switch margin on every arm but
-// live_k (kAdaptiveNoArm: no incumbent).
-[[nodiscard]] inline std::uint32_t
-adaptive_select_k(const AdaptiveDraftConfig& cfg, std::span<const AdaptiveDraftState* const> states,
-                  std::span<const std::uint32_t> row_cap, std::uint32_t cap_k,
-                  std::uint32_t live_k) {
-    if (cfg.captured_ks.empty() || states.empty()) { return cap_k; }
-    if (const auto measure = adaptive_unmeasured_arm(cfg.round_time, cfg.captured_ks, cap_k)) {
-        return *measure;
+namespace detail {
+
+struct ArmChoice {
+    std::uint32_t arm = 0;
+    // The arm's round time is not Measured: the round has no incumbency in the next selection.
+    bool measuring = false;
+};
+
+// The decision rule of the header over the captured arms within cap_k, at states.size() rows:
+// the first Unknown arm in bootstrap order, else argmax E[Y] / (optimistic T + the switch margin
+// for every arm but live_k; kAdaptiveNoArm: no incumbent).
+[[nodiscard]] inline ArmChoice choose_arm(const AdaptiveDraftConfig& cfg,
+                                          std::span<const AdaptiveDraftState* const> states,
+                                          std::span<const std::uint32_t> row_cap,
+                                          std::uint32_t cap_k, std::uint32_t live_k) {
+    if (cfg.captured_ks.empty() || states.empty()) { return {.arm = cap_k}; }
+    const auto rows = static_cast<std::uint32_t>(states.size());
+    AdaptiveTimeEstimate times[kAdaptiveTBins];
+    std::optional<std::uint32_t> smallest_chain;
+    std::optional<std::uint32_t> largest_chain;
+    std::optional<std::uint32_t> first_unknown;
+    for (const std::uint32_t arm : cfg.captured_ks) {
+        if (adaptive_arm_k(arm) > cap_k || arm >= kAdaptiveTBins) { continue; }
+        if (cfg.round_time != nullptr) {
+            times[arm] = adaptive_round_time(*cfg.round_time, rows, arm, cfg.length_tokens);
+        }
+        if (arm > 0 && !adaptive_arm_is_tree(arm)) {
+            if (!smallest_chain || arm < *smallest_chain) { smallest_chain = arm; }
+            if (!largest_chain || arm > *largest_chain) { largest_chain = arm; }
+        }
+        if (times[arm].source == AdaptiveTimeSource::Unknown && !first_unknown) {
+            first_unknown = arm;
+        }
+    }
+    if (first_unknown) {
+        for (const auto bracket : {smallest_chain, largest_chain}) {
+            if (bracket && times[*bracket].source == AdaptiveTimeSource::Unknown) {
+                return {.arm = *bracket, .measuring = true};
+            }
+        }
+        return {.arm = *first_unknown, .measuring = true};
     }
 
     std::optional<std::uint32_t> best;
     float best_s = -1.0f;
-    for (std::uint32_t k : cfg.captured_ks) {
-        if (adaptive_arm_k(k) > cap_k) { continue; }
-        float t       = 0.0f;
-        bool measured = false;
-        detail::t_lookup(cfg.round_time, k, cfg.length_tokens, t, measured);
-        if (!measured) { continue; }
-        const float e = detail::row_sum_e(states, row_cap, k, cfg.hop_rates);
+    for (const std::uint32_t arm : cfg.captured_ks) {
+        if (adaptive_arm_k(arm) > cap_k || arm >= kAdaptiveTBins) { continue; }
+        const float e = row_sum_e(states, row_cap, arm, cfg.hop_rates);
         if (!(e > 0.0f)) { continue; }
         const float t_eff =
-            t + ((live_k != kAdaptiveNoArm && k != live_k) ? cfg.switch_seconds : 0.0f);
+            times[arm].optimistic_seconds +
+            ((live_k != kAdaptiveNoArm && arm != live_k) ? cfg.switch_seconds : 0.0f);
         const float sc = e / t_eff;
         if (sc > best_s) {
             best_s = sc;
-            best   = k;
+            best   = arm;
         }
     }
-    return best.value_or(cfg.captured_ks.front());
+    if (!best) { return {.arm = cfg.captured_ks.front()}; }
+    return {.arm = *best, .measuring = times[*best].source != AdaptiveTimeSource::Measured};
+}
+
+} // namespace detail
+
+// Round time need not grow smoothly with k: verify routes and tiles change with T=W*C (a C=4
+// k=4 round is cheaper than k=3 or k=5), which the model's error band and Provisional cells
+// absorb (see the header). Returns the arm the decision rule selects at states.size() rows.
+[[nodiscard]] inline std::uint32_t
+adaptive_select_k(const AdaptiveDraftConfig& cfg, std::span<const AdaptiveDraftState* const> states,
+                  std::span<const std::uint32_t> row_cap, std::uint32_t cap_k,
+                  std::uint32_t live_k) {
+    return detail::choose_arm(cfg, states, row_cap, cap_k, live_k).arm;
 }
 
 [[nodiscard]] inline std::uint32_t
 adaptive_select_batch_k(std::span<const AdaptiveDraftState* const> states,
                         std::span<const std::uint32_t> row_k,
                         std::span<const std::uint32_t> captured_ks,
-                        const AdaptiveRoundTimeState* round_time, std::uint32_t length_tokens,
+                        const AdaptiveRoundTimeModel* round_time, std::uint32_t length_tokens,
                         std::uint32_t live_k, AdaptiveHopRates* rates, float switch_seconds) {
     AdaptiveDraftConfig cfg;
-    cfg.captured_ks           = captured_ks;
-    cfg.round_time            = round_time;
-    cfg.length_tokens         = length_tokens;
-    cfg.switch_seconds        = switch_seconds;
-    cfg.hop_rates             = rates;
-    const std::uint32_t cap_k = adaptive_batch_k(row_k, captured_ks);
-    return adaptive_select_k(cfg, states, row_k, cap_k, live_k);
+    cfg.captured_ks    = captured_ks;
+    cfg.round_time     = round_time;
+    cfg.length_tokens  = length_tokens;
+    cfg.switch_seconds = switch_seconds;
+    cfg.hop_rates      = rates;
+    return adaptive_select_k(cfg, states, row_k, adaptive_batch_k(row_k, captured_ks), live_k);
 }
 
-// The batch's arm for its next round: a measurement round while an arm within the cap lacks fresh
-// evidence, else the selection against the incumbent (none after a measurement round).
+// The batch's arm for its next round: the selection against the incumbent (none after a round
+// whose arm was not Measured).
 [[nodiscard]] inline std::uint32_t
 adaptive_batch_next(AdaptiveBatchKState& batch, std::span<const AdaptiveDraftState* const> states,
                     std::span<const std::uint32_t> row_k,
                     std::span<const std::uint32_t> captured_ks,
-                    const AdaptiveRoundTimeState* round_time, std::uint32_t length_tokens,
+                    const AdaptiveRoundTimeModel* round_time, std::uint32_t length_tokens,
                     AdaptiveHopRates* rates, float switch_seconds) {
-    if (const auto measure = adaptive_unmeasured_arm(round_time, captured_ks,
-                                                     adaptive_batch_k(row_k, captured_ks))) {
-        batch.live_k      = *measure;
-        batch.measuring   = true;
-        batch.rounds_at_k = 0;
-        return batch.live_k;
-    }
+    AdaptiveDraftConfig cfg;
+    cfg.captured_ks               = captured_ks;
+    cfg.round_time                = round_time;
+    cfg.length_tokens             = length_tokens;
+    cfg.switch_seconds            = switch_seconds;
+    cfg.hop_rates                 = rates;
     const std::uint32_t incumbent = batch.measuring ? kAdaptiveNoArm : batch.live_k;
-    const std::uint32_t next      = adaptive_select_batch_k(
-        states, row_k, captured_ks, round_time, length_tokens, incumbent, rates, switch_seconds);
-    if (incumbent != kAdaptiveNoArm && next == incumbent) {
+    const auto choice =
+        detail::choose_arm(cfg, states, row_k, adaptive_batch_k(row_k, captured_ks), incumbent);
+    if (incumbent != kAdaptiveNoArm && choice.arm == incumbent) {
         batch.rounds_at_k += 1;
     } else {
-        batch.live_k      = next;
+        batch.live_k      = choice.arm;
         batch.rounds_at_k = 0;
     }
-    batch.measuring = false;
+    batch.measuring = choice.measuring;
     return batch.live_k;
 }
 
-// A request's first live arm at C=1: a measurement round while an arm within `cap` lacks fresh
-// evidence, else the selection with no incumbent.
+// A request's first live arm at C=1: the selection with no incumbent.
 inline void adaptive_seed_live_k(const AdaptiveDraftConfig& cfg, AdaptiveDraftState& state,
                                  std::uint32_t cap) {
-    const auto measure = adaptive_unmeasured_arm(cfg.round_time, cfg.captured_ks, cap);
-    if (measure) {
-        state.live_k = *measure;
-    } else {
-        const AdaptiveDraftState* ptr = &state;
-        const std::uint32_t row_cap[] = {cap};
-        state.live_k =
-            adaptive_select_k(cfg, std::span<const AdaptiveDraftState* const>(&ptr, 1),
-                              std::span<const std::uint32_t>(row_cap, 1), cap, kAdaptiveNoArm);
-    }
-    state.measuring   = measure.has_value();
+    const AdaptiveDraftState* ptr = &state;
+    const std::uint32_t row_cap[] = {cap};
+    const auto choice =
+        detail::choose_arm(cfg, std::span<const AdaptiveDraftState* const>(&ptr, 1),
+                           std::span<const std::uint32_t>(row_cap, 1), cap, kAdaptiveNoArm);
+    state.live_k      = choice.arm;
+    state.measuring   = choice.measuring;
     state.rounds_at_k = 0;
 }
 
@@ -699,7 +930,7 @@ inline std::uint32_t adaptive_draft_next(const AdaptiveDraftConfig& cfg, Adaptiv
                                          bool explored) {
     if (cfg.captured_ks.empty()) { return state.live_k; }
     if (drafted == 0) {
-        // A DFlash row that drafts nothing still ages its content factors; the MTP model changes
+        // A DFlash row that drafts nothing still ages its hazard evidence; the MTP model changes
         // only on observed hops.
         if (cfg.hop_rates != nullptr) {
             adaptive_record_round(state, 0, 0, round_k, cfg.hop_rates, explored);
@@ -714,19 +945,15 @@ inline std::uint32_t adaptive_draft_next(const AdaptiveDraftConfig& cfg, Adaptiv
     const std::uint32_t row_cap[] = {budget_extent};
     const std::uint32_t cap_k =
         detail::clamp_to_budget(cfg.captured_ks, budget_extent, budget_extent);
-    // A measurement round runs its arm without making it the incumbent of the next selection.
-    const auto measure = adaptive_unmeasured_arm(cfg.round_time, cfg.captured_ks, cap_k);
-    const std::uint32_t picked =
-        measure ? *measure
-                : adaptive_select_k(cfg, std::span<const AdaptiveDraftState* const>(&ptr, 1),
-                                    std::span<const std::uint32_t>(row_cap, 1), cap_k,
-                                    state.measuring ? kAdaptiveNoArm : state.live_k);
-    const std::uint32_t next = detail::clamp_to_budget(cfg.captured_ks, picked, budget_extent);
+    const auto choice = detail::choose_arm(cfg, std::span<const AdaptiveDraftState* const>(&ptr, 1),
+                                           std::span<const std::uint32_t>(row_cap, 1), cap_k,
+                                           state.measuring ? kAdaptiveNoArm : state.live_k);
+    const std::uint32_t next = detail::clamp_to_budget(cfg.captured_ks, choice.arm, budget_extent);
     if (next != state.live_k) {
         state.live_k      = next;
         state.rounds_at_k = 0;
     }
-    state.measuring = measure.has_value();
+    state.measuring = choice.measuring;
     return state.live_k;
 }
 
