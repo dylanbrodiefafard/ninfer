@@ -4843,7 +4843,7 @@ Branch contents, in first-parent order (A/B arms are adjacent commits):
 | `87a36a449` | S16a R9700 import/group fusion (pair Mapped and Split48 routes) | on |
 | `8941606bf` | S16b captured index hoist | on |
 | `3d1cda108` | contract text and this runbook | — |
-| (next) | review fixes: pair timing origin for adaptive residency, help and comment text | — |
+| `3a9716596` | review fixes: pair timing origin for adaptive residency, help and comment text | — |
 
 Not on the branch: S13d (its prearmed narrow wire is a one-helper mailbox layout that S13e's
 fused pair publication bypasses; a pair version would be new design inside
