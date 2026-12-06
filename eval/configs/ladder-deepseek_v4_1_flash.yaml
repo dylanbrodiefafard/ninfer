@@ -8,7 +8,11 @@ schema_version: 1
 # effort, `medium` (budget 50), stated in every request so the trial log records it. The ladder
 # issues each prompt as one user message; the server renders it with the model's native chat
 # encoding in thinking mode and returns the reasoning as `reasoning_content` and the answer, after
-# the reasoning close, as `content`, whose last `ANSWER:` line is graded.
+# the reasoning close, as `content`, whose last `ANSWER:` line is graded. The two identities do not
+# run the same sampler around p-less: Flash-Next's frontend adds the thinking-loop cycle
+# exclusion at sampled temperatures and cycle escape and framing repair under a reasoning cap,
+# which DeepSeek's frontend does not have, so a cross-model difference at the high-temperature
+# end includes that policy.
 #
 # Each temperature is its own suite and job (a cell), so a campaign can stop between
 # temperatures and add the rest in later sessions. Every cell has the seed, families, item count

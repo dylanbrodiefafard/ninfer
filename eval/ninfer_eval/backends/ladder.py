@@ -117,7 +117,7 @@ class LadderBackend:
         return BackendRun(
             started,
             time.monotonic(),
-            {"spec": spec, "budget_exhausted": runner.budget_exhausted},
+            {"spec": spec, "partial": runner.partial},
             artifacts,
         )
 
@@ -137,9 +137,9 @@ class LadderBackend:
             job_id=context.job.id,
             backend=self.name,
             dataset=context.job.dataset,
-            # A job stopped by its time budget is partial: `resume` continues it from the
-            # trial log for another budget.
-            status="partial" if run.raw_result["budget_exhausted"] else "completed",
+            # A job stopped by its time budget, or whose placement awaits a failed trial, is
+            # partial: `resume` continues it from the trial log.
+            status="partial" if run.raw_result["partial"] else "completed",
             primary_metric=primary if primary in metrics else None,
             metrics=metrics,
             counts=ResultCounts(

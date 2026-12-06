@@ -35,6 +35,7 @@ class FakeModel:
         latency_seconds: float = 0.0,
         max_concurrency: int = 12,
         reject: bool = False,
+        fail_requests: int = 0,
         llama_cpp: bool = False,
     ):
         self.level_50 = level_50
@@ -44,6 +45,8 @@ class FakeModel:
         self.latency_seconds = latency_seconds
         self.max_concurrency = max_concurrency
         self.reject = reject
+        # The first `fail_requests` completions answer HTTP 500, a failure a resume retries.
+        self.fail_requests = fail_requests
         self.llama_cpp = llama_cpp
         self.lock = threading.Lock()
         self.requests: list[dict] = []
@@ -121,6 +124,12 @@ def _handler(model: FakeModel) -> type[BaseHTTPRequestHandler]:
                 return
             if model.reject:
                 self._send(400, {"error": {"message": "unknown_parameter"}})
+                return
+            with model.lock:
+                failing = model.fail_requests > 0
+                model.fail_requests -= int(failing)
+            if failing:
+                self._send(500, {"error": {"message": "injected failure"}})
                 return
             with model.lock:
                 model.requests.append(body)

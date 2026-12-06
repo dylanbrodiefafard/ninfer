@@ -235,6 +235,34 @@ class LadderBackendTest(unittest.TestCase):
             main_levels = {row["level"] for row in sessions.rows if row["stage"] == "main"}
             self.assertEqual(main_levels, set(whole.placement["mult"]["levels"]))
 
+    def test_failed_placement_trial_holds_placement_until_a_resume_retries_it(self):
+        body = """
+          seed: 6
+          families: {mult: {}}
+          items_per_family: 20
+          arms: [{id: t12, temperature: 1.2}]
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "whole").mkdir()
+            (root / "failing").mkdir()
+            with FakeServer(FakeModel(level_50=11.0)) as server:
+                whole_dir, _ = run_suite(write_config(root / "whole", server.base_url, body))
+            whole = load_job("whole", find_job_dir(whole_dir, None))
+
+            # The first two placement trials fail; the session places nothing and runs no
+            # main-stage trial, and a resume retries them and places as the whole job did.
+            with FakeServer(FakeModel(level_50=11.0, fail_requests=2)) as server:
+                config = write_config(root / "failing", server.base_url, body)
+                run_dir, first = run_suite(config)
+                job_dir = find_job_dir(run_dir, None)
+                self.assertEqual(first["status"], "partial")
+                self.assertFalse((job_dir / "placement.json").exists())
+                self.assertFalse(any(row["stage"] == "main" for row in trials(run_dir)))
+                _, second = run_suite(config, resume=run_dir)
+            self.assertEqual(second["status"], "completed")
+            self.assertEqual(load_job("failing", job_dir).placement, whole.placement)
+
     def test_rejected_request_body_fails_the_job_at_once(self):
         body = """
           families: {mult: {levels: [4]}}

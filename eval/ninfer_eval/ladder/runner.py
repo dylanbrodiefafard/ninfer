@@ -306,16 +306,25 @@ class LadderRunner:
         self._windows: list[dict[str, Any]] = []
         self._halt_snapshot: tuple[float, dict[str, Any] | None] | None = None
         self.budget_exhausted = False
+        self._placement_unfinished = False
 
     def run(self) -> None:
         try:
             self._write_spec()
             self._check_server()
             bands = self._place()
-            if bands is not None:
+            if bands is None:
+                self._placement_unfinished = True
+            else:
                 self._run_main(bands)
         finally:
             self._store.close()
+
+    @property
+    def partial(self) -> bool:
+        """The job stopped before its trial plan was complete and a resumed session continues
+        it: its time budget ended, or placement awaits a failed trial's retry."""
+        return self.budget_exhausted or self._placement_unfinished
 
     def _write_json(self, name: str, payload: Any) -> None:
         (self._job_dir / name).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -364,13 +373,14 @@ class LadderRunner:
             )
 
     def _place(self) -> dict[str, tuple[int, ...]] | None:
-        """Main-stage levels of every procedural family, or None when the time budget ended
-        placement before it finished.
+        """Main-stage levels of every procedural family, or None while placement is unfinished:
+        the time budget ended it, or a placement trial failed and awaits a resumed session.
 
-        Placement is a function of its own trials alone, so a job resumed in another session
-        reaches the same levels: each probe round decides from the trials of that round and the
-        rounds before it, never from trials a later round or the refinement added, and the levels
-        are recorded only once every placement trial has run.
+        Placement is a function of the outcomes of the trials it plans alone, so a job resumed in
+        another session reaches the levels an uninterrupted job would: each probe round decides
+        from the trials of that round and the rounds before it, never from trials a later round,
+        the refinement or an abandoned plan added, and the levels are recorded only once every
+        planned placement trial has completed.
         """
         spec = self._spec
         bands = {
@@ -387,6 +397,7 @@ class LadderRunner:
         levels = {name: list(probe) for name in pending}
         reference = spec.arm(spec.reference_arm)
         counts: dict[str, dict[int, tuple[int, int]]] = {}
+        planned: set[str] = set()
         for round_index in range(placement.max_rounds):
             trials = [
                 Trial(
@@ -400,7 +411,8 @@ class LadderRunner:
                 for index in range(placement.items_per_level)
             ]
             self._execute(_ListSource(trials, self._store), "placement", measure=False)
-            counts = self._placement_counts(through_round=round_index)
+            planned.update(trial.key for trial in trials)
+            counts = self._placement_counts(planned)
             # A family the reference arm still solves at least half the time at its highest
             # probed level has not reached its ladder yet: probe further up.
             unresolved = []
@@ -435,8 +447,9 @@ class LadderRunner:
                 )
         if refine:
             self._execute(_ListSource(refine, self._store), "placement", measure=False)
-            counts = self._placement_counts()
-        if self.budget_exhausted:
+            planned.update(trial.key for trial in refine)
+            counts = self._placement_counts(planned)
+        if self.budget_exhausted or not all(self._store.completed(key) for key in planned):
             return None
         report = {}
         for name in placing:
@@ -454,17 +467,12 @@ class LadderRunner:
         self._write_json(PLACEMENT_FILE, report)
         return bands
 
-    def _placement_counts(
-        self, through_round: int | None = None
-    ) -> dict[str, dict[int, tuple[int, int]]]:
-        """Placement outcomes `family -> level -> (successes, trials)`, limited to the probe
-        rounds up to `through_round` when given. A refinement trial that repeats a probe item
-        is that probe trial and keeps its round."""
+    def _placement_counts(self, keys: set[str]) -> dict[str, dict[int, tuple[int, int]]]:
+        """Outcomes `family -> level -> (successes, trials)` of the completed placement trials
+        among `keys`. A refinement trial that repeats a probe item is that probe trial."""
         counts: dict[str, dict[int, tuple[int, int]]] = {}
         for row in self._store.rows():
-            if row["stage"] != "placement" or row["status"] != "ok":
-                continue
-            if through_round is not None and row["round"] > through_round:
+            if row["status"] != "ok" or row["key"] not in keys:
                 continue
             family = counts.setdefault(row["family"], {})
             successes, attempts = family.get(row["level"], (0, 0))
