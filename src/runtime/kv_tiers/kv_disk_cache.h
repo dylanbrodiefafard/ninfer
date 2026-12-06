@@ -117,7 +117,7 @@ struct DiskCheckpointImageTarget {
     std::size_t hidden_bytes    = 0;
     void* dflash                = nullptr;
     std::size_t dflash_bytes    = 0;
-    std::span<std::byte> flash_next_state;
+    std::span<std::byte> continuation;
     cudaEvent_t writable = nullptr;
 };
 
@@ -156,12 +156,12 @@ struct DiskRestoreTarget {
     Tensor* rewrite_checkpoint_hidden = nullptr;
 
     // Pinned target-owned images; the caller keeps them through restore completion/cancel.
-    std::span<std::byte> flash_next_state;
-    std::span<std::byte> flash_next_rewrite;
+    std::span<std::byte> continuation;
+    std::span<std::byte> rewrite_continuation;
     // Joins every previous reader/writer of both destination images before CPU decode writes.
-    cudaEvent_t flash_next_writable = nullptr;
-    PrefixReusePath reuse           = PrefixReusePath::FullReset;
-    std::uint32_t reuse_base        = 0;
+    cudaEvent_t continuation_writable = nullptr;
+    PrefixReusePath reuse             = PrefixReusePath::FullReset;
+    std::uint32_t reuse_base          = 0;
     // False when the request drops the entry's rewrite checkpoint on an append or staged
     // restore: nothing reads that set, so it is not restored. A rewrite-checkpoint restore
     // likewise skips the frontier set it overwrites.
@@ -341,13 +341,13 @@ public:
     // retired RAM blocks it waits for are still pinned.
     [[nodiscard]] bool ram_reclaim_pending() const;
 
-    // Persists a complete Flash-Next continuation that the RAM tier reported Oversize straight
+    // Persists a complete target continuation that the RAM tier reported Oversize straight
     // from device memory. The entry has the format, integrity checks, planning and Create,
     // Extend, Refresh or Branch sharing of a spilled RAM entry (`source.disk_entry_id` names the
     // entry it continues), so restore is unchanged and never needs RAM. The disk worker writes
     // it at emergency priority: it copies the QSA pages a batch at a time through a pinned
     // bounce buffer of kSpillPageBatchPages pages and encodes the pinned continuation images in
-    // place. `source` is an ordinary (non-system, non-live) Flash-Next capture source without
+    // place. `source` is an ordinary (non-system, non-live) continuation capture source without
     // family GDN, hidden, backend or DFlash-cyclic state; `source.stream` follows every producer
     // of the pages, and the images' own fences are joined here. The caller keeps the page
     // mapping and contents, the images, the allocation and the pool unchanged and alive until
@@ -795,7 +795,7 @@ private:
     };
 
     // Pinned page bounce buffer, copy stream and source-ready fence of direct device spills;
-    // present only for Flash-Next continuation stores. Destroyed after the worker joins.
+    // present only for continuation-image stores. Destroyed after the worker joins.
     struct DeviceSpillTransport {
         explicit DeviceSpillTransport(std::size_t bounce_bytes);
         ~DeviceSpillTransport();

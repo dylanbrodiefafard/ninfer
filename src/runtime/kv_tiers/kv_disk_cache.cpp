@@ -464,7 +464,7 @@ encode_pack_map_frame(const PackedMapEntry& entry,
 
 [[nodiscard]] bool valid_state_kind(std::uint8_t kind) {
     return kind >= static_cast<std::uint8_t>(DiskStateKind::CurrentGdn) &&
-           kind <= static_cast<std::uint8_t>(DiskStateKind::FlashNextLadder);
+           kind <= static_cast<std::uint8_t>(DiskStateKind::LadderContinuation);
 }
 
 [[nodiscard]] bool payload_fits(std::uint64_t file_bytes, std::uint64_t header,
@@ -653,19 +653,19 @@ void encode_slot(OutBuf& w, const DiskCheckpointSlot& slot) {
     w.u64(slot.gdn_id);
     w.u64(slot.hidden_id);
     w.u64(slot.dflash_id);
-    w.u64(slot.flash_next_id);
+    w.u64(slot.continuation_id);
 }
 
 DiskCheckpointSlot decode_slot(InBuf& r) {
     DiskCheckpointSlot slot;
-    slot.frontier      = r.u32();
-    slot.kind          = static_cast<ContextCheckpointKind>(r.u32());
-    slot.hash.lo       = r.u64();
-    slot.hash.hi       = r.u64();
-    slot.gdn_id        = r.u64();
-    slot.hidden_id     = r.u64();
-    slot.dflash_id     = r.u64();
-    slot.flash_next_id = r.u64();
+    slot.frontier        = r.u32();
+    slot.kind            = static_cast<ContextCheckpointKind>(r.u32());
+    slot.hash.lo         = r.u64();
+    slot.hash.hi         = r.u64();
+    slot.gdn_id          = r.u64();
+    slot.hidden_id       = r.u64();
+    slot.dflash_id       = r.u64();
+    slot.continuation_id = r.u64();
     return slot;
 }
 
@@ -697,8 +697,8 @@ DiskCheckpointSlot decode_slot(InBuf& r) {
     w.u64(meta.rewrite_gdn_id);
     w.u64(meta.rewrite_hidden_id);
     w.u64(meta.rewrite_cyclic_id);
-    w.u64(meta.current_flash_next_id);
-    w.u64(meta.rewrite_flash_next_id);
+    w.u64(meta.current_continuation_id);
+    w.u64(meta.rewrite_continuation_id);
     encode_slot(w, meta.rollback);
     encode_slot(w, meta.ladders[0]);
     encode_slot(w, meta.ladders[1]);
@@ -741,8 +741,8 @@ DiskCheckpointSlot decode_slot(InBuf& r) {
         meta.rewrite_gdn_id          = r.u64();
         meta.rewrite_hidden_id       = r.u64();
         meta.rewrite_cyclic_id       = r.u64();
-        meta.current_flash_next_id   = r.u64();
-        meta.rewrite_flash_next_id   = r.u64();
+        meta.current_continuation_id = r.u64();
+        meta.rewrite_continuation_id = r.u64();
         meta.rollback                = decode_slot(r);
         meta.ladders[0]              = decode_slot(r);
         meta.ladders[1]              = decode_slot(r);
@@ -939,10 +939,10 @@ void check_fingerprint(const DiskFingerprint& have, const DiskFingerprint& want)
     case DiskStateKind::DflashRollback:
     case DiskStateKind::DflashLadder:
         return fp.cyclic_lane_bytes;
-    case DiskStateKind::FlashNextCurrent:
-    case DiskStateKind::FlashNextRewrite:
-    case DiskStateKind::FlashNextRollback:
-    case DiskStateKind::FlashNextLadder:
+    case DiskStateKind::Continuation:
+    case DiskStateKind::RewriteContinuation:
+    case DiskStateKind::RollbackContinuation:
+    case DiskStateKind::LadderContinuation:
         return fp.flash_next_state_bytes;
     case DiskStateKind::TailHidden:
     case DiskStateKind::RewriteHidden:
@@ -1011,17 +1011,17 @@ void for_each_meta_object(const DiskMeta& meta, Visit&& visit) {
     add(DiskObjectKind::State, meta.rewrite_gdn_id);
     add(DiskObjectKind::State, meta.rewrite_hidden_id);
     add(DiskObjectKind::State, meta.rewrite_cyclic_id);
-    add(DiskObjectKind::State, meta.current_flash_next_id);
-    add(DiskObjectKind::State, meta.rewrite_flash_next_id);
+    add(DiskObjectKind::State, meta.current_continuation_id);
+    add(DiskObjectKind::State, meta.rewrite_continuation_id);
     add(DiskObjectKind::State, meta.rollback.gdn_id);
     add(DiskObjectKind::State, meta.rollback.hidden_id);
     add(DiskObjectKind::State, meta.rollback.dflash_id);
-    add(DiskObjectKind::State, meta.rollback.flash_next_id);
+    add(DiskObjectKind::State, meta.rollback.continuation_id);
     for (const auto& slot : meta.ladders) {
         add(DiskObjectKind::State, slot.gdn_id);
         add(DiskObjectKind::State, slot.hidden_id);
         add(DiskObjectKind::State, slot.dflash_id);
-        add(DiskObjectKind::State, slot.flash_next_id);
+        add(DiskObjectKind::State, slot.continuation_id);
     }
     for (std::uint64_t id : meta.main_page_ids) { add(DiskObjectKind::Main, id); }
     for (std::uint64_t id : meta.backend_page_ids) { add(DiskObjectKind::Backend, id); }
@@ -2487,14 +2487,14 @@ bool KVDiskCache::load_entry(std::uint64_t entry_id) {
             if (slot.frontier == 0) { return false; }
             if (need_gdn && slot.gdn_id == 0) { return true; }
             if (need_cyclic && slot.dflash_id == 0) { return true; }
-            if (config_.fingerprint.flash_next_state_bytes != 0 && slot.flash_next_id == 0) {
+            if (config_.fingerprint.flash_next_state_bytes != 0 && slot.continuation_id == 0) {
                 return true;
             }
             return false;
         };
         if ((config_.fingerprint.flash_next_state_bytes != 0 &&
-             (meta.current_flash_next_id == 0 ||
-              (meta.rewrite_valid && meta.rewrite_flash_next_id == 0))) ||
+             (meta.current_continuation_id == 0 ||
+              (meta.rewrite_valid && meta.rewrite_continuation_id == 0))) ||
             (need_gdn && meta.current_gdn_id == 0) ||
             (need_cyclic && meta.current_cyclic_id == 0) ||
             (need_gdn && meta.rewrite_valid && meta.rewrite_gdn_id == 0) ||
@@ -2534,12 +2534,12 @@ bool KVDiskCache::load_entry(std::uint64_t entry_id) {
                                     DiskStateKind::RollbackHidden) &&
                           header_ok(DiskObjectKind::State, meta.rollback.dflash_id, false,
                                     DiskStateKind::DflashRollback) &&
-                          header_ok(DiskObjectKind::State, meta.current_flash_next_id, false,
-                                    DiskStateKind::FlashNextCurrent) &&
-                          header_ok(DiskObjectKind::State, meta.rewrite_flash_next_id, false,
-                                    DiskStateKind::FlashNextRewrite) &&
-                          header_ok(DiskObjectKind::State, meta.rollback.flash_next_id, false,
-                                    DiskStateKind::FlashNextRollback);
+                          header_ok(DiskObjectKind::State, meta.current_continuation_id, false,
+                                    DiskStateKind::Continuation) &&
+                          header_ok(DiskObjectKind::State, meta.rewrite_continuation_id, false,
+                                    DiskStateKind::RewriteContinuation) &&
+                          header_ok(DiskObjectKind::State, meta.rollback.continuation_id, false,
+                                    DiskStateKind::RollbackContinuation);
         for (const auto& slot : meta.ladders) {
             objects_ok =
                 objects_ok &&
@@ -2548,8 +2548,8 @@ bool KVDiskCache::load_entry(std::uint64_t entry_id) {
                           DiskStateKind::LadderHidden) &&
                 header_ok(DiskObjectKind::State, slot.dflash_id, false,
                           DiskStateKind::DflashLadder) &&
-                header_ok(DiskObjectKind::State, slot.flash_next_id, false,
-                          DiskStateKind::FlashNextLadder);
+                header_ok(DiskObjectKind::State, slot.continuation_id, false,
+                          DiskStateKind::LadderContinuation);
         }
         auto pages_ok = [&](DiskObjectKind kind, const std::vector<std::uint64_t>& ids) {
             if (ids.empty()) { return true; }
@@ -4634,13 +4634,13 @@ bool KVDiskCache::collect_checkpoint_decode_jobs(const DiskMeta& meta,
                 return false;
             }
         }
-        if (!image.flash_next_state.empty()) {
-            if (image.flash_next_state.size() != config_.fingerprint.flash_next_state_bytes ||
-                slot->flash_next_id == 0 ||
-                !enqueue_unique_decode(
-                    plan, slot->flash_next_id,
-                    rollback ? DiskStateKind::FlashNextRollback : DiskStateKind::FlashNextLadder,
-                    image.flash_next_state.data(), image.flash_next_state.size())) {
+        if (!image.continuation.empty()) {
+            if (image.continuation.size() != config_.fingerprint.flash_next_state_bytes ||
+                slot->continuation_id == 0 ||
+                !enqueue_unique_decode(plan, slot->continuation_id,
+                                       rollback ? DiskStateKind::RollbackContinuation
+                                                : DiskStateKind::LadderContinuation,
+                                       image.continuation.data(), image.continuation.size())) {
                 return false;
             }
         }
@@ -5677,13 +5677,13 @@ void KVDiskCache::persist_checkpoints(SpillSession& session, std::unique_lock<st
         pack_buf(session.image.tail_hidden, session.image.hidden_bytes, DiskStateKind::TailHidden);
     session.draft.current_cyclic_id = pack_buf(
         session.image.dflash_local, session.image.cyclic_bytes, DiskStateKind::DflashLocal);
-    session.draft.current_flash_next_id =
-        pack_buf(reinterpret_cast<const std::uint8_t*>(session.image.flash_next_state.data()),
-                 session.image.flash_next_state.size(), DiskStateKind::FlashNextCurrent);
-    session.draft.rewrite_flash_next_id = 0;
-    session.draft.rewrite_gdn_id        = 0;
-    session.draft.rewrite_hidden_id     = 0;
-    session.draft.rewrite_cyclic_id     = 0;
+    session.draft.current_continuation_id =
+        pack_buf(reinterpret_cast<const std::uint8_t*>(session.image.continuation.data()),
+                 session.image.continuation.size(), DiskStateKind::Continuation);
+    session.draft.rewrite_continuation_id = 0;
+    session.draft.rewrite_gdn_id          = 0;
+    session.draft.rewrite_hidden_id       = 0;
+    session.draft.rewrite_cyclic_id       = 0;
     if (session.host.rewrite_valid) {
         session.draft.rewrite_gdn_id =
             pack_gdn(session.image.gdn_conv_checkpoint, session.image.gdn_recurrent_checkpoint,
@@ -5693,9 +5693,9 @@ void KVDiskCache::persist_checkpoints(SpillSession& session, std::unique_lock<st
                      DiskStateKind::RewriteHidden);
         session.draft.rewrite_cyclic_id = pack_buf(
             session.image.dflash_rewrite, session.image.cyclic_bytes, DiskStateKind::DflashRewrite);
-        session.draft.rewrite_flash_next_id =
-            pack_buf(reinterpret_cast<const std::uint8_t*>(session.image.flash_next_rewrite.data()),
-                     session.image.flash_next_rewrite.size(), DiskStateKind::FlashNextRewrite);
+        session.draft.rewrite_continuation_id = pack_buf(
+            reinterpret_cast<const std::uint8_t*>(session.image.rewrite_continuation.data()),
+            session.image.rewrite_continuation.size(), DiskStateKind::RewriteContinuation);
     }
     std::vector<RamLadderImage> ladders;
     std::vector<RamLadderImage> rollbacks;
@@ -5715,20 +5715,20 @@ void KVDiskCache::persist_checkpoints(SpillSession& session, std::unique_lock<st
     auto store_slot = [&](const RamLadderImage& image, DiskStateKind gdn_kind,
                           DiskStateKind hidden_kind, DiskStateKind cyclic_kind) {
         DiskCheckpointSlot slot;
-        slot.frontier      = image.frontier;
-        slot.hash          = image.hash;
-        slot.kind          = image.kind;
-        slot.gdn_id        = pack_gdn(static_cast<const std::uint8_t*>(image.conv),
-                                      static_cast<const std::uint8_t*>(image.recurrent), gdn_kind);
-        slot.hidden_id     = pack_buf(static_cast<const std::uint8_t*>(image.hidden),
-                                      image.hidden_bytes, hidden_kind);
-        slot.dflash_id     = pack_buf(static_cast<const std::uint8_t*>(image.dflash),
-                                      image.dflash_bytes, cyclic_kind);
-        slot.flash_next_id = pack_buf(
-            reinterpret_cast<const std::uint8_t*>(image.flash_next_state.data()),
-            image.flash_next_state.size(),
-            image.kind == ContextCheckpointKind::TurnRollback ? DiskStateKind::FlashNextRollback
-                                                              : DiskStateKind::FlashNextLadder);
+        slot.frontier  = image.frontier;
+        slot.hash      = image.hash;
+        slot.kind      = image.kind;
+        slot.gdn_id    = pack_gdn(static_cast<const std::uint8_t*>(image.conv),
+                                  static_cast<const std::uint8_t*>(image.recurrent), gdn_kind);
+        slot.hidden_id = pack_buf(static_cast<const std::uint8_t*>(image.hidden),
+                                  image.hidden_bytes, hidden_kind);
+        slot.dflash_id = pack_buf(static_cast<const std::uint8_t*>(image.dflash),
+                                  image.dflash_bytes, cyclic_kind);
+        slot.continuation_id = pack_buf(
+            reinterpret_cast<const std::uint8_t*>(image.continuation.data()),
+            image.continuation.size(),
+            image.kind == ContextCheckpointKind::TurnRollback ? DiskStateKind::RollbackContinuation
+                                                              : DiskStateKind::LadderContinuation);
         return slot;
     };
     session.draft.rollback = {};
@@ -5999,8 +5999,8 @@ bool KVDiskCache::draft_ready(const SpillSession& session) const {
     if (need_gdn && session.draft.current_gdn_id == 0) { return false; }
     if (need_cyclic && session.draft.current_cyclic_id == 0) { return false; }
     if (config_.fingerprint.flash_next_state_bytes != 0 &&
-        (session.draft.current_flash_next_id == 0 ||
-         (session.host.rewrite_valid && session.draft.rewrite_flash_next_id == 0))) {
+        (session.draft.current_continuation_id == 0 ||
+         (session.host.rewrite_valid && session.draft.rewrite_continuation_id == 0))) {
         return false;
     }
     if (session.host.rewrite_valid) {
@@ -6444,15 +6444,15 @@ bool KVDiskCache::install_spill_session(SpillSession session, std::unique_lock<s
             std::size_t second_bytes;
         };
 
-        const auto flash_next_bytes = config_.fingerprint.flash_next_state_bytes;
-        if (session.image.flash_next_state.size() != flash_next_bytes ||
+        const auto continuation_bytes = config_.fingerprint.flash_next_state_bytes;
+        if (session.image.continuation.size() != continuation_bytes ||
             (session.host.rewrite_valid &&
-             session.image.flash_next_rewrite.size() != flash_next_bytes) ||
+             session.image.rewrite_continuation.size() != continuation_bytes) ||
             std::any_of(session.image.ladder_images.begin(), session.image.ladder_images.end(),
-                        [flash_next_bytes](const auto& head) {
-                            return head.flash_next_state.size() != flash_next_bytes;
+                        [continuation_bytes](const auto& head) {
+                            return head.continuation.size() != continuation_bytes;
                         })) {
-            throw std::logic_error("KV disk Flash-Next spill image geometry mismatch");
+            throw std::logic_error("KV disk continuation spill image geometry mismatch");
         }
         std::vector<StateSource> state_sources;
         auto prepare_state = [&](DiskStateKind kind, const void* first, std::size_t first_bytes,
@@ -6468,8 +6468,8 @@ bool KVDiskCache::install_spill_session(SpillSession session, std::unique_lock<s
                       session.image.hidden_bytes);
         prepare_state(DiskStateKind::DflashLocal, session.image.dflash_local,
                       session.image.cyclic_bytes);
-        prepare_state(DiskStateKind::FlashNextCurrent, session.image.flash_next_state.data(),
-                      session.image.flash_next_state.size());
+        prepare_state(DiskStateKind::Continuation, session.image.continuation.data(),
+                      session.image.continuation.size());
         if (session.host.rewrite_valid) {
             prepare_state(DiskStateKind::RewriteGdn, session.image.gdn_conv_checkpoint, conv_n,
                           session.image.gdn_recurrent_checkpoint, rec_n);
@@ -6477,8 +6477,9 @@ bool KVDiskCache::install_spill_session(SpillSession session, std::unique_lock<s
                           session.image.rewrite_hidden_bytes);
             prepare_state(DiskStateKind::DflashRewrite, session.image.dflash_rewrite,
                           session.image.cyclic_bytes);
-            prepare_state(DiskStateKind::FlashNextRewrite, session.image.flash_next_rewrite.data(),
-                          session.image.flash_next_rewrite.size());
+            prepare_state(DiskStateKind::RewriteContinuation,
+                          session.image.rewrite_continuation.data(),
+                          session.image.rewrite_continuation.size());
         }
         std::vector<RamLadderImage> rollbacks;
         std::vector<RamLadderImage> ladders;
@@ -6503,9 +6504,9 @@ bool KVDiskCache::install_spill_session(SpillSession session, std::unique_lock<s
             prepare_state(hidden_kind, image.hidden, image.hidden_bytes);
             prepare_state(cyclic_kind, image.dflash, image.dflash_bytes);
             prepare_state(image.kind == ContextCheckpointKind::TurnRollback
-                              ? DiskStateKind::FlashNextRollback
-                              : DiskStateKind::FlashNextLadder,
-                          image.flash_next_state.data(), image.flash_next_state.size());
+                              ? DiskStateKind::RollbackContinuation
+                              : DiskStateKind::LadderContinuation,
+                          image.continuation.data(), image.continuation.size());
         };
         if (!rollbacks.empty()) {
             prepare_slot(rollbacks.front(), DiskStateKind::RollbackGdn,
@@ -8675,18 +8676,18 @@ void KVDiskCache::load_restore_state_locked(std::unique_lock<std::mutex>& lock) 
             return;
         }
 
-        const auto flash_next_state    = target.flash_next_state;
-        const auto flash_next_rewrite  = target.flash_next_rewrite;
-        const auto flash_next_writable = target.flash_next_writable;
-        if (flash_next_state.size() != config_.fingerprint.flash_next_state_bytes ||
+        const auto continuation          = target.continuation;
+        const auto rewrite_continuation  = target.rewrite_continuation;
+        const auto continuation_writable = target.continuation_writable;
+        if (continuation.size() != config_.fingerprint.flash_next_state_bytes ||
             (unpack_rewrite && meta.rewrite_valid &&
-             flash_next_rewrite.size() != config_.fingerprint.flash_next_state_bytes)) {
-            throw std::logic_error("KV disk Flash-Next restore image geometry mismatch");
+             rewrite_continuation.size() != config_.fingerprint.flash_next_state_bytes)) {
+            throw std::logic_error("KV disk continuation restore image geometry mismatch");
         }
         lock.unlock();
         maybe_restore_state_barrier();
-        if (flash_next_writable != nullptr) {
-            CUDA_CHECK(cudaEventSynchronize(flash_next_writable));
+        if (continuation_writable != nullptr) {
+            CUDA_CHECK(cudaEventSynchronize(continuation_writable));
         }
         restore_io_started = std::chrono::steady_clock::now();
 
@@ -8795,29 +8796,30 @@ void KVDiskCache::load_restore_state_locked(std::unique_lock<std::mutex>& lock) 
             }
             // These target-owned pinned images are stable through cancel_restore(), just like
             // checkpoint_images. The target performs their H2D only after restore readiness.
-            if (!flash_next_state.empty()) {
-                const auto id = use_head                               ? slot.flash_next_id
-                                : is_rewrite_checkpoint_restore(reuse) ? meta.rewrite_flash_next_id
-                                                                       : meta.current_flash_next_id;
-                const auto kind = use_head ? (slot.kind == ContextCheckpointKind::TurnRollback
-                                                  ? DiskStateKind::FlashNextRollback
-                                                  : DiskStateKind::FlashNextLadder)
+            if (!continuation.empty()) {
+                const auto id   = use_head ? slot.continuation_id
                                   : is_rewrite_checkpoint_restore(reuse)
-                                      ? DiskStateKind::FlashNextRewrite
-                                      : DiskStateKind::FlashNextCurrent;
+                                      ? meta.rewrite_continuation_id
+                                      : meta.current_continuation_id;
+                const auto kind = use_head ? (slot.kind == ContextCheckpointKind::TurnRollback
+                                                  ? DiskStateKind::RollbackContinuation
+                                                  : DiskStateKind::LadderContinuation)
+                                  : is_rewrite_checkpoint_restore(reuse)
+                                      ? DiskStateKind::RewriteContinuation
+                                      : DiskStateKind::Continuation;
                 if (id == 0) {
                     failed = true;
                 } else {
-                    jobs.push_back(
-                        {id, kind, flash_next_state.data(), flash_next_state.size(), true});
+                    jobs.push_back({id, kind, continuation.data(), continuation.size(), true});
                 }
             }
-            if (unpack_rewrite && meta.rewrite_valid && !flash_next_rewrite.empty()) {
-                if (meta.rewrite_flash_next_id == 0) {
+            if (unpack_rewrite && meta.rewrite_valid && !rewrite_continuation.empty()) {
+                if (meta.rewrite_continuation_id == 0) {
                     failed = true;
                 } else {
-                    jobs.push_back({meta.rewrite_flash_next_id, DiskStateKind::FlashNextRewrite,
-                                    flash_next_rewrite.data(), flash_next_rewrite.size(), true});
+                    jobs.push_back({meta.rewrite_continuation_id,
+                                    DiskStateKind::RewriteContinuation, rewrite_continuation.data(),
+                                    rewrite_continuation.size(), true});
                 }
             }
             if (!failed && !decode_state_parallel(jobs)) { failed = true; }
@@ -9295,7 +9297,7 @@ void KVDiskCache::mark_ram_note_failed_locked(std::uint64_t ram_id) {
 
 std::uint64_t KVDiskCache::begin_device_spill(const RamCaptureSource& source) {
     if (device_transport_ == nullptr) {
-        throw std::logic_error("KV disk cache stores no Flash-Next continuation pages");
+        throw std::logic_error("KV disk cache stores no continuation pages");
     }
     const std::size_t image_bytes = config_.fingerprint.flash_next_state_bytes;
     if ((source.identity == nullptr) != (config_.identity_codec == nullptr) ||
@@ -9303,10 +9305,10 @@ std::uint64_t KVDiskCache::begin_device_spill(const RamCaptureSource& source) {
         source.stream == nullptr || source.system_prompt || source.live_owner != 0 ||
         source.backend != nullptr || source.gdn != nullptr || source.tail_hidden != nullptr ||
         source.rewrite_checkpoint_hidden != nullptr || source.dflash_local != nullptr ||
-        source.flash_next_state.size() != image_bytes ||
-        (source.rewrite_valid && source.flash_next_rewrite.size() != image_bytes)) {
+        source.continuation.size() != image_bytes ||
+        (source.rewrite_valid && source.rewrite_continuation.size() != image_bytes)) {
         throw std::invalid_argument(
-            "KV disk device spill source is not an ordinary complete Flash-Next continuation");
+            "KV disk device spill source is not an ordinary complete target continuation");
     }
     if (source.ledger.size() != source.ledger_frontier ||
         source.ledger_frontier != source.execution_frontier + 1) {
@@ -9321,7 +9323,7 @@ std::uint64_t KVDiskCache::begin_device_spill(const RamCaptureSource& source) {
     record.disk_entry_id                = source.disk_entry_id;
     record.pages                        = source.text;
     record.image.text_pages             = text_pages;
-    record.image.flash_next_state       = source.flash_next_state;
+    record.image.continuation           = source.continuation;
     record.host.execution_frontier      = source.execution_frontier;
     record.host.ledger_frontier         = source.ledger_frontier;
     record.host.rope_delta              = source.rope_delta;
@@ -9338,18 +9340,18 @@ std::uint64_t KVDiskCache::begin_device_spill(const RamCaptureSource& source) {
         source.identity->pack(record.host.identity.data());
     }
     record.host.disk_entry_id = source.disk_entry_id;
-    if (source.rewrite_valid) { record.image.flash_next_rewrite = source.flash_next_rewrite; }
+    if (source.rewrite_valid) { record.image.rewrite_continuation = source.rewrite_continuation; }
     for (const RamLadderHead& head : source.ladder_heads) {
-        if (head.flash_next_state.size() != image_bytes || head.conv != nullptr ||
+        if (head.continuation.size() != image_bytes || head.conv != nullptr ||
             head.recurrent != nullptr || head.hidden != nullptr || head.dflash != nullptr) {
             throw std::invalid_argument(
-                "KV disk device spill checkpoint is not a Flash-Next image");
+                "KV disk device spill checkpoint is not a continuation image");
         }
         RamLadderImage image;
-        image.frontier         = head.frontier;
-        image.hash             = head.hash;
-        image.kind             = head.kind;
-        image.flash_next_state = head.flash_next_state;
+        image.frontier     = head.frontier;
+        image.hash         = head.hash;
+        image.kind         = head.kind;
+        image.continuation = head.continuation;
         record.image.ladder_images.push_back(image);
         record.host.ladders.push_back(
             RamLadderIndex{.frontier = head.frontier, .hash = head.hash, .kind = head.kind});

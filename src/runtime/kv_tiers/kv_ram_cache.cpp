@@ -292,29 +292,30 @@ HeaderView read_header(const void* block, std::size_t bytes) {
         index.hash.lo  = meta.u64();
         index.hash.hi  = meta.u64();
         RamLadderImage image;
-        image.frontier            = index.frontier;
-        image.hash                = index.hash;
-        image.kind                = index.kind;
-        const auto conv_off       = meta.u64();
-        const auto rec_off        = meta.u64();
-        const auto hidden_off     = meta.u64();
-        const auto dflash_off     = meta.u64();
-        image.conv_bytes          = static_cast<std::size_t>(meta.u64());
-        image.recurrent_bytes     = static_cast<std::size_t>(meta.u64());
-        image.hidden_bytes        = static_cast<std::size_t>(meta.u64());
-        image.dflash_bytes        = static_cast<std::size_t>(meta.u64());
-        image.conv                = image.conv_bytes != 0 ? raw + conv_off : nullptr;
-        image.recurrent           = image.recurrent_bytes != 0 ? raw + rec_off : nullptr;
-        image.hidden              = image.hidden_bytes != 0 ? raw + hidden_off : nullptr;
-        image.dflash              = image.dflash_bytes != 0 ? raw + dflash_off : nullptr;
-        const auto flash_next_off = meta.u64();
-        const auto flash_next_len = meta.u64();
-        if (flash_next_off > h.entry_bytes || flash_next_len > h.entry_bytes - flash_next_off) {
-            throw std::logic_error("RAM Flash-Next checkpoint image is truncated");
+        image.frontier              = index.frontier;
+        image.hash                  = index.hash;
+        image.kind                  = index.kind;
+        const auto conv_off         = meta.u64();
+        const auto rec_off          = meta.u64();
+        const auto hidden_off       = meta.u64();
+        const auto dflash_off       = meta.u64();
+        image.conv_bytes            = static_cast<std::size_t>(meta.u64());
+        image.recurrent_bytes       = static_cast<std::size_t>(meta.u64());
+        image.hidden_bytes          = static_cast<std::size_t>(meta.u64());
+        image.dflash_bytes          = static_cast<std::size_t>(meta.u64());
+        image.conv                  = image.conv_bytes != 0 ? raw + conv_off : nullptr;
+        image.recurrent             = image.recurrent_bytes != 0 ? raw + rec_off : nullptr;
+        image.hidden                = image.hidden_bytes != 0 ? raw + hidden_off : nullptr;
+        image.dflash                = image.dflash_bytes != 0 ? raw + dflash_off : nullptr;
+        const auto continuation_off = meta.u64();
+        const auto continuation_len = meta.u64();
+        if (continuation_off > h.entry_bytes ||
+            continuation_len > h.entry_bytes - continuation_off) {
+            throw std::logic_error("RAM continuation checkpoint image is truncated");
         }
-        if (flash_next_len != 0) {
-            image.flash_next_state = {reinterpret_cast<const std::byte*>(raw + flash_next_off),
-                                      static_cast<std::size_t>(flash_next_len)};
+        if (continuation_len != 0) {
+            image.continuation = {reinterpret_cast<const std::byte*>(raw + continuation_off),
+                                  static_cast<std::size_t>(continuation_len)};
         }
         h.ladders.push_back(index);
         h.ladder_images.push_back(image);
@@ -1051,10 +1052,9 @@ KVRamCache::HostKvView KVRamCache::host_kv(std::uint64_t entry_id) const {
     view.hidden_bytes             = static_cast<std::size_t>(header.tail_hidden_bytes);
     view.rewrite_hidden_bytes     = static_cast<std::size_t>(header.length[9]);
     view.cyclic_bytes             = static_cast<std::size_t>(header.cyclic_lane_bytes);
-    view.flash_next_state         = {
-        reinterpret_cast<const std::byte*>(section_ptr(record.block, header, 12)),
-        static_cast<std::size_t>(header.length[12])};
-    view.flash_next_rewrite = {
+    view.continuation = {reinterpret_cast<const std::byte*>(section_ptr(record.block, header, 12)),
+                         static_cast<std::size_t>(header.length[12])};
+    view.rewrite_continuation = {
         reinterpret_cast<const std::byte*>(section_ptr(record.block, header, 13)),
         static_cast<std::size_t>(header.length[13])};
     view.ladder_images = header.ladder_images;
@@ -1170,7 +1170,7 @@ std::size_t KVRamCache::live_image_budget(const PagedKVPool& text, const PagedKV
                                           std::size_t conv_bytes, std::size_t recurrent_bytes,
                                           std::size_t hidden_bytes, std::size_t cyclic_bytes,
                                           std::size_t checkpoint_count,
-                                          std::size_t flash_next_bytes) {
+                                          std::size_t continuation_bytes) {
     std::size_t bytes =
         header_bytes_for(static_cast<std::uint32_t>(text.plane_count()),
                          backend ? static_cast<std::uint32_t>(backend->plane_count()) : 0,
@@ -1191,14 +1191,14 @@ std::size_t KVRamCache::live_image_budget(const PagedKVPool& text, const PagedKV
     add(hidden_bytes);
     add(cyclic_bytes);
     add(cyclic_bytes);
-    add(flash_next_bytes);
-    add(flash_next_bytes);
+    add(continuation_bytes);
+    add(continuation_bytes);
     for (std::size_t i = 0; i < checkpoint_count; ++i) {
         add(conv_bytes);
         add(recurrent_bytes);
         add(hidden_bytes);
         add(cyclic_bytes);
-        add(flash_next_bytes);
+        add(continuation_bytes);
     }
     return align_up(bytes, kDeviceAlign);
 }
@@ -1411,12 +1411,11 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
     lengths[10] = source.dflash_local ? source.dflash_local->lane_host_bytes() : 0;
     lengths[11] =
         source.dflash_local && source.rewrite_valid ? source.dflash_local->lane_host_bytes() : 0;
-    lengths[12] = source.flash_next_state.size();
-    lengths[13] = source.rewrite_valid ? source.flash_next_rewrite.size() : 0;
-    if (!source.flash_next_state.empty() &&
-        (source.gdn != nullptr || source.tail_hidden != nullptr ||
-         (source.rewrite_valid && lengths[13] != lengths[12]))) {
-        throw std::invalid_argument("RAM Flash-Next continuation schema is inconsistent");
+    lengths[12] = source.continuation.size();
+    lengths[13] = source.rewrite_valid ? source.rewrite_continuation.size() : 0;
+    if (!source.continuation.empty() && (source.gdn != nullptr || source.tail_hidden != nullptr ||
+                                         (source.rewrite_valid && lengths[13] != lengths[12]))) {
+        throw std::invalid_argument("RAM target continuation schema is inconsistent");
     }
     if ((lengths[5] != 0 || lengths[7] != 0) &&
         (source.rewrite_state.conv == nullptr || source.rewrite_state.recurrent == nullptr)) {
@@ -1441,23 +1440,23 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
     }
 
     struct LadderLayout {
-        std::uint64_t conv_off       = 0;
-        std::uint64_t rec_off        = 0;
-        std::uint64_t hidden_off     = 0;
-        std::uint64_t dflash_off     = 0;
-        std::uint64_t conv_len       = 0;
-        std::uint64_t rec_len        = 0;
-        std::uint64_t hidden_len     = 0;
-        std::uint64_t dflash_len     = 0;
-        std::uint64_t flash_next_off = 0;
-        std::uint64_t flash_next_len = 0;
+        std::uint64_t conv_off         = 0;
+        std::uint64_t rec_off          = 0;
+        std::uint64_t hidden_off       = 0;
+        std::uint64_t dflash_off       = 0;
+        std::uint64_t conv_len         = 0;
+        std::uint64_t rec_len          = 0;
+        std::uint64_t hidden_len       = 0;
+        std::uint64_t dflash_len       = 0;
+        std::uint64_t continuation_off = 0;
+        std::uint64_t continuation_len = 0;
     };
 
     std::vector<LadderLayout> ladder_layout(source.ladder_heads.size());
     for (std::size_t i = 0; i < source.ladder_heads.size(); ++i) {
         const RamLadderHead& head = source.ladder_heads[i];
-        if (head.flash_next_state.size() != lengths[12]) {
-            throw std::invalid_argument("RAM Flash-Next checkpoint geometry mismatch");
+        if (head.continuation.size() != lengths[12]) {
+            throw std::invalid_argument("RAM continuation checkpoint geometry mismatch");
         }
         auto place = [&](std::size_t bytes, std::uint64_t& off, std::uint64_t& len) {
             if (bytes == 0) { return; }
@@ -1470,8 +1469,8 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
         place(head.recurrent_bytes, ladder_layout[i].rec_off, ladder_layout[i].rec_len);
         place(head.hidden_bytes, ladder_layout[i].hidden_off, ladder_layout[i].hidden_len);
         place(head.dflash_bytes, ladder_layout[i].dflash_off, ladder_layout[i].dflash_len);
-        place(head.flash_next_state.size(), ladder_layout[i].flash_next_off,
-              ladder_layout[i].flash_next_len);
+        place(head.continuation.size(), ladder_layout[i].continuation_off,
+              ladder_layout[i].continuation_len);
     }
     header.entry_bytes  = align_up(cursor, kDeviceAlign);
     header.header_bytes = header_bytes;
@@ -1578,8 +1577,8 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
             w.u64(layout.rec_len);
             w.u64(layout.hidden_len);
             w.u64(layout.dflash_len);
-            w.u64(layout.flash_next_off);
-            w.u64(layout.flash_next_len);
+            w.u64(layout.continuation_off);
+            w.u64(layout.continuation_len);
         }
 
         if (lengths[0] != 0) {
@@ -1663,7 +1662,7 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
                 {raw + header.offset[11], source.rewrite_state.dflash, lengths[11]});
         }
         for (const auto& [index, image] :
-             {std::pair{12U, source.flash_next_state}, std::pair{13U, source.flash_next_rewrite}}) {
+             {std::pair{12U, source.continuation}, std::pair{13U, source.rewrite_continuation}}) {
             if (lengths[index] != 0) {
                 host_copies.push_back({raw + header.offset[index], image.data(), lengths[index]});
             }
@@ -1671,9 +1670,9 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
         for (std::size_t i = 0; i < source.ladder_heads.size(); ++i) {
             const RamLadderHead& head  = source.ladder_heads[i];
             const LadderLayout& layout = ladder_layout[i];
-            if (layout.flash_next_len != 0) {
-                host_copies.push_back({raw + layout.flash_next_off, head.flash_next_state.data(),
-                                       head.flash_next_state.size()});
+            if (layout.continuation_len != 0) {
+                host_copies.push_back({raw + layout.continuation_off, head.continuation.data(),
+                                       head.continuation.size()});
             }
             if (layout.conv_len != 0) {
                 if (head.conv == nullptr) {
@@ -1840,10 +1839,10 @@ RamRestoredHost KVRamCache::unpack_device(std::uint64_t entry_id, const RamResto
             header.length[9] != target.rewrite_checkpoint_hidden->bytes()) {
             throw std::logic_error("RAM entry rewrite-checkpoint hidden geometry mismatch");
         }
-        if (header.length[12] != target.flash_next_state.size() ||
+        if (header.length[12] != target.continuation.size() ||
             (target.keep_rewrite_checkpoint && header.length[13] != 0 &&
-             header.length[13] != target.flash_next_rewrite.size())) {
-            throw std::logic_error("RAM Flash-Next continuation geometry mismatch");
+             header.length[13] != target.rewrite_continuation.size())) {
+            throw std::logic_error("RAM target continuation geometry mismatch");
         }
         drop_pending_save(entry_id);
     }
@@ -1952,9 +1951,9 @@ RamRestoredHost KVRamCache::unpack_device(std::uint64_t entry_id, const RamResto
                                     (!context_head || header.rewrite_frontier <= target.reuse_base);
         std::vector<HostCopy> rewrite_copies;
         rewrite_copies.reserve(5);
-        if (!target.flash_next_state.empty()) {
+        if (!target.continuation.empty()) {
             const auto image =
-                context_head ? matched_head->flash_next_state
+                context_head ? matched_head->continuation
                 : is_rewrite_checkpoint_restore(target.reuse)
                     ? std::span<const std::byte>(
                           reinterpret_cast<const std::byte*>(section_ptr(raw, header, 13)),
@@ -1962,13 +1961,13 @@ RamRestoredHost KVRamCache::unpack_device(std::uint64_t entry_id, const RamResto
                     : std::span<const std::byte>(
                           reinterpret_cast<const std::byte*>(section_ptr(raw, header, 12)),
                           static_cast<std::size_t>(header.length[12]));
-            if (image.size() != target.flash_next_state.size()) {
-                throw std::logic_error("RAM selected Flash-Next continuation is incomplete");
+            if (image.size() != target.continuation.size()) {
+                throw std::logic_error("RAM selected target continuation is incomplete");
             }
-            rewrite_copies.push_back({target.flash_next_state.data(), image.data(), image.size()});
+            rewrite_copies.push_back({target.continuation.data(), image.data(), image.size()});
         }
         if (unpack_rewrite && header.length[13] != 0) {
-            rewrite_copies.push_back({target.flash_next_rewrite.data(), raw + header.offset[13],
+            rewrite_copies.push_back({target.rewrite_continuation.data(), raw + header.offset[13],
                                       static_cast<std::size_t>(header.length[13])});
         }
         if (unpack_rewrite && target.gdn != nullptr &&
@@ -2006,7 +2005,8 @@ RamRestoredHost KVRamCache::unpack_device(std::uint64_t entry_id, const RamResto
         }
         // After every earlier reader or writer of the lane's image, but not behind the KV and
         // state H2D above: the block's contents completed before prior_done was waited.
-        const std::array image_fences{target.rewrite_state.copies_done, target.flash_next_writable};
+        const std::array image_fences{target.rewrite_state.copies_done,
+                                      target.continuation_writable};
         host_copies_.run(rewrite_copies, image_fences, target.stream);
     } catch (...) {
         std::lock_guard lock(io_mutex_);

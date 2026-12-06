@@ -37,22 +37,22 @@ enum class DiskCodec : std::uint8_t {
 };
 
 enum class DiskStateKind : std::uint8_t {
-    CurrentGdn        = 1,
-    RewriteGdn        = 2,
-    RollbackGdn       = 3,
-    LadderGdn         = 4,
-    TailHidden        = 5,
-    RewriteHidden     = 6,
-    RollbackHidden    = 7,
-    LadderHidden      = 8,
-    DflashLocal       = 9,
-    DflashRewrite     = 10,
-    DflashRollback    = 11,
-    DflashLadder      = 12,
-    FlashNextCurrent  = 13,
-    FlashNextRewrite  = 14,
-    FlashNextRollback = 15,
-    FlashNextLadder   = 16,
+    CurrentGdn           = 1,
+    RewriteGdn           = 2,
+    RollbackGdn          = 3,
+    LadderGdn            = 4,
+    TailHidden           = 5,
+    RewriteHidden        = 6,
+    RollbackHidden       = 7,
+    LadderHidden         = 8,
+    DflashLocal          = 9,
+    DflashRewrite        = 10,
+    DflashRollback       = 11,
+    DflashLadder         = 12,
+    Continuation         = 13,
+    RewriteContinuation  = 14,
+    RollbackContinuation = 15,
+    LadderContinuation   = 16,
 };
 
 enum class DiskObjectKind : std::uint8_t {
@@ -73,11 +73,11 @@ struct DiskCodecHeader {
 struct DiskCheckpointSlot {
     std::uint32_t frontier = 0;
     PrefixHash128 hash{};
-    ContextCheckpointKind kind  = ContextCheckpointKind::Ladder;
-    std::uint64_t gdn_id        = 0;
-    std::uint64_t hidden_id     = 0;
-    std::uint64_t dflash_id     = 0;
-    std::uint64_t flash_next_id = 0;
+    ContextCheckpointKind kind    = ContextCheckpointKind::Ladder;
+    std::uint64_t gdn_id          = 0;
+    std::uint64_t hidden_id       = 0;
+    std::uint64_t dflash_id       = 0;
+    std::uint64_t continuation_id = 0;
 };
 
 // Describes one plane in the canonical packed logical-page image. Physical resident-page
@@ -142,16 +142,16 @@ struct DiskMeta {
     std::uint32_t rewrite_frontier        = 0;
     PrefixHash128 hash_f{};
     PrefixHash128 hash_c{};
-    std::uint64_t ledger_id             = 0;
-    std::uint64_t identity_id           = 0;
-    std::uint64_t current_gdn_id        = 0;
-    std::uint64_t current_hidden_id     = 0;
-    std::uint64_t current_cyclic_id     = 0;
-    std::uint64_t rewrite_gdn_id        = 0;
-    std::uint64_t rewrite_hidden_id     = 0;
-    std::uint64_t rewrite_cyclic_id     = 0;
-    std::uint64_t current_flash_next_id = 0;
-    std::uint64_t rewrite_flash_next_id = 0;
+    std::uint64_t ledger_id               = 0;
+    std::uint64_t identity_id             = 0;
+    std::uint64_t current_gdn_id          = 0;
+    std::uint64_t current_hidden_id       = 0;
+    std::uint64_t current_cyclic_id       = 0;
+    std::uint64_t rewrite_gdn_id          = 0;
+    std::uint64_t rewrite_hidden_id       = 0;
+    std::uint64_t rewrite_cyclic_id       = 0;
+    std::uint64_t current_continuation_id = 0;
+    std::uint64_t rewrite_continuation_id = 0;
     DiskCheckpointSlot rollback;
     std::array<DiskCheckpointSlot, 2> ladders{};
     std::vector<std::uint64_t> main_page_ids;

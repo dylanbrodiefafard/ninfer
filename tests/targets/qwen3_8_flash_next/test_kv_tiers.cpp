@@ -137,27 +137,27 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
     identity.assign(prompt);
     identity.truncate(66);
     tier::RamCaptureSource source;
-    source.execution_frontier = 65;
-    source.ledger_frontier    = 66;
-    source.text_kv_valid      = 65;
-    source.tail_hidden_valid  = true;
-    source.ledger             = std::span(prompt.token_ids).first(66);
-    source.identity           = &identity;
-    source.hash_f             = family::prefix_hash_at(source.ledger, identity, 65);
-    source.rewrite_valid      = true;
-    source.rewrite_frontier   = 63;
-    source.hash_c_valid       = true;
-    source.hash_c             = family::prefix_hash_at(source.ledger, identity, 63);
-    source.text               = &state.pages(source_lane);
-    source.text_pool          = &state.pool();
-    source.flash_next_state   = bytes(current);
-    source.flash_next_rewrite = bytes(rewrite);
-    source.stream             = device.copy_stream;
+    source.execution_frontier   = 65;
+    source.ledger_frontier      = 66;
+    source.text_kv_valid        = 65;
+    source.tail_hidden_valid    = true;
+    source.ledger               = std::span(prompt.token_ids).first(66);
+    source.identity             = &identity;
+    source.hash_f               = family::prefix_hash_at(source.ledger, identity, 65);
+    source.rewrite_valid        = true;
+    source.rewrite_frontier     = 63;
+    source.hash_c_valid         = true;
+    source.hash_c               = family::prefix_hash_at(source.ledger, identity, 63);
+    source.text                 = &state.pages(source_lane);
+    source.text_pool            = &state.pool();
+    source.continuation         = bytes(current);
+    source.rewrite_continuation = bytes(rewrite);
+    source.stream               = device.copy_stream;
     tier::RamLadderHead head;
-    head.frontier         = 64;
-    head.hash             = family::prefix_hash_at(source.ledger, identity, 64);
-    head.kind             = tier::ContextCheckpointKind::TurnRollback;
-    head.flash_next_state = bytes(rollback);
+    head.frontier     = 64;
+    head.hash         = family::prefix_hash_at(source.ledger, identity, 64);
+    head.kind         = tier::ContextCheckpointKind::TurnRollback;
+    head.continuation = bytes(rollback);
     source.ladder_heads.push_back(head);
     tier::KVRamCache ram(std::size_t{768} << 20);
     device.order_copy_after_compute();
@@ -199,16 +199,16 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
          {ninfer::PrefixReusePath::AppendAtFrontier, ninfer::PrefixReusePath::RestoreTurnCheckpoint,
           ninfer::PrefixReusePath::RestoreTurnRollback}) {
         tier::RamRestoreTarget target;
-        target.text               = &state.pages(destination);
-        target.text_pool          = &state.pool();
-        target.text_dst_pages     = path == ninfer::PrefixReusePath::AppendAtFrontier ? 2U : 1U;
-        target.flash_next_state   = bytes(restored);
-        target.flash_next_rewrite = bytes(restored_rewrite);
-        target.reuse              = path;
-        target.reuse_base         = path == ninfer::PrefixReusePath::AppendAtFrontier        ? 65U
-                                    : path == ninfer::PrefixReusePath::RestoreTurnCheckpoint ? 63U
-                                                                                             : 64U;
-        target.stream             = device.copy_stream;
+        target.text                 = &state.pages(destination);
+        target.text_pool            = &state.pool();
+        target.text_dst_pages       = path == ninfer::PrefixReusePath::AppendAtFrontier ? 2U : 1U;
+        target.continuation         = bytes(restored);
+        target.rewrite_continuation = bytes(restored_rewrite);
+        target.reuse                = path;
+        target.reuse_base = path == ninfer::PrefixReusePath::AppendAtFrontier        ? 65U
+                            : path == ninfer::PrefixReusePath::RestoreTurnCheckpoint ? 63U
+                                                                                     : 64U;
+        target.stream     = device.copy_stream;
         (void)ram.unpack_device(captured.entry_id, target);
         ram.wait_entry_copies(captured.entry_id);
         require(std::memcmp(restored_rewrite.data(), rewrite.data(), image_bytes) == 0,
@@ -253,17 +253,17 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
          {ninfer::PrefixReusePath::AppendAtFrontier, ninfer::PrefixReusePath::RestoreTurnCheckpoint,
           ninfer::PrefixReusePath::RestoreTurnRollback}) {
         tier::DiskRestoreTarget target;
-        target.text               = &state.pages(destination);
-        target.text_pool          = &state.pool();
-        target.text_dst_pages     = path == ninfer::PrefixReusePath::AppendAtFrontier ? 2U : 1U;
-        target.flash_next_state   = bytes(restored);
-        target.flash_next_rewrite = bytes(restored_rewrite);
-        target.reuse              = path;
-        target.reuse_base         = path == ninfer::PrefixReusePath::AppendAtFrontier        ? 65U
-                                    : path == ninfer::PrefixReusePath::RestoreTurnCheckpoint ? 63U
-                                                                                             : 64U;
-        target.stream             = device.copy_stream;
-        const auto ticket         = reopened.restore_device(entry_id, target);
+        target.text                 = &state.pages(destination);
+        target.text_pool            = &state.pool();
+        target.text_dst_pages       = path == ninfer::PrefixReusePath::AppendAtFrontier ? 2U : 1U;
+        target.continuation         = bytes(restored);
+        target.rewrite_continuation = bytes(restored_rewrite);
+        target.reuse                = path;
+        target.reuse_base = path == ninfer::PrefixReusePath::AppendAtFrontier        ? 65U
+                            : path == ninfer::PrefixReusePath::RestoreTurnCheckpoint ? 63U
+                                                                                     : 64U;
+        target.stream     = device.copy_stream;
+        const auto ticket = reopened.restore_device(entry_id, target);
         reopened.wait_copies(ticket);
         require(!reopened.restore_failed(), "disk restore failed");
         require(std::memcmp(restored_rewrite.data(), rewrite.data(), image_bytes) == 0,
@@ -365,19 +365,19 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
         source.rewrite_valid      = true;
         source.rewrite_frontier   = rewrite_frontier;
         source.hash_c_valid       = true;
-        source.hash_c           = family::prefix_hash_at(source.ledger, identity, rewrite_frontier);
-        source.text             = &state.pages(lane);
-        source.text_pool        = &pool;
-        source.text_pages       = ninfer::pages_for_tokens(at);
-        source.flash_next_state = bytes(current);
-        source.flash_next_rewrite = bytes(rewrite);
-        source.disk_entry_id      = disk_entry_id;
-        source.stream             = device.copy_stream;
+        source.hash_c       = family::prefix_hash_at(source.ledger, identity, rewrite_frontier);
+        source.text         = &state.pages(lane);
+        source.text_pool    = &pool;
+        source.text_pages   = ninfer::pages_for_tokens(at);
+        source.continuation = bytes(current);
+        source.rewrite_continuation = bytes(rewrite);
+        source.disk_entry_id        = disk_entry_id;
+        source.stream               = device.copy_stream;
         tier::RamLadderHead head;
-        head.frontier         = rollback_frontier;
-        head.hash             = family::prefix_hash_at(source.ledger, identity, rollback_frontier);
-        head.kind             = tier::ContextCheckpointKind::TurnRollback;
-        head.flash_next_state = bytes(rollback);
+        head.frontier     = rollback_frontier;
+        head.hash         = family::prefix_hash_at(source.ledger, identity, rollback_frontier);
+        head.kind         = tier::ContextCheckpointKind::TurnRollback;
+        head.continuation = bytes(rollback);
         source.ladder_heads.push_back(head);
         return source;
     };
@@ -473,15 +473,15 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
                                        ? rewrite_frontier
                                        : rollback_frontier;
         tier::DiskRestoreTarget target;
-        target.text               = &state.pages(destination);
-        target.text_pool          = &pool;
-        target.text_dst_pages     = ninfer::pages_for_tokens(base);
-        target.flash_next_state   = bytes(restored);
-        target.flash_next_rewrite = bytes(restored_rewrite);
-        target.reuse              = path;
-        target.reuse_base         = base;
-        target.stream             = device.copy_stream;
-        const auto restore        = reopened.restore_device(entry_id, target);
+        target.text                 = &state.pages(destination);
+        target.text_pool            = &pool;
+        target.text_dst_pages       = ninfer::pages_for_tokens(base);
+        target.continuation         = bytes(restored);
+        target.rewrite_continuation = bytes(restored_rewrite);
+        target.reuse                = path;
+        target.reuse_base           = base;
+        target.stream               = device.copy_stream;
+        const auto restore          = reopened.restore_device(entry_id, target);
         reopened.wait_copies(restore);
         require(!reopened.restore_failed(), "direct spill disk restore failed");
         const auto& expected = path == ninfer::PrefixReusePath::AppendAtFrontier ? expected_current
@@ -632,16 +632,16 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
         from.hash_f                    = family::prefix_hash_at(from.ledger, identity, frontier);
         from.text                      = &state.pages(lane);
         from.text_pool                 = &pool;
-        from.flash_next_state          = bytes(image);
+        from.continuation              = bytes(image);
         from.current_state.copies_done = done;
         from.stream                    = device.copy_stream;
         if (lane == source) {
             tier::RamLadderHead head;
-            head.frontier         = frontier;
-            head.hash             = from.hash_f;
-            head.kind             = tier::ContextCheckpointKind::TurnRollback;
-            head.flash_next_state = bytes(image);
-            head.copies_done      = done;
+            head.frontier     = frontier;
+            head.hash         = from.hash_f;
+            head.kind         = tier::ContextCheckpointKind::TurnRollback;
+            head.continuation = bytes(image);
+            head.copies_done  = done;
             from.ladder_heads.push_back(head);
         }
         device.order_copy_after_compute();
@@ -655,21 +655,21 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
     ram.claim(source_id);
     {
         tier::RamRestoreTarget initial;
-        initial.text                = &state.pages(destination);
-        initial.text_pool           = &pool;
-        initial.text_dst_pages      = 2;
-        initial.flash_next_state    = bytes(restored_image);
-        initial.flash_next_writable = restore_done.get();
-        initial.reuse               = ninfer::PrefixReusePath::AppendAtFrontier;
-        initial.reuse_base          = 65;
-        initial.stream              = device.copy_stream;
+        initial.text                  = &state.pages(destination);
+        initial.text_pool             = &pool;
+        initial.text_dst_pages        = 2;
+        initial.continuation          = bytes(restored_image);
+        initial.continuation_writable = restore_done.get();
+        initial.reuse                 = ninfer::PrefixReusePath::AppendAtFrontier;
+        initial.reuse_base            = 65;
+        initial.stream                = device.copy_stream;
         device.order_copy_after_compute();
         const auto host = ram.unpack_device(source_id, initial);
         ram.wait_entry_copies(source_id);
         extents.record_tier_copy(restore_done.get());
         CUDA_CHECK(cudaEventSynchronize(restore_done.get()));
         require(host.ladder_images.size() == 1 &&
-                    host.ladder_images.front().flash_next_state.size() == restored_rollback.size(),
+                    host.ladder_images.front().continuation.size() == restored_rollback.size(),
                 "detached rollback fixture geometry");
         std::memset(restored_rollback.data(), 203, restored_rollback.size());
         const ninfer::CudaEvent detached_done(cudaEventDisableTiming);
@@ -677,7 +677,7 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
         detached.launch(device.stream);
         CUDA_CHECK(cudaEventRecord(detached_done.get(), device.stream));
         const ninfer::HostCopy copy{restored_rollback.data(),
-                                    host.ladder_images.front().flash_next_state.data(),
+                                    host.ladder_images.front().continuation.data(),
                                     restored_rollback.size()};
         const auto fence = detached_done.get();
         ram.copy_from_entry(source_id, std::span(&copy, 1), std::span(&fence, 1));
@@ -702,14 +702,14 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
     (void)capture(closing, closing_pages * 64, closing_image, closing_done.get());
     gates.restoring.arm(ram);
     tier::RamRestoreTarget target;
-    target.text                = &state.pages(destination);
-    target.text_pool           = &pool;
-    target.text_dst_pages      = 2;
-    target.flash_next_state    = bytes(restored_image);
-    target.flash_next_writable = restore_done.get();
-    target.reuse               = ninfer::PrefixReusePath::AppendAtFrontier;
-    target.reuse_base          = 65;
-    target.stream              = device.copy_stream;
+    target.text                  = &state.pages(destination);
+    target.text_pool             = &pool;
+    target.text_dst_pages        = 2;
+    target.continuation          = bytes(restored_image);
+    target.continuation_writable = restore_done.get();
+    target.reuse                 = ninfer::PrefixReusePath::AppendAtFrontier;
+    target.reuse_base            = 65;
+    target.stream                = device.copy_stream;
     device.order_copy_after_compute();
     (void)ram.unpack_device(source_id, target);
     extents.record_tier_copy(restore_done.get());

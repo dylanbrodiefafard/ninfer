@@ -743,7 +743,7 @@ public:
             source.text                      = &program.state().pages(*entry.lane);
             source.text_pool                 = &program.state().pool();
             source.text_pages                = pages_for_tokens(frontier);
-            source.flash_next_state          = image(cut ? entry.rewrite_image : entry.tier_image);
+            source.continuation              = image(cut ? entry.rewrite_image : entry.tier_image);
             source.current_state.copies_done = entry.capture_done;
             if (!system && !cut && entry.rewrite) {
                 source.rewrite_valid    = true;
@@ -751,15 +751,15 @@ public:
                 source.rewrite_frontier = entry.rewrite->frontier;
                 source.hash_c_valid     = true;
                 source.hash_c = family::prefix_hash_at(ledger, identity, source.rewrite_frontier);
-                source.flash_next_rewrite = image(entry.rewrite_image);
+                source.rewrite_continuation = image(entry.rewrite_image);
             }
             if (!system && entry.rollback_frontier != 0 && entry.rollback_frontier <= frontier) {
                 tier::RamLadderHead head;
-                head.frontier         = entry.rollback_frontier;
-                head.hash             = family::prefix_hash_at(ledger, identity, head.frontier);
-                head.kind             = tier::ContextCheckpointKind::TurnRollback;
-                head.flash_next_state = image(entry.rollback_image);
-                head.copies_done      = entry.capture_done;
+                head.frontier     = entry.rollback_frontier;
+                head.hash         = family::prefix_hash_at(ledger, identity, head.frontier);
+                head.kind         = tier::ContextCheckpointKind::TurnRollback;
+                head.continuation = image(entry.rollback_image);
+                head.copies_done  = entry.capture_done;
                 source.ladder_heads.push_back(head);
             }
             source.disk_entry_id = entry.disk_entry_id;

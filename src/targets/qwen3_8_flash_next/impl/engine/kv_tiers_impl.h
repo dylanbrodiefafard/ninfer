@@ -52,15 +52,15 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id
         if (!entry.lane) { throw std::logic_error("Flash-Next RAM restore lost its reservation"); }
         auto& state = impl_->program.state();
         tier::RamRestoreTarget target;
-        target.text_dst_pages      = pages_for_tokens(frontier);
-        target.text                = &state.pages(*entry.lane);
-        target.text_pool           = &state.pool();
-        target.flash_next_state    = impl_->image(entry.tier_image);
-        target.flash_next_rewrite  = impl_->image(entry.rewrite_image);
-        target.flash_next_writable = entry.capture_done;
-        target.reuse               = plan.summary().disk_reuse_path;
-        target.reuse_base          = frontier;
-        target.stream              = impl_->device.copy_stream;
+        target.text_dst_pages        = pages_for_tokens(frontier);
+        target.text                  = &state.pages(*entry.lane);
+        target.text_pool             = &state.pool();
+        target.continuation          = impl_->image(entry.tier_image);
+        target.rewrite_continuation  = impl_->image(entry.rewrite_image);
+        target.continuation_writable = entry.capture_done;
+        target.reuse                 = plan.summary().disk_reuse_path;
+        target.reuse_base            = frontier;
+        target.stream                = impl_->device.copy_stream;
         impl_->device.order_copy_after_compute();
         auto host = impl_->ram->unpack_device(entry_id, target);
         entry.tokens.assign(host.ledger.begin(), host.ledger.begin() + frontier);
@@ -75,11 +75,11 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id
         for (const auto& head : host.ladder_images) {
             if (head.kind == tier::ContextCheckpointKind::TurnRollback &&
                 head.frontier <= frontier) {
-                if (head.flash_next_state.size() != state.continuation_bytes()) {
+                if (head.continuation.size() != state.continuation_bytes()) {
                     throw std::logic_error("Flash-Next RAM rollback image is incomplete");
                 }
-                const HostCopy copy{entry.rollback_image, head.flash_next_state.data(),
-                                    head.flash_next_state.size()};
+                const HostCopy copy{entry.rollback_image, head.continuation.data(),
+                                    head.continuation.size()};
                 const auto fence = entry.capture_done;
                 impl_->ram->copy_from_entry(entry_id, std::span(&copy, 1), std::span(&fence, 1));
                 entry.rollback_frontier = head.frontier;
@@ -122,16 +122,16 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
         if (!entry.lane) { throw std::logic_error("Flash-Next disk restore lost its reservation"); }
         auto& state = impl_->program.state();
         tier::DiskRestoreTarget target;
-        target.text_dst_pages       = pages_for_tokens(frontier);
-        target.text                 = &state.pages(*entry.lane);
-        target.text_pool            = &state.pool();
-        target.flash_next_state     = impl_->image(entry.tier_image);
-        target.flash_next_rewrite   = impl_->image(entry.rewrite_image);
-        target.flash_next_writable  = entry.capture_done;
-        target.reuse                = plan.summary().disk_reuse_path;
-        target.reuse_base           = frontier;
-        target.committed_generation = plan.summary().disk_committed_generation;
-        target.stream               = impl_->device.copy_stream;
+        target.text_dst_pages        = pages_for_tokens(frontier);
+        target.text                  = &state.pages(*entry.lane);
+        target.text_pool             = &state.pool();
+        target.continuation          = impl_->image(entry.tier_image);
+        target.rewrite_continuation  = impl_->image(entry.rewrite_image);
+        target.continuation_writable = entry.capture_done;
+        target.reuse                 = plan.summary().disk_reuse_path;
+        target.reuse_base            = frontier;
+        target.committed_generation  = plan.summary().disk_committed_generation;
+        target.stream                = impl_->device.copy_stream;
         entry.tokens.assign(host->ledger.begin(), host->ledger.begin() + frontier);
         entry.identity.unpack(host->identity.data(), host->identity.size());
         entry.disk_entry_id = entry_id;
@@ -145,11 +145,11 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
             if (head.kind == tier::ContextCheckpointKind::TurnRollback &&
                 head.frontier <= frontier) {
                 tier::DiskCheckpointImageTarget image;
-                image.frontier         = head.frontier;
-                image.hash             = head.hash;
-                image.kind             = head.kind;
-                image.flash_next_state = impl_->image(entry.rollback_image);
-                image.writable         = entry.capture_done;
+                image.frontier     = head.frontier;
+                image.hash         = head.hash;
+                image.kind         = head.kind;
+                image.continuation = impl_->image(entry.rollback_image);
+                image.writable     = entry.capture_done;
                 target.checkpoint_images.push_back(image);
                 entry.rollback_frontier = head.frontier;
             }
