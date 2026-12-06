@@ -46,6 +46,32 @@ composition, choices/regex, provisional tool-argument events, and message-relati
 HIP kernels, cache formats, dispatch ordering, tuning constants, and AMD measurements require
 native CUDA evaluation. AMD MTP and C12/C16 execution are outside the current product contract.
 
+### December 6 review: `dffe22bd..f44b8e84f`
+
+Reviewed every commit after `dffe22bd` in `ninfer-amd-r9700` experimental through `f44b8e84f`
+(2026-11-17); `ninfer-amd-r9700-2` holds no commit beyond it. The fork's executor and KV-pressure
+policy descend from ours, so the executor ports map onto the shared `ConcurrentExecutor`, which
+the 27B and Flash-Next RAM-on paths use. The final designs are ported and adapted, not copied.
+
+| Fork commit | Item | Decision |
+|---|---|---|
+| `82f4ecace`, `7605b0b2b` | Latest-first KV pressure: one blocked lane beside a peer opens pressure; no incumbent epoch, drain or queued-replacement transaction; newer-only victims; ingress waits for suspended or blocked work; resume margin; all-or-nothing donor shrink | Ported (final `7605b0b2b` rules) |
+| `dbc4fa504`, `789dad11e` | Retained-lane reclaim: release only what a reservation needs; no host wait while peers can run; protect a parked admission's fork source and victims; pressure planning releases nothing; capture a retained lane a reuse does not extend | Ported with adaptations: a victim whose save would wait for a disk write is passed over instead of making the reclaim pending; saves are recorded per retained continuation so a later admission does not save it again; Flash-Next implements the extension test from its reuse frontier. Engine-fatal diagnostics dump and `CapacityExhausted` not ported |
+| `e64148457`, `789dad11e` | Parked admission re-fits before reserving; an unfundable reservation requeues as a stale plan; a requeued untouched in-place admission keeps its retained conversation | Ported (`789dad11e` form: a refusal after the re-fit stays Engine-fatal) |
+| `d55d9cb9e` | Tool grammar: previews and draft masks walk one matcher with accept/rollback; each `</tool_call>` candidate decoded once | Ported. Our pinned xgrammar has no `max_tokens`/`max_chars` budget rules, so no forked fallback is kept. The linear `decode_call` rewrite is not ported: with each candidate decoded once, per-round work no longer grows with output length, and the rewrite changes which blank-run LF frames a value |
+| `03dd5b828` | A live-credit probe that cannot fit evicts nothing; ordinary entries go before system prefixes (LRU) | Ported, with the largest-hole test accounting for block alignment |
+| `1a0c58104` | 32 HTTP workers beyond the generation capacity | Ported |
+| `665400f94` | Media private-range filter matches 198.18.0.0/15 | Ported |
+| `5f55920dc` | Disk cache registry survives a rejected duplicate open | Ported |
+| `8f0a04f26` | Adaptive round-time samples skip rounds that overlap KV copies | Ported for the 27B DFlash path only; MTP execution is disabled and Flash-Next and DeepSeek use static tables |
+| `ccf0a4b14` | Checkpoint restore H2D on the copy stream | Deferred: 27B only, a few ms per restore |
+| `f82847557` | Skip unobservable DFlash prefill context appends | Deferred: prefill-only, small |
+| `dbc4fa504` (decode membership rebuild) | Rebuild membership after a donor shrink | Rejected: draft width is already clamped to the reserved window; the fork's failure needed MTP |
+| `5dcce7659`, `c5f94c5c9`, `3972065cc`, `9c8cf9fd8`, `d677d3015` | `/v1/score` 499, gfx1201 chunk cap, HIP graph allowance, MTP fold, R9700 GDN prefill | Not applicable |
+| `76e15df5d`, `48a8b33a2`, `64a22d7fd`, `c3ce4772b`, `b2763e488`, `254db26f0`, `ea9102835` | AMD KV codecs (NVFP4/TQ), packed-attention partitions, DFlash attention tuning | Not applicable: AMD kernels and cache formats; our helper runs only routed experts |
+| `d3376fddb`, `87f1ca64b`, `2e1f5895a`, `67b28aa97`, `ad5e5e4a5`, `a36528e57` | Test isolation, benchmark and measurement tooling, shellcheck config | No action: fork tooling |
+| `432f112fa`, `dc50c3014`, `fde0bd864`, `b8fdcb1f6`, `c4077a745`, `ee1fd827c`, `48d7bce69`, `1aff0526d`, `a86da8a9b`, `f315fc08c`, `6bdf09568`, `6c90592a4`, `f44b8e84f`, merges `bdfae65ea`, `4c7acd60b`, `879d0042a`, `ccbe9f815`, `468447b9e` | JSON whitespace (already ported), tests, measurements, docs, merges | No action |
+
 ## Review of 27df5a34..92835052 (2026-11-09)
 
 Reviewed all 237 commits at the fetched `upstream/dev` snapshot (2026-10-19 through
