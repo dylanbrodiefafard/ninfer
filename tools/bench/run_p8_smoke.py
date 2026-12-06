@@ -12,9 +12,8 @@ requests, run concurrently):
   forced close whenever the limit was reached, followed by a non-empty answer.
 - none: thinking disabled (`reasoning_effort: "none"`, Anthropic `thinking.type: "disabled"`).
   No reasoning may be returned and the answer must be non-empty.
-- xhigh: an effort the model does not expose. HTTP 400 before generation, with code
-  `reasoning_effort_not_supported` (OpenAI) or an `invalid_request_error` naming the effort
-  (Anthropic).
+- xhigh: the Qwen3.6-family templates' highest effort, which DeepSeek accepts as an alias of
+  `max` (budget 100). The turn must reason and answer.
 
 Every generating check also requires HTTP 200, the protocol's natural stop reason, no stream
 protocol defects and no DSML, think or special-token markup in the answer. Multi-turn DSML tool
@@ -94,22 +93,13 @@ def reasoning_limit(result: ChatResult) -> dict | None:
 def evaluate(
     check: str, protocol: str, result: ChatResult, codegen: dict, sandbox_dir: Path
 ) -> list[str]:
-    if check == "xhigh":
-        if result.status != 400:
-            return [f"expected HTTP 400, got {result.status}"]
-        error = (result.error or {}).get("error") or {}
-        if protocol == "openai" and error.get("code") != "reasoning_effort_not_supported":
-            return [f"error code {error.get('code')!r}"]
-        if protocol == "anthropic" and (
-            error.get("type") != "invalid_request_error" or "xhigh" not in error.get("message", "")
-        ):
-            return [f"error {error!r}"]
-        return []
     problems = common_problems(protocol, result)
     if problems and result.status != 200:
         return problems
     if check == "none" and result.reasoning:
         problems.append("reasoning returned with thinking disabled")
+    if check == "xhigh" and not result.reasoning:
+        problems.append("no reasoning at xhigh effort")
     if check == "budget":
         limit = reasoning_limit(result)
         if limit is None:

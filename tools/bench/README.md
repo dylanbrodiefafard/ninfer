@@ -416,7 +416,7 @@ synthetic content: the fixture project `fixtures/agent_project` with its tasks i
 
 - `run_p8_smoke.py`: the P8 smoke prompts on OpenAI and Anthropic, streaming and not: a
   codegen task whose code must pass its unittest module, a 64-token reasoning cap, a `none`-effort
-  turn and the `xhigh` rejection.
+  turn and an `xhigh` turn (DeepSeek's alias of `max`).
 - `run_agent_loop.py`: multi-turn coding-agent tasks at concurrency levels. The model's
   read_file, list_dir, write_file, grep and run_tests calls execute for real in per-task
   sandboxes (`agent_sandbox.py`: paths confined to the sandbox, test runs in a child interpreter
@@ -431,11 +431,17 @@ synthetic content: the fixture project `fixtures/agent_project` with its tasks i
 - `analyze_mask_overlap.py`: per-round grammar-mask fill time and slack to the forward end
   from an Nsight Systems SQLite export of a node-traced server.
 - `acceptance_report.py`: the Markdown summary of a results directory against recorded numbers.
+- `compare_agent_runs.py`: two `run_agent_loop.py` runs side by side (for example two models,
+  each on its own endpoint and `--model`, with identical `--temperature`,
+  `--reasoning-effort`, seeds and limits): per-task success, tool-call validity and malformed
+  counts, turns per task, TTFT p50/p95, decode tok/s, task wall time and token counts, with the
+  request settings that differ between the runs flagged.
 - `mock_serve.py`: a mock server that replays canned OpenAI/Anthropic replies, including
   malformed tool calls and broken streams, for CPU dry runs.
 
 ```bash
-python3 tools/bench/run_agent_loop.py --port 18222 --levels 1 4 12 \
+python3 tools/bench/run_agent_loop.py --port 18222 --model deepseek --levels 1 4 12 \
   --sandbox-dir /path/on/nvme/sandboxes --output agent.json
+python3 tools/bench/compare_agent_runs.py --run flash-next fn/ --run deepseek ds/ --output compare.md
 python3 -m unittest tests.test_agent_loop   # every client against the mock server, CPU only
 ```

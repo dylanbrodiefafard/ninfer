@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic multi-turn coding-agent benchmark against a running ninfer-serve.
+"""Synthetic multi-turn coding-agent benchmark against a running OpenAI/Anthropic-compatible server.
 
 Each task is a small fix-the-bug or add-a-function exercise over the bundled fixture project
 (`fixtures/agent_project`, tasks in `fixtures/agent_tasks.json`). Every task runs in its own
@@ -11,7 +11,11 @@ error; it succeeds when the task's score modules pass against the pristine test 
 At each concurrency level C, C workers run that level's tasks from a shared queue. Tasks use
 the OpenAI Chat Completions tool format, except every `--anthropic-every`-th task, which uses
 Anthropic Messages tools. Assistant reasoning is returned in history, as DeepSeek's tool loop
-expects (the server keeps reasoning when tools are declared).
+expects (the server keeps reasoning when tools are declared). `--model` names the served model id;
+`--temperature` and `--reasoning-effort`, when given, are sent with every request (OpenAI
+`reasoning_effort`, Anthropic `output_config.effort`), so two servers can be compared under the
+same request settings (compare_agent_runs.py). The report records the server's /v1/models and, for
+ninfer-serve, its /metrics.json engine settings and scheduler load before and after each level.
 
 Per turn it records validity (every call names a declared tool with JSON-object arguments valid
 against its schema; the finish reason matches the presence of calls; no DSML, think or special
@@ -47,9 +51,19 @@ SYSTEM_PROMPT = (
     "the tests. Keep changes minimal and do not edit the tests. When the task is complete and the "
     "tests pass, reply with a short summary and no tool call."
 )
-# Markup that must never appear in answer text or tool arguments: DSML call framing, think tags
-# and DeepSeek special-token spellings.
-LEAK_MARKERS = ("｜DSML｜", "<think>", "</think>", "<｜")
+# Markup that must never appear in answer text or tool arguments: think tags, DeepSeek's DSML call
+# framing and special-token spellings, and the Qwen3.6-family tool-call tags and turn tokens. One
+# set serves every model, so a comparison applies the same check to both.
+LEAK_MARKERS = (
+    "｜DSML｜",
+    "<think>",
+    "</think>",
+    "<｜",
+    "<tool_call>",
+    "</tool_call>",
+    "<|im_start|>",
+    "<|im_end|>",
+)
 OPENAI_TOOLS = [
     {
         "type": "function",
@@ -110,21 +124,27 @@ class Conversation:
 
     def body(self, turn: int) -> dict:
         body: dict = {
-            "model": "deepseek",
+            "model": self.args.model,
             "messages": self.messages,
             "max_tokens": self.args.max_tokens,
             "seed": self.seed + turn,
             "stream": self.args.stream,
         }
+        if self.args.temperature is not None:
+            body["temperature"] = self.args.temperature
         if self.protocol == "openai":
             body["tools"] = OPENAI_TOOLS
             body["thinking_token_budget"] = self.args.thinking_budget
+            if self.args.reasoning_effort is not None:
+                body["reasoning_effort"] = self.args.reasoning_effort
             if self.args.stream:
                 body["stream_options"] = {"include_usage": True}
         else:
             body["system"] = SYSTEM_PROMPT
             body["tools"] = ANTHROPIC_TOOLS
             body["thinking"] = {"type": "enabled", "budget_tokens": self.args.thinking_budget}
+            if self.args.reasoning_effort is not None:
+                body["output_config"] = {"effort": self.args.reasoning_effort}
         return body
 
     def append(self, result: ChatResult, tool_results: list[tuple[str, str, bool]]) -> None:
@@ -298,7 +318,13 @@ def turn_record(turn: int, protocol: str, result: ChatResult) -> dict:
         "leaked": leaked(result),
         "defects": result.defects,
         "prompt_tokens": result.usage.get("prompt_tokens", result.usage.get("input_tokens")),
+        "cached_prompt_tokens": (result.usage.get("prompt_tokens_details") or {}).get(
+            "cached_tokens"
+        ),
         "completion_tokens": result.completion_tokens,
+        "reasoning_tokens": (result.usage.get("completion_tokens_details") or {}).get(
+            "reasoning_tokens"
+        ),
         "ttft_s": result.server_ttft_s if timing else result.ttft_s,
         "ttft_source": "server" if timing else "client",
         "client_ttft_s": result.ttft_s,
@@ -309,6 +335,32 @@ def turn_record(turn: int, protocol: str, result: ChatResult) -> dict:
         "decode_ms": timing["decode"]["ms"] if timing else None,
         "wall_s": round(result.wall_s, 3),
     }
+
+
+def server_snapshot(endpoint: Endpoint) -> dict:
+    """The server's /v1/models list and, from ninfer-serve's /metrics.json, its engine settings
+    (sampler, model, speculation) and scheduler load; a missing or failing route is recorded as
+    its error, since other OpenAI-compatible servers need not provide it."""
+    snapshot: dict = {"unix_s": round(time.time(), 3)}
+    for key, path in (("models", "/v1/models"), ("metrics", "/metrics.json")):
+        try:
+            status, data = endpoint.get(path)
+        except OSError as error:
+            snapshot[key] = {"error": f"{type(error).__name__}: {error}"}
+            continue
+        try:
+            payload = json.loads(data) if status == 200 else None
+        except ValueError:
+            payload = None
+        if payload is None:
+            snapshot[key] = {"error": f"HTTP {status}" if status != 200 else "not JSON"}
+        elif key == "metrics":
+            snapshot[key] = {
+                part: payload.get(part) for part in ("engine", "scheduler") if part in payload
+            }
+        else:
+            snapshot[key] = payload
+    return snapshot
 
 
 def quantiles(values: list[float]) -> dict:
@@ -477,6 +529,15 @@ def main() -> int:
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--model", required=True, help="the model id sent in every request")
+    parser.add_argument(
+        "--temperature", type=float, help="sent with every request; omitted: the server default"
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        help="sent with every request (OpenAI reasoning_effort, Anthropic output_config.effort); "
+        "omitted: the server's default effort",
+    )
     parser.add_argument("--levels", type=int, nargs="+", default=[1, 4, 12])
     parser.add_argument(
         "--tasks",
@@ -515,6 +576,7 @@ def main() -> int:
         "levels": [],
         "records": {},
         "settings": {k: str(v) for k, v in vars(args).items()},
+        "server": {},
     }
     code = 0
     deadline = time.perf_counter() + (args.deadline if args.deadline is not None else float("inf"))
@@ -531,6 +593,7 @@ def main() -> int:
 
     try:
         for level, count in zip(args.levels, counts, strict=True):
+            report["server"][f"before-c{level}"] = server_snapshot(endpoint)
             summary, records = run_level(
                 endpoint,
                 project,
@@ -542,6 +605,7 @@ def main() -> int:
                 lambda records, level=level: save_partial(level, records),
             )
             report.pop("partial", None)
+            report["server"][f"after-c{level}"] = server_snapshot(endpoint)
             report["levels"].append(summary)
             report["records"][str(level)] = records
             print(json.dumps(summary), flush=True)
