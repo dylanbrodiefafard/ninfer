@@ -168,41 +168,60 @@ def constrained_rows(
             ]
         )
     else:
-        by_level: dict[int, dict] = {}
+        # A level's measured waves of one kind pool into one rate: tokens over seconds, so a
+        # counterbalanced A B B A sequence weighs each wave by its decode time.
+        by_level: dict[int, dict[str, dict]] = {}
         for record in report:
-            by_level.setdefault(record["C"], {})[
-                "constrained" if record["constrained"] else "plain"
-            ] = record
-        invalid = sum(
-            len(r["invalid"]) if isinstance(r["invalid"], list) else r["invalid"]
-            for r in report
-            if r["constrained"]
-        )
+            if record["warmup"]:
+                continue
+            kind = "constrained" if record["constrained"] else "plain"
+            pooled = by_level.setdefault(record["C"], {}).setdefault(
+                kind,
+                {
+                    "waves": 0,
+                    "tokens": 0,
+                    "seconds": 0.0,
+                    "decode_tokens": 0,
+                    "decode_seconds": 0.0,
+                },
+            )
+            pooled["waves"] += 1
+            for key in ("tokens", "seconds", "decode_tokens", "decode_seconds"):
+                pooled[key] += record[key]
+        # Every constrained wave counts toward validity, warmup waves included.
+        invalid_by_level: dict[int, int] = {}
+        for record in report:
+            if record["constrained"]:
+                invalid_by_level[record["C"]] = invalid_by_level.get(record["C"], 0) + len(
+                    record["invalid"]
+                )
+        invalid = sum(invalid_by_level.values())
+
+        def rate(pooled: dict | None, tokens: str, seconds: str) -> float | None:
+            if not pooled or not pooled[seconds]:
+                return None
+            return pooled[tokens] / pooled[seconds]
+
         ratios = []
         for level, pair in sorted(by_level.items()):
             constrained, plain = pair.get("constrained"), pair.get("plain")
-            ratio = None
-            if (
-                constrained
-                and plain
-                and constrained.get("decode_tok_s")
-                and plain.get("decode_tok_s")
-            ):
-                ratio = constrained["decode_tok_s"] / plain["decode_tok_s"]
+            decode = (
+                rate(constrained, "decode_tokens", "decode_seconds"),
+                rate(plain, "decode_tokens", "decode_seconds"),
+            )
+            ratio = decode[0] / decode[1] if decode[0] and decode[1] else None
+            if ratio is not None:
                 ratios.append(ratio)
             recorded = baseline.get("aggregate_constrained_plain", {}).get(str(level), "-")
             detail.append(
                 [
                     f"C{level}",
-                    f"{fmt((constrained or {}).get('decode_tok_s'))} / {fmt((plain or {}).get('decode_tok_s'))}",
+                    f"{(constrained or {}).get('waves', 0)} / {(plain or {}).get('waves', 0)}",
+                    f"{fmt(decode[0])} / {fmt(decode[1])}",
                     fmt(ratio, 3),
-                    f"{fmt((constrained or {}).get('aggregate_tok_s'))} / {fmt((plain or {}).get('aggregate_tok_s'))}",
+                    f"{fmt(rate(constrained, 'tokens', 'seconds'))} / {fmt(rate(plain, 'tokens', 'seconds'))}",
                     str(recorded),
-                    str(
-                        len((constrained or {}).get("invalid", []))
-                        if isinstance((constrained or {}).get("invalid"), list)
-                        else (constrained or {}).get("invalid")
-                    ),
+                    str(invalid_by_level.get(level, 0)),
                 ]
             )
         passed = invalid == 0 and bool(ratios) and min(ratios) >= min_ratio
@@ -353,6 +372,7 @@ def main() -> int:
             table(
                 [
                     "C",
+                    "Measured waves constrained / plain",
                     "Decode tok/s constrained / plain",
                     "Ratio",
                     "Aggregate tok/s constrained / plain",

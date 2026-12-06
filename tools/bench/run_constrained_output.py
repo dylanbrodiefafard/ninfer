@@ -9,11 +9,21 @@ is checked against its schema; the matching unconstrained wave (the same prompts
 response_format or tools) gives the decode-rate reference. Sampling is the server default
 unless --temperature is given. Writes one JSON record per level and wave.
 
+Order: a server with adaptive expert residency moves records toward the traffic it serves, so a
+wave's speed depends on what ran before it; switching from other content (a coding-agent loop)
+to these news prompts sends a falling share of expert lookups to the host tail over the next
+several hundred rounds. Each level therefore first runs `--warmup-rounds` rounds of the same
+prompts whose rates are not compared, then `--rounds` measured rounds in counterbalanced order:
+constrained first in even rounds, plain first in odd ones (the default two rounds are A B B A).
+Warmup waves are still validated and are kept with `"warmup": true`.
+
 Rates: `aggregate_tok_s` is completion tokens over the wave's wall time (prefill and queueing
 included); `decode_tok_s` is the server's token-weighted decode rate over the wave's requests
 (`usage.prompt_tokens_details.ninfer.decode`: decode tokens over decode time, excluding prefill
-and queueing), the figure to compare constrained against unconstrained decode. `--kinds
-constrained` runs only the constrained waves (for a traced capture).
+and queueing), the figure to compare constrained against unconstrained decode. Each record also
+carries the raw `decode_tokens` and `decode_seconds`, so a comparison pools a level's measured
+waves of one kind (tokens over seconds) rather than averaging rates. `--kinds constrained` runs
+only the constrained waves (for a traced capture).
 """
 
 from __future__ import annotations
@@ -233,6 +243,8 @@ def wave(args, level: int, constrained: bool) -> dict:
         "per_request_tok_s": round(
             sum(r["tokens"] / r["seconds"] for r in results) / len(results), 2
         ),
+        "decode_tokens": decode_tokens,
+        "decode_seconds": round(decode_seconds, 4),
         "decode_tok_s": round(decode_tokens / decode_seconds, 2) if decode_seconds else None,
         "ttft_s_mean": round(sum(ttfts) / len(ttfts), 3) if ttfts else None,
         "ttft_s_max": round(max(ttfts), 3) if ttfts else None,
@@ -244,7 +256,18 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8012)
     parser.add_argument("--levels", type=int, nargs="+", default=[1, 4, 8, 12])
-    parser.add_argument("--rounds", type=int, default=1, help="waves per level and kind")
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=2,
+        help="measured rounds per level, each one wave per kind in alternating order",
+    )
+    parser.add_argument(
+        "--warmup-rounds",
+        type=int,
+        default=1,
+        help="rounds per level before the measured ones, settling adaptive expert residency",
+    )
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--thinking-budget", type=int, default=256)
     parser.add_argument("--temperature", type=float, default=None)
@@ -256,12 +279,20 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.rounds < 1 or args.warmup_rounds < 0:
+        parser.error("--rounds must be at least 1 and --warmup-rounds at least 0")
+    kinds = {"both": (True, False), "constrained": (True,), "plain": (False,)}[args.kinds]
     records = []
     for level in args.levels:
-        for _ in range(args.rounds):
-            kinds = {"both": (True, False), "constrained": (True,), "plain": (False,)}
-            for constrained in kinds[args.kinds]:
-                record = wave(args, level, constrained)
+        for index in range(args.warmup_rounds + args.rounds):
+            warmup = index < args.warmup_rounds
+            measured = index - args.warmup_rounds
+            order = kinds if warmup or measured % 2 == 0 else kinds[::-1]
+            for constrained in order:
+                record = wave(args, level, constrained) | {
+                    "warmup": warmup,
+                    "round": index if warmup else measured,
+                }
                 records.append(record)
                 print(
                     json.dumps(

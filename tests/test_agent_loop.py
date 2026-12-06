@@ -350,6 +350,26 @@ class SuiteClientsTest(TemporaryDirectoryTest):
         smoke = json.loads((self.tmp / "smoke.json").read_text())
         self.assertEqual(len(smoke["results"]), 16)
         self.assertTrue(all(smoke["checks"].values()))
+        # One warmup round, then the measured rounds in A B B A order at each level; the report
+        # pools the two measured waves of each kind.
+        waves = json.loads((self.tmp / "constrained-c1.json").read_text())
+        self.assertEqual(
+            [(w["C"], w["warmup"], w["round"], w["constrained"]) for w in waves],
+            [
+                (level, warmup, index, constrained)
+                for level in (1, 4)
+                for warmup, index, constrained in (
+                    (True, 0, True),
+                    (True, 0, False),
+                    (False, 0, True),
+                    (False, 0, False),
+                    (False, 1, False),
+                    (False, 1, True),
+                )
+            ],
+        )
+        _, detail = acceptance_report.constrained_rows(waves, None, {}, 0.9)
+        self.assertEqual([row[:2] for row in detail], [["C1", "2 / 2"], ["C4", "2 / 2"]])
 
     def test_smoke_rejects_a_wrong_answer_and_a_rejected_xhigh(self) -> None:
         class Wrong(Responder):

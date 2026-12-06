@@ -425,7 +425,9 @@ synthetic content: the fixture project `fixtures/agent_project` with its tasks i
   finish reasons, leaked markup and stream defects, and reports TTFT and decode rates per turn
   (server-reported on OpenAI turns, client-measured on Anthropic turns).
 - `run_constrained_output.py`: news-app schemas and a tool call, constrained against
-  unconstrained, with the server's decode rate per wave.
+  unconstrained, with the server's decode rate per wave. Each level runs a warmup round, then
+  measured rounds in A B B A order, because adaptive expert residency makes a wave's speed
+  depend on the traffic before it.
 - `run_long_context.py`: a needle question over a 32K and a 100K synthetic agent context, with
   TTFT and prefill rate.
 - `analyze_mask_overlap.py`: per-round grammar-mask fill time and slack to the forward end
