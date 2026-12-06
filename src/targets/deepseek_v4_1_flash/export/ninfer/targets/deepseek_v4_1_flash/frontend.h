@@ -55,6 +55,8 @@ public:
     // one; nullptr otherwise.
     [[nodiscard]] std::shared_ptr<const runtime::GenerationRecoveryContext>
     generation_recovery_context() const noexcept;
+    // Whether the prompt is a generation-recovery splice (Frontend::splice_recovery_prompt).
+    [[nodiscard]] bool recovery_splice() const noexcept;
     [[nodiscard]] explicit operator bool() const noexcept;
 
 private:
@@ -228,9 +230,13 @@ public:
      * feedback `insert` (GenerationRecoveryContext::recovery_insert: a system notice, or the
      * rejected call batch as the closed turn's DSML calls with one tool result each) and a
      * generation header that opens reasoning when `enable_thinking`
-     * (chat_encoding.h render_recovery_suffix). The prompt keeps `source`'s tools and output
-     * constraint and carries `recovery`. nullopt when the prefix does not end with a generation
-     * header, the insert is not of that shape, or it does not render.
+     * (chat_encoding.h render_recovery_suffix). The result equals prepare() of the conversation
+     * with those turns added: without declared tools and preserve_thinking, where the encoder
+     * drops the failed turn's reasoning, the prefix's reasoning-opening header token becomes the
+     * closed one instead of being followed by the reasoning close. The prompt keeps `source`'s
+     * tools and output constraint, carries `recovery` and is a recovery_splice(). nullopt when the
+     * prefix does not end with a generation header, the insert is not of that shape, or it does
+     * not render.
      */
     [[nodiscard]] std::optional<PreparedPrompt> splice_recovery_prompt(
         std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,

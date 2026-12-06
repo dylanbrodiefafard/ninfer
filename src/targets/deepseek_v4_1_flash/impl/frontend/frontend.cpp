@@ -29,6 +29,8 @@ struct PreparedPromptData {
     std::shared_ptr<const fi::TokenGrammarData> grammar;
     // A thinking chat's generation-recovery context; nullptr for token prompts.
     std::shared_ptr<const runtime::GenerationRecoveryContext> recovery;
+    // The prompt is a generation-recovery splice (splice_recovery_prompt).
+    bool recovery_splice = false;
 };
 
 namespace {
@@ -237,6 +239,10 @@ double PreparedPrompt::prepare_seconds() const noexcept {
 std::shared_ptr<const runtime::GenerationRecoveryContext>
 PreparedPrompt::generation_recovery_context() const noexcept {
     return data_ == nullptr ? nullptr : data_->recovery;
+}
+
+bool PreparedPrompt::recovery_splice() const noexcept {
+    return data_ != nullptr && data_->recovery_splice;
 }
 
 PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
@@ -736,8 +742,16 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
 std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
     std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking) const {
-    const std::optional<bool> reasoning_open = open_generation_header(prefix);
+    std::optional<bool> reasoning_open = open_generation_header(prefix);
     if (!reasoning_open || insert.empty()) { return std::nullopt; }
+    // Without declared tools and preserved reasoning, the encoder drops the reasoning of every
+    // assistant turn before the latest user or system turn, which the inserted notice becomes:
+    // the failed turn renders with the closed generation header and no reasoning. Its header
+    // token is replaced in place; a retry resumes at the turn checkpoint before it either way.
+    if (*reasoning_open && !source.options.preserve_thinking && source.options.tool_jsons.empty()) {
+        prefix.back()  = fi::kThinkCloseToken;
+        reasoning_open = false;
+    }
     try {
         const auto start = std::chrono::steady_clock::now();
         const std::vector<TokenId> suffix =
@@ -750,7 +764,8 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
         data->tools               = source.options.tool_jsons;
         data->grammar =
             grammar_->compile(data->tools, enable_thinking, source.options.output_constraint);
-        data->recovery = std::move(recovery);
+        data->recovery        = std::move(recovery);
+        data->recovery_splice = true;
         data->prepare_seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         return PreparedPrompt(std::move(data));

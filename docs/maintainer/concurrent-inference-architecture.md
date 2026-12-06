@@ -168,7 +168,8 @@ lists the mapping) with completion reservation and chunked execution off:
 - **Cancelled prefill revert.** A cache-writing request that continues a retained lane or a host
   tier entry first makes the resumed state its lane's turn checkpoint
   (`Program::checkpoint_position`, the slot and DSpark-ring copies; a checkpoint rewind is already
-  there), which only the prompt's completing step replaces. `revert_cancelled_prefill_lane`
+  there), which only the prompt's completing step replaces; after a revert it stays the lane's
+  checkpoint until the next completed prompt. `revert_cancelled_prefill_lane`
   rewinds to it (`Program::retain_at_checkpoint`), returns the pages past it and retains the lane
   with the resumed tokens and next input; cold and disposable prefills close their lanes.
 - **Prefill interruption.** `prefill_suspendable` is true while a lane prefills: each prefill step
@@ -178,7 +179,9 @@ lists the mapping) with completion reservation and chunked execution off:
 - **Generation recovery.** The DeepSeek frontend supplies `runtime::GenerationRecoveryContext`
   and a native-format splice (the failed turn closed with empty reasoning and content, the
   rejected DSML batch or a system notice, the generation header). A retry retains its lane and
-  `copy_reusable_prompt` returns the prompt, so the spliced plan resumes at the turn checkpoint.
+  `copy_reusable_prompt` returns the prompt, so the spliced plan resumes at the turn checkpoint;
+  the splice's completing step keeps that checkpoint (`TurnCheckpoint::KeepExisting`), which the
+  client's next turn extends.
   `decode_batch` arms the cycle exit of reasoning p-less rows and reports it in
   `cycle_exclusions`.
 - **Host tiers.** With the opt-in RAM tier (owned by `runtime::kv_tiers::HostTiers`, to which the

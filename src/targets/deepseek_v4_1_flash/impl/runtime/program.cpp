@@ -895,7 +895,8 @@ void Program::run_prefill_round(const std::function<void()>& forward) {
 }
 
 void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
-                              bool last_logits, SampledToken* sample, const RoundMasks* masks) {
+                              bool last_logits, SampledToken* sample, const RoundMasks* masks,
+                              TurnCheckpoint turn_checkpoint) {
     LaneControl& l        = lanes_[static_cast<std::size_t>(lane)];
     const auto t          = static_cast<std::int32_t>(tokens.size());
     cudaStream_t s        = device_.stream;
@@ -915,11 +916,12 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     // sub-chunk completes a prompt of P positions and takes the lane's turn checkpoint at P - 1;
     // its second entry, the column before, is that checkpoint's compressor commit. A one-token
     // prompt has no earlier position to resume at.
-    const bool checkpoint = sample != nullptr && p0 + t >= 2;
-    std::int32_t* commit  = words + std::ptrdiff_t{kInputRows} * t;
-    commit[0]             = t - 1;
-    commit[1]             = t - 2;
-    ForwardBuffers& b     = forward_->buffers();
+    const bool checkpoint =
+        sample != nullptr && p0 + t >= 2 && turn_checkpoint == TurnCheckpoint::Capture;
+    std::int32_t* commit = words + std::ptrdiff_t{kInputRows} * t;
+    commit[0]            = t - 1;
+    commit[1]            = t - 2;
+    ForwardBuffers& b    = forward_->buffers();
     CUDA_CHECK(cudaMemcpyAsync(b.commit_columns.data, commit,
                                (checkpoint && t >= 2 ? 2 : 1) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
@@ -991,7 +993,7 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
 }
 
 PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remaining,
-                                  const RoundMasks* masks) {
+                                  const RoundMasks* masks, TurnCheckpoint turn_checkpoint) {
     require_no_pending_verify();
     LaneControl& l = open_control(lane);
     if (remaining.empty()) {
@@ -1002,6 +1004,7 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         throw std::invalid_argument("DeepSeek program: the prompt exceeds the lane's reservation");
     }
     validate_tokens(remaining.first(n));
+    const TurnCheckpoint completing = l.checkpoint ? turn_checkpoint : TurnCheckpoint::Capture;
     PrefillStep step;
     step.consumed    = static_cast<std::int32_t>(n);
     step.complete    = n == remaining.size();
@@ -1010,7 +1013,7 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         const std::size_t count = std::min(chunk, n - first);
         const bool last         = first + count == n;
         prefill_forward(lane, remaining.subspan(first, count), Append{}, false,
-                        last && step.complete ? &step.next : nullptr, masks);
+                        last && step.complete ? &step.next : nullptr, masks, completing);
     }
     service_expert_movement(false);
     return step;
@@ -1535,7 +1538,8 @@ void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Appe
         for (std::size_t first = 0; first < tokens.size(); first += chunk) {
             const std::size_t count = std::min(chunk, tokens.size() - first);
             prefill_forward(lane, tokens.subspan(first, count), append,
-                            first + count == tokens.size(), nullptr);
+                            first + count == tokens.size(), nullptr, nullptr,
+                            TurnCheckpoint::Capture);
         }
         return;
     }

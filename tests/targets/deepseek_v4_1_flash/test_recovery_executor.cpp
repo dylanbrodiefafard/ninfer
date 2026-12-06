@@ -92,10 +92,12 @@ public:
         fields.requested_output_tokens = options.requested_output_tokens;
         fields.effective_output_tokens = options.requested_output_tokens;
         fields.effective_limit_reason  = ninfer::FinishReason::OutputLimit;
-        fields.lifetime_admission      = {1, 1, 0};
-        fields.admission               = fields.lifetime_admission;
-        fields.window_output_tokens    = options.requested_output_tokens;
-        fields.transient_alignment     = 1;
+        // One page for any request: the probe covers the retry flow, not the executor's page
+        // admission of a retry (whose spliced prompt must fit the pages the original admitted).
+        fields.lifetime_admission   = {1, 1, 0};
+        fields.admission            = fields.lifetime_admission;
+        fields.window_output_tokens = options.requested_output_tokens;
+        fields.transient_alignment  = 1;
         // A prefill step, the decoded tokens and each retry's prefill step and first token.
         fields.service_work_quanta =
             1 + options.requested_output_tokens +

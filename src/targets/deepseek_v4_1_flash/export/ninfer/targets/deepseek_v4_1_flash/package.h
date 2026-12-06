@@ -50,19 +50,22 @@
 // Program lane at the exact state of the tokens it appended: its prompt and every published token
 // but the last, or every published token when a cancelled round appended the last one. A later
 // request whose prompt extends those tokens by at least Program::minimum_held_append() tokens
-// continues the lane; one that extends only the tokens before the lane's turn checkpoint (its last
-// prompt's final position minus one, Program::checkpoint) rewinds the lane there first; a
+// continues the lane; one that extends only the tokens before the lane's turn checkpoint
+// (Program::checkpoint: its last captured prompt's final position minus one, or the state a
+// reverted continuation resumed) rewinds the lane there first; a
 // disposable request (cache_write: false) forks it into another lane and
 // leaves it unchanged. A cancelled prefill of a cache-writing request that continued retained or
-// restored state returns the lane to retention at the state it resumed: that state is the lane's
-// turn checkpoint until the prompt completes (Program::checkpoint_position), and the pages past
-// it return to the pool. Any other cancelled prefill, a request without prefix reuse and a failed
-// request release their lanes.
+// restored state returns the lane to retention at the state it resumed: the continuation makes
+// that state the lane's turn checkpoint before its first step (Program::checkpoint_position), so
+// the earlier turn checkpoint is gone once the continuation starts at the frontier, and the pages
+// past it return to the pool. Any other cancelled prefill, a request without prefix reuse and a
+// failed request release their lanes.
 //
 // Generation recovery (runtime::GenerationRecoveryContext, the frontend's DeepSeek splice): a
 // retry retains its lane and continues it at the turn checkpoint of its prompt (the spliced prompt
 // drops the failed attempt's tokens), so only the closing turn, the feedback and the generation
-// header are prefilled. While a request reasons, each decode round arms the cycle exit of its
+// header are prefilled, and keeps that checkpoint (TurnCheckpoint::KeepExisting), which the
+// client's next turn extends. While a request reasons, each decode round arms the cycle exit of its
 // first sampled token (runtime/contract/typical_cycle.h).
 //
 // Host KV tiers (opt-in --kv-ram-capacity, with the SSD tier --kv-disk-* behind it): before the
@@ -125,6 +128,9 @@ private:
     bool reuse_ = false;
     // False: a disposable turn, which forks a retained lane instead of consuming it.
     bool cache_write_ = true;
+    // The prompt is a generation-recovery splice: its completing step keeps the lane's turn
+    // checkpoint (Program's TurnCheckpoint::KeepExisting) instead of taking its own.
+    bool recovery_splice_ = false;
 };
 
 /** A base plan bound to the executor lane it was planned for. */
@@ -301,9 +307,8 @@ public:
                                             std::uint32_t& rewrite_frontier) const;
 
     // Ends a prefilling lane's cancelled request. A cache-writing request that continued retained
-    // or restored state returns the lane to retention exactly at the state it resumed, which the
-    // lane's turn checkpoint holds until the prompt completes (true); any other lane is left to
-    // the executor to close (false).
+    // or restored state returns the lane to retention at the state it resumed, which is then also
+    // its turn checkpoint (true); any other lane is left to the executor to close (false).
     [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t lane);
 
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;

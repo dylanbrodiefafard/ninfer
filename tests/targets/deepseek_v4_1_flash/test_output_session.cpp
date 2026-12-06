@@ -225,6 +225,40 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
               std::equal(first->token_ids().begin(), first->token_ids().end() - 1,
                          plain->token_ids().begin(), plain->token_ids().end() - 1),
           "a non-thinking splice differs only in its header");
+    // Without tools or preserved reasoning the encoder drops the failed turn's reasoning: both
+    // attempts' splices equal the dropped renders, and differ from the prefix only in its header.
+    {
+        ninfer::PromptInput chat;
+        chat.messages.push_back(text_message(ninfer::ChatRole::User, "Explain the build."));
+        const Tokens chat_ids = prepared_tokens(frontend, chat);
+        const std::optional<ds::PreparedPrompt> dropped =
+            frontend.splice_recovery_prompt(chat_ids, chat, notice, context, true);
+        ninfer::PromptInput chat_notice = chat;
+        chat_notice.messages.push_back(ninfer::ChatMessage{.role = ninfer::ChatRole::Assistant});
+        chat_notice.messages.insert(chat_notice.messages.end(), notice.begin(), notice.end());
+        check(dropped && dropped->recovery_splice() &&
+                  Tokens(dropped->token_ids().begin(), dropped->token_ids().end()) ==
+                      prepared_tokens(frontend, chat_notice),
+              "a dropped-reasoning notice splice is the native conversation");
+        check(dropped &&
+                  std::equal(chat_ids.begin(), chat_ids.end() - 1, dropped->token_ids().begin()) &&
+                  dropped->token_ids()[chat_ids.size() - 1] == fi::kThinkCloseToken,
+              "a dropped-reasoning splice rewrites only the prefix's header token");
+        const std::optional<ds::PreparedPrompt> dropped_two =
+            dropped ? frontend.splice_recovery_prompt(
+                          Tokens(dropped->token_ids().begin(), dropped->token_ids().end()), chat,
+                          second_notice, context, true)
+                    : std::nullopt;
+        ninfer::PromptInput chat_two = chat_notice;
+        chat_two.messages.push_back(ninfer::ChatMessage{.role = ninfer::ChatRole::Assistant});
+        chat_two.messages.insert(chat_two.messages.end(), second_notice.begin(),
+                                 second_notice.end());
+        check(dropped_two &&
+                  Tokens(dropped_two->token_ids().begin(), dropped_two->token_ids().end()) ==
+                      prepared_tokens(frontend, chat_two),
+              "a second dropped-reasoning splice is the native conversation");
+        check(!prompt.recovery_splice(), "a prepared prompt is not a splice");
+    }
     check(!frontend.splice_recovery_prompt(Tokens(prompt_ids.begin(), prompt_ids.end() - 1), input,
                                            notice, context, true) &&
               !frontend.splice_recovery_prompt(prompt_ids, input, {}, context, true),

@@ -228,6 +228,8 @@ public:
         // may consume a retained lane (false: a disposable turn, which forks one).
         bool allow_reuse = false;
         bool cache_write = true;
+        // Whether the prompt's completing step takes the lane's turn checkpoint.
+        TurnCheckpoint turn_checkpoint = TurnCheckpoint::Capture;
         runtime::BeginSummary begin;
         // Published output tokens of the request; every one but the last is appended.
         std::vector<TokenId> generated;
@@ -248,7 +250,7 @@ public:
         // Prefill of a cache-writing request that continues retained or restored state: the
         // frontier it resumed at, whose state the lane's turn checkpoint holds until the prompt
         // completes, and the retained next input there, so a cancelled prefill returns the lane to
-        // retention exactly as it was (revert_cancelled_prefill_lane).
+        // retention at that state and tokens (revert_cancelled_prefill_lane).
         struct Revert {
             std::uint32_t frontier = 0;
             TokenId next_input     = 0;
@@ -782,8 +784,8 @@ public:
         prefill_rows.at(0)              = entry_lane(entry);
         const RoundMasks masks{.masked = row_masked,
                                .fill   = mask_fill(std::span(prefill_rows).first(1))};
-        const PrefillStep step =
-            program.prefill_step(*entry.lane, remaining, row_masked[0] != 0 ? &masks : nullptr);
+        const PrefillStep step = program.prefill_step(
+            *entry.lane, remaining, row_masked[0] != 0 ? &masks : nullptr, entry.turn_checkpoint);
         if (step.complete && row_masked[0] != 0) {
             if (const std::exception_ptr error = program.mask_errors()[0]) {
                 std::rethrow_exception(error);
@@ -946,10 +948,11 @@ EngineProgram::plan_request_base(const PreparedPrompt& prompt,
         }
         base.suppressed_tokens_.push_back(token);
     }
-    base.token_logprobs_ = options.token_logprobs;
-    base.retain_         = options.allow_prefix_reuse;
-    base.reuse_          = options.allow_prefix_reuse && !options.force_cold_prefill;
-    base.cache_write_    = options.cache_write;
+    base.token_logprobs_  = options.token_logprobs;
+    base.retain_          = options.allow_prefix_reuse;
+    base.reuse_           = options.allow_prefix_reuse && !options.force_cold_prefill;
+    base.cache_write_     = options.cache_write;
+    base.recovery_splice_ = prompt.recovery_splice();
     Program::validate_sampling(
         lane_sampling(base.sampling_, base.suppressed_tokens_, base.token_logprobs_));
     return base;
@@ -1150,6 +1153,8 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     entry.appended       = reuse;
     entry.output         = output;
     entry.reserve_tokens = base.reserve_tokens_;
+    entry.turn_checkpoint =
+        base.recovery_splice_ ? TurnCheckpoint::KeepExisting : TurnCheckpoint::Capture;
     entry.token_logprobs = base.token_logprobs_;
     entry.allow_reuse    = base.retain_;
     entry.cache_write    = base.cache_write_;
@@ -1234,7 +1239,10 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     if (self.dspark && !logprobs) {
         if (std::optional<runtime::BatchedGeneratedRound> round =
                 self.speculative_round(lanes, budgets)) {
-            std::copy_n(excluded.begin(), batch, round->cycle_exclusions.begin());
+            // A failed row reports no exclusion: its token is never published.
+            for (std::size_t row = 0; row < batch; ++row) {
+                round->cycle_exclusions.at(row) = excluded.at(row) && !round->row_errors.at(row);
+            }
             return *round;
         }
     }
@@ -1265,6 +1273,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
             // The row sampled unrestricted, so its token is discarded: it fails alone, holds no
             // pending round and its lane is released, as row_errors requires.
             round.row_errors.at(row) = mask_errors[row];
+            excluded.at(row)         = false;
             self.close(entry);
             continue;
         }

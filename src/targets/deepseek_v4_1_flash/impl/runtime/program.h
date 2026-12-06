@@ -203,6 +203,13 @@ struct PrefillStep {
     SampledToken next; // valid when complete
 };
 
+/** Whether the prefill_step that completes a prompt takes the lane's turn checkpoint at the
+ *  prompt's last position minus one (Capture) or leaves the lane's existing checkpoint in place
+ *  (KeepExisting; a lane without one captures). A generation-recovery splice keeps the checkpoint
+ *  of the prompt it retries, which the client's next turn extends; no later turn shares the
+ *  splice's own last position. */
+enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting };
+
 /**
  * Owns the request state of `lanes` lanes, the forward workspace and graphs, the Engram feeder and
  * the expert placement, all on `device` (its stream runs every forward). Construction validates
@@ -348,8 +355,9 @@ public:
     // need no copy: the pool is append-only, and rows at positions P - 1 and later stay invisible
     // until a forward at those positions rewrites them. So a later request whose prompt shares only
     // the first P - 1 tokens (a re-rendered generation opener, a turn whose reasoning was dropped,
-    // a regenerated reply) resumes there exactly. A prompt of one token takes none. The checkpoint
-    // lasts until the next completed prompt, checkpoint_position or the lane's close.
+    // a regenerated reply) resumes there exactly. A prompt of one token takes none, and a step
+    // given TurnCheckpoint::KeepExisting keeps an existing one. The checkpoint lasts until the next
+    // completed prompt that captures, checkpoint_position or the lane's close.
 
     // The lane's turn checkpoint position, if any.
     [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
@@ -416,12 +424,15 @@ public:
     /**
      * Appends the first min(remaining.size(), kSuperChunkTokens) tokens of `remaining` (the
      * prompt tokens not yet appended, non-empty) to the lane in prefill sub-chunks; when that
-     * completes the prompt, samples the first output token, under `masks` (one row) when given.
-     * Throws std::invalid_argument for a closed lane, a token outside the vocabulary or an append
-     * beyond the reservation.
+     * completes the prompt, samples the first output token, under `masks` (one row) when given,
+     * and takes or keeps the turn checkpoint as `turn_checkpoint` says. Throws
+     * std::invalid_argument for a closed lane, a token outside the vocabulary or an append beyond
+     * the reservation.
      */
-    [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining,
-                                           const RoundMasks* masks = nullptr);
+    [[nodiscard]] PrefillStep
+    prefill_step(Lane lane, std::span<const std::int32_t> remaining,
+                 const RoundMasks* masks        = nullptr,
+                 TurnCheckpoint turn_checkpoint = TurnCheckpoint::Capture);
 
     /**
      * One decode round: lanes[i] (distinct, open, below its reservation) appends tokens[i], and
@@ -604,9 +615,11 @@ private:
     // `positions` (device I32 over those columns; -1 skips a column). A no-op without DSpark.
     void project_features(std::int32_t tokens, const Tensor& positions);
     // One prefill forward of `tokens` (at most prefill_chunk) of one lane, its routes and
-    // all-position logits to the sinks; samples the next token when `sample` is set.
+    // all-position logits to the sinks; samples the next token when `sample` is set, and then
+    // takes the turn checkpoint when `turn_checkpoint` is Capture.
     void prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
-                         bool last_logits, SampledToken* sample, const RoundMasks* masks = nullptr);
+                         bool last_logits, SampledToken* sample, const RoundMasks* masks,
+                         TurnCheckpoint turn_checkpoint);
     void advance(LaneControl& control, std::span<const std::int32_t> tokens);
     void emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink);
     void emit_logits(std::int64_t first, std::int32_t count, const LogitsSink& sink);
