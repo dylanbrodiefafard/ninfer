@@ -107,7 +107,9 @@ weight_filenames() {
       printf '%s\n' ngram_table.int8.bin
       ;;
     NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS)
-      printf '%s\n' deepseek-v4.1-flash-gsq-rco-coder.ninfer
+      # The Engine test's DSpark Engine needs the companion; the plain artifact serves the rest.
+      printf '%s\n' deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer \
+        deepseek-v4.1-flash-gsq-rco-coder.ninfer
       ;;
     NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM)
       printf '%s\n' deepseek-v4.1-engram-iq4nl.bin
@@ -126,11 +128,11 @@ weight_tests() {
       ;;
     NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS)
       echo "DeepSeek-V4.1-Flash frontend and grammar tests (its vocabulary resource);" \
-        "ninfer_iq_clamped_experts_real_test; ninfer_deepseek_v4_1_flash_engine_real_test and" \
-        "the helper tests (HIP builds, NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI) with the Engram tier"
+        "ninfer_iq_clamped_experts_real_test; ninfer_deepseek_v4_1_flash_engine_real_test" \
+        "(with the Engram tier)"
       ;;
     NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM)
-      echo "ninfer_deepseek_v4_1_flash_engine_real_test and helper tests (HIP builds)"
+      echo "ninfer_deepseek_v4_1_flash_engine_real_test"
       ;;
   esac
 }

@@ -257,20 +257,20 @@ proposal reads and preservation through EOS before an ordinary decode. The CPU-o
 ordering and direct kernel/codebook words without a model artifact.
 
 `ninfer_deepseek_v4_1_flash_engine_real_test` needs `NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS`
-(`deepseek-v4.1-flash-gsq-rco-coder.ninfer`, with its DSpark companion) and
+(`deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer`, with its DSpark companion) and
 `NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM` (`deepseek-v4.1-engram-iq4nl.bin`); with
-`NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI` set in a HIP-enabled build every Engine it starts splits
-its routed experts with that R9700. The same build registers four helper modes of
-`ninfer_deepseek_v4_1_flash_helper_real_test`, which need all three variables and run one
-process each, since a poisoned helper keeps its bank until exit: `engine_fault` (a join fault in
+`NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI` set in a HIP-enabled build every Engine it starts splits its
+routed experts with that R9700. The same build registers four helper modes of
+`ninfer_deepseek_v4_1_flash_helper_real_test`, which need all three variables and run one process
+each (the residency fault retains the helper's memory until exit): `engine_fault` (a join fault in
 the first prefill round fails both submitted requests with the helper's `HipError`, the Engine
-reports itself unavailable and rejects a later submit, and teardown completes), `program_fault`
-(a faulted decode round commits nothing and the poisoned helper refuses the next decode and
-prefill), `residency_fault` (an expired x4 copy of a scripted helper/RAM exchange fails its
-boundary, commits nothing, and teardown keeps the RAM pool, the helper set and the placement's
-pinned memory) and `residency_schedule` (adaptive residency with poisoned freed slots across
-DSpark rounds and a 40,000-token prefill: finite logits, both exchange kinds, a commit at a
-prefill boundary, and every record's bytes verified at the end).
+reports itself unavailable and rejects a later submit, and teardown completes), `program_fault` (a
+faulted decode round commits nothing and the poisoned helper refuses the next decode and prefill),
+`residency_fault` (an expired x4 copy of a scripted helper/RAM exchange fails its boundary, commits
+nothing, and teardown keeps the RAM pool, the helper set and the placement's pinned memory) and
+`residency_schedule` (adaptive residency with poisoned freed slots across DSpark rounds and a
+40,000-token prefill: finite logits, both exchange kinds, exchanges in flight across prefill
+boundaries, and every record's bytes verified at the end).
 
 `ninfer_flash_next_kv_tiers_test` needs no artifact: at real GDN/PLE/QSA geometry it checks the
 complete base (116,139,008-byte) and DFlash2 (158,287,104-byte) continuations and canonical QSA

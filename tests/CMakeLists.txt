@@ -698,9 +698,10 @@ ninfer_add_op_test(ninfer_iq_lane_decode_test SOURCES ops/test_iq_lane_decode.cu
 ninfer_add_op_test(ninfer_iq_expert_partition_test
   SOURCES ops/test_iq_expert_partition.cpp
   LIBRARIES ninfer_ops)
-# Both sweeps are a few dozen small launches, quick under every compute-sanitizer tool.
-set_property(TEST ninfer_iq_lane_decode_test ninfer_iq_expert_partition_test
-  APPEND PROPERTY LABELS sanitizer racecheck)
+# About sixty small launches of every partition, prefill-route and route-count kernel: the sweep
+# joins the sanitizer and racecheck sets unchanged. The lane decode test's kernel is a test harness
+# around device functions that iq_clamped_experts' sanitizer cases run in production kernels.
+set_property(TEST ninfer_iq_expert_partition_test APPEND PROPERTY LABELS sanitizer racecheck)
 ninfer_add_op_test(ninfer_i8g32_quantize_test
   SOURCES ops/test_i8g32_quantize.cpp
   LIBRARIES ninfer_ops)
@@ -931,12 +932,13 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
 
   # deepseek-v4.1-flash with its R9700 expert helper (NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI) on the
   # real artifact and Engram tier: injected helper faults at Engine and Program level, and adaptive
-  # residency under a stress schedule. One process per mode: a poisoned helper keeps its bank
-  # until exit.
+  # residency under a stress schedule. One process per mode: the residency fault retains the
+  # helper's memory until exit, and a failed mode cannot leave state behind for the next.
   add_executable(ninfer_deepseek_v4_1_flash_helper_real_test
     targets/deepseek_v4_1_flash/test_helper_real.cpp)
   ninfer_internal_includes(ninfer_deepseek_v4_1_flash_helper_real_test)
   target_include_directories(ninfer_deepseek_v4_1_flash_helper_real_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/src/targets/deepseek_v4_1_flash/export
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_27b/export

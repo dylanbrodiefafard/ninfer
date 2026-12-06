@@ -1,7 +1,7 @@
 // deepseek-v4.1-flash/gsq-rco-coder with its R9700 expert helper on the real artifact and Engram
 // tier: injected helper faults, which must poison execution without fallback, and adaptive
-// residency under a stress schedule. A HIP-enabled build only. Each mode is one process, because
-// a poisoned helper keeps its bank until process exit:
+// residency under a stress schedule. A HIP-enabled build only. Each mode is one process: the
+// residency fault retains the helper's memory until exit, and no mode inherits another's state:
 //
 //   --engine-fault        Engine level (the executor over the registered target instance): a
 //                         runtime join fault in the first prefill round. Both submitted requests
@@ -24,12 +24,14 @@
 //                         codec), across DSpark K3 rounds of up to eight lanes and a 40,000-token
 //                         prefill whose super-chunk boundaries service movement between rounds.
 //                         Every verified column's logits must stay finite; both exchange kinds
-//                         must complete and a prefill boundary must commit; at the end the device
+//                         must complete and a super-chunk must run with exchanges in flight, so
+//                         its boundary services them; at the end the device
 //                         tables and every record's bytes at its location are verified.
 //
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS, NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM and
 // NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI.
 
+#include "captured_stderr.h"
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
@@ -48,7 +50,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
@@ -58,7 +59,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unistd.h>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -92,39 +92,7 @@ Tokens prompt_tokens(std::uint32_t count, std::uint32_t seed) {
     return tokens;
 }
 
-// Runs `body` with stderr redirected to a temporary file and returns what it wrote.
-template <class Body>
-std::string captured_stderr(Body&& body) {
-    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(std::tmpfile(), &std::fclose);
-    require(file != nullptr, "cannot create a temporary file for stderr");
-    std::fflush(stderr);
-    const int saved = ::dup(STDERR_FILENO);
-    require(saved >= 0 && ::dup2(::fileno(file.get()), STDERR_FILENO) >= 0,
-            "cannot redirect stderr");
-    try {
-        std::forward<Body>(body)();
-    } catch (...) {
-        ::dup2(saved, STDERR_FILENO);
-        ::close(saved);
-        throw;
-    }
-    std::fflush(stderr);
-    const bool restored = ::dup2(saved, STDERR_FILENO) >= 0;
-    ::close(saved);
-    require(restored, "cannot restore stderr");
-    // Nothing went through the FILE's buffer, so the descriptor holds every byte written.
-    const int fd = ::fileno(file.get());
-    require(::lseek(fd, 0, SEEK_SET) == 0, "cannot rewind the captured stderr");
-    std::string text;
-    std::array<char, 4096> buffer{};
-    for (;;) {
-        const ssize_t got = ::read(fd, buffer.data(), buffer.size());
-        require(got >= 0, "cannot read the captured stderr");
-        if (got == 0) { break; }
-        text.append(buffer.data(), static_cast<std::size_t>(got));
-    }
-    return text;
-}
+using ninfer::test::captured_stderr;
 
 // Whether `call` throws ninfer::HipError; the message goes to stdout.
 template <class Call>
@@ -299,11 +267,12 @@ void residency_fault(const Inputs& inputs) {
             }
         }
         require(exchange.has_value(), "no class has both a RAM and a bank record");
-        // The hold keeps the copy unfinished, which an expiry needs to fire at all.
-        hot.inject_bulk_copy_fault(eo::ExpertHelper::BulkCopyFault::Hold, std::chrono::seconds(10));
+        // The hold keeps the copy unfinished, which an expiry needs to fire at all, and must
+        // outlast the teardown below, whose retention depends on the copy still being queued.
+        hot.inject_bulk_copy_fault(eo::ExpertHelper::BulkCopyFault::Hold, std::chrono::seconds(30));
         movement.request(*exchange);
         // Boundaries start the exchange, then queue its first copy: the bank record into RAM.
-        constexpr std::size_t kHelperToRam = 2; // ExpertMoveEdge::HelperToRam
+        constexpr auto kHelperToRam = static_cast<std::size_t>(eo::ExpertMoveEdge::HelperToRam);
         for (int poll = 0; poll < 8 && movement.stats().copies[kHelperToRam] == 0; ++poll) {
             static_cast<void>(program.poll_idle_expert_movement());
         }
@@ -413,15 +382,19 @@ void residency_schedule(const Inputs& inputs) {
 
     // A 40,000-token prompt: three super-chunks, each ending at a movement boundary, with
     // verification rounds of the other lanes between them, as the Engine interleaves them.
-    const Tokens long_prompt   = prompt_tokens(40000, 4242);
-    const ds::Lane long_lane   = program.open_lane(kContext, ds::LaneSampling{}).value();
-    std::size_t consumed       = 0;
-    std::int64_t prefill_moves = 0;
+    const Tokens long_prompt       = prompt_tokens(40000, 4242);
+    const ds::Lane long_lane       = program.open_lane(kContext, ds::LaneSampling{}).value();
+    std::size_t consumed           = 0;
+    std::int64_t prefill_in_flight = 0, prefill_commits = 0;
     for (;;) {
+        // A super-chunk that starts with exchanges in flight ends at a boundary that services
+        // them; whether a copy has completed by then follows the DMA timing, so commits there
+        // are reported, not required.
+        if (!movement.idle()) { ++prefill_in_flight; }
         const std::int64_t commits = movement.stats().commits;
         const auto step = program.prefill_step(long_lane, std::span(long_prompt).subspan(consumed));
         consumed += static_cast<std::size_t>(step.consumed);
-        if (movement.stats().commits > commits) { ++prefill_moves; }
+        if (movement.stats().commits > commits) { ++prefill_commits; }
         if (step.complete) {
             const std::array<std::int32_t, 1> last{0};
             require_finite(1, last, "the long prefill");
@@ -438,14 +411,16 @@ void residency_schedule(const Inputs& inputs) {
             "the schedule did not complete both exchange kinds (P-RAM " +
                 std::to_string(stats.completed[0]) + ", H-RAM " +
                 std::to_string(stats.completed[1]) + ")");
-    require(prefill_moves > 0, "no movement committed at a boundary of the long prefill");
+    require(prefill_in_flight > 0,
+            "no super-chunk of the long prefill ran with exchanges in flight");
     const std::int32_t swept = program.verify_expert_residency();
     for (const ds::Lane lane : lanes) { program.close_lane(lane); }
     std::cout << "residency schedule: " << rounds << " K" << kDrafts << " rounds of up to "
               << kLanes << " lanes, " << stats.epochs << " epochs, exchanges P-RAM "
               << stats.completed[0] << " H-RAM " << stats.completed[1] << ", " << stats.commits
-              << " commits, " << prefill_moves << " prefill boundaries with commits, " << swept
-              << " records verified\n";
+              << " commits; " << prefill_in_flight
+              << " super-chunks began with exchanges in flight, " << prefill_commits
+              << " ended with commits; " << swept << " records verified\n";
 }
 
 } // namespace

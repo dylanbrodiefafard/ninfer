@@ -53,18 +53,31 @@ Notes on scope:
     (`NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE`), for `ninfer_qwen3_8_flash_next_engine_real_test`
     and every `ninfer_qwen3_8_flash_next_*_real_test` mode; the artifact alone for
     `ninfer_artifact_direct_stream_real_test`.
-  - deepseek-v4.1-flash: `deepseek-v4.1-flash-gsq-rco-coder.ninfer` with its DSpark companion
-    (`NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS`) and `deepseek-v4.1-engram-iq4nl.bin`
-    (`NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM`), for `ninfer_deepseek_v4_1_flash_engine_real_test`;
+  - deepseek-v4.1-flash: `deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer`, the artifact with
+    its DSpark companion (`NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS`), and
+    `deepseek-v4.1-engram-iq4nl.bin` (`NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM`), for
+    `ninfer_deepseek_v4_1_flash_engine_real_test`;
     the artifact alone for `ninfer_iq_clamped_experts_real_test`.
-- The expert-helper tests are part of gate 5 too. They need the HIP-enabled tree of the
+- The expert-helper tests are part of gate 5 too. They run in the HIP-enabled tree of the
   [dual-card development container](code-quality.md#opt-in-dual-card-development-container),
-  with the R9700 visible and its address in `NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI` and
-  `NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI` beside the variables above. There they run
-  `ctest -L hip -R '_real_test$'` (`ninfer_qwen3_8_flash_next_helper_real_test`, every
-  `ninfer_deepseek_v4_1_flash_helper_*_real_test` and `ninfer_iq_clamped_experts_helper_real_test`)
+  which `run-unit-tests.sh` does not drive, so the variables above (container paths) and the
+  R9700's address are passed by hand:
+
+  ```bash
+  docker exec -e NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS=... \
+    -e NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE=... \
+    -e NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS=... -e NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM=... \
+    -e NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI=DOMAIN:BUS:DEVICE.FUNCTION \
+    -e NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI=DOMAIN:BUS:DEVICE.FUNCTION ninfer-builder-dual-gpu \
+    ctest --test-dir /build/helper --output-on-failure \
+      -R '_helper_.*real_test$|^ninfer_deepseek_v4_1_flash_engine_real_test$'
+  ```
+
+  That runs `ninfer_qwen3_8_flash_next_helper_real_test`, every
+  `ninfer_deepseek_v4_1_flash_helper_*_real_test`, `ninfer_iq_clamped_experts_helper_real_test`
   and `ninfer_deepseek_v4_1_flash_engine_real_test` again, which with the helper variable set
-  splits every Engine's routed experts with the R9700.
+  splits every Engine's routed experts with the R9700 under static residency;
+  `ninfer_deepseek_v4_1_flash_helper_residency_schedule_real_test` covers adaptive residency.
 - Gates 6 to 8 run the sanitizer set: the Ops the qwen3.8-27b NVFP4 DFlash2 flow dispatches and
   the RTX 5090 Ops of the other identities whose tests are registered in it, with reduced
   `--sanitizer` cases for the suites whose full sweep is too slow or too large
