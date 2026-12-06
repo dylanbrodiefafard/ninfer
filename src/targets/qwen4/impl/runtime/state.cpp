@@ -133,11 +133,10 @@ ops::QsaPagedState qsa_view(const PagedKVPool& pool, ops::QsaKvFormat format, st
                               .block_tables = pool.block_tables()};
 }
 
-} // namespace
-
-State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_tokens,
-             ops::QsaKvFormat format, DflashExecution dflash)
-    : lanes_(lanes), format_(format) {
+// Validates the constructor arguments and returns one lane's capacity: the context in whole QSA
+// pages (the native capacity is itself a page multiple).
+std::int32_t checked_lane_capacity(std::int32_t lanes, std::int32_t context_tokens,
+                                   std::int64_t pool_tokens) {
     if (lanes < 1 || lanes > kMaxLanes) {
         throw std::invalid_argument("qwen4 State: lanes must be in [1, " +
                                     std::to_string(kMaxLanes) + "]");
@@ -151,8 +150,22 @@ State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_
         throw std::invalid_argument("qwen4 State: the QSA pool must hold 1 to "
                                     "2^24 pages");
     }
-    // Whole QSA pages; the native capacity is itself a page multiple.
-    lane_capacity_ = static_cast<std::int32_t>(pages_of(context_tokens) * kPageTokens);
+    return static_cast<std::int32_t>(pages_of(context_tokens) * kPageTokens);
+}
+
+} // namespace
+
+std::size_t State::device_bytes(std::int32_t lanes, std::int32_t context_tokens,
+                                std::int64_t pool_tokens, ops::QsaKvFormat format,
+                                DflashExecution dflash) {
+    const std::int32_t lane_capacity = checked_lane_capacity(lanes, context_tokens, pool_tokens);
+    return plan_state(lanes, lane_capacity, pages_of(pool_tokens), format, dflash).bytes;
+}
+
+State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_tokens,
+             ops::QsaKvFormat format, DflashExecution dflash)
+    : lanes_(lanes), lane_capacity_(checked_lane_capacity(lanes, context_tokens, pool_tokens)),
+      format_(format) {
     const StateLayout layout =
         plan_state(lanes, lane_capacity_, pages_of(pool_tokens), format, dflash);
     backing_ = DeviceBuffer(layout.bytes);

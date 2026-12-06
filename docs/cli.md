@@ -400,9 +400,15 @@ Only when that budget cannot hold every record does startup leave the coldest re
 compiled per-record routing prior, in pinned host memory that the experts read through its
 mapping (each such read crosses PCIe, so a tail slows decode); the pool keeps all of its pages.
 Serve reports the split as `experts-resident=<bytes>+host-tail=<bytes>`, the CLI as
-`gpu routed experts`. A prompt is processed in 16,384-token super-chunks of `--prefill-chunk`-token
-steps; the super-chunk is the unit between which other requests decode and a short prompt may
-start. A complete DFlash2 companion enables adaptive drafting automatically with a full shared
+`gpu routed experts`. Its `--kv-capacity auto` reserves `--max-concurrency` × `--max-context`
+tokens when they fit beside every routed record, and otherwise the largest whole-page pool that
+does (at least one request's whole context; startup fails below that), after the weights, the
+Program's activations, workspace and drafter, 2 MiB per CUDA Graph it captures, 32 MiB of runtime
+slack and `--kv-capacity-headroom`; at 12 requests of 128K context that is about 964K tokens.
+Flash-Next processes a prompt in 16,384-token super-chunks of `--prefill-chunk`-token sub-chunks,
+layer-major so that a layer's streamed expert records serve every sub-chunk; Qwen4-35B-A3B, which
+streams no records, prefills one `--prefill-chunk` sub-chunk per super-chunk. The super-chunk is
+the unit between which other requests decode and a short prompt may start. A complete DFlash2 companion enables adaptive drafting automatically with a full shared
 proposal head and a startup ceiling: K3 for Flash-Next on the primary alone, K5 with
 `--expert-helper-pci`, and K7 for Qwen4-35B-A3B. `--spec none` disables it; `--spec dflash --draft-tokens K` fixes K
 in [0,7] (the drafter's block of eight bounds it), and `--adaptive-draft` turns that value into

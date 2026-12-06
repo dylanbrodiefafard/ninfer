@@ -200,7 +200,7 @@ void require_equal(const Tokens& actual, const Tokens& expected, const std::stri
 // --program-parity --------------------------------------------------------------------------
 
 constexpr std::uint32_t kParityContext = 20480;
-constexpr std::uint32_t kParityPrompt  = 17000; // two super-chunks
+constexpr std::uint32_t kParityPrompt  = 17000; // crosses a 16,384-token boundary
 constexpr std::uint32_t kParityOutputs = 64;
 
 // One lane's prefill of `prompt` and greedy decode to kParityOutputs tokens.
@@ -282,6 +282,37 @@ void resident_tail_parity(const Inputs& inputs) {
                   "host-tail Program against all-resident greedy decode");
     std::cout << "resident tail: " << tail_records << " records from host memory, "
               << expected.size() << " tokens equal after a " << prompt.size() << "-token prompt\n";
+}
+
+// --automatic-pool -----------------------------------------------------------------------------
+
+// At the widest configuration (every lane, a 128K context and the largest DFlash2 graph set) the
+// automatic pool cannot reach every lane's whole context. It must then size the pool from the
+// planned Program bytes so that every routed record stays resident, keep the planned headroom
+// free, and still hold one lane's whole context; a request then runs on it.
+void automatic_pool(const Inputs& inputs) {
+    constexpr std::uint32_t kLanes       = fn::kMaxLanes;
+    constexpr std::uint32_t kContext     = 131072;
+    Inputs speculative                   = inputs;
+    speculative.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
+    speculative.speculative.draft_tokens = fn::kDflashMaxK;
+    ninfer::EngineOptions options        = engine_options(speculative, kLanes, kContext, 1);
+    options.kv_capacity                  = ninfer::KvCapacityPolicy::automatic();
+    ninfer::Engine engine(options);
+    const ninfer::MemorySummary memory = engine.memory_summary();
+    require(memory.expert_tail_bytes == 0, "the automatic pool left " +
+                                               std::to_string(memory.expert_tail_bytes) +
+                                               " routed-record bytes in the host tail");
+    require(memory.kv_capacity >= kContext && memory.kv_capacity < kLanes * kContext,
+            "the automatic pool of " + std::to_string(memory.kv_capacity) +
+                " tokens is not between one lane's and every lane's context");
+    require(memory.available_after_startup_bytes >= memory.kv_capacity_headroom_bytes,
+            "startup left less than the automatic headroom free");
+    const auto result = run(engine, prompt_tokens(kParityPrompt, 7), 16);
+    require(result.generated_token_ids.size() == 16, "a request did not run on the automatic pool");
+    std::cout << "automatic pool: " << memory.kv_capacity << " tokens for " << kLanes
+              << " lanes of " << kContext << ", every record resident, "
+              << memory.available_after_startup_bytes / (1U << 20U) << " MiB free after startup\n";
 }
 #else
 // The slot cache's F3 flex slots, which resident experts do not have.
@@ -2807,6 +2838,8 @@ int main(int argc, char** argv) {
 #ifdef NINFER_QWEN4_RESIDENT_EXPERTS
         } else if (mode == "--resident-tail") {
             resident_tail_parity(inputs);
+        } else if (mode == "--automatic-pool") {
+            automatic_pool(inputs);
 #else
         } else if (mode == "--flex-refill") {
             flex_refill_parity(inputs);
@@ -2876,7 +2909,7 @@ int main(int argc, char** argv) {
                    "--dflash-live-tiers|"
                    "--conversation-bench|--conversation-ram-bench|--mixer-split-diagnostic|"
 #ifdef NINFER_QWEN4_RESIDENT_EXPERTS
-                   "--resident-tail|"
+                   "--resident-tail|--automatic-pool|"
 #else
                    "--flex-refill|"
 #endif

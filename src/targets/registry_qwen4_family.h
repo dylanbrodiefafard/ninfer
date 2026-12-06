@@ -58,9 +58,10 @@ template <class TargetPackage>
 Qwen4FamilyInstance<TargetPackage>::~Qwen4FamilyInstance() = default;
 
 // A Qwen4-family target allocates the dense backing first, builds its Program over the remaining
-// memory (QSA state, then the expert cache) and loads routed experts after the dense pass. The KV
-// capacity is not traded against device memory by a sizing curve; Automatic reserves
-// max_concurrency * max_context tokens.
+// memory (QSA state, then the routed experts) and loads routed experts after the dense pass. The
+// Program, not a sizing curve, resolves Automatic KV capacity: max_concurrency * max_context
+// tokens, which the slot cache's records follow; with resident experts, capped at the pages that
+// fit beside every routed record (ProgramOptions::kv_capacity_tokens).
 template <class Package>
 ConstructedTarget construct_qwen4_family(const EngineOptions& options, DeviceContext& device,
                                          const artifact::Reader& reader,
@@ -95,7 +96,8 @@ ConstructedTarget construct_qwen4_family(const EngineOptions& options, DeviceCon
     runtime::KvCapacityResolution& resolved    = instance->kv_capacity_resolution;
     resolved.mode                              = options.kv_capacity.mode;
     resolved.main_page_groups                  = pages;
-    resolved.maximum_main_page_groups          = pages;
+    resolved.maximum_main_page_groups          = memory.kv_capacity_max_page_groups;
+    resolved.automatic_headroom_bytes          = memory.kv_capacity_headroom_bytes;
     resolved.resolved_tokens                   = memory.kv_capacity;
     resolved.minimum_runtime_reservation_bytes = memory.sequence.capacity_bytes;
     resolved.runtime_reservation_bytes         = memory.sequence.capacity_bytes;

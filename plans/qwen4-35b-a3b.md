@@ -578,7 +578,7 @@ F3 expert records are not used: on Flash-Next, all-NVFP4-GPTQ experts measured K
 
 Assumptions: usable device memory is 31.84 GiB (32,607 MiB as the driver reports it); the
 widest decode is C8 at verify width 8 (K7), 64 columns per round, with graphs for K0–7 at every
-C; prefill uses 4,096-token sub-chunks within 16,384-token super-chunks; NVFP4 QSA KV costs
+C; prefill uses 4,096-token sub-chunks, one per super-chunk (§9.15); NVFP4 QSA KV costs
 9,720 bytes per token (Flash-Next's 11.4 KiB per token scaled from 12 to 10 QSA layers). Each
 lane's two continuation images (GDN, PLE and logits) live in a pinned host slab, about 1 GB for
 eight lanes, and use no device memory. Idle retention holds pages inside the 600K pool.
@@ -606,6 +606,11 @@ The workspace estimate is the least certain row:
 | 1.6 GiB | 3.77 GiB |
 | 3.0 GiB | 2.37 GiB |
 | 4.0 GiB | 1.37 GiB |
+
+The measured layout (§9.15) replaces these estimates. `--kv-capacity auto` turns the spare into
+pool pages: it reserves every lane's whole context when that fits beside every routed record and
+everything else the Program allocates, and otherwise the largest whole-page pool that does, so
+no setting of `--max-concurrency` and `--max-context` pushes records into the host tail.
 
 ## 7. Expert placement and tail policy
 
@@ -2104,6 +2109,47 @@ The design's acceptance bar is +6% on mixed content at C4 and C8 with no cell be
 (`out/qwen4/designs/per_request_width_design.md`, about 4K changed lines); C8 already misses it
 in replay. Not pursued: the batch-wide picker stays. Revisit if serving logs show batches whose
 rows differ more than half prose, half code.
+
+### 9.15 VRAM: automatic pool beside every resident record (2026-12-06)
+
+`--kv-capacity auto` used to reserve `--max-concurrency` × `--max-context` tokens and leave the
+records whatever remained, so at C12 and a 128K context it asked for 1,572,864 tokens and put
+5.67 GiB of records in the host tail. The resident leaf now plans the pool before construction
+(`automatic_pool_tokens`, `src/targets/qwen4/impl/runtime/program.cpp`): measured free memory
+less the Forward and drafter bytes (both computed by the same static `device_bytes` functions
+their constructors allocate by), every record, 2 MiB per CUDA Graph it will capture
+(`kGraphAllowanceBytes`; measured 46 MiB for 26 graphs at C1, 376 MiB for 208 at C8, 572 MiB for
+312 at C12), the record pass's read-slot registration, 32 MiB of runtime slack and
+`--kv-capacity-headroom`. The pool is the largest whole-page count within that, capped at every
+lane's context and at least one lane's (startup fails below that). Its super-chunk is also one
+`--prefill-chunk` sub-chunk: records stream no windows, so layer-major order over four
+sub-chunks amortized nothing while holding 277 MB of super-chunk activations.
+
+Device memory beyond weights and KV at C12, 600K pool, Engine defaults: GDN and other lane state
+77 MB per lane, chunk activations 429 MB at the 16,384-token super-chunk (152 MB at 4,096), GDN
+block workspace 439 MB, verification records 147 MB, drafter 100 MB, graphs 572 MiB, CUDA context
+about 505 MiB (255 MiB of it the default device-stack reservation).
+
+| `ninfer-serve`, `--kv-capacity auto` | Pool tokens | Free after startup | Host tail |
+|---|---:|---:|---:|
+| C1, 128K context | 131,072 (whole) | 9.15 GiB | 0 |
+| C8, 128K | 1,026,112 | 104 MiB | 0 |
+| C12, 128K | 963,968 | 112 MiB | 0 |
+| C12, 32K | 393,216 (whole) | 5.27 GiB | 0 |
+
+The real-artifact `automatic-pool` test checks the C12, 128K, K7 case: no tail, the pool between
+one and every lane's context, the headroom free, and a request runs.
+
+Prefill, `ninfer-serve` single-request needle-in-a-haystack protocol, HEAD and this build
+interleaved in one session: adjacent pairs differ by −0.3% at 32K and −0.1% at 128K and 240K,
+inside the 1.8% that two HEAD runs differ by. Decode round time is unchanged. Enqueueing a
+16,384-token step's four super-chunks back to back with one synchronization recovered nothing
+measurable and was not kept.
+
+Not pursued: a global 2,048-token prefill chunk (−3.3% prefill); separate exchange-variant graph
+B captures, about 176 MiB at C12, which would cost a host round trip per round; a smaller device
+stack limit, about 160 MiB, which risks lazy-growth failures during a request; splitting the GDN
+block workspace at 2,048 tokens, 211 MB, prefill cost unmeasured.
 
 ## 10. Risks
 

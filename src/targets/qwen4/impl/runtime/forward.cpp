@@ -230,10 +230,8 @@ void reserve(WorkspaceLayoutBuilder& builder, std::size_t bytes) {
 // MoE block allocates its scratch in a scope and then calls Ops that allocate their own workspace
 // above it and release it on return; sampling runs at the top level.
 std::size_t plan_work_bytes(const ModelView& model, const ForwardOptions& options,
-                            const State& state) {
+                            std::int32_t lanes, std::int32_t capacity) {
     const std::int32_t max_tokens = batch_columns(options);
-    const std::int32_t lanes      = state.lanes();
-    const std::int32_t capacity   = state.lane_capacity();
     const std::int32_t selected   = selected_slots(options.select_budget);
     // Selection workspace grows with the query count but not monotonically with the visible
     // prefix (its score rows are chunked by prefix length), and the attention split count, and so
@@ -514,10 +512,19 @@ std::size_t Forward::plan_activation_bytes(const ForwardOptions& options) {
 void Forward::validate(const ForwardOptions& options) { static_cast<void>(validated(options)); }
 
 std::size_t Forward::device_bytes(const ModelView& model, const ForwardOptions& options,
-                                  const State& state) {
+                                  std::int32_t lanes, std::int32_t lane_capacity) {
     const ForwardOptions checked = validated(options);
-    return plan_activation_bytes(checked) + plan_verify_bytes(checked, state.lanes()) +
-           plan_staging_bytes(checked, state.lanes()) + plan_work_bytes(model, checked, state);
+    return plan_activation_bytes(checked) + plan_verify_bytes(checked, lanes) +
+           plan_staging_bytes(checked, lanes) +
+           plan_work_bytes(model, checked, lanes, lane_capacity);
+}
+
+std::size_t Forward::graph_count(const ForwardOptions& options, std::int32_t lanes) noexcept {
+    const std::size_t decode      = options.logits == LogitColumns::Last ? 2 : 0;
+    const std::size_t speculative = options.dflash_features == DflashExecution::Enabled
+                                        ? 3 * static_cast<std::size_t>(options.max_verify_width)
+                                        : 0;
+    return static_cast<std::size_t>(lanes) * (decode + speculative);
 }
 
 Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder, ExpertStorage& experts,
@@ -540,7 +547,7 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder, Exp
 #endif
       activations_(plan_activation_bytes(options_) + plan_verify_bytes(options_, state.lanes()) +
                    plan_staging_bytes(options_, state.lanes())),
-      work_(plan_work_bytes(model, options_, state)),
+      work_(plan_work_bytes(model, options_, state.lanes(), state.lane_capacity())),
       chunk_(allocate_chunk(activations_, options_)),
       verify_(allocate_verify(activations_, options_, state.lanes())),
       staging_(allocate_staging(activations_, options_, state.lanes())),
@@ -645,6 +652,12 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder, Exp
     }
     if (drafter_ != nullptr) {
         timed_startup_phase("speculative-graph-capture", [&] { capture_spec_graphs(); });
+    }
+    // The Program plans graph memory from graph_count before any graph exists.
+    if (measures_graphs() && graph_memory_.count != graph_count(options_, state_.lanes())) {
+        throw std::logic_error("qwen4 Forward: captured " + std::to_string(graph_memory_.count) +
+                               " graphs, not the planned " +
+                               std::to_string(graph_count(options_, state_.lanes())));
     }
     feature_columns_ = 0;
     // Bound last, once nothing in the constructor can throw: the destructor, which unbinds, runs

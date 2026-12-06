@@ -151,8 +151,10 @@ budget cannot hold every record. Sensitive projections are FP8, the
 small control classes BF16, and the token embedding BF16 in mapped host memory. Its external
 8-bit n-gram table (`--ngram-table`) stays on disk and is read through the shared paged row store,
 with only a small RAM row cache by default and the same opt-in `--ngram-ram-capacity` tier as
-Flash-Next. Its shared NVFP4 (or BF16) QSA pool is sized for 600K tokens across one to eight
-concurrent requests, with the Flash-Next scheduling, retention and RAM/SSD continuation contract.
+Flash-Next. Its shared NVFP4 (or BF16) QSA pool (automatic: every lane's context, capped at the
+whole pages that fit beside every routed record and at least one lane's context) serves one to
+twelve concurrent requests with the Flash-Next scheduling, retention and RAM/SSD continuation
+contract, except that its prefill interrupts at `--prefill-chunk` boundaries.
 MTP execution stays disabled; its optional causal DFlash2 companion is the only drafter, chain-only
 K0–7 with the shared online picker, and MTP enters the product only if the plan's DFlash2/MTP A/B
 shows that it wins.

@@ -111,6 +111,12 @@ public:
     State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_tokens,
           ops::QsaKvFormat format, DflashExecution dflash = DflashExecution::Disabled);
 
+    // The device bytes of the one allocation a State of these arguments makes, before it exists;
+    // validates and throws as the constructor does. Monotone in pool_tokens.
+    [[nodiscard]] static std::size_t device_bytes(std::int32_t lanes, std::int32_t context_tokens,
+                                                  std::int64_t pool_tokens, ops::QsaKvFormat format,
+                                                  DflashExecution dflash);
+
     State(const State&)            = delete;
     State& operator=(const State&) = delete;
 

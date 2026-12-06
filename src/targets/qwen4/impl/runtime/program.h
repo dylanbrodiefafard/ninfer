@@ -91,12 +91,17 @@ struct ProgramOptions {
     // n-gram history; decode graphs are captured for every batch size 1 .. lanes.
     std::int32_t lanes = 1;
     // Tokens of QSA state shared by all lanes (the --kv-capacity pool, rounded up to whole
-    // 64-token pages; for example 500K tokens at 4 lanes or 600K at 6). nullopt: lanes *
-    // context_tokens, so every lane can reach the full context. The routed-expert records take the
-    // device memory left after it. The slot cache's pool also lends it whole extents of pages no
-    // lane reserves (KvExpertExtents); with resident experts every whole free extent stays with
-    // the pool.
+    // 64-token pages; for example 500K tokens at 4 lanes or 600K at 6). nullopt sizes it
+    // automatically to lanes * context_tokens, so every lane can reach the full context. The slot
+    // cache's records take the device memory left after it, and its pool also lends the cache
+    // whole extents of pages no lane reserves (KvExpertExtents). With resident experts the
+    // automatic pool is at most the whole pages that fit beside every routed record and
+    // everything else the Program allocates (automatic_pool_tokens in program.cpp), and at least
+    // one lane's whole context; every whole free extent stays with the pool.
     std::optional<std::int64_t> kv_capacity_tokens;
+    // Resident experts' automatic pool only: device bytes it leaves free besides the Program's own
+    // kPostCaptureHeadroomBytes, for other users of the GPU (the Engine's --kv-capacity-headroom).
+    std::size_t kv_capacity_headroom_bytes = 0;
     // Storage format of the QSA K/V planes; NVFP4G16 (about 11.4 KiB of QSA state per token over
     // the 12 QSA layers) or BF16 (about 28.6 KiB).
     ops::QsaKvFormat kv_format = ops::QsaKvFormat::NVFP4G16;
@@ -218,6 +223,9 @@ struct ProgramMemory {
     // Device memory the decode graphs' capture and upload took (Forward::graph_memory), measured
     // only by a helper Program or a resident placement; zero, unmeasured, otherwise.
     std::size_t graph_bytes = 0;
+    // The graph memory a resident placement planned before capture (Forward::graph_count times
+    // kGraphAllowanceBytes); zero for the slot cache.
+    std::size_t graph_allowance_bytes = 0;
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     std::optional<ExpertHelperMemory> helper;
 #endif

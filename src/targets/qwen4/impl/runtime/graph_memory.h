@@ -23,6 +23,13 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 // its pinned restore window and spill bounce), so 32 MiB holds both with a margin of about 14 MiB.
 inline constexpr std::size_t kPostCaptureHeadroomBytes = std::size_t{32} << 20;
 
+// Device bytes planned per CUDA Graph (Forward::graph_count) when a resident placement sizes its
+// QSA pool automatically, before any graph exists; the graphs themselves are still measured after
+// upload. Upload allocates in 2 MiB device units. Measured on the RTX 5090 (CUDA 13.1) with
+// Qwen4-35B-A3B and DFlash2 at a K7 ceiling: 26 graphs at C1 took 46 MiB (1.77 MiB each), 208 at
+// C8 376 MiB (1.81) and 312 at C12 572 MiB (1.83), so 2 MiB per graph leaves a 9% margin at C12.
+inline constexpr std::size_t kGraphAllowanceBytes = std::size_t{2} << 20;
+
 // The device memory a GPU mapping of host memory registered with cudaHostRegister takes, as
 // HostPinnedArena registers it: base pages (MADV_NOHUGEPAGE), each mapped by one 8-byte GPU
 // page-table entry, allocated in 2 MiB device units. The expert-helper qualification measured

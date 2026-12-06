@@ -197,7 +197,16 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     out.speculative              = options.speculative;
     out.kv_format                = qsa_kv_format(options.kv_cache);
     out.forward.max_chunk_tokens = static_cast<std::int32_t>(options.prefill_chunk);
-    out.forward.select_budget    = qsa_select_budget(options.qsa_select_budget);
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    // Resident records stream no expert windows, so a layer-major super-chunk would amortize
+    // nothing while holding its four-stream residual and n-gram rows (about 22 KiB per token); one
+    // sub-chunk per prefill step also lets a short request interrupt at every chunk.
+    out.forward.super_chunk_tokens = out.forward.max_chunk_tokens;
+    if (options.kv_capacity.mode == KvCapacityMode::Automatic) {
+        out.kv_capacity_headroom_bytes = options.kv_capacity.automatic_headroom_bytes;
+    }
+#endif
+    out.forward.select_budget = qsa_select_budget(options.qsa_select_budget);
     if (options.expert_prefill_activation) {
         out.forward.prefill_activation = moe_activation_profile(*options.expert_prefill_activation);
     }
@@ -1697,11 +1706,12 @@ bool EngineProgram::retained_lane_precedes(std::uint32_t left, std::uint32_t rig
     const auto& b = impl_->records.at(right);
     if (a.cache_write != b.cache_write) { return !a.cache_write; }
     // The cost of releasing a lane whose host copy may be missing: a continuation shorter than
-    // one super-chunk recomputes in seconds (OpenWebUI title and tag requests); a long one costs
-    // nothing more when it is already durable on disk, and is kept longest when its direct
-    // disk spill failed, because releasing it then loses it.
-    const auto release_cost = [this](const Impl::LaneRecord& record) {
-        if (record.tokens.size() < impl_->super_chunk_tokens()) { return 0; }
+    // 16,384 tokens recomputes in about a second at either target's prefill rate (OpenWebUI title
+    // and tag requests); a long one costs nothing more when it is already durable on disk, and is
+    // kept longest when its direct disk spill failed, because releasing it then loses it.
+    constexpr std::size_t kCheapRecomputeTokens = 16384;
+    const auto release_cost                     = [](const Impl::LaneRecord& record) {
+        if (record.tokens.size() < kCheapRecomputeTokens) { return 0; }
         switch (record.persistence) {
         case Impl::DiskPersistence::Durable:
             return 1;
@@ -1922,6 +1932,16 @@ MemorySummary EngineProgram::memory_summary() const noexcept {
     out.expert_resident_bytes      = memory.resident_expert_bytes;
     out.expert_tail_bytes          = memory.tail_expert_bytes;
     out.cuda_graph_observed_bytes  = memory.graph_bytes;
+    out.cuda_graph_allowance_bytes = memory.graph_allowance_bytes;
+    // The automatic ceiling, every lane's whole context; an explicit pool is its own ceiling.
+    const std::uint64_t lane_pages =
+        (std::uint64_t{impl_->capacity} + ops::kQsaPageTokens - 1) / ops::kQsaPageTokens;
+    out.kv_capacity_max_page_groups =
+        impl_->program_options.kv_capacity_tokens.has_value()
+            ? out.kv_capacity / static_cast<std::uint32_t>(ops::kQsaPageTokens)
+            : static_cast<std::uint32_t>(lane_pages *
+                                         static_cast<std::uint64_t>(impl_->program.lanes()));
+    out.kv_capacity_headroom_bytes = impl_->program_options.kv_capacity_headroom_bytes;
     out.expert_flex_region_extents = static_cast<std::uint32_t>(impl_->program.extents().extents());
     out.expert_flex_demand_extents =
         static_cast<std::uint32_t>(impl_->program.flex_demand().extents);

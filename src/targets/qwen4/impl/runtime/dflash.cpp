@@ -95,10 +95,9 @@ void reserve(WorkspaceLayoutBuilder& builder, std::size_t bytes) {
     if (bytes != 0) { static_cast<void>(builder.alloc_bytes(bytes, 256)); }
 }
 
-std::size_t plan_work_bytes(const ModelView& model, const State& state, std::int32_t chain_width) {
-    if (!model.dflash || !state.has_dflash()) {
-        throw std::invalid_argument("qwen4 drafter requires companion weights and context state");
-    }
+std::size_t plan_work_bytes(const ModelView& model, std::int32_t lanes, std::int32_t lane_capacity,
+                            std::int32_t chain_width) {
+    if (!model.dflash) { throw std::invalid_argument("qwen4 drafter requires companion weights"); }
     if (chain_width < 1 || chain_width > kDflashWidth) {
         throw std::invalid_argument("DFlash2 drafter chain width must be in [1,8]");
     }
@@ -108,21 +107,18 @@ std::size_t plan_work_bytes(const ModelView& model, const State& state, std::int
         auto scope = builder.scope();
         // The pending gather remains live through append(). BF16 embedding is an exact gather
         // over lane-owned fixed-width feature records, not an independently packed weight copy.
-        static_cast<void>(
-            builder.alloc(DType::BF16, {kDflashFeatures, kDflashWidth, state.lanes()}));
-        static_cast<void>(
-            append_scratch(builder, std::max(kDflashWindow, kDflashWidth * state.lanes())));
+        static_cast<void>(builder.alloc(DType::BF16, {kDflashFeatures, kDflashWidth, lanes}));
+        static_cast<void>(append_scratch(builder, std::max(kDflashWindow, kDflashWidth * lanes)));
         reserve(builder, ops::linear_workspace_capacity_bytes(
                              QType::NVFP4, kHidden, kDflashFeatures, ops::LinearPolicy::A16Only, 1,
-                             std::max(kDflashWindow, kDflashWidth * state.lanes())));
+                             std::max(kDflashWindow, kDflashWidth * lanes)));
     }
-    for (std::int32_t batch = 1; batch <= state.lanes(); ++batch) {
+    for (std::int32_t batch = 1; batch <= lanes; ++batch) {
         for (std::int32_t width = 2; width <= chain_width; ++width) {
             auto scope = builder.scope();
             static_cast<void>(draft_scratch(builder, width, batch));
             std::size_t child = ops::swa_workspace_capacity_bytes(
-                kDflashSwa, {0, static_cast<std::uint32_t>(state.lane_capacity())}, width, width,
-                batch);
+                kDflashSwa, {0, static_cast<std::uint32_t>(lane_capacity)}, width, width, batch);
             child = std::max(child, ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
                                         QType::NVFP4, kHidden, width, width, batch));
             child = std::max(child, ops::dflash2_path_select_workspace_capacity_bytes(
@@ -142,16 +138,36 @@ std::size_t plan_work_bytes(const ModelView& model, const State& state, std::int
     return builder.peak_bytes(256);
 }
 
+// The BF16 proposal residual [kHidden, W B] and head logits [kVocabRows, (W - 1) B] panels.
+// Both extents are multiples of 256 bytes at the registered dimensions. A chain width of one
+// leaves the head panel empty; propose() is then never admitted.
+std::size_t transfer_bytes(std::int32_t lanes, std::int32_t chain_width) {
+    return std::size_t{2} * static_cast<std::size_t>(lanes) *
+           (std::size_t{kHidden} * static_cast<std::size_t>(chain_width) +
+            std::size_t{kVocabRows} * static_cast<std::size_t>(chain_width - 1));
+}
+
+// The lanes of a State that holds the drafter's context; throws std::invalid_argument otherwise.
+std::int32_t context_lanes(const State& state) {
+    if (!state.has_dflash()) {
+        throw std::invalid_argument("qwen4 drafter requires the State's context");
+    }
+    return state.lanes();
+}
+
 } // namespace
+
+std::size_t Dflash::device_bytes(const ModelView& model, std::int32_t lanes,
+                                 std::int32_t lane_capacity, std::int32_t chain_width) {
+    return plan_work_bytes(model, lanes, lane_capacity, chain_width) +
+           transfer_bytes(lanes, chain_width) + sizeof(HostInputs);
+}
 
 Dflash::Dflash(const ModelView& model, State& state, std::int32_t chain_width, cudaStream_t stream)
     : model_(model), weights_(model.dflash.value()), state_(state), chain_width_(chain_width),
-      stream_(stream), work_(plan_work_bytes(model, state, chain_width)),
-      // Both panel extents are multiples of 256 bytes at the registered dimensions. A chain width
-      // of one leaves the head panel empty; propose() is then never admitted.
-      transfers_(std::size_t{2} * static_cast<std::size_t>(state.lanes()) *
-                 (std::size_t{kHidden} * static_cast<std::size_t>(chain_width) +
-                  std::size_t{kVocabRows} * static_cast<std::size_t>(chain_width - 1))),
+      stream_(stream),
+      work_(plan_work_bytes(model, context_lanes(state), state.lane_capacity(), chain_width)),
+      transfers_(transfer_bytes(state.lanes(), chain_width)),
       proposal_residual_(transfers_.alloc(DType::BF16, {kHidden, chain_width * state.lanes()})),
       head_logits_(chain_width > 1 ? transfers_.alloc(DType::BF16, {kVocabRows, (chain_width - 1) *
                                                                                     state.lanes()})

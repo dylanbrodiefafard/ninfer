@@ -27,6 +27,13 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 class Dflash {
 public:
     Dflash(const ModelView& model, State& state, std::int32_t chain_width, cudaStream_t stream);
+
+    // The device bytes a Dflash at `chain_width` over a State of `lanes` lanes of
+    // `lane_capacity` tokens allocates (workspace_bytes()), before either exists; throws as the
+    // constructor does for an invalid chain width or a model without companion weights.
+    [[nodiscard]] static std::size_t device_bytes(const ModelView& model, std::int32_t lanes,
+                                                  std::int32_t lane_capacity,
+                                                  std::int32_t chain_width);
     ~Dflash();
     Dflash(const Dflash&)            = delete;
     Dflash& operator=(const Dflash&) = delete;

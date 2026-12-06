@@ -115,7 +115,8 @@ answers:
   Expiry saves complete ordinary originals to RAM and
   releases disposable state at a safe boundary; active requests keep their state unchanged.
 - **Prefill.** One prefill step appends one super-chunk (16,384 tokens, layer-major over
-  `--prefill-chunk` sub-chunks); it is the target's only interruption unit. Shared pace (§7.3)
+  `--prefill-chunk` sub-chunks; Qwen4-35B-A3B, which streams no expert records, uses one
+  sub-chunk per super-chunk); it is the target's only interruption unit. Shared pace (§7.3)
   interleaves `--mixed-forward-rounds` decode rounds between super-chunks, and a short prompt may
   start on a spare lane between two super-chunks of a suspended owner, whose per-lane state needs
   no restaging. There is no mixed forward (`prefill_mixable` is false).

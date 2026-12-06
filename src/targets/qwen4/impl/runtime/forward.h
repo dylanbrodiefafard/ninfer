@@ -314,11 +314,21 @@ public:
     // free bytes before the first capture and after the last upload; all zero otherwise.
     [[nodiscard]] const GraphMemory& graph_memory() const noexcept { return graph_memory_; }
 
-    // Device bytes reserved before cache planning over `state` (its lane count and capacity):
-    // Forward's super-chunk/sub-chunk activations, decode frames, staging and transient workspace
-    // (streaming windows borrow cache slots). CUDA Graph instantiation is not included.
-    [[nodiscard]] static std::size_t
-    device_bytes(const ModelView& model, const ForwardOptions& options, const State& state);
+    [[nodiscard]] const ForwardOptions& options() const noexcept { return options_; }
+
+    // Device bytes a Forward over `lanes` lanes of `lane_capacity` tokens each (a State's lane
+    // count and page-rounded capacity) allocates, before any State or Forward exists: its
+    // super-chunk/sub-chunk activations, decode frames, staging and transient workspace (streaming
+    // windows borrow cache slots). CUDA Graph instantiation is not included.
+    [[nodiscard]] static std::size_t device_bytes(const ModelView& model,
+                                                  const ForwardOptions& options, std::int32_t lanes,
+                                                  std::int32_t lane_capacity);
+
+    // The CUDA Graphs a Forward with these options captures at construction over `lanes` lanes:
+    // a decode pair per batch size when it samples the last column, and one graph A and two graph
+    // B topologies per draft width and batch size with DFlash features.
+    [[nodiscard]] static std::size_t graph_count(const ForwardOptions& options,
+                                                 std::int32_t lanes) noexcept;
 
     // Cancels/drains the optional helper, then waits for compute/fill before releasing storage.
     ~Forward();

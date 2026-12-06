@@ -1,5 +1,6 @@
 #include <ninfer/targets/qwen4_35b_a3b/package.h>
 
+#include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/qsa.h"
 #include "targets/qwen4/impl/runtime/forward.h"
 #include "targets/qwen4/impl/runtime/program.h"
@@ -80,11 +81,13 @@ void Package::validate_options(const EngineOptions& options) {
     if (options.ngram_table_path.empty()) {
         throw std::invalid_argument("qwen4-35b-a3b requires --ngram-table");
     }
-    // A sub-chunk never exceeds its super-chunk, the target's prefill and interruption unit.
-    const auto super_chunk = static_cast<std::uint32_t>(ForwardOptions{}.super_chunk_tokens);
-    if (options.prefill_chunk == 0 || options.prefill_chunk > super_chunk) {
+    // The prefill chunk is also this target's super-chunk, its prefill and interruption unit
+    // (resident experts stream no windows to amortize); one Forward call takes at most
+    // ops::kMoeMaxTokens tokens.
+    constexpr auto kMaxChunk = static_cast<std::uint32_t>(ops::kMoeMaxTokens);
+    if (options.prefill_chunk == 0 || options.prefill_chunk > kMaxChunk) {
         throw std::invalid_argument("qwen4-35b-a3b --prefill-chunk must be in [1, " +
-                                    std::to_string(super_chunk) + "]");
+                                    std::to_string(kMaxChunk) + "]");
     }
     if (options.max_context > static_cast<std::uint32_t>(kQsa.native_capacity)) {
         throw std::invalid_argument("qwen4-35b-a3b max_context must be at most " +

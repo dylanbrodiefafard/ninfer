@@ -131,15 +131,6 @@ std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
     return options.lanes;
 }
 
-// The shared QSA pool: the requested tokens, or every lane's whole (page-rounded) context.
-std::int64_t pool_tokens(const ProgramOptions& options) {
-    if (options.kv_capacity_tokens.has_value()) { return *options.kv_capacity_tokens; }
-    const std::int64_t lane_pages =
-        (static_cast<std::int64_t>(options.context_tokens) + ops::kQsaPageTokens - 1) /
-        ops::kQsaPageTokens;
-    return std::int64_t{options.lanes} * lane_pages * ops::kQsaPageTokens;
-}
-
 #ifdef NINFER_QWEN4_EXPERT_HELPER
 // Token capacity of the helper's prefill link: the widest prefill sub-chunk, at least the grouped
 // route's 49 tokens.
@@ -206,6 +197,91 @@ std::int32_t feeder_tokens(const LoadedModel& model, const ProgramOptions& optio
     return options.forward.super_chunk_tokens;
 }
 
+// Whole QSA pages of `tokens` tokens.
+std::int64_t qsa_pages(std::int64_t tokens) {
+    return (tokens + ops::kQsaPageTokens - 1) / ops::kQsaPageTokens;
+}
+
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+// The automatic pool beside resident experts: every lane's whole context (lanes * lane pages),
+// capped at the most whole pages whose State fits in the free device bytes now, less everything
+// else the Program allocates before its records are placed and kept beside them: the Forward and
+// drafter (planned exactly), every routed record, the planned graph memory, the record pass's read
+// slots' mapping and both headrooms (kPostCaptureHeadroomBytes for the Program's own later
+// allocations, kv_capacity_headroom_bytes for other users of the GPU). The dense weights and the
+// caller's host regions are allocated before the Program, so the free bytes already exclude them.
+// The graphs are measured after upload and the records placed against that measurement, so a
+// graph allowance that falls short moves the coldest records to the host tail instead of failing.
+// Throws StartupMemoryError when one lane's whole context does not fit, and std::invalid_argument
+// with an expert_cache_bytes cap, whose host tail this plan does not model.
+std::int64_t automatic_pool_tokens(const LoadedModel& model, const ProgramOptions& options) {
+    if (options.expert_cache_bytes.has_value()) {
+        throw std::invalid_argument("qwen4 Program: an expert_cache_bytes cap requires an explicit "
+                                    "kv_capacity_tokens");
+    }
+    const ForwardOptions forward = forward_options(model, options);
+    const DflashExecution dflash =
+        speculative_enabled(options) ? DflashExecution::Enabled : DflashExecution::Disabled;
+    const std::int64_t lane_pages = qsa_pages(options.context_tokens);
+    const auto lane_capacity      = static_cast<std::int32_t>(lane_pages * ops::kQsaPageTokens);
+    std::size_t record_bytes      = 0;
+    for (const ops::MoeExpertCodec codec : model.expert_records().codecs()) {
+        record_bytes += static_cast<std::size_t>(expert_record_bytes(codec));
+    }
+    const std::size_t graph_bytes =
+        Forward::graph_count(forward, options.lanes) * kGraphAllowanceBytes;
+    const std::size_t reserved =
+        Forward::device_bytes(model.view(), forward, options.lanes, lane_capacity) +
+        (dflash == DflashExecution::Enabled
+             ? Dflash::device_bytes(model.view(), options.lanes, lane_capacity,
+                                    round_width(options))
+             : 0) +
+        record_bytes + graph_bytes +
+        host_registration_device_bytes(artifact::Reader::stream_slot_count *
+                                       artifact::Reader::stream_slot_bytes) +
+        kPostCaptureHeadroomBytes + options.kv_capacity_headroom_bytes;
+    std::size_t free_bytes  = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const auto state_bytes = [&](std::int64_t pages) {
+        return State::device_bytes(options.lanes, options.context_tokens,
+                                   pages * ops::kQsaPageTokens, options.kv_format, dflash);
+    };
+    const std::size_t budget = free_bytes > reserved ? free_bytes - reserved : 0;
+    if (state_bytes(lane_pages) > budget) {
+        throw StartupMemoryError(
+            "qwen4 Program: " + std::to_string(free_bytes) +
+            " free device bytes cannot hold one "
+            "lane's " +
+            std::to_string(lane_capacity) + "-token context beside " + std::to_string(reserved) +
+            " bytes of experts, activations, graphs and headroom "
+            "with every routed record resident; lower --max-context or --max-concurrency, or set "
+            "--kv-capacity");
+    }
+    // The State's bytes grow with its pages, so the largest fitting page count is a binary search
+    // between one lane's context, which fits, and every lane's.
+    std::int64_t fits = lane_pages;
+    std::int64_t over =
+        std::min<std::int64_t>(std::int64_t{options.lanes} * lane_pages, ops::kQsaMaximumPages) + 1;
+    while (over - fits > 1) {
+        const std::int64_t middle                     = fits + (over - fits) / 2;
+        (state_bytes(middle) <= budget ? fits : over) = middle;
+    }
+    return fits * ops::kQsaPageTokens;
+}
+#endif
+
+// The shared QSA pool's tokens: the requested tokens, or the automatic pool.
+std::int64_t pool_tokens(const LoadedModel& model, const ProgramOptions& options) {
+    if (options.kv_capacity_tokens.has_value()) { return *options.kv_capacity_tokens; }
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+    return automatic_pool_tokens(model, options);
+#else
+    static_cast<void>(model);
+    return std::int64_t{options.lanes} * qsa_pages(options.context_tokens) * ops::kQsaPageTokens;
+#endif
+}
+
 #ifndef NINFER_QWEN4_RESIDENT_EXPERTS
 // The primary-only path still budgets for a Forward that has yet to be allocated. Its host store
 // and the caller's host regions are registered before this measurement, so their mappings are
@@ -220,7 +296,8 @@ ExpertSlotPlan primary_only_slot_plan(const LoadedModel& model, const ProgramOpt
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const std::size_t needed =
-            Forward::device_bytes(model.view(), forward_options(model, options), state) +
+            Forward::device_bytes(model.view(), forward_options(model, options), state.lanes(),
+                                  state.lane_capacity()) +
             Program::kDeviceReserveBytes;
         if (free_bytes <= needed) {
             throw std::runtime_error("qwen4 Program: " + std::to_string(free_bytes) +
@@ -664,9 +741,11 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
           [&] { return NgramTable(NgramTable::Options{.path = options.ngram_table}); })),
       state_(timed_startup_phase("state",
                                  [&] {
-                                     return State(checked_lanes(table_, model, options),
-                                                  options.context_tokens, pool_tokens(options),
-                                                  options.kv_format,
+                                     // Sizing the pool presumes validated options.
+                                     const std::int32_t lanes =
+                                         checked_lanes(table_, model, options);
+                                     return State(lanes, options.context_tokens,
+                                                  pool_tokens(model, options), options.kv_format,
                                                   speculative_enabled(options)
                                                       ? DflashExecution::Enabled
                                                       : DflashExecution::Disabled);
@@ -1482,6 +1561,10 @@ ProgramMemory Program::memory() const noexcept {
             static_cast<std::size_t>(expert_record_bytes(ops::MoeExpertCodec::F3G32)),
 #endif
         .graph_bytes = forward_.graph_memory().bytes(),
+#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
+        .graph_allowance_bytes =
+            Forward::graph_count(forward_.options(), state_.lanes()) * kGraphAllowanceBytes,
+#endif
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         .helper = helper_ ? std::optional<ExpertHelperMemory>(helper_->memory()) : std::nullopt,
 #endif
