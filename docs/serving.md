@@ -247,7 +247,8 @@ the artifact identity, or a target profile. A recognized effort-capable template
 not exposed by the loaded template returns HTTP 400 with code
 `reasoning_effort_not_supported` before prompt preparation. `deepseek-v4.1-flash/gsq-rco-coder`
 has no Jinja template: its native chat encoding exposes `low` and `medium` (the model's effort
-budget 50, the default), `high` (75) and `max` (100), and rejects `xhigh` the same way.
+budget 50, the default), `high` (75) and `max` (100), and accepts `xhigh` as an alias of `max`, so
+clients that send the Qwen3.6-family templates' highest effort get the model's highest.
 
 For Chat Completions, `reasoning_effort: "none"` disables thinking. `low`, `medium`, and `xhigh`
 select the corresponding template effort when available. The other OpenAI protocol values
@@ -468,7 +469,7 @@ wire response contains typed `output` Items.
 | `temperature` | finite number in `[0,2]` |
 | `top_p` | finite number in `[0,1]` |
 | `metadata` | at most 16 string pairs; keys at most 64 characters and values at most 512 |
-| `reasoning.effort` | `none` disables thinking; another value selects an effort the loaded model exposes (Qwen3.6-family templates: `low`, `medium`, `xhigh`; DeepSeek-V4.1-Flash: `low`, `medium`, `high`, `max`); any other value returns `reasoning_effort_not_supported` |
+| `reasoning.effort` | `none` disables thinking; another value selects an effort the loaded model exposes (Qwen3.6-family templates: `low`, `medium`, `xhigh`; DeepSeek-V4.1-Flash: `low`, `medium`, `high`, `max`, and `xhigh` as an alias of `max`); any other value returns `reasoning_effort_not_supported` |
 | `chat_template_kwargs.preserve_thinking` | optional boolean controlling whether closed-turn reasoning remains in reconstructed prompts |
 | `preserve_thinking` | top-level alias for the same option; conflicting values are rejected |
 | `ninfer.thinking_token_budget` | positive uint32 reasoning-body cap; omitted inherits the server default, explicit null disables it |
@@ -862,8 +863,8 @@ uses the server default.
 Anthropic `output_config.effort` accepts the protocol values `low`, `medium`, `high`, `xhigh`, and
 `max`. The value is then checked against the loaded chat template in the same way as the OpenAI
 endpoints; the registered effort-capable template exposes `low`, `medium`, and `xhigh`, and
-DeepSeek-V4.1-Flash exposes `low`, `medium`, `high`, and `max`. Combining
-an effort with `thinking.type: "disabled"` is rejected as contradictory.
+DeepSeek-V4.1-Flash exposes `low`, `medium`, `high`, and `max`, with `xhigh` as an alias of `max`.
+Combining an effort with `thinking.type: "disabled"` is rejected as contradictory.
 
 Anthropic's `model` field is treated as a response label and does not select the loaded artifact.
 

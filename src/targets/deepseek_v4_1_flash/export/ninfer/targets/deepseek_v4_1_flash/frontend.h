@@ -183,11 +183,11 @@ public:
     /**
      * Renders and tokenizes a chat (render_chat_prompt, client text as literal spans): thinking
      * follows enable_thinking with the budget of reasoning_effort (low and medium 50, high 75,
-     * max 100, default 50), preserve_thinking keeps earlier turns' reasoning, tool_jsons are the
-     * declared tools, whose DSML calls a tool grammar constrains, and an output constraint's
-     * schema is rendered as the response format (a JSON-object constraint as {"type": "object"},
-     * an EBNF grammar not at all) and constrains the answer after reasoning. Throws
-     * std::invalid_argument for media parts, add_generation_prompt false, xhigh effort,
+     * max and its alias xhigh 100, default 50), preserve_thinking keeps earlier turns' reasoning,
+     * tool_jsons are the declared tools, whose DSML calls a tool grammar constrains, and an output
+     * constraint's schema is rendered as the response format (a JSON-object constraint as
+     * {"type": "object"}, an EBNF grammar not at all) and constrains the answer after reasoning.
+     * Throws std::invalid_argument for media parts or add_generation_prompt false,
      * RequestError(InvalidToolSchema) for a malformed or unsupported tool declaration and
      * RequestError(InvalidOutputConstraint) for an unsupported constraint or one combined with
      * tools.

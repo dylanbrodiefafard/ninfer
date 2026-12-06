@@ -74,6 +74,8 @@ std::vector<fi::EncoderMessage> encoder_messages(std::vector<ChatMessage> messag
     return out;
 }
 
+// xhigh is an alias of max: clients configured for the Qwen3.6-family templates send xhigh as
+// their highest effort, and the model's own highest effort is max.
 std::uint32_t effort_budget(const std::optional<ReasoningEffort>& effort) {
     if (!effort) { return fi::kDefaultReasoningBudget; }
     switch (*effort) {
@@ -83,14 +85,11 @@ std::uint32_t effort_budget(const std::optional<ReasoningEffort>& effort) {
         return fi::reasoning_budget(fi::ReasoningEffortLevel::Medium);
     case ReasoningEffort::High:
         return fi::reasoning_budget(fi::ReasoningEffortLevel::High);
+    case ReasoningEffort::XHigh:
     case ReasoningEffort::Max:
         return fi::reasoning_budget(fi::ReasoningEffortLevel::Max);
-    case ReasoningEffort::XHigh:
-        break;
     }
-    throw std::invalid_argument(
-        "reasoning_effort_not_supported: deepseek-v4.1-flash/gsq-rco-coder accepts low, medium, "
-        "high and max");
+    throw std::invalid_argument("DeepSeek frontend: unknown reasoning effort");
 }
 
 std::uint32_t checked_token_count(std::size_t count) {
@@ -682,6 +681,7 @@ PromptCapabilities Frontend::prompt_capabilities() const noexcept {
     capabilities.reasoning_effort.low            = true;
     capabilities.reasoning_effort.medium         = true;
     capabilities.reasoning_effort.high           = true;
+    capabilities.reasoning_effort.xhigh          = true;
     capabilities.reasoning_effort.max            = true;
     capabilities.reasoning_effort.default_effort = ReasoningEffort::Medium;
     return capabilities;

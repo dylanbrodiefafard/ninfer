@@ -164,7 +164,9 @@ model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity
 rejects totals above 46,875 pages); `--kv-dtype` is rejected. Prefill runs the full forward in
 sub-chunks of at most 4,096 tokens, interrupted only at 16,384-token super-chunk boundaries. It
 serves one to sixteen requests under the same Engine scheduling without lane retention, reuse, RAM
-or SSD tiers, suspension or context checkpoints, and reserves output KV to completion. Its DSpark
+or SSD tiers, suspension or context checkpoints, and reserves output KV to completion. Reasoning
+effort renders the model's budget: `low` and `medium` 50 (the default), `high` 75, and `max` and
+its alias `xhigh` 100. Its DSpark
 companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–16 run adaptive
 K0. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse

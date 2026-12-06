@@ -117,6 +117,24 @@ std::string decode(const fi::Tokenizer& tokenizer, std::span<const ninfer::Token
     return text;
 }
 
+// xhigh, the highest effort of the Qwen3.6-family templates, is an alias of max: the frontend
+// advertises it and renders max's budget 100 for it.
+void xhigh_effort_alias(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    check(frontend.prompt_capabilities().reasoning_effort.supports(ninfer::ReasoningEffort::XHigh),
+          "xhigh effort is advertised");
+    ninfer::PromptInput xhigh             = user_prompt("Think hard.", true);
+    ninfer::PromptInput max               = user_prompt("Think hard.", true);
+    xhigh.options.reasoning_effort        = ninfer::ReasoningEffort::XHigh;
+    max.options.reasoning_effort          = ninfer::ReasoningEffort::Max;
+    const ds::PreparedPrompt xhigh_prompt = frontend.prepare(std::move(xhigh));
+    const ds::PreparedPrompt max_prompt   = frontend.prepare(std::move(max));
+    check(std::ranges::equal(xhigh_prompt.token_ids(), max_prompt.token_ids()),
+          "xhigh effort renders the max prompt");
+    check(decode(tokenizer, max_prompt.token_ids()).find("Reasoning Effort: 100") !=
+              std::string::npos,
+          "max effort renders budget 100");
+}
+
 // Constrained output through Frontend::prepare: response formats, the grammar's reasoning and
 // document, DSML calls decoded against their schemas, and the requests the frontend rejects.
 void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
@@ -319,6 +337,8 @@ int main() {
     const auto bytes = reader.payload("frontend/bpe_vocabulary.json").data;
     const ds::Frontend frontend(
         std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+
+    xhigh_effort_alias(frontend, *tokenizer);
 
     const Tokens thinking_prompt{fi::kBosToken, fi::kUserToken, 100, fi::kAssistantToken,
                                  fi::kThinkOpenToken};

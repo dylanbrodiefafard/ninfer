@@ -201,7 +201,7 @@ Change these rows:
 | `README.md`, executable `--help` | the third identity, its artifact and companion sources, the helpers and the Engram table |
 | `docs/README.md` | links to the two new maintainer references |
 | `docs/cli.md` | per-identity option tables (§1.4); repeatable `--expert-helper-pci`; `--spec dspark`; the identity's `--reasoning-effort` values and default |
-| `docs/serving.md` | identity-dependent rejections (images), the identity's constrained-output and DSML tool-grammar behavior (§4.7), `reasoning_effort` values `none`/`low`/`medium`/`high`/`max` with `medium` mapped to 50, DSML tool calls mapped onto the existing OpenAI and Anthropic tool-call schema |
+| `docs/serving.md` | identity-dependent rejections (images), the identity's constrained-output and DSML tool-grammar behavior (§4.7), `reasoning_effort` values `none`/`low`/`medium`/`high`/`max` with `medium` mapped to 50 and `xhigh` to `max`, DSML tool calls mapped onto the existing OpenAI and Anthropic tool-call schema |
 | `docs/performance.md` | the methodology and results once S11 measures them |
 | `docs/maintainer/concurrent-inference-architecture.md` | frontend types taken from the instance; DSpark chain rounds; lanes with model-defined state; the shared speculative policy owner |
 | `docs/maintainer/paged-kv-cache.md` | the DeepSeek pool planes, per-lane fixed slots and verify and prefill transactions (§4.2) |
@@ -225,7 +225,7 @@ Change these rows:
 | `--spec none\|dspark`, `--draft-tokens 1..5`, `--adaptive-draft` | DSpark when the companion is present, otherwise off |
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
 | `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
-| `--reasoning-effort none\|low\|medium\|high\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` to 75, `max` to 100; `xhigh` is rejected with `reasoning_effort_not_supported` |
+| `--reasoning-effort none\|low\|medium\|high\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` to 75, `max` to 100; `xhigh` is an alias of `max` |
 | `--speculation-log`, `--expert-route-profile` | telemetry, unchanged |
 
 Rejected with a typed startup error that names the identity: `--kv-dtype`, `--vision`,
@@ -374,7 +374,8 @@ The DSpark formats are in §3.2.
   the user decides otherwise.
 - **Reasoning effort.** The default is 50 (D2), the effort of the published Coder figures; `low`
   and `medium` render 50, `high` 75 and `max` 100 ([MODEL] §9 item 48). `medium` is mapped rather
-  than rejected because it is the most common client default.
+  than rejected because it is the most common client default, and `xhigh` is an alias of `max`
+  (user decision 2026-12-05) because clients configured for Flash-Next send it.
 - **Output semantics.** Reasoning runs between `<think>` and `</think>`. DSML tool calls become the
   existing `OutputDelta` tool-call values, so the serving schemas stay unchanged. EOS ends the turn.
   A reasoning-budget cap emits 128822. Cycle escape and framing repair of the Qwen frontend do not

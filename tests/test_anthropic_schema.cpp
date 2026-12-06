@@ -67,6 +67,20 @@ ninfer::PromptCapabilities effort_capabilities() {
     return capabilities;
 }
 
+// The effort set of deepseek-v4.1-flash/gsq-rco-coder's native encoding, whose frontend renders
+// xhigh as max (its output-session test checks that side).
+ninfer::PromptCapabilities deepseek_effort_capabilities() {
+    ninfer::PromptCapabilities capabilities;
+    capabilities.enable_thinking                 = true;
+    capabilities.reasoning_effort.low            = true;
+    capabilities.reasoning_effort.medium         = true;
+    capabilities.reasoning_effort.high           = true;
+    capabilities.reasoning_effort.xhigh          = true;
+    capabilities.reasoning_effort.max            = true;
+    capabilities.reasoning_effort.default_effort = ninfer::ReasoningEffort::Medium;
+    return capabilities;
+}
+
 ninfer::RequestOptions test_request_options(const GenerationRequest& request,
                                             const ServeOptions& server) {
     return to_request_options(request, server,
@@ -585,6 +599,15 @@ int test_reasoning_effort() {
                                                           effort_capabilities());
                       }) == "reasoning_effort_not_supported",
                       "Anthropic high effort bypassed template capability validation");
+
+    Json xhigh             = base;
+    xhigh["output_config"] = Json{{"effort", "xhigh"}};
+    const ResolvedRequestSemantics deepseek_xhigh =
+        resolve_request_semantics(parse_messages_request(xhigh, default_limits()), default_server(),
+                                  deepseek_effort_capabilities());
+    failures += check(deepseek_xhigh.enable_thinking &&
+                          deepseek_xhigh.reasoning_effort == ninfer::ReasoningEffort::XHigh,
+                      "Anthropic xhigh effort was not accepted by the DeepSeek effort set");
 
     Json conflict        = low;
     conflict["thinking"] = Json{{"type", "disabled"}};
