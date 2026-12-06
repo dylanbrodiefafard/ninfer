@@ -1,9 +1,10 @@
 // iq_clamped_experts_helper (ninfer/ops/iq_clamped_experts_helper.h) on the R9700 (gfx1201,
 // wave32), over the joint IQ expert record (ninfer/ops/iq_expert_record.h).
 //
-// --- Call structure -------------------------------------------------------------------------------
+// --- Call structure ---------------------------------------------------------------------------
 //
-// Three launches per call, each over a grid fixed by max_tokens (a captured graph keeps it):
+// Each grid is fixed by max_tokens (a captured graph keeps it). The mapped mailbox route runs
+// group in the import leader workgroup; calls over staged inputs launch group separately:
 //
 //   group    one workgroup: counts the active route entries per expert and per token, lays the
 //            entries out grouped by expert (`order`, positions in [0, 6N)), and splits each
@@ -21,7 +22,7 @@
 //            float atomics); tokens with no active entry get zero rows; the last workgroup to
 //            finish publishes the completion signal.
 //
-// --- Paths ----------------------------------------------------------------------------------------
+// --- Paths ------------------------------------------------------------------------------------
 //
 // Every item runs one of three paths, chosen by its column count T (the kernels instantiate W8 at
 // one width, min(cap, 8), and pass T at run time), all over the same chunk decode (column
@@ -37,16 +38,16 @@
 //          step; D rows 8 kh + v of lane (c, kh) hold columns 16 b + 8 kh + v of block b.
 //
 // Every path splits each tile's K over KSplit waves (gate|up 8 tiles x 2, down 4 tiles x 3,
-// equal super-block ranges) and adds the range sums through LDS in range order. So every path evaluates the same
-// FP32 operations for a column: per sub-block the exact integer sum e (per-16-scale codecs:
-// e = level0 d0 + level1 d1), sb = fma(e, xs, sb) over the eight sub-blocks of a super-block from
-// sb = 0, acc = fma(sb, d / 8, acc) over the range's super-blocks from acc = 0, and the ranges'
-// sums added in range order. A column's result therefore depends only on its own inputs, which
-// makes the order of entries within an expert (the group launch's LDS atomics) irrelevant: the
-// output is bit-identical for identical inputs. |e| <= 32 x 43 x 128 x 31 < 2^23: the integer
-// products are exact 24-bit multiplies and e is exact in FP32.
+// equal super-block ranges) and adds the range sums through LDS in range order. So every path
+// evaluates the same FP32 operations for a column: per sub-block the exact integer sum e
+// (per-16-scale codecs: e = level0 d0 + level1 d1), sb = fma(e, xs, sb) over the eight sub-blocks
+// of a super-block from sb = 0, acc = fma(sb, d / 8, acc) over the range's super-blocks from acc =
+// 0, and the ranges' sums added in range order. A column's result therefore depends only on its own
+// inputs, so the order assigned by the LDS cursors within an expert does not affect the output
+// bits. |e| <= 32 x 43 x 128 x 31 < 2^23: the integer products are exact 24-bit multiplies and e
+// is exact in FP32.
 //
-// --- Column ownership -----------------------------------------------------------------------------
+// --- Column ownership -------------------------------------------------------------------------
 //
 // The kernels read the record's quad-lane streams with a different lane mapping: lane
 // L = 16 kh + c owns tile row c (row r = c / 8 of quad g = c % 8) in the two groups t_s = 2 s + kh,
@@ -62,8 +63,10 @@
 
 #include "ninfer/ops/iq_clamped_experts_helper.h"
 
+#include "core/expert_mailbox_import_hip.cuh"
 #include "ops/kernel/iq_expert_common.h"
 #include "ops/kernel/iq_grids.h"
+#include "ops/r9700/iq_clamped_experts_mailbox.h"
 #include "ops/r9700/moe_helper_common.h"
 
 #include <hip/hip_runtime.h>
@@ -1049,16 +1052,16 @@ __device__ __forceinline__ void wb_ranges(const float (&acc)[Sh::kPassBlocks][8]
 
 // --- Shared item machinery ------------------------------------------------------------------------
 
-// One item: `tokens` columns at sorted positions [first, first + tokens) of the expert whose
-// record (the bank's entry) starts at device address `record`, copied there by the group launch
-// so a kernel reaches the item's chunks in one dependent load.
+// One item: `tokens` columns at sorted positions [first, first + tokens) of one expert. Grouping
+// embeds the bank entry's device address so a projection reaches the item's chunks in one
+// dependent load.
 struct alignas(16) Item {
     std::uint64_t record;
     std::int32_t first;
     std::int32_t tokens;
 };
 
-// An item through scalar loads (the group launch wrote it).
+// Scalar loads fetch an item descriptor that grouping wrote.
 __device__ __forceinline__ Item load_item(Constant<Item> item) {
     return Item{item->record, item->first, item->tokens};
 }
@@ -1134,11 +1137,13 @@ __device__ __forceinline__ bool entry_active(std::int32_t expert) {
 
 constexpr int kGroupThreads = 1024;
 
-// One workgroup. Counts per expert and per token, then wave 0 scans the experts' counts and item
-// counts (lane l owns experts 6 l .. 6 l + 5) and each expert's thread writes its items; finally
-// every active entry takes a position in its expert's range from an LDS cursor. The order of
-// entries within an expert is arbitrary (see "Paths").
-__global__ void __launch_bounds__(kGroupThreads) group_kernel(const Params p) {
+// One workgroup counts entries per expert and token. Wave 0 scans the expert counts and item
+// counts (lane l owns kExperts / kWave consecutive experts). Threads write item descriptors
+// in a workgroup-strided loop over the experts. Each active entry takes a position within its
+// expert's range from an LDS cursor, so the order within an expert is arbitrary (see "Paths").
+template <int Threads>
+__device__ __forceinline__ void group_items(const Params& p, int n, const float* scales,
+                                            bool gather) {
     __shared__ int s_count[kExperts];
     __shared__ int s_base[kExperts];
     __shared__ int s_item_base[kExperts];
@@ -1146,18 +1151,17 @@ __global__ void __launch_bounds__(kGroupThreads) group_kernel(const Params p) {
     __shared__ int s_order[kRoutes * kW8CallTokens]; // order, for the gather of item cap <= 8
 
     const int tid     = static_cast<int>(threadIdx.x);
-    const int n       = call_tokens(p);
     const int entries = kRoutes * n;
-    for (int e = tid; e < kExperts; e += kGroupThreads) {
+    for (int e = tid; e < kExperts; e += Threads) {
         s_count[e]  = 0;
         s_cursor[e] = 0;
     }
     __syncthreads();
-    for (int e = tid; e < entries; e += kGroupThreads) {
+    for (int e = tid; e < entries; e += Threads) {
         const std::int32_t expert = p.experts[e];
         if (entry_active(expert)) { atomicAdd(&s_count[expert], 1); }
     }
-    for (int t = tid; t < n; t += kGroupThreads) {
+    for (int t = tid; t < n; t += Threads) {
         std::uint32_t active = 0;
 #pragma unroll
         for (int j = 0; j < kRoutes; ++j) {
@@ -1203,19 +1207,18 @@ __global__ void __launch_bounds__(kGroupThreads) group_kernel(const Params p) {
         if (tid == kWave - 1) { p.control[0] = static_cast<std::uint32_t>(items_scan); }
     }
     __syncthreads();
-    if (tid < kExperts) {
+    for (int expert = tid; expert < kExperts; expert += Threads) {
         // ceil(c / cap) items of floor or ceil(c / items) columns, the larger ones first.
-        const int count = s_count[tid];
+        const int count = s_count[expert];
         const int items = (count + p.item_tokens - 1) / p.item_tokens;
-        int first       = s_base[tid];
+        int first       = s_base[expert];
         for (int k = 0; k < items; ++k) {
             const int size = count / items + (k < count % items ? 1 : 0);
-            p.items[s_item_base[tid] + k] = Item{p.records[tid], first, size};
+            p.items[s_item_base[expert] + k] = Item{p.records[expert], first, size};
             first += size;
         }
     }
-    const bool gather = p.item_tokens <= kW8MaxTokens;
-    for (int e = tid; e < entries; e += kGroupThreads) {
+    for (int e = tid; e < entries; e += Threads) {
         const std::int32_t expert = p.experts[e];
         if (entry_active(expert)) {
             const int position = s_base[expert] + atomicAdd(&s_cursor[expert], 1);
@@ -1229,13 +1232,71 @@ __global__ void __launch_bounds__(kGroupThreads) group_kernel(const Params p) {
     __syncthreads();
     constexpr int kQuads = kHiddenGroups / 4;
     const int active     = s_base[kExperts - 1] + s_count[kExperts - 1];
-    for (int i = tid; i < active * kQuads; i += kGroupThreads) {
+    for (int i = tid; i < active * kQuads; i += Threads) {
         const int position = i / kQuads;
         const int quad     = i % kQuads;
         const auto token   = static_cast<std::size_t>(s_order[position] / kRoutes);
-        reinterpret_cast<float4*>(p.x_gathered + static_cast<std::size_t>(position) * kHiddenGroups)[quad] =
-            reinterpret_cast<const float4*>(p.x_scales + token * kHiddenGroups)[quad];
+        reinterpret_cast<float4*>(p.x_gathered)[i] =
+            reinterpret_cast<const float4*>(scales + token * kHiddenGroups)[quad];
     }
+}
+
+__global__ void __launch_bounds__(kGroupThreads) group_kernel(const Params p) {
+    group_items<kGroupThreads>(p, call_tokens(p), p.x_scales, p.item_tokens <= kW8MaxTokens);
+}
+
+constexpr auto kIqScaleBytes = kHiddenGroups * sizeof(float);
+static_assert(kExpertActivationBytes == kHidden && kExpertMailboxDmaTokens - 1 <= kW8CallTokens);
+
+// Below the request-DMA threshold, CTA 0 imports the route planes and stages the compact scale
+// rows in aligned dynamic LDS. Its workgroup barrier orders the route and scale writes before
+// grouping reads them. The remaining CTAs copy up to four code rows each: in Split48 their
+// leaders acquire the request independently; in Mapped they acquire CTA 0's tagged VRAM handoff.
+// Grouping does not depend on their copies. Stream order joins the grid before gate/up. Skip and
+// failure reset the item count without reading any mapped payload.
+template <ExpertImportRoute Route>
+__global__ void __launch_bounds__(mailbox_hip::kImportThreads)
+    import_group_kernel(ExpertMailboxView view, std::uint32_t layer, IqHelperDecodeStaging staging,
+                        std::uint64_t deadline_ticks, const Params p) {
+    extern __shared__ float4 scale_rows[];
+    constexpr auto kThreads = mailbox_hip::kImportThreads;
+    const auto n =
+        mailbox_hip::import_count<Route>(view, layer, staging.count, staging.publication,
+                                  static_cast<std::uint32_t>(p.max_tokens), deadline_ticks);
+    if (blockIdx.x != 0) {
+        constexpr auto kTokens = mailbox_hip::kImportTokens;
+        const auto first       = (blockIdx.x - 1) * kTokens;
+        if (first < n) {
+            mailbox_hip::import_codes(view.slots[layer],
+                                      reinterpret_cast<std::byte*>(staging.codes), first,
+                                      min(n - first, kTokens));
+        }
+        return;
+    }
+    if (n == 0) {
+        if (threadIdx.x == 0) { p.control[0] = 0; }
+        return;
+    }
+    const auto& slot = view.slots[layer];
+    mailbox_hip::copy_route_planes(staging.ids, staging.weights, slot.ids, slot.weights, n,
+                                   kRoutes * 4);
+    // Issue a single batch of mapped loads per wave, without fetching the tail unit repeatedly
+    // at narrow widths. All threads in the workgroup select the same batch size.
+    constexpr auto kBatchBytes = kThreads * 16;
+    static_assert(8 * std::size_t{kBatchBytes} >= (kExpertMailboxDmaTokens - 1) * kIqScaleBytes);
+    const auto scale_bytes   = n * static_cast<std::uint32_t>(kIqScaleBytes);
+    const auto* const source = expert_slot_scales(slot.activations, view.capacity);
+    if (scale_bytes <= kBatchBytes) {
+        mailbox_hip::copy_rows<kThreads, 1>(scale_rows, source, scale_bytes);
+    } else if (scale_bytes <= 2 * kBatchBytes) {
+        mailbox_hip::copy_rows<kThreads, 2>(scale_rows, source, scale_bytes);
+    } else if (scale_bytes <= 4 * kBatchBytes) {
+        mailbox_hip::copy_rows<kThreads, 4>(scale_rows, source, scale_bytes);
+    } else {
+        mailbox_hip::copy_rows<kThreads, 8>(scale_rows, source, scale_bytes);
+    }
+    __syncthreads();
+    group_items<kThreads>(p, static_cast<int>(n), reinterpret_cast<const float*>(scale_rows), true);
 }
 
 // --- gate|up --------------------------------------------------------------------------------------
@@ -1337,7 +1398,7 @@ __device__ __forceinline__ void gate_up_item_ksplit(GateUpLds<Codec<CodecId>, Ca
         plane + (static_cast<std::size_t>(tile) * Sh::kKb + kb0) * C::kBytes;
     const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
 
-    // The columns' tokens: order (written by the group launch) through scalar loads.
+    // Recover each column's token with a scalar load from the grouped entry order.
     int token[T];
 #pragma unroll
     for (int n = 0; n < T; ++n) { token[n] = n < tokens ? constant(p.order)[first + n] / kRoutes : token[0]; }
@@ -1473,7 +1534,7 @@ __global__ void __launch_bounds__(GateUpShape::kThreads)
         const int first         = item.first;
         const int tokens        = item.tokens;
         const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(item.record)));
-        // Item sizes are at most Cap (the group launch splits by it).
+        // Grouping caps item sizes at Cap, which bounds the compiled projection paths.
         if (tokens == 1) {
             gate_up_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane, tables,
                                                               pending);
@@ -1718,7 +1779,7 @@ __global__ void __launch_bounds__(DownShape::kThreads)
         const int tokens        = item.tokens;
         const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(
             static_cast<std::uintptr_t>(item.record + static_cast<std::uint64_t>(p.down_offset))));
-        // Item sizes are at most Cap (the group launch splits by it).
+        // Grouping caps item sizes at Cap, which bounds the compiled projection paths.
         if (tokens == 1) {
             down_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane, tables,
                                                            pending);
@@ -1891,15 +1952,19 @@ void IqClampedExpertsHelperWorkspace::reset(hipStream_t stream) {
           "workspace counter reset");
 }
 
-void iq_clamped_experts_helper(const IqClampedExpertsHelperArgs& args,
-                               IqClampedExpertsHelperWorkspace& workspace, hipStream_t stream) {
+namespace {
+enum class InputStorage { Staged, Mapped };
+
+[[nodiscard]] Params prepare(const IqClampedExpertsHelperArgs& args,
+                             IqClampedExpertsHelperWorkspace& workspace, InputStorage storage) {
     const std::int32_t max_tokens = args.max_tokens;
     check_extent(max_tokens, "max_tokens");
     if (max_tokens > workspace.max_tokens()) {
         reject("max_tokens " + std::to_string(max_tokens) + " exceeds the workspace's " +
                std::to_string(workspace.max_tokens()));
     }
-    if (args.tokens == nullptr || args.x.codes == nullptr || args.x.scales == nullptr ||
+    if (args.tokens == nullptr || args.x.codes == nullptr ||
+        (storage == InputStorage::Staged && args.x.scales == nullptr) ||
         args.routes.experts == nullptr || args.routes.weights == nullptr ||
         args.bank.records == nullptr || args.y == nullptr) {
         reject("null operand");
@@ -1970,21 +2035,67 @@ void iq_clamped_experts_helper(const IqClampedExpertsHelperArgs& args,
     params.x_gathered    = reinterpret_cast<float*>(base + layout.x_gathered);
     params.contributions = reinterpret_cast<float*>(base + layout.contributions);
 
-    const auto slots = static_cast<unsigned>(std::min(kItemSlots, max_items(max_tokens)));
+    return params;
+}
+
+void launch_projections(Params params, IqExpertCodecPair codecs, hipStream_t stream) {
+    const auto slots = static_cast<unsigned>(std::min(kItemSlots, max_items(params.max_tokens)));
     // hipLaunchKernel returns this launch's status, not an earlier error still latched in the
     // runtime's last-error state.
+    void* kernel_args[] = {&params};
+    check(hipLaunchKernel(gate_up_kernel_for(codecs.gate_up, params.item_tokens),
+                          dim3(kGateUpRowBlocks, slots), dim3(GateUpShape::kThreads), kernel_args,
+                          0, stream),
+          "gate|up launch");
+    check(hipLaunchKernel(down_kernel_for(codecs.down, params.item_tokens),
+                          dim3(kDownRowBlocks, slots), dim3(DownShape::kThreads), kernel_args, 0,
+                          stream),
+          "down launch");
+}
+} // namespace
+
+void iq_clamped_experts_helper(const IqClampedExpertsHelperArgs& args,
+                               IqClampedExpertsHelperWorkspace& workspace, hipStream_t stream) {
+    auto params         = prepare(args, workspace, InputStorage::Staged);
     void* kernel_args[] = {&params};
     check(hipLaunchKernel(reinterpret_cast<const void*>(&group_kernel), dim3(1),
                           dim3(kGroupThreads), kernel_args, 0, stream),
           "group launch");
-    check(hipLaunchKernel(gate_up_kernel_for(args.bank.codecs.gate_up, params.item_tokens),
-                          dim3(kGateUpRowBlocks, slots), dim3(GateUpShape::kThreads), kernel_args,
-                          0, stream),
-          "gate|up launch");
-    check(hipLaunchKernel(down_kernel_for(args.bank.codecs.down, params.item_tokens),
-                          dim3(kDownRowBlocks, slots),
-                          dim3(DownShape::kThreads), kernel_args, 0, stream),
-          "down launch");
+    launch_projections(params, args.bank.codecs, stream);
+}
+
+void iq_clamped_experts_mailbox(const ExpertMailboxView& view, std::uint32_t layer,
+                                std::uint32_t tokens, const IqHelperDecodeStaging& staging,
+                                IqHelperExpertBank bank, IqClampedExpertsHelperWorkspace& workspace,
+                                const HipStream& stream) {
+    if (tokens >= kExpertMailboxDmaTokens || view.geometry.routes != kRoutes ||
+        view.geometry.scale_bytes != kIqScaleBytes || view.geometry.result_bytes != kHidden * 2) {
+        reject("invalid mapped IQ mailbox geometry or width");
+    }
+    const auto ticks = mailbox_hip::import_deadline_ticks(view, layer, tokens, stream);
+    const auto& slot = view.slots[layer];
+    auto params =
+        prepare({.tokens     = reinterpret_cast<const std::int32_t*>(staging.count),
+                 .max_tokens = static_cast<std::int32_t>(tokens),
+                 .x          = {.codes = staging.codes},
+                 .routes     = {.experts = staging.ids, .weights = staging.weights},
+                 .bank       = bank,
+                 .y          = static_cast<std::uint16_t*>(slot.partial),
+                 .completion = {.flag = &slot.response->word, .value = staging.publication}},
+                workspace, InputStorage::Mapped);
+    const auto queue    = static_cast<hipStream_t>(stream.get());
+    auto packet         = view;
+    auto buffers        = staging;
+    auto deadline_ticks = ticks;
+    void* kernel_args[] = {&packet, &layer, &buffers, &deadline_ticks, &params};
+    check(hipLaunchKernel(view.import_route == ExpertImportRoute::Mapped
+                              ? reinterpret_cast<const void*>(&import_group_kernel<ExpertImportRoute::Mapped>)
+                              : reinterpret_cast<const void*>(&import_group_kernel<ExpertImportRoute::Split48>),
+                          dim3(mailbox_hip::import_blocks(view.import_route, tokens)),
+                          dim3(mailbox_hip::kImportThreads), kernel_args, tokens * kIqScaleBytes,
+                          queue),
+          "mapped import and group launch");
+    launch_projections(params, bank.codecs, queue);
 }
 
 } // namespace ninfer::ops

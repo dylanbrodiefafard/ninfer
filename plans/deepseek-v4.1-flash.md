@@ -5387,6 +5387,58 @@ Consequences:
 Probe sources and logs are in `out/tmp-s18d/` of the `deepseek-s18d` worktree and are not
 committed. Locked GPU time was 26 s, including one failed profiler start, plus waits.
 
+**S16a, R9700 import/group fusion (2026-12-04, not landed).** S14d and S12a ROCprof decode
+traces put the import→group and group→gate/up gaps at 6.08–6.16 µs (cell medians) on the
+serialized helper queue. The CUDA acquire traces showed only partial exposure behind local
+work. The candidate groups routes in the mapped import leader while the other workgroups
+copy activation codes. It preserves expert buckets, item sizing, the separate gate/up and down
+kernels, and slot-order merge. This avoids S13b's shared compute workgroup and K4's single-column
+restriction. Neither the trace gap nor the isolated Op gain measures whole-round savings.
+
+On one R9700 (`gfx1201`, ROCm core-10.0), the S13b routed bench compared separate import/group
+against fused import/group on the same already-published host-mapped packets. It rotated eight
+Zipf-like routes in 48-call HIP graphs without a profiler. The 5090, R9700 and build locks covered
+both ownership sweeps. Partial bytes and response words matched for full, shortened and Skip
+packets in all 24 cells. Each cell below is percent change in µs/call from the mean of the two
+baseline medians to the mean of the two candidate medians. `*` marks a pass: the slowest candidate
+was faster than the fastest baseline by more than the larger within-arm spread.
+
+| Codec pair (same codec in both projections) | Ownership | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|---:|
+| IQ1_M | 30% | −7.94%* | −2.73% | −1.49% | −0.78%* |
+| IQ2_XXS | 30% | −6.05%* | −3.00% | −1.26%* | −0.44% |
+| IQ2_XS | 30% | −7.27%* | −2.72% | −0.38% | −1.13%* |
+| IQ1_M | 57% | −4.02%* | −2.21% | −0.12% | −0.84% |
+| IQ2_XXS | 57% | −4.68%* | −1.10% | −0.85%* | −0.66% |
+| IQ2_XS | 57% | −3.68%* | −1.38% | −0.74%* | −0.75%* |
+
+The initial five-sample comparison established a gain in only 12/24 cells. The Op is a
+slowdown screen, not the merge gate. The repeat took 20 samples per leg in four alternating
+ABBA/BAAB blocks per cell. An effect cleared the screen's drift test when both legs beat both
+opposing legs by more than the larger within-arm spread in at least three blocks. Exactness
+passed again. Median block-mean latency fell 3.69–8.57% at B1 and 0.21–3.12% at B4–B12. Gains
+cleared drift in 23/24 cells; only 57%-owned IQ1_M B12 (−0.21%) stayed unresolved. No cell
+showed a replicated slowdown beyond drift. The HIP FP64 IQ test and CUDA/HIP split and IQ
+geometry mailbox tests passed (3/3).
+
+Single-helper P5 ABBA used static placement on the RTX 5090 + R9700, p-less 1.5, and 128
+teacher-forced rounds. Cells report mean baseline → candidate aggregate decode tok/s; `*`
+means both candidate legs exceeded both baseline legs by more than the larger within-arm spread.
+
+| Panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code | 115.890 → 116.914 (+0.88%)* | 289.299 → 290.857 (+0.54%)* | 410.808 → 413.119 (+0.56%)* | 487.264 → 489.505 (+0.46%)* |
+| Prose | 50.641 → 50.693 (+0.10%) | 84.329 → 83.774 (−0.66%) | 113.346 → 113.390 (+0.04%) | 137.798 → 137.986 (+0.14%) |
+
+All eight P5 runs passed parity with identical non-speed reports within each panel. All code
+cells cleared drift, but none of the prose cells did. Prose B4's mean fell 0.66%, within the
+1.61% within-candidate spread. **Keep the separate grouping launch:** the isolated gain did not
+establish a whole-decode win on both panels. Physical-pair P5 remains unmeasured; 30% ownership
+on one GPU is not a pair result. The candidate and S13e pair port built with HIP and `-Werror`;
+the three affected host tests and pair mailbox CPU test passed. Locked GPU time, excluding lock
+waits: 17 s initial Op, 120 s repeat, 100 s focused tests, 308 s code P5 and 500 s prose P5
+(17 min 25 s total).
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 ## 9. Risks, open questions and user decisions

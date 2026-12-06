@@ -2,12 +2,14 @@
 
 #include "ninfer/ops/iq_clamped_experts_helper.h"
 #include "ninfer/ops/moe_helper_experts.h"
+#include "ops/r9700/iq_clamped_experts_mailbox.h"
 #include "runtime/expert_offload/round_geometry.h"
 
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <exception>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -238,6 +240,19 @@ struct ExpertHelperExecution::Impl {
             *moe_prefill_workspace, queue);
     }
 
+    void enqueue_mapped_iq(const ExpertMailboxView& ring, std::uint32_t layer,
+                           std::uint32_t tokens) {
+        const auto& bank = std::get<std::vector<IqHelperBank>>(banks)[layer];
+        ops::iq_clamped_experts_mailbox(
+            ring, layer, tokens,
+            {.codes       = static_cast<std::int8_t*>(x.data()),
+             .ids         = static_cast<std::int32_t*>(ids.data()),
+             .weights     = static_cast<float*>(weights.data()),
+             .count       = static_cast<std::uint32_t*>(count.data()),
+             .publication = static_cast<std::uint64_t*>(publication.data())},
+            {.records = bank.records, .codecs = bank.codecs}, *iq_workspace, stream);
+    }
+
     // A round graph is the layer programs in publication order, then the round-end stamp.
     // One layer's program for the `tokens`-column packet on `ring`: the import kernel (acquiring
     // the request and staging the response) and the helper Op, which writes the response payload
@@ -246,6 +261,10 @@ struct ExpertHelperExecution::Impl {
     // publish kernel follows it in stream order. Staging, count, publication and workspace are
     // reused by the next program in stream order.
     void enqueue_layer(const ExpertMailboxView& ring, std::uint32_t layer, std::uint32_t tokens) {
+        if (!moe() && tokens < kExpertMailboxDmaTokens) {
+            enqueue_mapped_iq(ring, layer, tokens);
+            return;
+        }
         const bool signal  = signalled(tokens);
         const auto* staged = static_cast<const std::uint64_t*>(publication.data());
         auto* const word   = &ring.slots[layer].response->word;
@@ -258,6 +277,53 @@ struct ExpertHelperExecution::Impl {
         enqueue_experts(ring, layer, tokens, static_cast<const std::int32_t*>(count.data()),
                         published);
         if (!signal) { expert_mailbox_hip_publish(ring, layer, staged, tokens, stream); }
+    }
+
+    // Prime the fused kernel on the largest mapped grid without touching the live mailbox.
+    // A valid Skip executes the same dispatch without requiring a publisher or any payload.
+    void warm_up_mapped_iq(const ExpertMailboxView& live, std::uint32_t tokens) {
+        struct Packet {
+            ExpertWireControl control;
+            ExpertWireCancellation cancellation;
+            ExpertWireFailure failure{.code = ExpertWireError::None, .side = ExpertWireSide::Hip};
+            ExpertWireFailure peer_failure{.code = ExpertWireError::None,
+                                           .side = ExpertWireSide::Cuda};
+            ExpertDecodeHeader request, response;
+            ExpertHipRoundTimes times;
+            std::uint64_t import_flag;
+        };
+
+        constexpr std::uint64_t kSequence = 1;
+        Packet idle{};
+        idle.control      = {.sequence = kSequence, .tokens = tokens, .first_tokens = 0};
+        idle.request.word = expert_decode_word(kSequence, 0, ExpertDecodeStatus::Skip, tokens, 0);
+        HipBuffer buffer(sizeof(Packet));
+        HipBuffer partial(std::size_t{tokens} * live.geometry.result_bytes);
+        auto* const dummy = static_cast<Packet*>(buffer.data());
+        ExpertMailboxView ring{};
+        ring.control      = &dummy->control;
+        ring.cancellation = &dummy->cancellation;
+        ring.failure      = &dummy->failure;
+        ring.peer_failure = &dummy->peer_failure;
+        ring.slots[0]     = {
+            .request = &dummy->request, .response = &dummy->response, .partial = partial.data()};
+        ring.hip_times       = &dummy->times;
+        ring.geometry        = live.geometry;
+        ring.geometry.layers = 1;
+        ring.capacity        = tokens;
+        ring.ring            = ExpertDecodeRing::Primary;
+        ring.import_flags    = &dummy->import_flag;
+        ring.import_route    = live.import_route;
+        try {
+            hip_copy_to_device(dummy, &idle, sizeof(idle), stream);
+            enqueue_mapped_iq(ring, 0, tokens);
+            stream.synchronize();
+        } catch (...) {
+            try {
+                stream.synchronize();
+            } catch (...) { std::terminate(); }
+            throw;
+        }
     }
 
     // Executes, before the owner measures its reserve, every helper Op kernel that service can
@@ -274,9 +340,9 @@ struct ExpertHelperExecution::Impl {
     // hold, each decode packet width and each width at which the Op changes kernels or grids
     // (iq_kernel_widths) up to the decode and prefill capacities. All run on `stream`, the queue
     // that serves them. The mailbox import, store-partial and prefill export kernels ran during
-    // the startup nonce and the export warm-up; the publish, round-end and prefill import kernels
-    // share their code object and are single-thread launches. The instantiated graphs are already
-    // uploaded.
+    // the startup nonce and the export warm-up; the fused IQ import runs on a private Skip packet.
+    // The publish, round-end and prefill import kernels share a code object and are single-thread
+    // launches. The instantiated graphs are already uploaded.
     void warm_up_kernels(ExpertMailboxView mailbox, const std::set<std::uint32_t>& packet_tokens) {
         const auto* zero_decode  = static_cast<const std::int32_t*>(count.data());
         const auto* zero_prefill = static_cast<const std::uint32_t*>(prefill_counts.data());
@@ -288,6 +354,10 @@ struct ExpertHelperExecution::Impl {
                 enqueue_prefill_experts(0, prefill_capacity, a8, zero_prefill, prefill_y.data());
             }
         } else {
+            const auto first_dma = packet_tokens.lower_bound(kExpertMailboxDmaTokens);
+            if (first_dma != packet_tokens.begin()) {
+                warm_up_mapped_iq(mailbox, *std::prev(first_dma));
+            }
             std::set<std::uint32_t> decode = iq_kernel_widths(capacity);
             decode.insert(packet_tokens.begin(), packet_tokens.end());
             const std::set<std::uint32_t> prefill_widths = iq_kernel_widths(prefill_capacity);
