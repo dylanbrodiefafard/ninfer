@@ -1922,6 +1922,31 @@ session; ms per round, since p-less text changes with the K association):
 | K7 | −0.1% (T=8: queued route) | −0.4% |
 | adaptive (K7 ceiling) | −4.8% | −1.0% |
 
+### 9.11 Prefill at working contexts (2026-12-05)
+
+Parity bench, Engine-shaped prefill (4,096-token sub-chunks, 16,384-token super-chunks), B=1,
+NVFP4 KV: 11.7K tok/s at 8K and 16.2K at 32K, against upstream's reported 45.7K at 7.7K (not
+like-for-like). Kernel time of one 32K prefill (nsys, about 1.9 s):
+
+| Op | ms | Share | Rate |
+|---|---|---|---|
+| `hyper_connection` reads (`mma_up` 219, `mma_down` 184, `mma_finish` 97, `inject` 46) | 546 | 28% | per call at the BF16 MMA peak counting both split terms (242 / 201 TFLOP/s) |
+| `moe_experts` A8 (gate/up 264, down 140, merge and group 53) | 464 | 24% | about 160 TFLOP/s on E4M3 MMAs |
+| GDN input projection, FP8 weights × BF16 activations [12288,2048] | 274 | 14% | 181 TFLOP/s, 78% of the BF16 MMA rate |
+| QSA attention | 182 | 9.5% | about 68 TFLOP/s |
+| QSA selection (`tiled_score` 31, `select` 20) | 51 | 2.6% | — |
+
+The three largest are precision profiles, not tuning gaps: the hyper-connection route enters every
+FP32 operand as a BF16 hi + lo pair (two MMAs per product), MoE prefill multiplies E4M3
+activations, and the GDN input projection BF16 activations. Upstream runs the hyper-connection
+projections in FP8 and MoE prefill as W4A4. Closing the short-context gap therefore needs
+qualified lower-precision prefill profiles (`quality_tradeoff` admission: oracle criteria, prefill
+vs decode logit KL, task evals), not faster kernels at today's precision. Decision (user,
+2026-12-05): keep today's prefill precision; S7b spends its effort on decode and long-context
+selection, and short-context prefill stays behind upstream by that choice. QSA selection matters
+only at long context; its design is in `out/qwen4/designs/qsa_select_design.md` (fused INT8-bound
+scan with exact FP32 decisions; first step: run its probe on real dumped keys).
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
