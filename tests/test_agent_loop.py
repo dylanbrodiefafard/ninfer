@@ -469,11 +469,24 @@ class ReportTest(TemporaryDirectoryTest):
         self.assertIn("| Long-context needle (32K, 100K) | not run |", text)
 
 
+class Recording(Responder):
+    """The default responder, keeping every request body."""
+
+    def __init__(self, inject: dict[str, str]) -> None:
+        super().__init__(inject)
+        self.bodies: list[dict] = []
+
+    def __call__(self, path, body):
+        self.bodies.append(body)
+        return super().__call__(path, body)
+
+
 class CompareTest(TemporaryDirectoryTest):
     def run_loop(self, name: str, inject: dict[str, str], *extra: str) -> Path:
         output = self.tmp / name
         output.mkdir()
-        with MockServe(Responder(inject), model_id=name) as mock:
+        self.responder = Recording(inject)
+        with MockServe(self.responder, model_id=name) as mock:
             for level in ("1", "4"):
                 run_main(
                     run_agent_loop,
@@ -520,6 +533,30 @@ class CompareTest(TemporaryDirectoryTest):
         self.assertIn("| intervals-touching | 1/1 | 1/1 |", text)
         self.assertIn("## C1", text)
         self.assertIn("## C4", text)
+        # Both protocols carry the model, temperature and effort the comparison fixes.
+        bodies = self.responder.bodies
+        self.assertTrue(all(b["model"] == "second" and b["temperature"] == 1.5 for b in bodies))
+        self.assertTrue(
+            all(
+                b.get("reasoning_effort", (b.get("output_config") or {}).get("effort")) == "xhigh"
+                for b in bodies
+            )
+        )
+        self.assertEqual({"output_config" in b for b in bodies}, {True, False})
+
+    def test_tasks_cut_by_time_are_flagged(self) -> None:
+        first = self.run_loop("first", {})
+        late = self.run_loop("second", {}, "--deadline", "0")
+        warnings = compare_agent_runs.compare(
+            compare_agent_runs.Run("A", first), compare_agent_runs.Run("B", late), "t"
+        )[1]
+        self.assertEqual(
+            warnings,
+            [
+                "C1: B has 4 task(s) cut by time (timeout or skipped)",
+                "C4: B has 8 task(s) cut by time (timeout or skipped)",
+            ],
+        )
 
     def test_differing_request_settings_are_flagged(self) -> None:
         first = self.run_loop("first", {})
