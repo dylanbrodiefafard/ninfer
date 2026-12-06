@@ -1922,6 +1922,25 @@ session; ms per round, since p-less text changes with the K association):
 | K7 | −0.1% (T=8: queued route) | −0.4% |
 | adaptive (K7 ceiling) | −4.8% | −1.0% |
 
+### 9.10b Rejected decode-round overlaps (2026-12-05)
+
+Both were measured as median graph-B round spans (nsys node trace, lanes-bench `--spec none`,
+p-less, 4,096-token prose prompts, 512 outputs; identical generated tokens per pair) and rejected.
+
+- **Side-stream L2 weight prefetch.** A forked kernel issuing `cp.async.bulk.prefetch.L2` of
+  `out_proj`'s 8.4 MB as soon as the GDN input projection ends: the C1 round moved 3,330 ->
+  3,298 us with 5 prefetch CTAs (0.56 TB/s) and 3,346 us with 65 (the prefetch then saturates
+  DRAM and slows the GDN control chain from 9.4 to 11.7 us, which reads and writes about 4 MB of
+  recurrent state). `out_proj` itself only drops from 6.6 to 4.6 us with its weights in L2. The
+  chains between the large projections are latency-bound but not DRAM-idle.
+- **Graph branch for GDN control.** The gate projection and gating forked beside the input
+  projection and joined before the recurrence: C1 3,330 -> 3,248 us (-2.5%), but C4 4,711 ->
+  4,784-4,804 us and C8 6,221 -> 6,307-6,310 us (+1.4-1.6%, two interleaved repeats each),
+  regardless of the branch stream's priority. At T >= 4 the forked projection slows the input
+  projection, and every small kernel of the round (MoE segments included) runs slightly slower in
+  the branched graph. Speculative rounds have the T >= 4 shape, so the branch loses where the
+  product runs.
+
 ### 9.11 Prefill at working contexts (2026-12-05)
 
 Parity bench, Engine-shaped prefill (4,096-token sub-chunks, 16,384-token super-chunks), B=1,
