@@ -3,7 +3,7 @@
 // Program, then, over teacher-forced token streams cut from the given panels,
 //
 //   - solo:     each stream decoded alone (B = 1, graph replay), the reference;
-//   - batched:  B = 2, 4, 12 and optionally 16 streams in one compact decode batch, against solo;
+//   - batched:  compact decode at B = 2, 4, 8, 12 and optionally 16, against solo;
 //   - eager:    B = 1, 4 and optionally 16 with decode issued eagerly, against the graph runs
 //               (bit-identical required);
 //   - verify:   B = 2 streams verified W = 2, 4 and 8 columns at a time with a cycling accepted
@@ -73,7 +73,8 @@ constexpr std::string_view kUsage =
                                      [--lanes B] [--prompt N] [--steps S] [--speed-rounds R]
                                      [--teacher-forced-speed] [--expert-helper-pci ADDRESS]
                                      [--expert-residency static|adaptive] [--half-life LOOKUPS]
-                                     [--hysteresis RATIO] [--exchange-test] PANEL.json ...
+                                     [--hysteresis RATIO] [--exchange-test] [--logit-output FILE]
+                                     PANEL.json ...
 
   PANEL.json   one token-id list per lane; its first N + 8 l tokens are the prompt for lane l,
                and the next S tokens are the teacher-forced decode inputs
@@ -92,6 +93,8 @@ constexpr std::string_view kUsage =
   --expert-residency adaptive  move records while serving (default static)
   --half-life LOOKUPS, --hysteresis RATIO  the adaptive policy's (default the identity's)
   --exchange-test  scripted exchanges and their byte and logit checks only (adaptive)
+  --logit-output FILE  exact FP32 bytes of decode and verify logits, in run/round/column order
+                     for cross-build comparisons; requires --speed-rounds 0 and static residency
 )";
 
 constexpr std::int32_t kBaselineLanes = 12;
@@ -107,6 +110,7 @@ struct Options {
     fs::path weights;
     fs::path tier;
     fs::path out;
+    fs::path logit_output;
     std::int32_t lanes        = kBaselineLanes;
     std::int32_t prompt       = 1100;
     std::int32_t steps        = 32;
@@ -140,6 +144,11 @@ Options parse(int argc, char** argv) {
             o.tier = take();
         } else if (a == "--out") {
             o.out = take();
+        } else if (a == "--logit-output") {
+            o.logit_output = take();
+            if (o.logit_output.empty()) {
+                throw std::invalid_argument("--logit-output needs a nonempty path");
+            }
         } else if (a == "--lanes") {
             o.lanes = std::stoi(take());
         } else if (a == "--prompt") {
@@ -225,6 +234,10 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument(
             "P5 KV capacity is out of range (flex needs at least 131072 tokens)");
     }
+    if (!o.logit_output.empty() && (o.adaptive || o.speed_rounds != 0 || o.logit_output == o.out)) {
+        throw std::invalid_argument(
+            "--logit-output requires static residency, --speed-rounds 0 and its own output path");
+    }
     if ((!o.adaptive || o.exchange_test) && (o.half_life || o.hysteresis)) {
         throw std::invalid_argument(
             "--half-life and --hysteresis need policy-driven adaptive residency");
@@ -285,7 +298,33 @@ ds::Lane open_and_prefill(ds::Program& program, const Stream& stream, std::int32
     return *lane;
 }
 
+// copy_logits expands BF16 to FP32; writing complete rows preserves every represented bit.
+class LogitOutput {
+public:
+    explicit LogitOutput(const fs::path& path) {
+        if (!path.empty()) {
+            file_.exceptions(std::ios::badbit | std::ios::failbit);
+            file_.open(path, std::ios::binary);
+        }
+    }
+
+    void write(std::span<const float> rows) {
+        if (file_.is_open()) {
+            file_.write(reinterpret_cast<const char*>(rows.data()),
+                        static_cast<std::streamsize>(rows.size_bytes()));
+        }
+    }
+
+    void finish() {
+        if (file_.is_open()) { file_.close(); }
+    }
+
+private:
+    std::ofstream file_;
+};
+
 struct Check {
+    LogitOutput logits;
     std::int64_t sampling_mismatches = 0;
 };
 
@@ -304,6 +343,7 @@ Run decode_reserved(ds::Program& program, const std::vector<Stream>& streams,
         }
         program.decode(lanes, tokens, next);
         program.copy_logits(static_cast<std::int32_t>(b), logits);
+        check.logits.write(logits);
         for (std::size_t i = 0; i < b; ++i) {
             const std::span<const float> row(logits.data() + i * ds::kVocab, ds::kVocab);
             run[i][s].assign(row.begin(), row.end());
@@ -400,7 +440,7 @@ Distance compare(const Run& a, const Run& b) {
 // rejected column shows in later logits. Returns, per stream, the logits of every accepted column
 // at its step (empty at steps past the last full verify).
 Run verify_run(ds::Program& program, const std::vector<Stream>& streams,
-               std::span<const std::int32_t> ids, std::int32_t width) {
+               std::span<const std::int32_t> ids, std::int32_t width, LogitOutput& output) {
     constexpr std::int32_t kDistractor = 100;
     std::vector<ds::Lane> lanes;
     for (const std::int32_t id : ids) {
@@ -423,6 +463,7 @@ Run verify_run(ds::Program& program, const std::vector<Stream>& streams,
         }
         program.verify(lanes, tokens, width);
         program.copy_logits(static_cast<std::int32_t>(tokens.size()), logits);
+        output.write(logits);
         for (std::size_t i = 0; i < b; ++i) {
             for (std::int32_t j = 0; j < a; ++j) {
                 const float* row = logits.data() + (i * width + j) * ds::kVocab;
@@ -770,7 +811,7 @@ int run(const Options& o) {
         return status;
     }
 #endif
-    Check check;
+    Check check{.logits = LogitOutput(o.logit_output)};
     bool ok                    = true;
     std::size_t seeded_mirrors = 0;
     if (o.flex_mirrors) {
@@ -786,7 +827,7 @@ int run(const Options& o) {
     }
     std::vector<std::int32_t> all(static_cast<std::size_t>(o.lanes));
     std::iota(all.begin(), all.end(), 0);
-    for (const std::int32_t b : {2, 4, kBaselineLanes, ds::kMaxLanes}) {
+    for (const std::int32_t b : {2, 4, 8, kBaselineLanes, ds::kMaxLanes}) {
         if (b > o.lanes) { break; }
         const std::span<const std::int32_t> ids(all.data(), static_cast<std::size_t>(b));
         const Run batched                     = decode_run(program, streams, ids, check);
@@ -818,15 +859,15 @@ int run(const Options& o) {
     }
     const std::span<const std::int32_t> pair(all.data(), 2);
     for (const std::int32_t w : {2, 4, 8}) {
-        const Run verified                   = verify_run(program, streams, pair, w);
+        const Run verified                   = verify_run(program, streams, pair, w, check.logits);
         const Distance floor                 = compare_verified(solo, pair, verified);
         summary["verify"][std::to_string(w)] = floor.json();
         ok                                   = ok && floor.within_route_floor();
         if (w == 4) {
             held(program, [&] {
-                const Run graph = verify_run(program, streams, pair, w);
+                const Run graph = verify_run(program, streams, pair, w, check.logits);
                 program.set_decode_execution(ds::DecodeExecution::Eager);
-                const Run eager = verify_run(program, streams, pair, w);
+                const Run eager = verify_run(program, streams, pair, w, check.logits);
                 program.set_decode_execution(ds::DecodeExecution::Graph);
                 Distance d;
                 for (std::size_t i = 0; i < eager.size(); ++i) {
@@ -886,6 +927,7 @@ int run(const Options& o) {
                                     {"floor", floor.json()}};
         ok = ok && under_pressure == 0 && refilled == seeded_mirrors && floor.within_route_floor();
     }
+    check.logits.finish();
     summary["sampling_mismatches"] = check.sampling_mismatches;
     ok                             = ok && check.sampling_mismatches == 0;
     if (eo::ExpertMovement* movement = program.expert_movement()) {

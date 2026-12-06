@@ -199,10 +199,15 @@ public:
     [[nodiscard]] cudaStream_t begin() {
         assert(!pending_);
         if (side_ == nullptr) { return main_; }
-        CUDA_CHECK(cudaEventRecord(input_, main_));
-        CUDA_CHECK(cudaStreamWaitEvent(side_, input_, 0));
+        follow_main(input_);
         pending_ = true;
         return side_;
+    }
+
+    // Add a dependency on later main-stream work without joining the branch.
+    void wait_for_main(cudaEvent_t event) const {
+        assert(pending_ && !signaled_);
+        follow_main(event);
     }
 
     // The caller may place a completion marker before queuing later side-stream work.
@@ -221,6 +226,11 @@ public:
     }
 
 private:
+    void follow_main(cudaEvent_t event) const {
+        CUDA_CHECK(cudaEventRecord(event, main_));
+        CUDA_CHECK(cudaStreamWaitEvent(side_, event, 0));
+    }
+
     cudaStream_t main_;
     cudaStream_t side_;
     cudaEvent_t input_;
@@ -466,6 +476,36 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         }
         coefficients(w.hc_attention, a_pre, a_post, a_comb);
 
+        const bool index_layer    = is_index_layer(layer);
+        const bool fork_index     = captured && index_layer;
+        const bool kv_source      = is_kv_source(layer);
+        const std::int32_t source = kv_source_index(layer);
+        const auto compress       = [&](cudaStream_t s) {
+            const auto slot = static_cast<std::size_t>(source);
+            Tensor ckv      = columns(b.compressor_kv.at(slot), 1, t);
+            Tensor score;
+            Tensor pending;
+            ops::bf16_projection(attention_input, w.compressor.kv, ckv, s);
+            if (ratio == 2) {
+                score   = columns(b.compressor_score.at(slot), 1, t);
+                pending = state_.pending(source);
+                ops::bf16_projection(attention_input, w.compressor.gate, score, s);
+            }
+            ops::kv_compress(ckv, score, pending, w.compressor.norm, w.compressor.index_key,
+                             w.compressor.index_key_norm, positions, lanes, rope,
+                             state_.compressed(source), s);
+        };
+        Tensor index_weights      = index_layer ? columns(b.index_weights, 1, t) : Tensor();
+        cudaStream_t index_stream = stream;
+        if (fork_index) {
+            // The branch reads only inputs that the query and SWA chain do not write.
+            // Compression reads pending state and writes pages disjoint from the SWA ring.
+            index_stream = index_fork.begin();
+            if (kv_source) { compress(index_stream); }
+            ops::bf16_projection(attention_input, w.indexer.head_weights, index_weights,
+                                 index_stream);
+        }
+
         // Only the forked schedule leaves the mHC producer immediately before the pair.
         // Draft feature capture inserts a main-stream node between them.
         const auto pair_prologue =
@@ -476,7 +516,6 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         ops::I8G32Activation query_rank_i8 = columns(b.query_rank_i8, t);
         Tensor query_rank                  = columns(b.query_rank, 1, t);
         ops::SwaRing& ring                 = state_.ring(layer);
-        const bool index_layer             = is_index_layer(layer);
         Tensor* index_rank                 = index_layer ? &query_rank : nullptr;
         if (window == WindowWrite::Append) {
             ops::swa_kv_append_normalized_query(kv, w.kv_norm, positions, lanes, rope, ring, q_a,
@@ -484,12 +523,11 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         } else {
             ops::rmsnorm_i8g32(q_a, w.q_a_norm, kRmsEpsilon, &query_rank_i8, index_rank, stream);
         }
-        // The fused append publishes the BF16 rank before the fork. Index selection runs
-        // beside q_b, preceded on the side stream by compression when this is also a KV
-        // source layer. Non-index KV sources compress on the caller's stream.
-        cudaStream_t index_stream = captured && index_layer ? index_fork.begin() : stream;
-        Tensor query              = columns(b.query, 2, t);
-        Tensor query_flat         = query.view({kQueryDim, t});
+        // Only the index query needs the BF16 rank. This side-stream wait leaves the
+        // append's programmatic edge to q_b on the main stream intact.
+        if (fork_index) { index_fork.wait_for_main(index_rank_ready_.get()); }
+        Tensor query      = columns(b.query, 2, t);
+        Tensor query_flat = query.view({kQueryDim, t});
         ops::linear(query_rank_i8, w.q_b, query_flat, stream, weight_prologue);
         if (window == WindowWrite::Stage) {
             ops::swa_kv_stage(kv, w.kv_norm, positions, rope, staging, stream);
@@ -497,31 +535,16 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         DeviceArena attention_workspace(b.attention_workspace);
         ops::SparseMqaSelection selection{};
         if (ratio != 0) {
-            const std::int32_t source          = kv_source_index(layer);
-            ops::CompressedKvState& compressed = state_.compressed(source);
-            if (is_kv_source(layer)) {
-                Tensor ckv = columns(b.compressor_kv.at(static_cast<std::size_t>(source)), 1, t);
-                ops::bf16_projection(attention_input, w.compressor.kv, ckv, index_stream);
-                if (ratio == 2) {
-                    Tensor score =
-                        columns(b.compressor_score.at(static_cast<std::size_t>(source)), 1, t);
-                    ops::bf16_projection(attention_input, w.compressor.gate, score, index_stream);
-                    ops::kv_compress(ckv, score, state_.pending(source), w.compressor.norm,
-                                     w.compressor.index_key, w.compressor.index_key_norm, positions,
-                                     lanes, rope, compressed, index_stream);
-                } else {
-                    ops::kv_compress(ckv, Tensor(), Tensor(), w.compressor.norm,
-                                     w.compressor.index_key, w.compressor.index_key_norm, positions,
-                                     lanes, rope, compressed, index_stream);
-                }
-            }
+            const ops::CompressedKvState& compressed = state_.compressed(source);
+            if (kv_source && !fork_index) { compress(stream); }
             if (index_layer) {
-                Tensor index_query   = columns(b.index_query, 2, t);
-                Tensor index_flat    = index_query.view({kIndexQueryDim, t});
-                Tensor index_weights = columns(b.index_weights, 1, t);
+                Tensor index_query = columns(b.index_query, 2, t);
+                Tensor index_flat  = index_query.view({kIndexQueryDim, t});
                 ops::bf16_projection(query_rank, w.indexer.query_b, index_flat, index_stream);
-                ops::bf16_projection(attention_input, w.indexer.head_weights, index_weights,
-                                     index_stream);
+                if (!fork_index) {
+                    ops::bf16_projection(attention_input, w.indexer.head_weights, index_weights,
+                                         stream);
+                }
                 const ops::IndexSelectMode mode = index_mode(layer);
                 Tensor pool_out = mode == ops::IndexSelectMode::FullWithPool ? pool : Tensor();
                 ops::index_select(index_query, index_weights, positions, lanes, compressed, rope,

@@ -609,11 +609,12 @@ are negligible):
      latest index layer's top-k.
    - Scores never materialize beyond a CTA's tile; the workspace is bounded in T and the selection
      sizes, not in the context (§5.1).
-   - In captured decode and verify, index layers fork after the fused SWA append and query-rank
-     normalization. The index branch runs beside `q_b`; on a KV source layer it compresses the
-     new keys before selection. Non-index source layers compress on the primary stream. The
-     branch joins before sparse attention reads the selection and reuses the workspace. Eager
-     and prefill keep compression and selection on the primary stream.
+   - In captured decode and verify, index layers fork from the attention input before `q_a|kv`.
+     On a KV source layer the branch projects and compresses the new rows; on every index layer
+     it projects the head weights. The index query projection waits for the BF16 rank from the
+     fused SWA append and query-rank normalization, without adding a wait to `q_b`. The branch
+     joins before sparse attention reads the selection and reuses the workspace. Eager and
+     prefill keep compression and selection on the primary stream.
 7. **Sparse core.** 64 heads × 512 against [SWA rows ‖ top-k compressed rows] with K = V, the scale
    512^−½ and the learned sink in the denominator. The output gets the inverse RoPE at p.
 8. **Output projection.** `W_oa` as 8 groups of [1024 × 4096] (Q5_K), then `W_ob` (Q5_K). Then
@@ -1177,6 +1178,11 @@ attribution, not a gate.
 | P7 DSpark | drafter Ops against `dspark.py`; the existing lossless distribution test of the accept Op with 16-candidate recorded laws; acceptance per hop on P3 under p-less 1.5 | exact distribution test; acceptance recorded |
 | P8 smoke prompts | a few coding prompts through the HTTP server at effort 50: a code-generation task, a multi-turn DSML tool-call exchange (OpenAI and Anthropic), a reasoning-budget cap and a `none` effort turn | well-formed tool calls and reasoning framing, correct code on the generation task |
 | Engine and serving | Engine tests with the real artifact; OpenAI and Anthropic schema tests for DSML tool calls, effort values and rejections | pass |
+
+For cross-build comparisons of the same static route, P5's `--speed-rounds 0 --logit-output FILE`
+writes the decode and verify logits in run, round, then column order. Compare the files byte for
+byte only when both builds use the same `p5.cpp` and run options; adding a cell such as B8
+changes the dump layout. Matching aggregate correctness reports alone do not establish bit identity.
 
 **Model gate** (P3 and P4). The envelope E is the reference FP8-activation profile's mean
 KL(oracle‖ref-FP8), with its p99 and top-1. Pass when NInfer's mean KL(oracle‖NInfer) ≤ 1.10 × E,

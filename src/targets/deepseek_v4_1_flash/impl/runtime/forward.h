@@ -172,6 +172,8 @@ struct SampledLayout {
  * Enqueues layers, commit, head and sampling on the caller's stream. Captured Append forwards
  * fork device work onto private streams: each mHC coefficient call joins before its residual
  * write, the index branch before sparse attention, and each Engram projection at injection.
+ * The index branch starts with attention-input work and waits for the BF16 query rank only
+ * before projecting the index query.
  * Eager forwards and prefill keep these device Ops on the caller's stream. The model, placement
  * and state are borrowed and must outlive the object. Construction allocates the workspace for
  * `max_tokens` columns (1..kMaxForwardTokens); `head_columns` (1..max_tokens) bounds the head,
@@ -328,6 +330,7 @@ private:
     ForkEvents coefficients_events_;
     CudaStream index_stream_;
     ForkEvents index_events_;
+    CudaEvent index_rank_ready_{cudaEventDisableTiming};
     CudaStream engram_stream_;
     std::array<ForkEvents, kEngramLayerIds.size()> engram_events_;
 };
