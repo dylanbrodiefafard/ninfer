@@ -253,7 +253,7 @@ not the synchronized decode-only waves of [`docs/performance.md`](../performance
 comparable with them number for number. The steps are client concurrency against one server
 started with its maximum lane count; a server started with fewer lanes holds fewer graphs and a
 different KV split, which the README measurement covers. `ninfer-serve` admits at most 12
-requests, so there is no C16 step.
+requests on Qwen and 16 on DeepSeek-V4.1-Flash, so a Qwen job has no C16 step.
 
 A server without `/metrics.json` has no counters to difference. For llama.cpp the window holds
 the client-side rate alone, the output tokens of the requests that finished inside it over its
@@ -296,6 +296,13 @@ against log temperature is reported as a guide to where another arm should be pl
 interpolation, not a measurement. When the best arm has the lowest or highest temperature of the
 sweep, accuracy was not seen to fall on that side, so the report names the open end and fits no
 curve.
+
+A sweep is the set of temperature arms of one job. A sweep can also be run one temperature per
+job, so that a campaign stops between temperatures and adds others in later sessions: jobs with
+the same seed, families, levels, item count and round size issue the same items in the same
+order, and `ladder-report --joint-sweep` ranks the arms of all of them as one sweep under the
+rule above. Such jobs run one after another instead of interleaved, so a server or build that
+changes between them confounds the comparison; a repeated arm measures that drift.
 
 A ladder position is located only between the lowest and highest level the arm ran. An estimate
 or interval end beyond them is clamped to that level and printed as `≤L` or `≥L`: the trials

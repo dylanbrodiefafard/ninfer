@@ -343,6 +343,19 @@ eval/.venv/bin/python -m ninfer_eval ladder-report \
 `ladder-pin` writes a copy of the configuration in which every family the suite leaves to
 placement carries the levels the given job ran.
 
+A campaign that must stop between temperatures runs one job per temperature instead, each from
+its own suite: [`configs/ladder-deepseek_v4_1_flash.yaml`](configs/ladder-deepseek_v4_1_flash.yaml)
+has one suite per temperature for DeepSeek-V4.1-Flash, whose `t15` suite places the families and
+whose other suites run from copies `ladder-pin` pins to its levels.
+[`configs/ladder-qwen3_8_flash_next-low.yaml`](configs/ladder-qwen3_8_flash_next-low.yaml) adds
+lower temperatures to the Qwen3.8-Flash-Next sweep of 2026-12-05 at its pinned levels. The report
+ranks such jobs as one sweep:
+
+```bash
+eval/.venv/bin/python -m ninfer_eval ladder-report --joint-sweep --baseline t15:t15 \
+  --run t15=eval/runs/<t15-run> --run greedy=eval/runs/<greedy-run> --run t10=eval/runs/<t10-run>
+```
+
 Two models are compared the same way: one job per model, joined by `ladder-report`. Jobs with
 the same seed and levels share their items and get a paired difference; jobs placed at different
 levels are compared through the ladder position, the level each solves half the time.

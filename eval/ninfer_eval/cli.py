@@ -91,6 +91,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="accuracy margin inside which an arm counts as tied with the best (default 0.02)",
     )
     report.add_argument("--replicates", type=int, default=1000, help="bootstrap replicates")
+    report.add_argument(
+        "--joint-sweep",
+        action="store_true",
+        help="rank the temperature arms of all jobs as one sweep, for one model's sweep run as "
+        "several jobs on shared items",
+    )
     report.add_argument("--output", help="report directory (default: <first job>/report)")
 
     pin = sub.add_parser(
@@ -224,7 +230,11 @@ def _ladder_report(args: argparse.Namespace, console: Console) -> int:
     if len({job.label for job in jobs}) != len(jobs):
         raise ReportError("--run labels must be distinct")
     report = build_report(
-        jobs, baseline=args.baseline, delta=args.delta, replicates=args.replicates
+        jobs,
+        baseline=args.baseline,
+        delta=args.delta,
+        replicates=args.replicates,
+        joint_sweep=args.joint_sweep,
     )
     output = Path(args.output).resolve() if args.output else jobs[0].job_dir / "report"
     write_report(report, output)

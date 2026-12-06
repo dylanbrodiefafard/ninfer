@@ -1,0 +1,97 @@
+schema_version: 1
+
+# P-less temperature sweep for deepseek-v4.1-flash/gsq-rco-coder with DSpark, the Engram table and
+# one R9700 expert helper, built to compare with the Qwen3.8-Flash-Next sweep of 2026-12-05: the
+# same five families, seed, 120 items per family, round size, placement by the T=1.5 arm, and cap,
+# the 4,096-token reasoning budget inside 5,120 output tokens. A family placed at the same level
+# as on Flash-Next therefore issues the same items there. Reasoning runs at the model's default
+# effort, `medium` (budget 50), stated in every request so the trial log records it. The ladder
+# issues each prompt as one user message; the server renders it with the model's native chat
+# encoding in thinking mode and returns the reasoning as `reasoning_content` and the answer, after
+# the reasoning close, as `content`, whose last `ANSWER:` line is graded.
+#
+# Each temperature is its own suite and job (a cell), so a campaign can stop between
+# temperatures and add the rest in later sessions. Every cell has the seed, families, item count
+# and round size of the others, so all cells issue the same items in the same order and partial
+# cells overlap from the first item. The `t15` cell places every family with its own arm; the
+# other cells run from copies of this file that `ninfer-eval ladder-pin` pins to the levels it
+# ran. `ninfer-eval ladder-report --joint-sweep` ranks the cells as one temperature sweep.
+#
+# A session stops dispatching after `max_wall_seconds` and ends `partial`; `ninfer-eval resume
+# --run <dir>` continues the cell against a server started with the same flags.
+
+targets:
+  ninfer:
+    protocol: openai_chat
+    # The server runs in the bridge-networked dual-GPU container, which publishes no port.
+    base_url: http://172.17.0.4:18094/v1
+    model: deepseek-v4.1-flash
+    # The identity serves up to sixteen requests; the job drives every lane.
+    max_concurrency: 16
+    request:
+      # A trial is at most 5,120 output tokens, about 200 s at sixteen lanes; a request this
+      # slow is a stuck lane.
+      timeout_seconds: 600
+      retries: 2
+      retry_interval_seconds: 10
+
+suites:
+  # The first cell places every family; the others reuse its job with their own arm.
+  t15:
+    jobs:
+      - &cell
+        id: t15
+        backend: ladder
+        dataset: core
+        target: ninfer
+        generation:
+          max_tokens: 5120
+          extra_body:
+            thinking_token_budget: 4096
+            reasoning_effort: medium
+        backend_args: &args
+          seed: 20261205
+          families:
+            trace: {}
+            mult: {}
+            hampath: {}
+            subset: {}
+            sat: {}
+          items_per_family: 120
+          arms: [{id: t15, temperature: 1.5}]
+          # One arm per cell: racing has nothing to drop, and `round_items` fixes the item
+          # order shared by all cells.
+          racing:
+            enabled: false
+            round_items: 20
+          # Accuracy is the question; every trial runs at the job's sixteen lanes.
+          performance:
+            concurrency: []
+          max_wall_seconds: 2100
+  greedy:
+    jobs:
+      - {<<: *cell, id: greedy, backend_args: {<<: *args, arms: [{id: greedy, temperature: 0}]}}
+  t06:
+    jobs:
+      - {<<: *cell, id: t06, backend_args: {<<: *args, arms: [{id: t06, temperature: 0.6}]}}
+  t08:
+    jobs:
+      - {<<: *cell, id: t08, backend_args: {<<: *args, arms: [{id: t08, temperature: 0.8}]}}
+  t10:
+    jobs:
+      - {<<: *cell, id: t10, backend_args: {<<: *args, arms: [{id: t10, temperature: 1.0}]}}
+  t125:
+    jobs:
+      - {<<: *cell, id: t125, backend_args: {<<: *args, arms: [{id: t125, temperature: 1.25}]}}
+  # Run only while T=1.5 is on the plateau of the cells before it.
+  t175:
+    jobs:
+      - {<<: *cell, id: t175, backend_args: {<<: *args, arms: [{id: t175, temperature: 1.75}]}}
+
+runtime:
+  max_parallel_jobs: 1
+  runs_dir: eval/runs
+  progress:
+    enabled: false
+  samples:
+    retention: all

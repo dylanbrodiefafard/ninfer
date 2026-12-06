@@ -37,6 +37,8 @@ _LADDER_REPLICATES = 300
 # be reported as an inversion: a one-sided 0.5% test, strict because a report checks every
 # adjacent pair of levels of every family.
 _INVERSION_Z = 2.576
+# Key of the single temperature sweep that `joint_sweep` forms from the arms of every job.
+JOINT_SWEEP = "all jobs"
 
 
 class ReportError(ValueError):
@@ -398,12 +400,16 @@ def build_report(
     delta: float = 0.02,
     replicates: int = 1000,
     seed: int = 0,
+    joint_sweep: bool = False,
 ) -> dict[str, Any]:
     """Compute the full analysis of the given jobs.
 
     `baseline` names the arm every other arm is compared with; it defaults to the first job's
     reference arm. `delta` is the accuracy margin inside which an arm counts as tied with the
-    best arm of its temperature sweep. Raises ReportError when the jobs disagree about an item.
+    best arm of its temperature sweep. Each job's temperature arms form one sweep; with
+    `joint_sweep`, the temperature arms of all jobs form a single sweep, for one model's sweep
+    run as several jobs on shared items, one temperature or a few per job. Raises ReportError
+    when the jobs disagree about an item.
     """
     if not jobs:
         raise ReportError("no ladder jobs to report")
@@ -487,13 +493,13 @@ def build_report(
     sweeps: dict[str, list[dict[str, Any]]] = {}
     for arm in arms:
         if arm["temperature"] is not None:
-            sweeps.setdefault(arm["job"], []).append(arm)
+            sweeps.setdefault(JOINT_SWEEP if joint_sweep else arm["job"], []).append(arm)
     best_of = {
-        job: max(group, key=lambda arm: arm["accuracy"])["arm"] for job, group in sweeps.items()
+        sweep: max(group, key=lambda arm: arm["accuracy"])["arm"] for sweep, group in sweeps.items()
     }
     pairs = {(arm, baseline) for arm in arm_ids if arm != baseline}
-    for job, group in sweeps.items():
-        pairs.update((arm["arm"], best_of[job]) for arm in group if arm["arm"] != best_of[job])
+    for sweep, group in sweeps.items():
+        pairs.update((arm["arm"], best_of[sweep]) for arm in group if arm["arm"] != best_of[sweep])
     replicate_accuracy: dict[str, list[float]] = {arm: [] for arm in arm_ids}
     replicate_delta: dict[tuple[str, str], list[float]] = {pair: [] for pair in pairs}
     tokens = _token_tables(scores, rows, arm_ids)
@@ -544,8 +550,8 @@ def build_report(
 
     paired = {pair: summarize(pair) for pair in pairs}
     temperature = {}
-    for job, group in sweeps.items():
-        best = best_of[job]
+    for sweep, group in sweeps.items():
+        best = best_of[sweep]
         analysis = _temperature_analysis(
             sorted(group, key=lambda arm: arm["temperature"]),
             best,
@@ -554,7 +560,7 @@ def build_report(
             delta,
         )
         if analysis is not None:
-            temperature[job] = analysis
+            temperature[sweep] = analysis
 
     ladders: dict[str, dict[str, Any]] = {}
     external = {f["name"] for job in jobs for f in job.spec["families"] if f["external"]}
@@ -792,8 +798,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             )
         )
 
-    for job, analysis in report["temperature"].items():
-        out.append(f"## Temperature: {job}")
+    for sweep, analysis in report["temperature"].items():
+        out.append(f"## Temperature: {sweep}")
         out.append("")
         optimum = analysis["fitted_optimum"]
         if optimum is not None:

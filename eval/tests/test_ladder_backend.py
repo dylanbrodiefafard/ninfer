@@ -343,6 +343,41 @@ class LadderBackendTest(unittest.TestCase):
             self.assertIsNone(sweep["fitted_optimum"])
             self.assertIn("greedy", render_markdown(report))
 
+    def test_single_temperature_jobs_form_one_sweep_when_joined(self):
+        # One job per temperature, all on the same items, as a sweep run one temperature at a
+        # time; one of them stops early, as a cut campaign leaves it.
+        model = FakeModel(level_50=5.0, best_temperature=1.2, penalty=3.0)
+        with tempfile.TemporaryDirectory() as tmp, FakeServer(model) as server:
+            jobs = []
+            for arm, temperature, items in (
+                ("t06", 0.6, 200),
+                ("t12", 1.2, 300),
+                ("t24", 2.4, 300),
+            ):
+                root = Path(tmp) / arm
+                root.mkdir()
+                body = f"""
+          seed: 4
+          families: {{mult: {{levels: [4, 5, 6]}}}}
+          items_per_family: {items}
+          arms: [{{id: {arm}, temperature: {temperature}}}]
+"""
+                run_dir, _ = run_suite(write_config(root, server.base_url, body))
+                jobs.append(load_job(arm, find_job_dir(run_dir, None)))
+
+            separate = build_report(jobs, baseline="t12:t12", replicates=200)
+            self.assertEqual(separate["temperature"], {})
+
+            report = build_report(jobs, baseline="t12:t12", replicates=200, joint_sweep=True)
+            sweep = report["temperature"]["all jobs"]
+            self.assertEqual(sweep["arms"], ["t06:t06", "t12:t12", "t24:t24"])
+            self.assertEqual(sweep["best_observed"], "t12:t12")
+            self.assertEqual(sweep["recommended"], "t12:t12")
+            versus = {row["arm"]: row for row in sweep["versus_best"]}
+            # The early-stopped job is compared on the items it shares with the best one.
+            self.assertEqual(versus["t06:t06"]["common_items"], 200)
+            self.assertEqual(versus["t24:t24"]["common_items"], 300)
+
     def test_cancel_set_before_the_job_starts_sends_no_request(self):
         body = """
           families: {mult: {levels: [4]}}

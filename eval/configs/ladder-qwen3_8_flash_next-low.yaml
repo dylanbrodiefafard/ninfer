@@ -1,0 +1,75 @@
+schema_version: 1
+
+# Low-temperature extension of the Qwen3.8-Flash-Next p-less sweep of 2026-12-05 (seed 20261205),
+# whose best arm, greedy decoding, was the lowest temperature it ran. Each cell runs one arm on
+# that sweep's items: the same seed, 120 items per family, round size, cap (4,096 reasoning tokens
+# inside 5,120 output tokens), and the levels its T=1.5 arm placed, pinned here. Run every cell
+# against the server configuration of that sweep and join the cells to its job with
+# `ninfer-eval ladder-report --joint-sweep`.
+#
+# `t10` repeats that sweep's T=1.0 arm under the same arm id, so each of its trials starts from
+# the sampling seed of the original trial. Batch composition and expert residency still let the
+# two diverge, so its paired difference to the original arm is the drift control: an interval
+# that excludes zero means the two campaigns' arms are not comparable item for item.
+#
+# A session stops dispatching after `max_wall_seconds` and ends `partial`; `ninfer-eval resume
+# --run <dir>` continues the cell against a server started with the same flags.
+
+targets:
+  ninfer:
+    protocol: openai_chat
+    # The server runs in the bridge-networked dual-GPU container, which publishes no port.
+    base_url: http://172.17.0.4:18092/v1
+    model: qwen
+    max_concurrency: 12
+    request:
+      # A trial is at most 5,120 output tokens; a request this slow is a stuck lane.
+      timeout_seconds: 600
+      retries: 2
+      retry_interval_seconds: 10
+
+suites:
+  t06:
+    jobs:
+      - &cell
+        id: t06
+        backend: ladder
+        dataset: core
+        target: ninfer
+        generation:
+          max_tokens: 5120
+          extra_body:
+            thinking_token_budget: 4096
+        backend_args: &args
+          seed: 20261205
+          families:
+            trace: {levels: [11, 15, 20, 24]}
+            mult: {levels: [8, 10, 11, 13]}
+            hampath: {levels: [13, 15, 18, 20]}
+            subset: {levels: [7, 8]}
+            sat: {levels: [7, 8, 9]}
+          items_per_family: 120
+          arms: [{id: t06, temperature: 0.6}]
+          # One arm per cell: racing has nothing to drop, and `round_items` fixes the item
+          # order, the order of the 2026-12-05 sweep.
+          racing:
+            enabled: false
+            round_items: 20
+          # Accuracy is the question; every trial runs at the job's twelve lanes.
+          performance:
+            concurrency: []
+          max_wall_seconds: 2100
+  t08:
+    jobs:
+      - {<<: *cell, id: t08, backend_args: {<<: *args, arms: [{id: t08, temperature: 0.8}]}}
+  t10:
+    jobs:
+      - {<<: *cell, id: t10, backend_args: {<<: *args, arms: [{id: t10, temperature: 1.0}]}}
+
+runtime:
+  max_parallel_jobs: 1
+  runs_dir: eval/runs
+  progress:
+    enabled: false
+  samples:
+    retention: all
