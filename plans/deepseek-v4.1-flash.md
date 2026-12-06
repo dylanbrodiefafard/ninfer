@@ -5074,6 +5074,70 @@ DSpark tables) and every T ≤ 16 dispatch band re-checked at T 17–20: S8 deco
 help most at C16–C20, because they act on per-column routed work that grows with width; R5c
 adds about 0.4–0.6 ms at C20 on the pre-publish path.
 
+**S22, served acceptance suite (2026-12-05, prepared CPU-only; GPU run pending).** One command
+checks that the served model works end to end and is fast for the user's two workloads: coding
+agents making multi-turn tool calls, and constrained JSON for the news app. Branch
+`deepseek-s22` (from `f3a5c13ae`) commits the reusable clients under `tools/bench/` (README
+section "Served acceptance clients") and their CPU test `tests/test_agent_loop.py`. The window
+scripts and runbook are in `out/tmp-s22/` of that worktree. All content is synthetic: a bundled
+toy project (`fixtures/agent_project`, twelve fix-the-bug and add-a-function tasks), a codegen
+fixture and generated text. No user chats, request logs or private P3 panels.
+
+The server under test uses the S14a/M5 served flags: DSpark companion with adaptive DSpark, one
+R9700 with adaptive residency, 4 GiB Engram RAM, p-less 1.5, seed 7711 and 16 lanes. Context is
+raised to 163,840 tokens with a 1,048,576-token shared pool so the 100K item fits. The clients
+run in the dual container against 127.0.0.1:18222. Bifrost, the VM, the production start script
+and the Docker networks are not touched.
+
+| Item | What runs | Pass criterion | Estimate |
+|---|---|---|---|
+| P8 smoke | codegen (`parse_duration`, checked by its unittest module), a 64-token reasoning cap, a `none` turn and `xhigh`; each on OpenAI and Anthropic, streaming and not (16 requests) | all 16 pass | ~3 min |
+| Agent loop | 4/8/12 tasks at C1/C4/C12 (C16 optional), every fourth task on Anthropic, streaming; tools run for real in per-task sandboxes | per level: 0 invalid or unparsable calls, bad finishes, leaked markup, stream defects, HTTP or harness errors and tasks skipped at the level deadline; ≥ 75% of tasks solved | ~16 min (+8) |
+| Constrained output | `run_constrained_output.py` at C1/C4/C12/C16, constrained and plain | 0 invalid; constrained/plain server decode tok/s ≥ 0.90 at every level | ~7 min |
+| Mask overlap | a server under `nsys` (node trace), constrained waves at C12 and C16 | grammar rounds captured, 0 late (slack < 0) | ~12 min + 5 CPU |
+| Long context | needle question over a 32K and a 100K synthetic agent context | correct file and value; TTFT reported | ~3 min |
+
+Agent turns report server TTFT and decode rate on OpenAI turns and client-measured rates on
+Anthropic turns. The engine retains no lanes, so every turn re-prefills its conversation and
+TTFT includes the whole context. The mask analyzer only sees decode grammar rounds, whose host
+node fills masks during the forward. Speculative rounds build their masks before the round; the
+analyzer counts these, and the constrained/plain decode ratio covers their cost.
+
+Total about 50 min (58 with agent C16) in two locked steps: the main server with a 50 min hard
+limit and the traced server with 20 min. Cut first the agent C16 cell (off by default), then the
+traced step (`S22_SKIP_TRACE=1`), then agent C1. Hard failures stop the suite: a server that does
+not start or dies, a step timeout, an unreachable server, or HTTP 5xx in the smoke. Criteria
+failures are recorded and the suite continues. The report is a Markdown table compared with the
+S7b smoke, S7c/S7d constrained, S14a/S17b served and K13 prefill records.
+
+Window command (FINISH at least 80 min after the start, 90 with agent C16):
+`NINFER_GPU_FINISH=<when the GPUs must be free> out/tmp-s22/run-suite.sh` from the worktree root.
+
+*CPU checks.* `py_compile`; `tests/test_agent_loop.py` (16 tests) runs every client against
+`mock_serve.py`. It replays canned OpenAI and Anthropic replies, streaming and not, including
+unparsable, unknown-tool and schema-invalid calls, leaked DSML, a length finish, missing stream
+terminators, a corrupt SSE chunk and HTTP 500. The test checks each count, the sandbox
+confinement (paths, symbolic links, audit-hook refusals, runaway-test kill, runner shadowing,
+pristine-test scoring), the mask analyzer on a synthetic trace and the report's hard-failure and
+missing-level handling. The same analyzer reproduced the Flash-Next production mask-overlap
+figures (519 rounds, fill p99 2.44 ms, 0 late). Full `S22_MOCK=1` dry runs of `run-suite.sh`
+passed clean (exit 0), with injected malformations (exit 1, counted) and with a server that
+fails to start (exit 2, stopped). The commit hook passed. The server binary was built with
+`-Werror` (`/build/deepseek-s22`, product code unchanged from `f3a5c13ae`). No GPU process ran.
+
+*Review.* A read-only Opus review found no way for an accidental model mistake to write outside
+the sandbox or reach the network, and no private data. It found two problems that could waste
+the window: a slow C1 level timing out as a hard failure, and an uncaught tool exception
+discarding a level. It also found five problems that could exhaust host RAM or produce a false
+pass: unbounded test output, missing levels reported as PASS, prefill config uploads read as
+late masks, GPU locks released while a stopped step kept running, and an unbounded server
+shutdown. All were fixed in `21d285875`, along with lower findings: exit-code classification, a
+stdlib-shadowing scoring bypass, `/dev/null` writes and SSE in-stream errors. The re-review
+confirmed those fixes. It found that the level deadline still did not bound an in-flight C12
+request, and that partial reports were not written atomically. `268cbfad2` fixes both: request
+timeouts are limited to the task's remaining budget, no tool runs past the deadline, and reports
+are replaced atomically and keep the interrupted level's records.
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 ## 9. Risks, open questions and user decisions
