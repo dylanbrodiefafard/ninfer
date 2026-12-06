@@ -21,7 +21,7 @@ measurements of this target; a stage gate replaces each one with a measurement.
 | S6 text path and retrieval | done on the GPTQ artifact: parity, KL and the 262K retrieval gate pass with NVFP4 and BF16 KV, and passkey retrieval is 100% through 1M. A new conversion repeats §1.4 | §9.6 |
 | S7 causal DFlash2 companion | done: acceptance fixed by the feature tap; adaptive width by the shared online picker | §9.7, §9.7d, §9.7e |
 | S7a DFlash2 against MTP | not started | |
-| S7b kernel tuning | first decode-round profile with bounds done; no tuning yet | §9.7b |
+| S7b kernel tuning | decode round re-profiled after S8 and ranked by serial-path time; `moe_experts` decode route for T <= 4 landed (C1 round −8%) | §9.7b, §9.9, §9.10 |
 | S7c drafter correctness oracle | superseded by the engine tap A/B: the drafter was trained on layer L+1's gated read (AL 3.36 → 4.39 in distribution); the engine uses that tap | §9.7c, §9.7d |
 | S8 memory, placement, speed | done: every record resident in a fixed VRAM slot (host tail only when the measured budget cannot hold them); Section 6 total confirmed at C8/600K; C1–C12 600K speed measured; the n-gram RAM tier stays off by default; the picker's K0 lock fixed | §7, §7.1, §9.8 |
 | S9 serving | partly done: the chat template landed in S6; the rest is open | §9.6 finding 4 |
@@ -46,22 +46,20 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
    applies. Picker follow-ups, which are shared with Qwen3.8-27B and need its artifact to
    re-measure: the exploration band lets K5–K7 explore at C12 (§9.8 finding 6), and an
    Engine-side slow round after prefill can corrupt an arm's single timing sample (finding 7).
-3. **S7b.** Tune Ops to 80% of their `tools.kdev` bounds (`docs/maintainer/kernel-iteration.md`),
-   in the §9.7b order:
-   1. fuse the MoE control chain (14–20% of a round, launch bound);
-   2. the `hyper_connection` decode read (11–14%, about 36% of its bound);
-   3. QSA selection: it is 61% of a 1M prefill and grows in decode at long context (fused
-      score and top-k designs: AttnEx and LiteTopK, §11);
-   4. `moe_experts` at C1–C4;
-   5. the 16–20% of each round in host and between-graph gaps;
-   6. the drafter feature projection (590 µs against a 51 µs bound at T=2048, §9.3);
-   7. the PLE key projection's route threshold, which is wrong at C4/C8.
+3. **S7b.** Tune Ops to 80% of their bounds (`docs/maintainer/kernel-iteration.md`), in the §9.9
+   order, which replaces §9.7b's:
+   1. done (§9.10): the `moe_experts` decode route for T <= 4;
+   2. the MoE control chain: router projection and route (5.8 µs per layer) remain at T <= 4,
+      where the decode route removed group and merge; at T >= 5 all four (9.9 µs) remain;
+   3. the `hyper_connection` read and inject: 7.2 µs per read against about 3.5;
+   4. the GDN and QSA decode chains of small kernels;
+   5. QSA prefill selection: 61% of a 1M prefill (fused score and top-k designs: AttnEx and
+      LiteTopK, §11);
+   6. the drafter feature projection (590 µs against a 51 µs bound at T=2048, §9.3) and the PLE
+      key projection's route threshold, which is wrong at C4/C8.
 
-   Re-profile first: `nsys profile --cuda-graph-trace=node` (the builder image does not ship
-   Nsight Systems; check `nsys --version` in the container and install the CUDA 13.1 release if
-   it is missing) around the §1.5 lanes-bench command
-   with `--spec none --draft-tokens 0`, at C1, C4 and C8, and rank Ops by their share of the
-   full-width rounds after every prefill, as §9.7b describes.
+   Measure with the §9.9 method: `nsys profile --cuda-graph-trace=node` for per-kernel times,
+   ranked by serial-path increment, and a `--cuda-graph-trace=graph` run for host gaps.
 4. **S9:** `reasoning_effort` `high` and `medium`, Qwen4 tool-call parsing, and the OpenAI and
    Anthropic schema tests.
 5. **Optional, S7a:** the DFlash2 against MTP A/B.
@@ -1833,6 +1831,96 @@ The rows are first read at layer 1, so the gather overlaps only graph A (the emb
 runtime reservation 6.00 GiB, graphs 0.37 GiB, resident experts 16.88 GiB, free after startup
 3.75 GiB. Section 6 predicted 3.77 GiB spare; weights and context take 3.88 GiB (estimated 3.19)
 and KV, lane state and workspace 6.96 GiB (estimated 7.65), so the total holds.
+
+### 9.9 S7b decode-round profile after S8 (2026-12-05)
+
+Setup: lanes-bench `--spec none --draft-tokens 0`, p-less, the §1.5 4,096-token prose prompts,
+512 outputs, NVFP4 KV, 8K context, RTX 5090, CUDA 13.1, nsys 2025 node tracing. This supersedes
+§9.7b's ranking, which predates resident experts (the expert-cache kernels it lists are gone).
+
+**Measurement corrections.**
+- Node tracing inflates host gaps, not kernels. At C1, a graph-level trace gives graph A 85 µs,
+  A→B gap 64 µs, graph B 3,763 µs, B→next A 66 µs. The node trace shows a 453 µs A→B gap and a
+  3,834 µs graph-B span (+2%). §9.7b's 1.2× inflation and its 16–20% "host and between-graph
+  gaps" were therefore mostly profiler overhead. Host gaps are 3.3% of a C1 round: the n-gram
+  gather (80 µs at C1, from the Program bench) overlaps graph A, and the A→B gap is graph B's
+  launch after it. The next round's tokens are not known early enough to prefetch rows.
+- PDL kernels start early and wait in `griddepcontrol.wait`, so their durations overlap their
+  predecessors. Ops are ranked by their serial-path increment, end − max(previous end, start),
+  which sums to the round.
+
+**Kernel-count floor.** A probe graph of 400 dependent kernels costs 0.34–0.67 µs per kernel
+empty and 0.54–0.88 µs with one global round trip (PDL on or off, 1–512 CTAs). A C1 graph-B
+round has 805 kernels; the 564 under 4 µs take 1,327 µs (34%). Boundaries cost about 0.5 µs
+each, so most of a small kernel's 2–3.4 µs is its own serial latency.
+
+**C1 serial-path time by layer block.**
+
+| Block | Per layer now | Floor estimate | Removable per round |
+|---|---|---|---|
+| `moe_experts` gate/up 14.3 + down 7.5 µs (about 16.5 MB) | 21.8 µs | about 12 µs at the 80% the plain FP8 GEMVs reach here | about 380 µs (10%) |
+| MoE control: router projection [288] 2.4, route 3.4, group 2.8, merge 1.4 µs | 9.9 µs | 2–3 µs | about 270 µs (7%) |
+| `hyper_connection` inject 1.15, down 3.5, up 2.5 µs, 79 reads | 7.2 µs | about 3.5 µs | about 290 µs (7.5%) |
+| GDN control: projection [8], gating, snapshot, norm (29 layers) | 9 µs | about 4 µs | about 150 µs (4%) |
+| QSA layer chain, 11 kernels (10 layers) | 41 µs | — | 150–200 µs |
+
+At or near their bounds: `gdn_input_proj` 17.6 µs (1.43 TB/s, 86%), FP8 head 304 µs (about
+100%), mixer output 6.6 µs (76%), `attn_input_proj` 13.2 µs (86%).
+
+**C4 / C8.** `moe_experts` takes 41.1 / 62.6 µs per layer (32 / 39% of the round; C8 is at the
+uniform-routing bound), the `hyper_connection` read 7.3 / 8.2 µs (11.6 / 10.4%), and
+`recurrent_snapshot` 7.6 / 12.6 µs per GDN layer (4.5 / 5.9%). Rounds are 5.01 / 6.27 ms.
+
+**`hyper_connection` bound.** `ninfer_hyper_connection_bench --geometry qwen4 --inject`: read and
+inject take 6.9 / 8.8 / 9.6 µs at T = 1 / 4 / 8 with a cold L2, and 5.5 / 6.9 / 8.1 µs with
+every weight in L2 (`--warm-l2 --layers 16`). The DRAM floor of the 4.26 MB of weights is about
+2.5 µs. Prefetching the weights could therefore save at most 15–20%; a gain beyond that needs
+fewer dependent steps.
+
+**`moe_experts` at T=1** (`ninfer_moe_experts_bench --geometry qwen4 --suite decode --tokens 1`,
+cold L2): 30.7 µs for 17.3 MB (34% of the roof). NCU: gate/up 19.2 µs at 605 GB/s and down
+11.2 µs at 520 GB/s, with 239 / 164 registers per thread, 13.6 / 23% achieved occupancy and
+288 / 510 CTAs. Gate/up stall cycles: long scoreboard 43%, barrier 18%, issuing 13%. Each work
+item is 4 K stages with one 2 KB weight chunk in flight per warp and a block barrier per stage,
+so an item pays several serialized DRAM round trips and never streams. Issuing the whole item
+up front does not fit the MMA template's registers (about 18 per raw NVFP4 chunk on top of 239).
+The T <= 4 band needs its own decode route; C8 already meets its bound.
+
+### 9.10 S7b `moe_experts` decode route (2026-12-05)
+
+The §9.9 T=1 analysis (serialized weight round trips, a barrier per K stage, 239 registers) led
+to a separate route for calls of at most four tokens at Qwen4's geometry (A16, no deferral, no
+local-expert subset; `moe_experts_decode_route`). Two kernels replace grouping, the work queue,
+the two matmuls and the merge. Each CTA owns one (expert group, tile); its warps find their group
+from `expert_ids` with `__match_any_sync`, load every weight chunk of the tile into registers
+before the first barrier, and reuse the queued route's codecs and `multiply_chunk`. The last down
+CTA of each row tile sums the contributions in slot order (an arrival counter), and both kernels
+launch as PDL dependents: the shared expert's weights stream before the wait, and down's routed
+weights stream while gate/up runs. The MoE Op isn't a Linear, so `tools.kdev`
+doesn't classify it; admission rests on the §9.9 NCU evidence and the public-Op loop.
+
+Public Op (`ninfer_moe_experts_bench --geometry qwen4 --suite decode`, cold L2, nsys span):
+
+| T | Queued route | Decode route | Notes |
+|---|---|---|---|
+| 1 | 29.7 µs | 16.7 µs | gate/up 12.6, down 4.0; about 6.4 + 3 µs fixed cost is the single-wave floor |
+| 4 (1 lane × 4) | 45.3 µs | 35.4 µs | about 27 experts; gate/up 1.32× its DRAM bound |
+| 8 (2 × 4) | 77.4 µs | (89.8 µs) | rejected: a shared-memory grouping of 64 assignments was slower at every T |
+
+What mattered, measured: capping registers at 128 (`__launch_bounds__` min CTAs, no spills) so
+each grid runs in one wave took T=1 from 21.4 to 16.9 µs; staging only the call's rows (columns
+4–7 alias 0–3) saved 0.15 µs. Oracle (`ninfer_moe_experts_test`, new T = 1..4 cases in and out
+of graphs) and compute-sanitizer memcheck, racecheck and synccheck pass.
+
+Engine (lanes-bench, p-less, §1.5 prompts, 4,096 + 512, 600K pool; two reps per binary, same
+session; ms per round, since p-less text changes with the K association):
+
+| Arm | C1 | C4 |
+|---|---|---|
+| no drafts | 3.97 → 3.64 ms (−8.1%) | 5.08 → 4.75 ms (−6.5%) |
+| K3 | −3.5% | −0.4% (T=16: queued route) |
+| K7 | −0.1% (T=8: queued route) | −0.4% |
+| adaptive (K7 ceiling) | −4.8% | −1.0% |
 
 ## 10. Risks
 

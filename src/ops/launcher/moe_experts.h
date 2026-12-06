@@ -57,28 +57,57 @@ struct alignas(16) MoeJob {
 // ones (every job without a deferral), then gate|up and down over the deferred jobs.
 inline constexpr std::int32_t kMoeMatmulLaunches = 4;
 
-// Device-side schedule of one call, written by the grouping kernel before any matmul launch:
+// The decode route serves calls of at most kMoeDecodeMaxTokens tokens with the A16 profile, no
+// deferral and no local-expert subset, at a geometry of NVFP4G16 records only and an Fp8RowScale
+// shared expert (Qwen4; see moe_decode_kernel). Its k T routed assignments fit one warp. Wider
+// calls stay on the queued route, which is faster from T = 8 on even when the decode route groups
+// 64 assignments (Qwen4 bench, 2 lanes x 4 tokens: 77 against 90 us).
+inline constexpr std::int32_t kMoeDecodeMaxTokens = 4;
+
+[[nodiscard]] constexpr bool moe_experts_decode_geometry(const MoeGeometry& geometry) {
+    return !geometry.f3_records && geometry.shared_codec == MoeSharedCodec::Fp8RowScale &&
+           kMoeDecodeMaxTokens * geometry.top_k <= 32;
+}
+
+[[nodiscard]] constexpr bool moe_experts_decode_route(const MoeGeometry& geometry,
+                                                      std::int32_t tokens,
+                                                      MoeActivationProfile profile, bool deferral,
+                                                      bool local_experts) {
+    return moe_experts_decode_geometry(geometry) && tokens <= kMoeDecodeMaxTokens &&
+           profile == MoeActivationProfile::A16 && !deferral && !local_experts;
+}
+
+// Down row tiles of the widest registered geometry (H / 32: Flash-Next 80, Qwen4 64).
+inline constexpr std::int32_t kMoeMaxRowTiles =
+    static_cast<std::int32_t>(kFlashNextMoe.hidden / kMoeChunkRows);
+
+// Device-side schedule of one call:
 //   job_count  jobs before the deferred ones, and all jobs (equal without a deferral)
 //   next_item  per matmul launch, the count of work-item claims issued so far: claim w takes item
 //              w while w is below the launch's item count (zeroed by the grouping kernel; see
 //              moe_expert_matmul_kernel)
+//   arrivals   decode route only: per down row tile, the down CTAs that have stored their
+//              contributions (zeroed by the decode gate|up kernel; see moe_decode_kernel)
+// The grouping kernel writes job_count and next_item before any matmul launch.
 struct MoeJobSchedule {
     std::int32_t job_count[2];
     std::int32_t next_item[kMoeMatmulLaunches];
+    std::int32_t arrivals[kMoeMaxRowTiles];
 };
 
 // Workspace of one call, for T tokens, token tile C and a geometry with S = k + 1 slots per token,
 // hidden width H and intermediate width I:
 //   jobs           [moe_experts_max_jobs(geometry, T, C)]: the shared expert's jobs, then the
 //                  routed jobs read before the deferral wait, then the deferred experts' jobs
-//   schedule       the job counts and work-item counters (MoeJobSchedule)
+//   schedule       the job counts, work-item counters and decode arrivals (MoeJobSchedule)
 //   sorted         I32 [ST]: assignment ids a = S t + slot, the shared expert's T assignments
 //                  first in token order, then the routed ones grouped by ascending expert and in
 //                  ascending a within an expert
 //   weights        FP32 [ST]: the weight of the assignment at each sorted position (route_weights
 //                  of its token and slot, shared_scale of its token for the shared expert), written
 //                  by the gate|up work item of each job's first tile group for the down projection
-//   gated          BF16 [ST][I]: SiLU(G x) * U x of the assignment at each sorted position
+//   gated          BF16 [ST][I]: SiLU(G x) * U x of the assignment at each sorted position (the
+//                  decode route, which has no sorted list: of assignment a at row a)
 //   contributions  [ST][H]: weight * E(x) of assignment a at row a, computed in FP32 and
 //                  stored as FP32 (`contributions`) when T <= kMoeFp32ContributionMaxTokens,
 //                  else rounded once to BF16 (`contributions_bf16`); the other pointer is null

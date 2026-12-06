@@ -1634,15 +1634,21 @@ int run_sanitizer_flash_next(const Fixture& fixture) {
     return failures;
 }
 
-// Qwen4 (256 experts, eight per token, H 2048, I 512, NVFP4 records only): decode, verification
-// widths up to eight lanes of eight columns (T = 64), the FP32/BF16 contribution boundary at
-// 48/49, the token-tile boundaries at 256/257 and 1024/1025, and the prefill sub-chunk and
-// super-chunk extents, under both activation profiles. Distinct routing gives every token eight
+// Qwen4 (256 experts, eight per token, H 2048, I 512, NVFP4 records only): the decode route (T <=
+// 4 without a deferral) under every routing and record set, in and out of a CUDA graph,
+// verification widths up to eight lanes of eight columns (T = 64), the FP32/BF16 contribution
+// boundary at 48/49, the token-tile boundaries at 256/257 and 1024/1025, and the prefill sub-chunk
+// and super-chunk extents, under both activation profiles. Distinct routing gives every token eight
 // unused experts, so it stops at T = 32 (all 256 experts).
 int run_full_qwen4(const Fixture& fixture) {
     int failures                  = invalid_argument_cases(fixture);
     const std::vector<Case> cases = {
         {1, Routing::Skewed, false, RecordSet::Standard, 48, false, -1, 411U},
+        {1, Routing::Distinct, true, RecordSet::Narrow, 48, true, -1, 445U},
+        {2, Routing::Concentrated, true, RecordSet::Standard, 48, false, -1, 447U},
+        {3, Routing::Distinct, false, RecordSet::Subnormal, 48, true, -1, 449U},
+        {4, Routing::Skewed, true, RecordSet::Standard, 48, true, -1, 451U},
+        {4, Routing::Concentrated, false, RecordSet::Narrow, 48, false, -1, 453U},
         {1, Routing::Skewed, true, RecordSet::Standard, 48, true, 6, 413U},
         {8, Routing::Distinct, true, RecordSet::Standard, 48, false, -1, 415U},
         {16, Routing::Skewed, true, RecordSet::Standard, 48, true, 0, 417U},
@@ -1680,12 +1686,13 @@ int run_full_qwen4(const Fixture& fixture) {
     return failures;
 }
 
-// The Qwen4 counterpart of run_sanitizer_flash_next: every token tile, both contribution stores,
-// both profiles and the deferral at one job, at split jobs, with nothing deferred and with more
-// deferred work items than one wave.
+// The Qwen4 counterpart of run_sanitizer_flash_next: the decode route, every token tile, both
+// contribution stores, both profiles and the deferral at one job, at split jobs, with nothing
+// deferred and with more deferred work items than one wave.
 int run_sanitizer_qwen4(const Fixture& fixture) {
     const std::vector<Case> cases = {
         {1, Routing::Skewed, true, RecordSet::Standard, 1, false, 6, 601U},
+        {4, Routing::Concentrated, true, RecordSet::Standard, 4, false, -1, 619U},
         {16, Routing::Skewed, true, RecordSet::Standard, 4, false, 0, 603U},
         {17, Routing::Concentrated, true, RecordSet::Standard, 4, false, 6, 605U},
         {32, Routing::Distinct, true, RecordSet::Standard, 4, false, 32, 607U},

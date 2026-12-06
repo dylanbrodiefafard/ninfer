@@ -1,6 +1,7 @@
 #include "ops/launcher/moe_route.h"
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/launcher/moe_geometry.h"
 #include "ops/common/math.cuh"
 #include "ops/common/warp.cuh"
@@ -43,6 +44,9 @@ __global__ void __launch_bounds__(kWarpsPerCta* kWarpSize)
     constexpr MoeGeometry G      = Geometry::kValue;
     constexpr int kLogitsPerLane = G.experts / kWarpSize;
     static_assert(G.experts % kWarpSize == 0 && G.top_k <= kWarpSize);
+    // A programmatic dependent (moe_experts' decode route) may launch now: before its own wait it
+    // reads only immutable weights, so it can stream them while the route runs.
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     const int lane = static_cast<int>(threadIdx.x) % kWarpSize;
     const int token =
         static_cast<int>(blockIdx.x) * kWarpsPerCta + static_cast<int>(threadIdx.x) / kWarpSize;

@@ -1,6 +1,7 @@
 #include "ops/launcher/moe_experts.h"
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/launcher/moe_geometry.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
@@ -142,6 +143,7 @@ struct Plan {
     static constexpr int kChunkRowBytes   = kChunkK * (A == kA8 ? 1 : 2); // one token, one chunk
     static constexpr int kChunkUnits      = kChunkRowBytes / 16;          // 16-byte copy units
     static constexpr int kRowBytes        = kWarpsK * kChunkRowBytes;     // one token's staged K
+    static constexpr int kStagedSlotMask  = -1;                           // every slot is staged
     static constexpr int kStageBytes      = C * kRowBytes;
     static constexpr int kTileGroups      = Shape::kTiles / kWarpsRows;
     static constexpr int kReductionStride = kWarpsRows * kTileRows + 4; // floats per token
@@ -675,14 +677,13 @@ struct MatmulParams {
 // gate row 16 tile + rho, rho >= 16 up row 16 tile + rho - 16; Down: down row 32 tile + rho. The
 // row offsets are I64 (rows x K stays below 2^31 at registered shapes, but costs nothing).
 template <MoeGeometry G, Matrix M>
-__device__ __forceinline__ void fp8_shared_rows(const MatmulParams& p, int tile, int g,
-                                                const std::uint8_t* (&rows)[4],
+__device__ __forceinline__ void fp8_shared_rows(const MoeSharedFp8Matrix (&shared)[3], int tile,
+                                                int g, const std::uint8_t* (&rows)[4],
                                                 float (&multipliers)[4]) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const int rho = g + 8 * k;
-        const MoeSharedFp8Matrix matrix =
-            M == Matrix::Down ? p.shared_fp8[2] : p.shared_fp8[rho < 16 ? 0 : 1];
+        const int rho                   = g + 8 * k;
+        const MoeSharedFp8Matrix matrix = M == Matrix::Down ? shared[2] : shared[rho < 16 ? 0 : 1];
         const int row  = M == Matrix::Down ? kTileRows * tile + rho : 16 * tile + rho % 16;
         rows[k]        = matrix.codes + static_cast<std::int64_t>(row) * MatrixShape<G, M>::kK;
         multipliers[k] = __bfloat162float(__ushort_as_bfloat16(__ldg(matrix.multipliers + row)));
@@ -698,7 +699,8 @@ __device__ __forceinline__ int staged_unit(int unit, int slot) {
 }
 
 // Multiplies one prepared weight chunk with the staged activations of the first Blocks column
-// blocks (buffer: this warp's chunk in the current stage; slot n's row at n * P::kRowBytes) into
+// blocks (buffer: this warp's chunk in the current stage; slot n's row at (n & P::kStagedSlotMask)
+// * P::kRowBytes, a mask that keeps bit 0, so the swizzle parity of a slot and its row agree) into
 // acc. A16: BF16 m16n8k16 steps accumulate in place. A8: each step's MMA starts from zero and its
 // FP32 partial is added to acc times the row's block scale, in ascending step (K) order.
 template <class P, MoeActivationProfile A, int C, int Blocks, class Codec>
@@ -715,8 +717,8 @@ multiply_chunk(const Codec& codec, const typename Codec::Prepared& chunk,
 #pragma unroll
             for (int n = 0; n < Blocks; ++n) {
                 const int slot = n * 8 + g;
-                b[n]           = load_vec<uint4>(buffer + slot * P::kRowBytes +
-                                                 staged_unit(4 * c + pair, slot) * 16);
+                b[n] = load_vec<uint4>(buffer + (slot & P::kStagedSlotMask) * P::kRowBytes +
+                                       staged_unit(4 * c + pair, slot) * 16);
             }
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
@@ -741,7 +743,8 @@ multiply_chunk(const Codec& codec, const typename Codec::Prepared& chunk,
 #pragma unroll
             for (int n = 0; n < Blocks; ++n) {
                 const int slot = n * 8 + g;
-                b[n]           = codec.activation(buffer + slot * P::kRowBytes, step, slot);
+                b[n] = codec.activation(buffer + (slot & P::kStagedSlotMask) * P::kRowBytes, step,
+                                        slot);
             }
 #pragma unroll
             for (int frag = 0; frag < 2; ++frag) {
@@ -996,7 +999,7 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
     if constexpr (kFp8Shared) {
         if (shared_expert) {
             const std::uint8_t* rows[4];
-            fp8_shared_rows<G, M>(p, tile, g, rows, row_multipliers);
+            fp8_shared_rows<G, M>(p.shared_fp8, tile, g, rows, row_multipliers);
             if constexpr (A == kA16) {
                 run_codec(Fp8RowCodec{
                     {rows[0] + 32 * c, rows[1] + 32 * c, rows[2] + 32 * c, rows[3] + 32 * c}});
@@ -1469,6 +1472,25 @@ __device__ __forceinline__ float4 load_contribution_rows(const std::uint16_t* ro
     return make_float4(low.x, low.y, high.x, high.y);
 }
 
+// The FP32 sum of four rows of one token's contributions, added in slot order. It starts as the
+// first added value (not 0 + it, which would turn a -0 sum +0).
+struct SlotOrderSum {
+    float4 sum   = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    bool started = false;
+
+    __device__ __forceinline__ void add(const float4& value) {
+        if (!started) {
+            sum     = value;
+            started = true;
+            return;
+        }
+        sum.x += value.x;
+        sum.y += value.y;
+        sum.z += value.z;
+        sum.w += value.w;
+    }
+};
+
 // Grid: (H / 512, T) (Flash-Next 5, Qwen4 4 row blocks); block 128. Thread i of block (b, t) sums
 // rows 512 b + 4 i .. +3 of the contributions of token t (Contribution float or BF16 bits, the
 // call's store) in FP32 in slot order: every routed slot, or with a local-expert bitset only the
@@ -1487,21 +1509,8 @@ __global__ void __launch_bounds__(kMergeThreads)
         static_cast<int>(blockIdx.x) * kMergeRowsPerBlock + static_cast<int>(threadIdx.x) * 4;
     const Contribution* source =
         contributions + static_cast<std::int64_t>(token) * SlotShape<G>::kSlots * G.hidden + row;
-    // The sum starts as the first added contribution (not 0 + it, which would turn a -0 sum +0).
-    float4 sum     = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-    bool started   = false;
-    const auto add = [&](int slot) {
-        const float4 value = load_contribution_rows(source + slot * G.hidden);
-        if (!started) {
-            sum     = value;
-            started = true;
-            return;
-        }
-        sum.x += value.x;
-        sum.y += value.y;
-        sum.z += value.z;
-        sum.w += value.w;
-    };
+    SlotOrderSum total;
+    const auto add = [&](int slot) { total.add(load_contribution_rows(source + slot * G.hidden)); };
 #pragma unroll
     for (int slot = 0; slot < G.top_k; ++slot) {
         if (local_experts == nullptr) {
@@ -1513,6 +1522,7 @@ __global__ void __launch_bounds__(kMergeThreads)
         }
     }
     add(G.top_k);
+    const float4 sum = total.sum;
     if (partial != nullptr) {
         store_vec(partial + static_cast<std::int64_t>(token) * G.hidden + row, sum);
         return;
@@ -1522,6 +1532,358 @@ __global__ void __launch_bounds__(kMergeThreads)
     store_vec(y + static_cast<std::int64_t>(token) * G.hidden + row,
               make_uint2(*reinterpret_cast<const unsigned*>(&low),
                          *reinterpret_cast<const unsigned*>(&high)));
+}
+
+// --- Decode route ------------------------------------------------------------------------------
+//
+// Calls that moe_experts_decode_route admits (Qwen4 calls of at most four tokens: decode up to
+// four lanes, or verification of up to three drafts at one lane) skip the grouping kernel, the
+// work queue and the merge kernel. Their k T routed assignments fit one warp, so every warp
+// derives its expert group from expert_ids itself (decode_group), and each CTA serves one (group,
+// tile): its warps load all of their weight chunks into registers before the first barrier, so a
+// tile's bytes are in flight at once where the queued kernels hold one chunk ahead per warp. The
+// arithmetic is the contract's as the queued kernels compute it: the same codecs and BF16 MMA
+// steps (multiply_chunk), the gated product rounded once to BF16, and FP32 contributions summed in
+// slot order (SlotOrderSum) by the last CTA to finish a down row tile, which rounds y once to
+// BF16. Only the K association differs (each warp's chunks, then the warps in ascending order),
+// which the contract leaves free between token extents.
+//
+// Both kernels launch as programmatic dependents and trigger their own dependents only after
+// their wait, so a launched down CTA knows that every gate|up CTA passed its wait and therefore
+// that everything before gate|up in stream order completed (moe_route included, whatever its own
+// trigger): it reads expert_ids and its routed records before waiting for gated. Before its wait a
+// gate|up CTA reads only the immutable shared expert.
+
+// MMA columns of a decode tile: token t is column t (see DecodePlan::kStagedSlotMask).
+constexpr int kDecodeColumns = 8;
+static_assert(kMoeDecodeMaxTokens <= kDecodeColumns &&
+              (kMoeDecodeMaxTokens & (kMoeDecodeMaxTokens - 1)) == 0);
+
+// The decode CTA of one matrix: gate|up splits each tile's chunks over eight warps (Qwen4: two
+// chunks each), down gives each chunk its own warp (Qwen4: four). Activations are staged once for
+// the whole K, kMoeDecodeMaxTokens rows of kRowBytes in multiply_chunk's swizzled unit order (rows
+// at or past T zero); the reduction holds each warp's partial sums of the call's tokens.
+template <MoeGeometry G, Matrix M>
+struct DecodePlan {
+    using Shape                         = MatrixShape<G, M>;
+    static constexpr int kWarps         = M == Matrix::GateUp ? 8 : Shape::kChunks;
+    static constexpr int kThreads       = kWarps * kWarpSize;
+    static constexpr int kChunksPerWarp = Shape::kChunks / kWarps;
+    // At most 128 registers per thread (64K per SM): two gate|up or four down CTAs per SM, so at
+    // T = 1 each grid (9 groups: 288 gate|up, 576 down CTAs) runs in one wave on 170 SMs.
+    static constexpr int kMinCtas  = 65536 / (kThreads * 128);
+    static constexpr int kRowBytes = Shape::kChunks * kChunkK * 2;
+    // Rows of the call's tokens only: MMA column n reads row n & 3, so columns 4..7 repeat
+    // columns 0..3, and every column at or past T is computed but never stored.
+    static constexpr int kStagedSlotMask  = kMoeDecodeMaxTokens - 1;
+    static constexpr int kStageBytes      = kMoeDecodeMaxTokens * kRowBytes;
+    static constexpr int kReductionStride = kTileRows + 4; // floats per token; conflict-free stores
+    static_assert(moe_experts_decode_geometry(G) &&
+                  MatrixShape<G, Matrix::Down>::kTiles <= kMoeMaxRowTiles);
+    static_assert(Shape::kChunks % kWarps == 0);
+    static_assert(kStageBytes + kWarps * kMoeDecodeMaxTokens * kReductionStride * 4 <= 48 * 1024);
+};
+
+// The expert group of one decode CTA: group 0 is the shared expert (every token, slot k), group
+// 1 + r the r-th distinct routed expert in the order of its lowest assignment a = k t + j. Token t
+// reaches the expert through the slots of bit set slots[t] (empty: the token does not use it).
+// A token's k ids are distinct by contract, so a routed set holds at most one slot; a repeated id
+// gives it several, each served as its own assignment as the queued route serves it. groups
+// counts the call's groups (1 + its distinct routed experts).
+struct DecodeGroup {
+    int expert   = 0;
+    bool present = false;
+    int groups   = 0;
+    unsigned slots[kMoeDecodeMaxTokens]{};
+
+    // slots[token] for a runtime token: a compare chain keeps the array in registers.
+    [[nodiscard]] __device__ __forceinline__ unsigned slots_of(int token) const {
+        unsigned result = 0;
+#pragma unroll
+        for (int t = 0; t < kMoeDecodeMaxTokens; ++t) {
+            if (t == token) { result = slots[t]; }
+        }
+        return result;
+    }
+};
+
+// Every lane of the warp must call it. Lane a reads assignment a = k t + j; ids are clamped to
+// [0,E) as moe_group_kernel clamps them, and lanes past the k T assignments hold distinct negative
+// values that match nothing. The leader of an expert is its lowest lane, and group 1 + r's leader
+// is the leading lane with r leading lanes below it.
+template <MoeGeometry G>
+__device__ __forceinline__ DecodeGroup decode_group(const std::int32_t* expert_ids, int tokens,
+                                                    int group) {
+    static_assert(kMoeDecodeMaxTokens * G.top_k <= kWarpSize && G.top_k < kWarpSize);
+    const int lane        = static_cast<int>(threadIdx.x) % kWarpSize;
+    const int assignments = tokens * G.top_k;
+    const int id = lane < assignments ? min(max(expert_ids[lane], 0), G.experts - 1) : -1 - lane;
+    const unsigned peers   = __match_any_sync(kFullWarpMask, id);
+    const bool leads       = lane < assignments && __ffs(static_cast<int>(peers)) - 1 == lane;
+    const unsigned leaders = __ballot_sync(kFullWarpMask, leads);
+    DecodeGroup result;
+    result.groups = 1 + __popc(leaders);
+    if (group == 0) {
+        result.expert  = SlotShape<G>::kSharedExpert;
+        result.present = true;
+#pragma unroll
+        for (int t = 0; t < kMoeDecodeMaxTokens; ++t) {
+            result.slots[t] = t < tokens ? 1U << G.top_k : 0U;
+        }
+        return result;
+    }
+    result.present       = group < result.groups;
+    const unsigned below = (1U << lane) - 1U;
+    const unsigned target =
+        __ballot_sync(kFullWarpMask, leads && __popc(leaders & below) == group - 1);
+    const int leader            = target != 0 ? __ffs(static_cast<int>(target)) - 1 : 0;
+    result.expert               = __shfl_sync(kFullWarpMask, id, leader);
+    const unsigned leader_peers = __shfl_sync(kFullWarpMask, peers, leader);
+    const unsigned members      = result.present ? leader_peers : 0U;
+#pragma unroll
+    for (int t = 0; t < kMoeDecodeMaxTokens; ++t) {
+        result.slots[t] = (members >> (G.top_k * t)) & ((1U << G.top_k) - 1U);
+    }
+    return result;
+}
+
+// Operands of the decode route (MoeExpertsOperands and the workspace it uses).
+struct DecodeParams {
+    const std::uint16_t* x            = nullptr; // [T][H]
+    const std::int32_t* expert_ids    = nullptr;
+    const float* route_weights        = nullptr;
+    const float* shared_scale         = nullptr;
+    const std::uint64_t* expert_table = nullptr;
+    const float* matrix_scales        = nullptr;
+    const float* shared_matrix_scales = nullptr;
+    MoeSharedFp8Matrix shared_fp8[3]{}; // MoeSharedCodec::Fp8RowScale
+    std::uint16_t* gated     = nullptr; // [ST][I] by assignment
+    float* contributions     = nullptr; // [ST][H] by assignment, FP32
+    std::uint16_t* y         = nullptr; // [T][H]
+    MoeJobSchedule* schedule = nullptr; // arrivals, one per down row tile
+    int tokens               = 0;
+};
+
+// The tile's work after its warps' chunks are loaded: stage the activations (gate|up: x of every
+// token; down: the gated row of each token's assignment to the group, zero for other tokens) with
+// one cp.async group and one barrier, multiply the chunks, reduce the warps' partial sums
+// (row_multipliers scale each lane's rows rho_k = g + 8 k for an Fp8RowScale shared expert, 1
+// otherwise), then write the gated rows (gate|up) or the contributions; the last down CTA of the
+// row tile then sums the tile's contributions into y. scales are the group's three matrix scales.
+template <MoeGeometry G, Matrix M, class Codec>
+__device__ __forceinline__ void
+decode_tile(const DecodeParams& p, const Codec& codec,
+            const typename Codec::Chunk (&chunks)[DecodePlan<G, M>::kChunksPerWarp],
+            const DecodeGroup& group, int tile, const float (&row_multipliers)[4],
+            const float* scales, std::uint8_t* stage,
+            float (*reduction)[kMoeDecodeMaxTokens][DecodePlan<G, M>::kReductionStride]) {
+    using P              = DecodePlan<G, M>;
+    using Shape          = typename P::Shape;
+    constexpr int kSlots = SlotShape<G>::kSlots;
+    constexpr int kUnits = kChunkK * 2 / 16; // 16-byte units of one staged chunk row
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp       = tid / kWarpSize;
+    const int lane       = tid % kWarpSize;
+    const int g          = lane / 4;
+    const int c          = lane % 4;
+
+    for (int task = tid; task < kMoeDecodeMaxTokens * Shape::kChunks * kUnits;
+         task += P::kThreads) {
+        const int column = task / (Shape::kChunks * kUnits);
+        const int chunk  = task / kUnits % Shape::kChunks;
+        const int unit   = task % kUnits;
+        // A zero-filled row (column at or past T, or a token without the expert) copies no bytes
+        // from x's first row.
+        const std::uint16_t* rows = p.x;
+        std::int64_t row          = 0;
+        int bytes                 = 0;
+        if (column < p.tokens) {
+            const unsigned slots = group.slots_of(column);
+            if constexpr (M == Matrix::GateUp) {
+                row   = static_cast<std::int64_t>(column) * G.hidden;
+                bytes = 16;
+            } else if (slots != 0) {
+                // Every slot of the set holds the same gated row; the lowest one is read.
+                rows  = p.gated;
+                row   = static_cast<std::int64_t>(column * kSlots + __ffs(static_cast<int>(slots)) -
+                                                  1) *
+                        G.intermediate;
+                bytes = 16;
+            }
+        }
+        cp_async_zfill<16, Cache::cg>(stage + column * P::kRowBytes + chunk * kChunkK * 2 +
+                                          staged_unit(unit, column) * 16,
+                                      rows + row + chunk * kChunkK + unit * 8, bytes);
+    }
+    cp_commit();
+    cp_wait<0>();
+    __syncthreads();
+
+    float acc[2][1][4] = {};
+#pragma unroll
+    for (int i = 0; i < P::kChunksPerWarp; ++i) {
+        const int chunk = i * P::kWarps + warp;
+        typename Codec::Prepared prepared;
+        codec.prepare(chunks[i], prepared);
+        multiply_chunk<P, kA16, kDecodeColumns, 1>(codec, prepared, stage + chunk * kChunkK * 2,
+                                                   acc);
+    }
+    // Lane (g, c) holds rows 16 frag + g + 8 (j / 2) of columns 2 c + (j & 1).
+#pragma unroll
+    for (int frag = 0; frag < 2; ++frag) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int column = 2 * c + (j & 1);
+            if (column < kMoeDecodeMaxTokens) {
+                reduction[warp][column][16 * frag + g + 8 * (j / 2)] =
+                    acc[frag][0][j] * row_multipliers[2 * frag + j / 2];
+            }
+        }
+    }
+    __syncthreads();
+    const auto reduced = [&](int column, int row) {
+        float sum = reduction[0][column][row];
+#pragma unroll
+        for (int part = 1; part < P::kWarps; ++part) { sum += reduction[part][column][row]; }
+        return sum;
+    };
+
+    if constexpr (M == Matrix::GateUp) {
+        // Rows 0..15 of the tile are gate rows 16 tile + r, rows 16..31 the matching up rows.
+        if (tid < kMoeDecodeMaxTokens * 16) {
+            const int token = tid / 16;
+            const int row   = tid % 16;
+            unsigned slots  = group.slots_of(token);
+            if (slots != 0) {
+                const float gate = reduced(token, row) * scales[0];
+                const float up   = reduced(token, row + 16) * scales[1];
+                const std::uint16_t gated =
+                    __bfloat16_as_ushort(__float2bfloat16_rn(silu(gate) * up));
+                for (; slots != 0; slots &= slots - 1) {
+                    const int slot           = __ffs(static_cast<int>(slots)) - 1;
+                    p.gated[static_cast<std::int64_t>(token * kSlots + slot) * G.intermediate +
+                            16 * tile + row] = gated;
+                }
+            }
+        }
+    } else {
+        __shared__ bool last;
+        for (int task = tid; task < kMoeDecodeMaxTokens * kTileRows; task += P::kThreads) {
+            const int token = task / kTileRows;
+            const int row   = task % kTileRows;
+            unsigned slots  = group.slots_of(token);
+            if (slots != 0) {
+                const float scaled = reduced(token, row) * scales[2];
+                for (; slots != 0; slots &= slots - 1) {
+                    const int slot     = __ffs(static_cast<int>(slots)) - 1;
+                    const float weight = slot == G.top_k ? p.shared_scale[token]
+                                                         : p.route_weights[token * G.top_k + slot];
+                    p.contributions[static_cast<std::int64_t>(token * kSlots + slot) * G.hidden +
+                                    kTileRows * tile + row] = scaled * weight;
+                }
+            }
+        }
+        // The last CTA of the row tile reads the other groups' contributions: each CTA's stores
+        // are fenced before its arrival, and the last one fences again before reading through L2.
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) { last = atomicAdd(p.schedule->arrivals + tile, 1) == group.groups - 1; }
+        __syncthreads();
+        if (!last) { return; }
+        __threadfence();
+        constexpr int kQuads = kTileRows / 4;
+        if (tid < kMoeDecodeMaxTokens * kQuads) {
+            const int token = tid / kQuads;
+            const int row   = kTileRows * tile + 4 * (tid % kQuads);
+            if (token < p.tokens) {
+                const float* source =
+                    p.contributions + static_cast<std::int64_t>(token) * kSlots * G.hidden + row;
+                SlotOrderSum total;
+#pragma unroll
+                for (int slot = 0; slot < kSlots; ++slot) {
+                    total.add(__ldcg(reinterpret_cast<const float4*>(source + slot * G.hidden)));
+                }
+                const __nv_bfloat162 low  = __floats2bfloat162_rn(total.sum.x, total.sum.y);
+                const __nv_bfloat162 high = __floats2bfloat162_rn(total.sum.z, total.sum.w);
+                store_vec(p.y + static_cast<std::int64_t>(token) * G.hidden + row,
+                          make_uint2(*reinterpret_cast<const unsigned*>(&low),
+                                     *reinterpret_cast<const unsigned*>(&high)));
+            }
+        }
+    }
+}
+
+// Grid (1 + min(E, k T)) x tiles (gate|up: I / 16 tiles of 16 gate and 16 up rows, Qwen4 32;
+// down: H / 32 row tiles, Qwen4 64), block DecodePlan::kThreads; CTA b serves group b / tiles and
+// tile b % tiles. Group 0 (the shared expert, an Fp8RowScale expert at every geometry the route
+// admits) loads its chunks before the PDL wait; a routed CTA learns its expert from expert_ids
+// (gate|up after the wait, down before it), exits if the call has fewer groups, and loads its
+// record's chunks. Gate|up CTA 0 zeroes the down row tiles' arrival counters after its wait, so
+// no earlier kernel still uses them; the down kernel touches them only after its own wait.
+template <class Geometry, Matrix M>
+__global__ void __launch_bounds__(DecodePlan<Geometry::kValue, M>::kThreads,
+                                  DecodePlan<Geometry::kValue, M>::kMinCtas)
+    moe_decode_kernel(const __grid_constant__ DecodeParams p) {
+    constexpr MoeGeometry G             = Geometry::kValue;
+    using P                             = DecodePlan<G, M>;
+    using Shape                         = typename P::Shape;
+    constexpr float kUnitMultipliers[4] = {1.0F, 1.0F, 1.0F, 1.0F};
+    __shared__ __align__(16) std::uint8_t stage[P::kStageBytes];
+    __shared__ float reduction[P::kWarps][kMoeDecodeMaxTokens][P::kReductionStride];
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int lane  = tid % kWarpSize;
+    const int warp  = tid / kWarpSize;
+    const int g     = lane / 4;
+    const int c     = lane % 4;
+    const int group = static_cast<int>(blockIdx.x) / Shape::kTiles;
+    const int tile  = static_cast<int>(blockIdx.x) % Shape::kTiles;
+    const auto wait = [&] {
+        pdl::wait_for_dependencies();
+        if (tid == 0) { pdl::trigger_dependents(); }
+    };
+    const auto load = [&](const auto& codec, auto& chunks) {
+#pragma unroll
+        for (int i = 0; i < P::kChunksPerWarp; ++i) { codec.load(chunks[i], i * P::kWarps + warp); }
+    };
+
+    if (group == 0) {
+        const std::uint8_t* rows[4];
+        float row_multipliers[4];
+        fp8_shared_rows<G, M>(p.shared_fp8, tile, g, rows, row_multipliers);
+        const Fp8RowCodec codec{
+            {rows[0] + 32 * c, rows[1] + 32 * c, rows[2] + 32 * c, rows[3] + 32 * c}};
+        Fp8RowCodec::Chunk chunks[P::kChunksPerWarp];
+        load(codec, chunks);
+        wait();
+        if constexpr (M == Matrix::GateUp) {
+            if (blockIdx.x == 0) {
+                for (int index = tid; index < kMoeMaxRowTiles; index += P::kThreads) {
+                    p.schedule->arrivals[index] = 0;
+                }
+            }
+        }
+        decode_tile<G, M>(p, codec, chunks, decode_group<G>(p.expert_ids, p.tokens, 0), tile,
+                          row_multipliers, p.shared_matrix_scales, stage, reduction);
+        return;
+    }
+    if constexpr (M == Matrix::GateUp) { wait(); }
+    const DecodeGroup routes = decode_group<G>(p.expert_ids, p.tokens, group);
+    if (!routes.present) {
+        if constexpr (M == Matrix::Down) { wait(); }
+        return;
+    }
+    const std::uint64_t entry = p.expert_table[routes.expert];
+    const std::int64_t first =
+        (Shape::kFirstChunk + static_cast<std::int64_t>(tile) * Shape::kChunks) *
+        kMoeNvfp4ChunkBytes;
+    const Nvfp4Codec codec{
+        table_address((entry & ~std::uint64_t{1}) + static_cast<std::uint64_t>(first)), lane};
+    Nvfp4Codec::Chunk chunks[P::kChunksPerWarp];
+    load(codec, chunks);
+    if constexpr (M == Matrix::Down) { wait(); }
+    decode_tile<G, M>(p, codec, chunks, routes, tile, kUnitMultipliers,
+                      p.matrix_scales + static_cast<std::int64_t>(routes.expert) * 3, stage,
+                      reduction);
 }
 
 // --- Launch ------------------------------------------------------------------------------------
@@ -1635,12 +1997,52 @@ void launch_activation_quantize(const std::uint16_t* x, std::uint8_t* codes, flo
     CUDA_CHECK(cudaGetLastError());
 }
 
+// The decode route's two launches (moe_decode_kernel), each a programmatic dependent of the
+// preceding kernel. Every group index below 1 + min(E, k T) gets a CTA per tile; a CTA past the
+// call's groups exits after reading expert_ids.
+template <class Geometry>
+void launch_decode(const MoeExpertsOperands& operands, const MoeExpertsWorkspace& workspace,
+                   cudaStream_t stream) {
+    constexpr MoeGeometry G = Geometry::kValue;
+    DecodeParams params;
+    params.x                    = operands.x;
+    params.expert_ids           = operands.expert_ids;
+    params.route_weights        = operands.route_weights;
+    params.shared_scale         = operands.shared_scale;
+    params.expert_table         = operands.expert_table;
+    params.matrix_scales        = operands.matrix_scales;
+    params.shared_matrix_scales = operands.shared_matrix_scales;
+    std::copy(operands.shared_fp8.begin(), operands.shared_fp8.end(), params.shared_fp8);
+    params.gated         = workspace.gated;
+    params.contributions = workspace.contributions;
+    params.y             = operands.y;
+    params.schedule      = workspace.schedule;
+    params.tokens        = operands.tokens;
+    const auto groups = static_cast<unsigned>(1 + std::min(G.experts, G.top_k * operands.tokens));
+    const auto launch = [&]<Matrix M>() {
+        using P = DecodePlan<G, M>;
+        CUDA_CHECK(pdl::launch_dependent(
+            pdl::LaunchConfig{dim3(groups * static_cast<unsigned>(MatrixShape<G, M>::kTiles)),
+                              dim3(P::kThreads), 0, stream},
+            moe_decode_kernel<Geometry, M>, params));
+    };
+    launch.template operator()<Matrix::GateUp>();
+    launch.template operator()<Matrix::Down>();
+}
+
 template <class Geometry>
 void launch_experts(const MoeExpertsOperands& operands, const MoeExpertsWorkspace& workspace,
                     cudaStream_t stream) {
-    constexpr MoeGeometry G       = Geometry::kValue;
-    const std::int32_t tokens     = operands.tokens;
-    const MoeActivationProfile a  = operands.profile;
+    constexpr MoeGeometry G      = Geometry::kValue;
+    const std::int32_t tokens    = operands.tokens;
+    const MoeActivationProfile a = operands.profile;
+    if constexpr (moe_experts_decode_geometry(G)) {
+        if (moe_experts_decode_route(G, tokens, a, operands.deferred_slots != nullptr,
+                                     operands.local_experts != nullptr)) {
+            launch_decode<Geometry>(operands, workspace, stream);
+            return;
+        }
+    }
     const std::int32_t token_tile = moe_experts_token_tile(tokens, a);
     const std::int32_t max_jobs   = moe_experts_max_jobs(G, tokens, token_tile);
 

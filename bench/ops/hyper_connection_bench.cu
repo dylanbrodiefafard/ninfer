@@ -15,6 +15,10 @@
 // per read (every weight plane, the residual read, x and the write scales written) against the
 // 1674.5 GB/s sustained-read roof; --inject also counts the inject's residual read/write, block
 // read and scale read once. The FP32 workspace round trip is private and is not counted.
+//
+// --warm-l2 skips the flush, so a chain whose weight sets fit the L2 (for example --layers 4)
+// reads them from L2 after the warm-up: the time a read would take if its weights had been
+// prefetched, which bounds what moving its weight stream off the critical path can gain.
 
 #include "ninfer/ops/hyper_connection.h"
 
@@ -49,6 +53,7 @@ struct Options {
     std::vector<std::int32_t> tokens{1, 12, 512, 4096};
     bool with_write = true;
     bool inject     = false;
+    bool warm_l2    = false;
     int layers      = 16;
     int warmup      = 5;
     int repeat      = 41;
@@ -91,6 +96,8 @@ Options parse_options(int argc, char** argv) {
             options.layers = bench::parse_number<int>(value(), "--layers");
         } else if (argument == "--inject") {
             options.inject = true;
+        } else if (argument == "--warm-l2") {
+            options.warm_l2 = true;
         } else if (argument == "--final") {
             options.with_write = false;
         } else if (argument == "--warmup") {
@@ -167,11 +174,11 @@ int main(int argc, char** argv) {
         cudaStream_t stream = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 
-        std::printf("hyper_connection_read %s H=%d rank=%d %s%s, cold L2, graph of %d reads\n",
-                    options.geometry == ops::kFlashNextHyperConnection ? "flash-next" : "qwen4",
-                    hidden, options.geometry.rank,
-                    options.with_write ? "with write" : "final (no write)",
-                    options.inject ? " + inject" : "", options.layers);
+        std::printf(
+            "hyper_connection_read %s H=%d rank=%d %s%s, %s L2, graph of %d reads\n",
+            options.geometry == ops::kFlashNextHyperConnection ? "flash-next" : "qwen4", hidden,
+            options.geometry.rank, options.with_write ? "with write" : "final (no write)",
+            options.inject ? " + inject" : "", options.warm_l2 ? "warm" : "cold", options.layers);
         for (const std::int32_t tokens : options.tokens) {
             Tensor residual_tensor(residual.p, DType::BF16, {hidden, kStreams, tokens});
             Tensor x_tensor(x.p, DType::BF16, {hidden, tokens});
@@ -189,7 +196,10 @@ int main(int argc, char** argv) {
                 }
             });
             const bench::ColdTiming chain =
-                bench::measure_cold_graph(graph, flush, stream, options.warmup, options.repeat);
+                options.warm_l2
+                    ? bench::measure_graph(graph, stream, options.warmup, options.repeat)
+                    : bench::measure_cold_graph(graph, flush, stream, options.warmup,
+                                                options.repeat);
             const double median_us = chain.median_us / options.layers;
             const double p95_us    = chain.p95_us / options.layers;
             const double activation_bytes =
