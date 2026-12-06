@@ -7,7 +7,13 @@ without thinking, and a forced tool call. The schemas are shaped like a news app
 strings at 120, 500 and 4096 characters, nullable strings with minLength, an enum. Every output
 is checked against its schema; the matching unconstrained wave (the same prompts, without
 response_format or tools) gives the decode-rate reference. Sampling is the server default
-unless --temperature/--p-less are given. Writes one JSON record per level and wave.
+unless --temperature is given. Writes one JSON record per level and wave.
+
+Rates: `aggregate_tok_s` is completion tokens over the wave's wall time (prefill and queueing
+included); `decode_tok_s` is the server's token-weighted decode rate over the wave's requests
+(`usage.prompt_tokens_details.ninfer.decode`: decode tokens over decode time, excluding prefill
+and queueing), the figure to compare constrained against unconstrained decode. `--kinds
+constrained` runs only the constrained waves (for a traced capture).
 """
 
 from __future__ import annotations
@@ -178,6 +184,7 @@ def wave(args, level: int, constrained: bool) -> dict:
         )
         response = json.loads(connection.getresponse().read())
         seconds = time.perf_counter() - started
+        connection.close()
         if "choices" not in response:
             return {
                 "mode": mode,
@@ -188,6 +195,8 @@ def wave(args, level: int, constrained: bool) -> dict:
         problems = validate(mode, response) if constrained else []
         calls = response["choices"][0]["message"].get("tool_calls") or []
         content = response["choices"][0]["message"].get("content") or ""
+        timing = (response["usage"].get("prompt_tokens_details") or {}).get("ninfer") or {}
+        decode = timing.get("decode") or {}
         return {
             # Line feeds the answer begins with: the framing the grammar admits after reasoning.
             "leading_line_feeds": len(content) - len(content.lstrip("\n")),
@@ -196,6 +205,9 @@ def wave(args, level: int, constrained: bool) -> dict:
             "tool_calls": len(calls),
             "tokens": response["usage"]["completion_tokens"],
             "seconds": seconds,
+            "decode_tokens": decode.get("tokens", 0),
+            "decode_ms": decode.get("ms", 0.0),
+            "ttft_ms": timing.get("ttft_ms"),
         }
 
     started = time.perf_counter()
@@ -203,6 +215,9 @@ def wave(args, level: int, constrained: bool) -> dict:
         results = list(pool.map(one, range(level)))
     wall = time.perf_counter() - started
     tokens = sum(r["tokens"] for r in results)
+    decode_tokens = sum(r.get("decode_tokens", 0) for r in results)
+    decode_seconds = sum(r.get("decode_ms", 0.0) for r in results) / 1000.0
+    ttfts = [r["ttft_ms"] / 1000.0 for r in results if r.get("ttft_ms") is not None]
     return {
         "C": level,
         "constrained": constrained,
@@ -218,6 +233,9 @@ def wave(args, level: int, constrained: bool) -> dict:
         "per_request_tok_s": round(
             sum(r["tokens"] / r["seconds"] for r in results) / len(results), 2
         ),
+        "decode_tok_s": round(decode_tokens / decode_seconds, 2) if decode_seconds else None,
+        "ttft_s_mean": round(sum(ttfts) / len(ttfts), 3) if ttfts else None,
+        "ttft_s_max": round(max(ttfts), 3) if ttfts else None,
     }
 
 
@@ -230,12 +248,19 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--thinking-budget", type=int, default=256)
     parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument(
+        "--kinds",
+        choices=("both", "constrained", "plain"),
+        default="both",
+        help="which waves to run at each level",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     records = []
     for level in args.levels:
         for _ in range(args.rounds):
-            for constrained in (True, False):
+            kinds = {"both": (True, False), "constrained": (True,), "plain": (False,)}
+            for constrained in kinds[args.kinds]:
                 record = wave(args, level, constrained)
                 records.append(record)
                 print(

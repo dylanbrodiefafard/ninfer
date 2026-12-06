@@ -1,0 +1,215 @@
+{
+ "project": "agent_project",
+ "tasks": [
+  {
+   "id": "intervals-touching",
+   "kind": "fix",
+   "prompt": "A user reports that `merge_intervals([(1, 3), (3, 5)])` in minikit returns two intervals instead of `[(1, 5)]`. Find the cause, fix it, and make sure the test suite passes.",
+   "edits": [
+    {
+     "path": "minikit/intervals.py",
+     "old": "if merged and start <= merged[-1][1]:",
+     "new": "if merged and start < merged[-1][1]:"
+    }
+   ],
+   "score": [
+    "tests.test_intervals"
+   ]
+  },
+  {
+   "id": "roman-subtractive",
+   "kind": "fix",
+   "prompt": "`to_roman(4)` returns 'IIII' and `to_roman(1994)` is wrong too. Fix the Roman numeral conversion in this repository so the tests pass.",
+   "edits": [
+    {
+     "path": "minikit/roman.py",
+     "old": "    (900, \"CM\"),\n",
+     "new": ""
+    },
+    {
+     "path": "minikit/roman.py",
+     "old": "    (400, \"CD\"),\n",
+     "new": ""
+    },
+    {
+     "path": "minikit/roman.py",
+     "old": "    (90, \"XC\"),\n",
+     "new": ""
+    },
+    {
+     "path": "minikit/roman.py",
+     "old": "    (40, \"XL\"),\n",
+     "new": ""
+    },
+    {
+     "path": "minikit/roman.py",
+     "old": "    (9, \"IX\"),\n",
+     "new": ""
+    },
+    {
+     "path": "minikit/roman.py",
+     "old": "    (4, \"IV\"),\n",
+     "new": ""
+    }
+   ],
+   "score": [
+    "tests.test_roman"
+   ]
+  },
+  {
+   "id": "slugify-runs",
+   "kind": "fix",
+   "prompt": "slugify('a  --  b__c') should give 'a-b-c' but produces repeated hyphens. Investigate the text helpers, fix the bug and run the tests.",
+   "edits": [
+    {
+     "path": "minikit/textutils.py",
+     "old": "re.sub(r\"[^a-z0-9]+\", \"-\", text.lower())",
+     "new": "re.sub(r\"[^a-z0-9]\", \"-\", text.lower())"
+    }
+   ],
+   "score": [
+    "tests.test_textutils"
+   ]
+  },
+  {
+   "id": "lru-get-refresh",
+   "kind": "fix",
+   "prompt": "Our LRU cache evicts an entry that was just read with get(). The docstring says reads count as uses. Find and fix the bug; the tests describe the expected behavior.",
+   "edits": [
+    {
+     "path": "minikit/lru.py",
+     "old": "            return default\n        self._items.move_to_end(key)\n",
+     "new": "            return default\n"
+    }
+   ],
+   "score": [
+    "tests.test_lru"
+   ]
+  },
+  {
+   "id": "semver-numeric",
+   "kind": "fix",
+   "prompt": "`compare('1.10.0', '1.9.0')` says 1.10.0 is older. Fix version comparison in minikit so versions compare numerically, then run the tests.",
+   "edits": [
+    {
+     "path": "minikit/semver.py",
+     "old": "    return tuple(int(part) for part in parts)",
+     "new": "    return tuple(parts)"
+    }
+   ],
+   "score": [
+    "tests.test_semver"
+   ]
+  },
+  {
+   "id": "csv-doubled-quote",
+   "kind": "fix",
+   "prompt": "The CSV line parser breaks on doubled quotes: `parse_line('\"say \"\"hi\"\"\",2')` should return `['say \"hi\"', '2']`. Fix it without changing the other behavior and run the tests.",
+   "edits": [
+    {
+     "path": "minikit/csvlite.py",
+     "old": "            if char == '\"':\n                if index + 1 < len(line) and line[index + 1] == '\"':\n                    field.append('\"')\n                    index += 1\n                else:\n                    quoted = False\n",
+     "new": "            if char == '\"':\n                quoted = False\n"
+    }
+   ],
+   "score": [
+    "tests.test_csvlite"
+   ]
+  },
+  {
+   "id": "stats-mode",
+   "kind": "add",
+   "prompt": "Add a `mode(values)` function to minikit's statistics module: it returns the most common value, the smallest one on ties, and raises ValueError on empty input. The tests already exist; make them pass.",
+   "edits": [
+    {
+     "path": "minikit/stats.py",
+     "old": "\n\ndef mode(values):\n    \"\"\"Most common value; the smallest of the most common values on ties.\"\"\"\n    if not values:\n        raise ValueError(\"mode of empty data\")\n    counts = Counter(values)\n    best = max(counts.values())\n    return min(value for value, count in counts.items() if count == best)\n",
+     "new": "\n"
+    },
+    {
+     "path": "minikit/stats.py",
+     "old": "from collections import Counter\n\n\n",
+     "new": ""
+    }
+   ],
+   "score": [
+    "tests.test_stats"
+   ]
+  },
+  {
+   "id": "textutils-wrap",
+   "kind": "add",
+   "prompt": "Implement `wrap(text, width)` in minikit's text helpers: greedy word wrap into lines of at most `width` characters, whitespace runs collapse, words longer than width get their own line, and width < 1 raises ValueError. Tests exist in the repository.",
+   "edits": [
+    {
+     "path": "minikit/textutils.py",
+     "old": "\n\ndef wrap(text, width):\n    \"\"\"Greedy word wrap into lines of at most width characters.\n\n    Words longer than width occupy a line of their own. Whitespace runs collapse to one space.\n    Raises ValueError when width < 1.\n    \"\"\"\n    if width < 1:\n        raise ValueError(\"width must be positive\")\n    lines, current = [], \"\"\n    for word in text.split():\n        if current and len(current) + 1 + len(word) <= width:\n            current += \" \" + word\n        else:\n            if current:\n                lines.append(current)\n            current = word\n    if current:\n        lines.append(current)\n    return lines\n",
+     "new": "\n"
+    }
+   ],
+   "score": [
+    "tests.test_textutils"
+   ]
+  },
+  {
+   "id": "matrix-transpose",
+   "kind": "fix",
+   "prompt": "transpose() fails or returns the wrong shape for non-square matrices. Find the bug in the matrix helpers and fix it; run the tests to confirm.",
+   "edits": [
+    {
+     "path": "minikit/matrix.py",
+     "old": "    return [[matrix[r][c] for r in range(rows)] for c in range(columns)]",
+     "new": "    return [[matrix[r][c] for c in range(rows)] for r in range(columns)]"
+    }
+   ],
+   "score": [
+    "tests.test_matrix"
+   ]
+  },
+  {
+   "id": "intervals-total-length",
+   "kind": "add",
+   "prompt": "Add `total_length(intervals)` to minikit's interval module: the length of the union of the closed intervals (sum of end - start over the merged pieces). Use the existing helpers where sensible and make the tests pass.",
+   "edits": [
+    {
+     "path": "minikit/intervals.py",
+     "old": "\n\ndef total_length(intervals):\n    \"\"\"Length of the union of the intervals, counting end - start for each merged piece.\"\"\"\n    return sum(end - start for start, end in merge_intervals(intervals))\n",
+     "new": ""
+    }
+   ],
+   "score": [
+    "tests.test_intervals"
+   ]
+  },
+  {
+   "id": "stats-median-even",
+   "kind": "fix",
+   "prompt": "median([4, 1, 3, 2]) returns 3 instead of 2.5. Fix the median in the statistics module and run the tests.",
+   "edits": [
+    {
+     "path": "minikit/stats.py",
+     "old": "    return (ordered[middle - 1] + ordered[middle]) / 2",
+     "new": "    return ordered[middle]"
+    }
+   ],
+   "score": [
+    "tests.test_stats"
+   ]
+  },
+  {
+   "id": "roman-parse",
+   "kind": "add",
+   "prompt": "Implement `from_roman(text)` in minikit's Roman numeral module. It must parse canonical numerals for 1..3999 and raise ValueError for anything non-canonical (for example 'IIII', 'IC', 'VX', the empty string). Tests exist; make them pass.",
+   "edits": [
+    {
+     "path": "minikit/roman.py",
+     "old": "\n\ndef from_roman(text):\n    \"\"\"Parse a canonical Roman numeral; raises ValueError for any non-canonical spelling.\"\"\"\n    if not isinstance(text, str) or not text:\n        raise ValueError(f\"not a Roman numeral: {text!r}\")\n    number, index = 0, 0\n    for value, symbol in _TABLE:\n        while text.startswith(symbol, index):\n            number += value\n            index += len(symbol)\n    if index != len(text) or not 1 <= number <= 3999 or to_roman(number) != text:\n        raise ValueError(f\"not a Roman numeral: {text!r}\")\n    return number\n",
+     "new": "\n"
+    }
+   ],
+   "score": [
+    "tests.test_roman"
+   ]
+  }
+ ]
+}
