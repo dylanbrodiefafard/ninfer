@@ -348,12 +348,11 @@ public:
     // is append-only, and rows at positions P - 1 and later stay invisible until a forward at
     // those positions rewrites them. So a later request whose prompt shares only the first P - 1
     // tokens (a re-rendered generation opener, a turn whose reasoning was dropped, a regenerated
-    // reply) resumes there exactly. The checkpoint lasts until the next completed prompt or the
-    // lane's close.
+    // reply) resumes there exactly. A prompt of one token takes none. The checkpoint lasts until
+    // the next completed prompt or the lane's close.
 
     // The lane's turn checkpoint position, if any.
     [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
-
 
     // Replaces the lane's sampling from its next sampled token on; std::invalid_argument for
     // invalid parameters.
