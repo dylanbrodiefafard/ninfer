@@ -5391,6 +5391,96 @@ B8, the only gated P5 width, gains beyond drift on both panels (+0.30% code, +0.
 ungated width stays within drift. The pass rule holds, so S18a is merged into
 `deepseek-v4.1-flash`.
 
+**S26, constrained output slower than plain in S22 (2026-12-06, CPU-only diagnosis; GPU gate
+prepared).** S22's served run, 20261206-063754, measured constrained/plain decode tok/s per stream
+of 44.6/62.2 (C1), 25.8/44.7 (C4), 21.2/26.1 (C12) and 28.3/32.5 (C16). The S7c run had shown
+parity. Diagnosis, from S22's request log, server log and nsys exports: the extra time is routed
+expert lookups served from the pinned host tail, not the grammar path. Two causes add up. One is
+measurement order under adaptive residency, which dominates C1 and C4. The other is a content
+effect of the structured answers, which dominates C16. The counterbalanced harness removes only
+the first.
+
+- *The placement favoured whichever wave ran second.* S7c ran static residency, because adaptive
+  residency arrived later in S11a. S22 ran `--expert-residency adaptive`, and
+  `run_constrained_output.py` always ran the constrained wave first. The agent loop had just
+  adapted the placement to code, so the constrained wave met it first. The server's
+  `expert-movement` epochs give the share of routed lookups that the pinned host tail (RAM) served
+  during each wave:
+
+  | C | RAM share, constrained / plain | Per-epoch trend |
+  |---|---|---|
+  | C1 | 18.6% / 12.9% | constrained 10, 21, 25%; plain 11, 15% |
+  | C4 | 16.0% / 8.3% | constrained 16, 18, 14%; plain 11, 10, 9, 6, 4, 6, 4% |
+  | C12 | 8.8% / 6.1% | 9, 10, 8, 6% → 7, 6, 5% |
+  | C16 | 3.7% / 2.3% | 3–4% → 1–3% |
+
+  The share fell steadily from the constrained wave into the plain wave as residency moved news
+  records into VRAM. The largest decode gaps (C4, then C1) came with the largest share
+  differences.
+- *Round time follows tail traffic.* At C1 (one request per wave, both at K5 in every round) a
+  verify round took 54.3 ms constrained and 43.5 ms plain. Solo coding-agent turns in the same run
+  took 20–25 ms per K5 round at about 1% RAM. One line, round ms ≈ 21 + 1.75 × RAM %, fits both
+  constrained and plain within 3%. At C16 (K0) a step took 41.3 ms constrained and 36.3 ms plain.
+- *The grammar path costs little.* Speculative rounds fill the chain masks on the host between
+  the draft sync and the verify launch. The CUDA API timeline of the C12 trace shows 1.33 ms mean
+  (max 1.85 ms) per round there, against rounds of 100+ ms. K0 rounds fill masks in the graph's
+  host node: 0.40 ms mean, at least 15 ms before the forward ends, 0 late. No mask clamp shortened
+  a chain, and constrained rows ran the same K arms as plain ones. Pooled DSpark acceptance was not
+  lower for constrained waves (C4 0.40/0.36, C12 0.39/0.35). The direct-JSON modes alone accept
+  slightly less under the grammar (0.25–0.30 against 0.31–0.33, single waves). The S22 mask
+  analysis reported 0 rounds at C12 because only the K0 host-node fill carries the NVTX range; the
+  speculative fill is measured from the API gaps instead.
+- *Content also moves lookups to the tail.* The excess does not start high and decay, as a stale
+  placement would make it. It grows as answers take over from thinking:
+  - C1 constrained went 10 → 21 → 25%, and its thinking phase matched plain (10.4% vs 10.8%).
+  - C16 constrained peaked mid-wave at 2.9 → 4.3 → 3.2%, while plain stayed at 2.1–2.7%.
+  - In the C16 K0 epochs, 5090 and R9700 lookups per round are equal between kinds. Only the
+    tail differs, about 70 against 47 per round. That gives +5 ms per step, about 0.2 ms per
+    tail lookup, the transfer time of one record over PCIe.
+  - Schema-conditioned JSON and DSML answers use experts that a placement trained on code and
+    prose keeps in the tail.
+  - The plain wave is not a matched control. Its prompts lack the injected schema and tool text
+    (45–71 against 237–359 tokens), plain "tool" requests write prose, and the answer share of
+    the output differs (constrained 0.54–0.63, plain 0.37–0.59).
+- *C1 is one request per wave.* Its ratio also carries single-sample content variance: 457
+  against 418 tokens, and 212 against 256 reasoning tokens.
+
+Change (branch `deepseek-s26` = `deepseek-v4.1-flash` 44bb5d93d + `deepseek-s22`, bench only; no
+engine change):
+
+- Each level of `run_constrained_output.py` runs one warmup round of the same prompts (its waves
+  are validated but excluded from rates). It then runs measured rounds in A B B A order.
+- Records carry `decode_tokens` and `decode_seconds`.
+- `acceptance_report.py` pools each kind's measured waves (tokens over seconds), counts invalid
+  outputs over every constrained wave, and fails a level without both kinds.
+- CPU tests: `tests.test_agent_loop`, 21 tests, Python 3.11.
+- Two Opus reviews (see the S26 report). The S22 suite script outside the tree relies on the old
+  defaults. A rerun must pass `--warmup-rounds 0 --rounds 1` to its traced waves and resize its
+  constrained timeouts (each level now runs 6 waves).
+
+GPU gate (`out/tmp-s26/` of that worktree, `RUNBOOK.txt`; S22's binary and flags; about 27 min of
+GPU time):
+
+- G1, adaptive residency. From a code-adapted placement, one C4 pair in S22's order and, after
+  re-adapting, one pair in the reverse order. The first wave of either pair should be the slower
+  one, with the higher RAM share. Then counterbalanced C1/C4/C12/C16 cells, expecting a pooled
+  ratio ≥ 0.90.
+- G2, static residency (diagnostic only; not the served setup). Constrained waves run first right
+  after the agent loop, with no warmup. No order effect is expected, but the content effect remains.
+- If a counterbalanced cell stays below 0.90 (C16 is expected near 0.87–0.90) with equal 5090 and
+  R9700 lookups and a higher tail share in answer epochs, that is the content effect. The lever
+  is placement policy, for example how fast residency adapts after a traffic shift, not the
+  grammar path. The engine-side grammar options are each at most about 1% of a round: overlapping
+  the speculative chain-mask fill with the verify forward (about 1.3 ms at C12; the clamp would
+  then have to move from the forward's positions into the accept Op), and the serial root-mask
+  pre-fill (about 0.3 ms). They are not worth doing alone. Grammar-aware drafting (forced tokens,
+  best admissible candidate) could recover at most the small direct-JSON acceptance loss. Log
+  per-request clamp counts before building it.
+- Possible harness refinements, not implemented: a matched plain control (the same schema and
+  tool text in the prompt, without the mask), several sequential requests per kind at C1, and
+  tail share per wave in the client report.
+- `analyze.py` attributes each wave's decode rate, ms per round, acceptance and RAM share.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
