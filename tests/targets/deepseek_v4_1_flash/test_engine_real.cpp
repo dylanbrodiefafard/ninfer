@@ -50,6 +50,13 @@
 //
 // Every tier Engine reports no execution window: chunked execution stays off with RAM on.
 //
+// With --prefill it runs the prefill-boundary cases instead:
+//
+//   - prefill interruption: on an Engine of two lanes with shared prefill pacing, a 600-token
+//     request submitted once a 100,000-token prefill has completed its first super-chunk runs on
+//     the spare lane between two of its steps and finishes before that prefill does; both equal
+//     their solo runs bitwise, and the short request's time to first token is reported.
+//
 // The disk directory is created under TMPDIR (the disk tier tests run on the NVMe project pool).
 //
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
@@ -422,6 +429,55 @@ void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
     }
     std::cout << "turn checkpoint: regenerated, forked and consumed at position " << kBoundary
               << (same_placement ? "; equal to the cold requests\n" : "\n");
+}
+
+void prefill_interruption(const char* artifact, const char* engram) {
+    constexpr std::uint32_t kOwnerPrompt  = 100000;
+    constexpr std::uint32_t kOwnerOutputs = 16;
+    constexpr std::uint32_t kInterContext = 102400;
+    ninfer::EngineOptions options         = engine_options(artifact, engram, 2 * kInterContext);
+    options.max_concurrency               = 2;
+    options.max_context                   = kInterContext;
+    // Shared pacing: decode rounds and short prefills run between the owner's super-chunks.
+    options.mixed_forward = ninfer::EngineOptions{}.mixed_forward;
+    ninfer::Engine engine(options);
+    const bool same_placement = stable_arithmetic(options);
+
+    const Tokens owner_prompt = prompt_tokens(kOwnerPrompt, 900);
+    const Tokens short_prompt = prompt_tokens(kShortPrompt, 901);
+    const ninfer::GenerationResult owner_solo =
+        run(engine, owner_prompt, cold_greedy(kOwnerOutputs), "solo 100,000-token request");
+    const ninfer::GenerationResult short_solo =
+        run(engine, short_prompt, cold_greedy(kShortOutputs), "solo short request");
+
+    const std::uint64_t base = engine.runtime_stats().computed_prefill_tokens;
+    ninfer::GenerationHandle owner =
+        engine.submit(engine.prepare_tokens(owner_prompt, false), cold_greedy(kOwnerOutputs));
+    while (engine.runtime_stats().computed_prefill_tokens < base + 16384) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const ninfer::GenerationResult interrupting =
+        run(engine, short_prompt, cold_greedy(kShortOutputs), "interrupting request");
+    const std::uint64_t computed         = engine.runtime_stats().computed_prefill_tokens - base;
+    const ninfer::GenerationResult owned = owner.wait();
+    require(owned.finish_reason == ninfer::FinishReason::OutputLimit &&
+                owned.generated_token_ids.size() == kOwnerOutputs,
+            "interrupted owner: output limit");
+    require(computed < kOwnerPrompt + kShortPrompt,
+            "the short request did not finish before the long prefill completed");
+    if (same_placement) {
+        require_equal(owned.generated_token_ids, owner_solo.generated_token_ids,
+                      "interrupted owner against its solo run");
+        require_equal(interrupting.generated_token_ids, short_solo.generated_token_ids,
+                      "interrupting request against its solo run");
+    }
+    std::cout << "prefill interruption: short request finished after " << computed
+              << " prefill tokens; its time to first token "
+              << interrupting.timings.first_token_seconds << " s (solo "
+              << short_solo.timings.first_token_seconds << " s); owner first token "
+              << owned.timings.first_token_seconds << " s (solo "
+              << owner_solo.timings.first_token_seconds << " s)"
+              << (same_placement ? "; both equal to their solo runs\n" : "\n");
 }
 
 void chat(ninfer::Engine& engine) {
@@ -828,14 +884,19 @@ int main(int argc, char** argv) {
                      "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM are required\n";
         return 77;
     }
-    const bool tiers = argc == 2 && std::string_view(argv[1]) == "--kv-tiers";
-    if (argc > 1 && !tiers) {
-        std::cerr << "usage: " << argv[0] << " [--kv-tiers]\n";
+    const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view();
+    if (argc > 2 || (argc == 2 && mode != "--kv-tiers" && mode != "--prefill")) {
+        std::cerr << "usage: " << argv[0] << " [--kv-tiers | --prefill]\n";
         return 2;
     }
     try {
-        if (tiers) {
+        if (mode == "--kv-tiers") {
             kv_tiers(artifact, engram);
+            std::cout << "PASS\n";
+            return 0;
+        }
+        if (mode == "--prefill") {
+            prefill_interruption(artifact, engram);
             std::cout << "PASS\n";
             return 0;
         }

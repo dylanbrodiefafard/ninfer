@@ -1265,6 +1265,16 @@ std::uint32_t EngineProgram::prefill_remaining_tokens(std::uint32_t lane) const 
     return static_cast<std::uint32_t>(entry.prompt.size() - entry.appended);
 }
 
+bool EngineProgram::prefill_suspendable(std::uint32_t lane) const {
+    return impl_->record(lane).phase == Impl::Phase::Prefill;
+}
+
+void EngineProgram::resume_prefill_lane(std::uint32_t lane) const {
+    if (impl_->record(lane).phase != Impl::Phase::Prefill) {
+        throw std::logic_error("deepseek-v4.1-flash resumed a lane that is not prefilling");
+    }
+}
+
 void EngineProgram::set_typical_cycle_reasoning_lane(std::uint32_t lane, bool enabled) {
     impl_->record(lane).typical_cycle_reasoning = enabled;
 }

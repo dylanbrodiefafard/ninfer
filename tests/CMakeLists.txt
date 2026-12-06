@@ -180,6 +180,12 @@ add_test(NAME ninfer_deepseek_v4_1_flash_kv_tiers_real_test
     $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --kv-tiers)
 set_tests_properties(ninfer_deepseek_v4_1_flash_kv_tiers_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# The prefill-boundary cases: a short request interrupting a 100,000-token prefill.
+add_test(NAME ninfer_deepseek_v4_1_flash_prefill_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --prefill)
+set_tests_properties(ninfer_deepseek_v4_1_flash_prefill_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)

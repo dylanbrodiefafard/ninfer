@@ -21,6 +21,7 @@
 //                                              lane, then prefill_step (one super-chunk of
 //                                              16,384 tokens) per call; the session's mask is
 //                                              armed before the completing step
+//   prefill_suspendable / resume_prefill_lane  true while prefilling / nothing to restage
 //   copy_reusable_prompt                       the retained lane's prompt tokens
 //   decode_batch                               cycle-exit and mask arming, then one compact
 //                                              Program::decode or DSpark round
@@ -250,9 +251,12 @@ public:
                  std::span<const runtime::RoundBudget> budgets);
     [[nodiscard]] std::uint32_t prefill_remaining_tokens(std::uint32_t lane) const;
 
-    [[nodiscard]] bool prefill_suspendable(std::uint32_t /*lane*/) const noexcept { return false; }
-
-    void resume_prefill_lane(std::uint32_t) const { unsupported("prefill suspension"); }
+    // Every lane's prompt state (slot, pages, DSpark rings, Engram history) is its own and each
+    // prefill step completes its device work, helper rounds included, before it returns, so a
+    // prefilling lane may stand at a step boundary while another lane prefills, and resumes with
+    // nothing to restage. resume_prefill_lane: std::logic_error for a lane that is not prefilling.
+    [[nodiscard]] bool prefill_suspendable(std::uint32_t lane) const;
+    void resume_prefill_lane(std::uint32_t lane) const;
 
     [[nodiscard]] bool prefill_mixable(std::uint32_t /*lane*/) const noexcept { return false; }
 
