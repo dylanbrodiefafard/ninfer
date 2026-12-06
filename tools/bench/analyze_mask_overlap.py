@@ -11,7 +11,9 @@ For each range:
 - the round's sampler is the first kernel matching `--sampler` that starts after the fill
   started (the sampler cannot start before the fill ends, because it waits on the upload);
 - the upload ends at the last host-to-device copy that starts after the fill ended and before
-  the sampler started;
+  the sampler started and whose size is a whole number of mask rows (`--mask-row-bytes`;
+  DeepSeek: ceil(129,280 / 32) words of 4 bytes). The size filter excludes the sampling-config
+  upload that the last prefill step issues on the compute stream after the head;
 - the forward ends at the last kernel on the sampler's stream that ends before the sampler
   starts (with `--cuda-graph-trace=node` every graph node is its own kernel record).
 
@@ -33,6 +35,7 @@ from pathlib import Path
 
 RANGE_NAME = "token_grammar.masks"
 DEFAULT_SAMPLER = r"^(sample_row_kernel|sampling_)"
+DEEPSEEK_MASK_ROW_BYTES = (129280 + 31) // 32 * 4
 SPECULATIVE = r"^speculative_accept_"
 
 
@@ -55,7 +58,7 @@ def summary(values: list[float]) -> dict:
     }
 
 
-def analyze(database: Path, sampler_pattern: str) -> dict:
+def analyze(database: Path, sampler_pattern: str, mask_row_bytes: int) -> dict:
     db = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
     strings = dict(db.execute("SELECT id, value FROM StringIds"))
     ranges = sorted(
@@ -74,7 +77,11 @@ def analyze(database: Path, sampler_pattern: str) -> dict:
     samples = [(s, e, stream) for s, e, stream, name in kernels if sampler.search(names[name])]
     sample_starts = [row[0] for row in samples]
     copies = sorted(
-        db.execute("SELECT start, end FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE copyKind = 1")
+        (start, end)
+        for start, end, size in db.execute(
+            "SELECT start, end, bytes FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE copyKind = 1"
+        )
+        if size % mask_row_bytes == 0
     )
     copy_starts = [row[0] for row in copies]
     ends_by_stream: dict[int, list[int]] = {}
@@ -123,6 +130,7 @@ def main() -> int:
     )
     parser.add_argument("database", type=Path, nargs="+")
     parser.add_argument("--sampler", default=DEFAULT_SAMPLER, help="regex over kernel short names")
+    parser.add_argument("--mask-row-bytes", type=int, default=DEEPSEEK_MASK_ROW_BYTES)
     parser.add_argument(
         "--concurrency",
         type=int,
@@ -133,14 +141,17 @@ def main() -> int:
     args = parser.parse_args()
     if args.concurrency and len(args.concurrency) != len(args.database):
         parser.error("--concurrency needs one value per database")
-    reports = [analyze(path, args.sampler) for path in args.database]
+    reports = [analyze(path, args.sampler, args.mask_row_bytes) for path in args.database]
     for report, level in zip(reports, args.concurrency or [], strict=False):
         report["C"] = level
     text = json.dumps(reports, indent=1)
     print(text)
     if args.output:
         args.output.write_text(text)
-    return 1 if any(r["late_rounds"] or not r["grammar_rounds"] for r in reports) else 0
+    # Late rounds fail; a capture without decode grammar rounds (all rows speculating) is
+    # reported, and the captures together must contain some.
+    late = any(r["late_rounds"] for r in reports)
+    return 1 if late or not sum(r["grammar_rounds"] for r in reports) else 0
 
 
 if __name__ == "__main__":

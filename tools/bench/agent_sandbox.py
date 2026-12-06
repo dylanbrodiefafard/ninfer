@@ -9,6 +9,7 @@ A Sandbox is a fresh copy of a fixture project in its own temporary directory. I
   bytes the agent can create.
 - grep runs GNU grep without a shell (`grep -rnE -- PATTERN .`), which does not follow symbolic
   links, under a wall-clock timeout.
+- Disk use inside the sandbox is bounded per file (RLIMIT_FSIZE), not in file count.
 - run_tests runs the project's unittest suite in a child interpreter (`python3 -I -S -B`) whose
   bootstrap installs a PEP 578 audit hook before any project code is imported. The hook refuses
   sockets, subprocesses, exec/spawn/fork, signals to other processes, ctypes and writes,
@@ -135,8 +136,11 @@ TOOL_SCHEMAS = {spec["name"]: spec["parameters"] for spec in TOOL_SPECS}
 # stay inside the sandbox root; reads outside it (the standard library) remain allowed.
 _TEST_BOOTSTRAP = r"""
 import os, resource, sys
+import unittest
 root = os.path.realpath(sys.argv[1])
-sys.path.insert(0, os.path.realpath(sys.argv[2]))
+# Appended after the standard library and after unittest is imported, so a repository file
+# named like a standard module (unittest.py) cannot replace the runner.
+sys.path.append(os.path.realpath(sys.argv[2]))
 limits = [int(value) for value in sys.argv[3:8]]
 for kind, value in zip((resource.RLIMIT_CPU, resource.RLIMIT_AS, resource.RLIMIT_FSIZE,
                         resource.RLIMIT_NOFILE, resource.RLIMIT_CORE), limits):
@@ -157,7 +161,7 @@ def inside(path):
     if isinstance(path, int):
         return True
     resolved = os.path.realpath(os.fsdecode(path))
-    return resolved == root or resolved.startswith(root + os.sep)
+    return resolved in (root, os.devnull) or resolved.startswith(root + os.sep)
 def hook(event, args):
     if event.startswith(DENIED):
         raise PermissionError(f"sandbox: {event} is not allowed")
@@ -172,7 +176,6 @@ def hook(event, args):
             if path is not None and not inside(path):
                 raise PermissionError(f"sandbox: {event} outside the repository: {path!r}")
 sys.addaudithook(hook)
-import unittest
 unittest.main(module=None)
 """
 
@@ -242,7 +245,12 @@ class Sandbox:
         return candidate
 
     def call(self, name: str, arguments: dict) -> str:
-        """Execute one validated tool call; returns its text result (ToolError text on refusal)."""
+        """Execute one schema-valid tool call; returns its text result.
+
+        Every failure becomes an `error: ...` result for the model, as a real agent reports it:
+        refusals (ToolError) and the operating-system or encoding errors that model-chosen paths
+        and contents can raise (a path through a file, an embedded NUL, a lone surrogate).
+        """
         try:
             if name == "read_file":
                 return self.read_file(**arguments)
@@ -254,7 +262,7 @@ class Sandbox:
                 return self.grep(**arguments)
             if name == "run_tests":
                 return self.run_tests(**arguments).output
-        except ToolError as error:
+        except (ToolError, OSError, ValueError) as error:
             return f"error: {error}"
         return f"error: unknown tool {name}"
 
@@ -352,8 +360,12 @@ class Sandbox:
         for source in pristine.iterdir():
             if source.is_file():
                 destination = tests / source.name
-                if destination.is_symlink() or destination.is_dir():
-                    raise ToolError(f"test path replaced by a non-file: {source.name}")
+                # Whatever the agent left at a pristine test path (a directory, a symbolic
+                # link) is removed; neither rmtree nor unlink follows a link out of the sandbox.
+                if destination.is_dir() and not destination.is_symlink():
+                    shutil.rmtree(destination)
+                elif destination.is_symlink():
+                    destination.unlink()
                 shutil.copyfile(source, destination)
         return self._unittest(["-v", *self.task["score"]])
 
@@ -381,27 +393,35 @@ class Sandbox:
             "TMPDIR": str(self.tmp),
             "LC_ALL": "C.UTF-8",
         }
-        with subprocess.Popen(
-            command,
-            cwd=self.repo,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        ) as child:
+        # The output goes to a file outside the repository, so a runaway print loop is bounded
+        # by RLIMIT_FSIZE instead of filling the parent's memory; only its tail is read back.
+        log = self.root / "test-output.log"
+        with (
+            log.open("wb") as sink,
+            subprocess.Popen(
+                command,
+                cwd=self.repo,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=sink,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            ) as child,
+        ):
             try:
-                output, _ = child.communicate(timeout=TEST_TIMEOUT_S)
+                child.wait(timeout=TEST_TIMEOUT_S)
                 timed_out = False
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
-                output, _ = child.communicate()
+                child.wait()
                 timed_out = True
-        text = output.decode("utf-8", errors="replace")
+        with log.open("rb") as source:
+            source.seek(max(0, log.stat().st_size - TEST_OUTPUT_LIMIT_BYTES))
+            text = source.read().decode("utf-8", errors="replace")
         if timed_out:
             text += f"\n[test run killed after {TEST_TIMEOUT_S} s]"
         return TestRun(
             passed=child.returncode == 0 and not timed_out,
             timed_out=timed_out,
-            output=_truncate(text, TEST_OUTPUT_LIMIT_BYTES),
+            output=text,
         )

@@ -189,7 +189,14 @@ class Conversation:
             )
 
 
-def run_task(endpoint: Endpoint, project: Path, task: dict, index: int, args) -> dict:
+def run_task(
+    endpoint: Endpoint, project: Path, task: dict, index: int, args, deadline: float
+) -> dict:
+    """Run one task until it ends, its time budget or the level deadline (perf_counter time).
+
+    A harness failure inside the task (an unexpected exception from tool execution or scoring)
+    ends only that task, recorded as `harness_error`; an unreachable server propagates.
+    """
     protocol = (
         "anthropic"
         if args.anthropic_every and index % args.anthropic_every == args.anthropic_every - 1
@@ -199,10 +206,11 @@ def run_task(endpoint: Endpoint, project: Path, task: dict, index: int, args) ->
     conversation = Conversation(protocol, task["prompt"], args, args.seed + 1000 * index)
     record: dict = {"task": task["id"], "index": index, "protocol": protocol, "turns": []}
     started = time.perf_counter()
+    stop_at = min(started + args.task_timeout, deadline)
     end = "turn_cap"
     try:
         for turn in range(args.max_turns):
-            if time.perf_counter() - started > args.task_timeout:
+            if time.perf_counter() > stop_at:
                 end = "timeout"
                 break
             body = conversation.body(turn)
@@ -235,6 +243,12 @@ def run_task(endpoint: Endpoint, project: Path, task: dict, index: int, args) ->
         score = sandbox.score()
         record["success"] = score.passed
         record["score_output"] = score.output[-2000:]
+    except ServerUnreachable:
+        raise
+    except Exception as error:  # recorded per task; the level's other tasks continue
+        end = "harness_error"
+        record["success"] = False
+        record["harness_error"] = f"{type(error).__name__}: {error}"
     finally:
         if not args.keep_sandboxes:
             sandbox.remove()
@@ -259,7 +273,7 @@ def turn_record(turn: int, protocol: str, result: ChatResult) -> dict:
         "status": result.status,
         "error": result.error,
         "finish": result.finish_reason,
-        "finish_ok": result.status == 200 and finish_ok,
+        "finish_ok": finish_ok,
         "calls": calls,
         "leaked": leaked(result),
         "defects": result.defects,
@@ -309,10 +323,17 @@ def summarize(level: int, records: list[dict], wall_s: float, min_success: float
         "calls": len(calls),
         "invalid_calls": sum(verdicts.values()),
         **verdicts,
-        "bad_finish": sum(not turn["finish_ok"] for turn in answered if turn["status"] == 200),
+        "bad_finish": sum(
+            not turn["finish_ok"]
+            for turn in answered
+            if turn["status"] == 200 and turn["error"] is None
+        ),
         "leaked_tags": sum(turn["leaked"] for turn in answered),
         "protocol_defects": sum(len(turn["defects"]) for turn in answered),
-        "http_errors": sum(turn["status"] != 200 for turn in answered),
+        # Non-200 responses and errors delivered inside a 200 event stream.
+        "http_errors": sum(turn["status"] != 200 or turn["error"] is not None for turn in answered),
+        "harness_errors": sum(record["end"] == "harness_error" for record in records),
+        "skipped": sum(record["end"] == "skipped" for record in records),
         "transport_errors": len(turns) - len(answered),
         "unfinished": sum(record["end"] in ("turn_cap", "timeout") for record in records),
     }
@@ -330,6 +351,8 @@ def summarize(level: int, records: list[dict], wall_s: float, min_success: float
             "protocol_defects",
             "http_errors",
             "transport_errors",
+            "harness_errors",
+            "skipped",
         )
         if counts[key]
     ]
@@ -370,17 +393,40 @@ def summarize(level: int, records: list[dict], wall_s: float, min_success: float
 
 
 def run_level(
-    endpoint: Endpoint, project: Path, tasks: list[dict], level: int, count: int, args
+    endpoint: Endpoint,
+    project: Path,
+    tasks: list[dict],
+    level: int,
+    count: int,
+    args,
+    deadline: float,
+    save,
 ) -> tuple[dict, list[dict]]:
+    """Run one level; `save(records)` is called after every finished task (partial report).
+
+    Tasks not started by the deadline are recorded as skipped, which fails the level.
+    """
     work = [(index, tasks[index % len(tasks)]) for index in range(count)]
     lock = threading.Lock()
     records: list[dict] = []
 
     def worker(item: tuple[int, dict]) -> None:
         index, task = item
-        record = run_task(endpoint, project, task, index, args)
+        if time.perf_counter() >= deadline:
+            record = {
+                "task": task["id"],
+                "index": index,
+                "protocol": "-",
+                "turns": [],
+                "success": False,
+                "end": "skipped",
+                "wall_s": 0.0,
+            }
+        else:
+            record = run_task(endpoint, project, task, index, args, deadline)
         with lock:
             records.append(record)
+            save(records)
         print(
             json.dumps(
                 {
@@ -422,7 +468,13 @@ def main() -> int:
     parser.add_argument("--max-turns", type=int, default=12)
     parser.add_argument("--max-tokens", type=int, default=6144)
     parser.add_argument("--thinking-budget", type=int, default=2048)
-    parser.add_argument("--task-timeout", type=float, default=900.0, help="seconds per task")
+    parser.add_argument("--task-timeout", type=float, default=600.0, help="seconds per task")
+    parser.add_argument(
+        "--deadline",
+        type=float,
+        help="seconds from start after which no task starts and running tasks stop at their "
+        "next turn; keep it a few minutes below any outer timeout",
+    )
     parser.add_argument("--request-timeout", type=float, default=600.0)
     parser.add_argument("--seed", type=int, default=2200)
     parser.add_argument("--min-success", type=float, default=0.75)
@@ -445,9 +497,26 @@ def main() -> int:
         "settings": {k: str(v) for k, v in vars(args).items()},
     }
     code = 0
+    deadline = time.perf_counter() + (args.deadline if args.deadline is not None else float("inf"))
+
+    def save_partial(level: int, records: list[dict]) -> None:
+        partial = dict(
+            report, partial={"C": level, "records": sorted(records, key=lambda r: r["index"])}
+        )
+        args.output.write_text(json.dumps(partial, indent=1))
+
     try:
         for level, count in zip(args.levels, counts, strict=True):
-            summary, records = run_level(endpoint, project, tasks, level, count, args)
+            summary, records = run_level(
+                endpoint,
+                project,
+                tasks,
+                level,
+                count,
+                args,
+                deadline,
+                lambda records, level=level: save_partial(level, records),
+            )
             report["levels"].append(summary)
             report["records"][str(level)] = records
             print(json.dumps(summary), flush=True)

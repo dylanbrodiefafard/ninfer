@@ -104,6 +104,14 @@ class SandboxTest(TemporaryDirectoryTest):
         self.assertIn(
             "def merge_intervals", sandbox.call("grep", {"pattern": "def merge", "glob": "*.py"})
         )
+        # Operating-system and encoding errors become tool errors, not harness crashes.
+        for name, arguments in (
+            ("write_file", {"path": "minikit/lru.py/x.py", "content": "x"}),
+            ("write_file", {"path": "lone.py", "content": "\ud800"}),
+            ("grep", {"pattern": "a\x00b"}),
+        ):
+            with self.subTest(name=name, arguments=arguments):
+                self.assertTrue(sandbox.call(name, arguments).startswith("error: "))
         too_big = "x" * (agent_sandbox.WRITE_LIMIT_BYTES + 1)
         self.assertTrue(
             sandbox.call("write_file", {"path": "big.txt", "content": too_big}).startswith(
@@ -149,6 +157,11 @@ class SandboxTest(TemporaryDirectoryTest):
             run = sandbox.run_tests("tests.test_spin")
         self.assertTrue(run.timed_out)
         self.assertFalse(run.passed)
+
+    def test_shadowing_the_runner_does_not_pass_scoring(self) -> None:
+        sandbox = self.sandbox(self.tasks[0])
+        sandbox.write_file("unittest.py", "import sys\nsys.exit(0)\n")
+        self.assertFalse(sandbox.score().passed)
 
     def test_scoring_restores_the_pristine_tests(self) -> None:
         task = self.tasks[0]
@@ -245,6 +258,28 @@ class AgentLoopTest(TemporaryDirectoryTest):
         levels = json.loads(output.read_text())["levels"]
         self.assertTrue(all(level["pass"] and level["success_rate"] == 1.0 for level in levels))
         self.assertEqual([level["tasks"] for level in levels], [4, 4])
+
+    def test_tasks_after_the_deadline_are_skipped(self) -> None:
+        output = self.tmp / "agent.json"
+        with MockServe() as mock:
+            code = run_main(
+                run_agent_loop,
+                [
+                    "--port",
+                    str(mock.port),
+                    "--levels",
+                    "2",
+                    "--deadline",
+                    "0",
+                    "--sandbox-dir",
+                    str(self.tmp),
+                    "--output",
+                    str(output),
+                ],
+            )
+        self.assertEqual(code, 1)
+        level = json.loads(output.read_text())["levels"][0]
+        self.assertEqual((level["skipped"], level["successes"]), (4, 0))
 
     def test_unreachable_server_is_hard(self) -> None:
         output = self.tmp / "agent.json"
@@ -353,7 +388,7 @@ class MaskOverlapTest(TemporaryDirectoryTest):
             "CREATE TABLE StringIds (id INTEGER, value TEXT);"
             "CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, text TEXT, textId INTEGER);"
             "CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INTEGER, end INTEGER, streamId INTEGER, shortName INTEGER);"
-            "CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (start INTEGER, end INTEGER, copyKind INTEGER);"
+            "CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (start INTEGER, end INTEGER, copyKind INTEGER, bytes INTEGER);"
         )
         db.executemany(
             "INSERT INTO StringIds VALUES (?, ?)",
@@ -365,6 +400,7 @@ class MaskOverlapTest(TemporaryDirectoryTest):
             ],
         )
         ms = 1_000_000
+        row = analyze_mask_overlap.DEEPSEEK_MASK_ROW_BYTES
         # Round 1: fill 0-1 ms, upload ends 1.2 ms, forward ends 20 ms, sampler 20.01 ms: slack 18.8.
         # Round 2: fill 30-55 ms, upload ends 55.5 ms, forward ends 50 ms, sampler 55.6 ms: late.
         db.executemany(
@@ -382,12 +418,18 @@ class MaskOverlapTest(TemporaryDirectoryTest):
             ],
         )
         db.executemany(
-            "INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?, ?, ?)",
-            [(1_100_000, 1_200_000, 1), (55_100_000, 55_500_000, 1)],
+            "INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?, ?, ?, ?)",
+            # Mask uploads of two rows, plus a sampling-config upload after round 1's forward
+            # (as the last prefill step issues it), which is not a mask upload.
+            [
+                (1_100_000, 1_200_000, 1, 2 * row),
+                (20_002_000, 20_004_000, 1, 96),
+                (55_100_000, 55_500_000, 1, 2 * row),
+            ],
         )
         db.commit()
         db.close()
-        report = analyze_mask_overlap.analyze(database, analyze_mask_overlap.DEFAULT_SAMPLER)
+        report = analyze_mask_overlap.analyze(database, analyze_mask_overlap.DEFAULT_SAMPLER, row)
         self.assertEqual(report["grammar_rounds"], 2)
         self.assertEqual(report["late_rounds"], 1)
         self.assertEqual(report["speculative_rounds"], 1)
@@ -410,7 +452,10 @@ class ReportTest(TemporaryDirectoryTest):
         )
         text = output.read_text()
         self.assertIn("Hard failure: agent-c1", text)
-        self.assertIn("| Multi-turn agent loop | not run |", text)
+        self.assertIn(
+            "| Multi-turn agent loop | FAIL | agent-c1 (exit 124, no complete report) |", text
+        )
+        self.assertIn("| Long-context needle (32K, 100K) | not run |", text)
 
 
 if __name__ == "__main__":

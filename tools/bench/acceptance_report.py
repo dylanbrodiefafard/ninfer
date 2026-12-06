@@ -64,6 +64,23 @@ def load_steps(directory: Path) -> list[dict]:
     return steps
 
 
+def missing_levels(steps: list[dict], prefix: str, present: set[int]) -> list[str]:
+    """Levels whose step ran (`<prefix>-c<C>` in the steps log) without a complete report."""
+    missing = []
+    for step in steps:
+        name = step["name"]
+        if name.startswith(f"{prefix}-c") and int(name.rsplit("-c", 1)[1]) not in present:
+            missing.append(f"{name} (exit {step['rc']}, no complete report)")
+    return missing
+
+
+def flag_missing(row: list[str], missing: list[str]) -> None:
+    """A level that ran without a report fails its item, whatever the other levels show."""
+    if missing:
+        row[1] = "FAIL"
+        row[2] = (row[2] + "; " if row[2] else "") + "; ".join(missing)
+
+
 def verdict(passed: bool | None) -> str:
     return "not run" if passed is None else "PASS" if passed else "FAIL"
 
@@ -76,7 +93,12 @@ def fmt(value, digits: int = 1) -> str:
 
 def smoke_row(report, baseline) -> list[str]:
     if report is None:
-        return ["P8 smoke", "not run", "", baseline.get("source", "")]
+        return [
+            "P8 smoke (OpenAI + Anthropic, stream + plain)",
+            "not run",
+            "",
+            baseline.get("source", ""),
+        ]
     checks = ", ".join(f"{name} {verdict(ok)}" for name, ok in report["checks"].items())
     failed = "; failed: " + ", ".join(report["failures"]) if report["failures"] else ""
     return [
@@ -130,7 +152,14 @@ def constrained_rows(
     rows: list[list[str]] = []
     detail: list[list[str]] = []
     if report is None:
-        rows.append(["Constrained output", "not run", "", baseline.get("source", "")])
+        rows.append(
+            [
+                "Constrained output (news schemas + DSML tool)",
+                "not run",
+                "",
+                baseline.get("source", ""),
+            ]
+        )
     else:
         by_level: dict[int, dict] = {}
         for record in report:
@@ -188,7 +217,9 @@ def constrained_rows(
             f"slack min {fmt(m['slack_ms'].get('min'), 1)} / p50 {fmt(m['slack_ms'].get('p50'), 1)} ms, {m['late_rounds']} late, {m['speculative_rounds']} speculative"
             for m in mask
         )
-        passed = all(m["grammar_rounds"] > 0 and m["late_rounds"] == 0 for m in mask)
+        passed = sum(m["grammar_rounds"] for m in mask) > 0 and all(
+            m["late_rounds"] == 0 for m in mask
+        )
         rows.append(
             [
                 "Mask overlap (nsys, node-traced)",
@@ -202,7 +233,7 @@ def constrained_rows(
 
 def long_context_row(report, baseline) -> list[str]:
     if report is None:
-        return ["Long context", "not run", "", baseline.get("source", "")]
+        return ["Long-context needle (32K, 100K)", "not run", "", baseline.get("source", "")]
     key = "; ".join(
         f"{fmt(r.get('prompt_tokens'), 0)} tokens: TTFT {fmt(r.get('ttft_s'), 1)} s, prefill {fmt(r.get('prefill_tok_s'), 0)} tok/s, answer {'correct' if r['pass'] else 'WRONG: ' + '; '.join(r.get('problems', []))}"
         for r in report["results"]
@@ -233,12 +264,22 @@ def main() -> int:
     args = parser.parse_args()
     baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
     steps = load_steps(args.results)
-    agent_row, agent_detail = agent_rows(load_agent(args.results), baseline.get("agent", {}))
+    agent = load_agent(args.results)
+    constrained_records = load_constrained(args.results)
+    agent_row, agent_detail = agent_rows(agent, baseline.get("agent", {}))
+    flag_missing(
+        agent_row,
+        missing_levels(steps, "agent", {level["C"] for level in (agent or {}).get("levels", [])}),
+    )
     constrained, constrained_detail = constrained_rows(
-        load_constrained(args.results),
+        constrained_records,
         load(args.results, "mask.json"),
         baseline.get("constrained", {}),
         args.min_decode_ratio,
+    )
+    flag_missing(
+        constrained[0],
+        missing_levels(steps, "constrained", {r["C"] for r in constrained_records or []}),
     )
     rows = [
         smoke_row(load(args.results, "smoke.json"), baseline.get("smoke", {})),

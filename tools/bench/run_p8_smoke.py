@@ -176,7 +176,10 @@ def main() -> int:
                 "unreachable": str(error),
                 "problems": [str(error)],
             }
-        problems = evaluate(check, protocol, result, codegen, args.sandbox_dir)
+        try:
+            problems = evaluate(check, protocol, result, codegen, args.sandbox_dir)
+        except Exception as error:  # a harness failure fails this check only
+            problems = [f"harness error: {type(error).__name__}: {error}"]
         return {
             "check": check,
             "protocol": protocol,
