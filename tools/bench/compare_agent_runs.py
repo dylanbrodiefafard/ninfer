@@ -10,19 +10,22 @@ measured, it tabulates from the per-turn records:
   unparsable arguments, schema-invalid arguments), bad finishes, leaked markup, stream defects,
   HTTP and transport errors;
 - turns per task (mean, median);
-- TTFT per turn (median, p95; server-reported where the response carries ninfer timings,
-  client-measured otherwise, with the mix shown);
+- TTFT per turn (median, p95) over server-timed turns (OpenAI turns carrying ninfer timings),
+  and over all turns, where Anthropic turns contribute client-measured times (mix shown);
 - decode tok/s: decode tokens over decode time summed over server-timed turns, and the per-turn
   median over every turn with a rate;
 - wall time per task (median, p95, mean) and per level;
-- token counts: prompt, cached prompt, completion and reasoning tokens summed over turns.
+- token counts: prompt, cached prompt, completion and reasoning tokens summed over turns (cached
+  and reasoning counts come from OpenAI usage only).
 
 A settings table lists the request settings of both runs and the server snapshot each recorded
 (model id, engine target, sampler, scheduler load before each level). Request settings that
 should match for a fair comparison (task file, tasks per level, seeds, token limits, effort,
 temperature, tool format mix, streaming) are flagged when they differ, as are task lists that
-differ at a level. Percentiles are nearest-rank. A level interrupted by an unreachable server is
-compared on its finished tasks and marked partial.
+differ at a level, settings that differ between one run's levels, and tasks cut by time (their
+failure reflects speed, not the work). Percentiles are nearest-rank. A level interrupted before
+its report (an unreachable server, an outer timeout) is compared on its finished tasks and marked
+partial.
 """
 
 from __future__ import annotations
@@ -83,6 +86,16 @@ class Run:
         if not reports:
             raise ValueError(f"{path}: no agent-c*.json reports")
         self.settings: dict = reports[0].get("settings", {})
+        # Request settings that differ between this run's own per-level reports.
+        self.inconsistent = sorted(
+            {
+                key
+                for report in reports[1:]
+                for key in FAIRNESS_SETTINGS
+                if key not in ("levels", "tasks")
+                and report.get("settings", {}).get(key) != self.settings.get(key)
+            }
+        )
         self.server: dict = {}
         self.records: dict[int, list[dict]] = {}
         self.level_wall_s: dict[int, float] = {}
@@ -119,6 +132,11 @@ def level_metrics(records: list[dict], wall_s: float | None) -> dict:
     timed = [turn for turn in answered if turn.get("decode_ms")]
     decode_seconds = sum(turn["decode_ms"] for turn in timed) / 1000.0
     ttfts = [turn["ttft_s"] for turn in answered if turn.get("ttft_s") is not None]
+    server_ttfts = [
+        turn["ttft_s"]
+        for turn in answered
+        if turn.get("ttft_source") == "server" and turn.get("ttft_s") is not None
+    ]
     task_walls = [record["wall_s"] for record in records if record["end"] != "skipped"]
     turns_per_task = [len(record["turns"]) for record in records if record["end"] != "skipped"]
 
@@ -150,6 +168,8 @@ def level_metrics(records: list[dict], wall_s: float | None) -> dict:
         "turns_per_task_median": median(turns_per_task),
         "ttft_p50_s": median(ttfts),
         "ttft_p95_s": nearest_rank(ttfts, 0.95),
+        "server_ttft_p50_s": median(server_ttfts),
+        "server_ttft_p95_s": nearest_rank(server_ttfts, 0.95),
         "ttft_server_turns": sum(turn.get("ttft_source") == "server" for turn in answered),
         "ttft_client_turns": sum(turn.get("ttft_source") == "client" for turn in answered),
         "decode_tok_s_weighted": sum(turn["decode_tokens"] for turn in timed) / decode_seconds
@@ -223,8 +243,18 @@ ROWS = (
         lambda m: f"{fmt(m['turns_per_task_mean'])} / {fmt(m['turns_per_task_median'], 1)}",
         "turns_per_task_mean",
     ),
-    ("TTFT per turn p50 (s)", lambda m: fmt(m["ttft_p50_s"], 3), "ttft_p50_s"),
-    ("TTFT per turn p95 (s)", lambda m: fmt(m["ttft_p95_s"], 3), "ttft_p95_s"),
+    (
+        "TTFT per turn p50 (s), server-timed turns",
+        lambda m: fmt(m["server_ttft_p50_s"], 3),
+        "server_ttft_p50_s",
+    ),
+    (
+        "TTFT per turn p95 (s), server-timed turns",
+        lambda m: fmt(m["server_ttft_p95_s"], 3),
+        "server_ttft_p95_s",
+    ),
+    ("TTFT per turn p50 (s), all turns", lambda m: fmt(m["ttft_p50_s"], 3), "ttft_p50_s"),
+    ("TTFT per turn p95 (s), all turns", lambda m: fmt(m["ttft_p95_s"], 3), "ttft_p95_s"),
     (
         "TTFT source (server / client turns)",
         lambda m: f"{m['ttft_server_turns']} / {m['ttft_client_turns']}",
@@ -245,9 +275,13 @@ ROWS = (
     ("Task wall mean (s)", lambda m: fmt(m["task_wall_mean_s"], 1), "task_wall_mean_s"),
     ("Level wall (s)", lambda m: fmt(m["level_wall_s"], 1), "level_wall_s"),
     ("Prompt tokens (sum)", lambda m: fmt(m["prompt_tokens"]), "prompt_tokens"),
-    ("Cached prompt tokens (sum)", lambda m: fmt(m["cached_prompt_tokens"]), None),
+    ("Cached prompt tokens (sum, OpenAI turns)", lambda m: fmt(m["cached_prompt_tokens"]), None),
     ("Completion tokens (sum)", lambda m: fmt(m["completion_tokens"]), "completion_tokens"),
-    ("Reasoning tokens (sum)", lambda m: fmt(m["reasoning_tokens"]), "reasoning_tokens"),
+    (
+        "Reasoning tokens (sum, OpenAI turns)",
+        lambda m: fmt(m["reasoning_tokens"]),
+        "reasoning_tokens",
+    ),
 )
 
 
@@ -281,6 +315,11 @@ def compare(a: Run, b: Run, title: str) -> tuple[str, list[str]]:
         for key in FAIRNESS_SETTINGS
         if a.settings.get(key) != b.settings.get(key)
     ]
+    warnings += [
+        f"{run.label}: setting `{key}` differs between its levels"
+        for run in (a, b)
+        for key in run.inconsistent
+    ]
     levels = sorted(set(a.records) | set(b.records))
     for level in levels:
         if (
@@ -293,7 +332,17 @@ def compare(a: Run, b: Run, title: str) -> tuple[str, list[str]]:
             if level not in run.records:
                 warnings.append(f"C{level}: {run.label} has no records")
             elif level in run.partial:
-                warnings.append(f"C{level}: {run.label} is partial (server became unreachable)")
+                warnings.append(
+                    f"C{level}: {run.label} is partial (the level was interrupted before its report)"
+                )
+            else:
+                # A task cut by its time budget or the level deadline fails on speed, not on its
+                # work; flag it so the success rates are read with that in mind.
+                cut = sum(record["end"] in ("timeout", "skipped") for record in run.records[level])
+                if cut:
+                    warnings.append(
+                        f"C{level}: {run.label} has {cut} task(s) cut by time (timeout or skipped)"
+                    )
 
     lines = [f"# {title}", ""]
     lines += [f"A = **{a.label}** (`{a.path}`), B = **{b.label}** (`{b.path}`).", ""]
