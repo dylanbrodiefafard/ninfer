@@ -352,6 +352,62 @@ Keep system prefixes stable for persistent reuse. In harnesses such as OpenCode,
 unnecessary daily date from the initial prefix, or place it after stable history: a changed date
 invalidates reuse after that point. NInfer does not remove dates itself.
 
+## Qwen4-35B-A3B
+
+NInfer also serves **Qwen4-35B-A3B** (`qwen4-35b-a3b/nvfp4-fp8`), a text-only mixture-of-experts
+model with 3B active parameters, on one RTX 5090. All 10,240 routed experts are NVFP4 and stay in
+VRAM beside a shared NVFP4 KV pool; sensitive projections are FP8. Its 8-bit n-gram table
+(`ngram_table.int8.bin`) stays on the SSD. The optional DFlash2 companion
+([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)) enables
+adaptive drafting of up to seven tokens. The
+[artifact guide](docs/maintainer/qwen4-35b-a3b-artifact.md#8-conversion-and-validation) converts
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) without calibration data (about
+15 minutes on the RTX 5090), then builds the n-gram table and appends the companion.
+
+```bash
+build/apps/ninfer-serve models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+  --ngram-table /path/to/qwen4-35b-a3b-ngram/ngram_table.int8.bin \
+  --host 127.0.0.1 --port 8080 \
+  --max-context 131072 --max-concurrency 8
+```
+
+`--kv-capacity auto` (the default) gives the KV pool every whole page that fits beside the experts,
+up to `--max-concurrency × --max-context`: about 1.03 million tokens at eight requests and 964,000
+at twelve with 128K contexts. A prompt is processed in 4,096-token steps, between which other
+requests decode. Tools, constraints, reasoning budgets, logprobs and p-less sampling work as for
+the 27B; Vision, context checkpoints, INT8 KV, sparse or Sage attention and MTP execution are
+unsupported.
+
+**Decode across concurrency** (2026-12-06, `lanes-bench`: 4,096-token prompts, 1,024 outputs
+per request, p-less sampling at temperature 1.5, NVFP4 KV; total tokens per second):
+
+| C | Prose, no drafting | Prose, adaptive | Prose, best fixed width | Code, no drafting | Code, adaptive | Code, best fixed width |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 265 | 436 | 536 (K5) | 267 | 643 | 781 (K5) |
+| 2 | 493 | 698 | 741 (K4) | 455 | 1,038 | 1,136 (K5) |
+| 4 | 836 | 1,142 | 1,135 (K3) | 782 | 1,617 | 1,656 (K7) |
+| 6 | 1,050 | 1,332 | 1,362 (K2) | 1,025 | 1,952 | 1,986 (K5) |
+| 8 | 1,258 | 1,495 | 1,524 (K2) | 1,283 | 2,087 | 2,251 (K3) |
+| 10 | 1,452 | 1,665 | 1,728 (K2) | 1,452 | 2,354 | 2,432 (K3) |
+| 12 | 1,622 | 1,808 | 1,855 (K1) | 1,677 | 2,493 | 2,538 (K3) |
+
+Every concurrency from 1 to 12, all fixed widths and the method are in
+[performance.md](docs/performance.md#qwen4-35b-a3b-decode-across-concurrency-2026-12-06).
+Adaptive drafting currently trails the best fixed width by 1-11% from C2; single
+runs at C1 compare different sampled texts and vary by up to ±30% across seeds.
+
+Through `ninfer-serve` with one user and thinking off, decode reaches a median of 848 tokens per
+second on short chat prompts and 447, 423 and 421 at 32K, 128K and 240K prompts, with prefill of
+15,000-18,000 tokens per second at those lengths. The highest published RTX 5090 numbers for this
+model, which use other prompts and settings, are 445 on short prompts (Basalt with MTP; SGLang's
+512 launch figure used simulated acceptance) and 348-388 at 30K-240K (Basalt)
+([comparison](plans/qwen4-35b-a3b.md#912-published-numbers-from-other-engines-collected-2026-12-06)).
+
+Quality of the calibration-free conversion: mean KL against the BF16 model 0.047 with 90% top-1
+agreement on documentation and source text; the needle is retrieved at every position at 32K, 128K
+and 262K with NVFP4 and BF16 KV; structured long-context suites match Qwen3.8-27B and
+Flash-Next ([details](plans/qwen4-35b-a3b.md#916-portable-conversion-qualification-2026-12-06)).
+
 ## Qwen3.8-Flash-Next
 
 NInfer also serves **Qwen3.8-Flash-Next** (`qwen3.8-flash-next/f3-fp8-nvfp4`), a 180B

@@ -1785,7 +1785,9 @@ server pays it once per batch size.
    arm looks slow until its evidence expires (about 710 rounds). Cause not established.
 
 **C1–C12 at 600K** (lanes-bench, docs prompts 0–11, p-less 1.5, seed 7, 512 outputs per row,
-one run, before the K0-lock fix; decode tok/s and accepted tokens per round):
+one run, before the K0-lock fix; decode tok/s and accepted tokens per round). Superseded by the
+2026-12-06 sweep on the current build (every C from 1 to 12, prose and code, 1,024 outputs per
+row) in `docs/performance.md`, "Qwen4-35B-A3B decode across concurrency":
 
 | Arm | C1 | C2 | C4 | C6 | C8 | C12 |
 |---|---:|---:|---:|---:|---:|---:|

@@ -20,6 +20,74 @@ Tested Git revisions:
   `0795169393cab0f2c16246d4bac20dee735dc2a4`;
 - Qwen3.8-27B NVFP4 EvalScope accuracy (INT8 and NVFP4 KV):
   `c0f4ec2cfe234b3e3988f79f0399d077de8178b6`.
+- Qwen4-35B-A3B decode across concurrency: `3a7b2f19e`.
+
+## Qwen4-35B-A3B decode across concurrency (2026-12-06)
+
+One RTX 5090 (driver 595.99.02, 575 W limit), CUDA 13.1, Release build at `3a7b2f19e`, artifact
+`qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer` (the calibration-free conversion with its DFlash2
+companion; `plans/qwen4-35b-a3b.md` Section 9.16) and its n-gram table. Every routed expert is
+resident in VRAM. The Qwen4 parity driver's `lanes-bench` mode drives the Engine program: per
+concurrency C it builds a fresh Program with a 600,000-token shared NVFP4 KV pool, prefills C
+requests of 4,096 tokens (rows `i` of `prompts.i32`, documentation prose, or `prompts_code.i32`,
+C++/CUDA source), then decodes 1,024 outputs per request with p-less sampling at temperature 1.5
+and base seed 7, and reports committed tokens over the decode wall time, including the drain as
+requests finish. One run per cell.
+
+Total decode tokens per second; the best fixed arm in each row is bold:
+
+**Prose**
+
+| C | none | K1 | K2 | K3 | K4 | K5 | K6 | K7 | adaptive | adaptive vs best fixed |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 265 | 376 | 467 | 450 | 455 | **536** | 386 | 483 | 436 | -18.8% |
+| 2 | 493 | 634 | 716 | 711 | **741** | 714 | 699 | 683 | 698 | -5.9% |
+| 3 | 681 | 842 | 896 | **980** | 960 | 903 | 932 | 880 | 919 | -6.2% |
+| 4 | 836 | 969 | 1,075 | **1,135** | 975 | 897 | 867 | 873 | 1,142 | +0.6% |
+| 5 | 938 | 1,102 | **1,219** | 1,190 | 1,111 | 1,003 | 953 | 894 | 1,151 | -5.6% |
+| 6 | 1,050 | 1,260 | **1,362** | 1,200 | 1,200 | 1,133 | 937 | 990 | 1,332 | -2.2% |
+| 7 | 1,165 | 1,394 | **1,474** | 1,371 | 1,237 | 1,121 | 1,054 | 1,041 | 1,410 | -4.3% |
+| 8 | 1,258 | 1,516 | **1,524** | 1,451 | 1,317 | 1,228 | 1,158 | 1,077 | 1,495 | -1.9% |
+| 9 | 1,357 | 1,548 | **1,638** | 1,512 | 1,357 | 1,225 | 1,129 | 1,099 | 1,543 | -5.8% |
+| 10 | 1,452 | 1,643 | **1,728** | 1,602 | 1,382 | 1,258 | 1,143 | 1,097 | 1,665 | -3.7% |
+| 11 | 1,533 | **1,759** | 1,741 | 1,642 | 1,400 | 1,238 | 1,213 | 1,112 | 1,724 | -2.0% |
+| 12 | 1,622 | **1,855** | 1,812 | 1,710 | 1,429 | 1,287 | 1,226 | 1,157 | 1,808 | -2.6% |
+
+**Code**
+
+| C | none | K1 | K2 | K3 | K4 | K5 | K6 | K7 | adaptive | adaptive vs best fixed |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 267 | 395 | 505 | 565 | 614 | **781** | 636 | 649 | 643 | -17.7% |
+| 2 | 455 | 694 | 850 | 969 | 989 | **1,136** | 1,090 | 1,063 | 1,038 | -8.6% |
+| 3 | 604 | 905 | 1,156 | 1,145 | **1,403** | 1,142 | 1,250 | 1,338 | 1,312 | -6.6% |
+| 4 | 782 | 1,115 | 1,356 | 1,412 | 1,552 | 1,541 | 1,476 | **1,656** | 1,617 | -2.4% |
+| 5 | 897 | 1,299 | 1,511 | 1,669 | 1,597 | **1,867** | 1,770 | 1,724 | 1,665 | -10.8% |
+| 6 | 1,025 | 1,445 | 1,717 | 1,814 | 1,690 | **1,986** | 1,796 | 1,782 | 1,952 | -1.7% |
+| 7 | 1,136 | 1,599 | 1,905 | **2,123** | 2,039 | 2,064 | 1,825 | 1,879 | 2,034 | -4.2% |
+| 8 | 1,283 | 1,734 | 2,041 | **2,251** | 1,746 | 1,882 | 1,849 | 1,881 | 2,087 | -7.3% |
+| 9 | 1,362 | 1,807 | 2,231 | **2,355** | 2,248 | 2,205 | 2,290 | 2,025 | 2,194 | -6.8% |
+| 10 | 1,452 | 1,930 | 2,188 | **2,432** | 2,198 | 2,227 | 2,397 | 2,154 | 2,354 | -3.2% |
+| 11 | 1,551 | 2,081 | 2,203 | **2,444** | 2,219 | 2,146 | 2,282 | 2,135 | 2,416 | -1.2% |
+| 12 | 1,677 | 2,171 | 2,389 | **2,538** | 2,455 | 2,213 | 2,286 | 2,126 | 2,493 | -1.8% |
+
+- Drafting beats plain decoding at every C: adaptive is 1.6-2.4x at C1 and 1.11-1.49x at C12.
+  Code drafts much better than prose (accepted length per round about 3.2-5.2 against 1.7-3.3),
+  so its best width stays at K3-K5 where prose falls to K1-K2 from C5.
+- Adaptive trails the best fixed arm in 23 of 24 cells, by 1.2-10.8% from C2. The per-cell best is
+  the maximum over seven single-seed fixed arms and is biased upward (code K4 reads 2,039, 1,746
+  and 2,248 at C7-C9), so the true gap is smaller, but its consistent sign is a real cost of the
+  online picker: its first timing round of each arm at each batch size, exploration of expensive
+  arms, and estimation error. A fix is being designed.
+- C1 compares different texts: seeded p-less output differs between arms, and one prompt's fixed
+  K4 ranged from 329 to 617 tokens per second across five seeds, so C1 gaps are not resolved by one
+  run.
+- Against the earlier S8 sweep (512 outputs, before the verification-band route fixes of plan
+  Section 9.14), plain decode is unchanged, while wide arms at high C are faster: prose K7 at C8
+  838 to 1,077 tokens per second (+29%) and K4 at C12 1,203 to 1,429 (+19%).
+
+Raw results are local under `out/qwen4/speed/allc_{prose,code}_<arm>/`; the commands are in
+`out/qwen4/speed/sweep_all_c.sh`. Comparison with other engines' published numbers, and the
+server-level measurements behind it, is in `plans/qwen4-35b-a3b.md` Section 9.12.
 
 ## Checkpoint restore uploads on the copy stream rejected (2026-11-09)
 
