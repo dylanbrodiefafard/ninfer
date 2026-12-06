@@ -488,6 +488,36 @@ class ReportTest(TemporaryDirectoryTest):
         )
         self.assertIn("| Long-context needle (32K, 100K) | not run |", text)
 
+    def test_constrained_rates_pool_measured_waves_only(self) -> None:
+        def wave(constrained, warmup, decode_tokens, decode_seconds):
+            return {
+                "C": 4,
+                "constrained": constrained,
+                "warmup": warmup,
+                "invalid": [],
+                "tokens": decode_tokens,
+                "seconds": decode_seconds,
+                "decode_tokens": decode_tokens,
+                "decode_seconds": decode_seconds,
+            }
+
+        # The warmup waves' rates (1 and 100 tok/s) must not enter the pooled rates:
+        # constrained (100 + 300) / (2 + 6) = 50 tok/s, plain (200 + 200) / (4 + 4) = 50 tok/s.
+        records = [
+            wave(True, True, 10, 10.0),
+            wave(False, True, 100, 1.0),
+            wave(True, False, 100, 2.0),
+            wave(False, False, 200, 4.0),
+            wave(False, False, 200, 4.0),
+            wave(True, False, 300, 6.0),
+        ]
+        rows, detail = acceptance_report.constrained_rows(records, None, {}, 0.9)
+        self.assertEqual(detail[0][1:4], ["2 / 2", "50.0 / 50.0", "1.000"])
+        self.assertEqual(rows[0][1], acceptance_report.verdict(True))
+        # A level that measured only one kind has no ratio and fails the criterion.
+        rows, _ = acceptance_report.constrained_rows(records[:3], None, {}, 0.9)
+        self.assertEqual(rows[0][1], acceptance_report.verdict(False))
+
 
 class Recording(Responder):
     """The default responder, keeping every request body."""

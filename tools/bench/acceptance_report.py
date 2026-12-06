@@ -210,8 +210,7 @@ def constrained_rows(
                 rate(plain, "decode_tokens", "decode_seconds"),
             )
             ratio = decode[0] / decode[1] if decode[0] and decode[1] else None
-            if ratio is not None:
-                ratios.append(ratio)
+            ratios.append(ratio)
             recorded = baseline.get("aggregate_constrained_plain", {}).get(str(level), "-")
             detail.append(
                 [
@@ -224,12 +223,16 @@ def constrained_rows(
                     str(invalid_by_level.get(level, 0)),
                 ]
             )
-        passed = invalid == 0 and bool(ratios) and min(ratios) >= min_ratio
+        # Every level needs both kinds measured: a level without a ratio fails the criterion.
+        known = [ratio for ratio in ratios if ratio is not None]
+        passed = (
+            invalid == 0 and bool(ratios) and len(known) == len(ratios) and min(known) >= min_ratio
+        )
         rows.append(
             [
                 "Constrained output (news schemas + DSML tool)",
                 verdict(passed),
-                f"{invalid} invalid; constrained/plain decode ratio min {fmt(min(ratios) if ratios else None, 3)} (criterion >= {min_ratio})",
+                f"{invalid} invalid; constrained/plain decode ratio min {fmt(min(known) if known else None, 3)} (criterion >= {min_ratio})",
                 baseline.get("source", ""),
             ]
         )
