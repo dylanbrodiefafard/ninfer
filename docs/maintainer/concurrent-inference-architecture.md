@@ -263,8 +263,12 @@ until `</think>`. Constrained content preserves literal special-token bytes and 
 ignored model-stop bytes retain their ordinary publication policy. Tool definitions and response
 constraints cannot be combined. Tool-call parsing is enabled only for tool grammars. Program owns planner-accounted device masks and pinned host exchange
 storage. Ordinary sampling uses one mask per compact row; speculative verification uses
-one mask per row and actual chain/tree node. CUDA Graph host nodes fork grammar state
-after draft IDs/parents have arrived on the host, then upload masks for target sampling.
+one mask per row and actual chain/tree node. CUDA Graph host nodes walk the draft tree
+depth-first on the committed matcher, accepting each node's token and rolling it back, after
+draft IDs/parents have arrived on the host, then upload masks for target sampling. A preview
+advances the committed matcher, which commit keeps and discard rolls back; a mask fill during a
+pending preview is a logic error. Per-round host work thus depends on the round's tokens, not on
+the committed output length.
 Proposal sampling does not advance the grammar. Only the accepted publication transaction
 advances committed grammar; callback failures are surfaced before publication.
 
