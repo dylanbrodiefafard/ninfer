@@ -4919,6 +4919,11 @@ void KVDiskCache::evict_invalidated_locked(std::unique_lock<std::mutex>& lock) {
 }
 
 void KVDiskCache::note_ram_resident(std::uint64_t ram_id, std::uint64_t disk_ticket) {
+    // A spill hashes and stores the entry's identity under this cache's codec, so an entry of the
+    // other identity mode would only fail at every later index load.
+    if ((config_.ram->host_kv(ram_id).identity_bytes != 0) != identity_required()) {
+        throw std::logic_error("KV disk RAM entry identity does not match the identity codec");
+    }
     std::lock_guard lock(mutex_);
     try {
         if (fail_ram_note_allocation_) {

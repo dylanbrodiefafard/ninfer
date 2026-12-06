@@ -13,6 +13,7 @@
 #include "artifact/reader.h"
 #include "runtime/kv_tiers/kv_ram_cache.h"
 #include "runtime/kv_tiers/kv_disk_cache.h"
+#include "runtime/kv_tiers/ram_store.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 #include <openssl/evp.h>
 #include "runtime/contract/typical_cycle.h"
@@ -768,61 +769,34 @@ public:
             source.disk_entry_id = entry.disk_entry_id;
             source.stream        = device.copy_stream;
             device.order_copy_after_compute();
-            for (;;) {
-                const auto result = ram->capture(source);
-                if (result.status == tier::RamCaptureStatus::Captured) {
-                    if (live_owner != 0) {
-                        const auto [block, count] = ram->live_credit_view(live_owner);
-                        auto* counts =
-                            static_cast<std::byte*>(block) + count - kSamplingCountsBytes;
-                        CUDA_CHECK(cudaMemcpyAsync(
-                            counts, program.state().token_counts(*entry.lane), kSamplingCountsBytes,
-                            cudaMemcpyDeviceToHost, device.copy_stream));
-                    }
-                    program.extents().record_tier_copy(entry.capture_done);
-                    if (id != nullptr) { *id = result.entry_id; }
-                    if (disk && !system && live_owner == 0) {
-                        disk->note_ram_resident(result.entry_id, source.disk_entry_id);
-                        if (!tiers_shutdown) { disk->request_idle_spill(); }
-                    }
-                    return CaptureOutcome::Ram;
+            const tier::RamStoreResult stored =
+                tier::store_in_ram(*ram, disk.get(), source, may_block, keep);
+            switch (stored.outcome) {
+            case tier::RamStoreOutcome::Captured:
+                if (live_owner != 0) {
+                    const auto [block, count] = ram->live_credit_view(live_owner);
+                    auto* counts = static_cast<std::byte*>(block) + count - kSamplingCountsBytes;
+                    CUDA_CHECK(cudaMemcpyAsync(counts, program.state().token_counts(*entry.lane),
+                                               kSamplingCountsBytes, cudaMemcpyDeviceToHost,
+                                               device.copy_stream));
                 }
-                if (result.status == tier::RamCaptureStatus::Oversize) {
-                    if (disk_route) { return persist_on_disk(entry, source, frontier, may_block); }
-                    ram->record_drop();
-                    return CaptureOutcome::Dropped;
+                program.extents().record_tier_copy(entry.capture_done);
+                if (id != nullptr) { *id = stored.entry_id; }
+                if (disk && !system && live_owner == 0) {
+                    disk->note_ram_resident(stored.entry_id, source.disk_entry_id);
+                    if (!tiers_shutdown) { disk->request_idle_spill(); }
                 }
-                if (result.status == tier::RamCaptureStatus::Dropped) {
-                    return CaptureOutcome::Dropped;
-                }
-                if (disk) {
-                    const auto reclaimed = disk->reclaim_ram_entry(may_block, keep);
-                    if (reclaimed == tier::RamReclaim::Evicted ||
-                        reclaimed == tier::RamReclaim::Retry) {
-                        continue;
-                    }
-                    if (reclaimed == tier::RamReclaim::Pending) { return CaptureOutcome::Deferred; }
-                    ram->record_drop();
-                    return CaptureOutcome::Dropped;
-                }
-                if (ram->retired_fence_pending()) {
-                    if (!may_block) { return CaptureOutcome::Deferred; }
-                    if (ram->wait_retired_copies()) { continue; }
-                }
-                const auto victims = ram->unpinned_ids();
-                const auto victim =
-                    std::find_if(victims.begin(), victims.end(), [&](auto candidate) {
-                        return std::find(keep.begin(), keep.end(), candidate) == keep.end();
-                    });
-                if (victim == victims.end()) {
-                    if (system && ram->evict_system_prompt()) { continue; }
-                    ram->record_drop();
-                    return CaptureOutcome::Dropped;
-                }
-                if (!may_block && !ram->copies_ready(*victim)) { return CaptureOutcome::Deferred; }
-                ram->wait_entry_copies(*victim);
-                (void)ram->evict_one_unpinned(*victim);
+                return CaptureOutcome::Ram;
+            case tier::RamStoreOutcome::Oversize:
+                if (disk_route) { return persist_on_disk(entry, source, frontier, may_block); }
+                ram->record_drop();
+                return CaptureOutcome::Dropped;
+            case tier::RamStoreOutcome::Deferred:
+                return CaptureOutcome::Deferred;
+            case tier::RamStoreOutcome::Dropped:
+                return CaptureOutcome::Dropped;
             }
+            throw std::logic_error("Flash-Next RAM store outcome is invalid");
         } catch (const std::bad_alloc&) {
             ram->record_drop();
             return CaptureOutcome::Dropped;

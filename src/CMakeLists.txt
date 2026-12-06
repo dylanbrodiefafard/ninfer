@@ -409,7 +409,8 @@ endif()
 add_library(ninfer_kv_tiers STATIC
   runtime/kv_tiers/kv_disk_cache.cpp
   runtime/kv_tiers/kv_ram_cache.cpp
-  runtime/kv_tiers/prefix_identity.cpp)
+  runtime/kv_tiers/prefix_identity.cpp
+  runtime/kv_tiers/ram_store.cpp)
 ninfer_internal_includes(ninfer_kv_tiers)
 target_include_directories(ninfer_kv_tiers PRIVATE ${ZSTD_INCLUDE_DIRS})
 if(ZSTD_CFLAGS_OTHER)

@@ -312,6 +312,8 @@ public:
     // from it abandons its commit.
     void invalidate_entry(std::uint64_t entry_id);
 
+    // Notes a captured RAM entry for spilling. std::logic_error when the entry carries a target
+    // identity and the cache has no identity codec, or the reverse.
     void note_ram_resident(std::uint64_t ram_id, std::uint64_t disk_ticket);
     void forget_ram_resident(std::uint64_t ram_id) noexcept;
     [[nodiscard]] bool ram_is_durable(std::uint64_t ram_id) const;
