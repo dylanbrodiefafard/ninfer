@@ -18,9 +18,9 @@ namespace ninfer::ops {
 namespace {
 
 // Reads of at least kHyperConnectionMmaMinTokens tokens run in chunks of up to
-// kHyperConnectionMmaChunkTokens on the prefill Tensor Core route; shorter reads, and a remainder
-// below the route threshold, run in chunks of up to kHyperConnectionSimtChunkTokens on the decode
-// kernels (SIMT, or small-T Tensor Core kernels sharing the partial/square-sum workspace layout).
+// kHyperConnectionMmaChunkTokens on the prefill Tensor Core route (a remainder below the route
+// threshold takes the decode kernels); shorter reads run in one launch of the decode kernels (SIMT,
+// or small-T Tensor Core kernels sharing the partial/square-sum workspace layout).
 // Partials and square sums use 16 (rank + 5) bytes per token (5200 for Flash-Next, 4176 for Qwen4);
 // separately finished gate inputs add 4 (rank + 4) bytes per token (1296 / 1040), so a full prefill
 // chunk takes about 12.7 / 10.2 MiB.
@@ -133,8 +133,7 @@ std::size_t hyper_connection_read_workspace_bytes(HyperConnectionGeometry geomet
     }
     const bool mma_route = max_tokens >= detail::kHyperConnectionMmaMinTokens;
     const std::int32_t chunk =
-        std::min(max_tokens, mma_route ? detail::kHyperConnectionMmaChunkTokens
-                                       : detail::kHyperConnectionSimtChunkTokens);
+        mma_route ? std::min(max_tokens, detail::kHyperConnectionMmaChunkTokens) : max_tokens;
     std::size_t bytes =
         align_up(partials_bytes(geometry, chunk)) + align_up(square_sums_bytes(chunk));
     if (max_tokens >= detail::kHyperConnectionFinishMinTokens) {
@@ -186,8 +185,7 @@ void hyper_connection_read(const Tensor& residual, const HyperConnectionWeights&
     auto scope           = workspace.scope();
     const bool mma_route = tokens >= detail::kHyperConnectionMmaMinTokens;
     const std::int32_t chunk =
-        std::min(tokens, mma_route ? detail::kHyperConnectionMmaChunkTokens
-                                   : detail::kHyperConnectionSimtChunkTokens);
+        mma_route ? std::min(tokens, detail::kHyperConnectionMmaChunkTokens) : tokens;
     const DeviceSpan partials_span =
         workspace.alloc_bytes(partials_bytes(geometry, chunk), kWorkspaceAlign);
     const DeviceSpan square_sums_span =

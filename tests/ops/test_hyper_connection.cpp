@@ -419,12 +419,11 @@ int run_invalid_cases() {
 // The full sweep covers both registered geometries over every route boundary: SIMT decode at T=1;
 // the small-T Tensor Core route boundaries at T=2 (SIMT down, Tensor Core up), T=3 (both on Tensor
 // Cores), T=8/9 (one -> two 8-token MMA tiles, partial at T=7, 12 and 13), T=8/9/10 (fused ->
-// separately finished gate input), T=16/17 (second 16-token tile) and T=31/32/33 (back to SIMT
-// with 64 hidden indices per up CTA); the prefill Tensor Core route boundary at T=159/160/161,
-// partial prefill tiles (T=523), and widths of 2048-token chunks with a small-T remainder
-// (Flash-Next T=4100, Qwen4 T=4116 with a separately finished remainder) or a SIMT remainder
-// (Qwen4 T=2100); with and without the write projection. T=1, 20 and 32 also qualify a captured
-// inject/read edge.
+// separately finished gate input), T=16/17 (second 16-token tile), T=31/32/33 (third tile) and
+// partial tiles through T=287; the prefill Tensor Core route boundary at T=287/288/289, partial
+// prefill tiles (T=523), and widths of 2048-token chunks with a small-T remainder (Flash-Next
+// T=4100, Qwen4 T=2100 and T=4116 with separately finished remainders); with and without the write
+// projection. T=1, 20 and 32 also qualify a captured inject/read edge.
 int run_full() {
     const HyperConnectionGeometry flash_next = ops::kFlashNextHyperConnection;
     const HyperConnectionGeometry qwen4      = ops::kQwen4HyperConnection;
@@ -449,9 +448,11 @@ int run_full() {
     failures += run_case(flash_next, 31, true, 227U);
     failures += run_case(flash_next, 32, true, 229U);
     failures += run_case(flash_next, 33, false, 233U);
+    failures += run_case(flash_next, 64, true, 235U);
     failures += run_case(flash_next, 159, true, 239U);
-    failures += run_case(flash_next, 160, true, 241U);
-    failures += run_case(flash_next, 161, false, 251U);
+    failures += run_case(flash_next, 287, true, 243U);
+    failures += run_case(flash_next, 288, true, 241U);
+    failures += run_case(flash_next, 289, false, 251U);
     failures += run_case(flash_next, 523, true, 307U);
     failures += run_case(flash_next, 4100, true, 401U);
 
@@ -471,10 +472,13 @@ int run_full() {
     failures += run_case(qwen4, 31, true, 1227U);
     failures += run_case(qwen4, 32, true, 1229U);
     failures += run_case(qwen4, 33, false, 1233U);
+    failures += run_case(qwen4, 56, true, 1231U);
+    failures += run_case(qwen4, 96, false, 1237U);
     failures += run_case(qwen4, 100, true, 1235U);
-    failures += run_case(qwen4, 159, true, 1239U);
-    failures += run_case(qwen4, 160, true, 1241U);
-    failures += run_case(qwen4, 161, false, 1251U);
+    failures += run_case(qwen4, 160, true, 1239U);
+    failures += run_case(qwen4, 287, false, 1243U);
+    failures += run_case(qwen4, 288, true, 1241U);
+    failures += run_case(qwen4, 289, false, 1251U);
     failures += run_case(qwen4, 523, true, 1307U);
     failures += run_case(qwen4, 2100, true, 1401U);
     failures += run_case(qwen4, 4116, true, 1409U);
@@ -483,10 +487,10 @@ int run_full() {
 }
 
 // compute-sanitizer cases: every kernel instantiation of both geometries once (SIMT down and up at
-// T=1, the one-row-per-warp SIMT down with the small-T fused up at T=2, the one-tile small-T down
-// at T=3, the two-tile small-T down with the separate finish at T=17, the two-row SIMT down with
-// the wide up at T=33, and the prefill route at T=160), with and without write, plus broadcast
-// and inject.
+// T=1, the SIMT down with the small-T fused up at T=2, the one-tile small-T down at T=3, the
+// two-tile small-T down with the separate finish at T=17, a multi-tile small-T launch with a
+// partial last tile at T=57, and the prefill route at T=288), with and without write, plus
+// broadcast and inject.
 int run_sanitizer() {
     int failures = 0;
     for (const HyperConnectionGeometry geometry :
@@ -496,8 +500,8 @@ int run_sanitizer() {
         failures += run_case(geometry, 2, false, 107U);
         failures += run_case(geometry, 3, true, 139U);
         failures += run_case(geometry, 17, true, 221U);
-        failures += run_case(geometry, 33, true, 233U);
-        failures += run_case(geometry, 160, false, 241U);
+        failures += run_case(geometry, 57, true, 233U);
+        failures += run_case(geometry, 288, false, 241U);
     }
     return failures;
 }

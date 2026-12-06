@@ -84,15 +84,12 @@ struct Shape {
     static_assert(kRows % 4 == 0);
 };
 
-// Route selection. A single token tile streams every down row once with one row per warp (164
-// CTAs for Flash-Next, 132 for Qwen4); wider launches keep two rows per warp so each staged
-// activation serves both rows. The up projection keeps 16 hidden indices per CTA (160 / 128 CTAs
-// per tile) through kUpNarrowMaxTokens and otherwise 64, which amortizes the per-CTA gate prologue
-// over four times the weight bytes.
-constexpr int kDownNarrowMaxTokens = kTokenTile;
-constexpr int kUpNarrowMaxTokens   = 4 * kTokenTile;
-constexpr int kUpNarrowHidden      = 16;
-constexpr int kUpWideHidden        = 64;
+// SIMT shapes. The SIMT kernels serve T = 1 and the down/write projection at T = 2 (the small-T
+// Tensor Core route takes every other read below kHyperConnectionMmaMinTokens): one down row per
+// warp, so a single token tile streams every down row once (164 CTAs for Flash-Next, 132 for
+// Qwen4), and 16 hidden indices per up CTA (160 / 128 CTAs).
+constexpr int kDownRowsPerWarp = 1;
+constexpr int kUpHidden        = 16;
 
 __device__ __forceinline__ float bf16_bits_to_float(std::uint16_t bits) {
     return __uint_as_float(static_cast<std::uint32_t>(bits) << 16);
@@ -1148,9 +1145,10 @@ __global__ void __launch_bounds__(kMmaUpThreads)
 // ---------------------------------------------------------------------------------------------
 // Small-T Tensor Core route. The up projection runs here for kSmallUpMinTokens <= T <=
 // kSmallMaxTokens and the down/write projection for kSmallDownMinTokens <= T <= kSmallMaxTokens,
-// where each measured faster than its SIMT kernel in the 16-read chain; T = 1, the down projection
-// at T = 2, and T = 33..159 stay on SIMT. Both kernels read and write the SIMT workspace layout
-// (partials, square_sums), so either pairs with the other route's kernel.
+// where each measured faster than its SIMT kernel in the 16-read chain; T = 1 and the down
+// projection at T = 2 stay on SIMT. Launches cover 16-token tiles across the grid. Both kernels
+// read and write the SIMT workspace layout (partials, square_sums), so either pairs with the other
+// route's kernel.
 //
 // The weight rows sit on MMA-M and the tokens, padded to kTokenMmas 8-token MMA tiles, on MMA-N.
 // Weight operands are exact: E4M3 codes widen exactly to BF16 and the write rows are BF16. Each
@@ -1168,7 +1166,6 @@ constexpr int kSmallUpMinTokens   = 2;
 constexpr int kSmallDownMinTokens = 3;
 constexpr int kSmallTileTokens    = 2 * kTokenTile;
 constexpr int kSmallMaxTokens     = kHyperConnectionSmallMaxTokens;
-static_assert(kSmallMaxTokens == 2 * kSmallTileTokens);
 static_assert(kHyperConnectionFinishMinTokens == kTokenTile + 1);
 constexpr int kSmallChunkK     = 64;
 constexpr int kSmallLaneInputs = kSmallChunkK / 4;
@@ -1928,12 +1925,9 @@ void read_launch(const std::uint16_t* residual, const std::uint16_t* norm_weight
             launch_small_down<G, 2>(residual, norm_weight, down, write_weight, up.codes, partials,
                                     square_sums, tokens, stream);
         }
-    } else if (tokens <= kDownNarrowMaxTokens) {
-        launch_down_write<G, 1>(residual, norm_weight, down, write_weight, up.codes, partials,
-                                square_sums, tokens, token_tiles, stream);
     } else {
-        launch_down_write<G, 2>(residual, norm_weight, down, write_weight, up.codes, partials,
-                                square_sums, tokens, token_tiles, stream);
+        launch_down_write<G, kDownRowsPerWarp>(residual, norm_weight, down, write_weight, up.codes,
+                                               partials, square_sums, tokens, token_tiles, stream);
     }
     if (tokens >= kSmallUpMinTokens && tokens <= kSmallMaxTokens) {
         if (tokens >= kHyperConnectionFinishMinTokens) {
@@ -1944,12 +1938,9 @@ void read_launch(const std::uint16_t* residual, const std::uint16_t* norm_weight
             launch_small_up<G, 1, false>(residual, norm_weight, up, partials, square_sums, x,
                                          write_scale, mma, tokens, stream);
         }
-    } else if (tokens <= kUpNarrowMaxTokens) {
-        launch_up_mix<G, kUpNarrowHidden>(residual, norm_weight, up, partials, square_sums, x,
-                                          write_scale, tokens, token_tiles, stream);
     } else {
-        launch_up_mix<G, kUpWideHidden>(residual, norm_weight, up, partials, square_sums, x,
-                                        write_scale, tokens, token_tiles, stream);
+        launch_up_mix<G, kUpHidden>(residual, norm_weight, up, partials, square_sums, x,
+                                    write_scale, tokens, token_tiles, stream);
     }
 }
 

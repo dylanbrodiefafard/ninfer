@@ -264,6 +264,20 @@ cmake --build build --parallel 4 --target ninfer_hyper_connection_bench
 ./build/bench/ninfer_hyper_connection_bench --geometry qwen4 --tokens 1,8,32,4096
 ```
 
+The small-T Tensor Core read covers T = 2 to 287 and the prefill Tensor Core route starts at 288,
+the measured crossover. Reads of 33 to 159 tokens used to run the SIMT kernels and 160 to 287 the
+prefill route; µs per read, before / after:
+
+| Geometry | T=33 | T=64 | T=96 | T=159 | T=160 | T=256 | T=288 | T=320 |
+|---|---|---|---|---|---|---|---|---|
+| Qwen4 | 31.1 / 18.8 | 37.9 / 27.4 | 54.0 / 36.4 | 71.9 / 53.5 | 84.5 / 48.1 | 88.1 / 71.9 | 90.9 / 87.2 (small) | 90.0 (prefill) / 94.8 (small) |
+| Flash-Next | 42.8 / 26.2 | 55.8 / 34.2 | 80.3 / 46.2 | 117.1 / 68.1 | 104.2 / 67.6 | 109.6 / 99.3 | 136.2 / 109.6 (small) | 138.5 (prefill) / 121.0 (small) |
+
+The T=288 and T=320 cells compare the two routes at the threshold. In Qwen4-35B-A3B Engine rounds
+(lanes-bench, p-less, 4,096-token prompts, two interleaved repeats, on top of the BF16 projection
+extension) it shortens C8 K4 rounds by 6.0% (14.33 to 13.46 ms), C6 K7 by 5.8%, C12 K4 by 4.4%
+and C8 K7 by 3.3%; C8 K3 (32 tokens) and C1 K7 are unchanged.
+
 ## BF16 projection Op benchmark
 
 `ninfer_bf16_projection_bench` measures `bf16_projection` at its admitted Qwen3.8-Flash-Next

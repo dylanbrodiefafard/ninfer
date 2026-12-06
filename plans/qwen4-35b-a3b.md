@@ -935,7 +935,7 @@ streams as before (`cuobjdump -sass` against the base build).
 
 | Op | Qwen4 geometry | Outcome |
 |---|---|---|
-| `hyper_connection` (broadcast, read, inject) | hidden 2048, rank 256, flat 8192 | done; every route (SIMT decode, small-T Tensor Core 2–32, finish, prefill MMA from 160) re-derived for 2048/256 at the Flash-Next route thresholds, which are not re-measured; SASS identical. `inject_joined` (the helper join) stays Flash-Next-only. |
+| `hyper_connection` (broadcast, read, inject) | hidden 2048, rank 256, flat 8192 | done; every route (SIMT decode, small-T Tensor Core 2–287, finish, prefill MMA from 288) re-derived for 2048/256; the 287/288 crossover is measured for both geometries (§9.14). `inject_joined` (the helper join) stays Flash-Next-only. |
 | `stream_mean` | hidden 2048 | done; block of hidden/8 threads; SASS identical. |
 | `ple` (decode rows, inject, snapshot) | 16 x 128, 130-byte int8 rows, 8192 channels | done; geometry chosen by record width or residual width; SASS identical. |
 | `moe_route` | 256 experts, top-8, shared gate row 256 of 288 | done. |
@@ -2059,6 +2059,28 @@ Per-request widths pay where rows differ, which is the serving case: about +10-1
 batches and +2-5% on uniform content, provided packed verification costs what its token total
 costs. Uniform round times are not linear in tokens (C8: 15.2 ms at K5, 19.3 at K6), so the
 packed route's real cost per total is the first thing the design must establish.
+
+### 9.14 Verification-band route crossovers (2026-12-06)
+
+The per-request width design (`out/qwen4/designs/per_request_width_design.md`) traced the steps in
+C8 round time (§9.13) to Op routes tuned for decode (T <= 12) and prefill (T >= 512), while
+verification at C >= 5 runs 33-96 tokens. Two were fixed; both are measured in Engine rounds
+(lanes-bench, fixed arms, p-less, 4,096-token prompts, two interleaved repeats, `replay_ms`):
+
+- `bf16_projection` (89 calls per round: GDN gates, MoE control, PLE value, QSA indexer
+  projections): above 48 tokens it fell to a GEMM that launches 3-40 CTAs and costs 29-47 us per
+  call whatever T is. The small-T route now runs to its measured crossover (512 tokens below 512
+  rows, 384 at 512-544, 192 at the value shapes). Rounds: C8 K6 20.25 -> 18.0 ms (-11%), C8 K7
+  21.4 -> 19.1 ms (-11%), C12 K4 -9.5%, C12 K7 -7.5%; C8 K3 and C1 K7 unchanged.
+- `hyper_connection` read: reads of 33-159 tokens ran the SIMT kernels and 160-287 the prefill
+  route; the small-T Tensor Core read (its kernels already tile tokens across the grid) now covers
+  2-287 and the prefill route starts at 288, both measured crossovers for Qwen4 and Flash-Next;
+  the wide SIMT shapes no longer run and were removed. Rounds, on top of the above: C8 K4 -6.0%,
+  C6 K7 -5.8%, C12 K4 -4.4%, C8 K7 -3.3%; C8 K3 and C1 K7 unchanged.
+
+The FP8 projections' small-T/GEMM crossover (about +1 ms per round between T = 40 and 56) is the
+remaining step. The §9.13 headroom table predates both fixes and must be regenerated before the
+per-request width experiment is judged.
 
 ## 10. Risks
 
