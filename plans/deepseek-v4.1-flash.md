@@ -4894,6 +4894,59 @@ committed. Locked GPU time was 26 s, including one failed profiler start, plus w
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
+**S19, C20 and a 4M shared KV pool (2026-12-05, CPU only, branch `deepseek-s19`).** Raises
+DeepSeek's served ceilings from C16 and 3,000,000 tokens to C20 and 4,000,000 tokens (62,500
+pages of 64 tokens), so C16 against C20 can be measured on the two-R9700 topology. Per-request
+context stays 1,048,576. At 890 B/token the pool is 3.56 GB at 4M against 2.67 GB at 3M; the
+difference comes out of primary expert slots only when an explicit pool or auto sizing asks for
+it. Qwen (12) and Flash-Next (12) limits are unchanged.
+
+Ceiling locations: `kMaximumConcurrency` 20 (Engine transport; executor rows, admission and
+idle-lane arrays follow it); DeepSeek `kMaxLanes` 20 and `kMaxKvCapacity` 4,000,000
+(`kMaxKvPages` 62,500; auto still reserves `max_concurrency × ceil(max_context / 64)` pages);
+`KvPressureVictims::mask` widened to 32 bits (only RAM-on targets, all at most C12, enumerate
+victim subsets); mailbox `kExpertMailboxMaxTokens` 160 (20 × 8). Wire v6 is unchanged: its
+eight-bit width and compact-count fields already hold 160, so the publication word, its
+single-store atomicity design and the payload layout are untouched (only the bound and the
+capacity it admits change). `kIqPartitionMaxTokens` follows the mailbox. DSpark:
+`kDsparkMaxBatch` 20, per-batch table rows C13–C20 empty (adaptive runs K0 there; fixed K1–5
+unaffected), staging and fixed-arm graphs sized by `kMaxLanes`; decode, verify and helper graphs
+are captured per width up to the configured lanes as before. CLI/serve usage, README, AGENTS.md,
+`docs/cli.md`, `docs/serving.md`, the concurrency and paged-KV references and the helper wire
+note.
+
+Width audit (every Op the forward, DSpark and the R9700 IQ path reach at T 17–20):
+
+| Op | Route at T 17–20 before | Decision | Expected cost |
+|---|---|---|---|
+| S8 dense (`q_a\|kv`, `q_b`, `output_a` linear, `output_b`, shared gate/up and down, Engram KV, head) | staged route (tiles of 8 × 3), one CTA per 64–128 rows | third decode-band tile: band T ≤ 24, same K split and weight pass | tile entry ≈ the S15a tile-2 step (+1.3–3.4 µs per projection, ≈ 0.5 ms per round at T 17), then ≈ 0.4 µs per column per layer (≈ 16 µs per round per column); the staged route has 8–80 CTAs for the small problems at these widths |
+| `output_a` I8G32 | linear (above) + quantizer above T 8 | unchanged; inherits the third tile | as above plus the existing quantizer launch |
+| `sample` | single-CTA-per-row fallback above B 16 | multi-block route to B 20 (`kSamplerMultiblockMaxColumns`; speculative W stays ≤ 16) | ≈ linear in B; p-less workers per column 1024 / B |
+| `dspark_draft_sample` | rejected above B 16 (static 48 KiB tile) | third score tile for B 17–20, 60 KiB dynamic shared memory (opt-in), B ≤ 12 and ≤ 16 tiles unchanged | one CTA per SM instead of two; the hop stays bound by the 66 MB Markov head read, expected 0–5% per hop over B 16 (fixed arms only) |
+| R9700 `iq_clamped_experts_helper` | item cap 8 at T ≤ 96, cap 64 (Wb kernels) above | cap 8 through the widest round (`kIqHelperRoundMaxTokens` = mailbox width); T 17–20 already cap 8 | T 17–20 unchanged; T 97–160 (fixed K5 at C17–C20, W8 P5) avoid the Wb register/LDS footprint; a few hot experts take extra items |
+| `iq_expert_partition`, mailbox | 128-column bound | 160 | one 256-thread CTA; unchanged per column |
+| `bf16_projection` small-T, mHC (cluster route above 12), sparse MQA, index, KV compress, SWA append, norms, router, Engram, embedding | column-generic routes already used at T 13–16 and verify widths | unchanged | n/a |
+
+Checks (RTX 5090 not used): `-Werror` HIP-enabled build of every target (`/build/deepseek-s19`,
+`-j 8`, niced); CPU tests (product startup C20/4M boundaries, KV pressure, mailbox word codec,
+the 18 `cpu`-labelled tests) pass with devices hidden; the executor full-batch test is now
+C20-wide but needs a CUDA device and runs in GPU step 1. Op oracle cases added for T/B 17 and 20
+(S8 linear, pair and grouped at 17, 18, 20, 24, 25; sampler B 20; DSpark B 13, 17, 20; partition
+T 17, 20, 120, 160; helper Op T 17, 20, 96, 120, 160; mailbox IQ payloads T 17, 20, 120, 128,
+160). P5 accepts `--lanes 12|16|20` and `--speed-batches` (ordered, repeated cells), checks
+B 20 against solo and graph/eager, and verifies the dense programmatic edges at T 20.
+
+GPU qualification (scripts and runbook in `out/tmp-s19/` of the worktree, `steps.sh` lists them):
+one R9700 now, about 1 h 45 min locked — CUDA oracles, memcheck, racecheck (never the mailbox),
+helper Op and mailbox payload/atomicity, cold Op ABBA of the dense decode projections at T 8/16
+(controls) and 17/18/20/24, P5 B20 parity on code and prose, C20 allocation smokes at 3M and 4M.
+On the pair (merge build with `deepseek-pair`), about 1 h 20 min: P5 teacher-forced ABBA B16/B20
+(16,20,20,16 ×2 in two Programs) and served C16, C20, C20, C16 on code and prose, panels extended
+with four distinct P5 streams and four served prompts per kind. Gates: oracles and sanitizers
+pass; the third tile wins beyond drift at T 17–20 for every dense Op (a loss at 21–24 narrows the
+band to 16 or 20 columns); B20 within the route floor and graph/eager identical; C20 aggregate
+above C16 beyond drift on both panels before C20 becomes the serving default.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
