@@ -102,16 +102,25 @@ class Endpoint:
         except ValueError:
             return response.status, {"raw": data[:2000].decode("utf-8", errors="replace")}
 
-    def chat(self, body: dict) -> ChatResult:
-        """OpenAI Chat Completions (streams when body['stream'] is true)."""
-        return self._request("/v1/chat/completions", body, _OpenAIStream, _openai_message)
+    def chat(self, body: dict, timeout_s: float | None = None) -> ChatResult:
+        """OpenAI Chat Completions (streams when body['stream'] is true).
 
-    def messages(self, body: dict) -> ChatResult:
-        """Anthropic Messages (streams when body['stream'] is true)."""
-        return self._request("/v1/messages", body, _AnthropicStream, _anthropic_message)
+        timeout_s, when given, replaces the endpoint's socket timeout for this request.
+        """
+        return self._request(
+            "/v1/chat/completions", body, _OpenAIStream, _openai_message, timeout_s
+        )
 
-    def _request(self, path, body, stream_parser, message_parser) -> ChatResult:
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
+    def messages(self, body: dict, timeout_s: float | None = None) -> ChatResult:
+        """Anthropic Messages (streams when body['stream'] is true); timeout_s as for chat."""
+        return self._request("/v1/messages", body, _AnthropicStream, _anthropic_message, timeout_s)
+
+    def _request(
+        self, path, body, stream_parser, message_parser, timeout_s: float | None = None
+    ) -> ChatResult:
+        connection = http.client.HTTPConnection(
+            self.host, self.port, timeout=timeout_s or self.timeout_s
+        )
         started = time.perf_counter()
         try:
             connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})

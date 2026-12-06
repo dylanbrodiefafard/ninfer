@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import os
 import statistics
 import sys
 import threading
@@ -194,30 +195,43 @@ def run_task(
 ) -> dict:
     """Run one task until it ends, its time budget or the level deadline (perf_counter time).
 
-    A harness failure inside the task (an unexpected exception from tool execution or scoring)
-    ends only that task, recorded as `harness_error`; an unreachable server propagates.
+    The budget bounds each request's socket timeout too, and no tool runs past it, so after the
+    deadline a task needs at most its score run (TEST_TIMEOUT_S) and sandbox cleanup. A harness
+    failure inside the task (an unexpected exception from sandbox setup, tool execution,
+    scoring or cleanup) ends only that task, recorded as `harness_error`; an unreachable server
+    propagates.
     """
     protocol = (
         "anthropic"
         if args.anthropic_every and index % args.anthropic_every == args.anthropic_every - 1
         else "openai"
     )
-    sandbox = Sandbox(project, task, args.sandbox_dir)
     conversation = Conversation(protocol, task["prompt"], args, args.seed + 1000 * index)
     record: dict = {"task": task["id"], "index": index, "protocol": protocol, "turns": []}
     started = time.perf_counter()
     stop_at = min(started + args.task_timeout, deadline)
     end = "turn_cap"
+    sandbox = None
     try:
+        sandbox = Sandbox(project, task, args.sandbox_dir)
         for turn in range(args.max_turns):
-            if time.perf_counter() > stop_at:
+            remaining = stop_at - time.perf_counter()
+            if remaining <= 0:
                 end = "timeout"
                 break
             body = conversation.body(turn)
+            send = endpoint.chat if protocol == "openai" else endpoint.messages
             try:
-                result = (endpoint.chat if protocol == "openai" else endpoint.messages)(body)
+                result = send(body, min(args.request_timeout, remaining))
             except ConnectionError as error:
                 raise ServerUnreachable(str(error)) from error
+            except TimeoutError as error:
+                if time.perf_counter() >= stop_at:
+                    end = "timeout"  # the task's budget ran out inside this request
+                    break
+                record["turns"].append({"turn": turn, "transport_error": str(error)})
+                end = "transport_error"
+                break
             except OSError as error:
                 record["turns"].append({"turn": turn, "transport_error": str(error)})
                 end = "transport_error"
@@ -229,6 +243,9 @@ def run_task(
                 break
             if not result.tool_calls:
                 end = "answered" if result.finish_reason == STOP_FINISH[protocol] else "bad_finish"
+                break
+            if time.perf_counter() >= stop_at:
+                end = "timeout"
                 break
             tool_results = []
             for call, verdict in zip(result.tool_calls, entry["calls"], strict=True):
@@ -249,9 +266,12 @@ def run_task(
         end = "harness_error"
         record["success"] = False
         record["harness_error"] = f"{type(error).__name__}: {error}"
-    finally:
-        if not args.keep_sandboxes:
+    if sandbox is not None and not args.keep_sandboxes:
+        try:
             sandbox.remove()
+        except OSError as error:
+            end = "harness_error"
+            record["harness_error"] = f"sandbox removal: {error}"
     record["end"] = end
     record["wall_s"] = round(time.perf_counter() - started, 3)
     return record
@@ -499,11 +519,15 @@ def main() -> int:
     code = 0
     deadline = time.perf_counter() + (args.deadline if args.deadline is not None else float("inf"))
 
+    def write(document: dict) -> None:
+        # Atomic, so a client killed mid-write leaves the previous complete report.
+        staging = args.output.with_name(args.output.name + ".tmp")
+        staging.write_text(json.dumps(document, indent=1))
+        os.replace(staging, args.output)
+
     def save_partial(level: int, records: list[dict]) -> None:
-        partial = dict(
-            report, partial={"C": level, "records": sorted(records, key=lambda r: r["index"])}
-        )
-        args.output.write_text(json.dumps(partial, indent=1))
+        report["partial"] = {"C": level, "records": sorted(records, key=lambda r: r["index"])}
+        write(report)
 
     try:
         for level, count in zip(args.levels, counts, strict=True):
@@ -517,15 +541,16 @@ def main() -> int:
                 deadline,
                 lambda records, level=level: save_partial(level, records),
             )
+            report.pop("partial", None)
             report["levels"].append(summary)
             report["records"][str(level)] = records
             print(json.dumps(summary), flush=True)
             if not summary["pass"]:
                 code = 1
     except ServerUnreachable as error:
-        report["unreachable"] = str(error)
+        report["unreachable"] = str(error)  # the interrupted level stays under "partial"
         code = 2
-    args.output.write_text(json.dumps(report, indent=1))
+    write(report)
     return code
 
 

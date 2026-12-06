@@ -24,9 +24,16 @@ import json
 from pathlib import Path
 
 
+def read_json(path: Path):
+    """A report's JSON, or None when it is missing or truncated (a client killed mid-write)."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def load(directory: Path, name: str):
-    path = directory / name
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    return read_json(directory / name)
 
 
 def load_levels(directory: Path, prefix: str) -> list[Path]:
@@ -41,7 +48,7 @@ def load_agent(directory: Path) -> dict | None:
         return None
     merged: dict = {"levels": []}
     for path in paths:
-        report = json.loads(path.read_text(encoding="utf-8"))
+        report = read_json(path) or {"levels": []}
         merged["levels"] += report["levels"]
         if "unreachable" in report:
             merged["unreachable"] = report["unreachable"]
@@ -52,7 +59,7 @@ def load_constrained(directory: Path) -> list[dict] | None:
     paths = load_levels(directory, "constrained")
     if not paths:
         return None
-    return [record for path in paths for record in json.loads(path.read_text(encoding="utf-8"))]
+    return [record for path in paths for record in read_json(path) or []]
 
 
 def load_steps(directory: Path) -> list[dict]:
