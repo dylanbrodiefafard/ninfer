@@ -345,10 +345,11 @@ public:
     // from device memory. The entry has the format, integrity checks, planning and Create,
     // Extend, Refresh or Branch sharing of a spilled RAM entry (`source.disk_entry_id` names the
     // entry it continues), so restore is unchanged and never needs RAM. The disk worker writes
-    // it at emergency priority: it copies the QSA pages a batch at a time through a pinned
+    // it at emergency priority: it copies the pool pages a batch at a time through a pinned
     // bounce buffer of kSpillPageBatchPages pages and encodes the pinned continuation images in
     // place. `source` is an ordinary (non-system, non-live) continuation capture source without
-    // family GDN, hidden, backend or DFlash-cyclic state; `source.stream` follows every producer
+    // family GDN, hidden, backend or DFlash-cyclic state, whose `identity` is set exactly when the
+    // cache has an identity codec; `source.stream` follows every producer
     // of the pages, and the images' own fences are joined here. The caller keeps the page
     // mapping and contents, the images, the allocation and the pool unchanged and alive until
     // the ticket leaves Pending or end_device_spill(ticket) returns, and ends every ticket it

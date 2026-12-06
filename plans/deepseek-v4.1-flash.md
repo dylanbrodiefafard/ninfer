@@ -5190,6 +5190,56 @@ Anthropic, p-less 1.5 C4 and greedy sequential (~50–65 min). Greedy turns afte
 reported, not required identical to the cold leg: the retained turn's earlier output was appended
 by decode rounds, the cold one re-prefills it. RAM and SSD variants wait for phases 2–3.
 
+**S21b, shared host KV tiers generalized (2026-12-05, units (a)–(d) landed CPU-checked; (e)–(g)
+not landed).** Branch `deepseek-s21b` off `7211a41d5`; no GPU run (production held both GPUs).
+
+*Landed, each a behaviour-preserving commit.*
+- (b) `3dec4bab0`: tier lookups take a `PrefixQuery` (token span, target prefix hash chain,
+  backend policy, optional exact identity comparison). Entries store the target identity as an
+  opaque packed image (`PrefixIdentityImage`); the disk tier validates, hashes and compares stored
+  images through the target's `PrefixIdentityCodec`, or as token ids alone without one (no
+  identity object on disk). The Qwen3.6 family supplies an in-place packed comparison and its
+  codec; the reuse readiness rule and checkpoint kinds moved with the tiers.
+- (a) `b098302a0`: the RAM and SSD tiers (entry container, index, LRU, pinned arena, spill worker,
+  file format) moved to `src/runtime/kv_tiers` (`ninfer::runtime::kv_tiers`, library
+  `ninfer_kv_tiers` over core containers and zstd); `RewriteCheckpointKind` is the tiers' enum,
+  aliased by the Qwen frontend. AGENTS.md lists the new owner.
+- (c) `edf5db443`: Flash-Next's images are the neutral `continuation` / `rewrite_continuation`
+  (enumerator values and layouts unchanged).
+- (d) `9d130bf84`: the disk fingerprint keys on `continuation_bytes` plus an opaque target-state
+  descriptor (`TargetStateDescriptor`); Flash-Next writes its n-gram identity and select budget as
+  that descriptor, a target without one keeps eight zero bytes, so every existing FINGERPRINT file
+  encodes and decodes to identical bytes (a mismatch would stop production at startup).
+- The 27B's GDN, hidden and DFlash sections are still transported by the neutral tiers as core
+  containers (`LinearAttentionStatePool`, `Tensor`, `CyclicKVCache`); splitting them into family
+  codecs is a section-model change of the entry layouts that needs the GPU tier tests to qualify.
+
+*Checks.* -Werror HIP build of everything after each unit; CPU tests (cpu label, runtime
+mechanisms, frontends, admission/idle-lane/capacity/kv-pressure, OpenAI/Anthropic/Responses schema,
+serve/CLI options) pass; clang-tidy 22.1.8 on changed lines 0 diagnostics (two TUs that include
+the generated xgrammar header cannot be analyzed in the tidy container). Opus correctness review of
+(a)–(d): no behaviour change for Flash-Next or 27B; its minor findings were fixed (restored identity
+unpacked before lane state changes, include order, device-spill contract wording, ownership table).
+GPU regression gate (mandatory before merge, ~35–47 min): `out/tmp-s21b/runbook.txt`.
+
+*Remaining (e)–(g), designed.* A DeepSeek continuation image (one owner, 256-byte header: layout
+version, position, Engram history, request-local p-less calibration; then the Program lane image,
+slot plus DSpark rings, about 5.8 MB) for the live state and the turn checkpoint (as the rewrite
+continuation, `TurnClosure`); per-lane pinned images and fences only with the RAM tier; ledger =
+retained tokens plus the unappended last token (0 when none), token-only identity
+(`token_prefix_hash_chain`), backend policy None, `tail_hidden_valid` false so a prompt must extend
+the frontier. Capture at eviction and shutdown only (idle timeout stays rejected), oversize
+dropped, preserve-in-RAM of fork sources still off. The RAM capture's room-making loop becomes the
+shared `kv_tiers::store_in_ram`, used by Flash-Next too. Disk descriptor: layout version, lane
+image bytes, DSpark, SHA-256 of the Engram tier's 4 KiB header page (the 129.5 GB table cannot be
+hashed at startup); S20 must add its prefill mode when it lands. Options: RAM tier opt-in, at most
+16 GiB (recommend 8 GiB), SSD requires it. Before DeepSeek uses the tiers, the RAM tier must check
+the identity mode (a non-empty identity without a codec is dropped at every disk index load).
+Engine tests: RAM evict/restore and SSD restore bitwise, checkpoint images through both tiers,
+cancellation during eviction, the RAM-on, chunked-off executor combination; tool-call gate
+variants (c) RAM and (d) SSD. An unbuilt start (Program lane image save/load, the image codec,
+`store_in_ram`) is saved as `out/tmp-s21b/unit-e-wip.patch` and `out/tmp-s21b/unit-e-wip-files/`.
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 ## 9. Risks, open questions and user decisions

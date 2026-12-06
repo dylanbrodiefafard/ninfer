@@ -3271,6 +3271,9 @@ void ProgramImplCore::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_
         target.stream = device.copy_stream;
 
         runtime::kv_tiers::RamRestoredHost host = ram.unpack_device(entry_id, target);
+        // Unpacked before any sequence state changes, so a malformed image changes nothing.
+        qwen3_6::detail::ResidentPrefixIdentity identity;
+        identity.unpack(host.identity.data(), host.identity.size());
         reset_gdn_history(sequence.lane);
         sequence.execution_frontier      = host.execution_frontier;
         sequence.ledger_frontier         = host.ledger_frontier;
@@ -3290,8 +3293,8 @@ void ProgramImplCore::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_
             sequence.tail_hidden_valid = false;
         }
         sequence.prefix_hashes.clear();
-        sequence.ledger = std::move(host.ledger);
-        sequence.prefix_identity.unpack(host.identity.data(), host.identity.size());
+        sequence.ledger          = std::move(host.ledger);
+        sequence.prefix_identity = std::move(identity);
         sequence.disk_entry_id   = host.disk_entry_id;
         sequence.mtp_draft_count = 0;
         sequence.retained        = true;
@@ -3461,6 +3464,9 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
             disk.load_host(entry_id, request_plan.disk_committed_generation);
         if (!loaded) { throw std::runtime_error("KV disk restore lost its claimed entry"); }
         runtime::kv_tiers::DiskRestoredHost host = std::move(*loaded);
+        // Unpacked before any sequence state changes, so a malformed image changes nothing.
+        qwen3_6::detail::ResidentPrefixIdentity identity;
+        identity.unpack(host.identity.data(), host.identity.size());
         // The restore workers decode the entry's checkpoint heads straight into pool heads.
         // Occupy keeps only heads at or before the base, so later ones are never decoded; the
         // planned head goes first so pool exhaustion cannot drop it.
@@ -3525,8 +3531,8 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
             sequence.tail_hidden_valid = false;
         }
         sequence.prefix_hashes.clear();
-        sequence.ledger = std::move(host.ledger);
-        sequence.prefix_identity.unpack(host.identity.data(), host.identity.size());
+        sequence.ledger          = std::move(host.ledger);
+        sequence.prefix_identity = std::move(identity);
         sequence.disk_entry_id   = entry_id;
         sequence.mtp_draft_count = 0;
         sequence.retained        = true;

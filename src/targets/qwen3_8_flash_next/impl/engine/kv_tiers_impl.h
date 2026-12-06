@@ -63,8 +63,10 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id
         target.stream                = impl_->device.copy_stream;
         impl_->device.order_copy_after_compute();
         auto host = impl_->ram->unpack_device(entry_id, target);
+        family::ResidentPrefixIdentity identity;
+        identity.unpack(host.identity.data(), host.identity.size());
         entry.tokens.assign(host.ledger.begin(), host.ledger.begin() + frontier);
-        entry.identity.unpack(host.identity.data(), host.identity.size());
+        entry.identity      = std::move(identity);
         entry.disk_entry_id = host.disk_entry_id;
         entry.rewrite.reset();
         if (host.rewrite_valid && host.rewrite_frontier <= frontier) {
@@ -118,6 +120,8 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
     try {
         auto host = impl_->disk->load_host(entry_id, plan.summary().disk_committed_generation);
         if (!host) { throw runtime::CacheRestoreFailure("Flash-Next disk source is unavailable"); }
+        family::ResidentPrefixIdentity identity;
+        identity.unpack(host->identity.data(), host->identity.size());
         entry.lane = impl_->program.open_lane(plan.base_.reserve_tokens_, LaneSampling{});
         if (!entry.lane) { throw std::logic_error("Flash-Next disk restore lost its reservation"); }
         auto& state = impl_->program.state();
@@ -133,7 +137,7 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
         target.committed_generation  = plan.summary().disk_committed_generation;
         target.stream                = impl_->device.copy_stream;
         entry.tokens.assign(host->ledger.begin(), host->ledger.begin() + frontier);
-        entry.identity.unpack(host->identity.data(), host->identity.size());
+        entry.identity      = std::move(identity);
         entry.disk_entry_id = entry_id;
         entry.rewrite.reset();
         if (host->rewrite_valid && host->rewrite_frontier <= frontier) {
