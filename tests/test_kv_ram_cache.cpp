@@ -6210,6 +6210,11 @@ int test_live_credit_invalidates_unclaimed_match(ninfer::DeviceContext& ctx,
                     return fail("live credit reservation retired a claimed source");
                 }
                 cache.release(match->entry_id);
+            } else if (!fits) {
+                // A credit larger than the whole arena can never fit, so it evicts nothing.
+                if (cache.index_version() != version || !cache.plan_match(prompt, hashes)) {
+                    return fail("a live credit that could never fit invalidated a retained match");
+                }
             } else if (cache.index_version() == version || cache.plan_match(prompt, hashes)) {
                 return fail("live credit reservation did not invalidate the evicted match");
             }
