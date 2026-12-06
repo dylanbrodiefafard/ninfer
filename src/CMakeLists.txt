@@ -405,6 +405,13 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_link_libraries(ninfer_expert_offload PRIVATE ninfer_expert_offload_hip ninfer_target_startup)
 endif()
 
+# The speculation log (runtime/speculation/speculation_log.h): the JSONL writer thread that
+# speculative targets submit their round, timing and request records to.
+find_package(Threads REQUIRED)
+add_library(ninfer_speculation_log STATIC runtime/speculation/speculation_log.cpp)
+ninfer_internal_includes(ninfer_speculation_log)
+target_link_libraries(ninfer_speculation_log PUBLIC Threads::Threads)
+
 add_subdirectory(targets/qwen3_6)
 add_subdirectory(targets/qwen3_6_27b)
 add_subdirectory(targets/qwen3_8_flash_next)

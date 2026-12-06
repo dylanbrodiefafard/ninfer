@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::runtime::expert_offload {
@@ -44,13 +45,32 @@ struct ExpertMovementTelemetry {
     std::vector<std::uint8_t> locations;
 };
 
-// Owning lifetime decode/verify routed-set totals, layer-major [48,512]. Codec order is
-// NVFP4, F3G32. Prefill is excluded; rejected verification proposals are included. `movement` is
-// present with adaptive residency only.
+// The checkpoint identity a snapshot names and its routed-expert geometry: Flash-Next's 48 layers
+// of 512 experts, DeepSeek's 40 of 192. The names are static strings.
+struct ExpertRouteProfileShape {
+    std::string_view model_id;
+    std::string_view weights_id;
+    std::size_t layers  = 0;
+    std::size_t experts = 0;
+};
+
+// One record codec's decode/verify lookups and the misses among them: lookups of records that were
+// not resident on either GPU (Flash-Next: the primary's demand misses; DeepSeek: lookups of
+// records in the pinned host tail). `name` is a static string.
+struct ExpertCodecLookups {
+    std::string_view name;
+    std::uint64_t lookups = 0;
+    std::uint64_t misses  = 0;
+};
+
+// Owning lifetime decode/verify routed-set totals, layer-major [shape.layers, shape.experts], and
+// the per-codec totals in the target's codec order (Flash-Next: nvfp4, f3g32; DeepSeek: iq).
+// Prefill is excluded; rejected verification proposals are included. `movement` is present with
+// Flash-Next's adaptive residency only.
 struct ExpertRouteProfile {
+    ExpertRouteProfileShape shape;
     std::vector<std::uint64_t> decode_lookups;
-    std::array<std::uint64_t, 2> lookups{};
-    std::array<std::uint64_t, 2> misses{};
+    std::vector<ExpertCodecLookups> codecs;
     std::uint64_t miss_bytes = 0;
     std::uint64_t rounds     = 0;
     std::optional<ExpertMovementTelemetry> movement;
@@ -64,8 +84,9 @@ struct ExpertRouteProfile {
 // in `directory`. The zero-padded sequence, not the timestamp (wall clock, which can step
 // backwards), orders the files. The file is fsynced, then renamed into place; rename replaces an
 // existing file, so history is kept only because a single Program owns the unique per-start
-// directory and passes a strictly increasing `sequence`. Invalid shape or I/O failure throws,
-// removes the temporary file and publishes nothing; earlier snapshots stay intact.
+// directory and passes a strictly increasing `sequence`. Counts that do not fill the profile's
+// shape (and movement locations that do not), or an I/O failure, throw, remove the temporary file
+// and publish nothing; earlier snapshots stay intact.
 void write_expert_route_profile(const std::filesystem::path& directory, std::uint64_t sequence,
                                 const ExpertRouteProfile& profile, double uptime_s);
 

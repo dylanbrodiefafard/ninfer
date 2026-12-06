@@ -10,7 +10,6 @@ add_library(ninfer_qwen3_8_flash_next STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/kv_extents.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/ple_feeder.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/program.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/speculation_log.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/state.cpp)
 target_include_directories(ninfer_qwen3_8_flash_next PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/impl)
 # LoadedModel retains the frontend resources in the shared Qwen3.6 frontend's resource type.
@@ -18,7 +17,8 @@ target_include_directories(ninfer_qwen3_8_flash_next PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 find_package(Threads REQUIRED)
 target_link_libraries(ninfer_qwen3_8_flash_next
-  PUBLIC ninfer_artifact ninfer_core ninfer_ops ninfer_expert_offload Threads::Threads)
+  PUBLIC ninfer_artifact ninfer_core ninfer_ops ninfer_expert_offload ninfer_speculation_log
+         Threads::Threads)
 ninfer_internal_includes(ninfer_qwen3_8_flash_next)
 
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)

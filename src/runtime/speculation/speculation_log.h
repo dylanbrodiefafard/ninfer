@@ -1,9 +1,13 @@
 #pragma once
 
-#include "config.h"
+// The speculation log (--speculation-log): numeric lane-round, batch-timing and request records of
+// a speculative Engine, appended as JSONL by a host writer thread (docs/serving.md, "Flash-Next
+// traffic telemetry"). Targets fill the records; this file owns the queue, the file session and
+// the wire format.
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -12,7 +16,11 @@
 #include <thread>
 #include <variant>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::speculation {
+
+// Draft columns a round record carries at most: the widest chain any target drafts (Flash-Next's
+// DFlash2 K7; DeepSeek's DSpark drafts at most five).
+inline constexpr std::size_t kLoggedMaxDraftTokens = 7;
 
 enum class LoggedSampler : std::uint8_t { Greedy, PLess, Filtered };
 enum class LoggedOutcome : std::uint8_t { Completed, Cancelled, Failed };
@@ -33,7 +41,7 @@ struct LoggedSpeculationRound {
     std::int32_t published  = 0;
     bool full_walk          = false;
     LoggedSampler sampler   = LoggedSampler::Greedy;
-    std::array<float, kDflashMaxK> top1{};
+    std::array<float, kLoggedMaxDraftTokens> top1{};
 };
 
 struct LoggedSpeculationRequest {
@@ -45,9 +53,11 @@ struct LoggedSpeculationRequest {
     LoggedOutcome outcome       = LoggedOutcome::Completed;
 };
 
-// The per-card timing and exchange volume of one settled batch (round_timing.h, RoundSides):
-// times in milliseconds, link payloads in megabytes. The helper fields are meaningful only with
-// `helper`, its times only when `valid`.
+// The timing and exchange volume of one settled batch: times in milliseconds, link payloads in
+// megabytes. `replay_ms` is the target's round time (Flash-Next: the 5090 stream time of the round,
+// round_timing.h RoundSides; DeepSeek: the wall time of the round's Program call). The transfer
+// fields (tail_misses, link_5090_mb and, with `helper`, the per-card helper fields) are meaningful
+// only with `transfers`, the per-card times only when `valid`.
 struct LoggedRoundTiming {
     std::uint64_t batch     = 0;
     std::size_t concurrency = 0;
@@ -55,8 +65,10 @@ struct LoggedRoundTiming {
     bool helper             = false;
     bool split              = false;
     // False when the round's device stamps were not in stream order: its per-card times are 0.
-    bool valid                = true;
-    double replay_ms          = 0.0;
+    bool valid       = true;
+    double replay_ms = 0.0;
+    // Whether the target measured the transfer fields below; without them the record omits them.
+    bool transfers            = true;
     std::uint64_t tail_misses = 0;
     double link_5090_mb       = 0.0;
     double wait_5090_ms = 0.0, busy_r9700_ms = 0.0, wait_r9700_ms = 0.0, lead_r9700_ms = 0.0;
@@ -112,4 +124,4 @@ private:
     std::jthread writer_;
 };
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::speculation

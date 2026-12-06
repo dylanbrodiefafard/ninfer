@@ -1,4 +1,4 @@
-"""Torn-line and timing-record handling of the Flash-Next speculation-log analyzer."""
+"""Torn-line, timing-record and route-merge handling of the speculation-log analyzer."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from tools.debug.qwen3_8_flash_next.analyze_speculation_log import (
     START_K,
     Analysis,
     latest_route_snapshot,
+    merge_routes,
     records,
 )
 
@@ -119,6 +120,72 @@ def test_timing_records_average_per_cell(tmp_path) -> None:
         "tail_misses": 2.0,
         "link_5090_mb": 4.0,
     }
+
+
+def test_deepseek_records_without_transfers(tmp_path) -> None:
+    # DeepSeek serves up to C16 and reports each batch's round time without transfer counters.
+    log = tmp_path / "speculation.jsonl"
+    rounds = [
+        {
+            "type": "round",
+            "id": 100 + row,
+            "batch": 1,
+            "c": 16,
+            "helper": True,
+            "k": 5,
+            "extent": 5,
+            "accepted": 2,
+            "published": 3,
+            "full_walk": True,
+            "sampler": 1,
+            "top1": [0.5, 0.5, 0.25, 0.25, 0.125],
+        }
+        for row in range(16)
+    ]
+    timings = [
+        {
+            "type": "timing",
+            "batch": batch,
+            "c": 16,
+            "k": 5,
+            "helper": True,
+            "split": False,
+            "valid": True,
+            "replay_ms": replay,
+        }
+        for batch, replay in ((1, 40.0), (2, 44.0))
+    ]
+    rows = [{"type": "session", "version": 1}, *rounds, *timings]
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    analysis = Analysis(HELPER_COSTS, START_K, HELPER_PRIORS)
+    analysis.scan([log])
+    report = analysis.report()
+    assert report["partial_batches"] == 0
+    cell = report["cells"]["helper/C16"]
+    assert cell["acceptance"]["p-less"][5]["rounds"] == 16
+    assert cell["round_timing_ms"]["K5"] == {"batches": 2, "invalid_batches": 0, "replay_ms": 42.0}
+
+
+def test_routes_merge_deepseek_shape(tmp_path) -> None:
+    identity = {"model_id": "deepseek-v4.1-flash", "weights_id": "gsq-rco-coder"}
+    for start, count in ((1, 3), (2, 4)):
+        matrix = [[0] * 192 for _ in range(40)]
+        matrix[39][191] = count
+        profile = {
+            "version": 1,
+            "identity": identity,
+            "uptime_s": 10.0,
+            "rounds": count,
+            "codecs": {"iq": {"decode_lookups": count, "decode_misses": 1}},
+            "hit_rate": 0.0,
+            "miss_bytes": 100,
+            "decode_lookups": matrix,
+        }
+        (tmp_path / f"routes-{start}.json").write_text(json.dumps(profile), encoding="utf-8")
+    merged = merge_routes([tmp_path / "routes-1.json", tmp_path / "routes-2.json"])
+    assert merged["decode_lookups"][39][191] == 7 and len(merged["decode_lookups"]) == 40
+    assert merged["codecs"]["iq"] == {"decode_lookups": 7, "decode_misses": 2}
+    assert merged["hit_rate"] == 1 - 2 / 7
 
 
 def test_route_directory_resolves_to_its_newest_snapshot(tmp_path) -> None:

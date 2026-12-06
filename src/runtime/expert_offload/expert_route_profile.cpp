@@ -1,6 +1,4 @@
 #include "runtime/expert_offload/expert_route_profile.h"
-#include "runtime/expert_offload/expert_model.h"
-#include "runtime/expert_offload/round_geometry.h"
 
 #include <array>
 #include <cerrno>
@@ -22,9 +20,6 @@
 namespace ninfer::runtime::expert_offload {
 
 namespace {
-
-constexpr auto kLayers         = static_cast<std::size_t>(kMoeOffloadLayers);
-constexpr std::size_t kExperts = 512;
 
 // Writes `bytes` to a new file at `path` and fsyncs it, so a rename that publishes the file
 // cannot survive a power loss with truncated contents.
@@ -68,14 +63,15 @@ namespace {
 
 // The "movement" member of a snapshot (ExpertMovementTelemetry; docs/maintainer/
 // qwen3.8-flash-next-adaptive-residency.md §17.4). Exchange kinds and served-from classes are
-// named objects; locations is [48][512] of 0 (P), 1 (H), 2 (RAM).
-void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement) {
+// named objects; locations is [layers][experts] of 0 (P), 1 (H), 2 (RAM).
+void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement,
+                    const ExpertRouteProfileShape& shape) {
     constexpr std::array<const char*, 3> kKinds{"P-RAM", "H-RAM", "P-H"};
     constexpr std::array<const char*, 4> kEdges{"P->RAM", "RAM->P", "H->RAM", "RAM->H"};
     constexpr std::array<const char*, kExpertServedFromClasses> kClasses{"P", "mirror", "tail-flex",
                                                                          "H", "mapped"};
-    if (movement.locations.size() != kLayers * kExperts) {
-        throw std::invalid_argument("movement locations must hold 48 * 512 records");
+    if (movement.locations.size() != shape.layers * shape.experts) {
+        throw std::invalid_argument("movement locations must hold one entry per record");
     }
     const auto object = [&out](const auto& names, const auto& values) {
         out << '{';
@@ -118,11 +114,11 @@ void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement) 
         out << '}';
     }
     out << "],\"locations\":[";
-    for (std::size_t layer = 0; layer < kLayers; ++layer) {
+    for (std::size_t layer = 0; layer < shape.layers; ++layer) {
         out << (layer == 0 ? "[" : ",[");
-        for (std::size_t expert = 0; expert < kExperts; ++expert) {
+        for (std::size_t expert = 0; expert < shape.experts; ++expert) {
             out << (expert == 0 ? "" : ",")
-                << static_cast<int>(movement.locations[layer * kExperts + expert]);
+                << static_cast<int>(movement.locations[layer * shape.experts + expert]);
         }
         out << ']';
     }
@@ -133,13 +129,19 @@ void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement) 
 
 void write_expert_route_profile(const std::filesystem::path& directory, std::uint64_t sequence,
                                 const ExpertRouteProfile& profile, double uptime_s) {
-    if (profile.decode_lookups.size() != kLayers * kExperts) {
-        throw std::invalid_argument("expert route profile requires [48,512] counts");
+    const ExpertRouteProfileShape& shape = profile.shape;
+    if (shape.layers == 0 || shape.experts == 0 || shape.model_id.empty() ||
+        shape.weights_id.empty() || profile.codecs.empty() ||
+        profile.decode_lookups.size() != shape.layers * shape.experts) {
+        throw std::invalid_argument(
+            "expert route profile requires an identity, codecs and [layers, experts] counts");
     }
-    const double lookups =
-        static_cast<double>(profile.lookups[0]) + static_cast<double>(profile.lookups[1]);
-    const double misses =
-        static_cast<double>(profile.misses[0]) + static_cast<double>(profile.misses[1]);
+    double lookups = 0;
+    double misses  = 0;
+    for (const ExpertCodecLookups& codec : profile.codecs) {
+        lookups += static_cast<double>(codec.lookups);
+        misses += static_cast<double>(codec.misses);
+    }
     const double hit_rate     = lookups == 0 ? 0 : 1 - misses / lookups;
     const double mb_per_round = profile.rounds == 0 ? 0
                                                     : static_cast<double>(profile.miss_bytes) /
@@ -157,26 +159,29 @@ void write_expert_route_profile(const std::filesystem::path& directory, std::uin
         directory / ("." + std::to_string(sequence) + ".routes.tmp");
     try {
         std::ostringstream out;
-        out << std::setprecision(17)
-            << "{\"version\":1,\"identity\":{\"model_id\":\"qwen3.8-flash-next\","
-               "\"weights_id\":\"f3-fp8-nvfp4\"},\"uptime_s\":"
-            << uptime_s << ",\"rounds\":" << profile.rounds
-            << ",\"codecs\":{\"nvfp4\":{\"decode_lookups\":" << profile.lookups[0]
-            << ",\"decode_misses\":" << profile.misses[0]
-            << "},\"f3g32\":{\"decode_lookups\":" << profile.lookups[1]
-            << ",\"decode_misses\":" << profile.misses[1] << "}},\"hit_rate\":" << hit_rate
-            << ",\"miss_bytes\":" << profile.miss_bytes << ",\"decode_lookups\":[";
-        for (std::size_t layer = 0; layer < kLayers; ++layer) {
+        out << std::setprecision(17) << "{\"version\":1,\"identity\":{\"model_id\":\""
+            << shape.model_id << "\",\"weights_id\":\"" << shape.weights_id
+            << "\"},\"uptime_s\":" << uptime_s << ",\"rounds\":" << profile.rounds
+            << ",\"codecs\":{";
+        for (std::size_t codec = 0; codec < profile.codecs.size(); ++codec) {
+            const ExpertCodecLookups& counts = profile.codecs[codec];
+            out << (codec == 0 ? "" : ",") << '"' << counts.name
+                << "\":{\"decode_lookups\":" << counts.lookups
+                << ",\"decode_misses\":" << counts.misses << '}';
+        }
+        out << "},\"hit_rate\":" << hit_rate << ",\"miss_bytes\":" << profile.miss_bytes
+            << ",\"decode_lookups\":[";
+        for (std::size_t layer = 0; layer < shape.layers; ++layer) {
             if (layer != 0) { out << ','; }
             out << '[';
-            for (std::size_t expert = 0; expert < kExperts; ++expert) {
+            for (std::size_t expert = 0; expert < shape.experts; ++expert) {
                 if (expert != 0) { out << ','; }
-                out << profile.decode_lookups[layer * kExperts + expert];
+                out << profile.decode_lookups[layer * shape.experts + expert];
             }
             out << ']';
         }
         out << ']';
-        if (profile.movement) { write_movement(out, *profile.movement); }
+        if (profile.movement) { write_movement(out, *profile.movement, shape); }
         out << "}\n";
         write_durably(temporary, out.str());
         std::filesystem::rename(temporary, path);
