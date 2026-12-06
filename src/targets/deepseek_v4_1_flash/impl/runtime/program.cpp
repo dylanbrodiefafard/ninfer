@@ -552,6 +552,35 @@ std::optional<std::int64_t> Program::checkpoint(Lane lane) const {
     return lanes_.at(static_cast<std::size_t>(lane)).checkpoint;
 }
 
+void Program::checkpoint_position(Lane lane) {
+    require_no_pending_verify();
+    LaneControl& l = open_control(lane);
+    if (l.position < 1) {
+        throw std::invalid_argument("DeepSeek program: a lane at position 0 has no checkpoint");
+    }
+    // Later forwards on the device stream follow the copies, so nothing waits here.
+    cudaStream_t s = device_.stream;
+    state_->copy_slot(SlotImage::Checkpoint, lane, SlotImage::Live, lane, SlotParts::All, s);
+    if (dspark_) { dspark_->copy_rings(SlotImage::Checkpoint, lane, SlotImage::Live, lane, s); }
+    l.checkpoint         = l.position;
+    l.checkpoint_history = l.history;
+}
+
+void Program::retain_at_checkpoint(Lane lane) {
+    require_no_pending_verify();
+    LaneControl& l = open_control(lane);
+    if (!l.checkpoint) {
+        throw std::invalid_argument("DeepSeek program: the lane has no turn checkpoint");
+    }
+    cudaStream_t s = device_.stream;
+    state_->copy_slot(SlotImage::Live, lane, SlotImage::Checkpoint, lane, SlotParts::All, s);
+    if (dspark_) { dspark_->copy_rings(SlotImage::Live, lane, SlotImage::Checkpoint, lane, s); }
+    l.position = *l.checkpoint;
+    l.history  = l.checkpoint_history;
+    state_->trim(lane, l.position, s);
+    l.reserved = l.position;
+}
+
 std::size_t Program::lane_image_bytes() const noexcept {
     return State::lane_slot_bytes() + (dspark_ ? Dspark::lane_ring_bytes() : 0);
 }

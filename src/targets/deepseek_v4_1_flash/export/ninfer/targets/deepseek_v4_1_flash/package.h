@@ -22,6 +22,7 @@
 //                                              16,384 tokens) per call; the session's mask is
 //                                              armed before the completing step
 //   prefill_suspendable / resume_prefill_lane  true while prefilling / nothing to restage
+//   revert_cancelled_prefill_lane              Program::retain_at_checkpoint of a continuation
 //   copy_reusable_prompt                       the retained lane's prompt tokens
 //   decode_batch                               cycle-exit and mask arming, then one compact
 //                                              Program::decode or DSpark round
@@ -52,8 +53,11 @@
 // continues the lane; one that extends only the tokens before the lane's turn checkpoint (its last
 // prompt's final position minus one, Program::checkpoint) rewinds the lane there first; a
 // disposable request (cache_write: false) forks it into another lane and
-// leaves it unchanged. A cancelled prefill, a request without prefix reuse and a failed request
-// release their lanes.
+// leaves it unchanged. A cancelled prefill of a cache-writing request that continued retained or
+// restored state returns the lane to retention at the state it resumed: that state is the lane's
+// turn checkpoint until the prompt completes (Program::checkpoint_position), and the pages past
+// it return to the pool. Any other cancelled prefill, a request without prefix reuse and a failed
+// request release their lanes.
 //
 // Generation recovery (runtime::GenerationRecoveryContext, the frontend's DeepSeek splice): a
 // retry retains its lane and continues it at the turn checkpoint of its prompt (the spliced prompt
@@ -296,11 +300,11 @@ public:
                                             std::vector<TokenId>& tokens,
                                             std::uint32_t& rewrite_frontier) const;
 
-    // A cancelled prefill holds a partial prompt the request never published; the executor
-    // closes its lane.
-    [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t /*lane*/) const noexcept {
-        return false;
-    }
+    // Ends a prefilling lane's cancelled request. A cache-writing request that continued retained
+    // or restored state returns the lane to retention exactly at the state it resumed, which the
+    // lane's turn checkpoint holds until the prompt completes (true); any other lane is left to
+    // the executor to close (false).
+    [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t lane);
 
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool retained_lane_cache_writable(std::uint32_t lane) const noexcept;

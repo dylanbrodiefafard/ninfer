@@ -166,6 +166,15 @@ bool plan_host_reuse(runtime::RequestPlanSummary& summary, PrefixReuseSource sou
     return true;
 }
 
+// The next input of a host tier entry restored at `frontier` through `path`: the entry ledger's
+// token after its frontier (the published token the retained lane had not appended), or 0 for a
+// restore at the entry's turn checkpoint, where the next ledger token is a prompt token.
+TokenId restored_next_input(std::span<const TokenId> ledger, std::uint32_t frontier,
+                            PrefixReusePath path) noexcept {
+    return path == PrefixReusePath::AppendAtFrontier && ledger.size() > frontier ? ledger[frontier]
+                                                                                 : TokenId{0};
+}
+
 // Whether a plan restores a host tier entry (RAM or disk) into an empty lane.
 bool host_reuse(const RequestPlan& plan) noexcept {
     return plan.summary().reuse_source == PrefixReuseSource::HostRam ||
@@ -235,6 +244,17 @@ public:
         std::uint64_t use_tick = 0;
         // The sampled token and its log probabilities, until resolution; then the next input.
         SampledToken sampled;
+
+        // Prefill of a cache-writing request that continues retained or restored state: the
+        // frontier it resumed at, whose state the lane's turn checkpoint holds until the prompt
+        // completes, and the retained next input there, so a cancelled prefill returns the lane to
+        // retention exactly as it was (revert_cancelled_prefill_lane).
+        struct Revert {
+            std::uint32_t frontier = 0;
+            TokenId next_input     = 0;
+        };
+
+        std::optional<Revert> revert;
         // The executor's cycle-exit gate: the request is in reasoning under generation recovery,
         // so each decode round excludes the continuation of a near-square suffix of its output.
         bool typical_cycle_reasoning = false;
@@ -485,9 +505,10 @@ public:
         entry.generated.clear();
         entry.tokens.clear();
         leave_retention(entry);
-        entry.next_input              = 0;
-        entry.disk_entry_id           = 0;
-        entry.use_tick                = 0;
+        entry.next_input    = 0;
+        entry.disk_entry_id = 0;
+        entry.use_tick      = 0;
+        entry.revert.reset();
         entry.typical_cycle_reasoning = false;
         if (lane) { program.close_lane(*lane); }
     }
@@ -770,6 +791,8 @@ public:
         }
         entry.appended += static_cast<std::size_t>(step.consumed);
         entry.timings.prefill_seconds += seconds_since(started);
+        // The completing step replaced the turn checkpoint that held the resumed state.
+        if (step.complete) { entry.revert.reset(); }
 
         runtime::PrefillStepResult result;
         result.summary                 = entry.begin;
@@ -1075,6 +1098,10 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
                std::equal(entry.tokens.begin(), entry.tokens.begin() + reuse, tokens.begin());
     };
     entry.sampling = lane_sampling(base.sampling_, base.suppressed_tokens_, base.token_logprobs_);
+    // The published token after the resumed frontier that the lane's state did not append: a
+    // retained lane's own at its frontier, a restored entry's (set by its restore), none at a
+    // checkpoint.
+    TokenId resumed_next_input = 0;
     if (reuse == 0) {
         if (entry.phase != Impl::Phase::Idle || entry.lane || owned.lane_ != lane) {
             throw std::logic_error("deepseek-v4.1-flash cold prefill lane is occupied");
@@ -1095,6 +1122,7 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
             impl_->close(entry);
             throw;
         }
+        resumed_next_input = entry.next_input;
     } else if (forks_retained_lane(owned)) {
         // A fork holds exactly its frontier's tokens at its live position.
         if (entry.phase != Impl::Phase::Forked || owned.lane_ == lane ||
@@ -1108,6 +1136,7 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
             throw std::logic_error("deepseek-v4.1-flash retained plan lost its source");
         }
         impl_->leave_retention(entry);
+        if (!at_checkpoint) { resumed_next_input = entry.next_input; }
         if (!impl_->program.reopen_lane(*entry.lane, resume_image(owned), base.reserve_tokens_,
                                         entry.sampling)) {
             throw std::logic_error("deepseek-v4.1-flash admitted a continuation without pages");
@@ -1118,12 +1147,13 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     entry.prompt.assign(tokens.begin(), tokens.end());
     entry.tokens.clear();
     entry.generated.clear();
-    entry.appended                = reuse;
-    entry.output                  = output;
-    entry.reserve_tokens          = base.reserve_tokens_;
-    entry.token_logprobs          = base.token_logprobs_;
-    entry.allow_reuse             = base.retain_;
-    entry.cache_write             = base.cache_write_;
+    entry.appended       = reuse;
+    entry.output         = output;
+    entry.reserve_tokens = base.reserve_tokens_;
+    entry.token_logprobs = base.token_logprobs_;
+    entry.allow_reuse    = base.retain_;
+    entry.cache_write    = base.cache_write_;
+    entry.revert.reset();
     entry.typical_cycle_reasoning = false;
     entry.timings                 = {};
     entry.policy                  = {};
@@ -1143,6 +1173,18 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     };
     entry.phase = Impl::Phase::Prefill;
     try {
+        // A cache-writing continuation keeps the state it resumed as the lane's turn checkpoint
+        // until its prompt completes, so a cancelled prefill can return the lane to it; a
+        // checkpoint rewind already left it there. Disposable and cold requests have nothing to
+        // return to.
+        if (reuse != 0 && base.retain_ && base.cache_write_ && !forks_retained_lane(owned)) {
+            const Lane continued = entry.lane.value();
+            if (impl_->program.checkpoint(continued) != std::optional<std::int64_t>(reuse)) {
+                impl_->program.checkpoint_position(continued);
+            }
+            entry.revert =
+                Impl::LaneRecord::Revert{.frontier = reuse, .next_input = resumed_next_input};
+        }
         return impl_->run_prefill_step(entry);
     } catch (...) {
         impl_->close(entry);
@@ -1391,6 +1433,26 @@ bool EngineProgram::copy_reusable_prompt(std::uint32_t lane, std::uint32_t promp
         checkpoint && *checkpoint <= prompt_tokens) {
         rewrite_frontier = static_cast<std::uint32_t>(*checkpoint);
     }
+    return true;
+}
+
+bool EngineProgram::revert_cancelled_prefill_lane(std::uint32_t lane) {
+    Impl::LaneRecord& entry = impl_->record(lane);
+    if (entry.phase != Impl::Phase::Prefill || !entry.lane || !entry.revert) { return false; }
+    const Impl::LaneRecord::Revert revert = *entry.revert;
+    if (impl_->program.checkpoint(*entry.lane) != std::optional<std::int64_t>(revert.frontier) ||
+        entry.prompt.size() < revert.frontier) {
+        throw std::logic_error("deepseek-v4.1-flash cancelled prefill lost its resumed state");
+    }
+    impl_->program.retain_at_checkpoint(*entry.lane);
+    entry.tokens.assign(entry.prompt.begin(), entry.prompt.begin() + revert.frontier);
+    entry.next_input = revert.next_input;
+    entry.revert.reset();
+    entry.prompt.clear();
+    entry.generated.clear();
+    entry.output   = nullptr;
+    entry.phase    = Impl::Phase::Retained;
+    entry.use_tick = ++impl_->use_clock;
     return true;
 }
 

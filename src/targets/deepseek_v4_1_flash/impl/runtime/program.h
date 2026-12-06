@@ -349,10 +349,25 @@ public:
     // until a forward at those positions rewrites them. So a later request whose prompt shares only
     // the first P - 1 tokens (a re-rendered generation opener, a turn whose reasoning was dropped,
     // a regenerated reply) resumes there exactly. A prompt of one token takes none. The checkpoint
-    // lasts until the next completed prompt or the lane's close.
+    // lasts until the next completed prompt, checkpoint_position or the lane's close.
 
     // The lane's turn checkpoint position, if any.
     [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
+
+    // Makes the open lane's current state (slot, DSpark rings, position and Engram history) its
+    // turn checkpoint, replacing the earlier one, with the same device copies; the pages need none.
+    // A continued lane takes it before its prompt's first step, so retain_at_checkpoint can return
+    // a cancelled prompt's lane to the state it resumed. std::invalid_argument for a closed lane or
+    // one at position 0; std::logic_error while a verify or speculative round is pending.
+    void checkpoint_position(Lane lane);
+
+    // Rewinds the open lane to its turn checkpoint (its slot, DSpark rings, Engram history and
+    // position become the checkpoint's) and retains it there: as retain_lane, its reservation
+    // becomes that position and its pages beyond it return to the pool. Rows the abandoned
+    // positions wrote stay invisible until a forward rewrites them (the pool is append-only).
+    // std::invalid_argument for a closed lane or one without a checkpoint; std::logic_error while
+    // a verify or speculative round is pending.
+    void retain_at_checkpoint(Lane lane);
 
     // ---- Lane images in host memory (the host KV tiers) -----------------------------------
     //

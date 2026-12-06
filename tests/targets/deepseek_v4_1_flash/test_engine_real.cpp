@@ -55,7 +55,12 @@
 //   - prefill interruption: on an Engine of two lanes with shared prefill pacing, a 600-token
 //     request submitted once a 100,000-token prefill has completed its first super-chunk runs on
 //     the spare lane between two of its steps and finishes before that prefill does; both equal
-//     their solo runs bitwise, and the short request's time to first token is reported.
+//     their solo runs bitwise, and the short request's time to first token is reported;
+//   - cancelled-prefill revert: on one-lane Engines (one plain, one with adaptive DSpark), a
+//     request that continues a retained lane at its frontier, or at its turn checkpoint, and is
+//     cancelled after its first super-chunk returns the lane to that state; the next continuation
+//     reuses it there and equals, bitwise, the same continuation computed before the cancellation
+//     from an identical state.
 //
 // The disk directory is created under TMPDIR (the disk tier tests run on the NVMe project pool).
 //
@@ -480,6 +485,91 @@ void prefill_interruption(const char* artifact, const char* engram) {
               << (same_placement ? "; both equal to their solo runs\n" : "\n");
 }
 
+// Submits `prompt` and cancels it once its first prefill step has run; the step continues a
+// retained lane, so the cancelled request publishes nothing and the lane must return to the state
+// that step resumed.
+void cancel_after_first_step(ninfer::Engine& engine, const Tokens& prompt, std::size_t reused,
+                             const std::string& label) {
+    const std::uint64_t prefilled = engine.runtime_stats().computed_prefill_tokens;
+    const ninfer::CancellationView cancel(
+        [&] { return engine.runtime_stats().computed_prefill_tokens > prefilled; });
+    const ninfer::GenerationResult cancelled =
+        engine.generate(engine.prepare_tokens(prompt, false), greedy(16), nullptr, cancel);
+    const std::uint64_t computed = engine.runtime_stats().computed_prefill_tokens - prefilled;
+    require(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
+                cancelled.generated_token_ids.empty() && computed < prompt.size() - reused,
+            label + ": the prefill was not cancelled before its prompt completed");
+}
+
+void cancel_revert(const char* artifact, const char* engram, bool dspark) {
+    ninfer::EngineOptions options = engine_options(artifact, engram, kContext);
+    options.max_concurrency       = 1;
+    if (dspark) {
+        options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
+        options.speculative.draft_tokens   = 5;
+        options.speculative.adaptive_draft = true;
+    }
+    ninfer::Engine engine(options);
+    const bool same_placement      = stable_arithmetic(options);
+    const std::string engine_label = dspark ? "DSpark revert" : "revert";
+
+    // Frontier: the reference continuation runs from the first turn's retained state; the first
+    // turn then runs again (cold: the lane holds the reference turn) to rebuild that same state,
+    // which the cancelled request continues.
+    const Tokens head = prompt_tokens(kShortPrompt, 800);
+    const Tokens reply =
+        run(engine, head, greedy(kShortOutputs), engine_label + " first turn").generated_token_ids;
+    const std::size_t frontier = head.size() + reply.size() - 1;
+    const Tokens next_tail     = suffix_tokens(300, 801);
+    const Tokens next          = concat({&head, &reply, &next_tail});
+    const ninfer::GenerationResult reference =
+        run(engine, next, greedy(kShortOutputs), engine_label + " reference continuation");
+    require_reused(reference, frontier, engine_label + " reference continuation");
+    const ninfer::GenerationResult rebuilt =
+        run(engine, head, greedy(kShortOutputs), engine_label + " rebuilt first turn");
+    require(rebuilt.reused_prompt_tokens == 0,
+            engine_label + ": the first turn did not rerun cold");
+    if (same_placement) {
+        require_equal(rebuilt.generated_token_ids, reply, engine_label + " rebuilt first turn");
+    }
+    const Tokens long_tail = suffix_tokens(kLongPrompt, 802);
+    cancel_after_first_step(engine, concat({&head, &reply, &long_tail}), frontier,
+                            engine_label + " frontier");
+    const ninfer::GenerationResult resumed =
+        run(engine, next, greedy(kShortOutputs), engine_label + " continuation after revert");
+    require_reused(resumed, frontier, engine_label + " continuation after the cancelled prefill");
+    if (same_placement) {
+        require_equal(resumed.generated_token_ids, reference.generated_token_ids,
+                      engine_label + " continuation after the cancelled prefill");
+    }
+
+    // Turn checkpoint: a 300-token reply wraps the rings past the prompt end; the regenerated
+    // prompt resumes at the checkpoint, and so does a diverged prompt that is cancelled. The lane
+    // returns to the checkpoint, from which the regenerated prompt resumes again.
+    constexpr std::uint32_t kShared = 1000;
+    const Tokens prompt             = prompt_tokens(kShared + 1, 810);
+    const Tokens shared(prompt.begin(), prompt.begin() + kShared);
+    (void)run(engine, prompt, greedy(300), engine_label + " long reply");
+    const ninfer::GenerationResult regenerated =
+        run(engine, prompt, greedy(kShortOutputs), engine_label + " regenerated reply");
+    require(regenerated.prefix_reuse_path == ninfer::PrefixReusePath::RestoreTurnCheckpoint,
+            engine_label + ": the regenerated reply did not resume at the turn checkpoint");
+    require_reused(regenerated, kShared, engine_label + " regenerated reply");
+    const Tokens diverged_tail = suffix_tokens(17000, 811);
+    cancel_after_first_step(engine, concat({&shared, &diverged_tail}), kShared,
+                            engine_label + " turn checkpoint");
+    const ninfer::GenerationResult again =
+        run(engine, prompt, greedy(kShortOutputs), engine_label + " regenerated after revert");
+    require_reused(again, kShared, engine_label + " regenerated after the cancelled prefill");
+    if (same_placement) {
+        require_equal(again.generated_token_ids, regenerated.generated_token_ids,
+                      engine_label + " regenerated after the cancelled prefill");
+    }
+    std::cout << engine_label << ": cancelled prefills returned the lane to its frontier ("
+              << frontier << ") and turn checkpoint (" << kShared << ")"
+              << (same_placement ? "; continuations equal to their references\n" : "\n");
+}
+
 void chat(ninfer::Engine& engine) {
     ninfer::PromptInput input;
     input.messages.push_back(ninfer::ChatMessage{
@@ -897,6 +987,8 @@ int main(int argc, char** argv) {
         }
         if (mode == "--prefill") {
             prefill_interruption(artifact, engram);
+            cancel_revert(artifact, engram, false);
+            cancel_revert(artifact, engram, true);
             std::cout << "PASS\n";
             return 0;
         }

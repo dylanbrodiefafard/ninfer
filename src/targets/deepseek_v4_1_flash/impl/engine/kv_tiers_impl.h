@@ -90,6 +90,7 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id
             throw std::logic_error("deepseek-v4.1-flash RAM entry is shorter than its plan");
         }
         entry.tokens.assign(host.ledger.begin(), host.ledger.begin() + frontier);
+        entry.next_input    = restored_next_input(host.ledger, frontier, summary.disk_reuse_path);
         entry.disk_entry_id = host.disk_entry_id;
     } catch (const std::bad_alloc&) {
         impl_->device.synchronize_all();
@@ -144,6 +145,7 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
         target.committed_generation    = summary.disk_committed_generation;
         target.stream                  = impl_->device.copy_stream;
         entry.tokens.assign(host->ledger.begin(), host->ledger.begin() + frontier);
+        entry.next_input    = restored_next_input(host->ledger, frontier, summary.disk_reuse_path);
         entry.disk_entry_id = entry_id;
         impl_->device.order_copy_after_compute();
         impl_->tiers->restore_disk(entry_id, target);
