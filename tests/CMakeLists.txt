@@ -92,10 +92,6 @@ set_tests_properties(ninfer_flash_next_graph_memory_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_flash_next_expert_route_profile_test
   SOURCES targets/qwen3_8_flash_next/test_expert_route_profile.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
-ninfer_add_test(ninfer_flash_next_speculation_log_test
-  SOURCES targets/qwen3_8_flash_next/test_speculation_log.cpp
-  LIBRARIES ninfer_qwen3_8_flash_next)
-set_tests_properties(ninfer_flash_next_speculation_log_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_flash_next_round_timing_test
   SOURCES targets/qwen3_8_flash_next/test_round_timing.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
@@ -239,6 +235,10 @@ set_tests_properties(ninfer_p_less_calibration_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES test_kv_cache.cpp
   LIBRARIES ninfer_core)
+ninfer_add_test(ninfer_speculation_log_test
+  SOURCES test_speculation_log.cpp
+  LIBRARIES ninfer_speculation_log)
+set_tests_properties(ninfer_speculation_log_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_kv_ram_cache_test
   SOURCES test_kv_ram_cache.cpp
   LIBRARIES ninfer_engine ninfer_core)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze Flash-Next numeric telemetry; use python3 -I (stdlib only)."""
+"""Analyze Flash-Next and DeepSeek numeric telemetry; use python3 -I (stdlib only)."""
 
 import argparse
 import collections
@@ -39,8 +39,13 @@ SAMPLERS = ("greedy", "p-less", "filtered")
 THRESHOLDS = tuple(i / 100 for i in range(0, 100, 2))
 
 
-# Per-card timing and link fields of a "timing" record; the side fields are present only with a helper.
+# The Engine's largest concurrency (ninfer/types.h kMaximumConcurrency): DeepSeek serves up to 16.
+MAX_CONCURRENCY = 16
+
+# Per-card timing and link fields of a "timing" record. replay_ms is always present; the transfer
+# fields only from a target that measures them (Flash-Next), the side fields only with a helper.
 TIMING_FIELDS = ("replay_ms", "tail_misses", "link_5090_mb")
+TRANSFER_FIELDS = TIMING_FIELDS[1:]
 HELPER_TIMING_FIELDS = (
     "wait_5090_ms",
     "busy_r9700_ms",
@@ -52,10 +57,14 @@ HELPER_TIMING_FIELDS = (
 
 
 def validate_timing(row):
-    fields = TIMING_FIELDS + (HELPER_TIMING_FIELDS if row["helper"] else ())
+    # A record carries every transfer field or none (DeepSeek reports the round time alone).
+    transfers = TRANSFER_FIELDS[0] in row
+    fields = ("replay_ms",)
+    if transfers:
+        fields += TRANSFER_FIELDS + (HELPER_TIMING_FIELDS if row["helper"] else ())
     if not (
         row["batch"] > 0
-        and 1 <= row["c"] <= 12
+        and 1 <= row["c"] <= MAX_CONCURRENCY
         and 0 <= row["k"] <= 7
         and type(row["helper"]) is bool
         and type(row["split"]) is bool
@@ -70,7 +79,7 @@ def validate_row(row):
     if not (
         row["id"] > 0
         and row["batch"] > 0
-        and 1 <= row["c"] <= 12
+        and 1 <= row["c"] <= MAX_CONCURRENCY
         and type(row["helper"]) is bool
         and type(row["full_walk"]) is bool
         and 0 <= row["sampler"] < len(SAMPLERS)
@@ -459,10 +468,12 @@ def merge_routes(paths):
         with path.open(encoding="utf-8") as source:
             profile = json.load(source)
         matrix = profile["decode_lookups"]
+        # The identity fixes the shape: [48][512] for Flash-Next, [40][192] for DeepSeek.
         if (
             profile["version"] != 1
-            or len(matrix) != 48
-            or any(len(layer) != 512 for layer in matrix)
+            or not matrix
+            or not matrix[0]
+            or any(len(layer) != len(matrix[0]) for layer in matrix)
             or any(type(n) is not int or n < 0 for layer in matrix for n in layer)
         ):
             raise ValueError(f"{path}: invalid version-1 decode counts")

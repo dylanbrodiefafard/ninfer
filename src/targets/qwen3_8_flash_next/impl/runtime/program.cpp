@@ -1344,7 +1344,7 @@ void Program::report_helper_routes() {
     }
     // Only the F3 tail is in the local admission domain. Profile misses exclude prefill;
     // its per-codec lookup totals include P and H, so use the masked routed-set sum above.
-    const auto tail_hits      = tail_f3_lookups - profile.misses[1];
+    const auto tail_hits      = tail_f3_lookups - profile.codecs[1].misses;
     const std::uint64_t total = tiers[0] + tiers[1] + tiers[2];
     const auto share          = [](std::uint64_t part, std::uint64_t whole) {
         return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);

@@ -698,6 +698,11 @@ void Forward::clear_expert_cache_counts() {
 ExpertRouteProfile Forward::expert_route_profile() {
     require_resolved();
     ExpertRouteProfile out;
+    out.shape  = {.model_id   = "qwen3.8-flash-next",
+                  .weights_id = "f3-fp8-nvfp4",
+                  .layers     = static_cast<std::size_t>(kLayers),
+                  .experts    = static_cast<std::size_t>(ops::kMoeExperts)};
+    out.codecs = {{.name = "nvfp4"}, {.name = "f3g32"}};
     out.decode_lookups.resize(static_cast<std::size_t>(kLayers) * ops::kMoeExperts);
     std::array<std::uint64_t, 4> counters{};
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -716,18 +721,18 @@ ExpertRouteProfile Forward::expert_route_profile() {
     CUDA_CHECK(cudaMemcpyAsync(counters.data(), chunk_.decode_cache_counters.data, sizeof(counters),
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    for (std::size_t codec = 0; codec < out.lookups.size(); ++codec) {
-        out.lookups[codec] = counters[2 * codec];
-        out.misses[codec]  = counters[2 * codec + 1];
+    for (std::size_t codec = 0; codec < out.codecs.size(); ++codec) {
+        out.codecs[codec].lookups = counters[2 * codec];
+        out.codecs[codec].misses  = counters[2 * codec + 1];
         out.miss_bytes +=
-            out.misses[codec] * static_cast<std::uint64_t>(ops::moe_expert_record_bytes(
-                                    static_cast<ops::MoeExpertCodec>(codec)));
+            out.codecs[codec].misses * static_cast<std::uint64_t>(ops::moe_expert_record_bytes(
+                                           static_cast<ops::MoeExpertCodec>(codec)));
     }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_) {
-        out.lookups = {};
+        for (ExpertCodecLookups& codec : out.codecs) { codec.lookups = 0; }
         for (std::size_t i = 0; i < hosts.size(); ++i) {
-            out.lookups[hosts[i] & 1U] += out.decode_lookups[i];
+            out.codecs[hosts[i] & 1U].lookups += out.decode_lookups[i];
         }
     }
 #endif

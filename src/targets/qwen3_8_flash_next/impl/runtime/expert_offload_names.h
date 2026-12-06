@@ -77,6 +77,7 @@ using ::ninfer::runtime::expert_offload::kRoutedExperts;
 using ::ninfer::runtime::expert_offload::plan_expert_slots;
 using ::ninfer::runtime::expert_offload::ExpertMovementEpoch;
 using ::ninfer::runtime::expert_offload::ExpertMovementTelemetry;
+using ::ninfer::runtime::expert_offload::ExpertCodecLookups;
 using ::ninfer::runtime::expert_offload::ExpertRouteProfile;
 using ::ninfer::runtime::expert_offload::ExpertServedFrom;
 using ::ninfer::runtime::expert_offload::kExpertServedFromClasses;
