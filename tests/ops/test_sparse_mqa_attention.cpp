@@ -1,7 +1,8 @@
 // sparse_mqa_attention: FP64 oracle of the sink attention over the decoded window and selected
-// compressed rows (forward.py _attention), at the 64 x 512 geometry, through the cluster-split
-// decode band (T <= 64) and the one-CTA band, with ring or staged window rows, BF16 and I8G32
-// outputs; and sparse_mqa_block_attention, the DSpark drafter's 133-row block window
+// compressed rows (forward.py _attention), at the 64 x 512 geometry, through the split decode
+// band (T <= 64; on the RTX 5090 the selected T = 6..8 and 14 calls take the merge launch, the
+// others the cluster merge) and the one-CTA band, with ring or staged window rows, BF16 and
+// I8G32 outputs; and sparse_mqa_block_attention, the DSpark drafter's 133-row block window
 // (inference/model.py DSparkAttention: the 128 committed rows and the five block rows, each block
 // column rotated at its own position), at one to twelve lanes of five-column blocks.
 
@@ -327,7 +328,7 @@ int main(int argc, char** argv) {
     int failures = 0;
     try {
         const bool sanitizer = sanitizer_scope(argc, argv);
-        // Decode band (cluster split): mixed lanes, a window clipped at the sequence start, a
+        // Decode band (split keys): mixed lanes, a window clipped at the sequence start, a
         // padding column and an invalid lane.
         Scenario decode;
         decode.lanes   = 3;
@@ -351,6 +352,15 @@ int main(int argc, char** argv) {
             window_only.yarn    = false;
             window_only.columns = {{0, 0}, {1, 126}, {1, 127}, {0, 40000}};
             failures += run_scenario(window_only, false, 14U, "sparse_mqa_attention window only");
+            // The plan edges on the RTX 5090, both over full selections: T = 5, a cut call that
+            // keeps the cluster merge, and T = 14, the widest call with the merge launch.
+            for (const int width : {5, 14}) {
+                Scenario edge;
+                edge.lanes = width;
+                for (int j = 0; j < width; ++j) { edge.columns.push_back({j, 1500 + 61 * j}); }
+                failures += run_scenario(edge, width == 14, 60U + static_cast<std::uint32_t>(width),
+                                         "sparse_mqa_attention T=" + std::to_string(width));
+            }
         }
         // Verify-like block of one lane wide enough for one CTA per head group (T = 70).
         Scenario verify;

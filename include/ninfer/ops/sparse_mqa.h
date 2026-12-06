@@ -289,16 +289,17 @@ struct SparseMqaSelection {
  * Numeric: the rotated query is rounded to BF16 for BF16 tensor-core products with the exactly
  * decoded rows; logits accumulate in FP32; softmax in FP32; each weight enters the value sum as
  * the sum of two BF16 values (error at most 2^-16 of the weight) with FP32 accumulation; the keys
- * are split over up to 10 CTAs (one per 64 key slots), a count chosen from T, n and the device's
- * cluster capacity that falls to one per column and head group at wide T, and their FP32 partial
- * softmax states are merged, so results depend on T, n and the device. The
- * oracle is the FP64 formula over the decoded state rows and the BF16 query.
+ * are split over up to 10 CTAs (one per 64 key slots), a count chosen from T and n for a 170-CTA
+ * target (and possibly cut to the device's cluster capacity) that falls to one per column and head
+ * group at wide T, and their FP32 partial softmax states are merged, so results depend on T, n and
+ * the device. The oracle is the FP64 formula over the decoded state rows and the BF16 query.
  *
  * Workspace: sparse_mqa_attention_workspace_bytes(T, n) bytes of `workspace` (n = 0 without a
- * selection), released on return: the split CTAs' FP32 merge states, which the merging CTAs read
- * through L2; zero when the call does not split. Execution: asynchronous on `stream`,
- * graph-capturable for fixed shapes and addresses; the kernel is a programmatic dependent of the
- * preceding kernel. Invalid shapes throw.
+ * selection), released on return: the split CTAs' FP32 merge states, which the merging CTAs (or,
+ * at T = 6..8 and 14 when the cluster capacity would cut the splits, a second merge kernel) read
+ * through L2; zero when the call does not split. Execution:
+ * asynchronous on `stream`, graph-capturable for fixed shapes and addresses; each kernel is a
+ * programmatic dependent of the preceding kernel. Invalid shapes throw.
  */
 [[nodiscard]] std::size_t sparse_mqa_attention_workspace_bytes(std::int32_t columns,
                                                                std::int32_t selected);
