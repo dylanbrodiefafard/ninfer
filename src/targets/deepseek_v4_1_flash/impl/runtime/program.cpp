@@ -173,7 +173,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                     sizeof(std::int32_t)),
       inputs_(
           (static_cast<std::size_t>(kInputRows) * static_cast<std::size_t>(options_.prefill_chunk) +
-           static_cast<std::size_t>(options_.lanes)) *
+           static_cast<std::size_t>(options_.lanes) + 1) *
           sizeof(std::int32_t)),
       configs_(static_cast<std::size_t>(options_.prefill_chunk) *
                (sizeof(ops::SamplingConfig) + sizeof(std::int32_t))),
@@ -430,11 +430,13 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
     if (!state_->reserve(lane, reserve_tokens, device_.stream)) { return std::nullopt; }
     reset_token_counts(lane);
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    *it = LaneControl{.open     = true,
-                      .position = 0,
-                      .reserved = reserve_tokens,
-                      .sampling = sampling,
-                      .history  = {}};
+    *it = LaneControl{.open               = true,
+                      .position           = 0,
+                      .reserved           = reserve_tokens,
+                      .sampling           = sampling,
+                      .history            = {},
+                      .checkpoint         = std::nullopt,
+                      .checkpoint_history = {}};
     return lane;
 }
 
@@ -494,25 +496,65 @@ bool Program::reopen_lane(Lane lane, std::int64_t reserve_tokens, const LaneSamp
     return true;
 }
 
-std::optional<Lane> Program::fork_lane(Lane source, std::int64_t reserve_tokens,
+std::optional<Lane> Program::fork_lane(Lane source, SlotImage image, std::int64_t reserve_tokens,
                                        const LaneSampling& sampling) {
     require_no_pending_verify();
     const LaneControl& from = open_control(source);
-    validate_continuation(from, reserve_tokens);
+    std::int64_t frontier   = from.position;
+    if (image == SlotImage::Checkpoint) {
+        if (!from.checkpoint) {
+            throw std::invalid_argument("DeepSeek program: the fork source has no turn checkpoint");
+        }
+        frontier = *from.checkpoint;
+    }
+    if (reserve_tokens < frontier + minimum_held_append() ||
+        reserve_tokens > options_.max_context) {
+        throw std::invalid_argument(
+            "DeepSeek program: a continuation must reserve room past its position");
+    }
     const std::optional<Lane> lane = open_lane(reserve_tokens, sampling);
     if (!lane) { return std::nullopt; }
+    cudaStream_t s = device_.stream;
     try {
-        state_->copy_lane(*lane, source, from.position, device_.stream);
-        if (dspark_) { dspark_->copy_lane(*lane, source, device_.stream); }
-        CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+        state_->copy_pages(*lane, source, frontier, s);
+        state_->copy_slot(SlotImage::Live, *lane, image, source, SlotParts::All, s);
+        if (dspark_) { dspark_->copy_rings(SlotImage::Live, *lane, image, source, s); }
+        if (from.checkpoint) {
+            state_->copy_slot(SlotImage::Checkpoint, *lane, SlotImage::Checkpoint, source,
+                              SlotParts::All, s);
+            if (dspark_) {
+                dspark_->copy_rings(SlotImage::Checkpoint, *lane, SlotImage::Checkpoint, source, s);
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(s));
     } catch (...) {
         close_lane(*lane);
         throw;
     }
-    LaneControl& to = lanes_[static_cast<std::size_t>(*lane)];
-    to.position     = from.position;
-    to.history      = from.history;
+    LaneControl& to       = lanes_[static_cast<std::size_t>(*lane)];
+    to.position           = frontier;
+    to.history            = image == SlotImage::Live ? from.history : from.checkpoint_history;
+    to.checkpoint         = from.checkpoint;
+    to.checkpoint_history = from.checkpoint_history;
     return lane;
+}
+
+std::optional<std::int64_t> Program::checkpoint(Lane lane) const {
+    return lanes_.at(static_cast<std::size_t>(lane)).checkpoint;
+}
+
+void Program::restore_checkpoint(Lane lane) {
+    require_no_pending_verify();
+    LaneControl& l = open_control(lane);
+    if (!l.checkpoint) {
+        throw std::invalid_argument("DeepSeek program: the lane has no turn checkpoint");
+    }
+    cudaStream_t s = device_.stream;
+    state_->copy_slot(SlotImage::Live, lane, SlotImage::Checkpoint, lane, SlotParts::All, s);
+    if (dspark_) { dspark_->copy_rings(SlotImage::Live, lane, SlotImage::Checkpoint, lane, s); }
+    // The copies precede the lane's next forward on the same stream.
+    l.position = *l.checkpoint;
+    l.history  = l.checkpoint_history;
 }
 
 void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
@@ -800,12 +842,32 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     }
     const EngramFeeder::Segment segment{l.history, tokens};
     upload_columns(std::span(&segment, 1), t, WindowWrite::Stage);
-    // The commit column is the last one: the frontier the sub-chunk leaves.
-    std::int32_t* commit = words + std::ptrdiff_t{kInputRows} * t;
-    *commit              = t - 1;
-    ForwardBuffers& b    = forward_->buffers();
-    CUDA_CHECK(cudaMemcpyAsync(b.commit_columns.data, commit, sizeof(std::int32_t),
+    // The commit column is the last one: the frontier the sub-chunk leaves. A sampling
+    // sub-chunk completes a prompt of P positions and takes the lane's turn checkpoint at P - 1;
+    // its second entry, the column before, is that checkpoint's compressor commit.
+    const bool checkpoint = sample != nullptr;
+    std::int32_t* commit  = words + std::ptrdiff_t{kInputRows} * t;
+    commit[0]             = t - 1;
+    commit[1]             = t - 2;
+    ForwardBuffers& b     = forward_->buffers();
+    CUDA_CHECK(cudaMemcpyAsync(b.commit_columns.data, commit,
+                               (checkpoint && t >= 2 ? 2 : 1) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
+    std::vector<std::int32_t> checkpoint_history;
+    if (checkpoint) {
+        // The checkpoint's pending pairs are those of P - 1. Before the sub-chunk they are the
+        // lane's, which a one-column sub-chunk keeps; a longer one commits its column t - 2.
+        state_->copy_slot(SlotImage::Checkpoint, lane, SlotImage::Live, lane, SlotParts::Pending,
+                          s);
+        checkpoint_history = l.history;
+        checkpoint_history.insert(checkpoint_history.end(), tokens.begin(), tokens.end() - 1);
+        constexpr auto kHistory = static_cast<std::size_t>(kEngramMaxNgram - 1);
+        if (checkpoint_history.size() > kHistory) {
+            checkpoint_history.erase(checkpoint_history.begin(),
+                                     checkpoint_history.end() -
+                                         static_cast<std::ptrdiff_t>(kHistory));
+        }
+    }
 
     // The mask of the sampled token is built while the sub-chunk's forward runs; the helper's
     // round joins only the compute stream, so the host branch keeps running past it.
@@ -818,6 +880,19 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     {
         const std::int32_t first = Forward::feature_first(t);
         project_features(t, b.positions.slice(0, first, t - first));
+    }
+    if (checkpoint) {
+        // The rings at P serve P - 1: a later append at P - 1 reads window rows [P - 128,
+        // P - 2], all still present, and rewrites slot P - 1 before any read of it; the DSpark
+        // rings hold the same rows. Compressed rows and index keys need nothing: the pool is
+        // append-only and rows at positions P - 1 and later stay invisible until rewritten.
+        state_->copy_slot(SlotImage::Checkpoint, lane, SlotImage::Live, lane, SlotParts::Rings, s);
+        if (dspark_) { dspark_->copy_rings(SlotImage::Checkpoint, lane, SlotImage::Live, lane, s); }
+        if (t >= 2) {
+            forward_->commit(t, b.commit_columns.slice(0, 1, 1), 1, s, SlotImage::Checkpoint);
+        }
+        l.checkpoint         = p0 + t - 1;
+        l.checkpoint_history = std::move(checkpoint_history);
     }
 
     if (append.routes != nullptr) { emit_routes(p0, t, *append.routes); }

@@ -621,7 +621,7 @@ void Forward::helper_receive(std::int32_t layer, std::int32_t t, WindowWrite win
 #endif
 
 void Forward::commit(std::int32_t tokens, const Tensor& column_list, std::int32_t count,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, SlotImage image) {
     if (tokens < 1 || tokens > max_tokens_ || count < 1 || count > kMaxLanes) {
         throw std::invalid_argument(
             "DeepSeek forward: commit column count outside the round bounds");
@@ -632,9 +632,11 @@ void Forward::commit(std::int32_t tokens, const Tensor& column_list, std::int32_
     const Tensor lanes     = columns(buffers_.lanes, 0, t);
     for (std::int32_t source = 0; source < kPendingSources; ++source) {
         const auto s = static_cast<std::size_t>(source);
-        ops::kv_compress_commit(columns(buffers_.compressor_kv.at(s), 1, t),
-                                columns(buffers_.compressor_score.at(s), 1, t), positions, lanes,
-                                list, state_.pending(source), stream);
+        ops::kv_compress_commit(
+            columns(buffers_.compressor_kv.at(s), 1, t),
+            columns(buffers_.compressor_score.at(s), 1, t), positions, lanes, list,
+            image == SlotImage::Live ? state_.pending(source) : state_.checkpoint_pending(source),
+            stream);
     }
 }
 

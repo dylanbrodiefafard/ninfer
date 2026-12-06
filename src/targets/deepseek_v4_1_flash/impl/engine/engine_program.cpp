@@ -648,14 +648,26 @@ RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane, const Prepa
     plan.lane_ = lane;
     if (lane >= static_cast<std::uint32_t>(impl_->program.lanes()) || !base.reuse_) { return plan; }
     const Impl::LaneRecord& entry = impl_->records.at(lane);
-    if (entry.phase != Impl::Phase::Retained) { return plan; }
-    // Exact-prefix reuse at the current frontier only: the rings hold the window ending there,
-    // so no earlier position can be resumed. The append must produce a new last position.
+    if (entry.phase != Impl::Phase::Retained || !entry.lane) { return plan; }
+    // Exact-prefix reuse at the retained frontier, or else at the lane's turn checkpoint (its
+    // last prompt's position P - 1). The windows hold no other frontier. The append must produce
+    // a new last position.
     const std::span<const TokenId> incoming = prompt.token_ids();
-    const std::size_t frontier              = entry.tokens.size();
-    if (incoming.size() < frontier + static_cast<std::size_t>(Program::minimum_held_append()) ||
-        !std::equal(entry.tokens.begin(), entry.tokens.end(), incoming.begin())) {
-        return plan;
+    const auto extends                      = [&](std::size_t frontier) {
+        return frontier > 0 &&
+               incoming.size() >=
+                   frontier + static_cast<std::size_t>(Program::minimum_held_append()) &&
+               std::equal(entry.tokens.begin(),
+                          entry.tokens.begin() + static_cast<std::ptrdiff_t>(frontier),
+                          incoming.begin());
+    };
+    std::size_t frontier       = entry.tokens.size();
+    PrefixReusePath reuse_path = PrefixReusePath::AppendAtFrontier;
+    if (!extends(frontier)) {
+        const std::optional<std::int64_t> checkpoint = impl_->program.checkpoint(*entry.lane);
+        if (!checkpoint || !extends(static_cast<std::size_t>(*checkpoint))) { return plan; }
+        frontier   = static_cast<std::size_t>(*checkpoint);
+        reuse_path = PrefixReusePath::RestoreTurnCheckpoint;
     }
     // A disposable turn forks the retained lane into another lane, which needs a second lane and
     // room for the fork beside its source. Where the Engine can never provide both (one lane, or
@@ -670,7 +682,7 @@ RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane, const Prepa
     runtime::RequestPlanSummary& summary = plan.base_.summary_;
     summary.reusable_prompt_tokens       = static_cast<std::uint32_t>(frontier);
     summary.reuse_source                 = PrefixReuseSource::VramResident;
-    summary.disk_reuse_path              = PrefixReusePath::AppendAtFrontier;
+    summary.disk_reuse_path              = reuse_path;
     // The suffix's prefill steps replace the prompt's; finalization is one step at least.
     summary.service_work_quanta -= prefill_steps(summary.prompt_tokens);
     summary.service_work_quanta +=
@@ -771,11 +783,17 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
         throw std::logic_error("deepseek-v4.1-flash prefill prompt differs from its plan");
     }
     const std::uint32_t reuse = owned.summary().reusable_prompt_tokens;
+    const bool at_checkpoint =
+        owned.summary().disk_reuse_path == PrefixReusePath::RestoreTurnCheckpoint;
     // The continuation a reusing plan names must still be the lane's state: the retained lane it
-    // consumes, or the fork fork_retained_lane made of its source.
+    // consumes (at its frontier, or at its turn checkpoint), or the fork fork_retained_lane made.
     const auto holds_prefix = [&] {
-        return entry.tokens.size() == reuse &&
-               std::equal(entry.tokens.begin(), entry.tokens.end(), tokens.begin());
+        const bool frontier = at_checkpoint
+                                  ? entry.lane && impl_->program.checkpoint(*entry.lane) ==
+                                                      std::optional<std::int64_t>(reuse)
+                                  : entry.tokens.size() == reuse;
+        return frontier && entry.tokens.size() >= reuse &&
+               std::equal(entry.tokens.begin(), entry.tokens.begin() + reuse, tokens.begin());
     };
     entry.sampling = lane_sampling(base.sampling_, base.suppressed_tokens_, base.token_logprobs_);
     if (reuse == 0) {
@@ -788,7 +806,10 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
         }
         entry.calibration = {};
     } else if (forks_retained_lane(owned)) {
-        if (entry.phase != Impl::Phase::Forked || owned.lane_ == lane || !holds_prefix()) {
+        // A fork holds exactly its frontier's tokens at its live position.
+        if (entry.phase != Impl::Phase::Forked || owned.lane_ == lane ||
+            entry.tokens.size() != reuse ||
+            !std::equal(entry.tokens.begin(), entry.tokens.end(), tokens.begin())) {
             throw std::logic_error("deepseek-v4.1-flash fork plan does not match its lane");
         }
     } else {
@@ -796,6 +817,7 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
             !consumes_retained_lane(lane, owned) || !holds_prefix()) {
             throw std::logic_error("deepseek-v4.1-flash retained plan lost its source");
         }
+        if (at_checkpoint) { impl_->program.restore_checkpoint(*entry.lane); }
         if (!impl_->program.reopen_lane(*entry.lane, base.reserve_tokens_, entry.sampling)) {
             throw std::logic_error("deepseek-v4.1-flash admitted a continuation without pages");
         }
@@ -1063,21 +1085,27 @@ void EngineProgram::fork_retained_lane(std::uint32_t destination, std::uint32_t 
     Impl::LaneRecord& to         = impl_->record(destination);
     Impl::LaneRecord& from       = impl_->record(source);
     const std::uint32_t frontier = plan.summary().reusable_prompt_tokens;
+    const SlotImage image = plan.summary().disk_reuse_path == PrefixReusePath::RestoreTurnCheckpoint
+                                ? SlotImage::Checkpoint
+                                : SlotImage::Live;
     if (destination == source || from.phase != Impl::Phase::Retained || !from.lane ||
         to.phase != Impl::Phase::Idle || to.lane || !forks_retained_lane(plan) ||
-        plan.lane_ != source || frontier != from.tokens.size()) {
+        plan.lane_ != source ||
+        (image == SlotImage::Live
+             ? frontier != from.tokens.size()
+             : impl_->program.checkpoint(*from.lane) != std::optional<std::int64_t>(frontier))) {
         throw std::logic_error(
             "deepseek-v4.1-flash fork requires an idle destination and its retained source");
     }
     const RequestBasePlan& base = plan.base_;
     to.lane                     = impl_->program.fork_lane(
-        *from.lane, base.reserve_tokens_,
+        *from.lane, image, base.reserve_tokens_,
         lane_sampling(base.sampling_, base.suppressed_tokens_, base.token_logprobs_));
     if (!to.lane) {
         throw std::logic_error("deepseek-v4.1-flash admitted fork cannot open its destination");
     }
-    to.phase       = Impl::Phase::Forked;
-    to.tokens      = from.tokens;
+    to.phase = Impl::Phase::Forked;
+    to.tokens.assign(from.tokens.begin(), from.tokens.begin() + frontier);
     to.calibration = from.calibration;
     from.use_tick  = ++impl_->use_clock;
 }

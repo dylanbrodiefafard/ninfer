@@ -1383,15 +1383,17 @@ A completed or cancelled DeepSeek request that allows prefix reuse leaves its la
 exact state of the tokens it appended: its prompt and every published token but the last, or
 every published token when a cancellation lands after a round appended the last one. A request
 whose prompt extends those tokens by at least one token continues the lane and prefills only the
-extension (`cached_tokens` reports the reused length, `reuse_source` is `vram_resident`); any
-other prompt runs cold. Tool-using conversations keep every turn's reasoning in the prompt, so a
-client that sends back each assistant turn's `reasoning_content` and tool calls unchanged extends
-the retained frontier; a re-rendered turn that differs in any token does not. `cache_write: false`
+extension (`cached_tokens` reports the reused length, `reuse_source` is `vram_resident`,
+`prefix_reuse_path` is `append_frontier`). The lane also keeps a turn checkpoint at its last
+prompt's final position minus one, so a prompt that shares only the previous prompt up to its
+last token resumes there (`restore_turn_checkpoint`) and prefills the rest: a thinking turn whose
+reasoning the template drops from history, a client that omits `reasoning_content`, a reply
+re-rendered with different tokens, or a regenerated reply. Any other prompt runs cold. `cache_write: false`
 forks the retained lane into another lane and leaves it unchanged; where no fork can ever fit (a
 one-lane server, or an explicit pool smaller than the source plus the fork) and DeepSeek has no RAM
 tier, such a turn runs cold and may release the retained lane. Admission releases retained lanes, disposable branches first, then least recently used,
 when it needs their lane or pages. DeepSeek has no RAM or SSD KV tier, idle eviction, live
-suspension or context checkpoints.
+suspension or context-checkpoint ladder.
 
 qwen3.8-flash-next runs the same scheduler with its own Program: an ordinary decode round replays
 one graph; DFlash2 uses two graphs around the host n-gram gather, over all decode-ready lanes

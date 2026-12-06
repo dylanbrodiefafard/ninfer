@@ -14,6 +14,8 @@ constexpr std::int32_t kCodeRowBytes  = 64;
 constexpr std::int32_t kScaleRowBytes = 4;
 constexpr std::size_t kRingBytes    = static_cast<std::size_t>(kRingRowBytes) * ops::kSwaRingSlots;
 constexpr std::size_t kPendingBytes = static_cast<std::size_t>(kKvDim) * 2 * sizeof(float);
+// Bytes of one lane's slot, and per lane of an image: rings of every layer, then pending pairs.
+constexpr std::size_t kLaneSlotBytes = kLayers * kRingBytes + kPendingSources * kPendingBytes;
 // The planes of one source, in pool order.
 constexpr std::array<std::int32_t, 3> kPlaneRowBytes{kMainRowBytes, kCodeRowBytes, kScaleRowBytes};
 constexpr std::size_t kPlanesPerSource = kPlaneRowBytes.size();
@@ -40,7 +42,8 @@ State::State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_
         throw std::invalid_argument("DeepSeek state: lanes and pages must be positive");
     }
     const auto r = static_cast<std::size_t>(lanes);
-    slots_       = DeviceBuffer(kLayers * kRingBytes * r + kPendingSources * kPendingBytes * r);
+    // The live image, then the checkpoint image.
+    slots_ = DeviceBuffer(2 * kLaneSlotBytes * r);
     slots_.fill(0);
     auto* slot = static_cast<std::byte*>(slots_.p);
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
@@ -50,6 +53,8 @@ State::State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_
     }
     for (std::int32_t s = 0; s < kPendingSources; ++s) {
         pending_.at(static_cast<std::size_t>(s)) = Tensor(slot, DType::FP32, {kKvDim, 2, lanes});
+        checkpoint_pending_.at(static_cast<std::size_t>(s)) =
+            Tensor(slot + kLaneSlotBytes * r, DType::FP32, {kKvDim, 2, lanes});
         slot += kPendingBytes * r;
     }
 
@@ -161,26 +166,41 @@ void State::unmap_entries(std::int32_t lane, std::uint32_t first, std::uint32_t 
                                cudaMemcpyHostToDevice, stream));
 }
 
-void State::copy_lane(std::int32_t destination, std::int32_t source, std::int64_t positions,
-                      cudaStream_t stream) {
+void State::copy_pages(std::int32_t destination, std::int32_t source, std::int64_t positions,
+                       cudaStream_t stream) {
     if (destination == source || positions < 1) {
-        throw std::invalid_argument("DeepSeek state: a lane copy needs two lanes and positions");
+        throw std::invalid_argument("DeepSeek state: a page copy needs two lanes and positions");
     }
     const auto pages = static_cast<std::uint32_t>(pages_for(static_cast<std::uint64_t>(positions)));
     copy_paged_kv_allocation(allocation(source), allocation(destination), *pool_, pages, stream);
+}
+
+void State::copy_slot(SlotImage to, std::int32_t to_lane, SlotImage from, std::int32_t from_lane,
+                      SlotParts parts, cudaStream_t stream) {
+    static_cast<void>(allocation(to_lane));
+    static_cast<void>(allocation(from_lane));
+    if (to == from && to_lane == from_lane) {
+        throw std::invalid_argument("DeepSeek state: a slot copy onto itself");
+    }
     // The lane's block of every layer's ring, then of every pending source: equal-sized blocks
     // lanes blocks apart, one strided copy each.
-    const auto r           = static_cast<std::size_t>(lanes_);
-    const auto* base       = static_cast<const std::byte*>(slots_.p);
-    auto* mutable_base     = static_cast<std::byte*>(slots_.p);
-    const auto copy_blocks = [&](std::size_t offset, std::size_t block, std::size_t count) {
-        CUDA_CHECK(
-            cudaMemcpy2DAsync(mutable_base + offset + block * static_cast<std::size_t>(destination),
-                              block * r, base + offset + block * static_cast<std::size_t>(source),
-                              block * r, block, count, cudaMemcpyDeviceToDevice, stream));
+    const auto r          = static_cast<std::size_t>(lanes_);
+    auto* base            = static_cast<std::byte*>(slots_.p);
+    const auto image_base = [&](SlotImage image) {
+        return base + (image == SlotImage::Checkpoint ? kLaneSlotBytes * r : 0);
     };
-    copy_blocks(0, kRingBytes, kLayers);
-    copy_blocks(kLayers * kRingBytes * r, kPendingBytes, kPendingSources);
+    std::byte* to_base         = image_base(to);
+    const std::byte* from_base = image_base(from);
+    const auto copy_blocks     = [&](std::size_t offset, std::size_t block, std::size_t count) {
+        CUDA_CHECK(cudaMemcpy2DAsync(
+            to_base + offset + block * static_cast<std::size_t>(to_lane), block * r,
+            from_base + offset + block * static_cast<std::size_t>(from_lane), block * r, block,
+            count, cudaMemcpyDeviceToDevice, stream));
+    };
+    if (parts != SlotParts::Pending) { copy_blocks(0, kRingBytes, kLayers); }
+    if (parts != SlotParts::Rings) {
+        copy_blocks(kLayers * kRingBytes * r, kPendingBytes, kPendingSources);
+    }
 }
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

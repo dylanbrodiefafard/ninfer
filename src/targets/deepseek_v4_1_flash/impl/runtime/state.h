@@ -20,13 +20,21 @@
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
+// The two images of every lane's fixed slot: the live state the forwards read and write, and the
+// turn checkpoint, a copy the Program takes when a prompt completes.
+enum class SlotImage : std::uint8_t { Live, Checkpoint };
+
+// The parts of a slot a copy covers.
+enum class SlotParts : std::uint8_t { Rings, Pending, All };
+
 /**
  * Device state of `lanes` lanes over a pool of `pages` physical pages.
  *
  * Fixed slots: rings[L] is U8 [528, 256, lanes] (the E4M3/UE8M0-32 window row of position p of a
  * lane in slot p mod 256), and pending[s] FP32 [512, 2, lanes] the half-group of ratio-2 source s.
  * A lane's slot is therefore one 135,168-byte block per layer and one 4,096-byte block per
- * pending source, each lanes blocks apart.
+ * pending source, each lanes blocks apart. The checkpoint image repeats that layout after the live
+ * one; only copies (copy_slot) and the compressor commit into checkpoint_pending touch it.
  *
  * The pool is a core PagedKVPool (64 positions per page, one block-table row per lane) of twelve
  * storage planes, source-major: the main, index-code and index-scale planes of each KV source. A
@@ -70,12 +78,16 @@ public:
     // Returns every page of `lane` and clears its table row (enqueued on `stream`).
     void release(std::int32_t lane, cudaStream_t stream);
 
-    // Copies lane `source`'s fixed slot (rings and pending pairs) and the pages holding its
-    // positions [0, positions) into lane `destination`, which must already hold those positions
-    // and differ from the source. Enqueued on `stream`; both lanes must keep their pages until it
-    // completes.
-    void copy_lane(std::int32_t destination, std::int32_t source, std::int64_t positions,
-                   cudaStream_t stream);
+    // Copies the pages holding lane `source`'s positions [0, positions) into lane `destination`,
+    // which must already hold those positions and differ from the source. Enqueued on `stream`;
+    // both lanes must keep their pages until it completes.
+    void copy_pages(std::int32_t destination, std::int32_t source, std::int64_t positions,
+                    cudaStream_t stream);
+
+    // Copies `parts` of image `from` of lane `from_lane` over image `to` of lane `to_lane` (the
+    // two differ in image or lane), enqueued on `stream`.
+    void copy_slot(SlotImage to, std::int32_t to_lane, SlotImage from, std::int32_t from_lane,
+                   SlotParts parts, cudaStream_t stream);
 
     [[nodiscard]] const ops::SwaRing& ring(std::int32_t layer) const {
         return rings_.at(static_cast<std::size_t>(layer));
@@ -93,7 +105,12 @@ public:
         return pending_.at(static_cast<std::size_t>(source));
     }
 
-    // Device bytes of the fixed slots and of the pool's page planes.
+    // The checkpoint image's pending pairs of ratio-2 source s, FP32 [512, 2, lanes].
+    [[nodiscard]] Tensor& checkpoint_pending(std::int32_t source) {
+        return checkpoint_pending_.at(static_cast<std::size_t>(source));
+    }
+
+    // Device bytes of the fixed slots (both images) and of the pool's page planes.
     [[nodiscard]] std::size_t slot_bytes() const noexcept { return slots_.bytes; }
 
     [[nodiscard]] std::size_t pool_bytes() const noexcept { return pool_payload_bytes_; }
@@ -114,6 +131,7 @@ private:
     std::array<ops::SwaRing, kLayers> rings_{};
     std::array<ops::CompressedKvState, kKvSources> compressed_{};
     std::array<Tensor, kPendingSources> pending_{};
+    std::array<Tensor, kPendingSources> checkpoint_pending_{};
     std::vector<PagedKVAllocation> allocations_;
     // A table row of unmapped entries, the source of unmap_entries' uploads.
     std::vector<std::int32_t> unmapped_row_;

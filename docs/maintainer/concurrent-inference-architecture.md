@@ -158,8 +158,10 @@ lists the mapping) with completion reservation and chunked execution off:
 - **Retention.** A request that allows prefix reuse retains its Program lane at its published
   frontier (terminal resolution, or cancellation in or between rounds), trimmed to the pages of
   that frontier. A plan whose prompt extends the retained tokens by at least
-  `Program::minimum_held_append()` tokens reuses the lane (`VramResident`, `AppendAtFrontier`);
-  the window state allows no earlier frontier. `cache_write: false` forks the lane
+  `Program::minimum_held_append()` tokens reuses the lane (`VramResident`, `AppendAtFrontier`).
+  The only earlier frontier is the turn checkpoint (`RestoreTurnCheckpoint`): the prefill step
+  that completes a prompt of P positions snapshots the fixed slot and DSpark rings as their state
+  at P - 1, and the append-only pool needs no page copy to rewind there. `cache_write: false` forks the lane
   (`Program::fork_lane`: slot, DSpark rings and page copies) into another free lane; where no fork can ever fit (one lane, or a pool smaller than the
   source plus the fork) it plans cold. A cancelled prefill closes its lane. Without host tiers a retained lane's capture
   stores nothing, `preserve_retained_lane` is unreachable, and admission evicts retained lanes,

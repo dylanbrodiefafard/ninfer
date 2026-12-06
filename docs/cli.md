@@ -372,7 +372,9 @@ output through completion. Adaptive DSpark runs
 K0 at unmeasured batch sizes 13–16; an explicit fixed K1–5 is not limited by the adaptive table.
 A request that allows prefix reuse leaves its lane retained at the exact state of its prompt and
 output; a later prompt that extends exactly those tokens by at least one token prefills only the
-extension. Reuse is at that frontier only: a prompt that diverges anywhere before it runs cold.
+extension. The lane also keeps a turn checkpoint one token before its prompt's end, so a prompt
+that diverges at the previous prompt's last token (a re-rendered reply, dropped reasoning, a
+regenerated reply) prefills from there; one that diverges earlier runs cold.
 `--kv-ram-capacity`, `--kv-disk-capacity`, `--kv-idle-timeout` and their companions are rejected.
 
 **qwen3.8-27b.** `--kv-capacity N` controls the shared physical Main Text KV pool independently

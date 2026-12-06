@@ -326,12 +326,34 @@ public:
     [[nodiscard]] bool reopen_lane(Lane lane, std::int64_t reserve_tokens,
                                    const LaneSampling& sampling);
 
-    // Opens a free lane holding an independent copy of open lane `source`'s continuation state
-    // at its position, with reserve_tokens positions (as reopen_lane) and fresh penalty counts.
-    // nullopt when can_admit(reserve_tokens) is false. The source is unchanged. Returns with the
-    // copies complete. Throws std::invalid_argument as reopen_lane.
-    [[nodiscard]] std::optional<Lane> fork_lane(Lane source, std::int64_t reserve_tokens,
+    // Opens a free lane holding an independent copy of open lane `source`'s continuation state,
+    // at its position (image Live) or at its turn checkpoint (image Checkpoint), with
+    // reserve_tokens positions (as reopen_lane) and fresh penalty counts; the copy keeps the
+    // source's turn checkpoint. nullopt when can_admit(reserve_tokens) is false. The source is
+    // unchanged. Returns with the copies complete. Throws std::invalid_argument as reopen_lane,
+    // or for a Checkpoint fork of a lane without one.
+    [[nodiscard]] std::optional<Lane> fork_lane(Lane source, SlotImage image,
+                                                std::int64_t reserve_tokens,
                                                 const LaneSampling& sampling);
+
+    // ---- Turn checkpoint ------------------------------------------------------------------------
+    //
+    // The prefill_step that completes a prompt of P positions also snapshots the lane's fixed slot
+    // and DSpark rings as their state at frontier P - 1 into the lane's checkpoint image (about
+    // 5.6 MB of device copies), with the Engram history there. The pages need no copy: the pool
+    // is append-only, and rows at positions P - 1 and later stay invisible until a forward at
+    // those positions rewrites them. So a later request whose prompt shares only the first P - 1
+    // tokens (a re-rendered generation opener, a turn whose reasoning was dropped, a regenerated
+    // reply) resumes there exactly. The checkpoint lasts until the next completed prompt or the
+    // lane's close.
+
+    // The lane's turn checkpoint position, if any.
+    [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
+
+    // Rewinds the open lane to its turn checkpoint: its position, slot, DSpark rings and Engram
+    // history become those of the checkpoint; pages past it stay mapped (reopen_lane accounts for
+    // them). std::invalid_argument for a lane without one.
+    void restore_checkpoint(Lane lane);
 
     // Replaces the lane's sampling from its next sampled token on; std::invalid_argument for
     // invalid parameters.
@@ -468,6 +490,9 @@ private:
         LaneSampling sampling;
         // The last three tokens (the Engram n-gram history), oldest first.
         std::vector<std::int32_t> history;
+        // The turn checkpoint's position and its Engram history.
+        std::optional<std::int64_t> checkpoint;
+        std::vector<std::int32_t> checkpoint_history;
     };
 
     struct Graph {

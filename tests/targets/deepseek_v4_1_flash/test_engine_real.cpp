@@ -16,6 +16,10 @@
 //     disposable turn (cache_write: false) forks the lane and equals the turn that then consumes
 //     the unchanged source bitwise; a request cancelled between decode rounds stays reusable at
 //     its published frontier, and a request without prefix reuse reuses nothing;
+//   - turn checkpoint: after a reply long enough to wrap the sliding-window rings, a regenerated
+//     prompt and a prompt that diverges at the old prompt's last position resume at the
+//     checkpoint and equal their cold requests bitwise (the checkpoint sits at a sub-chunk
+//     boundary), consumed and forked;
 //   - constrained output: one decode batch of a JSON-schema request with thinking and a
 //     reasoning budget, the same schema without thinking, a DSML tool call and a plain request,
 //     sampled with p-less at temperature 1.5: every constrained output is valid.
@@ -99,6 +103,14 @@ ninfer::RequestOptions greedy(std::uint32_t outputs) {
     return options;
 }
 
+// Greedy without prefix reuse: the concurrency, capacity and cancellation cases compare cold
+// prefills, which a resumed retained lane or turn checkpoint would replace.
+ninfer::RequestOptions cold_greedy(std::uint32_t outputs) {
+    ninfer::RequestOptions options       = greedy(outputs);
+    options.execution.allow_prefix_reuse = false;
+    return options;
+}
+
 ninfer::EngineOptions engine_options(const char* artifact, const char* engram,
                                      std::uint32_t kv_tokens) {
     ninfer::EngineOptions options;
@@ -128,7 +140,7 @@ bool stable_arithmetic(const ninfer::EngineOptions& options) {
 Tokens generate(ninfer::Engine& engine, const Tokens& prompt, std::uint32_t outputs,
                 const std::string& label) {
     const ninfer::GenerationResult result =
-        engine.generate(engine.prepare_tokens(prompt, false), greedy(outputs));
+        engine.generate(engine.prepare_tokens(prompt, false), cold_greedy(outputs));
     require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
                 result.generated_token_ids.size() == outputs,
             label + ": output limit");
@@ -154,7 +166,7 @@ void concurrency(ninfer::Engine& engine, bool same_placement) {
     handles.reserve(prompts.size());
     for (const Tokens& prompt : prompts) {
         handles.push_back(
-            engine.submit(engine.prepare_tokens(prompt, false), greedy(kShortOutputs)));
+            engine.submit(engine.prepare_tokens(prompt, false), cold_greedy(kShortOutputs)));
     }
     for (std::size_t row = 0; row < handles.size(); ++row) {
         const ninfer::GenerationResult result = handles[row].wait();
@@ -196,7 +208,7 @@ void capacity_waits(const char* artifact, const char* engram) {
     handles.reserve(prompts.size());
     for (const Tokens& prompt : prompts) {
         handles.push_back(
-            engine.submit(engine.prepare_tokens(prompt, false), greedy(kWaitOutputs)));
+            engine.submit(engine.prepare_tokens(prompt, false), cold_greedy(kWaitOutputs)));
     }
     std::uint32_t waited = 0;
     for (std::uint32_t i = 0; i < 3; ++i) {
@@ -275,8 +287,7 @@ void retention(ninfer::Engine& engine, bool same_placement) {
     const Tokens head                        = prompt_tokens(kAligned, 600);
     const Tokens tail                        = suffix_tokens(700, 601);
     const Tokens whole                       = concat({&head, &tail});
-    ninfer::RequestOptions cold              = greedy(kShortOutputs);
-    cold.execution.allow_prefix_reuse        = false;
+    const ninfer::RequestOptions cold        = cold_greedy(kShortOutputs);
     const ninfer::GenerationResult reference = run(engine, whole, cold, "cold whole prompt");
     require(reference.reused_prompt_tokens == 0, "a request without prefix reuse reused a lane");
     (void)run(engine, head, greedy(1), "aligned first turn");
@@ -329,6 +340,58 @@ void retention(ninfer::Engine& engine, bool same_placement) {
                    "continuation of a cancelled request");
     std::cout << "retention: aligned continuation, fork and cancelled frontier reused"
               << (same_placement ? "; continuation and fork equal to their references\n" : "\n");
+}
+
+void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
+    // The prompt ends one token past a sub-chunk boundary, so its checkpoint (position P - 1)
+    // resumes exactly where the cold request's second sub-chunk starts.
+    constexpr std::uint32_t kBoundary = 4096;
+    const Tokens prompt               = prompt_tokens(kBoundary + 1, 700);
+    const Tokens shared(prompt.begin(), prompt.begin() + kBoundary);
+    // Two prompts that diverge at P - 1: one forked, one consumed. Each turn retains its own
+    // checkpoint, so distinct tails keep the consumed turn from resuming the fork's.
+    const Tokens fork_tail            = suffix_tokens(300, 701);
+    const Tokens consume_tail         = suffix_tokens(300, 702);
+    const Tokens fork_prompt          = concat({&shared, &fork_tail});
+    const Tokens consume_prompt       = concat({&shared, &consume_tail});
+    const ninfer::RequestOptions cold = cold_greedy(kShortOutputs);
+    const Tokens regenerate_reference =
+        run(engine, prompt, cold, "cold prompt").generated_token_ids;
+    const Tokens fork_reference =
+        run(engine, fork_prompt, cold, "cold forked prompt").generated_token_ids;
+    const Tokens consume_reference =
+        run(engine, consume_prompt, cold, "cold consumed prompt").generated_token_ids;
+
+    // 300 output tokens overwrite more than the 256-slot rings' window of the prompt end.
+    (void)run(engine, prompt, greedy(300), "long first reply");
+    const auto require_checkpoint = [](const ninfer::GenerationResult& result,
+                                       const std::string& label) {
+        require(result.prefix_reuse_source == ninfer::PrefixReuseSource::VramResident &&
+                    result.prefix_reuse_path == ninfer::PrefixReusePath::RestoreTurnCheckpoint &&
+                    result.reused_prompt_tokens == kBoundary,
+                label + ": did not resume at the turn checkpoint (reused " +
+                    std::to_string(result.reused_prompt_tokens) + ")");
+    };
+    const ninfer::GenerationResult regenerated =
+        run(engine, prompt, greedy(kShortOutputs), "regenerated reply");
+    require_checkpoint(regenerated, "regenerated reply");
+    ninfer::RequestOptions disposable     = greedy(kShortOutputs);
+    disposable.execution.cache_write      = false;
+    const ninfer::GenerationResult forked = run(engine, fork_prompt, disposable, "diverged fork");
+    require_checkpoint(forked, "diverged fork");
+    const ninfer::GenerationResult consumed =
+        run(engine, consume_prompt, greedy(kShortOutputs), "diverged turn");
+    require_checkpoint(consumed, "diverged turn");
+    if (same_placement) {
+        require_equal(regenerated.generated_token_ids, regenerate_reference,
+                      "regenerated reply against the cold prompt");
+        require_equal(forked.generated_token_ids, fork_reference,
+                      "diverged fork against the cold prompt");
+        require_equal(consumed.generated_token_ids, consume_reference,
+                      "diverged turn against the cold prompt");
+    }
+    std::cout << "turn checkpoint: regenerated, forked and consumed at position " << kBoundary
+              << (same_placement ? "; equal to the cold requests\n" : "\n");
 }
 
 void chat(ninfer::Engine& engine) {
@@ -492,6 +555,7 @@ int main() {
             concurrency(engine, stable_arithmetic(options));
             cancellation(engine, stable_arithmetic(options));
             retention(engine, stable_arithmetic(options));
+            turn_checkpoint(engine, stable_arithmetic(options));
             chat(engine);
             score(engine);
             constrained(engine);
@@ -507,6 +571,7 @@ int main() {
             concurrency(engine, stable_arithmetic(options));
             cancellation(engine, stable_arithmetic(options));
             retention(engine, stable_arithmetic(options));
+            turn_checkpoint(engine, stable_arithmetic(options));
             constrained(engine);
         }
     } catch (const std::exception& error) {

@@ -438,7 +438,8 @@ do not imply room for 16 maximum-length requests. With the DSpark companion, ada
 C16 and the 3M pool await qualification on the product path. A finished request keeps its lane in
 VRAM at the exact state of its prompt and every output token but the last, so an agent's next turn that extends the
 conversation prefills only its new tokens (`cached_tokens` in the usage reports the reused
-length); a turn that edits earlier content runs cold. Retained lanes give way, least recently
+length). A turn that re-renders or regenerates the last reply resumes from a snapshot taken at
+the end of the previous prompt; one that edits earlier content runs cold. Retained lanes give way, least recently
 used first, to requests that need their lane or pages. DeepSeek has no RAM or SSD KV tier.
 
 ## Docker

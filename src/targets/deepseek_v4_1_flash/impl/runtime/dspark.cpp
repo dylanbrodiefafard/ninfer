@@ -125,12 +125,14 @@ std::size_t Dspark::workspace_bytes(std::int32_t lanes) {
 }
 
 std::size_t Dspark::device_bytes(std::int32_t lanes) {
-    return workspace_bytes(lanes) + kDsparkStages * kRingBytes * static_cast<std::size_t>(lanes);
+    return workspace_bytes(lanes) +
+           2 * kDsparkStages * kRingBytes * static_cast<std::size_t>(lanes);
 }
 
 Dspark::Dspark(const ModelView& model, const ExpertPlacement& experts, std::int32_t lanes)
     : model_(model), weights_(companion(model)), experts_(experts), lanes_(checked_lanes(lanes)),
-      rings_storage_(kDsparkStages * kRingBytes * static_cast<std::size_t>(lanes)),
+      // The live rings, then the checkpoint image.
+      rings_storage_(2 * kDsparkStages * kRingBytes * static_cast<std::size_t>(lanes)),
       arena_(workspace_bytes(lanes)) {
     auto* slot = static_cast<std::byte*>(rings_storage_.p);
     for (ops::SwaRing& ring : rings_) {
@@ -155,18 +157,23 @@ Dspark::Dspark(const ModelView& model, const ExpertPlacement& experts, std::int3
                           cudaMemcpyHostToDevice));
 }
 
-void Dspark::copy_lane(std::int32_t destination, std::int32_t source, cudaStream_t stream) {
-    if (destination == source || destination < 0 || destination >= lanes_ || source < 0 ||
-        source >= lanes_) {
-        throw std::invalid_argument("DSpark: a ring copy needs two distinct lanes");
+void Dspark::copy_rings(SlotImage to, std::int32_t to_lane, SlotImage from, std::int32_t from_lane,
+                        cudaStream_t stream) {
+    if (to_lane < 0 || to_lane >= lanes_ || from_lane < 0 || from_lane >= lanes_ ||
+        (to == from && to_lane == from_lane)) {
+        throw std::invalid_argument("DSpark: a ring copy needs two distinct lane images");
     }
     // Each stage's ring holds the lanes' blocks consecutively, so a lane's blocks are one
-    // strided copy across the stages.
+    // strided copy across the stages; the checkpoint image follows the live one.
     const std::size_t pitch = kRingBytes * static_cast<std::size_t>(lanes_);
     auto* base              = static_cast<std::byte*>(rings_storage_.p);
-    CUDA_CHECK(cudaMemcpy2DAsync(base + kRingBytes * static_cast<std::size_t>(destination), pitch,
-                                 base + kRingBytes * static_cast<std::size_t>(source), pitch,
-                                 kRingBytes, kDsparkStages, cudaMemcpyDeviceToDevice, stream));
+    const auto image_base   = [&](SlotImage image) {
+        return base + (image == SlotImage::Checkpoint ? kDsparkStages * pitch : 0);
+    };
+    CUDA_CHECK(
+        cudaMemcpy2DAsync(image_base(to) + kRingBytes * static_cast<std::size_t>(to_lane), pitch,
+                          image_base(from) + kRingBytes * static_cast<std::size_t>(from_lane),
+                          pitch, kRingBytes, kDsparkStages, cudaMemcpyDeviceToDevice, stream));
 }
 
 void Dspark::project(const Tensor& features, const Tensor& positions, const Tensor& lanes,

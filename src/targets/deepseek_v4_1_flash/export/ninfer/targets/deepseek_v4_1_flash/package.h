@@ -11,6 +11,7 @@
 //   plan_request_base                          host plan: pages for prompt + output - 1 tokens
 //   plan_request_for_lane                      exact-prefix reuse of the lane's retained state
 //                                              at its frontier (VramResident, AppendAtFrontier)
+//                                              or turn checkpoint (RestoreTurnCheckpoint)
 //   can_admit_lane(_after_*)                   Program::can_admit for a free lane,
 //                                              Program::can_reopen for a consumed retained
 //                                              lane; releasing retained lanes credits their
@@ -39,7 +40,9 @@
 // Program lane at the exact state of the tokens it appended: its prompt and every published token
 // but the last, or every published token when a cancelled round appended the last one. A later
 // request whose prompt extends those tokens by at least Program::minimum_held_append() tokens
-// continues the lane; a disposable request (cache_write: false) forks it into another lane and
+// continues the lane; one that extends only the tokens before the lane's turn checkpoint (its last
+// prompt's final position minus one, Program::checkpoint) rewinds the lane there first; a
+// disposable request (cache_write: false) forks it into another lane and
 // leaves it unchanged. A cancelled prefill, a request without prefix reuse and a failed request
 // release their lanes.
 
@@ -291,7 +294,7 @@ public:
 
     void evict_retained_lane(std::uint32_t lane);
 
-    // Retention is exact at the frontier only; a closed turn needs no cut.
+    // The turn checkpoint is taken at every completed prompt, so a closed turn needs no cut.
     void mark_turn_closed(std::uint32_t /*lane*/) noexcept {}
 
     // Without a host tier nothing is stored: *ram_id is 0, nothing is deferred, and the executor

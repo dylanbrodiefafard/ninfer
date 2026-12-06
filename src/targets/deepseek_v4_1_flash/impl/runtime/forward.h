@@ -260,8 +260,9 @@ public:
      * column c's projections when its position is even (kv_compress_commit). 1 <= count <=
      * kMaxLanes. The projections must still be those of that call.
      */
+    // `image` selects the State's live pending pairs or its checkpoint image's.
     void commit(std::int32_t tokens, const Tensor& column_list, std::int32_t count,
-                cudaStream_t stream);
+                cudaStream_t stream, SlotImage image = SlotImage::Live);
 
     // Enqueues the head over forward columns [first, first + count), count <= head_columns, into
     // buffers().logits [129280, count] (BF16).
