@@ -13,6 +13,14 @@
 
 namespace ninfer::runtime::kv_tiers {
 
+// The kind of an entry's rewrite checkpoint, a frontier before the execution frontier whose
+// complete state the entry also holds: a turn closure (restored through RestoreTurnCheckpoint)
+// or a response replay (RestoreResponseCheckpoint). The value is part of the entry layouts.
+enum class RewriteCheckpointKind : std::uint8_t {
+    TurnClosure,
+    ResponseReplay,
+};
+
 // The kind of a stored context checkpoint head (a frontier other than the entry's execution
 // frontier and rewrite checkpoint). The value is part of the RAM entry and disk meta layouts.
 enum class ContextCheckpointKind : std::uint32_t {

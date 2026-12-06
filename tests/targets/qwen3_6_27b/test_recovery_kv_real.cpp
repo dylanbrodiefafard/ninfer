@@ -527,7 +527,7 @@ void exercise_live_continuation(execution::ProgramImplCore& program, family::Fro
         require(!caller_allocation_failed,
                 "suspended-window planning allocated optional image descriptors");
         if (fault == AllocationFault::Resume) {
-            using Ram = family::detail::KVRamCache;
+            using Ram = ninfer::runtime::kv_tiers::KVRamCache;
             Ram::test_fail_next_restore_metadata_allocation();
             const bool started = program.start_resume(1, owner, restore);
             require(!Ram::test_restore_metadata_failure_pending() && !started &&

@@ -49,9 +49,9 @@
 #include "ninfer/types.h"
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/types.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_snapshot.h"
+#include "runtime/kv_tiers/kv_disk_snapshot.h"
 #include "targets/qwen3_6/impl/runtime/kv_gpu_snapshot.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_snapshot.h"
+#include "runtime/kv_tiers/kv_ram_snapshot.h"
 #include <ninfer/targets/deepseek_v4_1_flash/frontend.h>
 
 #include <chrono>
@@ -364,18 +364,18 @@ public:
     // executor. A returned delay asks for another poll unless ingress wakes the worker first.
     [[nodiscard]] std::optional<std::chrono::milliseconds> poll_idle_expert_movement();
 
-    [[nodiscard]] qwen3_6::detail::KvRamSnapshot kv_ram_snapshot() const noexcept { return {}; }
+    [[nodiscard]] runtime::kv_tiers::KvRamSnapshot kv_ram_snapshot() const noexcept { return {}; }
 
-    [[nodiscard]] qwen3_6::detail::KvRamCopySeconds harvest_kv_ram_copy_seconds() noexcept {
+    [[nodiscard]] runtime::kv_tiers::KvRamCopySeconds harvest_kv_ram_copy_seconds() noexcept {
         return {};
     }
 
-    [[nodiscard]] std::optional<qwen3_6::detail::KvDiskSnapshot>
+    [[nodiscard]] std::optional<runtime::kv_tiers::KvDiskSnapshot>
     try_kv_disk_snapshot() const noexcept {
         return std::nullopt;
     }
 
-    [[nodiscard]] qwen3_6::detail::KvDiskCopySeconds harvest_kv_disk_copy_seconds() noexcept {
+    [[nodiscard]] runtime::kv_tiers::KvDiskCopySeconds harvest_kv_disk_copy_seconds() noexcept {
         return {};
     }
 

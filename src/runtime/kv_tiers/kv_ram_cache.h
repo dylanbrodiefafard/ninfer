@@ -5,9 +5,9 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
-#include "targets/qwen3_6/impl/runtime/context_checkpoint.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_snapshot.h"
-#include "targets/qwen3_6/impl/runtime/prefix_identity.h"
+#include "runtime/kv_tiers/reuse_readiness.h"
+#include "runtime/kv_tiers/kv_ram_snapshot.h"
+#include "runtime/kv_tiers/prefix_identity.h"
 
 #include "ninfer/types.h"
 
@@ -24,7 +24,7 @@
 
 #include <cuda_runtime_api.h>
 
-namespace ninfer::targets::qwen3_6::detail {
+namespace ninfer::runtime::kv_tiers {
 
 struct RamLadderHead {
     std::uint32_t frontier = 0;
@@ -102,7 +102,7 @@ struct RamCaptureSource {
 
     std::span<const TokenId> ledger;
     // The ledger's target identity, stored as its packed image; null for a token-only identity.
-    const ::ninfer::runtime::kv_tiers::PrefixIdentityImage* identity = nullptr;
+    const PrefixIdentityImage* identity = nullptr;
     PrefixHash128 hash_f{};
     PrefixHash128 hash_c{};
     bool hash_c_valid = false;
@@ -219,8 +219,7 @@ public:
     KVRamCache& operator=(KVRamCache&&)      = delete;
 
     // The longest ready exact match of the query's prefix among unclaimed entries.
-    [[nodiscard]] std::optional<RamMatch>
-    plan_match(const ::ninfer::runtime::kv_tiers::PrefixQuery& query);
+    [[nodiscard]] std::optional<RamMatch> plan_match(const PrefixQuery& query);
 
     // Entries leave the index without waiting: a consumed, discarded or evicted entry is
     // retired, and its pinned block is freed once its copy and block fences have completed and
@@ -253,8 +252,8 @@ public:
     [[nodiscard]] RamCaptureResult capture(const RamCaptureSource& source);
     [[nodiscard]] bool is_system_prompt(std::uint64_t entry_id) const;
     // Whether a system-prompt entry holds exactly the query's first `frontier` positions.
-    [[nodiscard]] bool has_system_prompt(const ::ninfer::runtime::kv_tiers::PrefixQuery& query,
-                                         std::uint32_t frontier, PrefixHash128 hash) const;
+    [[nodiscard]] bool has_system_prompt(const PrefixQuery& query, std::uint32_t frontier,
+                                         PrefixHash128 hash) const;
     bool evict_system_prompt();
     // Ordinary conversations only; system snapshots never enter disk spill enumeration.
     [[nodiscard]] std::vector<std::uint64_t> fifo_ids() const;
@@ -520,4 +519,4 @@ private:
     mutable std::atomic<bool> copy_sync_entered_{false};
 };
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

@@ -15,14 +15,14 @@
 
 namespace ninfer::targets::qwen3_6::detail {
 
-using ::ninfer::runtime::kv_tiers::ContextCheckpointKind;
-using ::ninfer::runtime::kv_tiers::is_complete_checkpoint_restore;
-using ::ninfer::runtime::kv_tiers::is_rewrite_checkpoint_restore;
-using ::ninfer::runtime::kv_tiers::is_staged_checkpoint_restore;
-using ::ninfer::runtime::kv_tiers::mtp_complete_checkpoint_ready;
-using ::ninfer::runtime::kv_tiers::mtp_prefix_reuse_ready;
-using ::ninfer::runtime::kv_tiers::reuse_path_for_context_checkpoint_kind;
-using ::ninfer::runtime::kv_tiers::ReuseBackendPolicy;
+using runtime::kv_tiers::ContextCheckpointKind;
+using runtime::kv_tiers::is_complete_checkpoint_restore;
+using runtime::kv_tiers::is_rewrite_checkpoint_restore;
+using runtime::kv_tiers::is_staged_checkpoint_restore;
+using runtime::kv_tiers::mtp_complete_checkpoint_ready;
+using runtime::kv_tiers::mtp_prefix_reuse_ready;
+using runtime::kv_tiers::reuse_path_for_context_checkpoint_kind;
+using runtime::kv_tiers::ReuseBackendPolicy;
 
 struct PrefillReuseHead {
     std::uint32_t frontier     = 0;
@@ -272,14 +272,14 @@ decide_resident_reuse(const ResidentReuseState& state, const PreparedPromptData&
         throw std::invalid_argument("prompt prefix hash chain does not cover the prompt");
     }
     const ReuseBackendPolicy policy{backend, mtp_cache_present, dflash_present};
-    const ::ninfer::runtime::kv_tiers::ReuseReadiness readiness{
+    const runtime::kv_tiers::ReuseReadiness readiness{
         .mtp_kv_valid            = state.mtp_kv_valid,
         .dflash_context_frontier = state.dflash_context_frontier,
         .tail_hidden_valid       = state.tail_hidden_valid,
     };
     const auto ready = [&](ninfer::PrefixReusePath path, std::uint32_t frontier) {
-        return ::ninfer::runtime::kv_tiers::reuse_candidate_ready(readiness, path, frontier,
-                                                                  prompt.token_ids.size(), policy);
+        return runtime::kv_tiers::reuse_candidate_ready(readiness, path, frontier,
+                                                        prompt.token_ids.size(), policy);
     };
     const bool current_matches =
         state.execution_frontier != 0 &&

@@ -3,9 +3,9 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_format.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_snapshot.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_disk_format.h"
+#include "runtime/kv_tiers/kv_disk_snapshot.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
 
 #include "ninfer/types.h"
 
@@ -36,7 +36,7 @@
 
 #include <cuda_runtime_api.h>
 
-namespace ninfer::targets::qwen3_6::detail {
+namespace ninfer::runtime::kv_tiers {
 
 struct UninitializedBytes {
     UninitializedBytes() = default;
@@ -262,7 +262,7 @@ struct DiskOpenConfig {
     std::uint32_t max_context  = 0;
     KVRamCache* ram            = nullptr;
     // The target's identity codec, or null for a token-only identity; it outlives the cache.
-    const ::ninfer::runtime::kv_tiers::PrefixIdentityCodec* identity_codec = nullptr;
+    const PrefixIdentityCodec* identity_codec = nullptr;
     DiskFingerprint fingerprint;
     const PagedKVPool* text_pool       = nullptr;
     const PagedKVPool* backend_pool    = nullptr;
@@ -286,8 +286,7 @@ public:
     KVDiskCache& operator=(KVDiskCache&&)      = delete;
 
     // The longest ready exact match of the query's prefix among unclaimed available entries.
-    [[nodiscard]] std::optional<DiskMatch>
-    plan_match(const ::ninfer::runtime::kv_tiers::PrefixQuery& query);
+    [[nodiscard]] std::optional<DiskMatch> plan_match(const PrefixQuery& query);
     // A nonzero `expected_committed_generation` that no longer matches the entry (a claim that
     // landed during an idle rewrite whose rollback failed) throws CacheRestoreFailure.
     [[nodiscard]] std::optional<DiskRestoredHost>
@@ -1577,4 +1576,4 @@ DiskFingerprint make_disk_fingerprint(std::string model_id, std::string weights_
                                       const CyclicKVCache* cyclic,
                                       DiskAttentionProfile attention = {});
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

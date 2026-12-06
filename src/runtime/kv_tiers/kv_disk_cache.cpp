@@ -1,5 +1,5 @@
-#include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
-#include "targets/qwen3_6/impl/runtime/cache_cuda_event.h"
+#include "runtime/kv_tiers/kv_disk_cache.h"
+#include "runtime/kv_tiers/cache_cuda_event.h"
 
 #include "core/device.h"
 #include "core/host_copy.h"
@@ -40,9 +40,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace ninfer::targets::qwen3_6::detail {
-
-namespace kv_tiers = ::ninfer::runtime::kv_tiers;
+namespace ninfer::runtime::kv_tiers {
 
 namespace {
 
@@ -2390,8 +2388,8 @@ bool KVDiskCache::load_entry(std::uint64_t entry_id) {
             }
             const std::span<const std::byte> identity(
                 reinterpret_cast<const std::byte*>(bytes.data()), bytes.size());
-            if (!kv_tiers::stored_identity_valid(config_.identity_codec, identity,
-                                                 static_cast<std::size_t>(meta.ledger_frontier))) {
+            if (!stored_identity_valid(config_.identity_codec, identity,
+                                       static_cast<std::size_t>(meta.ledger_frontier))) {
                 note_drop(KvDiskDropReason::IndexLoad);
                 return false;
             }
@@ -4450,7 +4448,7 @@ bool KVDiskCache::decode_state_parallel(std::vector<StateDecodeJob>& jobs) {
     return true;
 }
 
-std::optional<DiskMatch> KVDiskCache::plan_match(const kv_tiers::PrefixQuery& query) {
+std::optional<DiskMatch> KVDiskCache::plan_match(const PrefixQuery& query) {
     const auto hash_chain = query.hash_chain;
     std::lock_guard lock(mutex_);
     if (fail_next_plan_metadata_allocation_.exchange(false, std::memory_order_acq_rel)) {
@@ -4461,7 +4459,7 @@ std::optional<DiskMatch> KVDiskCache::plan_match(const kv_tiers::PrefixQuery& qu
         const IndexEntry& record = require(id);
         if (record.pinned || record.unavailable) { continue; }
         const DiskMeta& meta = record.meta;
-        kv_tiers::ReuseReadiness state;
+        ReuseReadiness state;
         state.mtp_kv_valid            = meta.mtp_kv_valid;
         state.dflash_context_frontier = meta.dflash_context_frontier;
         state.tail_hidden_valid =
@@ -4495,12 +4493,12 @@ std::optional<DiskMatch> KVDiskCache::plan_match(const kv_tiers::PrefixQuery& qu
         candidate.hash_f               = meta.hash_f;
         candidate.execution_frontier   = meta.execution_frontier;
         const auto consider            = [&](PrefixReusePath path, std::uint32_t base) {
-            if (base == 0 || !kv_tiers::reuse_candidate_ready(state, path, base,
-                                                              query.tokens.size(), query.policy)) {
+            if (base == 0 ||
+                !reuse_candidate_ready(state, path, base, query.tokens.size(), query.policy)) {
                 return;
             }
             ++exact_comparisons_;
-            if (!kv_tiers::query_matches(query, {record.ledger, record.identity}, base)) { return; }
+            if (!query_matches(query, {record.ledger, record.identity}, base)) { return; }
             if (base > candidate.reuse_base) {
                 candidate.reuse      = path;
                 candidate.reuse_base = base;
@@ -6252,16 +6250,14 @@ bool KVDiskCache::install_spill_session(SpillSession session, std::unique_lock<s
             session.child_id       = *id;
             session.draft.entry_id = session.child_id;
         } else {
-            const IndexEntry& parent  = require(ticket);
-            const DiskMeta& committed = parent.meta;
-            const std::uint32_t e     = committed.execution_frontier;
-            const std::uint32_t e2    = session.host.execution_frontier;
-            const std::uint32_t shared =
-                static_cast<std::uint32_t>(kv_tiers::stored_longest_matching_prefix(
-                    config_.identity_codec, {session.host.ledger, session.host.identity},
-                    {parent.ledger, parent.identity},
-                    static_cast<std::size_t>(std::min(e, e2)) + 1U));
-            const bool claimed_parent = parent.pinned;
+            const IndexEntry& parent   = require(ticket);
+            const DiskMeta& committed  = parent.meta;
+            const std::uint32_t e      = committed.execution_frontier;
+            const std::uint32_t e2     = session.host.execution_frontier;
+            const std::uint32_t shared = static_cast<std::uint32_t>(stored_longest_matching_prefix(
+                config_.identity_codec, {session.host.ledger, session.host.identity},
+                {parent.ledger, parent.identity}, static_cast<std::size_t>(std::min(e, e2)) + 1U));
+            const bool claimed_parent  = parent.pinned;
             if (!claimed_parent && e2 == e && shared >= e) {
                 // MTP slot E-1 also consumes ledger[E]. The execution-prefix
                 // identity alone does not prove the bridge tail is unchanged.
@@ -6301,12 +6297,12 @@ bool KVDiskCache::install_spill_session(SpillSession session, std::unique_lock<s
         session.draft.rewrite_kind            = session.host.rewrite_kind;
         session.draft.rewrite_frontier        = session.host.rewrite_frontier;
         session.draft.hash_c_valid            = session.host.rewrite_valid;
-        const kv_tiers::StoredPrefix host_prefix{session.host.ledger, session.host.identity};
-        session.draft.hash_f = kv_tiers::stored_prefix_hash_at(config_.identity_codec, host_prefix,
-                                                               session.host.execution_frontier);
+        const StoredPrefix host_prefix{session.host.ledger, session.host.identity};
+        session.draft.hash_f = stored_prefix_hash_at(config_.identity_codec, host_prefix,
+                                                     session.host.execution_frontier);
         if (session.host.rewrite_valid && session.host.rewrite_frontier != 0) {
-            session.draft.hash_c = kv_tiers::stored_prefix_hash_at(
-                config_.identity_codec, host_prefix, session.host.rewrite_frontier);
+            session.draft.hash_c = stored_prefix_hash_at(config_.identity_codec, host_prefix,
+                                                         session.host.rewrite_frontier);
         }
 
         const std::uint32_t share = session.action == SpillSession::Action::Create ||
@@ -10274,4 +10270,4 @@ void KVDiskCache::test_set_stopping() {
     idle_cv_.notify_all();
 }
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

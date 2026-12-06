@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace ninfer::targets::qwen3_6::detail {
+namespace ninfer::runtime::kv_tiers {
 
 struct KvRamCopySeconds {
     double save = 0;
@@ -29,4 +29,4 @@ struct KvRamSnapshot {
     double load_seconds = 0;
 };
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

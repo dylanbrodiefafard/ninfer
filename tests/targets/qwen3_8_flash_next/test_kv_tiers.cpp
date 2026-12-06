@@ -6,7 +6,8 @@
 #include "core/cuda_event.h"
 #include "cuda_stream_gate.h"
 #include "core/device.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
+#include "runtime/kv_tiers/kv_disk_cache.h"
+#include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 
 #include <algorithm>
 #include <array>
@@ -22,8 +23,9 @@
 #include <vector>
 
 namespace {
-namespace fn   = ninfer::targets::qwen3_8_flash_next;
-namespace tier = ninfer::targets::qwen3_6::detail;
+namespace fn     = ninfer::targets::qwen3_8_flash_next;
+namespace tier   = ninfer::runtime::kv_tiers;
+namespace family = ninfer::targets::qwen3_6::detail;
 
 void require(bool value, const char* message) {
     if (!value) { throw std::runtime_error(message); }
@@ -131,7 +133,7 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
             prompt.positions[axis * 70 + static_cast<std::size_t>(p)] = p;
         }
     }
-    tier::ResidentPrefixIdentity identity;
+    family::ResidentPrefixIdentity identity;
     identity.assign(prompt);
     identity.truncate(66);
     tier::RamCaptureSource source;
@@ -141,11 +143,11 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
     source.tail_hidden_valid  = true;
     source.ledger             = std::span(prompt.token_ids).first(66);
     source.identity           = &identity;
-    source.hash_f             = tier::prefix_hash_at(source.ledger, identity, 65);
+    source.hash_f             = family::prefix_hash_at(source.ledger, identity, 65);
     source.rewrite_valid      = true;
     source.rewrite_frontier   = 63;
     source.hash_c_valid       = true;
-    source.hash_c             = tier::prefix_hash_at(source.ledger, identity, 63);
+    source.hash_c             = family::prefix_hash_at(source.ledger, identity, 63);
     source.text               = &state.pages(source_lane);
     source.text_pool          = &state.pool();
     source.flash_next_state   = bytes(current);
@@ -153,7 +155,7 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
     source.stream             = device.copy_stream;
     tier::RamLadderHead head;
     head.frontier         = 64;
-    head.hash             = tier::prefix_hash_at(source.ledger, identity, 64);
+    head.hash             = family::prefix_hash_at(source.ledger, identity, 64);
     head.kind             = tier::ContextCheckpointKind::TurnRollback;
     head.flash_next_state = bytes(rollback);
     source.ladder_heads.push_back(head);
@@ -224,7 +226,7 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
     config.compress           = codec;
     config.max_context        = 256;
     config.ram                = &ram;
-    config.identity_codec     = &tier::prefix_identity_codec();
+    config.identity_codec     = &family::prefix_identity_codec();
     config.text_pool          = &state.pool();
     config.logical_page_bytes = ninfer::paged_kv_logical_page_bytes(state.pool());
     config.fingerprint        = tier::make_disk_fingerprint(
@@ -243,7 +245,7 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
     }
     tier::KVDiskCache reopened(config);
     const auto match =
-        reopened.plan_match(tier::prefix_query(prompt, tier::prefix_hash_chain(prompt)));
+        reopened.plan_match(family::prefix_query(prompt, family::prefix_hash_chain(prompt)));
     require(match.has_value() && match->reuse_base == 65, "reopened disk lost complete state");
     const auto entry_id = match.value().entry_id;
     require(reopened.claim(entry_id), "disk claim failed");
@@ -348,7 +350,7 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
             prompt.positions[axis * prompt_tokens + p] = static_cast<std::int32_t>(p);
         }
     }
-    const auto source_at = [&](std::uint32_t at, tier::ResidentPrefixIdentity& identity,
+    const auto source_at = [&](std::uint32_t at, family::ResidentPrefixIdentity& identity,
                                std::int32_t lane, std::uint64_t disk_entry_id) {
         identity.assign(prompt);
         identity.truncate(at + 1U);
@@ -359,27 +361,27 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
         source.tail_hidden_valid  = true;
         source.ledger             = std::span(prompt.token_ids).first(at + 1U);
         source.identity           = &identity;
-        source.hash_f             = tier::prefix_hash_at(source.ledger, identity, at);
+        source.hash_f             = family::prefix_hash_at(source.ledger, identity, at);
         source.rewrite_valid      = true;
         source.rewrite_frontier   = rewrite_frontier;
         source.hash_c_valid       = true;
-        source.hash_c             = tier::prefix_hash_at(source.ledger, identity, rewrite_frontier);
-        source.text               = &state.pages(lane);
-        source.text_pool          = &pool;
-        source.text_pages         = ninfer::pages_for_tokens(at);
-        source.flash_next_state   = bytes(current);
+        source.hash_c           = family::prefix_hash_at(source.ledger, identity, rewrite_frontier);
+        source.text             = &state.pages(lane);
+        source.text_pool        = &pool;
+        source.text_pages       = ninfer::pages_for_tokens(at);
+        source.flash_next_state = bytes(current);
         source.flash_next_rewrite = bytes(rewrite);
         source.disk_entry_id      = disk_entry_id;
         source.stream             = device.copy_stream;
         tier::RamLadderHead head;
         head.frontier         = rollback_frontier;
-        head.hash             = tier::prefix_hash_at(source.ledger, identity, rollback_frontier);
+        head.hash             = family::prefix_hash_at(source.ledger, identity, rollback_frontier);
         head.kind             = tier::ContextCheckpointKind::TurnRollback;
         head.flash_next_state = bytes(rollback);
         source.ladder_heads.push_back(head);
         return source;
     };
-    tier::ResidentPrefixIdentity identity;
+    family::ResidentPrefixIdentity identity;
     const auto source = source_at(frontier, identity, source_lane, 0);
 
     // The entry carries three ~116 MB images; a 256 MiB arena cannot hold it at all.
@@ -397,7 +399,7 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
     config.compress           = codec;
     config.max_context        = kContext;
     config.ram                = &ram;
-    config.identity_codec     = &tier::prefix_identity_codec();
+    config.identity_codec     = &family::prefix_identity_codec();
     config.text_pool          = &pool;
     config.logical_page_bytes = ninfer::paged_kv_logical_page_bytes(pool);
     config.fingerprint        = tier::make_disk_fingerprint(
@@ -413,7 +415,7 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
         tier::KVDiskCache disk(config);
         // A direct spill cancelled while the worker encodes its images stops reading its
         // source and publishes nothing.
-        tier::ResidentPrefixIdentity cancelled_identity;
+        family::ResidentPrefixIdentity cancelled_identity;
         const auto cancelled =
             source_at(rollback_frontier + 8U, cancelled_identity, source_lane, 0);
         disk.test_hold_spill_encode(true);
@@ -457,7 +459,7 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
 
     tier::KVDiskCache reopened(config);
     const auto match =
-        reopened.plan_match(tier::prefix_query(prompt, tier::prefix_hash_chain(prompt)));
+        reopened.plan_match(family::prefix_query(prompt, family::prefix_hash_chain(prompt)));
     require(match && match->entry_id == entry_id && match->reuse_base == frontier,
             "the reopened disk tier lost the directly spilled continuation");
     const auto destination = state.open(kContext, device.stream).value();
@@ -518,7 +520,7 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
     std::memcpy(rewrite.data(), expected_rewrite.data(), image_bytes);
     std::memcpy(rollback.data(), expected_rollback.data(), image_bytes);
     const auto shared_pages = reopened.test_main_page_ids(entry_id);
-    tier::ResidentPrefixIdentity extended_identity;
+    family::ResidentPrefixIdentity extended_identity;
     const auto extended = source_at(extended_frontier, extended_identity, destination, entry_id);
     device.order_copy_after_compute();
     const auto ticket = reopened.begin_device_spill(extended);
@@ -532,7 +534,7 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
                 std::equal(shared_pages.begin(), shared_pages.end() - 1, extended_pages.begin()),
             "the extension rewrote the unchanged complete pages");
     const auto grown =
-        reopened.plan_match(tier::prefix_query(prompt, tier::prefix_hash_chain(prompt)));
+        reopened.plan_match(family::prefix_query(prompt, family::prefix_hash_chain(prompt)));
     require(grown && grown->entry_id == entry_id && grown->reuse_base == extended_frontier,
             "the extended entry does not plan at its new frontier");
     state.close(destination, device.stream);
@@ -618,7 +620,7 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
                 proof.positions[axis * count + position] = static_cast<std::int32_t>(position);
             }
         }
-        tier::ResidentPrefixIdentity identity;
+        family::ResidentPrefixIdentity identity;
         identity.assign(proof);
         tier::RamCaptureSource from;
         from.execution_frontier        = frontier;
@@ -627,7 +629,7 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
         from.tail_hidden_valid         = true;
         from.ledger                    = proof.token_ids;
         from.identity                  = &identity;
-        from.hash_f                    = tier::prefix_hash_at(from.ledger, identity, frontier);
+        from.hash_f                    = family::prefix_hash_at(from.ledger, identity, frontier);
         from.text                      = &state.pages(lane);
         from.text_pool                 = &pool;
         from.flash_next_state          = bytes(image);

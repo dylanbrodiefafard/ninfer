@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/paged_kv_cache.h"
-#include "targets/qwen3_6/impl/runtime/context_checkpoint.h"
-#include "targets/qwen3_6/impl/runtime/prefix_identity.h"
+#include "runtime/kv_tiers/reuse_readiness.h"
+#include "runtime/kv_tiers/prefix_identity.h"
 
 #include "ninfer/types.h"
 
@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::targets::qwen3_6::detail {
+namespace ninfer::runtime::kv_tiers {
 
 inline constexpr char kDiskFingerprintMagic[8] = {'N', 'I', 'D', 'K', 'F', 'P', '0', '1'};
 inline constexpr char kDiskManifestMagic[8]    = {'N', 'I', 'D', 'K', 'M', 'N', '0', '1'};
@@ -158,4 +158,4 @@ struct DiskMeta {
     std::vector<std::uint64_t> backend_page_ids;
 };
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

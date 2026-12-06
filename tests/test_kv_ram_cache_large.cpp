@@ -5,7 +5,7 @@
 #include "core/device.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 
 #include <cuda_runtime.h>
@@ -173,7 +173,7 @@ int expect_page_sentinels(ninfer::PagedKVPool& pool, const ninfer::PagedKVAlloca
     return 0;
 }
 
-int capture_bundle(ninfer::targets::qwen3_6::detail::KVRamCache& cache, ninfer::PagedKVPool& pool,
+int capture_bundle(ninfer::runtime::kv_tiers::KVRamCache& cache, ninfer::PagedKVPool& pool,
                    ninfer::PagedKVAllocation& alloc, ninfer::LinearAttentionStatePool& gdn,
                    const ninfer::Tensor& hidden, const ninfer::Tensor& rewrite,
                    const ninfer::test::RewriteStateHostImage& rewrite_state, cudaStream_t stream) {
@@ -191,7 +191,7 @@ int capture_bundle(ninfer::targets::qwen3_6::detail::KVRamCache& cache, ninfer::
     }
     ninfer::targets::qwen3_6::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
-    ninfer::targets::qwen3_6::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -214,8 +214,7 @@ int capture_bundle(ninfer::targets::qwen3_6::detail::KVRamCache& cache, ninfer::
     source.tail_hidden               = &hidden;
     source.rewrite_checkpoint_hidden = &rewrite;
     source.stream                    = stream;
-    return cache.capture(source).status ==
-                   ninfer::targets::qwen3_6::detail::RamCaptureStatus::Captured
+    return cache.capture(source).status == ninfer::runtime::kv_tiers::RamCaptureStatus::Captured
                ? 0
                : 1;
 }
@@ -486,7 +485,7 @@ int main() {
     ninfer::DeviceBuffer scratch(256);
     cudaEvent_t compute_done{};
     CUDA_CHECK(cudaEventCreate(&compute_done));
-    ninfer::targets::qwen3_6::detail::KVRamCache cache(1024ULL * 1024ULL * 1024ULL);
+    ninfer::runtime::kv_tiers::KVRamCache cache(1024ULL * 1024ULL * 1024ULL);
     StreamCopyGate capture_gate;
     capture_gate.launch(ctx.copy_stream);
     if (capture_bundle(cache, kv_pool, contiguous, gdn, hidden, rewrite, source_rewrite,
@@ -537,7 +536,7 @@ int main() {
     ninfer::DeviceBuffer rewrite_out_buf(10240);
     rewrite_out_buf.fill(0);
     ninfer::Tensor rewrite_out(rewrite_out_buf.p, ninfer::DType::U8, {10240});
-    ninfer::targets::qwen3_6::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text                      = &dest;
     target.text_pool                 = &kv_pool;
     target.text_dst_pages            = kKvPages;

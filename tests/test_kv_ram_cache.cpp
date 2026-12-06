@@ -6,8 +6,8 @@
 #include "core/device.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
-#include "targets/qwen3_6/impl/runtime/cache_cuda_event.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
+#include "runtime/kv_tiers/cache_cuda_event.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 
 #include <cuda_runtime.h>
@@ -110,27 +110,26 @@ int fail(const char* message) {
 
 // The FIFO-oldest entry that is neither claimed nor I/O-pinned: the victim production reads
 // from unpinned_ids().
-std::optional<std::uint64_t>
-oldest_unpinned(const ninfer::targets::qwen3_6::detail::KVRamCache& cache) {
+std::optional<std::uint64_t> oldest_unpinned(const ninfer::runtime::kv_tiers::KVRamCache& cache) {
     const auto ids = cache.unpinned_ids();
     if (ids.empty()) { return std::nullopt; }
     return ids.front();
 }
 
 std::optional<std::uint64_t>
-capture_or_evict(ninfer::targets::qwen3_6::detail::KVRamCache& cache,
-                 const ninfer::targets::qwen3_6::detail::RamCaptureSource& source) {
+capture_or_evict(ninfer::runtime::kv_tiers::KVRamCache& cache,
+                 const ninfer::runtime::kv_tiers::RamCaptureSource& source) {
     for (;;) {
         const auto result = cache.capture(source);
-        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Captured) {
+        if (result.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Captured) {
             return result.entry_id;
         }
-        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Oversize) {
+        if (result.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Oversize) {
             // The production fallback without a direct disk route records the drop.
             cache.record_drop();
             return std::nullopt;
         }
-        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Dropped) {
+        if (result.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Dropped) {
             return std::nullopt;
         }
         // The blocking caller's policy: a victim's block is reusable once its copies land,
@@ -341,8 +340,8 @@ ninfer::targets::qwen3_6::PreparedPromptData text_prompt(std::vector<ninfer::Tok
     return prompt;
 }
 
-int capture_text_entry(ninfer::targets::qwen3_6::detail::KVRamCache& cache,
-                       ninfer::PagedKVPool& pool, ninfer::PagedKVAllocation& alloc,
+int capture_text_entry(ninfer::runtime::kv_tiers::KVRamCache& cache, ninfer::PagedKVPool& pool,
+                       ninfer::PagedKVAllocation& alloc,
                        const ninfer::targets::qwen3_6::PreparedPromptData& prompt,
                        cudaStream_t stream, std::uint32_t checkpoint_frontier = 0,
                        bool tail_hidden_valid = true, std::uint32_t backend_frontier = 0) {
@@ -359,7 +358,7 @@ int capture_text_entry(ninfer::targets::qwen3_6::detail::KVRamCache& cache,
     }
     ninfer::targets::qwen3_6::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
-    ninfer::targets::qwen3_6::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier      = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier         = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid           = source.execution_frontier;
@@ -384,8 +383,8 @@ int capture_text_entry(ninfer::targets::qwen3_6::detail::KVRamCache& cache,
     return capture_or_evict(cache, source) ? 0 : 1;
 }
 
-int capture_with_hidden(ninfer::targets::qwen3_6::detail::KVRamCache& cache,
-                        ninfer::PagedKVPool& pool, ninfer::PagedKVAllocation& alloc,
+int capture_with_hidden(ninfer::runtime::kv_tiers::KVRamCache& cache, ninfer::PagedKVPool& pool,
+                        ninfer::PagedKVAllocation& alloc,
                         const ninfer::targets::qwen3_6::PreparedPromptData& prompt,
                         const ninfer::Tensor& hidden, cudaStream_t stream) {
     ninfer::targets::qwen3_6::PreparedPromptData retained = prompt;
@@ -401,7 +400,7 @@ int capture_with_hidden(ninfer::targets::qwen3_6::detail::KVRamCache& cache,
     }
     ninfer::targets::qwen3_6::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
-    ninfer::targets::qwen3_6::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -420,8 +419,8 @@ int capture_with_hidden(ninfer::targets::qwen3_6::detail::KVRamCache& cache,
 // System images keep the prefix bytes independent of later writes and remain reusable.
 int test_system_prompt_retention(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     namespace q36   = ninfer::targets::qwen3_6;
-    using Cache     = q36::detail::KVRamCache;
-    using Status    = q36::detail::RamCaptureStatus;
+    using Cache     = ninfer::runtime::kv_tiers::KVRamCache;
+    using Status    = ninfer::runtime::kv_tiers::RamCaptureStatus;
     auto allocation = pool.reserve(1);
     allocation.materialize_pages(1, ctx.stream);
     fill_logical_pages(pool, allocation, 0x31);
@@ -431,7 +430,7 @@ int test_system_prompt_retention(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     q36::detail::ResidentPrefixIdentity identity;
     const auto capture = [&](Cache& cache, const q36::PreparedPromptData& prompt, bool system) {
         identity.assign(prompt);
-        q36::detail::RamCaptureSource source;
+        ninfer::runtime::kv_tiers::RamCaptureSource source;
         source.system_prompt      = system;
         source.execution_frontier = 6;
         source.ledger_frontier    = 7;
@@ -479,7 +478,7 @@ int test_system_prompt_retention(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     ninfer::DeviceBuffer hidden(32);
     hidden.fill(0x72);
     ninfer::Tensor hidden_tensor(hidden.p, ninfer::DType::U8, {32});
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text           = &destination;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -545,7 +544,7 @@ int test_system_prompt_retention(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
                                 {static_cast<std::int32_t>(bytes / 2)});
     // An ordinary image with hidden state is larger than either available arena interval.
     identity.assign(third);
-    q36::detail::RamCaptureSource oversized;
+    ninfer::runtime::kv_tiers::RamCaptureSource oversized;
     oversized.execution_frontier = 6;
     oversized.ledger_frontier    = 7;
     oversized.text_kv_valid      = 6;
@@ -591,7 +590,7 @@ int test_kv_ram_index(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     const auto chain_b  = q36::detail::prefix_hash_chain(prompt_b);
     const auto chain_c  = q36::detail::prefix_hash_chain(prompt_c);
 
-    q36::detail::KVRamCache probe(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache probe(8ULL << 20);
     if (capture_text_entry(probe, pool, alloc, prompt_a, ctx.copy_stream) != 0) {
         std::cerr << "RAM probe capture failed\n";
         alloc.release();
@@ -605,14 +604,14 @@ int test_kv_ram_index(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
         return 1;
     }
 
-    q36::detail::KVRamCache oversize(4096);
+    ninfer::runtime::kv_tiers::KVRamCache oversize(4096);
     if (capture_text_entry(oversize, pool, alloc, prompt_a, ctx.copy_stream) == 0 ||
         oversize.snapshot().drops == 0) {
         std::cerr << "oversize capture did not drop\n";
         ++failures;
     }
 
-    q36::detail::KVRamCache pinned(entry_bytes);
+    ninfer::runtime::kv_tiers::KVRamCache pinned(entry_bytes);
     if (capture_text_entry(pinned, pool, alloc, prompt_a, ctx.copy_stream) != 0) {
         std::cerr << "single-entry RAM capture failed\n";
         alloc.release();
@@ -648,7 +647,7 @@ int test_kv_ram_index(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
         }
     }
 
-    q36::detail::KVRamCache cache(4ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(4ULL << 20);
     if (capture_text_entry(cache, pool, alloc, prompt_a, ctx.copy_stream) != 0 ||
         capture_text_entry(cache, pool, alloc, prompt_b, ctx.copy_stream) != 0) {
         std::cerr << "RAM index capture failed\n";
@@ -685,7 +684,7 @@ int test_kv_ram_index(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     item.content_digest.fill(1);
     vision.token_types.assign(4, static_cast<std::uint8_t>(q36::PromptModality::Image));
     vision.vision_items.push_back(item);
-    q36::detail::KVRamCache vision_cache(4ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache vision_cache(4ULL << 20);
     if (capture_text_entry(vision_cache, pool, alloc, vision, ctx.copy_stream) != 0) {
         std::cerr << "vision RAM capture failed\n";
         alloc.release();
@@ -714,7 +713,7 @@ int test_kv_ram_index(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
         }
     }
 
-    q36::detail::KVRamCache two(entry_bytes * 2 + 256);
+    ninfer::runtime::kv_tiers::KVRamCache two(entry_bytes * 2 + 256);
     if (capture_text_entry(two, pool, alloc, prompt_a, ctx.copy_stream) != 0 ||
         capture_text_entry(two, pool, alloc, prompt_b, ctx.copy_stream) != 0) {
         std::cerr << "two-entry RAM capture failed\n";
@@ -753,7 +752,7 @@ int test_kv_ram_index(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
         }
     }
 
-    q36::detail::KVRamCache fifo(4ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache fifo(4ULL << 20);
     if (capture_text_entry(fifo, pool, alloc, prompt_a, ctx.copy_stream) != 0 ||
         capture_text_entry(fifo, pool, alloc, prompt_a, ctx.copy_stream) != 0) {
         std::cerr << "duplicate RAM capture failed\n";
@@ -784,7 +783,7 @@ int test_kv_ram_index(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
         ++failures;
     }
 
-    q36::detail::KVRamCache lengths(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache lengths(8ULL << 20);
     if (capture_text_entry(lengths, pool, alloc, prompt_a, ctx.copy_stream) != 0 ||
         capture_text_entry(lengths, pool, alloc, longer, ctx.copy_stream) != 0) {
         std::cerr << "different-length RAM capture failed\n";
@@ -799,7 +798,7 @@ int test_kv_ram_index(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     }
 
     auto checkpoint_prompt = text_prompt({10, 11, 12, 13});
-    q36::detail::KVRamCache checkpoint(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache checkpoint(8ULL << 20);
     if (capture_text_entry(checkpoint, pool, alloc, checkpoint_prompt, ctx.copy_stream, 2) != 0) {
         std::cerr << "checkpoint RAM capture failed\n";
         ++failures;
@@ -814,7 +813,7 @@ int test_kv_ram_index(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
         }
     }
 
-    q36::detail::KVRamCache tight(entry_bytes + 256);
+    ninfer::runtime::kv_tiers::KVRamCache tight(entry_bytes + 256);
     if (capture_text_entry(tight, pool, alloc, prompt_a, ctx.copy_stream) != 0) {
         std::cerr << "tight FIFO first capture failed\n";
         ++failures;
@@ -848,7 +847,7 @@ int test_unpack_consume_and_drop(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     ctx.synchronize_all();
 
     const auto prompt = text_prompt({40, 41, 42, 43});
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     if (capture_text_entry(cache, pool, source, prompt, ctx.copy_stream) != 0) {
         std::cerr << "unpack-consume capture failed\n";
         source.release();
@@ -873,7 +872,7 @@ int test_unpack_consume_and_drop(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
 
     auto full = pool.reserve(2);
     full.materialize_pages(2, ctx.stream);
-    q36::detail::RamRestoreTarget full_target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget full_target;
     full_target.text           = &full;
     full_target.text_pool      = &pool;
     full_target.text_dst_pages = 2;
@@ -925,7 +924,7 @@ int test_unpack_consume_and_drop(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     again.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, again, 14);
     ctx.synchronize_all();
-    q36::detail::KVRamCache prefix_cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache prefix_cache(8ULL << 20);
     if (capture_text_entry(prefix_cache, pool, again, prompt, ctx.copy_stream) != 0) {
         std::cerr << "prefix-unpack capture failed\n";
         again.release();
@@ -940,7 +939,7 @@ int test_unpack_consume_and_drop(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     }
     auto prefix_dest = pool.reserve(2);
     prefix_dest.materialize_pages(1, ctx.stream);
-    q36::detail::RamRestoreTarget prefix_target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget prefix_target;
     prefix_target.text           = &prefix_dest;
     prefix_target.text_pool      = &pool;
     prefix_target.text_dst_pages = 1;
@@ -951,7 +950,7 @@ int test_unpack_consume_and_drop(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     failures += expect_logical_pages(pool, prefix_dest, 14, "checkpoint-sized unpack prefix");
     prefix_dest.release();
 
-    q36::detail::KVRamCache tiny(256);
+    ninfer::runtime::kv_tiers::KVRamCache tiny(256);
     auto tiny_source = pool.reserve(2);
     tiny_source.materialize_pages(2, ctx.stream);
     const auto drops_before = tiny.snapshot().drops;
@@ -996,7 +995,7 @@ int test_frontier_beats_checkpoint(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
     auto alloc    = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     const auto prompt = text_prompt({10, 11, 12, 13});
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     if (capture_text_entry(cache, pool, alloc, prompt, ctx.copy_stream, 2) != 0) {
         alloc.release();
         return fail("frontier-beats-checkpoint capture failed");
@@ -1019,7 +1018,7 @@ int test_asymmetric_fifo(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) 
     const auto prompt_c = text_prompt({30, 31, 32, 33});
     auto small          = pool.reserve(1);
     small.materialize_pages(1, ctx.stream);
-    q36::detail::KVRamCache probe(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache probe(8ULL << 20);
     if (capture_text_entry(probe, pool, small, prompt_a, ctx.copy_stream) != 0) {
         small.release();
         return fail("asymmetric FIFO probe capture failed");
@@ -1028,7 +1027,7 @@ int test_asymmetric_fifo(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) 
     const std::size_t small_bytes = probe.snapshot().used_bytes;
     auto large                    = pool.reserve(2);
     large.materialize_pages(2, ctx.stream);
-    q36::detail::KVRamCache large_probe(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache large_probe(8ULL << 20);
     if (capture_text_entry(large_probe, pool, large, prompt_c, ctx.copy_stream) != 0) {
         small.release();
         large.release();
@@ -1041,7 +1040,7 @@ int test_asymmetric_fifo(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) 
         large.release();
         return fail("two-page capture was not larger than one-page capture");
     }
-    q36::detail::KVRamCache cache(small_bytes * 2 + 256);
+    ninfer::runtime::kv_tiers::KVRamCache cache(small_bytes * 2 + 256);
     if (capture_text_entry(cache, pool, small, prompt_a, ctx.copy_stream) != 0 ||
         capture_text_entry(cache, pool, small, prompt_b, ctx.copy_stream) != 0) {
         small.release();
@@ -1084,7 +1083,7 @@ int test_fifo_consume_middle(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& po
     const auto prompt_c = text_prompt({30, 31, 32, 33});
     auto alloc          = pool.reserve(1);
     alloc.materialize_pages(1, ctx.stream);
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     if (capture_text_entry(cache, pool, alloc, prompt_a, ctx.copy_stream) != 0) {
         alloc.release();
         return fail("FIFO middle first capture failed");
@@ -1138,7 +1137,7 @@ int test_fifo_evict_after_middle_consume(ninfer::DeviceContext& ctx, ninfer::Pag
     const auto prompt_d = text_prompt({40, 41, 42, 43});
     auto small          = pool.reserve(1);
     small.materialize_pages(1, ctx.stream);
-    q36::detail::KVRamCache probe(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache probe(8ULL << 20);
     if (capture_text_entry(probe, pool, small, prompt_a, ctx.copy_stream) != 0) {
         small.release();
         return fail("FIFO hole probe capture failed");
@@ -1147,7 +1146,7 @@ int test_fifo_evict_after_middle_consume(ninfer::DeviceContext& ctx, ninfer::Pag
     const std::size_t small_bytes = probe.snapshot().used_bytes;
     auto large                    = pool.reserve(2);
     large.materialize_pages(2, ctx.stream);
-    q36::detail::KVRamCache large_probe(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache large_probe(8ULL << 20);
     if (capture_text_entry(large_probe, pool, large, prompt_d, ctx.copy_stream) != 0) {
         small.release();
         large.release();
@@ -1160,7 +1159,7 @@ int test_fifo_evict_after_middle_consume(ninfer::DeviceContext& ctx, ninfer::Pag
         large.release();
         return fail("FIFO hole large capture does not force exactly one eviction after a hole");
     }
-    q36::detail::KVRamCache cache(small_bytes * 3 + 256);
+    ninfer::runtime::kv_tiers::KVRamCache cache(small_bytes * 3 + 256);
     if (capture_text_entry(cache, pool, small, prompt_a, ctx.copy_stream) != 0 ||
         capture_text_entry(cache, pool, small, prompt_b, ctx.copy_stream) != 0 ||
         capture_text_entry(cache, pool, small, prompt_c, ctx.copy_stream) != 0) {
@@ -1215,7 +1214,7 @@ int test_prefix_unpack_preserves_tail(ninfer::DeviceContext& ctx, ninfer::PagedK
     fill_logical_pages(pool, source, 31);
     ctx.synchronize_all();
     const auto prompt = text_prompt({40, 41, 42, 43});
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     if (capture_text_entry(cache, pool, source, prompt, ctx.copy_stream) != 0) {
         source.release();
         return fail("prefix-tail capture failed");
@@ -1229,7 +1228,7 @@ int test_prefix_unpack_preserves_tail(ninfer::DeviceContext& ctx, ninfer::PagedK
     dest.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, dest, 99);
     ctx.synchronize_all();
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -1252,14 +1251,14 @@ int test_consume_reaps_for_next_capture(ninfer::DeviceContext& ctx, ninfer::Page
     fill_logical_pages(pool, source, 61);
     const auto prompt_a = text_prompt({60, 61, 62, 63});
     const auto prompt_b = text_prompt({70, 71, 72, 73});
-    q36::detail::KVRamCache probe(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache probe(8ULL << 20);
     if (capture_text_entry(probe, pool, source, prompt_a, ctx.copy_stream) != 0) {
         source.release();
         return fail("consume-reap probe capture failed");
     }
     ctx.synchronize_all();
     const std::size_t entry_bytes = probe.snapshot().used_bytes;
-    q36::detail::KVRamCache cache(entry_bytes + 256);
+    ninfer::runtime::kv_tiers::KVRamCache cache(entry_bytes + 256);
     if (capture_text_entry(cache, pool, source, prompt_a, ctx.copy_stream) != 0) {
         source.release();
         return fail("consume-reap first capture failed");
@@ -1272,7 +1271,7 @@ int test_consume_reaps_for_next_capture(ninfer::DeviceContext& ctx, ninfer::Page
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -1306,7 +1305,7 @@ int test_consume_reaps_for_next_capture(ninfer::DeviceContext& ctx, ninfer::Page
 
 int test_copies_ready_query(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     namespace q36 = ninfer::targets::qwen3_6;
-    q36::detail::KVRamCache empty(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache empty(8ULL << 20);
     if (!empty.copies_ready(0) || !empty.copies_ready(1)) {
         return fail("missing RAM entry copies_ready should be true");
     }
@@ -1314,7 +1313,7 @@ int test_copies_ready_query(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& poo
     alloc.materialize_pages(1, ctx.stream);
     ctx.synchronize_all();
     const auto prompt = text_prompt({70, 71, 72, 73});
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     if (capture_text_entry(cache, pool, alloc, prompt, ctx.copy_stream) != 0) {
         alloc.release();
         return fail("copies_ready capture failed");
@@ -1367,7 +1366,7 @@ int test_copy_compute_stream_overlap(ninfer::DeviceContext& ctx, ninfer::PagedKV
     }
     q36::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
-    q36::detail::RamCaptureSource cap;
+    ninfer::runtime::kv_tiers::RamCaptureSource cap;
     cap.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     cap.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     cap.text_kv_valid      = cap.execution_frontier;
@@ -1383,7 +1382,7 @@ int test_copy_compute_stream_overlap(ninfer::DeviceContext& ctx, ninfer::PagedKV
     ninfer::DeviceBuffer scratch(256);
     cudaEvent_t compute_done{};
     CUDA_CHECK(cudaEventCreate(&compute_done));
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     StreamCopyGate capture_gate;
     capture_gate.arm(cache);
     if (!capture_or_evict(cache, cap)) {
@@ -1430,7 +1429,7 @@ int test_copy_compute_stream_overlap(ninfer::DeviceContext& ctx, ninfer::PagedKV
     ninfer::DeviceBuffer hidden_out(kBulkBytes);
     ninfer::Tensor hidden_out_t(hidden_out.p, ninfer::DType::U8,
                                 {static_cast<std::int32_t>(kBulkBytes)});
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -1469,7 +1468,7 @@ int test_unpack_without_harvest_keeps_save_and_load(ninfer::DeviceContext& ctx,
     bulk.fill(0x3c);
     ninfer::Tensor hidden(bulk.p, ninfer::DType::U8, {static_cast<std::int32_t>(kBulkBytes)});
     const auto prompt = text_prompt({33, 34, 35, 36});
-    q36::detail::KVRamCache cache(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(64ULL << 20);
     ninfer::DeviceBuffer scratch(256);
     cudaEvent_t compute_done{};
     CUDA_CHECK(cudaEventCreate(&compute_done));
@@ -1502,7 +1501,7 @@ int test_unpack_without_harvest_keeps_save_and_load(ninfer::DeviceContext& ctx,
     ninfer::DeviceBuffer hidden_out(kBulkBytes);
     ninfer::Tensor hidden_out_t(hidden_out.p, ninfer::DType::U8,
                                 {static_cast<std::int32_t>(kBulkBytes)});
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -1544,7 +1543,7 @@ int test_consume_without_harvest_clears_pending(ninfer::DeviceContext& ctx,
     bulk.fill(0x4d);
     ninfer::Tensor hidden(bulk.p, ninfer::DType::U8, {static_cast<std::int32_t>(kBulkBytes)});
     const auto prompt = text_prompt({44, 45, 46, 47});
-    q36::detail::KVRamCache cache(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(64ULL << 20);
     if (capture_with_hidden(cache, pool, source, prompt, hidden, ctx.copy_stream) != 0) {
         source.release();
         return fail("consume-pending capture failed");
@@ -1589,7 +1588,7 @@ int test_consume_after_unpack_folds_load(ninfer::DeviceContext& ctx, ninfer::Pag
     bulk.fill(0x5e);
     ninfer::Tensor hidden(bulk.p, ninfer::DType::U8, {static_cast<std::int32_t>(kBulkBytes)});
     const auto prompt = text_prompt({55, 56, 57, 58});
-    q36::detail::KVRamCache cache(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(64ULL << 20);
     if (capture_with_hidden(cache, pool, source, prompt, hidden, ctx.copy_stream) != 0) {
         source.release();
         return fail("consume-after-unpack capture failed");
@@ -1612,7 +1611,7 @@ int test_consume_after_unpack_folds_load(ninfer::DeviceContext& ctx, ninfer::Pag
     ninfer::DeviceBuffer hidden_out(kBulkBytes);
     ninfer::Tensor hidden_out_t(hidden_out.p, ninfer::DType::U8,
                                 {static_cast<std::int32_t>(kBulkBytes)});
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -1657,7 +1656,7 @@ int test_two_pending_loads_fold_as_loads(ninfer::DeviceContext& ctx, ninfer::Pag
     ninfer::DeviceBuffer bulk(kBulkBytes);
     bulk.fill(0x3c);
     ninfer::Tensor hidden(bulk.p, ninfer::DType::U8, {static_cast<std::int32_t>(kBulkBytes)});
-    q36::detail::KVRamCache cache(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(64ULL << 20);
     const auto prompt_a = text_prompt({71, 72, 73, 74});
     const auto prompt_b = text_prompt({81, 82, 83, 84});
     for (const auto* prompt : {&prompt_a, &prompt_b}) {
@@ -1685,7 +1684,7 @@ int test_two_pending_loads_fold_as_loads(ninfer::DeviceContext& ctx, ninfer::Pag
     ninfer::Tensor out_b_t(out_b.p, ninfer::DType::U8, {static_cast<std::int32_t>(kBulkBytes)});
     const auto restore = [&](std::uint64_t id, ninfer::PagedKVAllocation& dest,
                              ninfer::Tensor& out) {
-        q36::detail::RamRestoreTarget target;
+        ninfer::runtime::kv_tiers::RamRestoreTarget target;
         target.text           = &dest;
         target.text_pool      = &pool;
         target.text_dst_pages = 2;
@@ -1714,7 +1713,7 @@ int test_two_pending_loads_fold_as_loads(ninfer::DeviceContext& ctx, ninfer::Pag
 // A stream-ordered wait must order the consumer stream without blocking the host.
 int test_stream_wait_does_not_block_host(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     namespace q36 = ninfer::targets::qwen3_6;
-    q36::detail::KVRamCache cache(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(64ULL << 20);
     auto source = pool.reserve(2);
     source.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, source, 91);
@@ -1755,7 +1754,7 @@ int test_stream_wait_does_not_block_host(ninfer::DeviceContext& ctx, ninfer::Pag
 int test_failed_unpack_fences_enqueued_reads(ninfer::DeviceContext& ctx,
                                              ninfer::PagedKVPool& pool) {
     namespace q36 = ninfer::targets::qwen3_6;
-    q36::detail::KVRamCache cache(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(64ULL << 20);
     const auto prompt = text_prompt({101, 102, 103, 104});
     {
         auto source = pool.reserve(2);
@@ -1774,7 +1773,7 @@ int test_failed_unpack_fences_enqueued_reads(ninfer::DeviceContext& ctx,
     if (!match) { return fail("failed-unpack capture did not index"); }
     auto dest = pool.reserve(2);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -1811,7 +1810,7 @@ int test_event_overlap_unpack(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
     source.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, source, 44);
     const auto prompt = text_prompt({50, 51, 52, 53});
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     if (capture_text_entry(cache, pool, source, prompt, ctx.copy_stream) != 0) {
         source.release();
         return fail("overlap capture failed");
@@ -1830,7 +1829,7 @@ int test_event_overlap_unpack(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
     source.release();
     auto dest = pool.reserve(2);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -1924,7 +1923,7 @@ int test_restore_throw_then_replay(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
     ninfer::DeviceBuffer rewrite_buf(128);
     rewrite_buf.fill(0xb2);
     ninfer::Tensor rewrite(rewrite_buf.p, ninfer::DType::U8, {128});
-    q36::detail::RamCaptureSource cap;
+    ninfer::runtime::kv_tiers::RamCaptureSource cap;
     cap.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     cap.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     cap.text_kv_valid      = cap.execution_frontier;
@@ -1942,7 +1941,7 @@ int test_restore_throw_then_replay(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
     cap.tail_hidden               = &hidden;
     cap.rewrite_checkpoint_hidden = &rewrite;
     cap.stream                    = ctx.copy_stream;
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     if (!capture_or_evict(cache, cap)) {
         source.release();
         return fail("throw-after-H2D capture failed");
@@ -1963,7 +1962,7 @@ int test_restore_throw_then_replay(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         dest.release();
         return fail("throw-after-H2D capture did not match");
     }
-    q36::detail::RamRestoreTarget bad;
+    ninfer::runtime::kv_tiers::RamRestoreTarget bad;
     bad.text                      = &dest;
     bad.text_pool                 = &pool;
     bad.text_dst_pages            = 2;
@@ -1986,7 +1985,7 @@ int test_restore_throw_then_replay(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
     rewrite_ok_buf.fill(0);
     ninfer::Tensor rewrite_ok(rewrite_ok_buf.p, ninfer::DType::U8, {128});
     hidden_out_buf.fill(0);
-    q36::detail::RamRestoreTarget ok;
+    ninfer::runtime::kv_tiers::RamRestoreTarget ok;
     ok.text                      = &dest2;
     ok.text_pool                 = &pool;
     ok.text_dst_pages            = 2;
@@ -2017,7 +2016,7 @@ int test_destructor_with_inflight_copies(ninfer::DeviceContext& ctx, ninfer::Pag
     auto dest         = pool.reserve(2);
     dest.materialize_pages(2, ctx.stream);
     {
-        q36::detail::KVRamCache cache(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
         if (capture_text_entry(cache, pool, source, prompt, ctx.copy_stream) != 0) {
             source.release();
             dest.release();
@@ -2030,7 +2029,7 @@ int test_destructor_with_inflight_copies(ninfer::DeviceContext& ctx, ninfer::Pag
             dest.release();
             return fail("destructor-inflight capture did not match");
         }
-        q36::detail::RamRestoreTarget target;
+        ninfer::runtime::kv_tiers::RamRestoreTarget target;
         target.text           = &dest;
         target.text_pool      = &pool;
         target.text_dst_pages = 2;
@@ -2056,7 +2055,7 @@ int test_destructor_under_allocation_pressure(ninfer::DeviceContext& ctx,
     ctx.synchronize_all();
     const auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 43));
     for (bool restore : {false, true}) {
-        auto cache = std::make_unique<q36::detail::KVRamCache>(8ULL << 20);
+        auto cache = std::make_unique<ninfer::runtime::kv_tiers::KVRamCache>(8ULL << 20);
         StreamCopyGate gate;
         if (!restore) { gate.arm(*cache); }
         if (capture_text_entry(*cache, pool, source, prompt, ctx.copy_stream)) {
@@ -2067,7 +2066,7 @@ int test_destructor_under_allocation_pressure(ninfer::DeviceContext& ctx,
             cache->wait_pending_copies();
             cache->claim(id);
             gate.arm(*cache);
-            q36::detail::RamRestoreTarget target;
+            ninfer::runtime::kv_tiers::RamRestoreTarget target;
             target.text           = &destination;
             target.text_pool      = &pool;
             target.text_dst_pages = 1;
@@ -2119,7 +2118,7 @@ int test_copy_event_allocation_recovery(ninfer::DeviceContext& ctx, ninfer::Page
     }
     const auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 47));
     for (int phase : {0, 1, 2}) {
-        q36::detail::KVRamCache cache(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
         StreamCopyGate gate;
         bool observed_wait = false;
         std::jthread controller;
@@ -2155,7 +2154,7 @@ int test_copy_event_allocation_recovery(ninfer::DeviceContext& ctx, ninfer::Page
         }
         const auto id = cache.fifo_ids().front();
         cache.claim(id);
-        q36::detail::RamRestoreTarget target;
+        ninfer::runtime::kv_tiers::RamRestoreTarget target;
         target.text           = &destination;
         target.text_pool      = &pool;
         target.text_dst_pages = 1;
@@ -2206,9 +2205,9 @@ int test_unready_ram_image_does_not_shadow_usable_image(ninfer::DeviceContext& c
     const auto chain  = q36::detail::prefix_hash_chain(prompt);
     for (auto backend : {ninfer::SpeculativeBackend::None, ninfer::SpeculativeBackend::Mtp,
                          ninfer::SpeculativeBackend::DFlash}) {
-        const q36::detail::ReuseBackendPolicy policy{backend, true, true};
+        const ninfer::runtime::kv_tiers::ReuseBackendPolicy policy{backend, true, true};
         for (bool shorter : {false, true}) {
-            q36::detail::KVRamCache cache(8ULL << 20);
+            ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
             if (capture_text_entry(cache, pool, source, prompt, ctx.copy_stream, 0, false, 128)) {
                 return fail("unready RAM shadow fixture capture");
             }
@@ -2232,7 +2231,7 @@ int test_unready_ram_image_does_not_shadow_usable_image(ninfer::DeviceContext& c
     // An unready append can still offer a valid earlier checkpoint; its effective
     // reuse frontier, rather than its captured length, participates in ranking.
     {
-        q36::detail::KVRamCache cache(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
         if (capture_text_entry(cache, pool, source, prompt, ctx.copy_stream, 64, false, 63)) {
             return fail("RAM checkpoint fallback fixture capture");
         }
@@ -2241,9 +2240,10 @@ int test_unready_ram_image_does_not_shadow_usable_image(ninfer::DeviceContext& c
         if (capture_text_entry(cache, pool, source, short_prompt, ctx.copy_stream, 0, true, 31)) {
             return fail("RAM shorter append fixture capture");
         }
-        const auto match = cache.plan_match(q36::detail::prefix_query(
-            prompt, chain,
-            q36::detail::ReuseBackendPolicy{ninfer::SpeculativeBackend::Mtp, true, false}));
+        const auto match = cache.plan_match(
+            q36::detail::prefix_query(prompt, chain,
+                                      ninfer::runtime::kv_tiers::ReuseBackendPolicy{
+                                          ninfer::SpeculativeBackend::Mtp, true, false}));
         if (!match || match->entry_id != checkpoint_id || match->reuse_base != 64 ||
             match->reuse != ninfer::PrefixReusePath::RestoreTurnCheckpoint) {
             return fail("RAM invalid append lost its valid checkpoint fallback");
@@ -2259,14 +2259,14 @@ int test_spill_drop_keeps_indexed_source(ninfer::DeviceContext& ctx, ninfer::Pag
     alloc.materialize_pages(1, ctx.stream);
     const auto prompt_a = text_prompt({11, 12, 13, 14});
     const auto prompt_b = text_prompt({21, 22, 23, 24});
-    q36::detail::KVRamCache probe(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache probe(8ULL << 20);
     if (capture_text_entry(probe, pool, alloc, prompt_a, ctx.copy_stream) != 0) {
         alloc.release();
         return fail("spill-drop probe capture failed");
     }
     ctx.synchronize_all();
     const std::size_t entry_bytes = probe.snapshot().used_bytes;
-    q36::detail::KVRamCache cache(entry_bytes + 256);
+    ninfer::runtime::kv_tiers::KVRamCache cache(entry_bytes + 256);
     if (capture_text_entry(cache, pool, alloc, prompt_a, ctx.copy_stream) != 0) {
         alloc.release();
         return fail("spill-drop first capture failed");
@@ -2419,7 +2419,7 @@ int test_full_state_image(ninfer::DeviceContext& ctx, FullStateRestore mode) {
     }
     q36::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.rope_delta         = 7;
@@ -2468,7 +2468,7 @@ int test_full_state_image(ninfer::DeviceContext& ctx, FullStateRestore mode) {
         source.tail_hidden        = &rewrite;
         source.rewrite_checkpoint_hidden = nullptr;
     }
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) { return fail("full-state capture failed"); }
 
     const std::uint32_t text_pages = cut ? 1 : 2;
@@ -2488,7 +2488,7 @@ int test_full_state_image(ninfer::DeviceContext& ctx, FullStateRestore mode) {
                            match->reuse_base != 2))) {
         return fail("full-state capture did not match");
     }
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text              = &text_dest;
     target.text_pool         = &text_pool;
     target.text_dst_pages    = text_pages;
@@ -2522,7 +2522,8 @@ int test_full_state_image(ninfer::DeviceContext& ctx, FullStateRestore mode) {
         rewrite_out_buf.fill(kUnread);
     }
     cache.claim(match->entry_id);
-    const q36::detail::RamRestoredHost host = cache.unpack_device(match->entry_id, target);
+    const ninfer::runtime::kv_tiers::RamRestoredHost host =
+        cache.unpack_device(match->entry_id, target);
     cache.consume(match->entry_id);
     ctx.synchronize_all();
     target_rewrite.unpack(gdn, 3, &dflash_ckpt, 1, ctx.stream);
@@ -2719,7 +2720,7 @@ int test_context_checkpoint_middle_head(ninfer::DeviceContext& ctx) {
     std::vector<unsigned char> hid_f6(128, 0xb6);
     const auto head_at = [&](std::uint32_t frontier, const void* conv, const void* rec,
                              const void* hid) {
-        q36::detail::RamLadderHead head;
+        ninfer::runtime::kv_tiers::RamLadderHead head;
         head.frontier        = frontier;
         head.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, frontier);
         head.conv            = conv;
@@ -2731,7 +2732,7 @@ int test_context_checkpoint_middle_head(ninfer::DeviceContext& ctx) {
         return head;
     };
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.rope_delta         = 7;
@@ -2761,7 +2762,7 @@ int test_context_checkpoint_middle_head(ninfer::DeviceContext& ctx) {
                                         head_at(6, conv_f6.data(), rec_f6.data(), hid_f6.data())};
     source.stream                    = ctx.copy_stream;
     CUDA_CHECK(cudaDeviceSynchronize());
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) { return fail("context-checkpoint capture failed"); }
 
     const auto prefix_f2 = text_prompt({1, 2});
@@ -2814,7 +2815,7 @@ int test_context_checkpoint_middle_head(ninfer::DeviceContext& ctx) {
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamLegacy));
     }
 
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text             = &text_dest;
     target.text_pool        = &text_pool;
     target.text_dst_pages   = ninfer::pages_for_tokens(match->reuse_base);
@@ -2829,7 +2830,8 @@ int test_context_checkpoint_middle_head(ninfer::DeviceContext& ctx) {
     target.reuse_base                = match->reuse_base;
     target.stream                    = ctx.copy_stream;
     cache.claim(match->entry_id);
-    const q36::detail::RamRestoredHost host = cache.unpack_device(match->entry_id, target);
+    const ninfer::runtime::kv_tiers::RamRestoredHost host =
+        cache.unpack_device(match->entry_id, target);
     ctx.synchronize_all();
     target_rewrite.unpack(gdn, 3, nullptr, 0, ctx.stream);
 
@@ -3005,7 +3007,7 @@ int test_context_checkpoint_two_ram_entries(ninfer::DeviceContext& ctx) {
     const auto head = [](std::uint32_t frontier, q36::detail::PrefixHash128 hash, const void* conv,
                          const void* rec, const void* hid, std::size_t conv_n, std::size_t rec_n,
                          std::size_t hid_n) {
-        q36::detail::RamLadderHead out;
+        ninfer::runtime::kv_tiers::RamLadderHead out;
         out.frontier        = frontier;
         out.hash            = hash;
         out.conv            = conv;
@@ -3026,8 +3028,8 @@ int test_context_checkpoint_two_ram_entries(ninfer::DeviceContext& ctx) {
 
     auto capture = [&](q36::PreparedPromptData& retained, q36::detail::ResidentPrefixIdentity& id,
                        ninfer::PagedKVAllocation& text, ninfer::Tensor& hidden,
-                       std::vector<q36::detail::RamLadderHead> ladders) {
-        q36::detail::RamCaptureSource source;
+                       std::vector<ninfer::runtime::kv_tiers::RamLadderHead> ladders) {
+        ninfer::runtime::kv_tiers::RamCaptureSource source;
         source.execution_frontier = static_cast<std::uint32_t>(retained.token_ids.size() - 1);
         source.ledger_frontier    = static_cast<std::uint32_t>(retained.token_ids.size());
         source.text_kv_valid      = source.execution_frontier;
@@ -3046,7 +3048,7 @@ int test_context_checkpoint_two_ram_entries(ninfer::DeviceContext& ctx) {
         return source;
     };
 
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     auto source_a = capture(
         retained_a, identity_a, text_a, hidden_a,
         {head(2, q36::detail::prefix_hash_at(retained_a.token_ids, identity_a, 2), conv_a.data(),
@@ -3092,7 +3094,7 @@ int test_context_checkpoint_two_ram_entries(ninfer::DeviceContext& ctx) {
     std::vector<unsigned char> rec_packed(gdn.recurrent_host_image_bytes(), 0);
     std::vector<unsigned char> hidden_host(32, 0);
 
-    auto unpack_entry = [&](const q36::detail::RamMatch& match,
+    auto unpack_entry = [&](const ninfer::runtime::kv_tiers::RamMatch& match,
                             const std::vector<unsigned char>& conv_expect,
                             const std::vector<unsigned char>& rec_expect,
                             const std::vector<unsigned char>& hid_expect, const char* label) {
@@ -3105,7 +3107,7 @@ int test_context_checkpoint_two_ram_entries(ninfer::DeviceContext& ctx) {
         }
         CUDA_CHECK(cudaMemset(hidden_out.data, 0, hidden_out.bytes()));
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamLegacy));
-        q36::detail::RamRestoreTarget target;
+        ninfer::runtime::kv_tiers::RamRestoreTarget target;
         target.text             = &text_dest;
         target.text_pool        = &text_pool;
         target.text_dst_pages   = ninfer::pages_for_tokens(match.reuse_base);
@@ -3175,7 +3177,7 @@ int test_context_checkpoint_ladder_beats_rewrite(ninfer::DeviceContext& ctx) {
     std::vector<unsigned char> conv(64, 0x11);
     std::vector<unsigned char> rec(64, 0x22);
     std::vector<unsigned char> hid(32, 0x33);
-    q36::detail::RamLadderHead ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder;
     ladder.frontier        = 8;
     ladder.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 8);
     ladder.conv            = conv.data();
@@ -3185,7 +3187,7 @@ int test_context_checkpoint_ladder_beats_rewrite(ninfer::DeviceContext& ctx) {
     ladder.recurrent_bytes = rec.size();
     ladder.hidden_bytes    = hid.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -3203,7 +3205,7 @@ int test_context_checkpoint_ladder_beats_rewrite(ninfer::DeviceContext& ctx) {
     source.text_pool    = &text_pool;
     source.ladder_heads = {ladder};
     source.stream       = ctx.copy_stream;
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("ladder-beats-rewrite capture failed");
@@ -3252,7 +3254,7 @@ int test_context_checkpoint_equal_execution_is_append(ninfer::DeviceContext& ctx
     std::vector<unsigned char> conv(64, 0x11);
     std::vector<unsigned char> rec(64, 0x22);
     std::vector<unsigned char> hid(32, 0x33);
-    q36::detail::RamLadderHead ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder;
     ladder.frontier        = 8;
     ladder.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 8);
     ladder.conv            = conv.data();
@@ -3262,7 +3264,7 @@ int test_context_checkpoint_equal_execution_is_append(ninfer::DeviceContext& ctx
     ladder.recurrent_bytes = rec.size();
     ladder.hidden_bytes    = hid.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -3280,7 +3282,7 @@ int test_context_checkpoint_equal_execution_is_append(ninfer::DeviceContext& ctx
     source.text_pool    = &text_pool;
     source.ladder_heads = {ladder};
     source.stream       = ctx.copy_stream;
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("equal-execution capture failed");
@@ -3329,7 +3331,7 @@ int test_context_checkpoint_hash_mismatch(ninfer::DeviceContext& ctx) {
     std::vector<unsigned char> conv(64, 0x11);
     std::vector<unsigned char> rec(64, 0x22);
     std::vector<unsigned char> hid(32, 0x33);
-    q36::detail::RamLadderHead ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder;
     ladder.frontier        = 4;
     ladder.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
     ladder.conv            = conv.data();
@@ -3339,7 +3341,7 @@ int test_context_checkpoint_hash_mismatch(ninfer::DeviceContext& ctx) {
     ladder.recurrent_bytes = rec.size();
     ladder.hidden_bytes    = hid.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -3352,7 +3354,7 @@ int test_context_checkpoint_hash_mismatch(ninfer::DeviceContext& ctx) {
     source.text_pool    = &text_pool;
     source.ladder_heads = {ladder};
     source.stream       = ctx.copy_stream;
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("hash-mismatch capture failed");
@@ -3402,7 +3404,7 @@ int test_context_checkpoint_rollback_recapture(ninfer::DeviceContext& ctx) {
     std::vector<unsigned char> conv6(64, 0x61), rec6(64, 0x62), hid6(32, 0xb6);
     const auto head_at = [&](std::uint32_t frontier, const void* conv, const void* rec,
                              const void* hid) {
-        q36::detail::RamLadderHead head;
+        ninfer::runtime::kv_tiers::RamLadderHead head;
         head.frontier        = frontier;
         head.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, frontier);
         head.conv            = conv;
@@ -3414,8 +3416,8 @@ int test_context_checkpoint_rollback_recapture(ninfer::DeviceContext& ctx) {
         return head;
     };
 
-    auto fill_source = [&](std::vector<q36::detail::RamLadderHead> heads) {
-        q36::detail::RamCaptureSource source;
+    auto fill_source = [&](std::vector<ninfer::runtime::kv_tiers::RamLadderHead> heads) {
+        ninfer::runtime::kv_tiers::RamCaptureSource source;
         source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
         source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
         source.text_kv_valid      = source.execution_frontier;
@@ -3431,7 +3433,7 @@ int test_context_checkpoint_rollback_recapture(ninfer::DeviceContext& ctx) {
         return source;
     };
 
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     auto fat = fill_source({head_at(2, conv2.data(), rec2.data(), hid2.data()),
                             head_at(4, conv4.data(), rec4.data(), hid4.data()),
                             head_at(6, conv6.data(), rec6.data(), hid6.data())});
@@ -3517,7 +3519,7 @@ int test_context_checkpoint_consume_waits_copies(ninfer::DeviceContext& ctx) {
     std::vector<unsigned char> rec(64, 0x22);
     std::vector<unsigned char> hid(32, 0x23);
     const auto head_at = [&](std::uint32_t frontier) {
-        q36::detail::RamLadderHead head;
+        ninfer::runtime::kv_tiers::RamLadderHead head;
         head.frontier        = frontier;
         head.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, frontier);
         head.conv            = conv.data();
@@ -3529,7 +3531,7 @@ int test_context_checkpoint_consume_waits_copies(ninfer::DeviceContext& ctx) {
         return head;
     };
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -3543,7 +3545,7 @@ int test_context_checkpoint_consume_waits_copies(ninfer::DeviceContext& ctx) {
     source.tail_hidden  = &hidden;
     source.ladder_heads = {head_at(2), head_at(4)};
     source.stream       = ctx.copy_stream;
-    q36::detail::KVRamCache cache(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(64ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("consume-wait capture failed");
@@ -3625,7 +3627,7 @@ int test_context_checkpoint_catch_up_frontier(ninfer::DeviceContext& ctx) {
     q36::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
 
-    q36::detail::RamLadderHead ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder;
     ladder.frontier        = 5;
     ladder.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
     ladder.conv            = conv_head.data();
@@ -3635,7 +3637,7 @@ int test_context_checkpoint_catch_up_frontier(ninfer::DeviceContext& ctx) {
     ladder.recurrent_bytes = rec_head.size();
     ladder.hidden_bytes    = hid_head.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -3653,7 +3655,7 @@ int test_context_checkpoint_catch_up_frontier(ninfer::DeviceContext& ctx) {
     source.ladder_heads     = {ladder};
     source.stream           = ctx.copy_stream;
     CUDA_CHECK(cudaDeviceSynchronize());
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("catch-up frontier capture failed");
@@ -3681,7 +3683,7 @@ int test_context_checkpoint_catch_up_frontier(ninfer::DeviceContext& ctx) {
             cudaMemset(gdn.recurrent_slot(layer, 2).data, 0, gdn.recurrent_slot(layer, 2).bytes()));
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamLegacy));
     }
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text             = &text_dest;
     target.text_pool        = &text_pool;
     target.text_dst_pages   = ninfer::pages_for_tokens(match->reuse_base);
@@ -3774,10 +3776,10 @@ int test_turn_rollback_kind_roundtrip(ninfer::DeviceContext& ctx) {
     q36::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
 
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier        = 4;
     rollback.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    rollback.kind            = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.conv            = conv_head.data();
     rollback.recurrent       = rec_head.data();
     rollback.hidden          = hid_head.data();
@@ -3785,7 +3787,7 @@ int test_turn_rollback_kind_roundtrip(ninfer::DeviceContext& ctx) {
     rollback.recurrent_bytes = rec_head.size();
     rollback.hidden_bytes    = hid_head.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -3812,7 +3814,7 @@ int test_turn_rollback_kind_roundtrip(ninfer::DeviceContext& ctx) {
     source.ladder_heads  = {rollback};
     source.stream        = ctx.copy_stream;
     CUDA_CHECK(cudaDeviceSynchronize());
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("turn-rollback kind capture failed");
@@ -3827,9 +3829,9 @@ int test_turn_rollback_kind_roundtrip(ninfer::DeviceContext& ctx) {
         std::cerr << "turn-rollback RAM head did not report RestoreTurnRollback\n";
         return 1;
     }
-    const q36::detail::RamRestoredHost loaded = cache.load_host(match->entry_id);
+    const ninfer::runtime::kv_tiers::RamRestoredHost loaded = cache.load_host(match->entry_id);
     if (loaded.ladders.size() != 1 ||
-        loaded.ladders[0].kind != q36::detail::ContextCheckpointKind::TurnRollback) {
+        loaded.ladders[0].kind != ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback) {
         text.release();
         std::cerr << "RAM image dropped turn_rollback kind\n";
         return 1;
@@ -3847,7 +3849,7 @@ int test_turn_rollback_kind_roundtrip(ninfer::DeviceContext& ctx) {
                               gdn.recurrent_slot(layer, 2).bytes()));
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamLegacy));
     }
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text             = &text_dest;
     target.text_pool        = &text_pool;
     target.text_dst_pages   = ninfer::pages_for_tokens(match->reuse_base);
@@ -3944,20 +3946,20 @@ int test_mixed_checkpoint_gdn_isolation(ninfer::DeviceContext& ctx) {
     q36::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
 
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier        = 4;
     rollback.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    rollback.kind            = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.conv            = conv_rb.data();
     rollback.recurrent       = rec_rb.data();
     rollback.hidden          = hid_rb.data();
     rollback.conv_bytes      = conv_rb.size();
     rollback.recurrent_bytes = rec_rb.size();
     rollback.hidden_bytes    = hid_rb.size();
-    q36::detail::RamLadderHead ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder;
     ladder.frontier        = 6;
     ladder.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 6);
-    ladder.kind            = q36::detail::ContextCheckpointKind::Ladder;
+    ladder.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
     ladder.conv            = conv_ld.data();
     ladder.recurrent       = rec_ld.data();
     ladder.hidden          = hid_ld.data();
@@ -3965,7 +3967,7 @@ int test_mixed_checkpoint_gdn_isolation(ninfer::DeviceContext& ctx) {
     ladder.recurrent_bytes = rec_ld.size();
     ladder.hidden_bytes    = hid_ld.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -3992,7 +3994,7 @@ int test_mixed_checkpoint_gdn_isolation(ninfer::DeviceContext& ctx) {
     source.ladder_heads              = {rollback, ladder};
     source.stream                    = ctx.copy_stream;
     CUDA_CHECK(cudaDeviceSynchronize());
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("mixed checkpoint capture failed");
@@ -4026,8 +4028,8 @@ int test_mixed_checkpoint_gdn_isolation(ninfer::DeviceContext& ctx) {
         std::cerr << "fully paged chat did not select AppendAtFrontier at eviction E\n";
         return 1;
     }
-    int failures                              = 0;
-    const q36::detail::RamRestoredHost loaded = cache.load_host(match4->entry_id);
+    int failures                                            = 0;
+    const ninfer::runtime::kv_tiers::RamRestoredHost loaded = cache.load_host(match4->entry_id);
     if (loaded.ladders.size() != 2 || loaded.ladders[0].hash != rollback.hash ||
         loaded.ladders[1].hash != ladder.hash) {
         std::cerr << "RAM ledger hashes for mixed heads do not match prefix_hash_at\n";
@@ -4060,7 +4062,7 @@ int test_mixed_checkpoint_gdn_isolation(ninfer::DeviceContext& ctx) {
     std::vector<unsigned char> rec_poison(gdn.recurrent_host_image_bytes(), 0x99);
     gdn.unpack_slot_from_host(0, conv_poison.data(), rec_poison.data(), ctx.stream);
     ctx.synchronize_all();
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text             = &text_dest;
     target.text_pool        = &text_pool;
     target.text_dst_pages   = ninfer::pages_for_tokens(4);
@@ -4231,10 +4233,10 @@ int test_context_checkpoint_dflash_cyclic_isolation(ninfer::DeviceContext& ctx) 
     q36::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
 
-    q36::detail::RamLadderHead ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder;
     ladder.frontier        = 4;
     ladder.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    ladder.kind            = q36::detail::ContextCheckpointKind::Ladder;
+    ladder.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
     ladder.conv            = conv_ld.data();
     ladder.recurrent       = rec_ld.data();
     ladder.hidden          = hid_ld.data();
@@ -4244,7 +4246,7 @@ int test_context_checkpoint_dflash_cyclic_isolation(ninfer::DeviceContext& ctx) 
     ladder.hidden_bytes    = hid_ld.size();
     ladder.dflash_bytes    = cyclic_head.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier      = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier         = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid           = source.execution_frontier;
@@ -4264,7 +4266,7 @@ int test_context_checkpoint_dflash_cyclic_isolation(ninfer::DeviceContext& ctx) 
     source.dflash_lane      = 0;
     source.stream           = ctx.copy_stream;
     CUDA_CHECK(cudaDeviceSynchronize());
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("DFlash cyclic checkpoint capture failed");
@@ -4293,7 +4295,7 @@ int test_context_checkpoint_dflash_cyclic_isolation(ninfer::DeviceContext& ctx) 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamLegacy));
     ctx.synchronize_all();
 
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text             = &text_dest;
     target.text_pool        = &text_pool;
     target.text_dst_pages   = ninfer::pages_for_tokens(4);
@@ -4362,10 +4364,10 @@ int test_same_f_rewrite_beats_ram_rollback(ninfer::DeviceContext& ctx) {
     std::vector<unsigned char> conv(64, 0x41);
     std::vector<unsigned char> rec(64, 0x42);
     std::vector<unsigned char> hid(32, 0x43);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier        = 4;
     rollback.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    rollback.kind            = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.conv            = conv.data();
     rollback.recurrent       = rec.data();
     rollback.hidden          = hid.data();
@@ -4373,7 +4375,7 @@ int test_same_f_rewrite_beats_ram_rollback(ninfer::DeviceContext& ctx) {
     rollback.recurrent_bytes = rec.size();
     rollback.hidden_bytes    = hid.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -4391,7 +4393,7 @@ int test_same_f_rewrite_beats_ram_rollback(ninfer::DeviceContext& ctx) {
     source.text_pool    = &text_pool;
     source.ladder_heads = {rollback};
     source.stream       = ctx.copy_stream;
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("same-F rewrite vs rollback capture failed");
@@ -4471,10 +4473,10 @@ int test_rollback_skips_ahead_rewrite_gdn(ninfer::DeviceContext& ctx) {
     q36::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
 
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier        = 4;
     rollback.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    rollback.kind            = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.conv            = conv_rb.data();
     rollback.recurrent       = rec_rb.data();
     rollback.hidden          = hid_rb.data();
@@ -4482,7 +4484,7 @@ int test_rollback_skips_ahead_rewrite_gdn(ninfer::DeviceContext& ctx) {
     rollback.recurrent_bytes = rec_rb.size();
     rollback.hidden_bytes    = hid_rb.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -4509,7 +4511,7 @@ int test_rollback_skips_ahead_rewrite_gdn(ninfer::DeviceContext& ctx) {
     source.ladder_heads              = {rollback};
     source.stream                    = ctx.copy_stream;
     CUDA_CHECK(cudaDeviceSynchronize());
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("rewrite-ahead capture failed");
@@ -4533,7 +4535,7 @@ int test_rollback_skips_ahead_rewrite_gdn(ninfer::DeviceContext& ctx) {
     gdn.unpack_slot_from_host(2, conv_poison.data(), rec_poison.data(), ctx.stream);
     gdn.unpack_slot_from_host(3, conv_poison.data(), rec_poison.data(), ctx.stream);
     ctx.synchronize_all();
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text             = &text_dest;
     target.text_pool        = &text_pool;
     target.text_dst_pages   = ninfer::pages_for_tokens(4);
@@ -4636,10 +4638,10 @@ int test_c2_lane1_rollback_slot_isolation(ninfer::DeviceContext& ctx) {
     q36::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
 
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier        = 4;
     rollback.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    rollback.kind            = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.conv            = conv_rb.data();
     rollback.recurrent       = rec_rb.data();
     rollback.hidden          = hid_rb.data();
@@ -4647,7 +4649,7 @@ int test_c2_lane1_rollback_slot_isolation(ninfer::DeviceContext& ctx) {
     rollback.recurrent_bytes = rec_rb.size();
     rollback.hidden_bytes    = hid_rb.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -4674,7 +4676,7 @@ int test_c2_lane1_rollback_slot_isolation(ninfer::DeviceContext& ctx) {
     source.ladder_heads              = {rollback};
     source.stream                    = ctx.copy_stream;
     CUDA_CHECK(cudaDeviceSynchronize());
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("C=2 lane-1 capture failed");
@@ -4699,7 +4701,7 @@ int test_c2_lane1_rollback_slot_isolation(ninfer::DeviceContext& ctx) {
     gdn.unpack_slot_from_host(3, conv_p2.data(), rec_p2.data(), ctx.stream);
     gdn.unpack_slot_from_host(4, conv_p4.data(), rec_p4.data(), ctx.stream);
     ctx.synchronize_all();
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text             = &text_dest;
     target.text_pool        = &text_pool;
     target.text_dst_pages   = ninfer::pages_for_tokens(4);
@@ -4810,10 +4812,10 @@ int test_rollback_head_gdn_geometry_mismatch(ninfer::DeviceContext& ctx) {
     std::vector<unsigned char> conv_short(1, 0x41);
     std::vector<unsigned char> rec_ok(gdn.recurrent_host_image_bytes(), 0x42);
     std::vector<unsigned char> hid(128, 0x43);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier        = 4;
     rollback.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    rollback.kind            = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.conv            = conv_short.data();
     rollback.recurrent       = rec_ok.data();
     rollback.hidden          = hid.data();
@@ -4821,7 +4823,7 @@ int test_rollback_head_gdn_geometry_mismatch(ninfer::DeviceContext& ctx) {
     rollback.recurrent_bytes = rec_ok.size();
     rollback.hidden_bytes    = hid.size();
 
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -4838,7 +4840,7 @@ int test_rollback_head_gdn_geometry_mismatch(ninfer::DeviceContext& ctx) {
     source.ladder_heads     = {rollback};
     source.stream           = ctx.copy_stream;
     CUDA_CHECK(cudaDeviceSynchronize());
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     if (!capture_or_evict(cache, source)) {
         text.release();
         return fail("short-head GDN capture failed");
@@ -4856,7 +4858,7 @@ int test_rollback_head_gdn_geometry_mismatch(ninfer::DeviceContext& ctx) {
     ninfer::DeviceBuffer hidden_out_buf(128);
     hidden_out_buf.fill(0);
     ninfer::Tensor hidden_out(hidden_out_buf.p, ninfer::DType::U8, {128});
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text             = &text_dest;
     target.text_pool        = &text_pool;
     target.text_dst_pages   = ninfer::pages_for_tokens(4);
@@ -4952,7 +4954,7 @@ int test_context_checkpoint_same_f_fifo_first_wins(ninfer::DeviceContext& ctx) {
             ninfer::PagedKVAllocation& text, ninfer::Tensor& hidden,
             const std::vector<unsigned char>& conv, const std::vector<unsigned char>& rec,
             const std::vector<unsigned char>& hid) {
-            q36::detail::RamLadderHead head;
+            ninfer::runtime::kv_tiers::RamLadderHead head;
             head.frontier        = 4;
             head.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
             head.conv            = conv.data();
@@ -4961,7 +4963,7 @@ int test_context_checkpoint_same_f_fifo_first_wins(ninfer::DeviceContext& ctx) {
             head.conv_bytes      = conv.size();
             head.recurrent_bytes = rec.size();
             head.hidden_bytes    = hid.size();
-            q36::detail::RamCaptureSource source;
+            ninfer::runtime::kv_tiers::RamCaptureSource source;
             source.execution_frontier = 8;
             source.ledger_frontier    = static_cast<std::uint32_t>(retained.token_ids.size());
             source.text_kv_valid      = 8;
@@ -4979,7 +4981,7 @@ int test_context_checkpoint_same_f_fifo_first_wins(ninfer::DeviceContext& ctx) {
             return source;
         };
 
-    q36::detail::KVRamCache cache(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(16ULL << 20);
     auto source_a = capture(retained_a, identity_a, text_a, hidden_a, conv_a, rec_a, hid_a);
     if (!capture_or_evict(cache, source_a)) {
         text_a.release();
@@ -5017,7 +5019,7 @@ int test_context_checkpoint_same_f_fifo_first_wins(ninfer::DeviceContext& ctx) {
             cudaMemset(gdn.recurrent_slot(layer, 2).data, 0, gdn.recurrent_slot(layer, 2).bytes()));
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamLegacy));
     }
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text             = &text_dest;
     target.text_pool        = &text_pool;
     target.text_dst_pages   = ninfer::pages_for_tokens(match->reuse_base);
@@ -5061,7 +5063,7 @@ int test_failed_second_capture_discards_first(ninfer::DeviceContext& ctx,
     alloc.materialize_pages(1, ctx.stream);
     const auto prompt_a = text_prompt({11, 12, 13, 14});
     const auto prompt_b = text_prompt({21, 22, 23, 24});
-    q36::detail::KVRamCache cache(4ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(4ULL << 20);
     if (capture_text_entry(cache, pool, alloc, prompt_a, ctx.copy_stream) != 0) {
         alloc.release();
         std::cerr << "abandoned-capture first capture failed\n";
@@ -5094,7 +5096,7 @@ int test_failed_second_capture_discards_first(ninfer::DeviceContext& ctx,
     }
     q36::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt_b.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -5107,7 +5109,7 @@ int test_failed_second_capture_discards_first(ninfer::DeviceContext& ctx,
     source.text_pool = &pool;
     source.stream    = ctx.copy_stream;
     cache.test_fail_next_capture();
-    if (cache.capture(source).status != q36::detail::RamCaptureStatus::Dropped) {
+    if (cache.capture(source).status != ninfer::runtime::kv_tiers::RamCaptureStatus::Dropped) {
         alloc.release();
         std::cerr << "abandoned-capture second capture should have failed\n";
         return 1;
@@ -5140,7 +5142,7 @@ int test_discard_first_of_two_captures_keeps_second(ninfer::DeviceContext& ctx,
     alloc.materialize_pages(1, ctx.stream);
     const auto prompt_a = text_prompt({31, 32, 33, 34});
     const auto prompt_b = text_prompt({41, 42, 43, 44});
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     if (capture_text_entry(cache, pool, alloc, prompt_a, ctx.copy_stream) != 0) {
         alloc.release();
         std::cerr << "two-capture first capture failed\n";
@@ -5208,8 +5210,8 @@ int test_copy_snapshot_allocation_failure(ninfer::DeviceContext& ctx, ninfer::Pa
         for (int scenario = 0; scenario < 4; ++scenario) {
             const int operation        = scenario % 2;
             const int allocation_stage = scenario / 2;
-            q36::detail::KVRamCache cache(8ULL << 20);
-            q36::detail::RamRestoreTarget target;
+            ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
+            ninfer::runtime::kv_tiers::RamRestoreTarget target;
             target.text           = &destination;
             target.text_pool      = &pool;
             target.text_dst_pages = 1;
@@ -5275,7 +5277,7 @@ int test_restore_metadata_failure_after_dma(ninfer::DeviceContext& ctx, ninfer::
     fill_logical_pages(pool, source, 83);
     ctx.synchronize_all();
     const auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 29));
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     if (capture_text_entry(cache, pool, source, prompt, ctx.copy_stream)) {
         return fail("restore metadata fixture capture failed");
     }
@@ -5285,7 +5287,7 @@ int test_restore_metadata_failure_after_dma(ninfer::DeviceContext& ctx, ninfer::
     StreamCopyGate gate;
     gate.arm(cache);
     cache.test_fail_next_restore_metadata_allocation();
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text           = &destination;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -5343,14 +5345,14 @@ int test_capture_metadata_failure_drops_after_dma(ninfer::DeviceContext& ctx,
     const auto prompt_b     = text_prompt(std::vector<ninfer::TokenId>(64, 39));
     std::size_t entry_bytes = 0;
     {
-        q36::detail::KVRamCache probe(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache probe(8ULL << 20);
         if (capture_text_entry(probe, pool, source_a, prompt_a, ctx.copy_stream)) {
             return fail("metadata failure probe capture failed");
         }
         probe.wait_pending_copies();
         entry_bytes = probe.snapshot().used_bytes;
     }
-    q36::detail::KVRamCache cache(2 * entry_bytes);
+    ninfer::runtime::kv_tiers::KVRamCache cache(2 * entry_bytes);
     if (capture_text_entry(cache, pool, source_a, prompt_a, ctx.copy_stream)) {
         return fail("metadata failure resident capture failed");
     }
@@ -5395,7 +5397,7 @@ int test_capture_metadata_failure_drops_after_dma(ninfer::DeviceContext& ctx,
     const auto id_b = cache.fifo_ids().back();
     for (const auto id : {id_a, id_b}) {
         cache.claim(id);
-        q36::detail::RamRestoreTarget target;
+        ninfer::runtime::kv_tiers::RamRestoreTarget target;
         target.text           = &destination;
         target.text_pool      = &pool;
         target.text_dst_pages = 1;
@@ -5447,7 +5449,7 @@ int test_retired_block_waits_for_fence_and_pins(ninfer::DeviceContext& ctx,
         ~Watchdog() { done.store(true); }
     };
 
-    q36::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text             = &destination;
     target.text_pool        = &pool;
     target.text_dst_pages   = 1;
@@ -5456,7 +5458,7 @@ int test_retired_block_waits_for_fence_and_pins(ninfer::DeviceContext& ctx,
 
     // Consume with the restore H2D gated while a spill holds the source's I/O pin.
     {
-        q36::detail::KVRamCache cache(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
         if (capture_text_entry(cache, pool, source, prompt, ctx.copy_stream)) {
             return fail("retired-consume capture failed");
         }
@@ -5500,7 +5502,7 @@ int test_retired_block_waits_for_fence_and_pins(ninfer::DeviceContext& ctx,
     // Discard (while a worker snapshot of the pending copies borrows the entry's fence) and
     // eviction, both with the capture D2H gated.
     for (const bool discard : {true, false}) {
-        q36::detail::KVRamCache cache(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
         std::jthread worker; // Joins after the gate below opens on every exit.
         StreamCopyGate gate;
         gate.arm(cache);
@@ -5572,7 +5574,7 @@ int test_detached_head_copies_keep_block(ninfer::DeviceContext& ctx, ninfer::Pag
     ctx.synchronize_all();
     const auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 43));
     for (const bool consume : {true, false}) {
-        q36::detail::KVRamCache cache(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
         if (capture_text_entry(cache, pool, source, prompt, ctx.copy_stream)) {
             return fail("detached-copy capture failed");
         }
@@ -5581,7 +5583,7 @@ int test_detached_head_copies_keep_block(ninfer::DeviceContext& ctx, ninfer::Pag
         const auto id                 = cache.fifo_ids().front();
         const std::size_t entry_bytes = cache.snapshot().used_bytes;
         if (consume) {
-            q36::detail::RamRestoreTarget target;
+            ninfer::runtime::kv_tiers::RamRestoreTarget target;
             target.text           = &destination;
             target.text_pool      = &pool;
             target.text_dst_pages = 1;
@@ -5658,14 +5660,14 @@ int test_retired_entry_contract(ninfer::DeviceContext& ctx, ninfer::PagedKVPool&
     const auto prompt_b     = text_prompt(std::vector<ninfer::TokenId>(64, 29));
     std::size_t entry_bytes = 0;
     {
-        q36::detail::KVRamCache probe(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache probe(8ULL << 20);
         if (capture_text_entry(probe, pool, source, prompt_a, ctx.copy_stream)) {
             return fail("retired-contract probe capture failed");
         }
         ctx.synchronize_all();
         entry_bytes = probe.snapshot().used_bytes;
     }
-    q36::detail::KVRamCache cache(entry_bytes);
+    ninfer::runtime::kv_tiers::KVRamCache cache(entry_bytes);
     StreamCopyGate gate;
     gate.arm(cache);
     if (capture_text_entry(cache, pool, source, prompt_a, ctx.copy_stream)) {
@@ -5721,7 +5723,7 @@ int test_ram_worker_wait_with_unrelated_capture(ninfer::DeviceContext& ctx,
     const auto prompt_a = text_prompt(std::vector<ninfer::TokenId>(64, 21));
     const auto prompt_b = text_prompt(std::vector<ninfer::TokenId>(64, 39));
     for (const bool capture_before_snapshot : {false, true}) {
-        q36::detail::KVRamCache cache(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
         StreamCopyGate unrelated_gate;
         if (capture_text_entry(cache, pool, source_a, prompt_a, ctx.copy_stream)) {
             return fail("worker wait initial RAM capture failed");
@@ -5757,7 +5759,7 @@ int test_ram_worker_wait_with_unrelated_capture(ninfer::DeviceContext& ctx,
         });
 
         struct ReleaseBeforeJoin {
-            q36::detail::KVRamCache& cache;
+            ninfer::runtime::kv_tiers::KVRamCache& cache;
             StreamCopyGate& unrelated_gate;
 
             ~ReleaseBeforeJoin() {
@@ -5805,7 +5807,7 @@ int test_ram_worker_wait_with_unrelated_capture(ninfer::DeviceContext& ctx,
         }
         for (const auto id : {id_a, id_b}) {
             cache.claim(id);
-            q36::detail::RamRestoreTarget target;
+            ninfer::runtime::kv_tiers::RamRestoreTarget target;
             target.text           = &destination;
             target.text_pool      = &pool;
             target.text_dst_pages = 1;
@@ -5936,7 +5938,7 @@ int test_bounded_ram_lifecycle(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
                                 q36::detail::prefix_hash_chain(prompts[1])};
     std::size_t entry_bytes  = 0;
     {
-        q36::detail::KVRamCache probe(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache probe(8ULL << 20);
         if (capture_text_entry(probe, pool, source_a, prompts[0], ctx.copy_stream)) {
             return fail("RAM lifecycle probe capture failed");
         }
@@ -5945,7 +5947,7 @@ int test_bounded_ram_lifecycle(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
     }
     std::size_t edges = 0;
     const auto replay = [&](const std::vector<Op>& path) {
-        q36::detail::KVRamCache cache(resident_limit * entry_bytes);
+        ninfer::runtime::kv_tiers::KVRamCache cache(resident_limit * entry_bytes);
         State model;
         std::vector<std::uint64_t> ids;
         std::uint64_t captures = 0, restores = 0, evictions = 0, drops = 0;
@@ -5985,7 +5987,7 @@ int test_bounded_ram_lifecycle(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
                 cache.release(ids[model.claimed]);
             } else if (op == Restore || op == RestoreHarvest) {
                 const int selected = model.claimed;
-                q36::detail::RamRestoreTarget target;
+                ninfer::runtime::kv_tiers::RamRestoreTarget target;
                 target.text           = &destination;
                 target.text_pool      = &pool;
                 target.text_dst_pages = 1;
@@ -6094,14 +6096,14 @@ int test_oversized_capture_preserves_fifo(ninfer::DeviceContext& ctx, ninfer::Pa
     const auto small     = text_prompt(std::vector<ninfer::TokenId>(64, 17));
     std::size_t capacity = 0;
     {
-        q36::detail::KVRamCache probe(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache probe(8ULL << 20);
         if (capture_text_entry(probe, pool, alloc, small, ctx.copy_stream)) {
             return fail("oversized capture fixture failed");
         }
         probe.wait_pending_copies();
         capacity = probe.snapshot().used_bytes;
     }
-    q36::detail::KVRamCache cache(capacity);
+    ninfer::runtime::kv_tiers::KVRamCache cache(capacity);
     if (capture_text_entry(cache, pool, alloc, small, ctx.copy_stream)) {
         return fail("small capture did not fit its measured capacity");
     }
@@ -6131,7 +6133,7 @@ int test_live_credit_allocation_failure() {
         bool completed         = false;
         bool exercised_failure = false;
         for (int stage = 0; stage < 16 && !completed; ++stage) {
-            q36::detail::KVRamCache cache(capacity);
+            ninfer::runtime::kv_tiers::KVRamCache cache(capacity);
             std::pair<void*, std::size_t> original;
             std::pair<void*, std::size_t> blocker;
             if (relocate) {
@@ -6206,7 +6208,7 @@ int test_live_credit_invalidates_unclaimed_match(ninfer::DeviceContext& ctx,
     const auto hashes = q36::detail::prefix_hash_chain(prompt);
     for (const bool claimed : {false, true}) {
         for (const bool fits : {false, true}) {
-            q36::detail::KVRamCache cache(capacity);
+            ninfer::runtime::kv_tiers::KVRamCache cache(capacity);
             if (capture_text_entry(cache, pool, alloc, prompt, ctx.copy_stream)) {
                 return fail("live credit capture fixture failed");
             }
@@ -6244,7 +6246,7 @@ int test_claimed_capacity_capture_preserves_fifo(ninfer::DeviceContext& ctx,
     std::size_t small_bytes = 0;
     std::size_t large_bytes = 0;
     {
-        q36::detail::KVRamCache probe(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache probe(8ULL << 20);
         if (capture_text_entry(probe, pool, alloc, small, ctx.copy_stream)) {
             return fail("protected capacity fixture failed");
         }
@@ -6266,7 +6268,7 @@ int test_claimed_capacity_capture_preserves_fifo(ninfer::DeviceContext& ctx,
     // Two residents exercise insufficient unclaimed bytes. Three residents with
     // the middle claimed exercise enough bytes split across noncontiguous gaps.
     for (const std::size_t residents : {2U, 3U}) {
-        q36::detail::KVRamCache cache(residents * small_bytes);
+        ninfer::runtime::kv_tiers::KVRamCache cache(residents * small_bytes);
         std::vector<q36::PreparedPromptData> prompts;
         std::vector<std::uint64_t> ids;
         for (std::size_t i = 0; i < residents; ++i) {
@@ -6318,7 +6320,7 @@ int test_ram_copy_sync_does_not_hold_io_mutex(ninfer::DeviceContext& ctx,
     auto alloc    = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     const auto prompt = text_prompt({10, 11, 12, 13});
-    q36::detail::KVRamCache cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache cache(8ULL << 20);
     if (capture_text_entry(cache, pool, alloc, prompt, ctx.copy_stream) != 0) {
         alloc.release();
         return fail("copy-sync capture failed");
@@ -6357,7 +6359,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--fatal-cache-event") == 0) {
         const rlimit no_core{0, 0};
         (void)::setrlimit(RLIMIT_CORE, &no_core);
-        ninfer::targets::qwen3_6::detail::check_cache_cuda_event_allocation(cudaErrorLaunchFailure);
+        ninfer::runtime::kv_tiers::check_cache_cuda_event_allocation(cudaErrorLaunchFailure);
         return 1;
     }
     int count                   = 0;

@@ -1,7 +1,7 @@
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
 
 #include "core/device.h"
-#include "targets/qwen3_6/impl/runtime/cache_cuda_event.h"
+#include "runtime/kv_tiers/cache_cuda_event.h"
 
 #include <algorithm>
 #include <chrono>
@@ -15,9 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::targets::qwen3_6::detail {
-
-namespace kv_tiers = ::ninfer::runtime::kv_tiers;
+namespace ninfer::runtime::kv_tiers {
 
 namespace {
 
@@ -383,11 +381,11 @@ RamRestoredHost host_from_header(const void* block, const HeaderView& header) {
 }
 
 // The entry's ledger and packed identity, read in place from its block.
-kv_tiers::StoredPrefix stored_prefix(const void* block, const HeaderView& header) {
+StoredPrefix stored_prefix(const void* block, const HeaderView& header) {
     if (header.length[0] != header.ledger_frontier * sizeof(TokenId)) {
         throw std::logic_error("RAM entry ledger size mismatch");
     }
-    return kv_tiers::StoredPrefix{
+    return StoredPrefix{
         .tokens   = {reinterpret_cast<const TokenId*>(section_ptr(block, header, 0)),
                      header.ledger_frontier},
         .identity = {reinterpret_cast<const std::byte*>(section_ptr(block, header, 1)),
@@ -860,7 +858,7 @@ bool KVRamCache::is_system_prompt(std::uint64_t entry_id) const {
     return require(entry_id).system_prompt;
 }
 
-bool KVRamCache::has_system_prompt(const kv_tiers::PrefixQuery& query, std::uint32_t frontier,
+bool KVRamCache::has_system_prompt(const PrefixQuery& query, std::uint32_t frontier,
                                    PrefixHash128 hash) const {
     std::lock_guard lock(io_mutex_);
     for (const auto id : fifo_) {
@@ -870,8 +868,7 @@ bool KVRamCache::has_system_prompt(const kv_tiers::PrefixQuery& query, std::uint
             continue;
         }
         const HeaderView header = read_header(record.block, record.bytes);
-        if (kv_tiers::query_matches(query, stored_prefix(record.block, header),
-                                    record.execution_frontier)) {
+        if (query_matches(query, stored_prefix(record.block, header), record.execution_frontier)) {
             return true;
         }
     }
@@ -1065,7 +1062,7 @@ KVRamCache::HostKvView KVRamCache::host_kv(std::uint64_t entry_id) const {
     return view;
 }
 
-std::optional<RamMatch> KVRamCache::plan_match(const kv_tiers::PrefixQuery& query) {
+std::optional<RamMatch> KVRamCache::plan_match(const PrefixQuery& query) {
     const auto hash_chain = query.hash_chain;
     std::lock_guard lock(io_mutex_);
     if (fail_next_plan_metadata_allocation_.exchange(false, std::memory_order_acq_rel)) {
@@ -1091,21 +1088,21 @@ std::optional<RamMatch> KVRamCache::plan_match(const kv_tiers::PrefixQuery& quer
         if (!frontier_hash && !checkpoint_hash && !ladder_hash) { continue; }
 
         const HeaderView header = read_header(record.block, record.bytes);
-        const kv_tiers::ReuseReadiness state{
+        const ReuseReadiness state{
             .mtp_kv_valid            = header.mtp_kv_valid,
             .dflash_context_frontier = header.dflash_context_frontier,
             .tail_hidden_valid       = header.tail_hidden_valid,
         };
-        const kv_tiers::StoredPrefix stored = stored_prefix(record.block, header);
+        const StoredPrefix stored = stored_prefix(record.block, header);
         RamMatch candidate;
         candidate.entry_id  = id;
         const auto consider = [&](PrefixReusePath path, std::uint32_t base) {
-            if (base == 0 || !kv_tiers::reuse_candidate_ready(state, path, base,
-                                                              query.tokens.size(), query.policy)) {
+            if (base == 0 ||
+                !reuse_candidate_ready(state, path, base, query.tokens.size(), query.policy)) {
                 return;
             }
             ++exact_comparisons_;
-            if (!kv_tiers::query_matches(query, stored, base)) { return; }
+            if (!query_matches(query, stored, base)) { return; }
             if (base > candidate.reuse_base) {
                 candidate.reuse      = path;
                 candidate.reuse_base = base;
@@ -2070,4 +2067,4 @@ bool KVRamCache::test_copy_sync_entered() const {
     return copy_sync_entered_.load(std::memory_order_acquire);
 }
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

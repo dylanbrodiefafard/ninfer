@@ -15,11 +15,11 @@
 
 namespace ninfer::targets::qwen3_6::detail {
 
-using ::ninfer::runtime::kv_tiers::PrefixHash128;
+using runtime::kv_tiers::PrefixHash128;
 
 // The resident represented inputs beyond token ids: token types, the three MRoPE position axes
 // and the Vision items. The KV tiers store its packed image (pack/unpack) opaquely.
-class ResidentPrefixIdentity final : public ::ninfer::runtime::kv_tiers::PrefixIdentityImage {
+class ResidentPrefixIdentity final : public runtime::kv_tiers::PrefixIdentityImage {
 public:
     void reserve(std::size_t tokens);
     void clear() noexcept;
@@ -79,13 +79,12 @@ private:
 
 // The KV tiers' lookup of `prompt`: its token ids, `hash_chain` (prefix_hash_chain(prompt)) and
 // the in-place identity comparison. The query refers to both arguments, which outlive it.
-[[nodiscard]] ::ninfer::runtime::kv_tiers::PrefixQuery
+[[nodiscard]] runtime::kv_tiers::PrefixQuery
 prefix_query(const PreparedPromptData& prompt, std::span<const PrefixHash128> hash_chain,
-             const ::ninfer::runtime::kv_tiers::ReuseBackendPolicy& policy = {});
+             const runtime::kv_tiers::ReuseBackendPolicy& policy = {});
 
 // The family's packed-identity codec for the disk tier (a static immutable object).
-[[nodiscard]] const ::ninfer::runtime::kv_tiers::PrefixIdentityCodec&
-prefix_identity_codec() noexcept;
+[[nodiscard]] const runtime::kv_tiers::PrefixIdentityCodec& prefix_identity_codec() noexcept;
 
 [[nodiscard]] PrefixHash128 prefix_hash_at(std::span<const TokenId> tokens,
                                            const ResidentPrefixIdentity& identity,

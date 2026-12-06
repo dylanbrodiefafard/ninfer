@@ -11,8 +11,9 @@
 #include "core/host_memory.h"
 #include "core/startup_phase.h"
 #include "artifact/reader.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_disk_cache.h"
+#include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 #include <openssl/evp.h>
 #include "runtime/contract/typical_cycle.h"
 #include "targets/qwen3_6/impl/runtime/score_index.h"
@@ -38,8 +39,9 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 
-using Clock    = std::chrono::steady_clock;
-namespace tier = qwen3_6::detail;
+using Clock      = std::chrono::steady_clock;
+namespace tier   = runtime::kv_tiers;
+namespace family = qwen3_6::detail;
 
 // The external table is immutable while the Engine runs. Disk reuse binds its complete contents,
 // not a pathname or timestamps, because any changed row changes the represented model inputs.
@@ -281,7 +283,7 @@ public:
             config.compress           = options.kv_disk_compress;
             config.max_context        = options.max_context;
             config.ram                = ram.get();
-            config.identity_codec     = &tier::prefix_identity_codec();
+            config.identity_codec     = &family::prefix_identity_codec();
             config.fingerprint        = std::move(fingerprint);
             config.text_pool          = &program.state().pool();
             config.logical_page_bytes = paged_kv_logical_page_bytes(program.state().pool());
@@ -324,7 +326,7 @@ public:
         bool cache_write   = true;
         bool turn_closed   = false;
         bool tier_restored = false;
-        tier::ResidentPrefixIdentity identity;
+        family::ResidentPrefixIdentity identity;
         std::optional<std::uint32_t> system_capture;
         std::uint64_t disk_entry_id = 0;
         // Retention-scoped direct disk persistence (leave_retention resets it): the pending
@@ -737,7 +739,7 @@ public:
             source.tail_hidden_valid         = true;
             source.ledger                    = ledger;
             source.identity                  = &identity;
-            source.hash_f                    = tier::prefix_hash_at(ledger, identity, frontier);
+            source.hash_f                    = family::prefix_hash_at(ledger, identity, frontier);
             source.text                      = &program.state().pages(*entry.lane);
             source.text_pool                 = &program.state().pool();
             source.text_pages                = pages_for_tokens(frontier);
@@ -748,13 +750,13 @@ public:
                 source.rewrite_kind     = entry.rewrite->kind;
                 source.rewrite_frontier = entry.rewrite->frontier;
                 source.hash_c_valid     = true;
-                source.hash_c = tier::prefix_hash_at(ledger, identity, source.rewrite_frontier);
+                source.hash_c = family::prefix_hash_at(ledger, identity, source.rewrite_frontier);
                 source.flash_next_rewrite = image(entry.rewrite_image);
             }
             if (!system && entry.rollback_frontier != 0 && entry.rollback_frontier <= frontier) {
                 tier::RamLadderHead head;
                 head.frontier         = entry.rollback_frontier;
-                head.hash             = tier::prefix_hash_at(ledger, identity, head.frontier);
+                head.hash             = family::prefix_hash_at(ledger, identity, head.frontier);
                 head.kind             = tier::ContextCheckpointKind::TurnRollback;
                 head.flash_next_state = image(entry.rollback_image);
                 head.copies_done      = entry.capture_done;
@@ -1139,8 +1141,8 @@ RequestPlan EngineProgram::plan_ram_reuse(const PreparedPrompt& prompt,
     plan.base_ = base;
     if (!impl_->ram || !base.allow_reuse_ || base.force_cold_) { return plan; }
     const auto& data  = qwen3_6::PreparedPromptAccess::view(prompt);
-    const auto hashes = tier::prefix_hash_chain(data);
-    const auto match  = impl_->ram->plan_match(tier::prefix_query(data, hashes));
+    const auto hashes = family::prefix_hash_chain(data);
+    const auto match  = impl_->ram->plan_match(family::prefix_query(data, hashes));
     if (!match) { return plan; }
     auto& summary                  = plan.base_.summary_;
     summary.reuse_source           = PrefixReuseSource::HostRam;
@@ -1159,8 +1161,8 @@ RequestPlan EngineProgram::plan_disk_reuse(const PreparedPrompt& prompt,
     plan.base_ = base;
     if (!impl_->disk || !base.allow_reuse_ || base.force_cold_) { return plan; }
     const auto& data  = qwen3_6::PreparedPromptAccess::view(prompt);
-    const auto hashes = tier::prefix_hash_chain(data);
-    const auto match  = impl_->disk->plan_match(tier::prefix_query(data, hashes));
+    const auto hashes = family::prefix_hash_chain(data);
+    const auto match  = impl_->disk->plan_match(family::prefix_query(data, hashes));
     if (!match) { return plan; }
     auto& summary                     = plan.base_.summary_;
     summary.reuse_source              = PrefixReuseSource::HostDisk;
@@ -1308,8 +1310,8 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     entry.system_capture.reset();
     if (impl_->ram && impl_->system_prompt_limit != 0 && base.cache_write_ && base.allow_reuse_ &&
         data.system_prompt_frontier && *data.system_prompt_frontier > reuse) {
-        const auto hashes = tier::prefix_hash_chain(data);
-        if (!impl_->ram->has_system_prompt(tier::prefix_query(data, hashes),
+        const auto hashes = family::prefix_hash_chain(data);
+        if (!impl_->ram->has_system_prompt(family::prefix_query(data, hashes),
                                            *data.system_prompt_frontier,
                                            hashes.at(*data.system_prompt_frontier))) {
             entry.system_capture = data.system_prompt_frontier;

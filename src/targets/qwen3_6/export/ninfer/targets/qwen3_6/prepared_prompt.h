@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/kv_tiers/reuse_readiness.h"
+
 #include <ninfer/targets/qwen3_6/frontend.h>
 
 #include <array>
@@ -45,10 +47,7 @@ struct VisionItem {
     std::vector<TokenSpan> token_spans;
 };
 
-enum class RewriteCheckpointKind : std::uint8_t {
-    TurnClosure,
-    ResponseReplay,
-};
+using RewriteCheckpointKind = runtime::kv_tiers::RewriteCheckpointKind;
 
 struct RewriteCheckpointSpec {
     RewriteCheckpointKind kind = RewriteCheckpointKind::TurnClosure;

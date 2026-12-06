@@ -1,8 +1,8 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_disk_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 
 #include <cuda_runtime.h>
@@ -52,8 +52,7 @@ int fail(const char* message) {
 
 // The FIFO-oldest entry that is neither claimed nor I/O-pinned: the victim production reads
 // from unpinned_ids().
-std::optional<std::uint64_t>
-oldest_unpinned(const ninfer::targets::qwen3_6::detail::KVRamCache& cache) {
+std::optional<std::uint64_t> oldest_unpinned(const ninfer::runtime::kv_tiers::KVRamCache& cache) {
     const auto ids = cache.unpinned_ids();
     if (ids.empty()) { return std::nullopt; }
     return ids.front();
@@ -137,19 +136,20 @@ int expect_logical_pages(ninfer::PagedKVPool& pool, const ninfer::PagedKVAllocat
     return 0;
 }
 
-std::optional<std::uint64_t> capture_or_evict(q36::detail::KVRamCache& cache,
-                                              const q36::detail::RamCaptureSource& source) {
+std::optional<std::uint64_t>
+capture_or_evict(ninfer::runtime::kv_tiers::KVRamCache& cache,
+                 const ninfer::runtime::kv_tiers::RamCaptureSource& source) {
     for (;;) {
         const auto result = cache.capture(source);
-        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Captured) {
+        if (result.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Captured) {
             return result.entry_id;
         }
-        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Oversize) {
+        if (result.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Oversize) {
             // The production fallback without a direct disk route records the drop.
             cache.record_drop();
             return std::nullopt;
         }
-        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Dropped) {
+        if (result.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Dropped) {
             return std::nullopt;
         }
         const auto victim = oldest_unpinned(cache);
@@ -363,17 +363,19 @@ double posix_read_mbps(const fs::path& file, std::size_t bytes) {
         got, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 }
 
-q36::detail::DiskOpenConfig make_cfg(const fs::path& location, q36::detail::KVRamCache& ram,
-                                     ninfer::PagedKVPool& pool, std::uint32_t window,
-                                     std::uint32_t page_batch, std::uint32_t io_threads = 1) {
-    q36::detail::DiskOpenConfig cfg;
+ninfer::runtime::kv_tiers::DiskOpenConfig make_cfg(const fs::path& location,
+                                                   ninfer::runtime::kv_tiers::KVRamCache& ram,
+                                                   ninfer::PagedKVPool& pool, std::uint32_t window,
+                                                   std::uint32_t page_batch,
+                                                   std::uint32_t io_threads = 1) {
+    ninfer::runtime::kv_tiers::DiskOpenConfig cfg;
     cfg.location       = location;
     cfg.capacity_bytes = 4ULL << 30;
     cfg.compress       = ninfer::KvDiskCompress::Off;
     cfg.max_context    = kPages * 64;
     cfg.ram            = &ram;
     cfg.identity_codec = &q36::detail::prefix_identity_codec();
-    cfg.fingerprint    = q36::detail::make_disk_fingerprint(
+    cfg.fingerprint    = ninfer::runtime::kv_tiers::make_disk_fingerprint(
         "qwen3.8-27b", "nvfp4", "disk-perf-artifact", ninfer::KvCacheStorage::Int8Group64,
         ninfer::SpeculativeBackend::None, pool, nullptr, nullptr, nullptr);
     cfg.text_pool            = &pool;
@@ -407,12 +409,12 @@ std::uint32_t benchmark_state_readers() {
     return static_cast<std::uint32_t>(parsed);
 }
 
-int restore_once(q36::detail::KVDiskCache& disk, ninfer::DeviceContext& ctx,
-                 ninfer::PagedKVPool& pool, const q36::detail::DiskMatch& match,
+int restore_once(ninfer::runtime::kv_tiers::KVDiskCache& disk, ninfer::DeviceContext& ctx,
+                 ninfer::PagedKVPool& pool, const ninfer::runtime::kv_tiers::DiskMatch& match,
                  const fs::path& disk_dir, bool verify, double* restore_s, double* harvest_s) {
     auto dest = pool.reserve(kPages);
     dest.materialize_pages(kPages, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = kPages;
@@ -466,7 +468,7 @@ void run_crc_benchmark_if_requested() {
         const auto begin       = std::chrono::steady_clock::now();
         for (std::size_t rep = 0; rep < reps; ++rep) {
             input[0] ^= static_cast<std::uint8_t>(rep + 1);
-            checksum ^= q36::detail::KVDiskCache::test_crc32c(
+            checksum ^= ninfer::runtime::kv_tiers::KVDiskCache::test_crc32c(
                 std::span<const std::uint8_t>(input.data(), bytes));
         }
         const double elapsed =
@@ -551,7 +553,7 @@ int main() {
     // This transfer-only image has no saved tail hidden state. A suffix query
     // can reuse its KV and recompute the hidden state at the next token.
     prompt = retained;
-    q36::detail::RamCaptureSource capture;
+    ninfer::runtime::kv_tiers::RamCaptureSource capture;
     capture.execution_frontier = static_cast<std::uint32_t>(tokens.size());
     capture.ledger_frontier    = static_cast<std::uint32_t>(retained.token_ids.size());
     capture.text_kv_valid      = capture.execution_frontier;
@@ -583,9 +585,9 @@ int main() {
         const auto dir = root / ("spill-" + std::to_string(window) + "-" + std::to_string(rep));
         fs::remove_all(dir);
         fs::create_directories(dir);
-        q36::detail::KVRamCache ram(2ULL << 30);
+        ninfer::runtime::kv_tiers::KVRamCache ram(2ULL << 30);
         auto cfg = make_cfg(dir, ram, pool, window, page_batch);
-        q36::detail::KVDiskCache disk(std::move(cfg));
+        ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
         const auto ram_id = capture_or_evict(ram, capture);
         if (!ram_id) { return fail("disk_perf RAM capture failed"); }
         ctx.synchronize_all();
@@ -694,9 +696,9 @@ int main() {
     std::uint64_t spilled_id = 0;
     std::uint32_t frontier   = 0;
     {
-        q36::detail::KVRamCache ram(2ULL << 30);
+        ninfer::runtime::kv_tiers::KVRamCache ram(2ULL << 30);
         auto cfg = make_cfg(restore_dir, ram, pool, 2, page_batch);
-        q36::detail::KVDiskCache disk(std::move(cfg));
+        ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
         const auto ram_id = capture_or_evict(ram, capture);
         if (!ram_id) {
             source.release();
@@ -724,9 +726,9 @@ int main() {
 
     const std::uint32_t windows[] = {2, 4, 8, 16, 32};
     for (const std::uint32_t window : windows) {
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto cfg = make_cfg(restore_dir, ram, pool, window, page_batch, 8);
-        q36::detail::KVDiskCache disk(std::move(cfg));
+        ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
         const auto planned = disk.plan_match(
             q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!planned || planned->entry_id != spilled_id || planned->reuse_base != frontier) {
@@ -734,7 +736,7 @@ int main() {
             fs::remove_all(root);
             return fail("disk_perf restore reopen lost the spilled chat");
         }
-        const q36::detail::DiskMatch match = *planned;
+        const ninfer::runtime::kv_tiers::DiskMatch match = *planned;
         if (!disk.claim(match.entry_id, match.hash_f, match.execution_frontier)) {
             source.release();
             fs::remove_all(root);
@@ -776,10 +778,10 @@ int main() {
         startup_perf != nullptr && std::string_view(startup_perf) == "1") {
         for (int rep = 0; rep < kReps; ++rep) {
             drop_file_cache(restore_dir);
-            q36::detail::KVRamCache startup_ram(32ULL << 20);
+            ninfer::runtime::kv_tiers::KVRamCache startup_ram(32ULL << 20);
             auto startup_cfg = make_cfg(restore_dir, startup_ram, pool, 32, page_batch, 16);
             const auto begin = std::chrono::steady_clock::now();
-            q36::detail::KVDiskCache startup_disk(std::move(startup_cfg));
+            ninfer::runtime::kv_tiers::KVDiskCache startup_disk(std::move(startup_cfg));
             const double elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
             if (!startup_disk.plan_match(
@@ -820,13 +822,13 @@ int main() {
         const auto state_dir = root / "state-store";
         fs::remove_all(state_dir);
         fs::create_directories(state_dir);
-        q36::detail::KVRamCache state_ram(3ULL << 30);
+        ninfer::runtime::kv_tiers::KVRamCache state_ram(3ULL << 30);
         const std::uint32_t state_readers = benchmark_state_readers();
         auto state_cfg        = make_cfg(state_dir, state_ram, pool, 32, page_batch, state_readers);
-        state_cfg.fingerprint = q36::detail::make_disk_fingerprint(
+        state_cfg.fingerprint = ninfer::runtime::kv_tiers::make_disk_fingerprint(
             "qwen3.8-27b", "nvfp4", "disk-perf-artifact", ninfer::KvCacheStorage::Int8Group64,
             ninfer::SpeculativeBackend::None, pool, nullptr, &gdn, nullptr);
-        q36::detail::KVDiskCache state_disk(std::move(state_cfg));
+        ninfer::runtime::kv_tiers::KVDiskCache state_disk(std::move(state_cfg));
         auto state_prompt   = text_prompt({7, 7, 7, 7});
         auto state_retained = state_prompt;
         state_retained.token_ids.push_back(0);
@@ -878,7 +880,7 @@ int main() {
         for (int rep = 0; rep < kReps; ++rep) {
             auto dest = pool.reserve(1);
             dest.materialize_pages(1, ctx.stream);
-            q36::detail::DiskRestoreTarget target;
+            ninfer::runtime::kv_tiers::DiskRestoreTarget target;
             target.text             = &dest;
             target.text_pool        = &pool;
             target.text_dst_pages   = 1;
