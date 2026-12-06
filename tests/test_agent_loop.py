@@ -21,12 +21,13 @@ from tools.bench import (
     acceptance_report,
     agent_sandbox,
     analyze_mask_overlap,
+    compare_agent_runs,
     run_agent_loop,
     run_constrained_output,
     run_long_context,
     run_p8_smoke,
 )
-from tools.bench.mock_serve import MockServe, Responder
+from tools.bench.mock_serve import MockServe, Reply, Responder
 
 # Malformed first replies by task index (tasks with index % 4 == 3 use Anthropic).
 INJECT = {
@@ -198,6 +199,8 @@ class AgentLoopTest(TemporaryDirectoryTest):
     def run_loop(self, stream: bool) -> dict:
         output = self.tmp / "agent.json"
         argv = [
+            "--model",
+            "mock",
             "--levels",
             "4",
             "--tasks",
@@ -245,6 +248,8 @@ class AgentLoopTest(TemporaryDirectoryTest):
                 [
                     "--port",
                     str(mock.port),
+                    "--model",
+                    "mock",
                     "--levels",
                     "1",
                     "2",
@@ -267,6 +272,8 @@ class AgentLoopTest(TemporaryDirectoryTest):
                 [
                     "--port",
                     str(mock.port),
+                    "--model",
+                    "mock",
                     "--levels",
                     "2",
                     "--deadline",
@@ -290,6 +297,8 @@ class AgentLoopTest(TemporaryDirectoryTest):
             [
                 "--port",
                 str(port),
+                "--model",
+                "mock",
                 "--levels",
                 "1",
                 "--sandbox-dir",
@@ -342,14 +351,16 @@ class SuiteClientsTest(TemporaryDirectoryTest):
         self.assertEqual(len(smoke["results"]), 16)
         self.assertTrue(all(smoke["checks"].values()))
 
-    def test_smoke_rejects_a_wrong_answer_and_an_accepted_xhigh(self) -> None:
+    def test_smoke_rejects_a_wrong_answer_and_a_rejected_xhigh(self) -> None:
         class Wrong(Responder):
             def __call__(self, path, body):
                 if (
                     body.get("reasoning_effort") or (body.get("output_config") or {}).get("effort")
                 ) == "xhigh":
-                    return super().__call__(
-                        path, {**body, "reasoning_effort": "medium", "output_config": {}}
+                    return Reply(
+                        status=400,
+                        error_code="reasoning_effort_not_supported",
+                        error_message="reasoning effort 'xhigh' is not supported",
                     )
                 reply = super().__call__(path, body)
                 reply.content = reply.content.replace(
@@ -456,6 +467,75 @@ class ReportTest(TemporaryDirectoryTest):
             "| Multi-turn agent loop | FAIL | agent-c1 (exit 124, no complete report) |", text
         )
         self.assertIn("| Long-context needle (32K, 100K) | not run |", text)
+
+
+class CompareTest(TemporaryDirectoryTest):
+    def run_loop(self, name: str, inject: dict[str, str], *extra: str) -> Path:
+        output = self.tmp / name
+        output.mkdir()
+        with MockServe(Responder(inject), model_id=name) as mock:
+            for level in ("1", "4"):
+                run_main(
+                    run_agent_loop,
+                    [
+                        "--port",
+                        str(mock.port),
+                        "--model",
+                        name,
+                        "--levels",
+                        level,
+                        "--temperature",
+                        "1.5",
+                        "--reasoning-effort",
+                        "xhigh",
+                        "--sandbox-dir",
+                        str(self.tmp / "sb"),
+                        "--output",
+                        str(output / f"agent-c{level}.json"),
+                        *extra,
+                    ],
+                )
+        return output
+
+    def test_two_runs_side_by_side(self) -> None:
+        clean = self.run_loop("first", {})
+        faulty = self.run_loop(
+            "second", {"intervals-touching": "unparsable", "roman-subtractive": "schema_invalid"}
+        )
+        report = self.tmp / "compare.md"
+        code = run_main(
+            compare_agent_runs,
+            ["--run", "A", str(clean), "--run", "B", str(faulty), "--output", str(report)],
+        )
+        self.assertEqual(code, 0)
+        text = report.read_text()
+        self.assertIn("- every compared setting matches", text)
+        self.assertIn("| model | first | second |", text)
+        self.assertIn("| server | models: first; target mock, p_less true |", text)
+        self.assertIn("| Task success | 4/4 (1.00) | 4/4 (1.00) |", text)
+        # C4 runs eight tasks: the two injected first replies are the only malformed calls.
+        self.assertIn("| Malformed calls | 0 | 2 |", text)
+        self.assertIn("| - unparsable arguments | 0 | 1 |", text)
+        self.assertIn("| - schema-invalid arguments | 0 | 1 |", text)
+        self.assertIn("| intervals-touching | 1/1 | 1/1 |", text)
+        self.assertIn("## C1", text)
+        self.assertIn("## C4", text)
+
+    def test_differing_request_settings_are_flagged(self) -> None:
+        first = self.run_loop("first", {})
+        second = self.run_loop("second", {}, "--max-tokens", "4096")
+        code = run_main(compare_agent_runs, ["--run", "A", str(first), "--run", "B", str(second)])
+        self.assertEqual(code, 0)
+        warnings = compare_agent_runs.compare(
+            compare_agent_runs.Run("A", first), compare_agent_runs.Run("B", second), "t"
+        )[1]
+        self.assertEqual(warnings, ["setting `max_tokens` differs: '6144' vs '4096'"])
+
+    def test_percentiles_are_nearest_rank(self) -> None:
+        values = [float(v) for v in range(1, 21)]
+        self.assertEqual(compare_agent_runs.nearest_rank(values, 0.95), 19.0)
+        self.assertEqual(compare_agent_runs.nearest_rank(values[:3], 0.95), 3.0)
+        self.assertIsNone(compare_agent_runs.nearest_rank([], 0.95))
 
 
 if __name__ == "__main__":

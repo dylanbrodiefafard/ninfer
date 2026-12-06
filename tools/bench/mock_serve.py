@@ -2,7 +2,7 @@
 """Mock ninfer-serve for CPU dry runs of the served benchmark clients.
 
 It answers OpenAI Chat Completions and Anthropic Messages, streaming and not, plus /health,
-/metrics.json and /v1/messages/count_tokens, rendering canned replies in each protocol's wire
+/v1/models (one model, `--model-id`), /metrics.json and /v1/messages/count_tokens, rendering canned replies in each protocol's wire
 format with ninfer's usage fields. The default responder replays scripted behavior for the
 suite's clients:
 
@@ -11,7 +11,7 @@ suite's clients:
   module and answers, so a dry run exercises real tool execution and scoring;
 - `--inject TASK_ID:KIND` replaces that task's first reply with a malformed one (`unparsable`,
   `unknown_tool`, `schema_invalid`, `leak`, `length`, `no_done`, `bad_chunk`, `http_500`);
-- the P8 smoke prompts (the reference solution, budget usage, thinking off, xhigh rejection);
+- the P8 smoke prompts (the reference solution, budget usage, thinking off, xhigh effort);
 - run_constrained_output.py (schema-valid documents and tool calls generated from the schemas);
 - run_long_context.py (the needle answer found in the supplied tool results).
 
@@ -118,13 +118,6 @@ class Responder:
         self.codegen = json.loads((FIXTURES / "p8_codegen.json").read_text(encoding="utf-8"))
 
     def __call__(self, _path: str, body: dict) -> Reply:
-        effort = body.get("reasoning_effort") or (body.get("output_config") or {}).get("effort")
-        if effort == "xhigh":
-            return Reply(
-                status=400,
-                error_code="reasoning_effort_not_supported",
-                error_message="reasoning effort 'xhigh' is not supported by the loaded chat template",
-            )
         messages = body.get("messages") or []
         first_user = next(
             (text_of(m.get("content")) for m in messages if m.get("role") == "user"), ""
@@ -268,6 +261,7 @@ def pieces(text: str) -> list[str]:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     responder: Responder
+    model_id: str
 
     def log_message(self, _format, *_args) -> None:
         return
@@ -283,8 +277,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/health":
             self.send_json(200, {"status": "ok"})
+        elif self.path == "/v1/models":
+            self.send_json(
+                200,
+                {"object": "list", "data": [{"id": self.model_id, "object": "model"}]},
+            )
         elif self.path == "/metrics.json":
-            self.send_json(200, {"scheduler": {"decode_rounds": 0}, "speculative": {}})
+            self.send_json(
+                200,
+                {
+                    "engine": {"model_id": self.model_id, "p_less": "true", "target": "mock"},
+                    "scheduler": {"decode_rounds": 0, "running": 0, "waiting": 0},
+                    "speculative": {},
+                },
+            )
         else:
             self.send_json(404, {"error": {"message": "not found"}})
 
@@ -562,8 +568,14 @@ def _is_json(text: str) -> bool:
 class MockServe:
     """A mock server on 127.0.0.1 in a background thread (port 0 picks a free port)."""
 
-    def __init__(self, responder: Responder | None = None, port: int = 0) -> None:
-        handler = type("BoundHandler", (Handler,), {"responder": responder or Responder()})
+    def __init__(
+        self, responder: Responder | None = None, port: int = 0, model_id: str = "mock"
+    ) -> None:
+        handler = type(
+            "BoundHandler",
+            (Handler,),
+            {"responder": responder or Responder(), "model_id": model_id},
+        )
         self.server = ThreadingHTTPServer(("127.0.0.1", port), handler)
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
@@ -583,6 +595,7 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--model-id", default="mock", help="the id /v1/models advertises")
     parser.add_argument(
         "--inject",
         action="append",
@@ -596,7 +609,7 @@ def main() -> int:
         if kind not in MALFORMED:
             parser.error(f"unknown malformation {kind!r}")
         inject[task] = kind
-    with MockServe(Responder(inject), args.port) as mock:
+    with MockServe(Responder(inject), args.port, args.model_id) as mock:
         print(f"mock ninfer-serve on 127.0.0.1:{mock.port}", flush=True)
         mock.thread.join()
     return 0
