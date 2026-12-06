@@ -2078,9 +2078,17 @@ verification at C >= 5 runs 33-96 tokens. Two were fixed; both are measured in E
   the wide SIMT shapes no longer run and were removed. Rounds, on top of the above: C8 K4 -6.0%,
   C6 K7 -5.8%, C12 K4 -4.4%, C8 K7 -3.3%; C8 K3 and C1 K7 unchanged.
 
-The FP8 projections' small-T/GEMM crossover (about +1 ms per round between T = 40 and 56) is the
-remaining step. The §9.13 headroom table predates both fixes and must be regenerated before the
-per-request width experiment is judged.
+- FP8 mixer output (`linear` at [2048,4096], the 40 attention and GDN output projections): above
+  48 tokens it fell to a 32x64 GEMM of 64 CTAs per tile, 47-53 us per call from T = 56 to 192
+  against 18.4 us at 48. Consecutive 48-token small-T launches (later slices read the 8.4 MB
+  weight from L2) now serve it through T = 144 at Qwen4 (26.6 us at 64, 32.8 at 96, 47.1 at 144)
+  and T = 96 at Flash-Next ([2560,6144]: 59.4 against 73.7 us at 96, level at 112), the measured
+  crossovers. Rounds, on top of the above: C8 K6 -3.8%, C8 K7 -4.3%, C12 K4 -3.4%, C12 K7 -2.1%;
+  C8 K3 and C1 K7 unchanged.
+
+Together the three fixes take C8 K7 from 21.4 to 17.6 ms (-18%) and C12 K4 from 20.8 to 17.3 ms
+(-17%). The §9.13 headroom table predates them and must be regenerated before the per-request
+width experiment is judged.
 
 ## 10. Risks
 

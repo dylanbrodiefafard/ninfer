@@ -55,8 +55,9 @@ std::vector<Invocation> qwen4_vocabulary_invocations() {
 
 // The Qwen4 GDN/attention output [2048,4096], compared in full over the routes of the Flash-Next
 // output: the T=1 GEMV, every SIMT width T=2..8, the 16-, 24-, 32-, and 48-column small-T MMA
-// tiles, the 32x64 GEMM through T=384, and the 64x64 GEMM beyond, each on both sides of its
-// boundary.
+// tiles, consecutive 48-token small-T slices through T=144 (remainders on the GEMV, a SIMT width
+// and each MMA tile), the 32x64 GEMM through T=384, and the 64x64 GEMM beyond, each on both sides
+// of its boundary.
 constexpr Invocation kQwen4MixerOutInvocations[]{
     Invocation{1, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
     Invocation{1, CallForm::Policy, ops::LinearPolicy::AllowA4, true},
@@ -77,9 +78,13 @@ constexpr Invocation kQwen4MixerOutInvocations[]{
     Invocation{33, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
     Invocation{48, CallForm::Policy, ops::LinearPolicy::A16Only},
     Invocation{49, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{53, CallForm::Policy, ops::LinearPolicy::A16Only},
     Invocation{64, CallForm::Policy, ops::LinearPolicy::A16Only},
     Invocation{65, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{96, CallForm::Policy, ops::LinearPolicy::A16Only, true},
     Invocation{127, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{144, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{145, CallForm::Policy, ops::LinearPolicy::A16Only},
     Invocation{300, CallForm::Policy, ops::LinearPolicy::AllowA4},
     Invocation{384, CallForm::Policy, ops::LinearPolicy::A16Only},
     Invocation{385, CallForm::Policy, ops::LinearPolicy::A16Only},
@@ -171,8 +176,9 @@ int run_fp8_a16() {
             837U + static_cast<std::uint32_t>(width), width, kProposalBatches);
     }
     // The Flash-Next GDN/attention output [2560,6144], compared in full: the T=1 GEMV, every SIMT
-    // width T=2..8, the 16-, 24-, 32-, and 48-column small-T MMA tiles, the 32x64 GEMM through
-    // T=384, and the 64x64 GEMM beyond, each on both sides of its boundary.
+    // width T=2..8, the 16-, 24-, 32-, and 48-column small-T MMA tiles, consecutive 48-token
+    // small-T slices through T=96, the 32x64 GEMM through T=384, and the 64x64 GEMM beyond, each on
+    // both sides of its boundary.
     const std::vector<Invocation> mixer_out_invocations{
         Invocation{1, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
         Invocation{1, CallForm::Policy, ops::LinearPolicy::AllowA4, true},
@@ -197,6 +203,8 @@ int run_fp8_a16() {
         Invocation{56, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{64, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{65, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{96, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{97, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{127, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{128, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{129, CallForm::Policy, ops::LinearPolicy::A16Only},
@@ -262,8 +270,9 @@ int run_sanitizer() {
     int failures = run_shape("FP8_A16 mixer output sanitizer", ActivationCompute::A16,
                              make_distinct_fp8_weight,
                              {2560, 6144, 829U, Comparison::Sampled, true, invocations});
-    // The Qwen4 output takes every listed tile at N=2048 and K=4096, plus its GEMV, a SIMT width
-    // and a GEMM; the Qwen4 head adds the sixteen-warp T<=8 tier at K=2048 (two K groups).
+    // The Qwen4 output takes every listed tile at N=2048 and K=4096, plus its GEMV, a SIMT width,
+    // sliced small-T launches and a GEMM; the Qwen4 head adds the sixteen-warp T<=8 tier at K=2048
+    // (two K groups).
     constexpr std::array qwen4_invocations{
         Invocation{1, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{5, CallForm::Policy, ops::LinearPolicy::A16Only},
@@ -272,6 +281,7 @@ int run_sanitizer() {
         Invocation{25, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{36, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{65, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{145, CallForm::Policy, ops::LinearPolicy::A16Only},
     };
     failures += run_shape("FP8_A16 Qwen4 mixer output sanitizer", ActivationCompute::A16,
                           make_distinct_fp8_weight,

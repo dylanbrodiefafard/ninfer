@@ -12,6 +12,7 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -108,15 +109,12 @@ void launch_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_
         });
 }
 
-// The Flash-Next routes, measured at [2560,6144]; the Qwen4 [2048,4096] output takes them
-// without its own measurement. At N=2560 the 160-CTA small-T grid occupies fewer than the 5090's
-// 170 SMs (128 CTAs at N=2048). One token tile retains a single weight pass; two K stages keep two
-// groups of copies in flight and overlap them with MMA. The 32x64 GEMM tile serves T=49..384 and
-// the 64x64 tile serves larger widths; both K tiles divide K of either geometry.
+// Widths of at most kSmallMmaMaxTokens tokens, from one token up: the GEMV, the per-T SIMT
+// kernels and the small-T MMA at tile widths 16/24/32/48.
+constexpr std::int32_t kSmallMmaMaxTokens = 48;
+
 template <class Geometry>
-void launch_mixer_out(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    using Gemm32x64           = Fp8A16GemmSchedule<32, 64, 128, 16, 16, 1, 3>;
-    using Gemm64x64           = Fp8A16GemmSchedule<64, 64, 64, 32, 16, 2, 2>;
+void launch_small(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const std::int32_t tokens = x.ne[1];
     if (tokens == 1) {
         launch_decode<Geometry>(x, weight, out, stream);
@@ -129,8 +127,43 @@ void launch_mixer_out(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
         launch_small_mma<Geometry, 24>(x, weight, out, stream);
     } else if (tokens <= 32) {
         launch_small_mma<Geometry, 32>(x, weight, out, stream);
-    } else if (tokens <= 48) {
-        launch_small_mma<Geometry, 48>(x, weight, out, stream);
+    } else {
+        launch_small_mma<Geometry, kSmallMmaMaxTokens>(x, weight, out, stream);
+    }
+}
+
+// Widest T served by consecutive small-T launches over 48-token slices (each slice after the first
+// reads the weight from L2): the measured crossover with the 32x64 GEMM, which launches one
+// 64-token tile per 32 output rows (64 CTAs per tile at N=2048, 80 at N=2560) and costs 47-53 us
+// at Qwen4 from T=56 to 192 and 74-79 us at Flash-Next from T=64 to 192. Sliced small-T at Qwen4:
+// 26.6 us at T=64, 32.8 at 96 and 47.1 at 144 (GEMM 53.0); at Flash-Next 45.1 us at T=64 and 59.4
+// at 96, level at 112.
+template <class Geometry>
+inline constexpr std::int32_t kSlicedSmallMaxTokens = 0;
+template <>
+inline constexpr std::int32_t kSlicedSmallMaxTokens<Fp8Qwen4MixerOutGeometry> =
+    3 * kSmallMmaMaxTokens;
+template <>
+inline constexpr std::int32_t kSlicedSmallMaxTokens<Fp8FlashNextMixerOutGeometry> =
+    2 * kSmallMmaMaxTokens;
+
+// The Flash-Next routes, measured at [2560,6144], and the Qwen4 [2048,4096] output's sliced
+// small-T limit, measured at its own shape. At N=2560 the 160-CTA small-T grid occupies fewer than
+// the 5090's 170 SMs (128 CTAs at N=2048). One token tile retains a single weight pass; two K
+// stages keep two groups of copies in flight and overlap them with MMA. The 32x64 GEMM tile serves
+// widths beyond the sliced small-T limit through T=384 and the 64x64 tile serves larger widths;
+// both K tiles divide K of either geometry.
+template <class Geometry>
+void launch_mixer_out(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    using Gemm32x64           = Fp8A16GemmSchedule<32, 64, 128, 16, 16, 1, 3>;
+    using Gemm64x64           = Fp8A16GemmSchedule<64, 64, 64, 32, 16, 2, 2>;
+    const std::int32_t tokens = x.ne[1];
+    if (tokens <= kSlicedSmallMaxTokens<Geometry>) {
+        for (std::int32_t begin = 0; begin < tokens; begin += kSmallMmaMaxTokens) {
+            const std::int32_t count = std::min(kSmallMmaMaxTokens, tokens - begin);
+            Tensor output            = out.slice(1, begin, count);
+            launch_small<Geometry>(x.slice(1, begin, count), weight, output, stream);
+        }
     } else if (tokens <= 384) {
         launch_gemm<Geometry, Gemm32x64>(x, weight, out, stream);
     } else {
