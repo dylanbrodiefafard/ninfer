@@ -587,9 +587,8 @@ void encode_plane_schema(OutBuf& w, const DiskPlaneSchema& plane) {
     w.i32(fp.cyclic_kv_heads);
     w.i32(fp.cyclic_head_dim);
     w.u32(fp.snapshot_version);
-    w.u64(fp.flash_next_state_bytes);
-    w.str(fp.flash_next_ngram_identity);
-    w.u32(fp.flash_next_select_budget);
+    w.u64(fp.continuation_bytes);
+    w.raw(fp.target_state.data(), fp.target_state.size());
     for (const DiskPlaneSchema& plane : fp.text_planes) { encode_plane_schema(w, plane); }
     for (const DiskPlaneSchema& plane : fp.backend_planes) { encode_plane_schema(w, plane); }
     return std::move(w.bytes);
@@ -625,14 +624,17 @@ void encode_plane_schema(OutBuf& w, const DiskPlaneSchema& plane) {
     fp.cyclic_kv_heads                      = r.i32();
     fp.cyclic_head_dim                      = r.i32();
     fp.snapshot_version                     = r.u32();
-    fp.flash_next_state_bytes               = r.u64();
-    fp.flash_next_ngram_identity            = r.str();
-    fp.flash_next_select_budget             = r.u32();
+    fp.continuation_bytes                   = r.u64();
     const std::uint64_t plane_count =
         static_cast<std::uint64_t>(text_plane_count) + backend_plane_count;
     if (plane_count > (1U << 20) || plane_count > r.remain() / kDiskFingerprintPlaneBytes) {
         throw std::runtime_error("KV disk FINGERPRINT plane list is truncated");
     }
+    // The target-state descriptor is every byte before the fixed-size plane list.
+    const std::size_t target_state_bytes =
+        r.remain() - static_cast<std::size_t>(plane_count) * kDiskFingerprintPlaneBytes;
+    fp.target_state.resize(target_state_bytes);
+    r.raw(fp.target_state.data(), target_state_bytes);
     fp.text_planes.reserve(text_plane_count);
     for (std::uint32_t i = 0; i < text_plane_count; ++i) {
         fp.text_planes.push_back(decode_plane_schema(r, fp.page_size));
@@ -905,12 +907,9 @@ void check_fingerprint(const DiskFingerprint& have, const DiskFingerprint& want)
     compare_fingerprint_field(have.cyclic_kv_heads == want.cyclic_kv_heads, "cyclic_kv_heads");
     compare_fingerprint_field(have.cyclic_head_dim == want.cyclic_head_dim, "cyclic_head_dim");
     compare_fingerprint_field(have.snapshot_version == want.snapshot_version, "snapshot_version");
-    compare_fingerprint_field(have.flash_next_state_bytes == want.flash_next_state_bytes,
-                              "flash_next_state_bytes");
-    compare_fingerprint_field(have.flash_next_ngram_identity == want.flash_next_ngram_identity,
-                              "flash_next_ngram_identity");
-    compare_fingerprint_field(have.flash_next_select_budget == want.flash_next_select_budget,
-                              "flash_next_select_budget");
+    compare_fingerprint_field(have.continuation_bytes == want.continuation_bytes,
+                              "continuation_bytes");
+    compare_fingerprint_field(have.target_state == want.target_state, "target_state");
     compare_fingerprint_field(have.text_planes == want.text_planes, "text_plane_schema");
     compare_fingerprint_field(have.backend_planes == want.backend_planes, "backend_plane_schema");
 }
@@ -943,7 +942,7 @@ void check_fingerprint(const DiskFingerprint& have, const DiskFingerprint& want)
     case DiskStateKind::RewriteContinuation:
     case DiskStateKind::RollbackContinuation:
     case DiskStateKind::LadderContinuation:
-        return fp.flash_next_state_bytes;
+        return fp.continuation_bytes;
     case DiskStateKind::TailHidden:
     case DiskStateKind::RewriteHidden:
     case DiskStateKind::RollbackHidden:
@@ -1249,7 +1248,7 @@ KVDiskCache::KVDiskCache(DiskOpenConfig config) : config_(std::move(config)) {
                             backend_scatter_page_bytes_);
         require_cuda(cudaEventCreateWithFlags(&state_arena_idle_, cudaEventDisableTiming),
                      "KV disk immediate-state arena event failed");
-        if (config_.fingerprint.flash_next_state_bytes != 0 && config_.text_pool != nullptr) {
+        if (config_.fingerprint.continuation_bytes != 0 && config_.text_pool != nullptr) {
             device_transport_ = std::make_unique<DeviceSpillTransport>(
                 paged_kv_logical_page_bytes(*config_.text_pool) * kSpillPageBatchPages);
         }
@@ -2487,12 +2486,12 @@ bool KVDiskCache::load_entry(std::uint64_t entry_id) {
             if (slot.frontier == 0) { return false; }
             if (need_gdn && slot.gdn_id == 0) { return true; }
             if (need_cyclic && slot.dflash_id == 0) { return true; }
-            if (config_.fingerprint.flash_next_state_bytes != 0 && slot.continuation_id == 0) {
+            if (config_.fingerprint.continuation_bytes != 0 && slot.continuation_id == 0) {
                 return true;
             }
             return false;
         };
-        if ((config_.fingerprint.flash_next_state_bytes != 0 &&
+        if ((config_.fingerprint.continuation_bytes != 0 &&
              (meta.current_continuation_id == 0 ||
               (meta.rewrite_valid && meta.rewrite_continuation_id == 0))) ||
             (need_gdn && meta.current_gdn_id == 0) ||
@@ -4635,7 +4634,7 @@ bool KVDiskCache::collect_checkpoint_decode_jobs(const DiskMeta& meta,
             }
         }
         if (!image.continuation.empty()) {
-            if (image.continuation.size() != config_.fingerprint.flash_next_state_bytes ||
+            if (image.continuation.size() != config_.fingerprint.continuation_bytes ||
                 slot->continuation_id == 0 ||
                 !enqueue_unique_decode(plan, slot->continuation_id,
                                        rollback ? DiskStateKind::RollbackContinuation
@@ -5998,7 +5997,7 @@ bool KVDiskCache::draft_ready(const SpillSession& session) const {
     const bool need_cyclic = config_.fingerprint.cyclic_lane_bytes != 0;
     if (need_gdn && session.draft.current_gdn_id == 0) { return false; }
     if (need_cyclic && session.draft.current_cyclic_id == 0) { return false; }
-    if (config_.fingerprint.flash_next_state_bytes != 0 &&
+    if (config_.fingerprint.continuation_bytes != 0 &&
         (session.draft.current_continuation_id == 0 ||
          (session.host.rewrite_valid && session.draft.rewrite_continuation_id == 0))) {
         return false;
@@ -6444,7 +6443,7 @@ bool KVDiskCache::install_spill_session(SpillSession session, std::unique_lock<s
             std::size_t second_bytes;
         };
 
-        const auto continuation_bytes = config_.fingerprint.flash_next_state_bytes;
+        const auto continuation_bytes = config_.fingerprint.continuation_bytes;
         if (session.image.continuation.size() != continuation_bytes ||
             (session.host.rewrite_valid &&
              session.image.rewrite_continuation.size() != continuation_bytes) ||
@@ -8679,9 +8678,9 @@ void KVDiskCache::load_restore_state_locked(std::unique_lock<std::mutex>& lock) 
         const auto continuation          = target.continuation;
         const auto rewrite_continuation  = target.rewrite_continuation;
         const auto continuation_writable = target.continuation_writable;
-        if (continuation.size() != config_.fingerprint.flash_next_state_bytes ||
+        if (continuation.size() != config_.fingerprint.continuation_bytes ||
             (unpack_rewrite && meta.rewrite_valid &&
-             rewrite_continuation.size() != config_.fingerprint.flash_next_state_bytes)) {
+             rewrite_continuation.size() != config_.fingerprint.continuation_bytes)) {
             throw std::logic_error("KV disk continuation restore image geometry mismatch");
         }
         lock.unlock();
@@ -9299,7 +9298,7 @@ std::uint64_t KVDiskCache::begin_device_spill(const RamCaptureSource& source) {
     if (device_transport_ == nullptr) {
         throw std::logic_error("KV disk cache stores no continuation pages");
     }
-    const std::size_t image_bytes = config_.fingerprint.flash_next_state_bytes;
+    const std::size_t image_bytes = config_.fingerprint.continuation_bytes;
     if ((source.identity == nullptr) != (config_.identity_codec == nullptr) ||
         source.text == nullptr || source.text_pool != config_.text_pool ||
         source.stream == nullptr || source.system_prompt || source.live_owner != 0 ||

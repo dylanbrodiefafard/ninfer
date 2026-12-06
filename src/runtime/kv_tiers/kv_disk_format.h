@@ -7,6 +7,9 @@
 #include "ninfer/types.h"
 
 #include <array>
+#include <limits>
+#include <stdexcept>
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -101,6 +104,45 @@ struct DiskAttentionProfile {
     std::int32_t xattn_min_len = kDefaultXattnMinLen;
 };
 
+// Little-endian writer of a target-state descriptor (DiskFingerprint::target_state), in the
+// encoding of the fingerprint file: str is a u32 byte count followed by the bytes.
+class TargetStateDescriptor {
+public:
+    TargetStateDescriptor& u8(std::uint8_t value) {
+        bytes_.push_back(value);
+        return *this;
+    }
+
+    TargetStateDescriptor& u32(std::uint32_t value) {
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+            bytes_.push_back(static_cast<std::uint8_t>(value >> shift));
+        }
+        return *this;
+    }
+
+    TargetStateDescriptor& u64(std::uint64_t value) {
+        for (unsigned shift = 0; shift < 64; shift += 8) {
+            bytes_.push_back(static_cast<std::uint8_t>(value >> shift));
+        }
+        return *this;
+    }
+
+    TargetStateDescriptor& str(const std::string& value) {
+        if (value.size() > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::length_error("KV disk target-state string is too long");
+        }
+        u32(static_cast<std::uint32_t>(value.size()));
+        bytes_.insert(bytes_.end(), value.begin(), value.end());
+        return *this;
+    }
+
+    // Moves the descriptor out of the writer.
+    [[nodiscard]] std::vector<std::uint8_t> take() noexcept { return std::move(bytes_); }
+
+private:
+    std::vector<std::uint8_t> bytes_;
+};
+
 struct DiskFingerprint {
     std::string artifact_tensor_identity;
     std::string model_id;
@@ -117,11 +159,14 @@ struct DiskFingerprint {
     std::uint32_t cyclic_padded       = 0;
     std::int32_t cyclic_kv_heads      = 0;
     std::int32_t cyclic_head_dim      = 0;
-    // Flash-Next's target-owned continuation layout includes every GDN slot, PLE history and
-    // tail logits. Its numerical identity also binds the external table and QSA selection.
-    std::uint64_t flash_next_state_bytes = 0;
-    std::string flash_next_ngram_identity;
-    std::uint32_t flash_next_select_budget = 0;
+    // Bytes of each target continuation image (RamCaptureSource::continuation), 0 without them.
+    std::uint64_t continuation_bytes = 0;
+    // The target's state descriptor: opaque bytes naming every input beyond the fields here that
+    // decides whether stored state continues exactly (for example a continuation layout version,
+    // an external table's identity or a runtime mode), compared bytewise. The default, eight
+    // zero bytes (an empty string and a zero u32 in TargetStateDescriptor encoding), describes a
+    // target that needs nothing more.
+    std::vector<std::uint8_t> target_state = std::vector<std::uint8_t>(8, 0);
     std::uint32_t snapshot_version         = kDiskFormatVersion;
     std::vector<DiskPlaneSchema> text_planes;
     std::vector<DiskPlaneSchema> backend_planes;

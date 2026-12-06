@@ -272,11 +272,14 @@ public:
                 reader.identity().model_id, reader.identity().weights_id,
                 reader.tensor_content_identity(tensors), options.kv_cache,
                 options.speculative.backend, program.state().pool(), nullptr, nullptr, nullptr);
-            fingerprint.flash_next_state_bytes = image_bytes;
-            fingerprint.flash_next_ngram_identity =
-                table_content_identity(options.ngram_table_path);
-            fingerprint.flash_next_select_budget =
-                static_cast<std::uint32_t>(program_options.forward.select_budget);
+            // The continuation's numerical identity also binds the external n-gram table and the
+            // QSA selection budget.
+            fingerprint.continuation_bytes = image_bytes;
+            fingerprint.target_state =
+                tier::TargetStateDescriptor{}
+                    .str(table_content_identity(options.ngram_table_path))
+                    .u32(static_cast<std::uint32_t>(program_options.forward.select_budget))
+                    .take();
             tier::DiskOpenConfig config;
             config.location           = options.kv_disk_location;
             config.capacity_bytes     = options.kv_disk_capacity_bytes;

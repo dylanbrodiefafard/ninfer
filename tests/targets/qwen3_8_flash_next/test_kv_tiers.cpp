@@ -234,9 +234,9 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
         execution == fn::DflashExecution::Enabled ? ninfer::SpeculativeBackend::DFlash
                                                   : ninfer::SpeculativeBackend::None,
         state.pool(), nullptr, nullptr, nullptr);
-    config.fingerprint.flash_next_state_bytes    = image_bytes;
-    config.fingerprint.flash_next_ngram_identity = "fixture-table";
-    config.fingerprint.flash_next_select_budget  = 512;
+    config.fingerprint.continuation_bytes = image_bytes;
+    config.fingerprint.target_state =
+        tier::TargetStateDescriptor{}.str("fixture-table").u32(512).take();
     {
         tier::KVDiskCache disk(config);
         disk.note_ram_resident(captured.entry_id, 0);
@@ -407,10 +407,10 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
         execution == fn::DflashExecution::Enabled ? ninfer::SpeculativeBackend::DFlash
                                                   : ninfer::SpeculativeBackend::None,
         pool, nullptr, nullptr, nullptr);
-    config.fingerprint.flash_next_state_bytes    = image_bytes;
-    config.fingerprint.flash_next_ngram_identity = "fixture-table";
-    config.fingerprint.flash_next_select_budget  = 512;
-    std::uint64_t entry_id                       = 0;
+    config.fingerprint.continuation_bytes = image_bytes;
+    config.fingerprint.target_state =
+        tier::TargetStateDescriptor{}.str("fixture-table").u32(512).take();
+    std::uint64_t entry_id = 0;
     {
         tier::KVDiskCache disk(config);
         // A direct spill cancelled while the worker encodes its images stops reading its
