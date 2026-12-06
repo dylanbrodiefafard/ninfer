@@ -344,7 +344,9 @@ void retention(ninfer::Engine& engine, bool same_placement) {
 
 void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
     // The prompt ends one token past a sub-chunk boundary, so its checkpoint (position P - 1)
-    // resumes exactly where the cold request's second sub-chunk starts.
+    // resumes exactly where the cold request's second sub-chunk starts. The regenerated reply
+    // reserves less than the retained frontier, and other lanes are idle: admission must still
+    // prefer the checkpoint.
     constexpr std::uint32_t kBoundary = 4096;
     const Tokens prompt               = prompt_tokens(kBoundary + 1, 700);
     const Tokens shared(prompt.begin(), prompt.begin() + kBoundary);
@@ -554,8 +556,9 @@ int main() {
             ninfer::Engine engine(options);
             concurrency(engine, stable_arithmetic(options));
             cancellation(engine, stable_arithmetic(options));
-            retention(engine, stable_arithmetic(options));
+            // Before retention fills the lanes: the checkpoint must win over idle lanes too.
             turn_checkpoint(engine, stable_arithmetic(options));
+            retention(engine, stable_arithmetic(options));
             chat(engine);
             score(engine);
             constrained(engine);
@@ -570,8 +573,9 @@ int main() {
             dspark(engine);
             concurrency(engine, stable_arithmetic(options));
             cancellation(engine, stable_arithmetic(options));
-            retention(engine, stable_arithmetic(options));
+            // Before retention fills the lanes: the checkpoint must win over idle lanes too.
             turn_checkpoint(engine, stable_arithmetic(options));
+            retention(engine, stable_arithmetic(options));
             constrained(engine);
         }
     } catch (const std::exception& error) {

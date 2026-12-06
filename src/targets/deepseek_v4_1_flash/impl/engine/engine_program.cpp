@@ -132,6 +132,13 @@ std::uint64_t prefill_steps(std::uint32_t tokens) noexcept {
     return std::max<std::uint64_t>(1, (tokens + kStep - 1) / kStep);
 }
 
+// The slot image a VRAM reuse plan resumes from: the retained frontier, or the turn checkpoint.
+SlotImage resume_image(const RequestPlan& plan) noexcept {
+    return plan.summary().disk_reuse_path == PrefixReusePath::RestoreTurnCheckpoint
+               ? SlotImage::Checkpoint
+               : SlotImage::Live;
+}
+
 // Whether `error` holds a RequestError, which fails its request alone.
 bool request_error(const std::exception_ptr& error) {
     try {
@@ -709,7 +716,8 @@ bool EngineProgram::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) 
     const Impl::LaneRecord& entry = impl_->records.at(lane);
     if (consumes_retained_lane(lane, plan)) {
         return entry.phase == Impl::Phase::Retained && entry.lane &&
-               impl_->program.can_reopen(*entry.lane, plan.base_.reserve_tokens_);
+               impl_->program.can_reopen(*entry.lane, resume_image(plan),
+                                         plan.base_.reserve_tokens_);
     }
     return entry.phase == Impl::Phase::Idle && impl_->program.can_admit(plan.base_.reserve_tokens_);
 }
@@ -817,8 +825,8 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
             !consumes_retained_lane(lane, owned) || !holds_prefix()) {
             throw std::logic_error("deepseek-v4.1-flash retained plan lost its source");
         }
-        if (at_checkpoint) { impl_->program.restore_checkpoint(*entry.lane); }
-        if (!impl_->program.reopen_lane(*entry.lane, base.reserve_tokens_, entry.sampling)) {
+        if (!impl_->program.reopen_lane(*entry.lane, resume_image(owned), base.reserve_tokens_,
+                                        entry.sampling)) {
             throw std::logic_error("deepseek-v4.1-flash admitted a continuation without pages");
         }
     }
@@ -1085,9 +1093,7 @@ void EngineProgram::fork_retained_lane(std::uint32_t destination, std::uint32_t 
     Impl::LaneRecord& to         = impl_->record(destination);
     Impl::LaneRecord& from       = impl_->record(source);
     const std::uint32_t frontier = plan.summary().reusable_prompt_tokens;
-    const SlotImage image = plan.summary().disk_reuse_path == PrefixReusePath::RestoreTurnCheckpoint
-                                ? SlotImage::Checkpoint
-                                : SlotImage::Live;
+    const SlotImage image        = resume_image(plan);
     if (destination == source || from.phase != Impl::Phase::Retained || !from.lane ||
         to.phase != Impl::Phase::Idle || to.lane || !forks_retained_lane(plan) ||
         plan.lane_ != source ||

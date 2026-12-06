@@ -454,14 +454,6 @@ void Program::reset_token_counts(Lane lane) {
         static_cast<std::size_t>(kVocab) * sizeof(std::int32_t), device_.stream));
 }
 
-void Program::validate_continuation(const LaneControl& source, std::int64_t reserve_tokens) const {
-    if (reserve_tokens < source.position + minimum_held_append() ||
-        reserve_tokens > options_.max_context) {
-        throw std::invalid_argument(
-            "DeepSeek program: a continuation must reserve room past its position");
-    }
-}
-
 void Program::retain_lane(Lane lane) {
     require_no_pending_verify();
     LaneControl& l = open_control(lane);
@@ -471,27 +463,53 @@ void Program::retain_lane(Lane lane) {
     l.reserved = l.position;
 }
 
-bool Program::can_reopen(Lane lane, std::int64_t reserve_tokens) const noexcept {
+std::optional<std::int64_t> Program::resume_position(const LaneControl& l,
+                                                     SlotImage image) noexcept {
+    if (!l.open) { return std::nullopt; }
+    return image == SlotImage::Live ? std::optional<std::int64_t>(l.position) : l.checkpoint;
+}
+
+bool Program::can_reopen(Lane lane, SlotImage image, std::int64_t reserve_tokens) const noexcept {
     if (lane < 0 || lane >= options_.lanes) { return false; }
-    const LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
-    if (!l.open || reserve_tokens < l.position + minimum_held_append() ||
+    const std::optional<std::int64_t> frontier =
+        resume_position(lanes_[static_cast<std::size_t>(lane)], image);
+    if (!frontier || *frontier < 1 || reserve_tokens < *frontier + minimum_held_append() ||
         reserve_tokens > options_.max_context) {
         return false;
     }
+    // A rewound lane first returns the pages past its reservation, so only the shortfall counts.
     const std::int64_t added = state_->pages_to_reserve(lane, reserve_tokens);
     return added >= 0 && added <= state_->free_pages();
 }
 
-bool Program::reopen_lane(Lane lane, std::int64_t reserve_tokens, const LaneSampling& sampling) {
+bool Program::reopen_lane(Lane lane, SlotImage image, std::int64_t reserve_tokens,
+                          const LaneSampling& sampling) {
     require_no_pending_verify();
     validate_sampling(sampling);
-    LaneControl& l = open_control(lane);
-    validate_continuation(l, reserve_tokens);
-    // The table upload and the penalty-count reset precede the lane's next forward on the
-    // device stream.
-    if (!state_->reserve(lane, reserve_tokens, device_.stream)) { return false; }
+    LaneControl& l                             = open_control(lane);
+    const std::optional<std::int64_t> frontier = resume_position(l, image);
+    if (!frontier || *frontier < 1 || reserve_tokens < *frontier + minimum_held_append() ||
+        reserve_tokens > options_.max_context) {
+        throw std::invalid_argument(
+            "DeepSeek program: a continuation must reserve room past its resume position");
+    }
+    if (!can_reopen(lane, image, reserve_tokens)) { return false; }
+    // Every copy, table upload and the penalty-count reset precede the lane's next forward on
+    // the device stream.
+    cudaStream_t s = device_.stream;
+    if (image == SlotImage::Checkpoint) {
+        state_->copy_slot(SlotImage::Live, lane, SlotImage::Checkpoint, lane, SlotParts::All, s);
+        if (dspark_) { dspark_->copy_rings(SlotImage::Live, lane, SlotImage::Checkpoint, lane, s); }
+        l.position = *frontier;
+        l.history  = l.checkpoint_history;
+    }
+    // A rewind drops the pages of the abandoned positions beyond the new reservation.
+    state_->trim(lane, reserve_tokens, s);
+    if (!state_->reserve(lane, reserve_tokens, s)) {
+        throw std::logic_error("DeepSeek program: a checked continuation lost its pages");
+    }
     reset_token_counts(lane);
-    l.reserved = std::max(l.reserved, reserve_tokens);
+    l.reserved = reserve_tokens;
     l.sampling = sampling;
     return true;
 }
@@ -519,42 +537,19 @@ std::optional<Lane> Program::fork_lane(Lane source, SlotImage image, std::int64_
         state_->copy_pages(*lane, source, frontier, s);
         state_->copy_slot(SlotImage::Live, *lane, image, source, SlotParts::All, s);
         if (dspark_) { dspark_->copy_rings(SlotImage::Live, *lane, image, source, s); }
-        if (from.checkpoint) {
-            state_->copy_slot(SlotImage::Checkpoint, *lane, SlotImage::Checkpoint, source,
-                              SlotParts::All, s);
-            if (dspark_) {
-                dspark_->copy_rings(SlotImage::Checkpoint, *lane, SlotImage::Checkpoint, source, s);
-            }
-        }
         CUDA_CHECK(cudaStreamSynchronize(s));
     } catch (...) {
         close_lane(*lane);
         throw;
     }
-    LaneControl& to       = lanes_[static_cast<std::size_t>(*lane)];
-    to.position           = frontier;
-    to.history            = image == SlotImage::Live ? from.history : from.checkpoint_history;
-    to.checkpoint         = from.checkpoint;
-    to.checkpoint_history = from.checkpoint_history;
+    LaneControl& to = lanes_[static_cast<std::size_t>(*lane)];
+    to.position     = frontier;
+    to.history      = image == SlotImage::Live ? from.history : from.checkpoint_history;
     return lane;
 }
 
 std::optional<std::int64_t> Program::checkpoint(Lane lane) const {
     return lanes_.at(static_cast<std::size_t>(lane)).checkpoint;
-}
-
-void Program::restore_checkpoint(Lane lane) {
-    require_no_pending_verify();
-    LaneControl& l = open_control(lane);
-    if (!l.checkpoint) {
-        throw std::invalid_argument("DeepSeek program: the lane has no turn checkpoint");
-    }
-    cudaStream_t s = device_.stream;
-    state_->copy_slot(SlotImage::Live, lane, SlotImage::Checkpoint, lane, SlotParts::All, s);
-    if (dspark_) { dspark_->copy_rings(SlotImage::Live, lane, SlotImage::Checkpoint, lane, s); }
-    // The copies precede the lane's next forward on the same stream.
-    l.position = *l.checkpoint;
-    l.history  = l.checkpoint_history;
 }
 
 void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
@@ -844,8 +839,9 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     upload_columns(std::span(&segment, 1), t, WindowWrite::Stage);
     // The commit column is the last one: the frontier the sub-chunk leaves. A sampling
     // sub-chunk completes a prompt of P positions and takes the lane's turn checkpoint at P - 1;
-    // its second entry, the column before, is that checkpoint's compressor commit.
-    const bool checkpoint = sample != nullptr;
+    // its second entry, the column before, is that checkpoint's compressor commit. A one-token
+    // prompt has no earlier position to resume at.
+    const bool checkpoint = sample != nullptr && p0 + t >= 2;
     std::int32_t* commit  = words + std::ptrdiff_t{kInputRows} * t;
     commit[0]             = t - 1;
     commit[1]             = t - 2;

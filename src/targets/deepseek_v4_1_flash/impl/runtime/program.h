@@ -316,22 +316,26 @@ public:
     // while a verify or speculative round is pending.
     void retain_lane(Lane lane);
 
-    // Whether reopen_lane(lane, reserve_tokens, ...) would succeed now.
-    [[nodiscard]] bool can_reopen(Lane lane, std::int64_t reserve_tokens) const noexcept;
+    // Whether reopen_lane(lane, image, reserve_tokens, ...) would succeed now.
+    [[nodiscard]] bool can_reopen(Lane lane, SlotImage image,
+                                  std::int64_t reserve_tokens) const noexcept;
 
-    // Continues a retained (or any open) lane for a new request: grows its reservation to
-    // reserve_tokens (position + minimum_held_append() .. max_context), zeroes its penalty counts
-    // and replaces its sampling. Returns false, changing nothing, when the pages are not free.
-    // Throws std::invalid_argument for a closed lane, an invalid reservation or sampling.
-    [[nodiscard]] bool reopen_lane(Lane lane, std::int64_t reserve_tokens,
+    // Continues a retained (or any open) lane for a new request, at its position (image Live) or
+    // rewound to its turn checkpoint (image Checkpoint: its slot, DSpark rings, Engram history and
+    // position become the checkpoint's): sets its reservation to reserve_tokens (resume position
+    // + minimum_held_append() .. max_context), returning the pages beyond it and mapping any it
+    // lacks, zeroes its penalty counts and replaces its sampling. Returns false, changing
+    // nothing, when the pages are not free. Throws std::invalid_argument for a closed lane, a
+    // missing checkpoint, an invalid reservation or sampling.
+    [[nodiscard]] bool reopen_lane(Lane lane, SlotImage image, std::int64_t reserve_tokens,
                                    const LaneSampling& sampling);
 
     // Opens a free lane holding an independent copy of open lane `source`'s continuation state,
     // at its position (image Live) or at its turn checkpoint (image Checkpoint), with
-    // reserve_tokens positions (as reopen_lane) and fresh penalty counts; the copy keeps the
-    // source's turn checkpoint. nullopt when can_admit(reserve_tokens) is false. The source is
-    // unchanged. Returns with the copies complete. Throws std::invalid_argument as reopen_lane,
-    // or for a Checkpoint fork of a lane without one.
+    // reserve_tokens positions (as reopen_lane) and fresh penalty counts; its own turn checkpoint
+    // comes from its first completed prompt. nullopt when can_admit(reserve_tokens) is false. The
+    // source is unchanged. Returns with the copies complete. Throws std::invalid_argument as
+    // reopen_lane, or for a Checkpoint fork of a lane without one.
     [[nodiscard]] std::optional<Lane> fork_lane(Lane source, SlotImage image,
                                                 std::int64_t reserve_tokens,
                                                 const LaneSampling& sampling);
@@ -350,10 +354,6 @@ public:
     // The lane's turn checkpoint position, if any.
     [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
 
-    // Rewinds the open lane to its turn checkpoint: its position, slot, DSpark rings and Engram
-    // history become those of the checkpoint; pages past it stay mapped (reopen_lane accounts for
-    // them). std::invalid_argument for a lane without one.
-    void restore_checkpoint(Lane lane);
 
     // Replaces the lane's sampling from its next sampled token on; std::invalid_argument for
     // invalid parameters.
@@ -506,8 +506,10 @@ private:
     [[nodiscard]] LaneControl& open_control(Lane lane);
     // Enqueues the zeroing of the lane's penalty counts on the device stream.
     void reset_token_counts(Lane lane);
-    // std::invalid_argument unless reserve_tokens leaves room for a held append to `source`.
-    void validate_continuation(const LaneControl& source, std::int64_t reserve_tokens) const;
+    // The position a continuation of the lane resumes at: its position (Live) or its turn
+    // checkpoint (Checkpoint); nullopt for a closed lane or an absent checkpoint.
+    [[nodiscard]] static std::optional<std::int64_t> resume_position(const LaneControl& l,
+                                                                     SlotImage image) noexcept;
     [[nodiscard]] ops::SamplingConfig sampling_config(Lane lane) const;
     // Hashes `segments` and uploads the `t` columns of pinned input words filled by the caller.
     // Stage also gathers and uploads the Engram rows; Append leaves that work to the forward's

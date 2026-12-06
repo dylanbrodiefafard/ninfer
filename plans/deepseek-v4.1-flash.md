@@ -5105,22 +5105,47 @@ not implemented).** Branch `deepseek-s21` off `f3a5c13ae`; GPU gates prepared, n
   code and doc wording (fixed); design review recommended the items below and removing needless
   stream syncs (done).
 
-*S20 interaction.* Under `--prefill-mode replay` S20's Program refuses appends under 128 tokens
-to a held lane. On merge `minimum_held_append()` becomes an instance query returning 128 in
-replay mode, so shorter suffixes plan cold (stated reason: the lane keeps no encoder output to
-rebuild a truncated decoder window). Longer appends to a retained lane equal a cold replay of the
-whole sequence (encoder, layer-20 KV and Engram state are full-forward exact). Recommended
-instead (design review): let S20 run short held appends as the full forward, which multi-token
-decode after a replayed prefill already does, keeping the minimum at 1 in both modes.
+*Phase 1b (landed 2026-12-05): turn checkpoint.* The prefill step that completes a prompt of P
+positions snapshots the fixed slot and DSpark rings as their state at P − 1 into a second slot
+image (5.6 MB per lane on the device; 112 MB at 20 lanes, taken from the expert budget). The rings
+at P already hold every row an append at P − 1 reads and that append rewrites slot P − 1 first;
+the pending pairs are committed from column P − 2 (a one-column last sub-chunk keeps the lane's);
+the append-only pool needs no page copy. A prompt that shares the previous prompt only up to its
+last token (thinking turns whose reasoning the template drops, clients that drop
+`reasoning_content`, re-rendered or regenerated replies) rewinds the retained lane there
+(`RestoreTurnCheckpoint`), consumed or forked; the full frontier is preferred when it matches.
+`Program::reopen_lane(lane, image, ...)` rewinds and re-reserves in one checked call, returning
+the abandoned reply's pages beyond the new reservation. Engine test (run before the retention
+case, so idle lanes compete with the checkpoint lane): after a 300-token reply (rings wrapped), a
+regenerated prompt reserving less than the retained frontier and two prompts diverging at P − 1
+at a sub-chunk boundary equal their cold requests bitwise. The tool-call gate gains `drop`
+history legs (checkpoint-only reuse). Correctness review (Opus) verified rings, pending parity
+cases, pool visibility, DSpark windows and the commit buffer; its findings were fixed: admission
+tested a checkpoint plan against the live frontier (it ran cold whenever another lane was idle),
+a rewound lane kept the dropped reply's pages, an unused checkpoint copy on forks, the rewind ran
+before the fallible re-reservation, and a one-token prompt recorded a checkpoint at 0.
+
+*S20 interaction (decided by the coordinator).* `minimum_held_append()` stays 1 in both prefill
+modes. In replay mode a held-lane append shorter than 128 tokens runs as a full-forward
+continuation: the held lane's decoder rings are valid (decode or the replayed tail wrote them),
+so this is the same arithmetic as multi-token decode after a replayed prefill. S20 implements
+that side; S21 keeps the minimum at 1. A checkpoint taken at P − 1 inside a replayed tail holds
+the tail's decoder rings; a restore followed by a short full-forward append is the same rule.
 
 *Conflicts.* S19: text conflicts in AGENTS.md, README, cli.md, serving.md (lane and pool numbers
 beside the new retention text); no code conflict. S20: AGENTS.md, README, serving.md and
 `program.h` (both add Program members). deepseek-pair is not helper-only: its opt-in flex
 mirrors lend free KV extents to the expert cache through its own `KvPageInventory` in
-`state.{h,cpp}` and `program.cpp`, which conflicts with the `PagedKVPool` move. Resolve by
-expressing the loans as `PagedKVPool::withhold_pages`/`restore_pages` (Flash-Next's mechanism),
-and note that retained lanes hold pages that are then not lendable: with flex mirrors on, adopt
-Flash-Next's idle eviction rule (timeout plus headroom against flex demand).
+`state.{h,cpp}` and `program.cpp`, which conflicts with the `PagedKVPool` move. Resolution for
+the merge stage (not merged here): replace `KvPageInventory` with the core pool's loan states, as
+Flash-Next does: lowest-free allocation already leaves whole top extents free;
+`PagedKVPool::withhold_pages(first, count)` lends a free extent to the mirrors and
+`restore_pages` returns it before admission maps it (the reclaim callback of `take()` becomes
+the pool owner's restore-before-materialize step); `State::reserve` restores withheld extents its
+materialization needs. Retained lanes and turn checkpoints hold pages that are then not
+lendable, so with flex mirrors on DeepSeek adopts Flash-Next's idle rule: `--kv-idle-timeout`
+releases idle retained lanes (exempting the most recently idle) only while lendable extents are
+fewer than flex demand plus `--kv-idle-headroom`; with mirrors off retention is unchanged.
 
 *Next (ranked).*
 1. Phase 1b, a generation-opener slot checkpoint (`RestoreTurnCheckpoint`): the global KV is
@@ -5132,7 +5157,19 @@ Flash-Next's idle eviction rule (timeout plus headroom against flex demand).
 2. Record why reuse misses (longest common prefix against the retained frontier). Known risks:
    non-string DSML parameters re-dumped with different separators, parser-normalized whitespace,
    non-canonical BPE at temperature 1.5.
-3. Phases 2–3: generalize, not copy, the shared tiers: `plan_match`/`prefix_hash_chain` over a
+3. Phases 2–3 (not started; larger than one stage). The shared tiers are family-shaped well
+   beyond their interfaces: `kv_ram_cache.cpp` and `kv_disk_cache.cpp` reference GDN state about
+   130 times, ladders about 65, tail hidden state about 40 and Flash-Next's images about 45, and
+   eight tests plus the 27B and Flash-Next real tests bind them. Work units, each a committed,
+   behaviour-preserving step with the kv-tier unit tests and the Flash-Next/27B real tier tests
+   (RAM/SSD bitwise restore) as its gate: (a) a neutral owner (`src/runtime/kv_tiers/`) for the
+   entry container, index, LRU, pinned arena, spill worker and file format, leaving the family
+   payload codecs in `qwen3_6`; (b) token-span `plan_match` and `prefix_hash_chain` with an
+   optional resident identity; (c) target-neutral opaque continuation and checkpoint images
+   (replacing `flash_next_state`/`flash_next_rewrite`); (d) a fingerprint over an opaque
+   target-state descriptor; (e) DeepSeek's single continuation-image owner and its RAM tier;
+   (f) its SSD tier; (g) Engine tests and the gate's (c)/(d) variants. Previous design notes:
+   generalize, not copy, the shared tiers: `plan_match`/`prefix_hash_chain` over a
    token span, target-neutral opaque continuation images (rename `flash_next_state`), a disk
    fingerprint over an opaque target-state descriptor (layout version, slot bytes, DSpark,
    prefill mode, artifact identity), and a neutral owner outside `qwen3_6::detail`. One
