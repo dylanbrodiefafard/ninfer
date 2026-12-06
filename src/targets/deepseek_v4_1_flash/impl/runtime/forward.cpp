@@ -22,6 +22,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -410,6 +411,14 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     const bool choose_side = window == WindowWrite::Append && experts_.has_active_mirrors();
+    std::optional<ops::IqPairMailbox> pair_mailbox;
+    if (window == WindowWrite::Append && helper_count_ == kMaxExpertHelpers) {
+        const auto bank = [&](std::size_t i) {
+            const auto& p = helpers_[i].view.rounds[0];
+            return ops::IqPairMailboxBank{p.mailbox, p.compact_map, p.compact_count};
+        };
+        pair_mailbox.emplace(ops::IqPairMailbox{bank(0), bank(1)});
+    }
 #endif
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         const LayerWeights& w    = model_.layers.at(static_cast<std::size_t>(layer));
@@ -538,27 +547,47 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         Tensor routed               = columns(b.routed_output, 1, t);
         Tensor local;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        const auto wire_layer = static_cast<std::uint32_t>(layer);
         if (helper_count_ != 0) {
             // Publish every bank's packet first so the helpers work while the primary computes
-            // both its partials. Prefill may omit an unowned layer; decode must still publish
-            // SKIP to keep that mailbox's graph moving.
-            if (choose_side) {
-                ops::iq_pair_round_partition(ids, experts_.mirror_eligibility(layer),
-                                             experts_.pair_round_cost(layer), b.pair_partition,
-                                             stream);
-            }
+            // both its partials.
             const auto partition_plane = [&](std::size_t plane) {
                 return Tensor(static_cast<std::int32_t*>(b.pair_partition.data) +
                                   plane * ops::kIqPairMaskStrideWords,
                               DType::I32, {ops::kIqExpertMaskWords});
             };
             local = choose_side ? partition_plane(0) : experts_.local_experts(layer);
-            for (std::size_t bank = 0; bank < helper_count_; ++bank) {
-                const Tensor excluded = choose_side ? partition_plane(1 + bank)
-                                        : helper_count_ == kMaxExpertHelpers
-                                            ? experts_.helper_excluded(bank, layer)
-                                            : local;
-                helper_send(bank, layer, t, window, excluded, ids, weights, ffn_input_i8, stream);
+            if (pair_mailbox) {
+                // One launch partitions (with mirrors) and publishes both packets; with mirrors
+                // it writes the primary's inclusion mask into `local`'s plane.
+                if (choose_side) {
+                    ops::iq_pair_mailbox_publish(
+                        ffn_input_i8, ids, weights,
+                        ops::IqPairMirrorDispatch{experts_.mirror_eligibility(layer),
+                                                  experts_.pair_round_cost(layer), local},
+                        *pair_mailbox, wire_layer, stream);
+                } else {
+                    ops::iq_pair_mailbox_publish(
+                        ffn_input_i8, ids, weights,
+                        ops::IqPairDurableMasks{{experts_.helper_excluded(0, layer),
+                                                 experts_.helper_excluded(1, layer)}},
+                        *pair_mailbox, wire_layer, stream);
+                }
+            } else {
+                if (choose_side) {
+                    ops::iq_pair_round_partition(ids, experts_.mirror_eligibility(layer),
+                                                 experts_.pair_round_cost(layer), b.pair_partition,
+                                                 stream);
+                }
+                // Prefill may omit an unowned layer; a decode still publishes SKIP.
+                for (std::size_t bank = 0; bank < helper_count_; ++bank) {
+                    const Tensor excluded = choose_side ? partition_plane(1 + bank)
+                                            : helper_count_ == kMaxExpertHelpers
+                                                ? experts_.helper_excluded(bank, layer)
+                                                : local;
+                    helper_send(bank, layer, t, window, excluded, ids, weights, ffn_input_i8,
+                                stream);
+                }
             }
         }
 #endif
@@ -573,8 +602,13 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                                 stream);
         ops::MhcWritePartials partials{.shared = shared, .remote = {}, .remote_map = {}};
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        for (std::size_t bank = 0; bank < helper_count_; ++bank) {
-            helper_receive(bank, layer, t, window, routed, partials, stream);
+        if (pair_mailbox) {
+            // Both BF16 partials are added into the routed sum (Hot, then Cold) in one launch.
+            ops::iq_pair_mailbox_acquire_join(*pair_mailbox, wire_layer, routed, stream);
+        } else {
+            for (std::size_t bank = 0; bank < helper_count_; ++bank) {
+                helper_receive(bank, layer, t, window, routed, partials, stream);
+            }
         }
 #endif
 
@@ -607,6 +641,15 @@ namespace {
 constexpr std::int32_t kGroups = kHidden / 32;
 
 } // namespace
+
+void Forward::set_round_stamps(std::span<ExpertCudaRoundTimes> stamps) {
+    if (stamps.size() != helper_count_) {
+        throw std::invalid_argument("DeepSeek forward: round timing needs one stamp set per bank");
+    }
+    for (std::size_t bank = 0; bank < helper_count_; ++bank) {
+        helpers_[bank].view.rounds[0].mailbox.cuda_times = stamps.data() + bank;
+    }
+}
 
 void Forward::helper_send(std::size_t bank, std::int32_t layer, std::int32_t t, WindowWrite window,
                           const Tensor& excluded, const Tensor& ids, const Tensor& weights,

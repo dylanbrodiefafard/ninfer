@@ -96,18 +96,18 @@ struct RoundSides {
 // then the split ring's. A program's R9700 busy time runs from the end of its import wait to the
 // next program's import start (the round end for the last one). Inconsistent inputs give an
 // invalid round.
-[[nodiscard]] RoundSides helper_round_sides(const ExpertCudaRoundTimes& cuda,
-                                            const ExpertHipRoundTimes& hip,
-                                            const LayerPackets& packets, const TailDemand& tail,
-                                            ExpertMailboxGeometry geometry, RoundShape shape,
-                                            std::uint32_t first_tokens, double hip_ticks_per_us,
-                                            float replay_ms, RoundEnds previous) noexcept;
+[[nodiscard]] RoundSides
+helper_round_sides(const ExpertCudaRoundTimes& cuda, const ExpertHipRoundTimes& hip,
+                   const LayerPackets& packets, const TailDemand& tail,
+                   ExpertMailboxGeometry geometry, RoundShape shape, std::uint32_t first_tokens,
+                   double hip_ticks_per_us, float replay_ms, RoundEnds previous,
+                   ExpertImportRoute route = ExpertImportRoute::Split48) noexcept;
 
 // An invalid helper round: its counts and link bytes without durations, ends left at previous.
-[[nodiscard]] RoundSides invalid_helper_round(RoundShape shape, const LayerPackets& packets,
-                                              const TailDemand& tail,
-                                              ExpertMailboxGeometry geometry, float replay_ms,
-                                              RoundEnds previous) noexcept;
+[[nodiscard]] RoundSides
+invalid_helper_round(RoundShape shape, const LayerPackets& packets, const TailDemand& tail,
+                     ExpertMailboxGeometry geometry, float replay_ms, RoundEnds previous,
+                     ExpertImportRoute route = ExpertImportRoute::Split48) noexcept;
 
 // A round without a helper: the 5090 stream span and its demand misses.
 [[nodiscard]] RoundSides primary_round_sides(RoundShape shape, const TailDemand& tail,

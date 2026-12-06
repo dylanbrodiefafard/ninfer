@@ -24,7 +24,7 @@ struct Ingress {
     std::uint32_t tokens, first_tokens;
 };
 
-__device__ inline Ingress ingress(const ExpertMailboxView& view) {
+__device__ inline Ingress ingress(const ExpertWireLines& view) {
     return {view.control->sequence, view.control->tokens, view.control->first_tokens};
 }
 
@@ -49,9 +49,25 @@ __device__ inline void fail(const ExpertWireLines& view, ExpertDecodeRing ring, 
     }
 }
 
+// The wire addresses of one decode slot, without passing the rest of the ring to the kernel.
+struct DecodeSlot : ExpertWireLines {
+    ExpertDecodeHeader* request;
+    ExpertDecodeHeader* response;
+    std::uint32_t capacity;
+    ExpertDecodeRing ring;
+};
+
+__host__ __device__ inline DecodeSlot decode_slot(const ExpertMailboxView& view,
+                                                  std::uint32_t layer) {
+    return {{view.control, view.cancellation, view.failure, view.peer_failure},
+            view.slots[layer].request,
+            view.slots[layer].response,
+            view.capacity,
+            view.ring};
+}
+
 // A decode slot's failure names its ring; a prefill entry's names the primary ring.
-__device__ inline void fail(const ExpertMailboxView& view, std::uint32_t layer,
-                            ExpertWireError code) {
+__device__ inline void fail(const DecodeSlot& view, std::uint32_t layer, ExpertWireError code) {
     fail(view, view.ring, layer, code);
 }
 
@@ -87,14 +103,13 @@ __device__ inline bool aborted(const ExpertWireLines& view, std::uint64_t sequen
 // for the guard to clear. Writability depends on the seal alone: a cancelled round's packet may be
 // written, since nothing licenses it and the seal joins the writer. An unwritable slot is released
 // at once and the packet is never published.
-__device__ inline bool claim_writer(const ExpertMailboxView& view, std::uint32_t layer,
+__device__ inline bool claim_writer(const DecodeSlot& view, std::uint32_t layer,
                                     std::uint64_t sequence) {
-    Sequence(view.slots[layer].request->copy_guard).store(sequence, cuda::memory_order_seq_cst);
+    Sequence(view.request->copy_guard).store(sequence, cuda::memory_order_seq_cst);
     __threadfence_system();
-    const auto seal =
-        Sequence(view.slots[layer].response->copy_guard).load(cuda::memory_order_seq_cst);
+    const auto seal = Sequence(view.response->copy_guard).load(cuda::memory_order_seq_cst);
     if (seal == sequence) {
-        Sequence(view.slots[layer].request->copy_guard).store(0, cuda::memory_order_release);
+        Sequence(view.request->copy_guard).store(0, cuda::memory_order_release);
         fail(view, layer, ExpertWireError::Cancelled);
         return false;
     }
@@ -108,7 +123,7 @@ __device__ inline bool claim_writer(const ExpertMailboxView& view, std::uint32_t
 // it is then published Failed after CUDA's Protocol record (release-ordered before the word), so
 // HIP's import drains instead of waiting out its deadline. N == 0 publishes Skip, which the
 // prequeued helper graph must still consume.
-__device__ inline void publish_request(const ExpertMailboxView& view, std::uint32_t layer,
+__device__ inline void publish_request(const DecodeSlot& view, std::uint32_t layer,
                                        std::uint32_t tokens, std::uint32_t count, Ingress round) {
     const bool invalid =
         (expert_packet_tokens(view.ring, round.tokens, round.first_tokens) != tokens) |
@@ -120,7 +135,7 @@ __device__ inline void publish_request(const ExpertMailboxView& view, std::uint3
             : expert_decode_word(round.sequence, layer,
                                  count == 0 ? ExpertDecodeStatus::Skip : ExpertDecodeStatus::Work,
                                  tokens, count);
-    Sequence(view.slots[layer].request->word).store(word, cuda::memory_order_release);
+    Sequence(view.request->word).store(word, cuda::memory_order_release);
 }
 
 // Response states a polling leader distinguishes. Published: a valid Work word of this round for
@@ -139,10 +154,10 @@ enum class ResponseWait : std::uint32_t { Published, Drained, Invalid, Expired }
 // response's layer, status, columns and count. On Published the system acquire fence makes the
 // matching relaxed load the response acquire (PTX fence-based acquire pattern), so the payload
 // reads that follow observe the publisher's stores.
-__device__ inline ResponseWait wait_response(const ExpertMailboxView& view, std::uint32_t layer,
+__device__ inline ResponseWait wait_response(const DecodeSlot& view, std::uint32_t layer,
                                              std::uint32_t count, bool bounded) {
     const std::uint64_t start = now_ns();
-    auto* const header        = view.slots[layer].response;
+    auto* const header        = view.response;
     const Ingress round       = ingress(view);
     auto seen                 = Sequence(header->word).load(cuda::memory_order_relaxed);
     auto stop                 = cancelled(view, round.sequence);
@@ -169,7 +184,7 @@ __device__ inline ResponseWait wait_response(const ExpertMailboxView& view, std:
 // Leader of the first acquiring CTA only, the layer's single CUDA failure writer. Caller
 // broadcasts the result with a CTA barrier before any payload reader runs. A Drained wait records
 // Cancelled, a no-op beside an existing record (HIP's cause of a Failed word in particular).
-__device__ inline bool acquire_response(const ExpertMailboxView& view, std::uint32_t layer,
+__device__ inline bool acquire_response(const DecodeSlot& view, std::uint32_t layer,
                                         std::uint32_t count) {
     switch (wait_response(view, layer, count, true)) {
     case ResponseWait::Published:
@@ -192,7 +207,7 @@ __device__ inline bool acquire_response(const ExpertMailboxView& view, std::uint
 // stops early (protocol, cancellation, deadline) leaves a cancellation or failure code that
 // cancelled() observes, so this wait ends within that leader's deadline. Caller broadcasts the
 // result with a CTA barrier before any payload reader runs.
-__device__ inline bool observe_response(const ExpertMailboxView& view, std::uint32_t layer,
+__device__ inline bool observe_response(const DecodeSlot& view, std::uint32_t layer,
                                         std::uint32_t count) {
     return wait_response(view, layer, count, false) == ResponseWait::Published;
 }

@@ -1,0 +1,619 @@
+// Exact pair mailbox qualification. The CPU is the publisher of the two response slots;
+// neither a HIP context nor a model is needed. The separate Op/transfer chain is the CUDA
+// control, and a scalar per-route gather supplies the exact packets and the FP32 result.
+#include "core/arena.h"
+#include "core/decode_graph.h"
+#include "core/device.h"
+#include "core/expert_mailbox.h"
+#include "ninfer/ops/iq_clamped_experts.h"
+#include "ninfer/ops/iq_expert_partition.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+using namespace ninfer;
+constexpr int kHidden                  = ops::kIqExpertHidden;
+constexpr int kGroups                  = kHidden / 32;
+constexpr int kRoutes                  = ops::kIqExpertRoutesPerToken;
+constexpr int kMask                    = ops::kIqExpertMaskWords;
+constexpr int kStride                  = ops::kIqPairMaskStrideWords;
+constexpr int kCapacity                = ops::kIqPartitionMaxTokens;
+constexpr std::uint32_t kLayer         = 1;
+constexpr std::uint64_t kFirstSequence = 0x12345678U;
+constexpr ops::IqPairRoundCost kCosts{{1, 1, 1}, {2, 2, 2}, {10'000, 10, 100}};
+constexpr ExpertMailboxGeometry kGeometry{kLayer + 1,
+                                          kRoutes,
+                                          kGroups * sizeof(float),
+                                          kHidden * sizeof(ExpertDecodeResult),
+                                          {kHidden, kGroups * sizeof(float)},
+                                          true};
+
+enum class Routes { Both, Mixed, Local, Hot, Cold };
+enum class Fault { None, HotInvalidCrossAbort, ColdInvalid, HotSealed };
+
+void require(bool ok, const char* what) {
+    if (!ok) { throw std::runtime_error(what); }
+}
+
+int index_of(std::int32_t id) { return std::clamp(id, 0, ops::kIqExpertsPerLayer - 1); }
+
+int durable_owner(int expert) {
+    if (expert == 1) { return 1; }
+    return expert == 2 || expert == ops::kIqExpertsPerLayer - 1 ? 2 : 0;
+}
+
+// The mirrored fixture has one candidate (expert 2, to the primary) which strictly improves
+// the bottleneck when routed: cold saves 10,000 ns, and the primary remains below that floor.
+int owner(int expert, bool mirror) { return mirror && expert == 2 ? 0 : durable_owner(expert); }
+
+struct Input {
+    int tokens, group_stride;
+    bool mirror;
+    std::vector<std::int8_t> codes;
+    std::vector<float> params, weights, local;
+    std::vector<std::int32_t> ids;
+
+    Input(int columns, Routes pattern, bool copies)
+        : tokens(columns), group_stride(columns + 3), mirror(copies),
+          codes(static_cast<std::size_t>(group_stride) * kHidden),
+          params(static_cast<std::size_t>(group_stride) * kGroups * 2),
+          weights(static_cast<std::size_t>(tokens) * kRoutes),
+          local(static_cast<std::size_t>(tokens) * kHidden), ids(weights.size()) {
+        for (std::size_t i = 0; i < codes.size(); ++i) {
+            codes[i] = static_cast<std::int8_t>(static_cast<int>((i * 43 + i / 37) % 255) - 127);
+        }
+        for (std::size_t i = 0; i < params.size(); i += 2) {
+            params[i]     = static_cast<float>(i + 1) * 0x1p-16F;
+            params[i + 1] = -params[i]; // Not a wire plane.
+        }
+        for (int t = 0; t < tokens; ++t) {
+            const auto row    = static_cast<std::size_t>(t) * kRoutes;
+            const auto routes = pattern == Routes::Both || (pattern == Routes::Mixed && t % 4 == 1)
+                                    ? Routes::Both
+                                : pattern != Routes::Mixed ? pattern
+                                : t % 4 == 0               ? Routes::Local
+                                : t % 4 == 2               ? Routes::Cold
+                                                           : Routes::Hot;
+            const std::array<std::int32_t, kRoutes> column{
+                -21,
+                routes == Routes::Both || routes == Routes::Hot ? 1 : 0,
+                routes == Routes::Both || routes == Routes::Cold ? 2 : 0,
+                routes == Routes::Both ? 222 : 0,
+                0,
+                routes == Routes::Hot ? 1 : 0};
+            std::copy(column.begin(), column.end(), ids.data() + row);
+        }
+        for (std::size_t i = 0; i < weights.size(); ++i) {
+            weights[i] = i % 7 == 0 ? -0.0F : static_cast<float>(i + 1) * 0x1p-10F;
+        }
+        for (std::size_t i = 0; i < local.size(); ++i) {
+            local[i] = i % kHidden == 0 ? 1.0F : i % 7 == 0 ? -0.0F : -0.25F;
+        }
+    }
+};
+
+using Mask = std::array<std::uint32_t, kMask>;
+
+Mask excluded(int bank) {
+    Mask mask{};
+    for (int e = 0; e < ops::kIqExpertsPerLayer; ++e) {
+        if (durable_owner(e) != bank + 1) { mask[e / 32] |= 1U << (e % 32); }
+    }
+    return mask;
+}
+
+std::uint16_t partial(int bank, int compact, int hidden) {
+    // (+1 + 2^24) - 2^24 is +0, not +1. Other elements encode the compact row and bank.
+    if (hidden == 0) { return bank == 0 ? 0x4b80 : 0xcb80; }
+    return static_cast<std::uint16_t>(
+        0x3e00U + (static_cast<unsigned>(compact * 5 + hidden) % 256) + (bank == 0 ? 0 : 0x8000U));
+}
+
+float widened(std::uint16_t bits) { return std::bit_cast<float>(std::uint32_t{bits} << 16U); }
+
+struct Packet {
+    std::vector<std::int32_t> map, ids;
+    std::vector<float> weights, scales;
+    std::vector<std::int8_t> codes;
+    std::uint32_t count = 0;
+
+    [[nodiscard]] std::uint64_t word(std::uint64_t sequence, std::uint32_t columns) const {
+        return expert_decode_word(sequence, kLayer,
+                                  count == 0 ? ExpertDecodeStatus::Skip : ExpertDecodeStatus::Work,
+                                  columns, count);
+    }
+};
+
+Packet expected_packet(const Input& in, int bank) {
+    Packet out;
+    for (int t = 0; t < in.tokens; ++t) {
+        const auto row = static_cast<std::size_t>(t) * kRoutes;
+        const std::span column(in.ids.data() + row, kRoutes);
+        const auto owned = [&](int id) { return owner(index_of(id), in.mirror) == bank + 1; };
+        if (!std::ranges::any_of(column, owned)) {
+            out.map.push_back(-1);
+            continue;
+        }
+        out.map.push_back(static_cast<std::int32_t>(out.count++));
+        for (std::size_t i = 0; i < column.size(); ++i) {
+            out.ids.push_back(owned(column[i]) ? index_of(column[i]) : -1);
+            out.weights.push_back(owned(column[i]) ? in.weights[row + i] : 0.0F);
+        }
+        for (int g = 0; g < kGroups; ++g) {
+            const auto from   = static_cast<std::size_t>(g) * in.group_stride + t;
+            const auto* codes = in.codes.data() + from * 32;
+            out.codes.insert(out.codes.end(), codes, codes + 32);
+            out.scales.push_back(in.params[from * 2]);
+        }
+    }
+    return out;
+}
+
+std::vector<float> expected_output(const Input& in, const std::array<Packet, 2>& packets,
+                                   Fault fault) {
+    auto out = in.local;
+    for (int bank = 0; bank < 2; ++bank) {
+        if (fault == Fault::HotInvalidCrossAbort || (fault == Fault::HotSealed && bank == 0) ||
+            (fault == Fault::ColdInvalid && bank == 1)) {
+            continue;
+        }
+        for (int t = 0; t < in.tokens; ++t) {
+            const auto token = static_cast<std::size_t>(t);
+            const auto row   = packets[bank].map[token];
+            if (row < 0) { continue; }
+            for (int h = 0; h < kHidden; ++h) {
+                out[token * kHidden + h] += widened(partial(bank, row, h));
+            }
+        }
+    }
+    return out;
+}
+
+// CPU replay of the separate path: compute the selected exclusion bitset, mask all metadata,
+// then gather the surviving columns' A8 planes. Do not use the scalar oracle's packet builder.
+void check_cpu(const Input& in, const std::array<Packet, 2>& packets) {
+    auto y = in.local;
+    for (int bank = 0; bank < 2; ++bank) {
+        auto mask = excluded(bank);
+        if (in.mirror && bank == 1) { mask[0] |= 1U << 2; }
+        const auto& want = packets[bank];
+        int compact      = 0;
+        for (int t = 0; t < in.tokens; ++t) {
+            const auto token = static_cast<std::size_t>(t);
+            std::array<std::int32_t, kRoutes> ids{};
+            for (std::size_t r = 0; r < ids.size(); ++r) {
+                const int e = index_of(in.ids[token * kRoutes + r]);
+                ids[r]      = ((mask[e / 32] >> (e % 32)) & 1U) != 0U ? -1 : e;
+            }
+            if (std::ranges::all_of(ids, [](int id) { return id == -1; })) {
+                require(want.map[token] == -1, "CPU absent row");
+                continue;
+            }
+            require(want.map[token] == compact, "CPU compact order");
+            const auto row = static_cast<std::size_t>(compact);
+            require(std::equal(ids.begin(), ids.end(), want.ids.data() + row * kRoutes),
+                    "CPU compact ids");
+            for (std::size_t r = 0; r < ids.size(); ++r) {
+                const float w = ids[r] == -1 ? 0.0F : in.weights[token * kRoutes + r];
+                require(std::bit_cast<std::uint32_t>(w) ==
+                            std::bit_cast<std::uint32_t>(want.weights[row * kRoutes + r]),
+                        "CPU weight bits");
+            }
+            for (int h = 0; h < kHidden; ++h) {
+                const auto g            = static_cast<std::size_t>(h / 32);
+                const auto group_column = g * in.group_stride + token;
+                require(in.codes[group_column * 32 + h % 32] == want.codes[row * kHidden + h],
+                        "CPU activation bits");
+                require(in.params[group_column * 2] == want.scales[row * kGroups + g],
+                        "CPU scale bits");
+                y[token * kHidden + h] += widened(partial(bank, compact, h));
+            }
+            ++compact;
+        }
+        const auto word = want.word(kFirstSequence + bank, static_cast<std::uint32_t>(in.tokens));
+        require(expert_decode_sequence(word) == kFirstSequence + bank &&
+                    expert_decode_packet_valid(word, kLayer, in.tokens) &&
+                    expert_decode_compact(word) == static_cast<std::uint32_t>(compact),
+                "CPU request word");
+    }
+    const auto want = expected_output(in, packets, Fault::None);
+    require(std::memcmp(want.data(), y.data(), y.size() * sizeof(float)) == 0, "CPU join bits");
+}
+
+struct alignas(128) WireMemory {
+    ExpertWireControl control;
+    ExpertWireCancellation cancellation;
+    ExpertWireFailure cuda_failure, hip_failure;
+    ExpertDecodeHeader request, response;
+    alignas(128) std::array<std::int8_t, kCapacity * kHidden> codes;
+    alignas(128) std::array<float, kCapacity * kGroups> scales;
+    alignas(128) std::array<std::int32_t, kCapacity * kRoutes> ids;
+    alignas(128) std::array<float, kCapacity * kRoutes> weights;
+    alignas(128) std::array<ExpertDecodeResult, kCapacity * kHidden> partial;
+};
+
+static_assert(offsetof(WireMemory, scales) - offsetof(WireMemory, codes) == kCapacity * kHidden);
+
+struct ReleaseMapped {
+    void operator()(WireMemory* host) const noexcept {
+        if (cudaFreeHost(host) != cudaSuccess) { std::terminate(); }
+    }
+};
+
+std::unique_ptr<WireMemory, ReleaseMapped> allocate_mapped() {
+    void* pointer = nullptr;
+    CUDA_CHECK(cudaHostAlloc(&pointer, sizeof(WireMemory), cudaHostAllocMapped));
+    return std::unique_ptr<WireMemory, ReleaseMapped>(
+        std::construct_at(static_cast<WireMemory*>(pointer)));
+}
+
+struct MockBank {
+    std::unique_ptr<WireMemory, ReleaseMapped> host = allocate_mapped();
+    DeviceBuffer times{sizeof(ExpertCudaRoundTimes)};
+    ExpertMailboxView view{};
+    Tensor map, count, local, codes, scales, ids, weights, remote;
+
+    MockBank(DeviceArena& arena, int tokens, ExpertImportRoute route)
+        : map(arena.alloc(DType::I32, {tokens})), count(arena.alloc(DType::I32, {1})),
+          local(arena.alloc(DType::I32, {kMask})),
+          codes(arena.alloc(DType::I8, {kHidden, kCapacity})),
+          scales(arena.alloc(DType::FP32, {kGroups, kCapacity})),
+          ids(arena.alloc(DType::I32, {kRoutes, kCapacity})),
+          weights(arena.alloc(DType::FP32, {kRoutes, kCapacity})),
+          remote(arena.alloc(DType::BF16, {kHidden, kCapacity})) {
+        void* alias = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&alias, host.get(), 0));
+        auto* device       = static_cast<WireMemory*>(alias);
+        view.control       = &device->control;
+        view.cancellation  = &device->cancellation;
+        view.failure       = &device->cuda_failure;
+        view.peer_failure  = &device->hip_failure;
+        view.slots[kLayer] = {&device->request, &device->response, &device->codes,
+                              &device->ids,     &device->weights,  &device->partial};
+        view.cuda_times    = static_cast<ExpertCudaRoundTimes*>(times.p);
+        view.geometry      = kGeometry;
+        view.capacity      = kCapacity;
+        view.ring          = ExpertDecodeRing::Primary;
+        view.import_route  = route;
+    }
+
+    [[nodiscard]] ops::IqPairMailboxBank bank() const {
+        return {view, static_cast<std::int32_t*>(map.data),
+                static_cast<std::uint32_t*>(count.data)};
+    }
+
+    void start(std::uint64_t sequence, std::uint32_t columns, bool sealed) {
+        host->control      = {sequence, columns, 0};
+        host->cancellation = {};
+        host->cuda_failure = {ExpertWireError::None, ExpertWireSide::Cuda, 0, 0,
+                              ExpertDecodeRing::Primary};
+        host->hip_failure  = {ExpertWireError::None, ExpertWireSide::Hip, 0, 0,
+                              ExpertDecodeRing::Primary};
+        host->request      = {
+            .word = expert_decode_word(sequence - 1, kLayer, ExpertDecodeStatus::Skip, columns, 0)};
+        host->response = host->request;
+        if (sealed) {
+            host->hip_failure = {ExpertWireError::Helper, ExpertWireSide::Hip, sequence, kLayer,
+                                 ExpertDecodeRing::Primary};
+            host->response    = {
+                expert_decode_word(sequence, kLayer, ExpertDecodeStatus::Failed, 0, 0), sequence};
+        }
+        host->codes.fill(0x7e);
+        host->scales.fill(-1.0F);
+        host->ids.fill(-7);
+        host->weights.fill(-1.0F);
+        CUDA_CHECK(cudaMemset(remote.data, 0,
+                              remote.bytes())); // Separate join output is unlicensed on fault.
+        times.fill();
+    }
+
+    void respond(const Packet& expected, int role, bool invalid) const {
+        const auto& control = host->control;
+        for (std::uint32_t row = 0; row < expected.count && !invalid; ++row) {
+            for (int h = 0; h < kHidden; ++h) {
+                host->partial[static_cast<std::size_t>(row) * kHidden + h] =
+                    partial(role, static_cast<int>(row), h);
+            }
+        }
+        const auto word = invalid
+                              ? expert_decode_word(control.sequence, 0, ExpertDecodeStatus::Work,
+                                                   control.tokens, expected.count)
+                              : expected.word(control.sequence, control.tokens);
+        std::atomic_ref(host->response.word).store(word, std::memory_order_release);
+    }
+};
+
+void await(const auto& ready, const char* what) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (!ready()) {
+        require(std::chrono::steady_clock::now() < until, what);
+        std::this_thread::yield();
+    }
+}
+
+void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError failure, bool sealed) {
+    const auto& host = *bank.host;
+    const auto& ctrl = host.control;
+    require(host.request.copy_guard == 0, "request writer guard was not released");
+    require(host.cuda_failure.code == failure, "unexpected per-bank CUDA failure");
+    if (failure != ExpertWireError::None) {
+        require(host.cuda_failure.side == ExpertWireSide::Cuda &&
+                    host.cuda_failure.sequence == ctrl.sequence &&
+                    host.cuda_failure.layer == kLayer &&
+                    host.cuda_failure.ring == ExpertDecodeRing::Primary,
+                "failure attribution");
+    }
+    require(host.request.word == (sealed
+                                      ? expert_decode_word(ctrl.sequence - 1, kLayer,
+                                                           ExpertDecodeStatus::Skip, ctrl.tokens, 0)
+                                      : packet.word(ctrl.sequence, ctrl.tokens)),
+            "request bits");
+    const auto check_plane = [sealed, count = packet.count](const auto& actual, const auto& prefix,
+                                                            std::size_t width, auto untouched) {
+        const auto written = sealed ? 0 : count * width;
+        if (written != 0) {
+            require(std::memcmp(actual.data(), prefix.data(), written * sizeof(untouched)) == 0,
+                    "compact packet prefix bytes");
+        }
+        require(std::all_of(actual.begin() + static_cast<std::ptrdiff_t>(written), actual.end(),
+                            [untouched](auto value) { return value == untouched; }),
+                "publish touched an unused or sealed payload row");
+    };
+    check_plane(host.codes, packet.codes, kHidden, std::int8_t{0x7e});
+    check_plane(host.scales, packet.scales, kGroups, -1.0F);
+    check_plane(host.ids, packet.ids, kRoutes, std::int32_t{-7});
+    check_plane(host.weights, packet.weights, kRoutes, -1.0F);
+    std::vector<std::int32_t> map(packet.map.size());
+    std::uint32_t count = 0;
+    CUDA_CHECK(cudaMemcpy(map.data(), bank.map.data, bank.map.bytes(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&count, bank.count.data, sizeof(count), cudaMemcpyDeviceToHost));
+    require(map == packet.map && count == packet.count, "compact map/count");
+}
+
+void check_device(const DeviceContext& device, const Input& in,
+                  const std::array<Packet, 2>& packets, bool fused, Fault fault) {
+    DeviceArena arena(std::size_t{8} << 20);
+    auto x                 = ops::allocate_i8g32_activation(arena, kHidden, in.group_stride);
+    const auto ids         = arena.alloc(DType::I32, {kRoutes, in.tokens});
+    const auto weights     = arena.alloc(DType::FP32, {kRoutes, in.tokens});
+    auto y                 = arena.alloc(DType::FP32, {kHidden, in.tokens});
+    auto partition         = arena.alloc(DType::I32, {kStride, ops::kIqPairPartitionPlanes});
+    const auto eligibility = arena.alloc(DType::I32, {kStride, ops::kIqPairEligibilityPlanes});
+    std::array<MockBank, 2> mock{MockBank(arena, in.tokens, ExpertImportRoute::Split48),
+                                 MockBank(arena, in.tokens, ExpertImportRoute::Mapped)};
+    const auto upload = [](const Tensor& tensor, const auto& host) {
+        CUDA_CHECK(cudaMemcpy(tensor.data, host.data(), tensor.bytes(), cudaMemcpyHostToDevice));
+    };
+    upload(x.codes, in.codes);
+    upload(x.group_params, in.params);
+    x = ops::i8g32_activation_columns(x, 0, in.tokens);
+    upload(ids, in.ids);
+    upload(weights, in.weights);
+    std::array<std::uint32_t, kStride * ops::kIqPairEligibilityPlanes> copies{};
+    copies[0]                                      = 1U << 1;
+    copies[kStride]                                = 1U << 2;
+    copies[kStride + kMask - 1]                    = 1U << 31;
+    copies[ops::kIqPairPrimaryCopyPlane * kStride] = 1U << 2;
+    upload(eligibility, copies);
+    const auto mask = [&](std::size_t plane) {
+        return Tensor(static_cast<std::int32_t*>(partition.data) + plane * kStride, DType::I32,
+                      {kMask});
+    };
+    std::array<Tensor, 2> durable{arena.alloc(DType::I32, {kMask}),
+                                  arena.alloc(DType::I32, {kMask})};
+    for (int bank = 0; bank < 2; ++bank) { upload(durable[bank], excluded(bank)); }
+    const ops::IqPairMailbox views{mock[0].bank(), mock[1].bank()};
+    const auto primary = mask(0);
+    const ops::IqPairMailboxDispatch dispatch =
+        in.mirror
+            ? ops::IqPairMailboxDispatch{ops::IqPairMirrorDispatch{eligibility, kCosts, primary}}
+            : ops::IqPairMailboxDispatch{ops::IqPairDurableMasks{durable}};
+    const auto stream = device.stream;
+    if (fused && in.mirror && in.tokens == 47) {
+        const auto reject = [](const auto& call) {
+            try {
+                call();
+            } catch (const std::invalid_argument&) { return; }
+            throw std::runtime_error("pair mailbox accepted overlapping live tensors");
+        };
+        auto aliased   = views;
+        aliased[1].map = aliased[0].map;
+        reject([&] {
+            ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, aliased, kLayer, stream);
+        });
+        aliased[1].map = views[1].map;
+        // The last live group lies beyond the logical byte count of this padded column slice.
+        aliased[1].count = reinterpret_cast<std::uint32_t*>(
+            static_cast<std::int8_t*>(x.codes.data) + (kGroups - 1) * x.codes.nb[2]);
+        reject([&] {
+            ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, aliased, kLayer, stream);
+        });
+        reject([&] {
+            const Tensor bad_primary(eligibility.data, DType::I32, {kMask});
+            ops::iq_pair_mailbox_publish(
+                x, ids, weights, ops::IqPairMirrorDispatch{eligibility, kCosts, bad_primary}, views,
+                kLayer, stream);
+        });
+        aliased[1].count = views[1].count;
+        aliased[1].map   = static_cast<std::int32_t*>(y.data);
+        reject([&] { ops::iq_pair_mailbox_acquire_join(aliased, kLayer, y, stream); });
+    }
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable graph;
+    definition.capture(stream, [&] {
+        if (fused) {
+            ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, views, kLayer, stream);
+            ops::iq_pair_mailbox_acquire_join(views, kLayer, y, stream);
+        } else {
+            if (in.mirror) {
+                ops::iq_pair_round_partition(ids, eligibility, kCosts, partition, stream);
+            }
+            for (int bank = 0; bank < 2; ++bank) {
+                auto& m = mock[bank];
+                ops::iq_expert_partition(x, ids, weights,
+                                         in.mirror ? mask(bank + 1) : durable[bank], m.local, m.map,
+                                         m.count, m.codes, m.scales, m.ids, m.weights, stream);
+                expert_mailbox_cuda_publish(m.view, kLayer, m.codes.data, m.scales.data, m.ids.data,
+                                            m.weights.data, views[bank].count, in.tokens, stream);
+            }
+            for (int bank = 0; bank < 2; ++bank) {
+                const auto& m = mock[bank];
+                expert_mailbox_cuda_acquire(m.view, kLayer, views[bank].count, m.remote.data,
+                                            stream);
+                ops::iq_expert_join(m.remote, &m.map, y, stream);
+            }
+        }
+    });
+    graph.instantiate(definition);
+    const bool sealed      = fault == Fault::HotSealed;
+    const bool cross_abort = fault == Fault::HotInvalidCrossAbort;
+    std::array<ExpertCudaPacketTimes, 2> previous{};
+    for (const auto sequence : {kFirstSequence, kFirstSequence + 3}) {
+        for (int bank = 0; bank < 2; ++bank) {
+            mock[bank].start(sequence + bank, in.tokens, bank == 0 && sealed);
+        }
+        upload(y, in.local);
+        graph.launch(stream);
+        try {
+            for (int bank = 0; bank < 2; ++bank) {
+                if (bank == 0 && sealed) { continue; }
+                auto& header = mock[bank].host->request;
+                await(
+                    [&] {
+                        return expert_decode_sequence(
+                                   std::atomic_ref(header.word).load(std::memory_order_acquire)) ==
+                               sequence + bank;
+                    },
+                    "CUDA did not publish the current request word");
+            }
+            // Cold is published first, but cannot outrank Hot's acquire or FP32 add.
+            if (!cross_abort) { mock[1].respond(packets[1], 1, fault == Fault::ColdInvalid); }
+            if (!sealed) { mock[0].respond(packets[0], 0, cross_abort); }
+            if (cross_abort) {
+                auto& failure = mock[0].host->cuda_failure.code;
+                await(
+                    [&] {
+                        return std::atomic_ref(failure).load(std::memory_order_acquire) ==
+                               ExpertWireError::Protocol;
+                    },
+                    "Hot did not latch its root fault");
+                auto& cold = *mock[1].host;
+                std::atomic_ref(cold.cancellation.sequence)
+                    .store(cold.control.sequence, std::memory_order_release);
+            }
+        } catch (...) {
+            for (auto& m : mock) {
+                std::atomic_ref(m.host->cancellation.sequence)
+                    .store(m.host->control.sequence, std::memory_order_release);
+            }
+            device.synchronize();
+            throw;
+        }
+        device.synchronize();
+        check_bank(mock[0], packets[0],
+                   cross_abort ? ExpertWireError::Protocol : ExpertWireError::None, sealed);
+        check_bank(mock[1], packets[1],
+                   cross_abort                   ? ExpertWireError::Cancelled
+                   : fault == Fault::ColdInvalid ? ExpertWireError::Protocol
+                                                 : ExpertWireError::None,
+                   false);
+        if (in.mirror) {
+            Mask want{}, actual{};
+            for (int e = 0; e < ops::kIqExpertsPerLayer; ++e) {
+                if (owner(e, true) == 0) { want[e / 32] |= 1U << (e % 32); }
+            }
+            CUDA_CHECK(
+                cudaMemcpy(actual.data(), primary.data, primary.bytes(), cudaMemcpyDeviceToHost));
+            require(actual == want, "primary inclusion bits");
+        }
+        if (fused || fault == Fault::None) {
+            const auto want = expected_output(in, packets, fault);
+            std::vector<float> actual(want.size());
+            CUDA_CHECK(cudaMemcpy(actual.data(), y.data, y.bytes(), cudaMemcpyDeviceToHost));
+            require(std::memcmp(actual.data(), want.data(), y.bytes()) == 0, "CUDA FP32 join bits");
+        }
+        std::array<ExpertCudaPacketTimes, 2> stamps{};
+        for (int bank = 0; bank < 2; ++bank) {
+            ExpertCudaRoundTimes times{};
+            mock[bank].times.copy_to_host(&times, sizeof(times));
+            stamps[bank]  = times.cuda[0][kLayer];
+            const auto& s = stamps[bank];
+            require((bank == 0 && sealed ? s.publish_end == 0
+                                         : s.publish_end > previous[bank].acquire_end) &&
+                        s.acquire_start >= s.publish_end && s.acquire_start <= s.acquire_end &&
+                        (packets[bank].count != 0 || s.acquire_start == s.acquire_end),
+                    "bank timestamps must be fresh, ordered, and zero-wait for SKIP");
+        }
+        require(stamps[0].acquire_end <= stamps[1].acquire_start,
+                "Hot wait must precede Cold wait");
+        previous = stamps;
+    }
+}
+
+void run(bool cpu) {
+    struct Case {
+        int tokens;
+        Routes routes;
+        bool mirror;
+        Fault fault = Fault::None;
+    };
+
+    constexpr std::array cases{Case{1, Routes::Both, false},
+                               Case{4, Routes::Local, false},
+                               Case{7, Routes::Hot, false},
+                               Case{12, Routes::Cold, false},
+                               Case{33, Routes::Mixed, false},
+                               Case{47, Routes::Mixed, true},
+                               Case{48, Routes::Both, false},
+                               Case{96, Routes::Mixed, true},
+                               Case{128, Routes::Mixed, true},
+                               Case{128, Routes::Both, false},
+                               Case{17, Routes::Both, false, Fault::HotInvalidCrossAbort},
+                               Case{19, Routes::Both, false, Fault::ColdInvalid},
+                               Case{48, Routes::Both, false, Fault::HotSealed}};
+    const auto check = [&](const DeviceContext* device) {
+        for (const auto& [tokens, pattern, mirror, fault] : cases) {
+            const Input in(tokens, pattern, mirror);
+            const std::array packets{expected_packet(in, 0), expected_packet(in, 1)};
+            if (device == nullptr) {
+                check_cpu(in, packets);
+            } else {
+                check_device(*device, in, packets, false, fault);
+                check_device(*device, in, packets, true, fault);
+            }
+        }
+    };
+    if (cpu) {
+        check(nullptr);
+    } else {
+        const DeviceContext device;
+        check(&device);
+    }
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const bool cpu = argc == 2 && std::string_view(argv[1]) == "--cpu";
+        require(cpu || argc == 1, "usage: ninfer_iq_pair_mailbox_test [--cpu]");
+        run(cpu);
+        std::printf("OK iq_pair_mailbox (%s)\n", cpu ? "CPU" : "CUDA");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "iq_pair_mailbox: %s\n", error.what());
+        return 1;
+    }
+}

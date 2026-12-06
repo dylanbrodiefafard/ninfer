@@ -3,6 +3,7 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/forward.h"
 
 #include "runtime/expert_offload/expert_helper.h"
+#include "runtime/expert_offload/expert_helper_set.h"
 
 #include <algorithm>
 #include <bitset>
@@ -19,15 +20,14 @@ namespace ninfer::targets::deepseek_v4_1_flash {
 namespace eo = runtime::expert_offload;
 
 namespace {
-constexpr auto kStampsBytes = sizeof(ExpertCudaRoundTimes);
-
 double average(double total, std::uint64_t samples) noexcept {
     return samples == 0 ? 0.0 : total / static_cast<double>(samples);
 }
 } // namespace
 
 std::unique_ptr<DecodeRoundTiming> DecodeRoundTiming::from_environment(const DeviceContext& device,
-                                                                       std::int32_t max_columns) {
+                                                                       std::int32_t max_columns,
+                                                                       std::size_t banks) {
     const char* value = std::getenv("NINFER_DEEPSEEK_ROUND_TIMING");
     if (value == nullptr) { return nullptr; }
     const std::string_view text(value);
@@ -37,16 +37,21 @@ std::unique_ptr<DecodeRoundTiming> DecodeRoundTiming::from_environment(const Dev
         throw std::invalid_argument(
             "NINFER_DEEPSEEK_ROUND_TIMING must be the number of decode/verify forwards to skip");
     }
-    return std::unique_ptr<DecodeRoundTiming>(new DecodeRoundTiming(device, max_columns, skip));
+    if (banks == 0 || banks > kMaxExpertHelpers) {
+        throw std::invalid_argument("DeepSeek round timing: expected one or two helper banks");
+    }
+    return std::unique_ptr<DecodeRoundTiming>(
+        new DecodeRoundTiming(device, max_columns, skip, banks));
 }
 
 DecodeRoundTiming::DecodeRoundTiming(const DeviceContext& device, std::int32_t max_columns,
-                                     std::uint64_t skip)
-    : max_columns_(max_columns), skip_(skip), timer_(device), device_stamps_(kStampsBytes),
-      stamps_(kStampsBytes),
+                                     std::uint64_t skip, std::size_t banks)
+    : max_columns_(max_columns), bank_count_(banks), skip_(skip), timer_(device),
+      device_stamps_(bank_count_ * sizeof(ExpertCudaRoundTimes)),
+      stamps_(device_stamps().size_bytes()),
       routes_(static_cast<std::size_t>(max_columns) * kRoutes * kLayers * sizeof(std::int32_t)) {
     // The unsplit kernels only write the active layers' three stamps.
-    CUDA_CHECK(cudaMemsetAsync(device_stamps_.p, 0, kStampsBytes, device.stream));
+    CUDA_CHECK(cudaMemsetAsync(device_stamps_.p, 0, device_stamps().size_bytes(), device.stream));
 }
 
 bool DecodeRoundTiming::begin() {
@@ -66,7 +71,7 @@ void DecodeRoundTiming::enqueue_readback(const Forward& forward, std::int32_t co
     timer_.record_stop();
     const std::size_t row_bytes =
         static_cast<std::size_t>(columns) * kRoutes * sizeof(std::int32_t);
-    CUDA_CHECK(cudaMemcpyAsync(stamps_.data(), device_stamps_.p, kStampsBytes,
+    CUDA_CHECK(cudaMemcpyAsync(stamps_.data(), device_stamps_.p, device_stamps().size_bytes(),
                                cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(
         cudaMemcpy2DAsync(routes_.data(), row_bytes, forward.buffers().route_ids.data,
@@ -74,7 +79,7 @@ void DecodeRoundTiming::enqueue_readback(const Forward& forward, std::int32_t co
                           row_bytes, kLayers, cudaMemcpyDeviceToHost, stream));
 }
 
-void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelper& helper,
+void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& helpers,
                                const ExpertPlacement& experts) {
     const float replay_ms = timer_.elapsed_ms();
     const std::size_t routes_per_layer =
@@ -82,7 +87,9 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelper& hel
     const std::span<const std::int32_t> routes(static_cast<const std::int32_t*>(routes_.data()),
                                                kLayers * routes_per_layer);
     if (!std::ranges::all_of(routes, [](std::int32_t id) { return id >= 0 && id < kExperts; })) {
-        ledger_.add(eo::RoundSides{.shape = shape, .helper = true, .valid = false});
+        for (auto& bank : std::span(banks_).first(bank_count_)) {
+            bank.ledger.add(eo::RoundSides{.shape = shape, .helper = true, .valid = false});
+        }
         // The unknown lookups make the reuse windows crossing this round incomplete.
         last_tail_round_.fill(0);
         round_ = 0;
@@ -122,11 +129,19 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelper& hel
         tail.record_bytes += counts[l] * static_cast<std::uint64_t>(
                                              ops::iq_expert_record_bytes(expert_codecs(layer)));
     }
-    tail.misses                = tail.lookups; // No cache for mapped IQ records.
-    const auto& stamps         = *static_cast<const ExpertCudaRoundTimes*>(stamps_.data());
-    const eo::RoundSides sides = helper.round_sides(shape, stamps, tail, replay_ms, ends_);
-    ends_                      = sides.ends;
-    ledger_.add(sides);
+    tail.misses        = tail.lookups; // No cache for mapped IQ records.
+    const auto* stamps = static_cast<const ExpertCudaRoundTimes*>(stamps_.data());
+    const auto collect = [&](std::size_t bank, const eo::ExpertHelper& helper,
+                             const eo::TailDemand& demand) {
+        auto& timing = banks_.at(bank);
+        const eo::RoundSides sides =
+            helper.round_sides(shape, stamps[bank], demand, replay_ms, timing.ends);
+        timing.ends = sides.ends;
+        timing.ledger.add(sides);
+        return sides;
+    };
+    const eo::RoundSides sides = collect(0, helpers.hot(), tail);
+    if (bank_count_ == 2) { collect(1, helpers.helper(eo::ExpertHelperRole::Cold), {}); }
     if (!sides.valid) { return; }
     TailStats& stats = tail_stats_[shape];
     if (tail.lookups == 0) {
@@ -148,7 +163,12 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelper& hel
 }
 
 void DecodeRoundTiming::write_report(std::ostream& out) const {
-    ledger_.write_report(out, eo::RoundTimingLedger::Detail::ByLayer);
+    if (bank_count_ == 2) { out << "round-timing-bank hot\n"; }
+    banks_[0].ledger.write_report(out, eo::RoundTimingLedger::Detail::ByLayer);
+    if (bank_count_ == 2) {
+        out << "round-timing-bank cold\n";
+        banks_[1].ledger.write_report(out, eo::RoundTimingLedger::Detail::ByLayer);
+    }
     std::ostringstream report;
     report << std::fixed << std::setprecision(3);
     for (const auto& [shape, stats] : tail_stats_) {

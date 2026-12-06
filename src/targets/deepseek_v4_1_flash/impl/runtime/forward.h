@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace ninfer::runtime::expert_offload {
 class ExpertHelperSet;
@@ -247,11 +248,9 @@ public:
                 const std::array<cudaEvent_t, kEngramLayerIds.size()>& rows_ready);
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    // Installs optional caller-owned device stamps before any decode/verify capture. The
-    // allocation must outlive this Forward and its graphs; prefill uses a different mailbox.
-    void set_round_stamps(ExpertCudaRoundTimes* stamps) noexcept {
-        helpers_[0].view.rounds[0].mailbox.cuda_times = stamps;
-    }
+    // Installs one caller-owned device stamp set per bank in helper order before graph capture.
+    // The allocation must outlive this Forward and its graphs; prefill does not use it.
+    void set_round_stamps(std::span<ExpertCudaRoundTimes> stamps);
 #endif
 
     /**

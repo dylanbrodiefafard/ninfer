@@ -2,11 +2,9 @@
 
 #include <cuda_runtime.h>
 
-#include <cstdint>
+#include "ninfer/ops/iq_expert_partition.h"
 
-namespace ninfer::ops {
-struct IqPairRoundCost;
-}
+#include <cstdint>
 
 namespace ninfer::ops::detail {
 
@@ -27,6 +25,16 @@ void iq_pair_round_partition_launch(const std::int32_t* expert_ids,
                                     const std::uint32_t* eligibility, IqPairRoundCost cost,
                                     std::uint32_t* partition, std::int32_t tokens,
                                     cudaStream_t stream);
+
+void iq_pair_mailbox_publish_launch(const I8G32Activation& x, const std::int32_t* expert_ids,
+                                    const float* route_weights, const std::uint32_t* eligibility,
+                                    IqPairRoundCost cost, std::uint32_t* primary,
+                                    const std::array<const std::uint32_t*, 2>& excluded,
+                                    const IqPairMailbox& banks, std::uint32_t layer,
+                                    std::int32_t tokens, cudaStream_t stream);
+
+void iq_pair_mailbox_acquire_join_launch(const IqPairMailbox& banks, std::uint32_t layer, float* y,
+                                         std::int32_t tokens, cudaStream_t stream);
 
 void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float* route_weights,
                                      const std::uint32_t* local_experts, std::int32_t* helper_ids,

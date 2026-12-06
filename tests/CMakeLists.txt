@@ -922,6 +922,14 @@ add_test(NAME ninfer_expert_helper_round_coordination_test
 set_tests_properties(ninfer_expert_helper_round_coordination_test PROPERTIES LABELS cpu)
 
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  # The separate mailbox transfer control is in the HIP-enabled build; the mock needs only CUDA.
+  ninfer_add_op_test(ninfer_iq_pair_mailbox_test
+    SOURCES ops/test_iq_pair_mailbox.cpp
+    LIBRARIES ninfer_ops)
+  add_test(NAME ninfer_iq_pair_mailbox_cpu_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_pair_mailbox_test> --cpu)
+  set_tests_properties(ninfer_iq_pair_mailbox_cpu_test PROPERTIES LABELS cpu)
+
   ninfer_add_test(ninfer_expert_helper_custom_banks_test
     SOURCES test_expert_helper_custom_banks.cpp
     LIBRARIES ninfer_expert_offload)

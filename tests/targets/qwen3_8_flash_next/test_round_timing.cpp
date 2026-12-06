@@ -198,12 +198,13 @@ void check_iq_geometry() {
     const auto geometry             = eo::expert_mailbox_geometry(
         {.records = eo::IqExpertRecords{.layers = std::vector<ops::IqExpertCodecPair>(kIqLayers)}});
     const Stamps times = synthetic_round(1, 12'000, 3, kIqLayers);
-    // Compact request and response payloads must use the IQ codec's scales, six routes and
-    // wide BF16 result. The unused slots deliberately contain packets but no timestamps.
-    const auto packets = uniform_packets(1, 8, 5, 12);
+    // Even above the DMA threshold, the Cold bank's mapped route reads only the compact rows.
+    // The unused slots have packets but no stamps; their bytes must not enter the totals.
+    const auto packets = uniform_packets(1, 48, 5, 12);
     const TailDemand tail{.lookups = 2, .misses = 2, .record_bytes = 17'000'000};
-    const auto sides = helper_round_sides(times.cuda, times.hip, packets, tail, geometry,
-                                          {.rows = 8, .width = 1}, 0, 100.0, 12.0F, {});
+    const auto sides =
+        helper_round_sides(times.cuda, times.hip, packets, tail, geometry, {.rows = 12, .width = 4},
+                           0, 100.0, 12.0F, {}, ExpertImportRoute::Mapped);
     check(sides.valid && sides.layers == kIqLayers &&
               sides.ends.cuda == times.cuda.cuda[0][39].acquire_end &&
               near(sides.hip_busy_us, 1'000.0) && near(sides.cuda_wait_us, 480.0),
@@ -216,7 +217,7 @@ void check_iq_geometry() {
     std::ostringstream report;
     ledger.write_report(report, RoundTimingLedger::Detail::ByLayer);
     check(report.str().ends_with(
-              "round-timing-layer rows=8 width=1 split=0 layer=39 ring=0 5090-local-us=30.00 "
+              "round-timing-layer rows=12 width=4 split=0 layer=39 ring=0 5090-local-us=30.00 "
               "5090-wait-us=12.00 R9700-wait-us=3.00 R9700-busy-us=25.00 helper-tokens=5.00 "
               "helper-routes=12.00\n"),
           "IQ layer report must end with its last layer's means");
