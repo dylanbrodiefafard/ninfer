@@ -689,6 +689,7 @@ ninfer_add_op_test(ninfer_iq_clamped_experts_test
   SOURCES ops/test_iq_clamped_experts.cpp
   LIBRARIES ninfer_ops ninfer_artifact)
 set_property(TEST ninfer_iq_clamped_experts_test APPEND PROPERTY LABELS slow)
+ninfer_add_sanitizer_cases(ninfer_iq_clamped_experts_test)
 add_test(NAME ninfer_iq_clamped_experts_real_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_clamped_experts_test> --real)
 set_tests_properties(ninfer_iq_clamped_experts_real_test PROPERTIES
@@ -697,6 +698,9 @@ ninfer_add_op_test(ninfer_iq_lane_decode_test SOURCES ops/test_iq_lane_decode.cu
 ninfer_add_op_test(ninfer_iq_expert_partition_test
   SOURCES ops/test_iq_expert_partition.cpp
   LIBRARIES ninfer_ops)
+# Both sweeps are a few dozen small launches, quick under every compute-sanitizer tool.
+set_property(TEST ninfer_iq_lane_decode_test ninfer_iq_expert_partition_test
+  APPEND PROPERTY LABELS sanitizer racecheck)
 ninfer_add_op_test(ninfer_i8g32_quantize_test
   SOURCES ops/test_i8g32_quantize.cpp
   LIBRARIES ninfer_ops)
@@ -805,9 +809,11 @@ foreach(test_target IN LISTS ninfer_qwen3_6_27b_internal_tests)
 endforeach()
 
 # Sanitizer set: the tests the compute-sanitizer gates run. It covers the Ops the qwen3.8-27b
-# NVFP4 DFlash2 flow dispatches, text-only with NVFP4 KV. A test whose full sweep is too slow or
-# too large under compute-sanitizer contributes its `--sanitizer` cases instead; the rest run
-# unchanged. An Op added to that flow adds its test here.
+# NVFP4 DFlash2 flow dispatches, text-only with NVFP4 KV, and, labelled where their tests are
+# defined above, RTX 5090 Ops of the other targets (Flash-Next's routed-expert Ops; DeepSeek-
+# V4.1-Flash's attention, mHC, Engram, routing, DSpark and IQ routed-expert Ops). A test whose full
+# sweep is too slow or too large under compute-sanitizer contributes its `--sanitizer` cases
+# instead; the rest run unchanged. An Op added to the 27B flow adds its test here.
 #
 # `sanitizer` (memcheck and initcheck) is the whole set. `racecheck` is the part that is also
 # quick under racecheck, which tracks every shared-memory access; the GEMM-heavy linear and
