@@ -88,6 +88,14 @@ public:
     void copy_rings(SlotImage to, std::int32_t to_lane, SlotImage from, std::int32_t from_lane,
                     cudaStream_t stream);
 
+    // Bytes of one lane's rings in one image: its block of each stage's ring, stage-major.
+    [[nodiscard]] static std::size_t lane_ring_bytes() noexcept;
+
+    // Copies lane `lane`'s rings of image `image` to `host` (lane_ring_bytes()), or `host` back
+    // over them, enqueued on `stream`; the caller keeps the source unchanged until it completes.
+    void save_rings(SlotImage image, std::int32_t lane, void* host, cudaStream_t stream) const;
+    void load_rings(SlotImage image, std::int32_t lane, const void* host, cudaStream_t stream);
+
     /**
      * The draft of `rows` lanes (1..lanes) and `hops` drafts (1..5): buffers() must hold the
      * block inputs (row b at columns 5 b .. 5 b + 4: tokens [x_b, noise x 4], positions P_b ..

@@ -30,10 +30,16 @@
 //   set_suppressed_tokens_lane & co.           set_sampling before the next sampled token
 //   score                                      Program::score (prefill schedule only), after
 //                                              releasing retained lanes it needs
-//   RAM/disk tiers, windows, live suspension, mixed prefill, context checkpoints
-//                                              absent: chunked execution is off, every tier
-//                                              query reports an empty tier, and a retained
-//                                              lane's capture stores nothing
+//   plan_ram_reuse, plan_disk_reuse            the longest token-prefix match of a host tier
+//                                              entry at its frontier or turn checkpoint
+//                                              (HostRam, HostDisk)
+//   capture_retained_lane, restore_*_entry     a retained lane's pages, ledger and
+//                                              continuation images into the RAM tier; a
+//                                              restore opens an empty lane (open_lane) and
+//                                              its first prefill step loads the image
+//                                              (kv_tiers_impl.h)
+//   windows, live suspension, mixed prefill, context checkpoints
+//                                              absent: chunked execution is off
 //
 // Retention (plans/deepseek-v4.1-flash.md Section 4.2): a request that allows prefix reuse and
 // ends after its prompt (terminal resolution, or cancellation in or between rounds) keeps its
@@ -45,6 +51,12 @@
 // disposable request (cache_write: false) forks it into another lane and
 // leaves it unchanged. A cancelled prefill, a request without prefix reuse and a failed request
 // release their lanes.
+//
+// Host KV tiers (opt-in --kv-ram-capacity, with the SSD tier --kv-disk-* behind it): before the
+// executor releases a cache-writing retained lane it stores the lane in the RAM tier, keyed by its
+// tokens alone; a later prompt that extends an entry's frontier or turn checkpoint by
+// minimum_held_append() tokens restores it into an empty lane, bitwise the state the retained lane
+// held. Chunked execution stays off: retention, capture and restore follow request completion.
 
 #include "ninfer/types.h"
 #include "runtime/contract/transient_region.h"
@@ -146,7 +158,8 @@ public:
     [[nodiscard]] RequestPlan plan_request_for_lane(std::uint32_t lane,
                                                     const PreparedPrompt& prompt,
                                                     const RequestBasePlan& base) const;
-    // No host tier: the base plan, cold.
+    // The longest exact-prefix match of a host tier entry (its frontier or turn checkpoint), or
+    // the base plan, cold, without a tier or match.
     [[nodiscard]] RequestPlan plan_ram_reuse(const PreparedPrompt& prompt,
                                              const RequestBasePlan& base) const;
     [[nodiscard]] RequestPlan plan_disk_reuse(const PreparedPrompt& prompt,
@@ -284,8 +297,9 @@ public:
     void fork_retained_lane(std::uint32_t destination, std::uint32_t source,
                             const RequestPlan& plan);
 
-    // Preserving a fork source in place needs the RAM tier, which can_admit_lane_after_releasing
-    // rules out; a call is a broken invariant.
+    // Preserving a fork source in place, which can_admit_lane_after_releasing rules out: a
+    // disposable turn forks a retained lane into another lane or restores a host tier entry. A call
+    // is a broken invariant.
     void retarget_plan_to_ram(RequestPlan&, std::uint64_t) { unsupported("the KV RAM tier"); }
 
     [[nodiscard]] bool preserve_retained_lane(std::uint32_t, std::uint64_t&, bool, bool&) {
@@ -297,109 +311,74 @@ public:
     // The turn checkpoint is taken at every completed prompt, so a closed turn needs no cut.
     void mark_turn_closed(std::uint32_t /*lane*/) noexcept {}
 
-    // Without a host tier nothing is stored: *ram_id is 0, nothing is deferred, and the executor
-    // then evicts the lane.
-    [[nodiscard]] bool
-    capture_retained_lane(std::uint32_t /*lane*/, std::uint64_t* ram_id = nullptr,
-                          bool /*may_block*/ = true, bool* deferred = nullptr,
-                          std::span<const std::uint64_t> /*keep*/ = {}) const noexcept {
-        if (ram_id != nullptr) { *ram_id = 0; }
-        if (deferred != nullptr) { *deferred = false; }
-        return false;
-    }
+    // Stores a retained, cache-writing lane's complete continuation (its frontier and turn
+    // checkpoint images, pages and tokens) in the RAM tier before the executor evicts the lane.
+    // Returns whether it was stored (*ram_id: its entry). Without `may_block`, making room that
+    // needs a pending copy or disk spill sets *deferred and stores nothing. A disposable lane,
+    // an entry larger than the tier and a failed allocation store nothing (the latter two are
+    // counted drops); without a RAM tier nothing is stored.
+    [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* ram_id = nullptr,
+                                             bool may_block = true, bool* deferred = nullptr,
+                                             std::span<const std::uint64_t> keep = {});
 
-    // ---- Host KV tiers: absent ------------------------------------------------------------------
+    // ---- Host KV tiers (opt-in RAM tier, SSD tier behind it) --------------------------------
 
-    void restore_ram_entry(std::uint32_t, std::uint64_t, const RequestPlan&) {
-        unsupported("the KV RAM tier");
-    }
+    // Opens the lane's Program lane with the plan's reservation and copies the entry's pages and
+    // continuation images in; the request's first prefill step loads the images once the
+    // executor has waited for the copies (wait_kv_ram_copies_on_compute).
+    void restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id, const RequestPlan& plan);
+    void restore_disk_entry(std::uint32_t lane, std::uint64_t entry_id, const RequestPlan& plan);
 
-    void restore_disk_entry(std::uint32_t, std::uint64_t, const RequestPlan&) {
-        unsupported("the KV disk tier");
-    }
+    [[nodiscard]] bool ram_restore_ready(std::uint64_t entry_id) const;
+    [[nodiscard]] bool disk_restore_ready(std::uint64_t entry_id) const;
+    [[nodiscard]] bool kv_ram_reclaim_pending() const;
 
-    [[nodiscard]] bool ram_restore_ready(std::uint64_t) const noexcept { return true; }
+    void claim_ram_entry(std::uint64_t entry_id);
+    void release_ram_entry(std::uint64_t entry_id);
+    void finish_ram_restore(std::uint64_t entry_id, runtime::CacheReadIntent intent);
+    [[nodiscard]] bool claim_disk_entry(std::uint64_t entry_id, std::uint32_t expected_frontier,
+                                        std::uint64_t hash_lo, std::uint64_t hash_hi,
+                                        std::uint32_t expected_reuse_base,
+                                        PrefixReusePath expected_reuse,
+                                        std::uint64_t expected_committed_generation);
+    void release_disk_entry(std::uint64_t entry_id);
+    void invalidate_disk_entry(std::uint64_t entry_id);
+    void consume_disk_entry(std::uint64_t entry_id);
+    void prefetch_disk_plan(std::uint64_t entry_id, const RequestPlan& plan);
 
-    [[nodiscard]] bool disk_restore_ready(std::uint64_t) const noexcept { return true; }
+    void pump_disk_restore();
+    void cancel_disk_restore();
+    void begin_copy_hold_cancel();
+    [[nodiscard]] bool copy_hold_cancel_settled() const;
 
-    [[nodiscard]] bool kv_ram_reclaim_pending() const noexcept { return false; }
+    void discard_ram_capture(std::uint64_t ram_id);
 
-    void claim_ram_entry(std::uint64_t) { unsupported("the KV RAM tier"); }
-
-    void release_ram_entry(std::uint64_t) { unsupported("the KV RAM tier"); }
-
-    void finish_ram_restore(std::uint64_t, runtime::CacheReadIntent) {
-        unsupported("the KV RAM tier");
-    }
-
-    [[nodiscard]] bool claim_disk_entry(std::uint64_t, std::uint32_t, std::uint64_t, std::uint64_t,
-                                        std::uint32_t, PrefixReusePath,
-                                        std::uint64_t) const noexcept {
-        return false;
-    }
-
-    void release_disk_entry(std::uint64_t) { unsupported("the KV disk tier"); }
-
-    void invalidate_disk_entry(std::uint64_t) { unsupported("the KV disk tier"); }
-
-    void consume_disk_entry(std::uint64_t) { unsupported("the KV disk tier"); }
-
-    void prefetch_disk_plan(std::uint64_t, const RequestPlan&) { unsupported("the KV disk tier"); }
-
-    void pump_disk_restore() noexcept {}
-
-    void cancel_disk_restore() noexcept {}
-
-    void begin_copy_hold_cancel() noexcept {}
-
-    [[nodiscard]] bool copy_hold_cancel_settled() const noexcept { return true; }
-
-    void discard_ram_capture(std::uint64_t) { unsupported("the KV RAM tier"); }
-
-    void shutdown_kv_tiers(const LoadProgress& /*progress*/ = {}) noexcept {}
-
-    void set_cache_idle(bool /*idle*/) noexcept {}
+    // Stores every retained lane, writes the RAM entries the SSD tier does not yet hold and
+    // syncs it, so the SSD tier survives a restart.
+    void shutdown_kv_tiers(const LoadProgress& progress = {});
+    void set_cache_idle(bool idle);
 
     // Polls pending expert movement when the executor has no requests. A failure poisons the
     // executor. A returned delay asks for another poll unless ingress wakes the worker first.
     [[nodiscard]] std::optional<std::chrono::milliseconds> poll_idle_expert_movement();
 
-    [[nodiscard]] runtime::kv_tiers::KvRamSnapshot kv_ram_snapshot() const noexcept { return {}; }
-
-    [[nodiscard]] runtime::kv_tiers::KvRamCopySeconds harvest_kv_ram_copy_seconds() noexcept {
-        return {};
-    }
-
-    [[nodiscard]] std::optional<runtime::kv_tiers::KvDiskSnapshot>
-    try_kv_disk_snapshot() const noexcept {
-        return std::nullopt;
-    }
-
-    [[nodiscard]] runtime::kv_tiers::KvDiskCopySeconds harvest_kv_disk_copy_seconds() noexcept {
-        return {};
-    }
+    [[nodiscard]] runtime::kv_tiers::KvRamSnapshot kv_ram_snapshot() const noexcept;
+    [[nodiscard]] runtime::kv_tiers::KvRamCopySeconds harvest_kv_ram_copy_seconds();
+    [[nodiscard]] std::optional<runtime::kv_tiers::KvDiskSnapshot> try_kv_disk_snapshot() const;
+    [[nodiscard]] runtime::kv_tiers::KvDiskCopySeconds harvest_kv_disk_copy_seconds();
 
     [[nodiscard]] qwen3_6::detail::KvGpuSnapshot kv_gpu_snapshot() const noexcept;
 
-    [[nodiscard]] bool kv_ram_copies_ready() const noexcept { return true; }
-
-    [[nodiscard]] bool kv_disk_copies_ready() const noexcept { return true; }
-
-    [[nodiscard]] bool kv_disk_restore_failed() const noexcept { return false; }
-
-    [[nodiscard]] bool kv_copies_ready() const noexcept { return true; }
-
-    void wait_kv_ram_copies_on_compute() noexcept {}
-
-    void wait_kv_ram_copies() noexcept {}
-
-    void wait_kv_disk_copies() noexcept {}
-
-    [[nodiscard]] std::uint64_t pending_disk_restore_ticket() const noexcept { return 0; }
-
-    [[nodiscard]] std::uint64_t kv_ram_index_version() const noexcept { return 0; }
-
-    [[nodiscard]] std::uint64_t kv_disk_index_version() const noexcept { return 0; }
+    [[nodiscard]] bool kv_ram_copies_ready() const;
+    [[nodiscard]] bool kv_disk_copies_ready() const;
+    [[nodiscard]] bool kv_disk_restore_failed() const;
+    [[nodiscard]] bool kv_copies_ready() const;
+    void wait_kv_ram_copies_on_compute();
+    void wait_kv_ram_copies();
+    void wait_kv_disk_copies();
+    [[nodiscard]] std::uint64_t pending_disk_restore_ticket() const noexcept;
+    [[nodiscard]] std::uint64_t kv_ram_index_version() const noexcept;
+    [[nodiscard]] std::uint64_t kv_disk_index_version() const;
 
     // Drains the device; every Program call already returns with its work complete.
     void synchronize_all();

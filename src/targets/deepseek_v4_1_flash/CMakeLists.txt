@@ -46,6 +46,7 @@ endif()
 target_sources(ninfer_engine PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/frontend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/package.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/engine/continuation_image.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/engine/engine_program.cpp)
 target_link_libraries(ninfer_engine
   PRIVATE ninfer_deepseek_v4_1_flash ninfer_deepseek_v4_1_flash_frontend)

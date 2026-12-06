@@ -32,6 +32,10 @@ constexpr ModelSamplingDefaults kDeepSeekDefaults{
                      .frequency_penalty = 0.0F},
 };
 
+// The RAM tier's pinned arena must leave the pinned expert tail and the Engram RAM tier their
+// host memory.
+constexpr std::size_t kMaxKvRamCapacityBytes = std::size_t{16} << 30;
+
 void reject(bool unsupported, const char* what) {
     if (unsupported) {
         throw std::invalid_argument(std::string("deepseek-v4.1-flash/gsq-rco-coder does not "
@@ -68,10 +72,16 @@ void Package::validate_options(const EngineOptions& options) {
         throw std::invalid_argument(
             "deepseek-v4.1-flash/gsq-rco-coder: --draft-tokens must be in [0,5] (0: 5)");
     }
-    reject(options.kv_ram_capacity_bytes != 0 || options.kv_ram_system_prompts != 0,
-           "the KV RAM tier (--kv-ram-capacity, --kv-ram-system-prompts)");
-    reject(options.kv_disk_capacity_bytes != 0 || !options.kv_disk_location.empty(),
-           "the KV disk tier (--kv-disk-capacity, --kv-disk-location)");
+    // The RAM tier is opt-in (8 GiB recommended: about 450 entries of 8K tokens, each 7 MB of
+    // pages and two 5.8 MB continuation images).
+    if (options.kv_ram_capacity_bytes > kMaxKvRamCapacityBytes) {
+        throw std::invalid_argument(
+            "deepseek-v4.1-flash/gsq-rco-coder --kv-ram-capacity must be at most 16384 MiB");
+    }
+    reject(options.kv_ram_system_prompts != 0,
+           "system-prompt RAM entries (--kv-ram-system-prompts)");
+    // The Engine checks that the SSD tier has the RAM tier in front of it
+    // (validate_kv_disk_options).
     reject(options.kv_idle_timeout.has_value() || options.kv_idle_headroom.has_value(),
            "idle KV eviction (--kv-idle-timeout, --kv-idle-headroom)");
     reject(options.sage_attn || options.keep_frac < 1.0F || options.xattn_tau < 1.0F,

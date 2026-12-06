@@ -354,6 +354,41 @@ public:
     // The lane's turn checkpoint position, if any.
     [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
 
+    // ---- Lane images in host memory (the host KV tiers) -----------------------------------
+    //
+    // A lane image's device state, its slot and (with DSpark) its rings, as host bytes, and the
+    // host control that resumes it. The pages travel separately (kv_pool, kv_pages); an image is
+    // exact at its position because the pool is append-only.
+
+    struct ImageControl {
+        std::int64_t position = 0;
+        // The Engram history at `position`: at most the last three tokens, oldest first.
+        std::vector<std::int32_t> history;
+    };
+
+    // Bytes of one lane image: State::lane_slot_bytes(), then Dspark::lane_ring_bytes() with
+    // DSpark.
+    [[nodiscard]] std::size_t lane_image_bytes() const noexcept;
+    // Enqueues on `stream` the copy of open lane `lane`'s image `image` into `host`
+    // (lane_image_bytes() bytes) and returns that image's control. The caller orders `stream`
+    // after the device stream's last write of the lane and keeps the lane unchanged and `host`
+    // alive until the copy completes. std::invalid_argument for a closed lane or an absent
+    // checkpoint.
+    [[nodiscard]] ImageControl save_lane_image(Lane lane, SlotImage image, void* host,
+                                               cudaStream_t stream) const;
+    // Copies `host` (a save_lane_image image) over image `image` of open lane `lane` and makes
+    // `control` that image's: Live sets the lane's position and Engram history (its reservation
+    // must exceed the position by minimum_held_append()), Checkpoint its turn checkpoint.
+    // Returns with the copy complete. std::invalid_argument for a closed lane, a position beyond
+    // the reservation or a history longer than three tokens.
+    void load_lane_image(Lane lane, SlotImage image, const void* host, const ImageControl& control);
+
+    // The shared page pool and an open lane's allocation in it, which the tiers copy pages
+    // through; std::invalid_argument for a closed lane.
+    [[nodiscard]] PagedKVPool& kv_pool() noexcept { return state_->pool(); }
+
+    [[nodiscard]] PagedKVAllocation& kv_pages(Lane lane);
+
     // Replaces the lane's sampling from its next sampled token on; std::invalid_argument for
     // invalid parameters.
     void set_sampling(Lane lane, const LaneSampling& sampling);

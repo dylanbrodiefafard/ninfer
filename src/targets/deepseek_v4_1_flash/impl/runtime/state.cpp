@@ -203,4 +203,38 @@ void State::copy_slot(SlotImage to, std::int32_t to_lane, SlotImage from, std::i
     }
 }
 
+std::size_t State::lane_slot_bytes() noexcept { return kLaneSlotBytes; }
+
+void State::save_slot(SlotImage image, std::int32_t lane, void* host, cudaStream_t stream) const {
+    static_cast<void>(allocation(lane));
+    // A lane's block of each layer's ring, then of each pending source, are equal-sized blocks
+    // lanes blocks apart on the device and consecutive on the host: one strided copy each.
+    const auto r          = static_cast<std::size_t>(lanes_);
+    const auto lane_index = static_cast<std::size_t>(lane);
+    const auto* base      = static_cast<const std::byte*>(slots_.p) +
+                            (image == SlotImage::Checkpoint ? kLaneSlotBytes * r : 0);
+    auto* out             = static_cast<std::byte*>(host);
+    CUDA_CHECK(cudaMemcpy2DAsync(out, kRingBytes, base + kRingBytes * lane_index, kRingBytes * r,
+                                 kRingBytes, kLayers, cudaMemcpyDeviceToHost, stream));
+    const std::size_t pending = kLayers * kRingBytes * r;
+    CUDA_CHECK(cudaMemcpy2DAsync(out + kLayers * kRingBytes, kPendingBytes,
+                                 base + pending + kPendingBytes * lane_index, kPendingBytes * r,
+                                 kPendingBytes, kPendingSources, cudaMemcpyDeviceToHost, stream));
+}
+
+void State::load_slot(SlotImage image, std::int32_t lane, const void* host, cudaStream_t stream) {
+    static_cast<void>(allocation(lane));
+    const auto r          = static_cast<std::size_t>(lanes_);
+    const auto lane_index = static_cast<std::size_t>(lane);
+    auto* base            = static_cast<std::byte*>(slots_.p) +
+                            (image == SlotImage::Checkpoint ? kLaneSlotBytes * r : 0);
+    const auto* in        = static_cast<const std::byte*>(host);
+    CUDA_CHECK(cudaMemcpy2DAsync(base + kRingBytes * lane_index, kRingBytes * r, in, kRingBytes,
+                                 kRingBytes, kLayers, cudaMemcpyHostToDevice, stream));
+    const std::size_t pending = kLayers * kRingBytes * r;
+    CUDA_CHECK(cudaMemcpy2DAsync(base + pending + kPendingBytes * lane_index, kPendingBytes * r,
+                                 in + kLayers * kRingBytes, kPendingBytes, kPendingBytes,
+                                 kPendingSources, cudaMemcpyHostToDevice, stream));
+}
+
 } // namespace ninfer::targets::deepseek_v4_1_flash

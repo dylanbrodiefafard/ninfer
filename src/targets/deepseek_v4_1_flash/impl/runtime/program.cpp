@@ -552,6 +552,56 @@ std::optional<std::int64_t> Program::checkpoint(Lane lane) const {
     return lanes_.at(static_cast<std::size_t>(lane)).checkpoint;
 }
 
+std::size_t Program::lane_image_bytes() const noexcept {
+    return State::lane_slot_bytes() + (dspark_ ? Dspark::lane_ring_bytes() : 0);
+}
+
+Program::ImageControl Program::save_lane_image(Lane lane, SlotImage image, void* host,
+                                               cudaStream_t stream) const {
+    if (lane < 0 || lane >= options_.lanes || !lanes_[static_cast<std::size_t>(lane)].open) {
+        throw std::invalid_argument("DeepSeek program: a lane image of a closed lane");
+    }
+    const LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
+    if (image == SlotImage::Checkpoint && !l.checkpoint) {
+        throw std::invalid_argument("DeepSeek program: the lane has no turn checkpoint");
+    }
+    auto* out = static_cast<std::byte*>(host);
+    state_->save_slot(image, lane, out, stream);
+    if (dspark_) { dspark_->save_rings(image, lane, out + State::lane_slot_bytes(), stream); }
+    return image == SlotImage::Live
+               ? ImageControl{.position = l.position, .history = l.history}
+               : ImageControl{.position = *l.checkpoint, .history = l.checkpoint_history};
+}
+
+void Program::load_lane_image(Lane lane, SlotImage image, const void* host,
+                              const ImageControl& control) {
+    require_no_pending_verify();
+    LaneControl& l = open_control(lane);
+    if (control.position < 1 ||
+        control.history.size() > static_cast<std::size_t>(kEngramMaxNgram - 1) ||
+        (image == SlotImage::Live && control.position + minimum_held_append() > l.reserved)) {
+        throw std::invalid_argument(
+            "DeepSeek program: a lane image outside the lane's reservation");
+    }
+    cudaStream_t s = device_.stream;
+    const auto* in = static_cast<const std::byte*>(host);
+    state_->load_slot(image, lane, in, s);
+    if (dspark_) { dspark_->load_rings(image, lane, in + State::lane_slot_bytes(), s); }
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    if (image == SlotImage::Live) {
+        l.position = control.position;
+        l.history  = control.history;
+    } else {
+        l.checkpoint         = control.position;
+        l.checkpoint_history = control.history;
+    }
+}
+
+PagedKVAllocation& Program::kv_pages(Lane lane) {
+    static_cast<void>(open_control(lane));
+    return state_->pages(lane);
+}
+
 void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
     validate_sampling(sampling);
     open_control(lane).sampling = sampling;
