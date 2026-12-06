@@ -405,3 +405,37 @@ length (150k/200k pass), so this is sampling variance over the strict needle, no
 monotonic long-context recall loss — but the occasional 128k value truncation is the one
 signal worth tracking as the approximate-attention (sage / nvfp4s3) arc proceeds. For a
 stable green gate use the default 8k+64k spine; treat matrix cells with `--runs`.
+
+## Served acceptance clients (DeepSeek-V4.1-Flash)
+
+Clients for an already-running `ninfer-serve`, used together as a served acceptance suite for
+coding agents and constrained JSON. Each writes one JSON report and exits 0 (pass), 1 (criteria
+failed) or 2 (server unreachable or HTTP 5xx). They use only the standard library and only
+synthetic content: the fixture project `fixtures/agent_project` with its tasks in
+`fixtures/agent_tasks.json`, the codegen fixture `fixtures/p8_codegen`, and generated text.
+
+- `run_p8_smoke.py`: the P8 smoke prompts on OpenAI and Anthropic, streaming and not: a
+  codegen task whose code must pass its unittest module, a 64-token reasoning cap, a `none`-effort
+  turn and the `xhigh` rejection.
+- `run_agent_loop.py`: multi-turn coding-agent tasks at concurrency levels. The model's
+  read_file, list_dir, write_file, grep and run_tests calls execute for real in per-task
+  sandboxes (`agent_sandbox.py`: paths confined to the sandbox, test runs in a child interpreter
+  whose audit hook refuses network, subprocesses and writes outside the sandbox, with resource
+  limits and a timeout). It scores task success against the pristine tests, tool-call validity,
+  finish reasons, leaked markup and stream defects, and reports TTFT and decode rates per turn
+  (server-reported on OpenAI turns, client-measured on Anthropic turns).
+- `run_constrained_output.py`: news-app schemas and a tool call, constrained against
+  unconstrained, with the server's decode rate per wave.
+- `run_long_context.py`: a needle question over a 32K and a 100K synthetic agent context, with
+  TTFT and prefill rate.
+- `analyze_mask_overlap.py`: per-round grammar-mask fill time and slack to the forward end
+  from an Nsight Systems SQLite export of a node-traced server.
+- `acceptance_report.py`: the Markdown summary of a results directory against recorded numbers.
+- `mock_serve.py`: a mock server that replays canned OpenAI/Anthropic replies, including
+  malformed tool calls and broken streams, for CPU dry runs.
+
+```bash
+python3 tools/bench/run_agent_loop.py --port 18222 --levels 1 4 12 \
+  --sandbox-dir /path/on/nvme/sandboxes --output agent.json
+python3 -m unittest tests.test_agent_loop   # every client against the mock server, CPU only
+```

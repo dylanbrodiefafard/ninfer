@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Synthetic multi-turn coding-agent benchmark against a running ninfer-serve.
+
+Each task is a small fix-the-bug or add-a-function exercise over the bundled fixture project
+(`fixtures/agent_project`, tasks in `fixtures/agent_tasks.json`). Every task runs in its own
+temporary sandbox (see agent_sandbox.py) where the model's read_file, list_dir, write_file,
+grep and run_tests calls execute for real, so the model sees genuine tool results. A task ends
+when the model answers without a tool call, at the turn cap, at its time limit or on an HTTP
+error; it succeeds when the task's score modules pass against the pristine test files.
+
+At each concurrency level C, C workers run that level's tasks from a shared queue. Tasks use
+the OpenAI Chat Completions tool format, except every `--anthropic-every`-th task, which uses
+Anthropic Messages tools. Assistant reasoning is returned in history, as DeepSeek's tool loop
+expects (the server keeps reasoning when tools are declared).
+
+Per turn it records validity (every call names a declared tool with JSON-object arguments valid
+against its schema; the finish reason matches the presence of calls; no DSML, think or special
+token markup leaks into answer text or arguments; no stream protocol defect), the server TTFT
+and decode rate when the response carries `prompt_tokens_details.ninfer` (OpenAI), and the
+client-side TTFT and decode rate otherwise (Anthropic). Invalid calls get an error tool result,
+as a real agent would return. Writes one JSON report; exits 0 when every level passes, 1 when a
+level fails its criteria, 2 when the server cannot be reached.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import statistics
+import sys
+import threading
+import time
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tools.bench.agent_sandbox import TOOL_SCHEMAS, TOOL_SPECS, Sandbox, load_tasks
+from tools.bench.run_constrained_output import check_schema
+from tools.bench.serve_client import ChatResult, Endpoint
+
+SYSTEM_PROMPT = (
+    "You are a coding agent working in a small Python repository called minikit. Use the tools to "
+    "inspect files, change them with write_file (always the complete new file content) and run "
+    "the tests. Keep changes minimal and do not edit the tests. When the task is complete and the "
+    "tests pass, reply with a short summary and no tool call."
+)
+# Markup that must never appear in answer text or tool arguments: DSML call framing, think tags
+# and DeepSeek special-token spellings.
+LEAK_MARKERS = ("｜DSML｜", "<think>", "</think>", "<｜")
+OPENAI_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": spec["name"],
+            "description": spec["description"],
+            "parameters": spec["parameters"],
+        },
+    }
+    for spec in TOOL_SPECS
+]
+ANTHROPIC_TOOLS = [
+    {"name": spec["name"], "description": spec["description"], "input_schema": spec["parameters"]}
+    for spec in TOOL_SPECS
+]
+CALL_FINISH = {"openai": "tool_calls", "anthropic": "tool_use"}
+STOP_FINISH = {"openai": "stop", "anthropic": "end_turn"}
+
+
+class ServerUnreachable(Exception):
+    """The server refused or dropped the connection: no further level can run."""
+
+
+def classify_call(name: str, arguments: str) -> tuple[str, dict | None]:
+    """('valid' | 'unknown_tool' | 'unparsable' | 'schema_invalid', parsed arguments or None)."""
+    if name not in TOOL_SCHEMAS:
+        return "unknown_tool", None
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        return "unparsable", None
+    if not isinstance(parsed, dict):
+        return "unparsable", None
+    if check_schema(parsed, TOOL_SCHEMAS[name]):
+        return "schema_invalid", parsed
+    return "valid", parsed
+
+
+def leaked(result: ChatResult) -> bool:
+    texts = [result.content, *(call.arguments for call in result.tool_calls)]
+    return any(marker in text for text in texts for marker in LEAK_MARKERS)
+
+
+class Conversation:
+    """Request bodies and history for one task in one protocol."""
+
+    def __init__(self, protocol: str, prompt: str, args, seed: int) -> None:
+        self.protocol = protocol
+        self.args = args
+        self.seed = seed
+        if protocol == "openai":
+            self.messages: list[dict] = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ]
+        else:
+            self.messages = [{"role": "user", "content": prompt}]
+
+    def body(self, turn: int) -> dict:
+        body: dict = {
+            "model": "deepseek",
+            "messages": self.messages,
+            "max_tokens": self.args.max_tokens,
+            "seed": self.seed + turn,
+            "stream": self.args.stream,
+        }
+        if self.protocol == "openai":
+            body["tools"] = OPENAI_TOOLS
+            body["thinking_token_budget"] = self.args.thinking_budget
+            if self.args.stream:
+                body["stream_options"] = {"include_usage": True}
+        else:
+            body["system"] = SYSTEM_PROMPT
+            body["tools"] = ANTHROPIC_TOOLS
+            body["thinking"] = {"type": "enabled", "budget_tokens": self.args.thinking_budget}
+        return body
+
+    def append(self, result: ChatResult, tool_results: list[tuple[str, str, bool]]) -> None:
+        """Add the assistant turn and its (call id, text, is_error) tool results."""
+        if self.protocol == "openai":
+            message: dict = {"role": "assistant", "content": result.content or None}
+            if result.reasoning:
+                message["reasoning_content"] = result.reasoning
+            if result.tool_calls:
+                message["tool_calls"] = [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": call.arguments},
+                    }
+                    for call in result.tool_calls
+                ]
+            self.messages.append(message)
+            self.messages.extend(
+                {"role": "tool", "tool_call_id": call_id, "content": text}
+                for call_id, text, _ in tool_results
+            )
+            return
+        blocks: list[dict] = []
+        if result.reasoning:
+            blocks.append(
+                {
+                    "type": "thinking",
+                    "thinking": result.reasoning,
+                    "signature": result.reasoning_signature or "unsigned",
+                }
+            )
+        if result.content:
+            blocks.append({"type": "text", "text": result.content})
+        for call in result.tool_calls:
+            try:
+                arguments = json.loads(call.arguments)
+            except ValueError:
+                arguments = {}
+            blocks.append(
+                {
+                    "type": "tool_use",
+                    "id": call.id,
+                    "name": call.name,
+                    "input": arguments if isinstance(arguments, dict) else {},
+                }
+            )
+        self.messages.append({"role": "assistant", "content": blocks})
+        if tool_results:
+            self.messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": call_id,
+                            "content": text,
+                            "is_error": is_error,
+                        }
+                        for call_id, text, is_error in tool_results
+                    ],
+                }
+            )
+
+
+def run_task(endpoint: Endpoint, project: Path, task: dict, index: int, args) -> dict:
+    protocol = (
+        "anthropic"
+        if args.anthropic_every and index % args.anthropic_every == args.anthropic_every - 1
+        else "openai"
+    )
+    sandbox = Sandbox(project, task, args.sandbox_dir)
+    conversation = Conversation(protocol, task["prompt"], args, args.seed + 1000 * index)
+    record: dict = {"task": task["id"], "index": index, "protocol": protocol, "turns": []}
+    started = time.perf_counter()
+    end = "turn_cap"
+    try:
+        for turn in range(args.max_turns):
+            if time.perf_counter() - started > args.task_timeout:
+                end = "timeout"
+                break
+            body = conversation.body(turn)
+            try:
+                result = (endpoint.chat if protocol == "openai" else endpoint.messages)(body)
+            except ConnectionError as error:
+                raise ServerUnreachable(str(error)) from error
+            except OSError as error:
+                record["turns"].append({"turn": turn, "transport_error": str(error)})
+                end = "transport_error"
+                break
+            entry = turn_record(turn, protocol, result)
+            record["turns"].append(entry)
+            if result.status != 200 or result.error is not None:
+                end = "http_error"
+                break
+            if not result.tool_calls:
+                end = "answered" if result.finish_reason == STOP_FINISH[protocol] else "bad_finish"
+                break
+            tool_results = []
+            for call, verdict in zip(result.tool_calls, entry["calls"], strict=True):
+                if verdict["verdict"] == "valid":
+                    text = sandbox.call(call.name, json.loads(call.arguments))
+                    tool_results.append((call.id, text, text.startswith("error: ")))
+                else:
+                    tool_results.append(
+                        (call.id, f"error: invalid tool call ({verdict['verdict']})", True)
+                    )
+            conversation.append(result, tool_results)
+        score = sandbox.score()
+        record["success"] = score.passed
+        record["score_output"] = score.output[-2000:]
+    finally:
+        if not args.keep_sandboxes:
+            sandbox.remove()
+    record["end"] = end
+    record["wall_s"] = round(time.perf_counter() - started, 3)
+    return record
+
+
+def turn_record(turn: int, protocol: str, result: ChatResult) -> dict:
+    calls = []
+    for call in result.tool_calls:
+        verdict, _ = classify_call(call.name, call.arguments)
+        calls.append(
+            {"name": call.name, "verdict": verdict, "arguments_bytes": len(call.arguments)}
+        )
+    finish_ok = result.finish_reason == (
+        CALL_FINISH[protocol] if result.tool_calls else STOP_FINISH[protocol]
+    )
+    timing = result.server_timing
+    return {
+        "turn": turn,
+        "status": result.status,
+        "error": result.error,
+        "finish": result.finish_reason,
+        "finish_ok": result.status == 200 and finish_ok,
+        "calls": calls,
+        "leaked": leaked(result),
+        "defects": result.defects,
+        "prompt_tokens": result.usage.get("prompt_tokens", result.usage.get("input_tokens")),
+        "completion_tokens": result.completion_tokens,
+        "ttft_s": result.server_ttft_s if timing else result.ttft_s,
+        "ttft_source": "server" if timing else "client",
+        "client_ttft_s": result.ttft_s,
+        "decode_tok_s": result.decode_tok_s,
+        "decode_tokens": timing["decode"]["tokens"]
+        if timing
+        else max(result.completion_tokens - 1, 0),
+        "decode_ms": timing["decode"]["ms"] if timing else None,
+        "wall_s": round(result.wall_s, 3),
+    }
+
+
+def quantiles(values: list[float]) -> dict:
+    if not values:
+        return {"n": 0}
+    ordered = sorted(values)
+
+    def pick(q: float) -> float:
+        return round(ordered[min(len(ordered) - 1, int(q * len(ordered)))], 3)
+
+    return {
+        "n": len(ordered),
+        "mean": round(statistics.fmean(ordered), 3),
+        "p50": pick(0.5),
+        "p90": pick(0.9),
+        "max": round(ordered[-1], 3),
+    }
+
+
+def summarize(level: int, records: list[dict], wall_s: float, min_success: float) -> dict:
+    turns = [turn for record in records for turn in record["turns"]]
+    answered = [turn for turn in turns if "transport_error" not in turn]
+    calls = [call for turn in answered for call in turn["calls"]]
+    verdicts = {
+        kind: sum(call["verdict"] == kind for call in calls)
+        for kind in ("unknown_tool", "unparsable", "schema_invalid")
+    }
+    counts = {
+        "tasks": len(records),
+        "successes": sum(record.get("success", False) for record in records),
+        "turns": len(turns),
+        "calls": len(calls),
+        "invalid_calls": sum(verdicts.values()),
+        **verdicts,
+        "bad_finish": sum(not turn["finish_ok"] for turn in answered if turn["status"] == 200),
+        "leaked_tags": sum(turn["leaked"] for turn in answered),
+        "protocol_defects": sum(len(turn["defects"]) for turn in answered),
+        "http_errors": sum(turn["status"] != 200 for turn in answered),
+        "transport_errors": len(turns) - len(answered),
+        "unfinished": sum(record["end"] in ("turn_cap", "timeout") for record in records),
+    }
+    weighted = [turn for turn in answered if turn["decode_ms"]]
+    decode_tokens = sum(turn["decode_tokens"] for turn in weighted)
+    decode_seconds = sum(turn["decode_ms"] for turn in weighted) / 1000.0
+    completion_tokens = sum(turn["completion_tokens"] for turn in answered)
+    success_rate = counts["successes"] / len(records) if records else 0.0
+    failures = [
+        f"{key}={counts[key]}"
+        for key in (
+            "invalid_calls",
+            "bad_finish",
+            "leaked_tags",
+            "protocol_defects",
+            "http_errors",
+            "transport_errors",
+        )
+        if counts[key]
+    ]
+    if success_rate < min_success:
+        failures.append(f"success_rate={success_rate:.2f}<{min_success}")
+    return {
+        "C": level,
+        **counts,
+        "success_rate": round(success_rate, 3),
+        "protocols": {
+            protocol: sum(record["protocol"] == protocol for record in records)
+            for protocol in ("openai", "anthropic")
+        },
+        "ttft_s": quantiles([turn["ttft_s"] for turn in answered if turn["ttft_s"] is not None]),
+        "server_ttft_s": quantiles(
+            [
+                turn["ttft_s"]
+                for turn in answered
+                if turn["ttft_source"] == "server" and turn["ttft_s"] is not None
+            ]
+        ),
+        "decode_tok_s_per_turn": quantiles(
+            [turn["decode_tok_s"] for turn in answered if turn["decode_tok_s"]]
+        ),
+        "decode_tok_s_token_weighted": round(decode_tokens / decode_seconds, 2)
+        if decode_seconds
+        else None,
+        "prompt_tokens": quantiles(
+            [turn["prompt_tokens"] for turn in answered if turn["prompt_tokens"]]
+        ),
+        "completion_tokens": completion_tokens,
+        "aggregate_output_tok_s": round(completion_tokens / wall_s, 2) if wall_s else None,
+        "task_wall_s": quantiles([record["wall_s"] for record in records]),
+        "wall_s": round(wall_s, 2),
+        "pass": not failures,
+        "failures": failures,
+    }
+
+
+def run_level(
+    endpoint: Endpoint, project: Path, tasks: list[dict], level: int, count: int, args
+) -> tuple[dict, list[dict]]:
+    work = [(index, tasks[index % len(tasks)]) for index in range(count)]
+    lock = threading.Lock()
+    records: list[dict] = []
+
+    def worker(item: tuple[int, dict]) -> None:
+        index, task = item
+        record = run_task(endpoint, project, task, index, args)
+        with lock:
+            records.append(record)
+        print(
+            json.dumps(
+                {
+                    "C": level,
+                    "task": record["task"],
+                    "protocol": record["protocol"],
+                    "success": record.get("success"),
+                    "end": record["end"],
+                    "turns": len(record["turns"]),
+                    "wall_s": record["wall_s"],
+                }
+            ),
+            flush=True,
+        )
+
+    started = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=level) as pool:
+        for future in [pool.submit(worker, item) for item in work]:
+            future.result()
+    wall = time.perf_counter() - started
+    records.sort(key=lambda record: record["index"])
+    return summarize(level, records, wall, args.min_success), records
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--levels", type=int, nargs="+", default=[1, 4, 12])
+    parser.add_argument(
+        "--tasks",
+        type=int,
+        nargs="+",
+        help="tasks per level (default: max(4, 2 x C) for C < 12, otherwise C)",
+    )
+    parser.add_argument("--anthropic-every", type=int, default=4, help="0 disables Anthropic tasks")
+    parser.add_argument("--max-turns", type=int, default=12)
+    parser.add_argument("--max-tokens", type=int, default=6144)
+    parser.add_argument("--thinking-budget", type=int, default=2048)
+    parser.add_argument("--task-timeout", type=float, default=900.0, help="seconds per task")
+    parser.add_argument("--request-timeout", type=float, default=600.0)
+    parser.add_argument("--seed", type=int, default=2200)
+    parser.add_argument("--min-success", type=float, default=0.75)
+    parser.add_argument("--no-stream", dest="stream", action="store_false")
+    parser.add_argument(
+        "--sandbox-dir", type=Path, required=True, help="parent of the per-task sandboxes"
+    )
+    parser.add_argument("--keep-sandboxes", action="store_true")
+    parser.add_argument("--task-file", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    counts = args.tasks or [max(4, 2 * level) if level < 12 else level for level in args.levels]
+    if len(counts) != len(args.levels) or min(counts) < 1 or min(args.levels) < 1:
+        parser.error("--tasks needs one positive count per level")
+    project, tasks = load_tasks(args.task_file)
+    endpoint = Endpoint(args.host, args.port, args.request_timeout)
+    report: dict = {
+        "levels": [],
+        "records": {},
+        "settings": {k: str(v) for k, v in vars(args).items()},
+    }
+    code = 0
+    try:
+        for level, count in zip(args.levels, counts, strict=True):
+            summary, records = run_level(endpoint, project, tasks, level, count, args)
+            report["levels"].append(summary)
+            report["records"][str(level)] = records
+            print(json.dumps(summary), flush=True)
+            if not summary["pass"]:
+                code = 1
+    except ServerUnreachable as error:
+        report["unreachable"] = str(error)
+        code = 2
+    args.output.write_text(json.dumps(report, indent=1))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
