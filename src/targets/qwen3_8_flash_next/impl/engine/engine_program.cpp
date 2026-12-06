@@ -281,6 +281,7 @@ public:
             config.compress           = options.kv_disk_compress;
             config.max_context        = options.max_context;
             config.ram                = ram.get();
+            config.identity_codec     = &tier::prefix_identity_codec();
             config.fingerprint        = std::move(fingerprint);
             config.text_pool          = &program.state().pool();
             config.logical_page_bytes = paged_kv_logical_page_bytes(program.state().pool());
@@ -1137,8 +1138,9 @@ RequestPlan EngineProgram::plan_ram_reuse(const PreparedPrompt& prompt,
     RequestPlan plan;
     plan.base_ = base;
     if (!impl_->ram || !base.allow_reuse_ || base.force_cold_) { return plan; }
-    const auto& data = qwen3_6::PreparedPromptAccess::view(prompt);
-    const auto match = impl_->ram->plan_match(data, tier::prefix_hash_chain(data));
+    const auto& data  = qwen3_6::PreparedPromptAccess::view(prompt);
+    const auto hashes = tier::prefix_hash_chain(data);
+    const auto match  = impl_->ram->plan_match(tier::prefix_query(data, hashes));
     if (!match) { return plan; }
     auto& summary                  = plan.base_.summary_;
     summary.reuse_source           = PrefixReuseSource::HostRam;
@@ -1156,8 +1158,9 @@ RequestPlan EngineProgram::plan_disk_reuse(const PreparedPrompt& prompt,
     RequestPlan plan;
     plan.base_ = base;
     if (!impl_->disk || !base.allow_reuse_ || base.force_cold_) { return plan; }
-    const auto& data = qwen3_6::PreparedPromptAccess::view(prompt);
-    const auto match = impl_->disk->plan_match(data, tier::prefix_hash_chain(data));
+    const auto& data  = qwen3_6::PreparedPromptAccess::view(prompt);
+    const auto hashes = tier::prefix_hash_chain(data);
+    const auto match  = impl_->disk->plan_match(tier::prefix_query(data, hashes));
     if (!match) { return plan; }
     auto& summary                     = plan.base_.summary_;
     summary.reuse_source              = PrefixReuseSource::HostDisk;
@@ -1306,7 +1309,9 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     if (impl_->ram && impl_->system_prompt_limit != 0 && base.cache_write_ && base.allow_reuse_ &&
         data.system_prompt_frontier && *data.system_prompt_frontier > reuse) {
         const auto hashes = tier::prefix_hash_chain(data);
-        if (!impl_->ram->has_system_prompt(data, hashes.at(*data.system_prompt_frontier))) {
+        if (!impl_->ram->has_system_prompt(tier::prefix_query(data, hashes),
+                                           *data.system_prompt_frontier,
+                                           hashes.at(*data.system_prompt_frontier))) {
             entry.system_capture = data.system_prompt_frontier;
         }
     }

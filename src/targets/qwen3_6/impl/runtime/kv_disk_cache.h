@@ -134,7 +134,8 @@ struct DiskRestoredHost {
     std::uint32_t rewrite_frontier        = 0;
     bool backend_image_present            = false;
     std::vector<TokenId> ledger;
-    ResidentPrefixIdentity identity;
+    // The packed target identity image (empty for a token-only identity).
+    std::vector<std::byte> identity;
     std::vector<RamLadderIndex> ladders;
     std::uint64_t disk_entry_id = 0;
 };
@@ -260,6 +261,8 @@ struct DiskOpenConfig {
     KvDiskCompress compress    = KvDiskCompress::Off;
     std::uint32_t max_context  = 0;
     KVRamCache* ram            = nullptr;
+    // The target's identity codec, or null for a token-only identity; it outlives the cache.
+    const ::ninfer::runtime::kv_tiers::PrefixIdentityCodec* identity_codec = nullptr;
     DiskFingerprint fingerprint;
     const PagedKVPool* text_pool       = nullptr;
     const PagedKVPool* backend_pool    = nullptr;
@@ -282,9 +285,9 @@ public:
     KVDiskCache(KVDiskCache&&)                 = delete;
     KVDiskCache& operator=(KVDiskCache&&)      = delete;
 
-    [[nodiscard]] std::optional<DiskMatch> plan_match(const PreparedPromptData& prompt,
-                                                      std::span<const PrefixHash128> hash_chain,
-                                                      const ReuseBackendPolicy& policy = {});
+    // The longest ready exact match of the query's prefix among unclaimed available entries.
+    [[nodiscard]] std::optional<DiskMatch>
+    plan_match(const ::ninfer::runtime::kv_tiers::PrefixQuery& query);
     // A nonzero `expected_committed_generation` that no longer matches the entry (a claim that
     // landed during an idle rewrite whose rollback failed) throws CacheRestoreFailure.
     [[nodiscard]] std::optional<DiskRestoredHost>
@@ -669,7 +672,7 @@ private:
     struct IndexEntry {
         DiskMeta meta;
         std::vector<TokenId> ledger;
-        ResidentPrefixIdentity identity;
+        std::vector<std::byte> identity;
         std::vector<std::uint64_t> uncertainty_ids;
         bool pinned      = false;
         bool unavailable = false;
@@ -1041,6 +1044,13 @@ private:
     void bump_next_id(std::uint64_t& next, std::uint64_t seen) const noexcept;
     [[nodiscard]] bool object_kind_conflict(DiskObjectKind kind, std::uint64_t id) const noexcept;
     [[nodiscard]] bool meta_cannot_restore(const DiskMeta& meta) const noexcept;
+
+    // Whether every restorable entry carries an identity object (a target identity codec is
+    // configured); a token-only identity stores none.
+    [[nodiscard]] bool identity_required() const noexcept {
+        return config_.identity_codec != nullptr;
+    }
+
     [[nodiscard]] std::uint32_t backend_tokens_required(const DiskMeta& meta) const noexcept;
     void queue_unlink(const std::filesystem::path& path);
     [[nodiscard]] bool unlink_path(const std::filesystem::path& path);

@@ -16,6 +16,9 @@
 #include <vector>
 
 namespace ninfer::targets::qwen3_6::detail {
+
+namespace kv_tiers = ::ninfer::runtime::kv_tiers;
+
 namespace {
 
 constexpr std::uint32_t kRamMagic      = 0x4D41524E;
@@ -371,12 +374,25 @@ RamRestoredHost host_from_header(const void* block, const HeaderView& header) {
     }
     out.ledger.resize(header.ledger_frontier);
     if (!out.ledger.empty()) { std::memcpy(out.ledger.data(), ledger, header.length[0]); }
-    const auto* identity = section_ptr(block, header, 1);
-    out.identity.unpack(identity, static_cast<std::size_t>(header.length[1]));
+    const auto* identity = reinterpret_cast<const std::byte*>(section_ptr(block, header, 1));
+    out.identity.assign(identity, identity + header.length[1]);
     out.ladders       = header.ladders;
     out.ladder_images = header.ladder_images;
     out.disk_entry_id = header.disk_entry_id;
     return out;
+}
+
+// The entry's ledger and packed identity, read in place from its block.
+kv_tiers::StoredPrefix stored_prefix(const void* block, const HeaderView& header) {
+    if (header.length[0] != header.ledger_frontier * sizeof(TokenId)) {
+        throw std::logic_error("RAM entry ledger size mismatch");
+    }
+    return kv_tiers::StoredPrefix{
+        .tokens   = {reinterpret_cast<const TokenId*>(section_ptr(block, header, 0)),
+                     header.ledger_frontier},
+        .identity = {reinterpret_cast<const std::byte*>(section_ptr(block, header, 1)),
+                     static_cast<std::size_t>(header.length[1])},
+    };
 }
 
 } // namespace
@@ -844,17 +860,18 @@ bool KVRamCache::is_system_prompt(std::uint64_t entry_id) const {
     return require(entry_id).system_prompt;
 }
 
-bool KVRamCache::has_system_prompt(const PreparedPromptData& prompt, PrefixHash128 hash) const {
-    if (!prompt.system_prompt_frontier) { return false; }
+bool KVRamCache::has_system_prompt(const kv_tiers::PrefixQuery& query, std::uint32_t frontier,
+                                   PrefixHash128 hash) const {
     std::lock_guard lock(io_mutex_);
     for (const auto id : fifo_) {
         const auto& record = require(id);
-        if (!record.system_prompt || record.execution_frontier != *prompt.system_prompt_frontier ||
+        if (!record.system_prompt || record.execution_frontier != frontier ||
             record.hash_f != hash) {
             continue;
         }
-        const auto host = host_from_header(record.block, read_header(record.block, record.bytes));
-        if (prefix_matches(prompt, host.ledger, host.identity, record.execution_frontier)) {
+        const HeaderView header = read_header(record.block, record.bytes);
+        if (kv_tiers::query_matches(query, stored_prefix(record.block, header),
+                                    record.execution_frontier)) {
             return true;
         }
     }
@@ -1048,9 +1065,8 @@ KVRamCache::HostKvView KVRamCache::host_kv(std::uint64_t entry_id) const {
     return view;
 }
 
-std::optional<RamMatch> KVRamCache::plan_match(const PreparedPromptData& prompt,
-                                               std::span<const PrefixHash128> hash_chain,
-                                               const ReuseBackendPolicy& policy) {
+std::optional<RamMatch> KVRamCache::plan_match(const kv_tiers::PrefixQuery& query) {
+    const auto hash_chain = query.hash_chain;
     std::lock_guard lock(io_mutex_);
     if (fail_next_plan_metadata_allocation_.exchange(false, std::memory_order_acq_rel)) {
         throw std::bad_alloc();
@@ -1074,22 +1090,22 @@ std::optional<RamMatch> KVRamCache::plan_match(const PreparedPromptData& prompt,
         }
         if (!frontier_hash && !checkpoint_hash && !ladder_hash) { continue; }
 
-        const HeaderView header    = read_header(record.block, record.bytes);
-        const RamRestoredHost host = host_from_header(record.block, header);
-        const ResidentReuseState state{
-            .mtp_kv_valid            = host.mtp_kv_valid,
-            .dflash_context_frontier = host.dflash_context_frontier,
-            .tail_hidden_valid       = host.tail_hidden_valid,
+        const HeaderView header = read_header(record.block, record.bytes);
+        const kv_tiers::ReuseReadiness state{
+            .mtp_kv_valid            = header.mtp_kv_valid,
+            .dflash_context_frontier = header.dflash_context_frontier,
+            .tail_hidden_valid       = header.tail_hidden_valid,
         };
+        const kv_tiers::StoredPrefix stored = stored_prefix(record.block, header);
         RamMatch candidate;
         candidate.entry_id  = id;
         const auto consider = [&](PrefixReusePath path, std::uint32_t base) {
-            if (base == 0 ||
-                !reuse_candidate_ready(state, path, base, prompt.token_ids.size(), policy)) {
+            if (base == 0 || !kv_tiers::reuse_candidate_ready(state, path, base,
+                                                              query.tokens.size(), query.policy)) {
                 return;
             }
             ++exact_comparisons_;
-            if (!prefix_matches(prompt, host.ledger, host.identity, base)) { return; }
+            if (!kv_tiers::query_matches(query, stored, base)) { return; }
             if (base > candidate.reuse_base) {
                 candidate.reuse      = path;
                 candidate.reuse_base = base;
@@ -1316,7 +1332,7 @@ void KVRamCache::release_live_credit(std::uint64_t owner) {
 }
 
 RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
-    if (source.identity == nullptr || source.text == nullptr || source.text_pool == nullptr) {
+    if (source.text == nullptr || source.text_pool == nullptr) {
         throw std::invalid_argument("RAM capture source is incomplete");
     }
     if (source.ledger.size() != source.ledger_frontier ||
@@ -1382,7 +1398,7 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
     std::array<std::size_t, kSectionCount> lengths{};
     std::array<std::size_t, kSectionCount> aligns{};
     lengths[0]  = source.ledger.size() * sizeof(TokenId);
-    lengths[1]  = source.identity->packed_bytes();
+    lengths[1]  = source.identity != nullptr ? source.identity->packed_bytes() : 0;
     lengths[2]  = paged_kv_host_image_bytes(*source.text_pool, header.text_mapped_pages);
     lengths[3]  = source.backend_pool
                       ? paged_kv_host_image_bytes(*source.backend_pool, header.backend_mapped_pages)
@@ -2026,14 +2042,12 @@ void KVRamCache::copy_from_entry(std::uint64_t entry_id, std::span<const HostCop
     host_copies_.run_detached(copies, image_fences, record.block_done);
 }
 
-void KVRamCache::test_tamper_identity_digest(std::uint64_t entry_id, std::uint8_t byte) {
-    Record& record          = require(entry_id);
+std::span<std::byte> KVRamCache::test_identity_bytes(std::uint64_t entry_id) {
+    std::lock_guard lock(io_mutex_);
+    const Record& record    = require(entry_id);
     const HeaderView header = read_header(record.block, record.bytes);
-    auto* identity_bytes    = section_ptr(record.block, header, 1);
-    ResidentPrefixIdentity identity;
-    identity.unpack(identity_bytes, static_cast<std::size_t>(header.length[1]));
-    identity.test_tamper_content_digest(0, byte);
-    identity.pack(identity_bytes);
+    return {reinterpret_cast<std::byte*>(section_ptr(record.block, header, 1)),
+            static_cast<std::size_t>(header.length[1])};
 }
 
 std::size_t KVRamCache::test_pending_copy_count() const noexcept {

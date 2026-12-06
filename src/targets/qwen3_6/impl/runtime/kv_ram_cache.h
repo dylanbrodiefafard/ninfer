@@ -101,7 +101,8 @@ struct RamCaptureSource {
     std::uint32_t rewrite_frontier        = 0;
 
     std::span<const TokenId> ledger;
-    const ResidentPrefixIdentity* identity = nullptr;
+    // The ledger's target identity, stored as its packed image; null for a token-only identity.
+    const ::ninfer::runtime::kv_tiers::PrefixIdentityImage* identity = nullptr;
     PrefixHash128 hash_f{};
     PrefixHash128 hash_c{};
     bool hash_c_valid = false;
@@ -183,7 +184,8 @@ struct RamRestoredHost {
     std::uint32_t rewrite_frontier        = 0;
     bool backend_image_present            = false;
     std::vector<TokenId> ledger;
-    ResidentPrefixIdentity identity;
+    // The packed target identity image (empty for a token-only identity).
+    std::vector<std::byte> identity;
     std::vector<RamLadderIndex> ladders;
     std::vector<RamLadderImage> ladder_images;
     std::uint64_t disk_entry_id = 0;
@@ -216,9 +218,9 @@ public:
     KVRamCache(KVRamCache&&)                 = delete;
     KVRamCache& operator=(KVRamCache&&)      = delete;
 
-    [[nodiscard]] std::optional<RamMatch> plan_match(const PreparedPromptData& prompt,
-                                                     std::span<const PrefixHash128> hash_chain,
-                                                     const ReuseBackendPolicy& policy = {});
+    // The longest ready exact match of the query's prefix among unclaimed entries.
+    [[nodiscard]] std::optional<RamMatch>
+    plan_match(const ::ninfer::runtime::kv_tiers::PrefixQuery& query);
 
     // Entries leave the index without waiting: a consumed, discarded or evicted entry is
     // retired, and its pinned block is freed once its copy and block fences have completed and
@@ -250,8 +252,9 @@ public:
         std::size_t cyclic_bytes, std::size_t checkpoint_count, std::size_t flash_next_bytes = 0);
     [[nodiscard]] RamCaptureResult capture(const RamCaptureSource& source);
     [[nodiscard]] bool is_system_prompt(std::uint64_t entry_id) const;
-    [[nodiscard]] bool has_system_prompt(const PreparedPromptData& prompt,
-                                         PrefixHash128 hash) const;
+    // Whether a system-prompt entry holds exactly the query's first `frontier` positions.
+    [[nodiscard]] bool has_system_prompt(const ::ninfer::runtime::kv_tiers::PrefixQuery& query,
+                                         std::uint32_t frontier, PrefixHash128 hash) const;
     bool evict_system_prompt();
     // Ordinary conversations only; system snapshots never enter disk spill enumeration.
     [[nodiscard]] std::vector<std::uint64_t> fifo_ids() const;
@@ -333,7 +336,8 @@ public:
 
     void record_drop();
 
-    void test_tamper_identity_digest(std::uint64_t entry_id, std::uint8_t byte);
+    // The entry's stored packed identity image, writable in place.
+    [[nodiscard]] std::span<std::byte> test_identity_bytes(std::uint64_t entry_id);
     [[nodiscard]] std::size_t test_pending_copy_count() const noexcept;
 
     void test_fail_next_ticket_write() noexcept { fail_next_ticket_write_ = true; }

@@ -224,6 +224,7 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
     config.compress           = codec;
     config.max_context        = 256;
     config.ram                = &ram;
+    config.identity_codec     = &tier::prefix_identity_codec();
     config.text_pool          = &state.pool();
     config.logical_page_bytes = ninfer::paged_kv_logical_page_bytes(state.pool());
     config.fingerprint        = tier::make_disk_fingerprint(
@@ -241,7 +242,8 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
         disk.wait_idle_and_fsync();
     }
     tier::KVDiskCache reopened(config);
-    const auto match = reopened.plan_match(prompt, tier::prefix_hash_chain(prompt));
+    const auto match =
+        reopened.plan_match(tier::prefix_query(prompt, tier::prefix_hash_chain(prompt)));
     require(match.has_value() && match->reuse_base == 65, "reopened disk lost complete state");
     const auto entry_id = match.value().entry_id;
     require(reopened.claim(entry_id), "disk claim failed");
@@ -395,6 +397,7 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
     config.compress           = codec;
     config.max_context        = kContext;
     config.ram                = &ram;
+    config.identity_codec     = &tier::prefix_identity_codec();
     config.text_pool          = &pool;
     config.logical_page_bytes = ninfer::paged_kv_logical_page_bytes(pool);
     config.fingerprint        = tier::make_disk_fingerprint(
@@ -453,7 +456,8 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
     require(ram.snapshot().entry_count == 0, "the direct spill went through the RAM tier");
 
     tier::KVDiskCache reopened(config);
-    const auto match = reopened.plan_match(prompt, tier::prefix_hash_chain(prompt));
+    const auto match =
+        reopened.plan_match(tier::prefix_query(prompt, tier::prefix_hash_chain(prompt)));
     require(match && match->entry_id == entry_id && match->reuse_base == frontier,
             "the reopened disk tier lost the directly spilled continuation");
     const auto destination = state.open(kContext, device.stream).value();
@@ -527,7 +531,8 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
     require(extended_pages.size() == ninfer::pages_for_tokens(extended_frontier) &&
                 std::equal(shared_pages.begin(), shared_pages.end() - 1, extended_pages.begin()),
             "the extension rewrote the unchanged complete pages");
-    const auto grown = reopened.plan_match(prompt, tier::prefix_hash_chain(prompt));
+    const auto grown =
+        reopened.plan_match(tier::prefix_query(prompt, tier::prefix_hash_chain(prompt)));
     require(grown && grown->entry_id == entry_id && grown->reuse_base == extended_frontier,
             "the extended entry does not plan at its new frontier");
     state.close(destination, device.stream);

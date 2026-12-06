@@ -236,8 +236,8 @@ int main() {
     dest.materialize_pages(kPages, ctx.stream);
     // KV-only fixture has no sampled tail hidden; a suffix regenerates it.
     const auto continuation = text_prompt({1, 2, 3, 4, 5});
-    const auto match        = cache.plan_match(
-        continuation, ninfer::targets::qwen3_6::detail::prefix_hash_chain(continuation));
+    const auto match        = cache.plan_match(ninfer::targets::qwen3_6::detail::prefix_query(
+        continuation, ninfer::targets::qwen3_6::detail::prefix_hash_chain(continuation)));
     if (!match) { return fail("perf capture did not index before copy completion"); }
     ninfer::targets::qwen3_6::detail::RamRestoreTarget target;
     target.text           = &dest;
@@ -287,8 +287,8 @@ int main() {
     }
     auto gdn_dest = pool.reserve(kPages);
     gdn_dest.materialize_pages(kPages, ctx.stream);
-    const auto gdn_match =
-        gdn_cache.plan_match(prompt, ninfer::targets::qwen3_6::detail::prefix_hash_chain(prompt));
+    const auto gdn_match = gdn_cache.plan_match(ninfer::targets::qwen3_6::detail::prefix_query(
+        prompt, ninfer::targets::qwen3_6::detail::prefix_hash_chain(prompt)));
     if (!gdn_match) { return fail("GDN capture did not match"); }
     ninfer::DeviceBuffer hidden_out_buf(256);
     hidden_out_buf.fill(0);

@@ -64,7 +64,7 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id
         impl_->device.order_copy_after_compute();
         auto host = impl_->ram->unpack_device(entry_id, target);
         entry.tokens.assign(host.ledger.begin(), host.ledger.begin() + frontier);
-        entry.identity      = std::move(host.identity);
+        entry.identity.unpack(host.identity.data(), host.identity.size());
         entry.disk_entry_id = host.disk_entry_id;
         entry.rewrite.reset();
         if (host.rewrite_valid && host.rewrite_frontier <= frontier) {
@@ -133,7 +133,7 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
         target.committed_generation = plan.summary().disk_committed_generation;
         target.stream               = impl_->device.copy_stream;
         entry.tokens.assign(host->ledger.begin(), host->ledger.begin() + frontier);
-        entry.identity      = std::move(host->identity);
+        entry.identity.unpack(host->identity.data(), host->identity.size());
         entry.disk_entry_id = entry_id;
         entry.rewrite.reset();
         if (host->rewrite_valid && host->rewrite_frontier <= frontier) {

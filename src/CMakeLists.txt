@@ -402,6 +402,14 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_link_libraries(ninfer_expert_offload PRIVATE ninfer_expert_offload_hip ninfer_target_startup)
 endif()
 
+# Target-neutral host KV tiers (runtime/kv_tiers): prefix identities and reuse readiness of the
+# RAM and SSD tiers. They depend on core containers only; targets supply their identity codecs and
+# continuation images.
+add_library(ninfer_kv_tiers STATIC
+  runtime/kv_tiers/prefix_identity.cpp)
+ninfer_internal_includes(ninfer_kv_tiers)
+target_link_libraries(ninfer_kv_tiers PUBLIC ninfer_core)
+
 add_subdirectory(targets/qwen3_6)
 add_subdirectory(targets/qwen3_6_27b)
 add_subdirectory(targets/qwen3_8_flash_next)
@@ -415,6 +423,7 @@ target_link_libraries(ninfer_engine
   PRIVATE
     ninfer_artifact
     ninfer_core
+    ninfer_kv_tiers
     ninfer_ops
     ninfer_text
     ninfer_runtime_grammar

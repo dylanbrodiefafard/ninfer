@@ -607,6 +607,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         disk.compress       = plan.kv_disk_compress;
         disk.max_context    = capacity;
         disk.ram            = kv_ram_cache_ ? &*kv_ram_cache_ : nullptr;
+        disk.identity_codec = &qwen3_6::detail::prefix_identity_codec();
         disk.fingerprint    = qwen3_6::detail::make_disk_fingerprint(
             plan.model_id, plan.weights_id, plan.artifact_tensor_identity, kv_cache,
             speculative_backend, text_pool, backend_pool, &decoder->linear_attention,
@@ -2343,7 +2344,11 @@ void ProgramImplCore::capture_system_prompt(SequenceState& sequence,
         source.identity = &identity;
         source.hash_f =
             sequence.prefix_hashes.at(sequence.ledger, sequence.prefix_identity, frontier);
-        if (ram.has_system_prompt(staged.prompt, source.hash_f)) { return; }
+        if (staged.prompt.system_prompt_frontier &&
+            ram.has_system_prompt(qwen3_6::detail::prefix_query(staged.prompt, {}),
+                                  *staged.prompt.system_prompt_frontier, source.hash_f)) {
+            return;
+        }
         source.text       = &kv.text;
         source.text_pool  = &decoder->text_kv.pool();
         source.text_pages = ninfer::pages_for_tokens(frontier);
@@ -3284,8 +3289,8 @@ void ProgramImplCore::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_
             sequence.tail_hidden_valid = false;
         }
         sequence.prefix_hashes.clear();
-        sequence.ledger          = std::move(host.ledger);
-        sequence.prefix_identity = std::move(host.identity);
+        sequence.ledger = std::move(host.ledger);
+        sequence.prefix_identity.unpack(host.identity.data(), host.identity.size());
         sequence.disk_entry_id   = host.disk_entry_id;
         sequence.mtp_draft_count = 0;
         sequence.retained        = true;
@@ -3519,8 +3524,8 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
             sequence.tail_hidden_valid = false;
         }
         sequence.prefix_hashes.clear();
-        sequence.ledger          = std::move(host.ledger);
-        sequence.prefix_identity = std::move(host.identity);
+        sequence.ledger = std::move(host.ledger);
+        sequence.prefix_identity.unpack(host.identity.data(), host.identity.size());
         sequence.disk_entry_id   = entry_id;
         sequence.mtp_draft_count = 0;
         sequence.retained        = true;

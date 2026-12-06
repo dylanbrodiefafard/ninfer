@@ -494,8 +494,8 @@ int main() {
         return fail("large SequenceState capture failed");
     }
     const auto prompt = text_prompt({1, 2, 3, 4, 5, 6, 7, 8});
-    const auto match =
-        cache.plan_match(prompt, ninfer::targets::qwen3_6::detail::prefix_hash_chain(prompt));
+    const auto match  = cache.plan_match(ninfer::targets::qwen3_6::detail::prefix_query(
+        prompt, ninfer::targets::qwen3_6::detail::prefix_hash_chain(prompt)));
     if (!match) { return fail("large capture did not match"); }
 
     CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, 1, ctx.stream));

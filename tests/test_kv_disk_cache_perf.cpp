@@ -372,6 +372,7 @@ q36::detail::DiskOpenConfig make_cfg(const fs::path& location, q36::detail::KVRa
     cfg.compress       = ninfer::KvDiskCompress::Off;
     cfg.max_context    = kPages * 64;
     cfg.ram            = &ram;
+    cfg.identity_codec = &q36::detail::prefix_identity_codec();
     cfg.fingerprint    = q36::detail::make_disk_fingerprint(
         "qwen3.8-27b", "nvfp4", "disk-perf-artifact", ninfer::KvCacheStorage::Int8Group64,
         ninfer::SpeculativeBackend::None, pool, nullptr, nullptr, nullptr);
@@ -710,7 +711,8 @@ int main() {
             fs::remove_all(root);
             return fail("disk_perf restore-store spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || match->reuse_base != tokens.size()) {
             source.release();
             fs::remove_all(root);
@@ -725,7 +727,8 @@ int main() {
         q36::detail::KVRamCache ram(32ULL << 20);
         auto cfg = make_cfg(restore_dir, ram, pool, window, page_batch, 8);
         q36::detail::KVDiskCache disk(std::move(cfg));
-        const auto planned = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto planned = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!planned || planned->entry_id != spilled_id || planned->reuse_base != frontier) {
             source.release();
             fs::remove_all(root);
@@ -779,7 +782,8 @@ int main() {
             q36::detail::KVDiskCache startup_disk(std::move(startup_cfg));
             const double elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-            if (!startup_disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+            if (!startup_disk.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
                 source.release();
                 fs::remove_all(root);
                 return fail("disk_perf startup lost the 531-page entry");
@@ -862,8 +866,8 @@ int main() {
             fs::remove_all(root);
             return fail("disk_perf state spill failed");
         }
-        const auto match =
-            state_disk.plan_match(state_prompt, q36::detail::prefix_hash_chain(state_prompt));
+        const auto match = state_disk.plan_match(
+            q36::detail::prefix_query(state_prompt, q36::detail::prefix_hash_chain(state_prompt)));
         if (!match ||
             !state_disk.claim(match->entry_id, match->hash_f, match->execution_frontier)) {
             source.release();

@@ -638,6 +638,7 @@ disk_config(const fs::path& location, q36::detail::KVRamCache& ram, ninfer::Page
     cfg.compress       = compress;
     cfg.max_context    = max_context;
     cfg.ram            = &ram;
+    cfg.identity_codec = &q36::detail::prefix_identity_codec();
     cfg.fingerprint    = q36::detail::make_disk_fingerprint(
         "qwen3.8-27b", "nvfp4", "disk-test-artifact", ninfer::KvCacheStorage::Int8Group64,
         speculative, text, backend, gdn, cyclic);
@@ -950,7 +951,8 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
             source.release();
             return fail("Vision disk capacity fixture did not spill");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || match->reuse_base != prompt.token_ids.size()) {
             source.release();
             return fail("Vision disk capacity fixture did not match before reopen");
@@ -975,7 +977,8 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
     }
     {
         q36::detail::KVDiskCache reopened(target_cfg);
-        const auto match = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || match->reuse_base != prompt.token_ids.size()) {
             source.release();
             return fail("Vision disk entry did not reopen across resident pool capacity");
@@ -983,8 +986,8 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
 
         auto changed_media = prompt;
         changed_media.vision_items[0].content_digest[0] ^= 0xff;
-        const auto changed =
-            reopened.plan_match(changed_media, q36::detail::prefix_hash_chain(changed_media));
+        const auto changed = reopened.plan_match(q36::detail::prefix_query(
+            changed_media, q36::detail::prefix_hash_chain(changed_media)));
         if (changed && changed->reuse_base > item.token_spans.front().begin) {
             source.release();
             return fail("Vision disk identity reused beyond changed media content");
@@ -1120,7 +1123,8 @@ int test_ram_io_pin_and_capture_id(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
     }
     ram.pin_for_io(id);
     const auto prompt = text_prompt({10, 11, 12, 13});
-    if (!ram.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!ram.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         ram.unpin_for_io(id);
         alloc.release();
         return fail("plan_match hid an I/O-pinned RAM entry");
@@ -1200,7 +1204,8 @@ int test_spill_match_extend_branch(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         return fail("emergency spill of aligned chat failed");
     }
     const auto prompt_a = text_prompt(aligned);
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
     if (!match_a || match_a->reuse_base != 64) {
         alloc.release();
         return fail("disk did not match spilled aligned chat");
@@ -1222,7 +1227,8 @@ int test_spill_match_extend_branch(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         return fail("aligned extend spill failed");
     }
     const auto prompt_b = text_prompt(extended);
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_b  = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_b || match_b->entry_id != match_a->entry_id) {
         alloc.release();
         return fail("aligned extend did not refresh the same entry");
@@ -1241,7 +1247,8 @@ int test_spill_match_extend_branch(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         return fail("unaligned create spill failed");
     }
     const auto prompt_u = text_prompt(unaligned);
-    const auto match_u  = disk.plan_match(prompt_u, q36::detail::prefix_hash_chain(prompt_u));
+    const auto match_u  = disk.plan_match(
+        q36::detail::prefix_query(prompt_u, q36::detail::prefix_hash_chain(prompt_u)));
     if (!match_u) {
         alloc.release();
         return fail("unaligned chat did not match");
@@ -1275,7 +1282,8 @@ int test_spill_match_extend_branch(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         return fail("branch spill failed");
     }
     const auto prompt_c = text_prompt(child);
-    const auto match_c  = disk.plan_match(prompt_c, q36::detail::prefix_hash_chain(prompt_c));
+    const auto match_c  = disk.plan_match(
+        q36::detail::prefix_query(prompt_c, q36::detail::prefix_hash_chain(prompt_c)));
     if (!match_c || match_c->entry_id == match_a->entry_id) {
         alloc.release();
         return fail("branch did not create a child entry");
@@ -1332,8 +1340,8 @@ int test_spill_sharing_respects_identity(ninfer::DeviceContext& ctx, ninfer::Pag
                 if (!disk.emergency_spill_ram(ram_parent)) {
                     return fail("identity parent spill failed");
                 }
-                const auto parent_match =
-                    disk.plan_match(parent, q36::detail::prefix_hash_chain(parent));
+                const auto parent_match = disk.plan_match(
+                    q36::detail::prefix_query(parent, q36::detail::prefix_hash_chain(parent)));
                 if (!parent_match) { return fail("identity parent match failed"); }
                 const auto parent_pages = disk.test_main_page_ids(parent_match->entry_id);
                 ninfer::pack_paged_kv_logical_page_to_host(alloc, pool, 0, expected[0].data(),
@@ -1354,8 +1362,8 @@ int test_spill_sharing_respects_identity(ninfer::DeviceContext& ctx, ninfer::Pag
                 if (!disk.emergency_spill_ram(ram_child)) {
                     return fail("identity child spill failed");
                 }
-                const auto child_match =
-                    disk.plan_match(child, q36::detail::prefix_hash_chain(child));
+                const auto child_match = disk.plan_match(
+                    q36::detail::prefix_query(child, q36::detail::prefix_hash_chain(child)));
                 if (!child_match) { return fail("identity child match failed"); }
                 const auto child_pages = disk.test_main_page_ids(child_match->entry_id);
                 if (child_pages[0] != parent_pages[0] || child_pages[1] == parent_pages[1]) {
@@ -1364,7 +1372,8 @@ int test_spill_sharing_respects_identity(ninfer::DeviceContext& ctx, ninfer::Pag
             }
             {
                 q36::detail::KVDiskCache disk(cfg);
-                const auto match = disk.plan_match(child, q36::detail::prefix_hash_chain(child));
+                const auto match = disk.plan_match(
+                    q36::detail::prefix_query(child, q36::detail::prefix_hash_chain(child)));
                 if (!match || !disk.claim(match->entry_id)) {
                     return fail("identity child reopen failed");
                 }
@@ -1438,7 +1447,8 @@ int test_mtp_f1_backend_pages(ninfer::DeviceContext& ctx) {
         backend_alloc.release();
         return fail("MTP F=1 spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         text_alloc.release();
         backend_alloc.release();
@@ -1502,7 +1512,8 @@ int test_ladders_and_rollback(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
         alloc.release();
         return fail("ladder spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("ladder spill did not match");
@@ -1582,7 +1593,8 @@ int test_dflash_cyclic(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
             alloc.release();
             return fail("DFlash cyclic spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("DFlash cyclic match failed");
@@ -1603,7 +1615,8 @@ int test_dflash_cyclic(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
         "qwen3.8-27b", "nvfp4", "disk-test-artifact", ninfer::KvCacheStorage::Int8Group64,
         ninfer::SpeculativeBackend::DFlash, pool, nullptr, nullptr, &destination);
     q36::detail::KVDiskCache reopened(cfg);
-    const auto match = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match = reopened.plan_match(
+        q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || !reopened.claim(match->entry_id)) {
         alloc.release();
         return fail("DFlash cyclic did not reopen across a lane count change");
@@ -1652,7 +1665,8 @@ int test_crash_before_meta(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool
             return fail("crash-sim parent spill failed");
         }
         const auto prompt = text_prompt({1, 2, 3, 4});
-        const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match  = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("crash-sim parent did not match");
@@ -1667,14 +1681,15 @@ int test_crash_before_meta(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool
     }
     q36::detail::KVDiskCache reopened(cfg);
     const auto prompt = text_prompt({1, 2, 3, 4});
-    const auto match  = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match  = reopened.plan_match(
+        q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || match->entry_id != parent || match->reuse_base != 4) {
         alloc.release();
         return fail("crash after objects before meta lost the old generation");
     }
     const auto ext_prompt = text_prompt({1, 2, 3, 4, 5, 6, 7, 8});
-    const auto ext_match =
-        reopened.plan_match(ext_prompt, q36::detail::prefix_hash_chain(ext_prompt));
+    const auto ext_match  = reopened.plan_match(
+        q36::detail::prefix_query(ext_prompt, q36::detail::prefix_hash_chain(ext_prompt)));
     if (ext_match && ext_match->reuse_base == 8) {
         alloc.release();
         return fail("crash-sim published the new generation");
@@ -1710,9 +1725,9 @@ int test_skip_too_long_gc(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool)
         alloc.release();
         return fail("skipped too-long tree was billed against unique_bytes");
     }
-    if (small.plan_match(
+    if (small.plan_match(q36::detail::prefix_query(
             text_prompt(std::vector<ninfer::TokenId>(80, 1)),
-            q36::detail::prefix_hash_chain(text_prompt(std::vector<ninfer::TokenId>(80, 1))))) {
+            q36::detail::prefix_hash_chain(text_prompt(std::vector<ninfer::TokenId>(80, 1)))))) {
         alloc.release();
         return fail("skipped too-long entry remained hittable");
     }
@@ -1756,7 +1771,8 @@ int test_zstd_fail_writes_raw(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
         alloc.release();
         return fail("zstd-fail spill dropped instead of writing raw");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("zstd-fail raw spill did not match");
@@ -1810,7 +1826,8 @@ int test_zstd_reopen_with_compress_off(ninfer::DeviceContext& ctx, ninfer::Paged
             alloc.release();
             return fail("zstd spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("zstd spill did not match");
@@ -1827,7 +1844,8 @@ int test_zstd_reopen_with_compress_off(ninfer::DeviceContext& ctx, ninfer::Paged
     }
     cfg.compress = ninfer::KvDiskCompress::Off;
     q36::detail::KVDiskCache reopened(cfg);
-    if (!reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         alloc.release();
         return fail("compress-off reopen lost the zstd generation");
     }
@@ -1921,7 +1939,8 @@ int test_zstd_capacity_uses_physical_bytes(ninfer::DeviceContext& ctx, ninfer::P
         alloc.release();
         return fail("zstd capacity was not charged at physical encoded bytes");
     }
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         alloc.release();
         return fail("physically admitted zstd generation was not restorable");
     }
@@ -1983,7 +2002,8 @@ int test_packset_bootstrap_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVP
             return fail("bootstrap nonempty fixture spill failed");
         }
         const auto prompt = text_prompt({7, 8, 9, 10});
-        const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match  = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || disk.test_main_page_ids(match->entry_id).empty()) {
             alloc.release();
             return fail("bootstrap nonempty fixture has no indexed main page");
@@ -2041,7 +2061,9 @@ int test_pack_map_recovery_boundaries(ninfer::DeviceContext& ctx, ninfer::PagedK
                                64ULL << 20, 4096);
         q36::detail::KVDiskCache disk(cfg);
         const auto prompt = text_prompt(tokens);
-        return disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)).has_value();
+        return disk
+            .plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))
+            .has_value();
     };
     auto construction_rejected = [&](const fs::path& path) {
         q36::detail::KVRamCache ram(8ULL << 20);
@@ -2233,7 +2255,8 @@ int test_pack_page_batch_variants(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
             return fail("pack page batch variant spill failed");
         }
         const auto prompt = text_prompt(tokens);
-        const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match  = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("pack page batch variant was not hittable");
@@ -2311,7 +2334,8 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
             disk.forget_ram_resident(*id);
         }
         disk.wait_idle_and_fsync();
-        const auto match = disk.plan_match(kept, q36::detail::prefix_hash_chain(kept));
+        const auto match =
+            disk.plan_match(q36::detail::prefix_query(kept, q36::detail::prefix_hash_chain(kept)));
         if (!match) {
             source.release();
             return fail("large defrag entry missing");
@@ -2374,7 +2398,8 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
         }
     }
     q36::detail::KVDiskCache reopened(cfg);
-    const auto match = reopened.plan_match(kept, q36::detail::prefix_hash_chain(kept));
+    const auto match =
+        reopened.plan_match(q36::detail::prefix_query(kept, q36::detail::prefix_hash_chain(kept)));
     if (!match || !reopened.claim(match->entry_id)) {
         source.release();
         return fail("large defrag reopen failed");
@@ -2441,7 +2466,8 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
             }
             disk.wait_idle_and_fsync();
             const auto prompt = text_prompt(kept);
-            const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match) {
                 source.release();
                 return fail("defrag fixture missing");
@@ -2633,7 +2659,8 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
         }
         q36::detail::KVDiskCache reopened(cfg);
         const auto prompt = text_prompt(kept);
-        const auto match  = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match  = reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || !reopened.claim(match->entry_id)) {
             source.release();
             return fail("defrag lost its retained entry on reopen");
@@ -2704,7 +2731,8 @@ int test_bounded_storage_churn(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
     }
     q36::detail::KVDiskCache reopened(cfg);
     const auto prompt = text_prompt(latest);
-    const auto match  = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match  = reopened.plan_match(
+        q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || !reopened.claim(match->entry_id)) {
         source.release();
         return fail("bounded storage lost its newest entry after restart");
@@ -2746,7 +2774,8 @@ int test_retirement_waits_for_payload_reader(ninfer::DeviceContext& ctx,
         return fail("reader lease spill failed");
     }
     const auto prompt = text_prompt(first);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         source.release();
         return fail("reader lease fixture is missing");
@@ -2817,7 +2846,8 @@ int test_backing_file_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
             }
             disk.wait_idle_and_fsync();
             const auto prompt = text_prompt(original);
-            const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match) {
                 source.release();
                 return fail("backing recovery fixture missing");
@@ -2839,9 +2869,10 @@ int test_backing_file_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
             fs::resize_file(path, 2ULL << 30);
         }
         q36::detail::KVDiskCache disk(cfg);
-        const auto prompt = text_prompt(original);
-        const bool retained =
-            disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)).has_value();
+        const auto prompt   = text_prompt(original);
+        const bool retained = disk.plan_match(q36::detail::prefix_query(
+                                                  prompt, q36::detail::prefix_hash_chain(prompt)))
+                                  .has_value();
         if (retained != (damage == 2) ||
             disk.snapshot().storage_bytes != pack_file_bytes(dir.path) ||
             pack_file_bytes(dir.path) > cfg.capacity_bytes) {
@@ -2917,7 +2948,8 @@ int test_retirement_durability_failure(ninfer::DeviceContext& ctx, ninfer::Paged
         q36::detail::KVDiskCache reopened(cfg);
         for (int round = 1; round < 3; ++round) {
             const auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 90 + round));
-            const auto match  = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !reopened.claim(match->entry_id)) {
                 source.release();
                 return fail("retirement fault lost a retained entry");
@@ -3025,7 +3057,7 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
             };
             const auto invalid = capture(128, false);
             expected           = scenario == 8 ? invalid : capture(expected_base, true);
-            const auto match   = disk.plan_match(prompt, chain, policy);
+            const auto match   = disk.plan_match(q36::detail::prefix_query(prompt, chain, policy));
             if (!match || match->entry_id != expected || match->reuse_base != expected_base ||
                 match->reuse != expected_path || match->committed_generation == 0) {
                 std::cerr << "unready disk scenario=" << scenario << " expected=" << expected
@@ -3035,7 +3067,8 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
         }
         {
             q36::detail::KVDiskCache reopened(cfg);
-            const auto match = reopened.plan_match(prompt, chain, policy);
+            const auto match =
+                reopened.plan_match(q36::detail::prefix_query(prompt, chain, policy));
             if (!match || match->entry_id != expected || match->reuse_base != expected_base ||
                 match->reuse != expected_path) {
                 std::cerr << "disk reopen readiness scenario=" << scenario
@@ -3052,7 +3085,7 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
         }
         if (scenario == 8) {
             q36::detail::KVDiskCache corrupted(cfg);
-            if (corrupted.plan_match(prompt, chain, policy)) {
+            if (corrupted.plan_match(q36::detail::prefix_query(prompt, chain, policy))) {
                 return fail("MTP valid backend corruption survived reopen");
             }
         }
@@ -3090,7 +3123,7 @@ int test_disk_claim_rejects_refreshed_generation(ninfer::DeviceContext& ctx,
     };
     const auto id    = capture(true, 0);
     const auto chain = q36::detail::prefix_hash_chain(prompt);
-    const auto match = disk.plan_match(prompt, chain);
+    const auto match = disk.plan_match(q36::detail::prefix_query(prompt, chain));
     if (!match || match->committed_generation == 0) {
         return fail("generation fixture match missing");
     }
@@ -3102,9 +3135,11 @@ int test_disk_claim_rejects_refreshed_generation(ninfer::DeviceContext& ctx,
         disk.release(id);
         return fail("claim accepted changed same-hash frontier generation");
     }
-    if (disk.plan_match(prompt, chain)) { return fail("refreshed invalid tail remained reusable"); }
+    if (disk.plan_match(q36::detail::prefix_query(prompt, chain))) {
+        return fail("refreshed invalid tail remained reusable");
+    }
     if (capture(true, id) != id) { return fail("generation retry refresh failed"); }
-    const auto fresh = disk.plan_match(prompt, chain);
+    const auto fresh = disk.plan_match(q36::detail::prefix_query(prompt, chain));
     if (!fresh || fresh->committed_generation <= match->committed_generation ||
         !disk.claim(id, fresh->hash_f, fresh->execution_frontier, fresh->reuse_base, fresh->reuse,
                     fresh->committed_generation)) {
@@ -3177,7 +3212,7 @@ int test_disk_claim_rejects_refreshed_generation(ninfer::DeviceContext& ctx,
     }
     // Planning skips a claimed entry, so the published generation is visible once released.
     disk.release(id);
-    const auto after_refresh = disk.plan_match(prompt, chain);
+    const auto after_refresh = disk.plan_match(q36::detail::prefix_query(prompt, chain));
     if (!after_refresh || after_refresh->committed_generation <= fresh->committed_generation) {
         return fail("failed refresh rollback did not publish the new generation");
     }
@@ -3225,13 +3260,15 @@ int test_unlink_retry_under_allocation_pressure(ninfer::DeviceContext& ctx,
             }
             // Reacquiring the mutex proves the unlocked cleanup path restored
             // its caller's ownership even though filesystem work threw.
-            if (disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+            if (disk.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
                 return fail("unlink failure resurrected tombstoned entry");
             }
         }
         {
             q36::detail::KVDiskCache reopened(cfg);
-            if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+            if (reopened.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
                 return fail("unlink retry failure resurrected entry after reopen");
             }
         }
@@ -3301,7 +3338,8 @@ int test_spill_batch_allocation_and_promotion(ninfer::DeviceContext& ctx) {
                 return fail("batch allocation prevented subsequent spill");
             }
             const auto prompt = text_prompt(tokens);
-            auto match        = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            auto match        = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !disk.claim(match->entry_id, match->hash_f, match->execution_frontier)) {
                 return fail("batch allocation retry did not produce a claimable entry");
             }
@@ -3401,7 +3439,8 @@ int test_pack_rollover_and_partial_pwritev(ninfer::DeviceContext& ctx, ninfer::P
                 return fail("pack rollover/partial spill failed");
             }
             const auto prompt = text_prompt(tokens);
-            const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match) {
                 alloc.release();
                 return fail("pack rollover/partial entry was not hittable");
@@ -3421,7 +3460,8 @@ int test_pack_rollover_and_partial_pwritev(ninfer::DeviceContext& ctx, ninfer::P
         }
         q36::detail::KVDiskCache reopened(cfg);
         const auto prompt = text_prompt(tokens);
-        if (!reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (!reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("partial pwritev/rollover record failed restart audit");
         }
@@ -3462,9 +3502,9 @@ int test_spill_durability_phase_matrix(ninfer::DeviceContext& ctx, ninfer::Paged
             (void)disk.emergency_spill_ram(ram_id);
         }
         q36::detail::KVDiskCache reopened(cfg);
-        const auto prompt = text_prompt(tokens);
-        const bool matched =
-            static_cast<bool>(reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)));
+        const auto prompt  = text_prompt(tokens);
+        const bool matched = static_cast<bool>(reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt))));
         if (matched != published) {
             alloc.release();
             return fail("spill durability phase exposed the wrong restart generation");
@@ -3536,9 +3576,9 @@ int test_tombstone_durability_phase_matrix(ninfer::DeviceContext& ctx, ninfer::P
         // A failed eviction returns the entry to service and removes any tombstone its
         // attempt renamed, so every phase reopens with the entry.
         q36::detail::KVDiskCache reopened(cfg);
-        const auto prompt = text_prompt(tokens);
-        const bool matched =
-            static_cast<bool>(reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)));
+        const auto prompt  = text_prompt(tokens);
+        const bool matched = static_cast<bool>(reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt))));
         std::error_code ec;
         const bool tombstoned =
             fs::exists(dir.path / "tombstones", ec) && !fs::is_empty(dir.path / "tombstones", ec);
@@ -3577,7 +3617,8 @@ int test_physical_preflight_rejects_before_pack_write(ninfer::DeviceContext& ctx
     }
     const auto after = read_bytes(active_map_path(dir.path, ".log"));
     if (before != after || disk.snapshot().used_bytes != 0 ||
-        disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("pack-preflight wrote or published data before physical admission");
     }
@@ -3646,13 +3687,15 @@ int test_low_free_recycled_extent_rejects_without_write(ninfer::DeviceContext& c
     }
     for (std::size_t i = 1; i < retained.size(); ++i) {
         const auto prompt = text_prompt(retained[i]);
-        if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (!disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("low-free refusal lost an existing retained entry");
         }
     }
     const auto rejected_prompt = text_prompt(rejected);
-    if (disk.plan_match(rejected_prompt, q36::detail::prefix_hash_chain(rejected_prompt))) {
+    if (disk.plan_match(q36::detail::prefix_query(
+            rejected_prompt, q36::detail::prefix_hash_chain(rejected_prompt)))) {
         alloc.release();
         return fail("low-free refusal published the rejected entry");
     }
@@ -3665,7 +3708,8 @@ int test_low_free_recycled_extent_rejects_without_write(ninfer::DeviceContext& c
         return fail("low-free exact append-plus-slack boundary was rejected");
     }
     const auto accepted_prompt = text_prompt(accepted);
-    if (!disk.plan_match(accepted_prompt, q36::detail::prefix_hash_chain(accepted_prompt))) {
+    if (!disk.plan_match(q36::detail::prefix_query(
+            accepted_prompt, q36::detail::prefix_hash_chain(accepted_prompt)))) {
         alloc.release();
         return fail("low-free exact boundary spill was not published");
     }
@@ -3688,7 +3732,8 @@ int test_restore_pread_fail(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& poo
         return fail("pread-fail spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("pread-fail match failed");
@@ -3730,7 +3775,8 @@ int test_restore_pread_fail(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& poo
         return fail("cancel_restore left copies_ready false");
     }
     disk.release(match->entry_id);
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         dest.release();
         alloc.release();
         return fail("restore pread fail consumed the pin");
@@ -3770,8 +3816,10 @@ int test_cancelled_restore_job_does_not_poison_next(ninfer::DeviceContext& ctx,
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("stale-job did not persist two distinct entries");
@@ -3893,7 +3941,8 @@ int test_cancelled_restore_job_does_not_poison_next(ninfer::DeviceContext& ctx,
     }
     cancel_restore_releasing_dequeued_job(disk);
     disk.release(match_b->entry_id);
-    if (!disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)))) {
         dest.release();
         alloc.release();
         return fail("stale-job restore consumed the inclusive B entry");
@@ -3950,13 +3999,15 @@ int test_stale_state_load_does_not_publish_wrong_head(ninfer::DeviceContext& ctx
         alloc.release();
         return fail("stale-state spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("stale-state exact match failed");
     }
     auto prompt3  = text_prompt({3, 3, 3});
-    const auto rb = disk.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+    const auto rb = disk.plan_match(
+        q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
     if (!rb || rb->reuse_base != 3 || rb->reuse != ninfer::PrefixReusePath::RestoreTurnRollback) {
         alloc.release();
         return fail("stale-state did not advertise the rollback head");
@@ -4095,8 +4146,10 @@ int test_stale_state_failure_does_not_poison_next(ninfer::DeviceContext& ctx,
         return fail("stale-fail spill B failed");
     }
 
-    const auto match_a = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("stale-fail did not persist two entries");
@@ -4204,8 +4257,10 @@ int test_copy_event_lease_survives_next_restore(ninfer::DeviceContext& ctx,
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("copy-lease did not persist two entries");
@@ -4361,8 +4416,10 @@ int test_wait_copies_does_not_follow_replacement_generation(ninfer::DeviceContex
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("wait-epoch did not persist two entries");
@@ -4478,7 +4535,8 @@ int test_disk_load_timing_survives_session_close(ninfer::DeviceContext& ctx,
         return fail("load-timing spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("load-timing match failed");
@@ -4547,7 +4605,8 @@ int test_restore_load_includes_pread(ninfer::DeviceContext& ctx, ninfer::PagedKV
         return fail("pread-load spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("pread-load match failed");
@@ -4629,7 +4688,8 @@ int test_restore_load_is_ssd_to_host_wall(ninfer::DeviceContext& ctx, ninfer::Pa
     }
     (void)disk.harvest_copy_seconds();
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || disk.test_main_page_ids(match->entry_id).size() < 3) {
         alloc.release();
         return fail("host-wall spill did not store three main pages");
@@ -4715,7 +4775,8 @@ int test_h2d_not_billed_until_wait_copies(ninfer::DeviceContext& ctx, ninfer::Pa
     }
     (void)disk.harvest_copy_seconds();
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("h2d-wait match failed");
@@ -4775,7 +4836,8 @@ int test_abandoned_prefetch_does_not_bill_load(ninfer::DeviceContext& ctx,
     }
     (void)disk.harvest_copy_seconds();
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("prefetch-bill match failed");
@@ -4850,7 +4912,8 @@ int test_cancelled_state_read_does_not_bill_load(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("state-bill spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("state-bill match failed");
@@ -4935,7 +4998,8 @@ int test_wait_copies_after_close_leases_ticket(ninfer::DeviceContext& ctx,
         return fail("wait-ticket spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("wait-ticket match failed");
@@ -5019,8 +5083,10 @@ int test_released_prefetch_does_not_poison_restore(ninfer::DeviceContext& ctx,
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("prefetch-release did not persist two entries");
@@ -5114,8 +5180,8 @@ int test_stale_prefetch_does_not_survive_inplace_extend(ninfer::DeviceContext& c
         alloc.release();
         return fail("prefetch-extend parent spill failed");
     }
-    const auto match_p = disk.plan_match(
-        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens)));
+    const auto match_p = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens))));
     if (!match_p || match_p->reuse_base != 63) {
         alloc.release();
         return fail("prefetch-extend parent did not match at frontier 63");
@@ -5152,8 +5218,8 @@ int test_stale_prefetch_does_not_survive_inplace_extend(ninfer::DeviceContext& c
         alloc.release();
         return fail("prefetch-extend in-place spill failed");
     }
-    const auto match_c = disk.plan_match(text_prompt(child_tokens),
-                                         q36::detail::prefix_hash_chain(text_prompt(child_tokens)));
+    const auto match_c = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(child_tokens), q36::detail::prefix_hash_chain(text_prompt(child_tokens))));
     if (!match_c || match_c->entry_id != entry_id) {
         alloc.release();
         return fail("prefetch-extend did not refresh the same disk entry");
@@ -5245,8 +5311,10 @@ int test_abandoned_prefetch_failure_does_not_poison_other_restore(ninfer::Device
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("prefetch-fail-other did not persist two entries");
@@ -5334,7 +5402,8 @@ int test_restore_ticket_survives_host_wait_until_stream_wait(ninfer::DeviceConte
         return fail("ticket-stream spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("ticket-stream match failed");
@@ -5422,7 +5491,8 @@ int test_restore_state_setup_failure_does_not_spin(ninfer::DeviceContext& ctx,
         return fail("state-setup-fail spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("state-setup-fail match failed");
@@ -5538,7 +5608,8 @@ int test_cancel_before_h2d_releases_ticket_event(ninfer::DeviceContext& ctx,
         return fail("cancel-no-h2d spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("cancel-no-h2d match failed");
@@ -5663,8 +5734,10 @@ int test_stale_state_io_aborts_between_objects(ninfer::DeviceContext& ctx,
         return fail("stale-decode spill B failed");
     }
 
-    const auto match_a = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("stale-decode did not persist two entries");
@@ -5764,8 +5837,10 @@ int test_page_read_throw_does_not_stick_inflight(ninfer::DeviceContext& ctx,
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("page-throw did not persist two entries");
@@ -5887,7 +5962,8 @@ int test_restore_three_pages_and_prefetch(ninfer::DeviceContext& ctx, ninfer::Pa
         return fail("three-page spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || disk.test_main_page_ids(match->entry_id).size() < 3) {
         alloc.release();
         return fail("three-page spill did not store three main pages");
@@ -6006,7 +6082,8 @@ int test_restore_completion_waits_for_final_scatter(ninfer::DeviceContext& ctx,
         return fail("scatter-join spill failed");
     }
     const auto prompt = text_prompt({7, 3, 7, 3});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || !disk.claim(match->entry_id)) {
         source.release();
         return fail("scatter-join claim failed");
@@ -6109,8 +6186,8 @@ int test_extend_preserves_disk_claim(ninfer::DeviceContext& ctx, ninfer::PagedKV
         alloc.release();
         return fail("claim-extend parent spill failed");
     }
-    const auto match_a =
-        disk.plan_match(text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto match_a = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!match_a) {
         alloc.release();
         return fail("claim-extend parent match failed");
@@ -6152,8 +6229,8 @@ int test_claimed_generation_not_extended(ninfer::DeviceContext& ctx, ninfer::Pag
         alloc.release();
         return fail("claimed-gen spill of B failed");
     }
-    const auto match_b =
-        disk.plan_match(text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!match_b || match_b->reuse_base != 64) {
         alloc.release();
         return fail("claimed-gen did not match B");
@@ -6186,8 +6263,8 @@ int test_claimed_generation_not_extended(ninfer::DeviceContext& ctx, ninfer::Pag
         alloc.release();
         return fail("claimed disk page list changed under restore");
     }
-    const auto match_c = disk.plan_match(text_prompt(extended),
-                                         q36::detail::prefix_hash_chain(text_prompt(extended)));
+    const auto match_c = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
     if (!match_c || match_c->entry_id == match_b->entry_id) {
         disk.release(match_b->entry_id);
         alloc.release();
@@ -6244,8 +6321,8 @@ int test_claimed_parent_branch_clones_partial_page(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("claimed-E63 parent spill failed");
     }
-    const auto match_p = disk.plan_match(
-        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens)));
+    const auto match_p = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens))));
     if (!match_p || match_p->reuse_base != 63) {
         alloc.release();
         return fail("claimed-E63 parent did not match at frontier 63");
@@ -6275,8 +6352,8 @@ int test_claimed_parent_branch_clones_partial_page(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("claimed-E63 child spill failed");
     }
-    const auto match_c = disk.plan_match(text_prompt(child_tokens),
-                                         q36::detail::prefix_hash_chain(text_prompt(child_tokens)));
+    const auto match_c = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(child_tokens), q36::detail::prefix_hash_chain(text_prompt(child_tokens))));
     if (!match_c || match_c->entry_id == match_p->entry_id) {
         disk.release(match_p->entry_id);
         alloc.release();
@@ -6376,8 +6453,8 @@ int test_claim_returns_during_in_flight_idle_extend(ninfer::DeviceContext& ctx,
                 alloc.release();
                 return fail("claim-idle spill of B failed");
             }
-            const auto match_b = disk.plan_match(
-                text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+            const auto match_b = disk.plan_match(q36::detail::prefix_query(
+                text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
             if (!match_b) {
                 alloc.release();
                 return fail("claim-idle match of B failed");
@@ -6430,8 +6507,8 @@ int test_claim_returns_during_in_flight_idle_extend(ninfer::DeviceContext& ctx,
             disk.release(entry_b);
         }
         q36::detail::KVDiskCache reopened(cfg);
-        const auto match = reopened.plan_match(
-            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match || match->entry_id != entry_b || match->reuse_base != frontier_b) {
             alloc.release();
             return fail("reopen after a claim-abandoned extend lost the claimed generation");
@@ -6460,8 +6537,8 @@ int test_cancel_after_meta_rename_keeps_parent(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("rename-cancel spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("rename-cancel match of B failed");
@@ -6492,8 +6569,8 @@ int test_cancel_after_meta_rename_keeps_parent(ninfer::DeviceContext& ctx,
         }
     }
     q36::detail::KVDiskCache reopened(cfg);
-    const auto match = reopened.plan_match(text_prompt(aligned),
-                                           q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto match = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!match || match->entry_id != entry_b || match->reuse_base != frontier_b) {
         alloc.release();
         return fail("reopen after rename-cancel did not hit the original generation");
@@ -6524,8 +6601,8 @@ int test_claim_missing_after_fifo_evict(ninfer::DeviceContext& ctx, ninfer::Page
         alloc.release();
         return fail("claim-miss spill B failed");
     }
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
     if (!match_b) {
         alloc.release();
         return fail("claim-miss match B failed");
@@ -6589,7 +6666,8 @@ int test_stale_plan_claim_rejects_extended_generation(ninfer::DeviceContext& ctx
         alloc.release();
         return fail("stale-plan spill of F=64 failed");
     }
-    const auto planned = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
+    const auto planned = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
     if (!planned || planned->execution_frontier != 64) {
         alloc.release();
         return fail("stale-plan match of F=64 failed");
@@ -6708,8 +6786,8 @@ int test_post_rename_failure_keeps_a_valid_generation(ninfer::DeviceContext& ctx
             alloc.release();
             return fail("post-rename spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("post-rename match of B failed");
@@ -6738,8 +6816,8 @@ int test_post_rename_failure_keeps_a_valid_generation(ninfer::DeviceContext& ctx
             alloc.release();
             return fail("post-rename fsync failure marked RAM durable");
         }
-        const auto live128 = disk.plan_match(text_prompt(extended),
-                                             q36::detail::prefix_hash_chain(text_prompt(extended)));
+        const auto live128 = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
         if (!live128 || live128->reuse_base != 128) {
             alloc.release();
             return fail("post-rename fsync failure did not publish the new generation");
@@ -6753,8 +6831,8 @@ int test_post_rename_failure_keeps_a_valid_generation(ninfer::DeviceContext& ctx
         }
     }
     q36::detail::KVDiskCache reopened(cfg);
-    const auto hit128 = reopened.plan_match(text_prompt(extended),
-                                            q36::detail::prefix_hash_chain(text_prompt(extended)));
+    const auto hit128 = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
     if (!hit128 || hit128->reuse_base != 128) {
         alloc.release();
         return fail("post-rename failure did not keep the new generation hittable");
@@ -6797,8 +6875,8 @@ int test_rollback_meta_failure_keeps_a_valid_generation(ninfer::DeviceContext& c
             alloc.release();
             return fail("rollback-fail spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("rollback-fail match of B failed");
@@ -6822,8 +6900,8 @@ int test_rollback_meta_failure_keeps_a_valid_generation(ninfer::DeviceContext& c
         disk.wait_idle_and_fsync();
     }
     q36::detail::KVDiskCache reopened(cfg);
-    const auto hit128 = reopened.plan_match(text_prompt(extended),
-                                            q36::detail::prefix_hash_chain(text_prompt(extended)));
+    const auto hit128 = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
     if (!hit128 || hit128->reuse_base != 128) {
         alloc.release();
         return fail("rollback meta failure did not keep a consistent generation hittable");
@@ -6869,8 +6947,8 @@ int test_stale_manifest_discovers_branch(ninfer::DeviceContext& ctx, ninfer::Pag
         }
         disk.wait_idle_and_fsync();
         fs::copy_file(man, bak);
-        const auto match_a = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_a = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_a) {
             alloc.release();
             return fail("stale-manifest parent match failed");
@@ -6886,14 +6964,14 @@ int test_stale_manifest_discovers_branch(ninfer::DeviceContext& ctx, ninfer::Pag
     }
     fs::copy_file(bak, man, fs::copy_options::overwrite_existing);
     q36::detail::KVDiskCache reopened(cfg);
-    const auto hit =
-        reopened.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+    const auto hit = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
     if (!hit || hit->reuse_base < 64) {
         alloc.release();
         return fail("stale MANIFEST hid the durable branch generation");
     }
-    const auto parent = reopened.plan_match(text_prompt(aligned),
-                                            q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto parent = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!parent) {
         alloc.release();
         return fail("stale MANIFEST hid the durable parent generation");
@@ -6929,8 +7007,8 @@ int test_gc_skipped_shared_pages(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
             alloc.release();
             return fail("skip-share parent spill failed");
         }
-        const auto match_a = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_a = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_a) {
             alloc.release();
             return fail("skip-share parent match failed");
@@ -6942,8 +7020,8 @@ int test_gc_skipped_shared_pages(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
             alloc.release();
             return fail("skip-share branch spill failed");
         }
-        const auto match_c =
-            disk.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+        const auto match_c = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
         if (!match_c) {
             alloc.release();
             return fail("skip-share branch match failed");
@@ -6984,8 +7062,8 @@ int test_gc_skipped_shared_pages(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     }
     cfg.max_context = 4096;
     q36::detail::KVDiskCache reopened(cfg);
-    const auto hit =
-        reopened.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+    const auto hit = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
     if (!hit) {
         alloc.release();
         return fail("GC of one skipped tree corrupted the shared-page survivor");
@@ -7018,8 +7096,8 @@ int test_truncated_page_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
             alloc.release();
             return fail("trunc-page spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("trunc-page match failed");
@@ -7038,8 +7116,8 @@ int test_truncated_page_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
     }
     fs::resize_file(page->path, page->offset + q36::detail::kDiskPageHeaderBytes);
     q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("header-only truncated page remained hittable");
     }
@@ -7084,7 +7162,8 @@ int test_truncated_state_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::
             alloc.release();
             return fail("trunc-state spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("trunc-state match failed");
@@ -7096,7 +7175,8 @@ int test_truncated_state_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::
         }
     }
     q36::detail::KVDiskCache reopened(cfg);
-    const auto match = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match = reopened.plan_match(
+        q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || !reopened.claim(match->entry_id)) {
         alloc.release();
         return fail("direct-state truncation setup was not hittable");
@@ -7191,7 +7271,8 @@ int test_live_state_gap_crc_is_checked(ninfer::DeviceContext& ctx, ninfer::Paged
         alloc.release();
         return fail("state-gap-crc spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("state-gap-crc match failed");
@@ -7270,7 +7351,8 @@ int test_empty_codec_state_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedK
             alloc.release();
             return fail("empty-codec spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("empty-codec match failed");
@@ -7295,7 +7377,8 @@ int test_empty_codec_state_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedK
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("empty-codec state remained hittable");
         }
@@ -7345,7 +7428,8 @@ int test_wrapped_compressed_bytes_is_skipped(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("wrap-cmp spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("wrap-cmp match failed");
@@ -7370,7 +7454,8 @@ int test_wrapped_compressed_bytes_is_skipped(ninfer::DeviceContext& ctx,
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("wrapped compressed_bytes remained hittable");
         }
@@ -7404,8 +7489,8 @@ int test_short_page_id_vector_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
             alloc.release();
             return fail("short-pages spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("short-pages match failed");
@@ -7436,8 +7521,8 @@ int test_short_page_id_vector_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(text_prompt(tokens),
-                                q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        if (reopened.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("short page-id vector remained hittable");
         }
@@ -7500,7 +7585,8 @@ int test_corrupt_unselected_checkpoint_is_omitted(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("omit-head spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("omit-head match failed");
@@ -7581,7 +7667,8 @@ int test_corrupt_checkpoint_fails_restore(ninfer::DeviceContext& ctx, ninfer::Pa
         alloc.release();
         return fail("ckpt-pread spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("ckpt-pread match failed");
@@ -7658,7 +7745,8 @@ int test_corrupt_checkpoint_fails_restore(ninfer::DeviceContext& ctx, ninfer::Pa
     }
     disk.cancel_restore();
     disk.release(match->entry_id);
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         dest.release();
         alloc.release();
         return fail("corrupt checkpoint restore consumed the inclusive entry");
@@ -7685,8 +7773,8 @@ int test_missing_ledger_skips_entry(ninfer::DeviceContext& ctx, ninfer::PagedKVP
             alloc.release();
             return fail("miss-ledger spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("miss-ledger match failed");
@@ -7706,8 +7794,8 @@ int test_missing_ledger_skips_entry(ninfer::DeviceContext& ctx, ninfer::PagedKVP
     fs::resize_file(ledger->path, ledger->offset);
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(text_prompt(tokens),
-                                q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        if (reopened.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("missing ledger remained hittable");
         }
@@ -7741,8 +7829,8 @@ int test_manifest_duplicate_ids_rebuild(ninfer::DeviceContext& ctx, ninfer::Page
             alloc.release();
             return fail("dup-manifest spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("dup-manifest match failed");
@@ -7771,8 +7859,8 @@ int test_manifest_duplicate_ids_rebuild(ninfer::DeviceContext& ctx, ninfer::Page
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        const auto match = reopened.plan_match(text_prompt(tokens),
-                                               q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match || match->entry_id != entry_id) {
             alloc.release();
             return fail("duplicate MANIFEST hid the durable generation");
@@ -7807,8 +7895,8 @@ int test_meta_entry_id_mismatch_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
             alloc.release();
             return fail("id-mismatch spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("id-mismatch match failed");
@@ -7820,8 +7908,8 @@ int test_meta_entry_id_mismatch_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
     fs::copy(src, dst, fs::copy_options::recursive);
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        const auto match = reopened.plan_match(text_prompt(tokens),
-                                               q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match || match->entry_id != entry_id) {
             alloc.release();
             return fail("directory/meta id mismatch hid the matching generation");
@@ -7881,7 +7969,8 @@ int test_refresh_clears_absent_rollback(ninfer::DeviceContext& ctx, ninfer::Page
         alloc.release();
         return fail("refresh-rollback first spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || disk.test_load_meta(match->entry_id).rollback.frontier != 3) {
         alloc.release();
         return fail("refresh-rollback did not persist the rollback slot");
@@ -7933,7 +8022,8 @@ int test_plan_match_does_not_wait_on_payload_io(ninfer::DeviceContext& ctx,
     }
     write.arm();
     const auto unrelated = text_prompt({1, 2, 3, 4});
-    (void)disk.plan_match(unrelated, q36::detail::prefix_hash_chain(unrelated));
+    (void)disk.plan_match(
+        q36::detail::prefix_query(unrelated, q36::detail::prefix_hash_chain(unrelated)));
     const bool prompt = write.disarm();
     write.release();
     spiller.join();
@@ -7989,7 +8079,8 @@ int test_populate_does_not_hold_mutex_across_pread(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("populate-mutex spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("populate-mutex match failed");
@@ -8009,7 +8100,8 @@ int test_populate_does_not_hold_mutex_across_pread(ninfer::DeviceContext& ctx,
     }
     read.arm();
     const auto unrelated = text_prompt({9, 9, 9, 9});
-    (void)disk.plan_match(unrelated, q36::detail::prefix_hash_chain(unrelated));
+    (void)disk.plan_match(
+        q36::detail::prefix_query(unrelated, q36::detail::prefix_hash_chain(unrelated)));
     const bool returned = read.disarm();
     read.release();
     populator.join();
@@ -8100,7 +8192,9 @@ int test_ram_restore_does_not_wait_for_spill(ninfer::DeviceContext& ctx,
     if (!wait_pred(
             [&] {
                 return ram.snapshot().used_bytes == 0 &&
-                       disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)).has_value();
+                       disk.plan_match(q36::detail::prefix_query(
+                                           prompt, q36::detail::prefix_hash_chain(prompt)))
+                           .has_value();
             },
             std::chrono::seconds(10))) {
         failures += fail("spill of the consumed entry did not commit and free its block");
@@ -8148,7 +8242,8 @@ int test_abandoned_capture_cancels_spill_without_waiting(ninfer::DeviceContext& 
     }
     disk.wait_idle_and_fsync();
     const auto prompt = text_prompt(tokens);
-    if (disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         failures += fail("abandoned capture was committed to disk");
     }
     alloc.release();
@@ -8172,7 +8267,8 @@ int test_claim_during_encode_aborts_idle_extend(ninfer::DeviceContext& ctx,
     disk.note_ram_resident(ram_b, 0);
     const auto prompt_b = text_prompt(aligned);
     const auto match_b  = disk.emergency_spill_ram(ram_b)
-                              ? disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b))
+                              ? disk.plan_match(q36::detail::prefix_query(
+                                    prompt_b, q36::detail::prefix_hash_chain(prompt_b)))
                               : std::nullopt;
     if (!match_b) {
         alloc.release();
@@ -8226,7 +8322,8 @@ bool disk_admission_round(q36::detail::KVDiskCache& disk,
                           const std::vector<ninfer::TokenId>& tokens,
                           std::uint64_t expected_entry) {
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || match->entry_id != expected_entry || !disk.claim(match->entry_id)) {
         return false;
     }
@@ -8237,7 +8334,8 @@ bool disk_admission_round(q36::detail::KVDiskCache& disk,
 std::uint64_t planned_entry(q36::detail::KVDiskCache& disk,
                             const std::vector<ninfer::TokenId>& tokens) {
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     return match ? match->entry_id : 0;
 }
 
@@ -8512,10 +8610,10 @@ int test_invalidate_during_spill_defers_eviction(ninfer::DeviceContext& ctx,
         q36::detail::KVDiskCache disk(cfg);
         const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
         disk.note_ram_resident(ram_b, 0);
-        const auto match_b =
-            disk.emergency_spill_ram(ram_b)
-                ? disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b))
-                : std::nullopt;
+        const auto match_b = disk.emergency_spill_ram(ram_b)
+                                 ? disk.plan_match(q36::detail::prefix_query(
+                                       prompt_b, q36::detail::prefix_hash_chain(prompt_b)))
+                                 : std::nullopt;
         if (!match_b) {
             alloc.release();
             return fail("invalidate-spill fixture spill of B failed");
@@ -8541,8 +8639,8 @@ int test_invalidate_during_spill_defers_eviction(ninfer::DeviceContext& ctx,
             if (!hold.disarm() || threw) {
                 failures += fail("invalidation of a spill-pinned entry threw or waited");
             }
-            const auto replanned =
-                disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+            const auto replanned = disk.plan_match(
+                q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
             if (disk.claim(entry_b) || (replanned && replanned->entry_id == entry_b) ||
                 !disk.test_entry_in_index(entry_b)) {
                 failures +=
@@ -8560,7 +8658,8 @@ int test_invalidate_during_spill_defers_eviction(ninfer::DeviceContext& ctx,
         if (!wait_pred([&] { return disk.ram_is_durable(ram_d); }, std::chrono::seconds(10))) {
             failures += fail("spill of the extension was not retried without its invalid parent");
         }
-        const auto match_d = disk.plan_match(prompt_d, q36::detail::prefix_hash_chain(prompt_d));
+        const auto match_d = disk.plan_match(
+            q36::detail::prefix_query(prompt_d, q36::detail::prefix_hash_chain(prompt_d)));
         if (!match_d || match_d->entry_id == entry_b) {
             failures += fail("abandoned Extend republished the invalid entry");
         }
@@ -8654,7 +8753,8 @@ int test_checkpoint_images_survive_host_load(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("checkpoint-image spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("checkpoint-image match failed");
@@ -8746,7 +8846,8 @@ int test_inclusive_disk_after_ram_consume(ninfer::DeviceContext& ctx, ninfer::Pa
     const auto prompt = text_prompt({9, 9, 9, 9});
     ram.claim(ram_id);
     ram.consume(ram_id);
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("disk hit disappeared after RAM consume");
@@ -8771,7 +8872,8 @@ int test_wait_idle_after_prefetch_and_claimed_evict(ninfer::DeviceContext& ctx,
         return fail("idle-fsync first spill failed");
     }
     const auto prompt_a = text_prompt({1, 2, 3, 4});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
     if (!match_a) {
         alloc.release();
         return fail("idle-fsync match failed");
@@ -8822,8 +8924,8 @@ int test_wait_idle_with_live_prefetch(ninfer::DeviceContext& ctx, ninfer::PagedK
         alloc.release();
         return fail("prefetch-idle spill failed");
     }
-    const auto match = disk.plan_match(text_prompt({2, 2, 2, 2}),
-                                       q36::detail::prefix_hash_chain(text_prompt({2, 2, 2, 2})));
+    const auto match = disk.plan_match(q36::detail::prefix_query(
+        text_prompt({2, 2, 2, 2}), q36::detail::prefix_hash_chain(text_prompt({2, 2, 2, 2}))));
     if (!match) {
         alloc.release();
         return fail("prefetch-idle match failed");
@@ -8908,8 +9010,8 @@ int test_ticket_write_fail_unpins(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
         alloc.release();
         return fail("ticket-write failure left a leftover I/O pin");
     }
-    const auto match =
-        disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+    const auto match = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
     if (!match) {
         alloc.release();
         return fail("published SSD generation was not hittable after ticket-write failure");
@@ -8974,7 +9076,8 @@ int test_zero_kv_gdn_restore_and_cancel(ninfer::DeviceContext& ctx, ninfer::Page
         alloc.release();
         return fail("gdn spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("gdn match failed");
@@ -9149,7 +9252,8 @@ int test_rewrite_restore_skips_frontier_gdn(ninfer::DeviceContext& ctx, ninfer::
         alloc.release();
         return fail("skip-current spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("skip-current match failed");
@@ -9313,8 +9417,8 @@ int test_rewrite_restore_skips_frontier_gdn(ninfer::DeviceContext& ctx, ninfer::
         return fail("response-checkpoint spill failed");
     }
     const auto response_prompt = text_prompt({6, 6, 7, 7});
-    const auto response_match =
-        disk.plan_match(response_prompt, q36::detail::prefix_hash_chain(response_prompt));
+    const auto response_match  = disk.plan_match(q36::detail::prefix_query(
+        response_prompt, q36::detail::prefix_hash_chain(response_prompt)));
     if (!response_match ||
         response_match->reuse != ninfer::PrefixReusePath::RestoreResponseCheckpoint) {
         alloc.release();
@@ -9426,7 +9530,8 @@ int test_pinned_state_h2d_matches_heap(ninfer::DeviceContext& ctx, ninfer::Paged
         alloc.release();
         return fail("pin-state spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("pin-state match failed");
@@ -9560,8 +9665,8 @@ int test_c1_order_disk_b_ram_c(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
         alloc.release();
         return fail("C=1 API spill of B failed");
     }
-    const auto match_b = disk.plan_match(text_prompt({7, 7, 7, 7}),
-                                         q36::detail::prefix_hash_chain(text_prompt({7, 7, 7, 7})));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt({7, 7, 7, 7}), q36::detail::prefix_hash_chain(text_prompt({7, 7, 7, 7}))));
     if (!match_b) {
         alloc.release();
         return fail("C=1 API disk B match failed");
@@ -9677,7 +9782,8 @@ int test_recapture_keeps_ladders(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
         alloc.release();
         return fail("recapture-ladder spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("recapture-ladder match failed");
@@ -9803,8 +9909,10 @@ int test_mixed_zstd_and_raw_hidden(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         alloc.release();
         return fail("mixed-codec B raw spill failed");
     }
-    const auto match_a = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b) {
         alloc.release();
         return fail("mixed-codec match failed");
@@ -9900,7 +10008,8 @@ int test_dflash_open_skips_missing_cyclic(ninfer::DeviceContext& ctx, ninfer::Pa
             alloc.release();
             return fail("dflash-skip spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("dflash-skip match failed");
@@ -9943,7 +10052,8 @@ int test_dflash_open_skips_missing_cyclic(ninfer::DeviceContext& ctx, ninfer::Pa
                   static_cast<std::streamsize>(bytes.size()));
     }
     q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         alloc.release();
         return fail("missing cyclic_id remained hittable");
     }
@@ -10032,7 +10142,8 @@ int test_mtp_refresh_grows_valid_tail(ninfer::DeviceContext& ctx) {
                     }
                 }
                 q36::detail::KVDiskCache reopened(cfg);
-                auto match = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+                auto match = reopened.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
                 if (!match) { return fail("MTP tail Refresh disappeared after reopen"); }
                 if (!reopened.claim(match->entry_id, match->hash_f, match->execution_frontier)) {
                     return fail("MTP tail Refresh claim failed");
@@ -10114,7 +10225,8 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
         backend_alloc.release();
         return fail("MTP F=65 spill failed");
     }
-    const auto match65 = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match65 =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match65) {
         text_alloc.release();
         backend_alloc.release();
@@ -10176,8 +10288,8 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
             text_alloc2.release();
             return fail("DFlash2 create spill failed");
         }
-        const auto match = disk2.plan_match(text_prompt(aligned),
-                                            q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match = disk2.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match || !disk2.test_backend_page_ids(match->entry_id).empty()) {
             text_alloc2.release();
             return fail("DFlash2 stored backend pages");
@@ -10195,8 +10307,8 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
             text_alloc2.release();
             return fail("DFlash2 extend grew a backend pool");
         }
-        const auto live_match =
-            disk2.plan_match(text_prompt(ext), q36::detail::prefix_hash_chain(text_prompt(ext)));
+        const auto live_match = disk2.plan_match(q36::detail::prefix_query(
+            text_prompt(ext), q36::detail::prefix_hash_chain(text_prompt(ext))));
         if (!live_match) {
             text_alloc2.release();
             return fail("DFlash2 extend did not stay hittable");
@@ -10236,8 +10348,8 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
         q36::detail::KVDiskCache reopened(cfg2);
         std::vector<ninfer::TokenId> ext(64, 3);
         ext.resize(128, 4);
-        const auto hit =
-            reopened.plan_match(text_prompt(ext), q36::detail::prefix_hash_chain(text_prompt(ext)));
+        const auto hit = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(ext), q36::detail::prefix_hash_chain(text_prompt(ext))));
         if (!hit) {
             text_alloc2.release();
             return fail("DFlash2 reopen dropped the entry");
@@ -10266,8 +10378,8 @@ int test_branch_share_point_l(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
         alloc.release();
         return fail("branch-L parent spill failed");
     }
-    const auto match_p =
-        disk.plan_match(text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent)));
+    const auto match_p = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent))));
     if (!match_p) {
         alloc.release();
         return fail("branch-L parent match failed");
@@ -10283,8 +10395,8 @@ int test_branch_share_point_l(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
         alloc.release();
         return fail("branch-L child spill failed");
     }
-    const auto match_c =
-        disk.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+    const auto match_c = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
     if (!match_c || match_c->entry_id == match_p->entry_id) {
         alloc.release();
         return fail("branch-L did not create a child");
@@ -10369,10 +10481,10 @@ int test_restore_second_entry_without_cancel(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("B2 spill of D failed");
     }
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
-    const auto match_d = disk.plan_match(text_prompt(tokens_d),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_d)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
+    const auto match_d = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_d), q36::detail::prefix_hash_chain(text_prompt(tokens_d))));
     if (!match_b || !match_d || match_b->entry_id == match_d->entry_id) {
         alloc.release();
         return fail("B2 did not produce two disk entries");
@@ -10472,10 +10584,10 @@ int test_cancel_restore_then_restore_other(ninfer::DeviceContext& ctx, ninfer::P
         alloc.release();
         return fail("cancel-h2d spill of D failed");
     }
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
-    const auto match_d = disk.plan_match(text_prompt(tokens_d),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_d)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
+    const auto match_d = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_d), q36::detail::prefix_hash_chain(text_prompt(tokens_d))));
     if (!match_b || !match_d || match_b->entry_id == match_d->entry_id) {
         alloc.release();
         return fail("cancel-h2d did not produce two disk entries");
@@ -10586,7 +10698,8 @@ int test_impossible_spill_preserves_residents(ninfer::DeviceContext& ctx,
         q36::detail::KVDiskCache reopened(cfg);
         for (const auto& tokens : {a, b}) {
             const auto prompt = text_prompt(tokens);
-            const auto match  = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !reopened.claim(match->entry_id)) {
                 return fail("rejected disk spill lost a durable resident on reopen");
             }
@@ -10647,7 +10760,8 @@ int test_refresh_does_not_exceed_capacity(ninfer::DeviceContext& ctx, ninfer::Pa
             alloc.release();
             return fail("refresh-cap first spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("refresh-cap first match failed");
@@ -10739,7 +10853,8 @@ int test_claim_rejects_checkpoint_only_refresh(ninfer::DeviceContext& ctx,
         return fail("claim-ckpt first spill failed");
     }
     auto prompt3       = text_prompt({3, 3, 3});
-    const auto planned = disk.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+    const auto planned = disk.plan_match(
+        q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
     if (!planned || planned->reuse_base != 3) {
         alloc.release();
         return fail("claim-ckpt did not plan the rollback head");
@@ -10815,7 +10930,8 @@ int test_claim_rejects_replaced_head_at_same_frontier(ninfer::DeviceContext& ctx
         return fail("claim-kind first spill failed");
     }
     auto prompt4       = text_prompt({3, 3, 3, 3});
-    const auto planned = disk.plan_match(prompt4, q36::detail::prefix_hash_chain(prompt4));
+    const auto planned = disk.plan_match(
+        q36::detail::prefix_query(prompt4, q36::detail::prefix_hash_chain(prompt4)));
     if (!planned || planned->reuse_base != 4 ||
         planned->reuse != ninfer::PrefixReusePath::RestoreContextCheckpoint) {
         alloc.release();
@@ -10900,7 +11016,8 @@ int test_invalid_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx, ninfer::
             alloc.release();
             return fail("bad-kind spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("bad-kind match failed");
@@ -10938,7 +11055,8 @@ int test_invalid_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx, ninfer::
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("invalid checkpoint kind remained hittable");
         }
@@ -10975,8 +11093,8 @@ int test_refresh_shares_pages_with_replacement_headroom(ninfer::DeviceContext& c
             alloc.release();
             return fail("refresh-sib spill of A failed");
         }
-        const auto match_a = disk.plan_match(text_prompt(tokens_a),
-                                             q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
+        const auto match_a = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
         if (!match_a) {
             alloc.release();
             return fail("refresh-sib match of A failed");
@@ -11001,8 +11119,8 @@ int test_refresh_shares_pages_with_replacement_headroom(ninfer::DeviceContext& c
         alloc.release();
         return fail("refresh-sib refresh of A failed");
     }
-    const auto hit_b = disk.plan_match(text_prompt(tokens_b),
-                                       q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+    const auto hit_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
     if (!hit_b) {
         alloc.release();
         return fail("refresh with replacement headroom evicted sibling B");
@@ -11048,7 +11166,8 @@ int test_raw_state_unequal_codec_bytes_is_skipped(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("raw-uneq spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("raw-uneq match failed");
@@ -11078,7 +11197,8 @@ int test_raw_state_unequal_codec_bytes_is_skipped(ninfer::DeviceContext& ctx,
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("raw unequal codec state remained hittable");
         }
@@ -11153,7 +11273,8 @@ int test_gdn_checkpoint_without_hidden_is_not_selected(ninfer::DeviceContext& ct
         alloc.release();
         return fail("gdn-nohid spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("gdn-nohid frontier match failed");
@@ -11164,7 +11285,8 @@ int test_gdn_checkpoint_without_hidden_is_not_selected(ninfer::DeviceContext& ct
         return fail("gdn-nohid did not persist GDN-only rollback");
     }
     auto prompt3    = text_prompt({3, 3, 3});
-    const auto ckpt = disk.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+    const auto ckpt = disk.plan_match(
+        q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
     if (ckpt && ckpt->reuse_base == 3) {
         alloc.release();
         return fail("gdn-nohid advertised a hidden-less rollback head");
@@ -11210,7 +11332,8 @@ int test_load_host_misses_evicted_entry(ninfer::DeviceContext& ctx, ninfer::Page
         return fail("load-evict spill of B failed");
     }
     const auto prompt_a = text_prompt({1, 1, 1, 1});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
     if (!match_a) {
         alloc.release();
         return fail("load-evict match of A failed");
@@ -11279,7 +11402,8 @@ int test_wrong_gdn_decoded_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
             alloc.release();
             return fail("gdn-size spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("gdn-size match failed");
@@ -11306,7 +11430,8 @@ int test_wrong_gdn_decoded_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("wrong GDN decoded size remained hittable");
         }
@@ -11359,7 +11484,8 @@ int test_plan_match_does_not_wait_on_manifest(ninfer::DeviceContext& ctx,
         }
     });
     const auto unrelated = text_prompt({1, 2, 3, 4});
-    (void)disk.plan_match(unrelated, q36::detail::prefix_hash_chain(unrelated));
+    (void)disk.plan_match(
+        q36::detail::prefix_query(unrelated, q36::detail::prefix_hash_chain(unrelated)));
     planned.store(true);
     watchdog.join();
     disk.test_hold_manifest_io(false);
@@ -11568,7 +11694,8 @@ int test_ram_reclaim_never_blocks_on_disk(ninfer::DeviceContext& ctx, ninfer::Pa
         failures += fail("non-blocking reclaim dropped an unsaved RAM entry");
     }
     const auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 27));
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         failures += fail("reclaimed RAM entry is not on disk");
     }
     alloc.release();
@@ -11758,8 +11885,10 @@ int test_restore_setup_ready_tracks_window_reads(ninfer::DeviceContext& ctx,
     }
     const auto prompt_a = text_prompt({12, 13, 14, 15});
     const auto prompt_b = text_prompt({16, 17, 18, 19});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || !disk.claim(match_b->entry_id)) {
         alloc.release();
         return fail("restore-ready fixture could not claim the prefetched entry");
@@ -11809,7 +11938,8 @@ int test_disk_fifo_evict_clears_ram_durable(ninfer::DeviceContext& ctx, ninfer::
         return fail("spill did not mark RAM durable");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("durable-clear match failed");
@@ -11834,7 +11964,8 @@ int test_disk_fifo_evict_clears_ram_durable(ninfer::DeviceContext& ctx, ninfer::
         alloc.release();
         return fail("emergency spill after disk FIFO-evict failed");
     }
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         alloc.release();
         return fail("re-spill after disk FIFO-evict was not hittable");
     }
@@ -11908,8 +12039,8 @@ int test_claim_does_not_hang_when_idle_spill_has_no_inflight(ninfer::DeviceConte
         alloc.release();
         return fail("claim-idle-0 spill of B failed");
     }
-    const auto match_b =
-        disk.plan_match(text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!match_b) {
         alloc.release();
         return fail("claim-idle-0 match of B failed");
@@ -11985,8 +12116,8 @@ int test_fifo_evict_rewrites_manifest(ninfer::DeviceContext& ctx, ninfer::PagedK
         alloc.release();
         return fail("evict-man spill B failed");
     }
-    const auto match_a = disk.plan_match(text_prompt(tokens_a),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
+    const auto match_a = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
     if (!match_a) {
         alloc.release();
         return fail("evict-man match A failed");
@@ -12036,10 +12167,10 @@ int test_smaller_capacity_open_persists_eviction(ninfer::DeviceContext& ctx,
                 alloc.release();
                 return fail("small-cap spill B failed");
             }
-            const auto match_a = disk.plan_match(
-                text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
-            const auto match_b = disk.plan_match(
-                text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+            const auto match_a = disk.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
+            const auto match_b = disk.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
             if (!match_a || !match_b) {
                 alloc.release();
                 return fail("small-cap match failed");
@@ -12077,11 +12208,11 @@ int test_smaller_capacity_open_persists_eviction(ninfer::DeviceContext& ctx,
         cfg.capacity_bytes = 64ULL << 20;
         cfg.max_context    = 4096;
         q36::detail::KVDiskCache reopened(cfg);
-        const auto hit_a = reopened.plan_match(
-            text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
-        const auto hit_b = reopened.plan_match(
-            text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
-        const int hits = (hit_a ? 1 : 0) + (hit_b ? 1 : 0);
+        const auto hit_a = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
+        const auto hit_b = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
+        const int hits   = (hit_a ? 1 : 0) + (hit_b ? 1 : 0);
         if (hits > 1) {
             alloc.release();
             return fail("smaller-capacity eviction did not remain after reopen at full capacity");
@@ -12132,7 +12263,8 @@ int test_misplaced_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("slot-kind spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("slot-kind match failed");
@@ -12170,7 +12302,8 @@ int test_misplaced_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx,
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("misplaced Ladder-in-rollback slot remained hittable");
         }
@@ -12204,7 +12337,8 @@ int test_missing_current_hidden_is_not_advertised(ninfer::DeviceContext& ctx,
         return fail("hidden-advert spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("hidden-advert match failed");
@@ -12294,8 +12428,8 @@ int test_cancel_create_after_rename_does_not_leak(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("cancelled Create left billed unique bytes");
         }
-        if (disk.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        if (disk.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("cancelled Create remained hittable");
         }
@@ -12309,8 +12443,8 @@ int test_cancel_create_after_rename_does_not_leak(ninfer::DeviceContext& ctx,
         }
     }
     q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("reopen resurrected a cancelled Create generation");
     }
@@ -12346,8 +12480,8 @@ int test_cancel_branch_after_rename_drops_shared_refs(ninfer::DeviceContext& ctx
             alloc.release();
             return fail("branch-cancel parent spill failed");
         }
-        const auto match_p = disk.plan_match(text_prompt(parent),
-                                             q36::detail::prefix_hash_chain(text_prompt(parent)));
+        const auto match_p = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent))));
         if (!match_p) {
             alloc.release();
             return fail("branch-cancel parent match failed");
@@ -12389,9 +12523,11 @@ int test_cancel_branch_after_rename_drops_shared_refs(ninfer::DeviceContext& ctx
             alloc.release();
             return fail("cancelled Branch changed unique-byte billing");
         }
-        if (disk.plan_match(text_prompt(child),
-                            q36::detail::prefix_hash_chain(text_prompt(child))) &&
-            disk.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)))
+        if (disk.plan_match(q36::detail::prefix_query(
+                text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)))) &&
+            disk
+                    .plan_match(q36::detail::prefix_query(
+                        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))))
                     .value()
                     .reuse_base >= 70) {
             alloc.release();
@@ -12399,14 +12535,14 @@ int test_cancel_branch_after_rename_drops_shared_refs(ninfer::DeviceContext& ctx
         }
     }
     q36::detail::KVDiskCache reopened(cfg);
-    const auto hit_p = reopened.plan_match(text_prompt(parent),
-                                           q36::detail::prefix_hash_chain(text_prompt(parent)));
+    const auto hit_p = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent))));
     if (!hit_p || hit_p->entry_id != parent_id) {
         alloc.release();
         return fail("reopen lost the parent after cancelled Branch");
     }
-    const auto hit_c =
-        reopened.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+    const auto hit_c = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
     if (hit_c && hit_c->entry_id != parent_id && hit_c->reuse_base >= 70) {
         alloc.release();
         return fail("reopen resurrected a cancelled Branch generation");
@@ -12479,7 +12615,8 @@ int test_incomplete_rollback_does_not_poison_ladder_restore(ninfer::DeviceContex
         return fail("poison-rb spill failed");
     }
     auto prompt3     = text_prompt({3, 3, 3});
-    const auto match = disk.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+    const auto match = disk.plan_match(
+        q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
     if (!match || match->reuse_base != 3 ||
         match->reuse != ninfer::PrefixReusePath::RestoreContextCheckpoint) {
         alloc.release();
@@ -12551,7 +12688,8 @@ int test_shutdown_retries_failed_ram_spill(ninfer::DeviceContext& ctx, ninfer::P
         return fail("shutdown flush skipped a RAM generation whose prior spill failed");
     }
     const auto prompt = text_prompt({4, 5, 6, 7});
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         alloc.release();
         return fail("shutdown retry did not publish the recovered generation");
     }
@@ -12581,8 +12719,8 @@ int test_failed_entry_unlink_does_not_resurrect(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("unlink-res parent spill failed");
         }
-        const auto parent_match = disk.plan_match(
-            text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent)));
+        const auto parent_match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent))));
         if (!parent_match) {
             alloc.release();
             return fail("unlink-res parent match failed");
@@ -12595,8 +12733,8 @@ int test_failed_entry_unlink_does_not_resurrect(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("unlink-res child spill failed");
         }
-        const auto child_match =
-            disk.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+        const auto child_match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
         if (!child_match || child_match->entry_id == parent_id) {
             alloc.release();
             return fail("unlink-res child match failed");
@@ -12616,14 +12754,14 @@ int test_failed_entry_unlink_does_not_resurrect(ninfer::DeviceContext& ctx,
         disk.wait_idle_and_fsync();
     }
     q36::detail::KVDiskCache reopened(cfg);
-    const auto parent_hit = reopened.plan_match(
-        text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent)));
+    const auto parent_hit = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent))));
     if (!parent_hit || parent_hit->entry_id != parent_id) {
         alloc.release();
         return fail("unlink-res lost the parent generation");
     }
-    const auto child_hit =
-        reopened.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+    const auto child_hit = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
     if (child_hit && child_hit->entry_id == child_id && child_hit->reuse_base >= 70) {
         alloc.release();
         return fail("failed entry-dir unlink resurrected the evicted child");
@@ -12676,7 +12814,8 @@ int test_oversized_state_object_does_not_abort_restore(ninfer::DeviceContext& ct
         alloc.release();
         return fail("huge-state spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("huge-state match failed");
@@ -12762,7 +12901,8 @@ int test_cancel_create_fsync_does_not_hold_mutex(ninfer::DeviceContext& ctx,
         if (entered) {
             fsync.arm();
             const auto unrelated = text_prompt({1, 2, 3, 4});
-            (void)disk.plan_match(unrelated, q36::detail::prefix_hash_chain(unrelated));
+            (void)disk.plan_match(
+                q36::detail::prefix_query(unrelated, q36::detail::prefix_hash_chain(unrelated)));
             prompt = fsync.disarm();
         }
         fsync.release();
@@ -12799,8 +12939,8 @@ int test_refresh_does_not_evict_self_before_commit(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("refresh-self first spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("refresh-self first match failed");
@@ -12835,8 +12975,8 @@ int test_refresh_does_not_evict_self_before_commit(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("refresh FIFO-evicted its own committed generation");
     }
-    const auto hit =
-        disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+    const auto hit = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
     if (!hit || hit->entry_id != entry_id) {
         alloc.release();
         return fail("refresh evicted its committed generation before the replacement was durable");
@@ -12863,8 +13003,8 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
                 alloc.release();
                 return fail("huge-host spill failed");
             }
-            const auto match = disk.plan_match(text_prompt(tokens),
-                                               q36::detail::prefix_hash_chain(text_prompt(tokens)));
+            const auto match = disk.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
             if (!match) {
                 alloc.release();
                 return fail("huge-host match failed");
@@ -12896,8 +13036,9 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
                                32ULL << 20, 4096);
         try {
             q36::detail::KVDiskCache reopened(cfg);
-            if (!reopened.plan_match(text_prompt({2, 3, 4, 5}),
-                                     q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5})))) {
+            if (!reopened.plan_match(q36::detail::prefix_query(
+                    text_prompt({2, 3, 4, 5}),
+                    q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5}))))) {
                 return fail("oversized pack tail invalidated its bounded ledger extent");
             }
         } catch (const std::exception& e) {
@@ -12924,8 +13065,9 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
                                32ULL << 20, 4096);
         try {
             q36::detail::KVDiskCache reopened(cfg);
-            if (!reopened.plan_match(text_prompt({2, 3, 4, 5}),
-                                     q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5})))) {
+            if (!reopened.plan_match(q36::detail::prefix_query(
+                    text_prompt({2, 3, 4, 5}),
+                    q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5}))))) {
                 return fail("oversized pack tail invalidated its bounded identity extent");
             }
         } catch (const std::exception& e) {
@@ -12955,8 +13097,9 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
                                32ULL << 20, 4096);
         try {
             q36::detail::KVDiskCache reopened(cfg);
-            if (!reopened.plan_match(text_prompt({2, 3, 4, 5}),
-                                     q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5})))) {
+            if (!reopened.plan_match(q36::detail::prefix_query(
+                    text_prompt({2, 3, 4, 5}),
+                    q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5}))))) {
                 return fail("torn MANIFEST count did not rebuild from entries/");
             }
         } catch (const std::exception& e) {
@@ -12988,8 +13131,9 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
                                32ULL << 20, 4096);
         try {
             q36::detail::KVDiskCache reopened(cfg);
-            if (reopened.plan_match(text_prompt({2, 3, 4, 5}),
-                                    q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5})))) {
+            if (reopened.plan_match(q36::detail::prefix_query(
+                    text_prompt({2, 3, 4, 5}),
+                    q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5}))))) {
                 return fail("huge meta page-vector count remained hittable");
             }
         } catch (const std::exception& e) {
@@ -13018,8 +13162,8 @@ int test_tombstone_survives_failed_entries_unlink(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("tombstone spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("tombstone match failed");
@@ -13037,8 +13181,8 @@ int test_tombstone_survives_failed_entries_unlink(ninfer::DeviceContext& ctx,
         disk.wait_idle_and_fsync();
     }
     q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("failed entries/ unlink resurrected a tombstoned generation");
     }
@@ -13065,8 +13209,8 @@ int test_text_kv_valid_cannot_hide_short_pages(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("kv-valid spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match || match->reuse_base != 128) {
             alloc.release();
             return fail("kv-valid match failed");
@@ -13100,8 +13244,8 @@ int test_text_kv_valid_cannot_hide_short_pages(ninfer::DeviceContext& ctx,
                   static_cast<std::streamsize>(bytes.size()));
     }
     q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("short page vector hidden by text_kv_valid remained hittable");
     }
@@ -13128,8 +13272,8 @@ int test_tombstone_does_not_poison_reused_ids(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("tomb-reuse first spill failed");
         }
-        const auto match =
-            disk.plan_match(text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))));
         if (!match) {
             alloc.release();
             return fail("tomb-reuse first match failed");
@@ -13150,8 +13294,8 @@ int test_tombstone_does_not_poison_reused_ids(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("tomb-reuse second spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(second),
-                                           q36::detail::prefix_hash_chain(text_prompt(second)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second))));
         if (!match) {
             alloc.release();
             return fail("tomb-reuse second match failed");
@@ -13163,13 +13307,13 @@ int test_tombstone_does_not_poison_reused_ids(ninfer::DeviceContext& ctx,
         }
     }
     q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(first),
-                            q36::detail::prefix_hash_chain(text_prompt(first)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))))) {
         alloc.release();
         return fail("tombstoned first generation was resurrected");
     }
-    if (!reopened.plan_match(text_prompt(second),
-                             q36::detail::prefix_hash_chain(text_prompt(second)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second))))) {
         alloc.release();
         return fail("new generation after a leftover tombstone was not hittable");
     }
@@ -13205,8 +13349,8 @@ int test_listed_tombstone_is_not_loaded(ninfer::DeviceContext& ctx, ninfer::Page
     }
     fs::copy_file(bak, man, fs::copy_options::overwrite_existing);
     q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("stale MANIFEST resurrected a tombstoned generation");
     }
@@ -13232,8 +13376,8 @@ int test_tombstone_write_failure_does_not_unlink(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("tomb-fail spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("tomb-fail match failed");
@@ -13250,8 +13394,8 @@ int test_tombstone_write_failure_does_not_unlink(ninfer::DeviceContext& ctx,
         }
     }
     q36::detail::KVDiskCache reopened(cfg);
-    if (!reopened.plan_match(text_prompt(tokens),
-                             q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("generation unlinked without a durable tombstone was lost");
     }
@@ -13279,8 +13423,8 @@ int test_rollback_after_rename_keeps_previous(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("rollback-rename spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("rollback-rename match of B failed");
@@ -13302,8 +13446,8 @@ int test_rollback_after_rename_keeps_previous(ninfer::DeviceContext& ctx,
         }
         disk.cancel_idle_spill();
         disk.wait_idle_and_fsync();
-        const auto live128 = disk.plan_match(text_prompt(extended),
-                                             q36::detail::prefix_hash_chain(text_prompt(extended)));
+        const auto live128 = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
         if (live128 && live128->reuse_base == 128) {
             alloc.release();
             return fail("post-rollback-rename failure published the new generation in memory");
@@ -13323,10 +13467,10 @@ int test_rollback_after_rename_keeps_previous(ninfer::DeviceContext& ctx,
         }
     }
     q36::detail::KVDiskCache reopened(cfg);
-    const auto hit64  = reopened.plan_match(text_prompt(aligned),
-                                            q36::detail::prefix_hash_chain(text_prompt(aligned)));
-    const auto hit128 = reopened.plan_match(text_prompt(extended),
-                                            q36::detail::prefix_hash_chain(text_prompt(extended)));
+    const auto hit64  = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
+    const auto hit128 = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
     if (!hit64 || hit64->reuse_base != 64) {
         alloc.release();
         return fail("rollback after rename did not keep the previous generation");
@@ -13372,7 +13516,8 @@ int test_wrong_hidden_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedK
             alloc.release();
             return fail("hidden-sz spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("hidden-sz match failed");
@@ -13398,7 +13543,8 @@ int test_wrong_hidden_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedK
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("wrong hidden decoded size remained hittable");
         }
@@ -13429,8 +13575,8 @@ int test_huge_identity_token_count_is_skipped(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("ident-cnt spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("ident-cnt match failed");
@@ -13453,8 +13599,8 @@ int test_huge_identity_token_count_is_skipped(ninfer::DeviceContext& ctx,
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(text_prompt(tokens),
-                                q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        if (reopened.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("huge identity token count remained hittable");
         }
@@ -13512,7 +13658,8 @@ int test_huge_compressed_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
             alloc.release();
             return fail("huge-cmp spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("huge-cmp match failed");
@@ -13537,7 +13684,8 @@ int test_huge_compressed_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("huge compressed size remained hittable");
         }
@@ -13573,8 +13721,8 @@ int test_index_scan_is_capped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
     cfg.max_index_entries = 2;
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (!reopened.plan_match(text_prompt(tokens),
-                                 q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        if (!reopened.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("capped index scan dropped the committed generation");
         }
@@ -13604,8 +13752,8 @@ int test_tombstone_survives_until_manifest_persist(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("tomb-persist spill failed");
     }
-    const auto match =
-        disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+    const auto match = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
     if (!match) {
         alloc.release();
         return fail("tomb-persist match failed");
@@ -13645,8 +13793,8 @@ int test_capped_extra_object_ids_are_not_reused(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("obj-hw first spill failed");
         }
-        const auto match =
-            disk.plan_match(text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))));
         if (!match) {
             alloc.release();
             return fail("obj-hw first match failed");
@@ -13674,8 +13822,8 @@ int test_capped_extra_object_ids_are_not_reused(ninfer::DeviceContext& ctx,
     cfg.max_index_entries = 4096;
     {
         q36::detail::KVDiskCache disk(cfg);
-        const auto match = disk.plan_match(
-            text_prompt({9, 8, 7, 6}), q36::detail::prefix_hash_chain(text_prompt({9, 8, 7, 6})));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt({9, 8, 7, 6}), q36::detail::prefix_hash_chain(text_prompt({9, 8, 7, 6}))));
         if (!match) {
             alloc.release();
             return fail("capped high-water spill did not reopen");
@@ -13745,8 +13893,8 @@ int test_kind_conflict_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
             alloc.release();
             return fail("kind-col spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("kind-col match failed");
@@ -13791,8 +13939,8 @@ int test_kind_conflict_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
     }
     try {
         q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(text_prompt(tokens),
-                                q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        if (reopened.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("conflicting object-kind namespaces remained hittable");
         }
@@ -13822,8 +13970,8 @@ int test_short_text_kv_valid_is_skipped(ninfer::DeviceContext& ctx, ninfer::Page
             alloc.release();
             return fail("kv-short spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match || match->reuse_base != 128) {
             alloc.release();
             return fail("kv-short match failed");
@@ -13847,8 +13995,8 @@ int test_short_text_kv_valid_is_skipped(ninfer::DeviceContext& ctx, ninfer::Page
                   static_cast<std::streamsize>(bytes.size()));
     }
     q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("text_kv_valid shorter than execution_frontier remained hittable");
     }
@@ -13876,8 +14024,8 @@ int test_skipped_corrupt_ids_do_not_poison_valid_entry(ninfer::DeviceContext& ct
             alloc.release();
             return fail("skip-poison long spill failed");
         }
-        const auto long_match = disk.plan_match(
-            text_prompt(long_chat), q36::detail::prefix_hash_chain(text_prompt(long_chat)));
+        const auto long_match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(long_chat), q36::detail::prefix_hash_chain(text_prompt(long_chat))));
         if (!long_match) {
             alloc.release();
             return fail("skip-poison long match failed");
@@ -13889,8 +14037,8 @@ int test_skipped_corrupt_ids_do_not_poison_valid_entry(ninfer::DeviceContext& ct
             alloc.release();
             return fail("skip-poison short spill failed");
         }
-        const auto short_match = disk.plan_match(
-            text_prompt(short_chat), q36::detail::prefix_hash_chain(text_prompt(short_chat)));
+        const auto short_match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(short_chat), q36::detail::prefix_hash_chain(text_prompt(short_chat))));
         if (!short_match) {
             alloc.release();
             return fail("skip-poison short match failed");
@@ -13920,8 +14068,8 @@ int test_skipped_corrupt_ids_do_not_poison_valid_entry(ninfer::DeviceContext& ct
     }
     cfg.max_context = 16;
     q36::detail::KVDiskCache reopened(cfg);
-    if (!reopened.plan_match(text_prompt(short_chat),
-                             q36::detail::prefix_hash_chain(text_prompt(short_chat)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(short_chat), q36::detail::prefix_hash_chain(text_prompt(short_chat))))) {
         alloc.release();
         return fail("valid entry was poisoned by a skipped too-long tree");
     }
@@ -13947,8 +14095,8 @@ int test_eviction_reclaims_pack_extent(ninfer::DeviceContext& ctx, ninfer::Paged
             alloc.release();
             return fail("unlink-obj spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("unlink-obj match failed");
@@ -14003,8 +14151,8 @@ int test_ledger_frontier_must_be_execution_plus_one(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("ledger-f spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("ledger-f match failed");
@@ -14032,8 +14180,8 @@ int test_ledger_frontier_must_be_execution_plus_one(ninfer::DeviceContext& ctx,
                   static_cast<std::streamsize>(bytes.size()));
     }
     q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("ledger_frontier == execution_frontier remained hittable");
     }
@@ -14085,7 +14233,8 @@ int test_mtp_frontier_beyond_valid_backend_is_not_reused(ninfer::DeviceContext& 
             backend_alloc.release();
             return fail("mtp-short spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt), policy);
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt), policy));
         if (match) {
             text_alloc.release();
             backend_alloc.release();
@@ -14100,7 +14249,8 @@ int test_mtp_frontier_beyond_valid_backend_is_not_reused(ninfer::DeviceContext& 
     auto cfg2 = disk_config(dir.path, ram, text, &backend, ninfer::SpeculativeBackend::Mtp,
                             64ULL << 20, 4096);
     q36::detail::KVDiskCache reopened(cfg2);
-    if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt), policy)) {
+    if (reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt), policy))) {
         text_alloc.release();
         backend_alloc.release();
         return fail("MTP frontier beyond valid backend was reusable after reopen");
@@ -14142,8 +14292,8 @@ int test_fingerprint_state_over_64mib_is_accepted(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("big-state spill B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                             q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
         if (!match_b) {
             alloc.release();
             return fail("big-state match B failed");
@@ -14156,7 +14306,8 @@ int test_fingerprint_state_over_64mib_is_accepted(ninfer::DeviceContext& ctx,
     }
     q36::detail::KVDiskCache reopened(cfg);
     const auto prompt_b = text_prompt(tokens_b);
-    const auto match_b  = reopened.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_b  = reopened.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_b || match_b->entry_id != entry_b) {
         alloc.release();
         return fail("big-state reopen lost B");
@@ -14228,8 +14379,8 @@ int test_torn_tombstone_does_not_drop_entry(ninfer::DeviceContext& ctx, ninfer::
             alloc.release();
             return fail("torn-tomb spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("torn-tomb match failed");
@@ -14243,8 +14394,8 @@ int test_torn_tombstone_does_not_drop_entry(ninfer::DeviceContext& ctx, ninfer::
         out.write("xx", 2);
     }
     q36::detail::KVDiskCache reopened(cfg);
-    if (!reopened.plan_match(text_prompt(tokens),
-                             q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("torn tombstone discarded a committed generation");
     }
@@ -14272,8 +14423,8 @@ int test_too_long_corrupt_identity_is_not_skipped(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("skip-ident long spill failed");
         }
-        const auto long_match = disk.plan_match(
-            text_prompt(long_chat), q36::detail::prefix_hash_chain(text_prompt(long_chat)));
+        const auto long_match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(long_chat), q36::detail::prefix_hash_chain(text_prompt(long_chat))));
         if (!long_match) {
             alloc.release();
             return fail("skip-ident long match failed");
@@ -14299,8 +14450,8 @@ int test_too_long_corrupt_identity_is_not_skipped(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("corrupt too-long identity was installed as a skipped tree");
     }
-    if (!reopened.plan_match(text_prompt(short_chat),
-                             q36::detail::prefix_hash_chain(text_prompt(short_chat)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(short_chat), q36::detail::prefix_hash_chain(text_prompt(short_chat))))) {
         alloc.release();
         return fail("valid sibling was lost after a corrupt too-long identity");
     }
@@ -14347,13 +14498,13 @@ int test_stale_manifest_extras_keep_entry_id_order(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("extra-fifo evict failed");
     }
-    if (reopened.plan_match(text_prompt(first),
-                            q36::detail::prefix_hash_chain(text_prompt(first)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))))) {
         alloc.release();
         return fail("stale-MANIFEST extras evicted the newer extra first");
     }
-    if (!reopened.plan_match(text_prompt(second),
-                             q36::detail::prefix_hash_chain(text_prompt(second)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second))))) {
         alloc.release();
         return fail("stale-MANIFEST extras did not keep the newer extra");
     }
@@ -14458,7 +14609,8 @@ int test_startup_allocation_preserves_ownership(ninfer::DeviceContext& ctx,
                 return fail("failed startup publication leaked or duplicated ownership");
             }
             const auto healthy = text_prompt(second);
-            if (!disk.plan_match(healthy, q36::detail::prefix_hash_chain(healthy))) {
+            if (!disk.plan_match(
+                    q36::detail::prefix_query(healthy, q36::detail::prefix_hash_chain(healthy)))) {
                 return fail("startup allocation failure lost the healthy sibling");
             }
             const unsigned expected_evictions = indexed_first ? 2U : 1U;
@@ -14482,7 +14634,8 @@ int test_startup_allocation_preserves_ownership(ninfer::DeviceContext& ctx,
             cfg.max_context = 4096;
             q36::detail::KVDiskCache retry(cfg);
             const auto prompt = text_prompt(first);
-            if (!retry.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+            if (!retry.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
                 return fail("startup allocation failure destroyed the durable image");
             }
         }
@@ -14512,8 +14665,8 @@ int test_prepare_spill_exception_releases_pins(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("prep-throw spill of B failed");
     }
-    const auto match_b =
-        disk.plan_match(text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!match_b) {
         alloc.release();
         return fail("prep-throw match of B failed");
@@ -14534,8 +14687,8 @@ int test_prepare_spill_exception_releases_pins(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("prepare_spill exception leaked a RAM I/O pin");
     }
-    if (!disk.plan_match(text_prompt(aligned),
-                         q36::detail::prefix_hash_chain(text_prompt(aligned)))) {
+    if (!disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))))) {
         alloc.release();
         return fail("prepare_spill exception dropped the committed parent");
     }
@@ -14654,7 +14807,8 @@ int test_branch_ref_allocation_preserves_parent(ninfer::DeviceContext& ctx,
             return fail("failed branch retained an untracked shared-object reference");
         }
         const auto parent_prompt = text_prompt(parent_tokens);
-        if (!disk.plan_match(parent_prompt, q36::detail::prefix_hash_chain(parent_prompt))) {
+        if (!disk.plan_match(q36::detail::prefix_query(
+                parent_prompt, q36::detail::prefix_hash_chain(parent_prompt)))) {
             return fail("failed branch lost parent reuse");
         }
         if (!disk.emergency_spill_ram(child_ram) ||
@@ -14688,7 +14842,8 @@ int test_failed_spill_jobs_do_not_commit_retry(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("stale-job first spill succeeded after injected page write failure");
     }
-    if (disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("stale leftover commit published an incomplete generation");
     }
@@ -14696,8 +14851,8 @@ int test_failed_spill_jobs_do_not_commit_retry(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("retry after purged spill jobs failed");
     }
-    const auto match =
-        disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+    const auto match = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
     if (!match || match->reuse_base != 128) {
         alloc.release();
         return fail("retry after purged spill jobs was not hittable");
@@ -14732,8 +14887,8 @@ int test_uncertainty_holds_reclaim_on_evict_and_reopen(ninfer::DeviceContext& ct
             alloc.release();
             return fail("hold-reclaim spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("hold-reclaim match of B failed");
@@ -14785,8 +14940,8 @@ int test_uncertainty_holds_reclaim_on_evict_and_reopen(ninfer::DeviceContext& ct
             alloc.release();
             return fail("hold-reopen spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("hold-reopen match of B failed");
@@ -14810,13 +14965,13 @@ int test_uncertainty_holds_reclaim_on_evict_and_reopen(ninfer::DeviceContext& ct
         disk.wait_idle_and_fsync();
     }
     q36::detail::KVDiskCache reopened(cfg2);
-    if (!reopened.plan_match(text_prompt(aligned),
-                             q36::detail::prefix_hash_chain(text_prompt(aligned)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))))) {
         alloc.release();
         return fail("reopen after uncertain rollback lost the previous generation");
     }
-    const auto hit128 = reopened.plan_match(text_prompt(extended),
-                                            q36::detail::prefix_hash_chain(text_prompt(extended)));
+    const auto hit128 = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
     if (hit128 && hit128->reuse_base == 128) {
         alloc.release();
         return fail("reopen after uncertain rollback kept the unpublished new generation");
@@ -14841,8 +14996,8 @@ int test_emergency_promote_survives_restore(ninfer::DeviceContext& ctx, ninfer::
         alloc.release();
         return fail("em-promote spill of A failed");
     }
-    const auto match_a = disk.plan_match(text_prompt(tokens_a),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
+    const auto match_a = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
     if (!match_a) {
         alloc.release();
         return fail("em-promote match of A failed");
@@ -14933,8 +15088,8 @@ int test_emergency_promote_survives_restore(ninfer::DeviceContext& ctx, ninfer::
         alloc.release();
         return fail("promoted emergency spill left RAM pinned");
     }
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
     if (!match_b || match_b->reuse_base != 128) {
         alloc.release();
         return fail("promoted emergency spill was not hittable");
@@ -14963,8 +15118,8 @@ int test_corrupt_meta_does_not_delete_objects(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("corrupt-meta spill of A failed");
         }
-        const auto match_a =
-            disk.plan_match(text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first)));
+        const auto match_a = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))));
         if (!match_a) {
             alloc.release();
             return fail("corrupt-meta match of A failed");
@@ -14995,13 +15150,13 @@ int test_corrupt_meta_does_not_delete_objects(ninfer::DeviceContext& ctx,
         page_sizes.push_back(location->extent);
     }
     q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(first),
-                            q36::detail::prefix_hash_chain(text_prompt(first)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))))) {
         alloc.release();
         return fail("corrupt meta remained hittable");
     }
-    if (!reopened.plan_match(text_prompt(second),
-                             q36::detail::prefix_hash_chain(text_prompt(second)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second))))) {
         alloc.release();
         return fail("sibling was lost after a corrupt neighbor meta");
     }
@@ -15040,8 +15195,8 @@ int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("cap-extra spill of A failed");
         }
-        const auto match_a =
-            disk.plan_match(text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first)));
+        const auto match_a = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))));
         if (!match_a) {
             alloc.release();
             return fail("cap-extra match of A failed");
@@ -15053,8 +15208,8 @@ int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("cap-extra spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(second),
-                                             q36::detail::prefix_hash_chain(text_prompt(second)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second))));
         if (!match_b) {
             alloc.release();
             return fail("cap-extra match of B failed");
@@ -15067,8 +15222,8 @@ int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("cap-extra spill of C failed");
         }
-        const auto match_c =
-            disk.plan_match(text_prompt(third), q36::detail::prefix_hash_chain(text_prompt(third)));
+        const auto match_c = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(third), q36::detail::prefix_hash_chain(text_prompt(third))));
         if (!match_c) {
             alloc.release();
             return fail("cap-extra match of C failed");
@@ -15091,15 +15246,15 @@ int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("capped extras did not keep the smallest entry id");
     }
-    if (!reopened.plan_match(text_prompt(first),
-                             q36::detail::prefix_hash_chain(text_prompt(first)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))))) {
         alloc.release();
         return fail("capped extras dropped the resident generation");
     }
-    if (reopened.plan_match(text_prompt(second),
-                            q36::detail::prefix_hash_chain(text_prompt(second))) ||
-        reopened.plan_match(text_prompt(third),
-                            q36::detail::prefix_hash_chain(text_prompt(third)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second)))) ||
+        reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(third), q36::detail::prefix_hash_chain(text_prompt(third))))) {
         alloc.release();
         return fail("capped extras billed an unindexed extra as live");
     }
@@ -15189,7 +15344,8 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
             alloc.release();
             return fail("zero-hid spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || match->reuse_base != 8) {
             alloc.release();
             return fail("zero-hid exact frontier was not selected");
@@ -15235,21 +15391,24 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
             }
         }
         auto prompt3  = text_prompt({3, 3, 3});
-        const auto rb = disk.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+        const auto rb = disk.plan_match(
+            q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
         if (!rb || rb->reuse_base != 3 ||
             rb->reuse != ninfer::PrefixReusePath::RestoreTurnRollback) {
             alloc.release();
             return fail("zero-hid did not select the GDN-only rollback head");
         }
         auto prompt4  = text_prompt({3, 3, 3, 3});
-        const auto rw = disk.plan_match(prompt4, q36::detail::prefix_hash_chain(prompt4));
+        const auto rw = disk.plan_match(
+            q36::detail::prefix_query(prompt4, q36::detail::prefix_hash_chain(prompt4)));
         if (!rw || rw->reuse_base != 4 ||
             rw->reuse != ninfer::PrefixReusePath::RestoreTurnCheckpoint) {
             alloc.release();
             return fail("zero-hid did not select the GDN-only rewrite head");
         }
         auto prompt5  = text_prompt({3, 3, 3, 3, 3});
-        const auto ld = disk.plan_match(prompt5, q36::detail::prefix_hash_chain(prompt5));
+        const auto ld = disk.plan_match(
+            q36::detail::prefix_query(prompt5, q36::detail::prefix_hash_chain(prompt5)));
         if (!ld || ld->reuse_base != 5 ||
             ld->reuse != ninfer::PrefixReusePath::RestoreContextCheckpoint) {
             alloc.release();
@@ -15332,13 +15491,15 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
         alloc.release();
         return fail("zero-hid reopen dropped the entry");
     }
-    const auto again = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto again = reopened.plan_match(
+        q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!again || again->reuse_base != 8) {
         alloc.release();
         return fail("zero-hid reopen lost exact reuse");
     }
     auto prompt3  = text_prompt({3, 3, 3});
-    const auto rb = reopened.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+    const auto rb = reopened.plan_match(
+        q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
     if (!rb || rb->reuse_base != 3) {
         alloc.release();
         return fail("zero-hid reopen lost the rollback head");
@@ -15406,7 +15567,8 @@ int test_cancel_drains_dequeued_prefetch_before_invalidation(ninfer::DeviceConte
             const auto ram_id = capture_tokens(ram, pool, source, ctx, prompt.token_ids);
             disk.note_ram_resident(ram_id, 0);
             if (!disk.emergency_spill_ram(ram_id)) { return fail("cancel dequeued fixture spill"); }
-            const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !disk.claim(match->entry_id)) {
                 return fail("cancel dequeued fixture claim");
             }
@@ -15445,7 +15607,8 @@ int test_cancel_drains_dequeued_prefetch_before_invalidation(ninfer::DeviceConte
             if (!disk.emergency_spill_ram(ram_id)) {
                 return fail("cancel dequeued worker did not recover");
             }
-            const auto retry = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto retry = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!retry || !disk.claim(retry->entry_id)) {
                 return fail("cancel dequeued retry claim");
             }
@@ -15493,7 +15656,8 @@ int test_prefetch_queue_allocation_failure(ninfer::DeviceContext& ctx) {
             if (!disk.emergency_spill_ram(ram_id)) {
                 return fail("prefetch allocation fixture spill");
             }
-            const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !disk.claim(match->entry_id)) {
                 return fail("prefetch allocation fixture claim");
             }
@@ -15586,7 +15750,8 @@ int test_failed_restore_invalidation_preserves_shared_entries(ninfer::DeviceCont
                 const auto ram_a = capture_tokens(ram, pool, source, ctx, prompt_a.token_ids);
                 disk.note_ram_resident(ram_a, 0);
                 require(disk.emergency_spill_ram(ram_a), "invalidation persist A");
-                a = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a))
+                a = disk.plan_match(q36::detail::prefix_query(
+                                        prompt_a, q36::detail::prefix_hash_chain(prompt_a)))
                         .value()
                         .entry_id;
                 const auto ram_b = capture_tokens(ram, pool, source, ctx, prompt_b.token_ids);
@@ -15620,7 +15785,8 @@ int test_failed_restore_invalidation_preserves_shared_entries(ninfer::DeviceCont
                             "idle worker failed to spill after snapshot allocation failure");
                 }
                 require(disk.emergency_spill_ram(ram_b), "invalidation persist B branch");
-                b = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b))
+                b = disk.plan_match(q36::detail::prefix_query(
+                                        prompt_b, q36::detail::prefix_hash_chain(prompt_b)))
                         .value()
                         .entry_id;
                 const auto pages_a = disk.test_main_page_ids(a);
@@ -15665,8 +15831,8 @@ int test_failed_restore_invalidation_preserves_shared_entries(ninfer::DeviceCont
                 require(wait_pred([&] { return disk.test_pending_invalidations() == 0; },
                                   std::chrono::seconds(10)),
                         "disk worker did not process the invalidation");
-                const auto replanned =
-                    disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
+                const auto replanned = disk.plan_match(
+                    q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
                 require(!replanned || replanned->entry_id != a,
                         "invalid source selected by repeated request");
                 require(!disk.ram_is_durable(ram_a), "invalid source left RAM falsely durable");
@@ -15761,8 +15927,10 @@ int test_prefetch_interleaving_matrix(ninfer::DeviceContext& ctx) {
         require(disk.emergency_spill_ram(ram_b), "matrix spill B");
         const auto prompt_a = text_prompt(tokens_a);
         const auto prompt_b = text_prompt(tokens_b);
-        const auto a        = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-        const auto b        = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+        const auto a        = disk.plan_match(
+            q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+        const auto b = disk.plan_match(
+            q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
         require(a && b && a->entry_id != b->entry_id, "matrix distinct disk entries");
         q36::detail::DiskRestoreTarget target;
         target.text           = &dest;
@@ -15964,8 +16132,10 @@ int test_disk_retirement_with_blocked_dma(ninfer::DeviceContext& ctx) {
                     return fail("DMA retirement fixture spill failed");
                 }
                 const auto prompt_a = text_prompt(tokens_a), prompt_b = text_prompt(tokens_b);
-                const auto a = disk->plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-                const auto b = disk->plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+                const auto a = disk->plan_match(
+                    q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+                const auto b = disk->plan_match(
+                    q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
                 if (!a || !b || !disk->claim(a->entry_id)) {
                     return fail("DMA retirement fixture claim failed");
                 }
@@ -16141,7 +16311,8 @@ int test_queued_prefetch_promotion_progresses_past_idle(ninfer::DeviceContext& c
             disk.note_ram_resident(ram_a, 0);
             if (!disk.emergency_spill_ram(ram_a)) { return fail("promotion fixture spill failed"); }
             const auto prompt = text_prompt(tokens);
-            const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !disk.claim(match->entry_id)) {
                 return fail("promotion fixture claim failed");
             }
@@ -16237,7 +16408,8 @@ int test_restore_io_threads_roundtrip(ninfer::DeviceContext& ctx) {
         return fail("readers-roundtrip spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || disk.test_main_page_ids(match->entry_id).size() < kPages) {
         alloc.release();
         return fail("readers-roundtrip did not store all main pages");
@@ -16320,7 +16492,8 @@ int test_restore_io_threads_roundtrip(ninfer::DeviceContext& ctx) {
         dest.release();
         return fail("readers-roundtrip writer spill after restore failed");
     }
-    if (!disk.plan_match(text_prompt(other), q36::detail::prefix_hash_chain(text_prompt(other)))) {
+    if (!disk.plan_match(q36::detail::prefix_query(
+            text_prompt(other), q36::detail::prefix_hash_chain(text_prompt(other))))) {
         alloc.release();
         dest.release();
         return fail("readers-roundtrip writer spill was not hittable");
@@ -16353,7 +16526,8 @@ int test_restore_io_threads_idle_extra_readers(ninfer::DeviceContext& ctx) {
         return fail("readers-idle spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-idle match failed");
@@ -16404,8 +16578,8 @@ int test_restore_io_threads_idle_extra_readers(ninfer::DeviceContext& ctx) {
         alloc.release();
         return fail("readers-idle spill B failed");
     }
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
     if (!match_b) {
         alloc.release();
         return fail("readers-idle match B failed");
@@ -16479,10 +16653,10 @@ int test_restore_io_threads_pread_fail(ninfer::DeviceContext& ctx) {
         alloc.release();
         return fail("readers-pread spill B failed");
     }
-    const auto match_a = disk.plan_match(text_prompt(tokens_a),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+    const auto match_a = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("readers-pread did not persist two entries");
@@ -16524,8 +16698,8 @@ int test_restore_io_threads_pread_fail(ninfer::DeviceContext& ctx) {
     }
     disk.cancel_restore();
     disk.release(match_a->entry_id);
-    if (!disk.plan_match(text_prompt(tokens_a),
-                         q36::detail::prefix_hash_chain(text_prompt(tokens_a)))) {
+    if (!disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))))) {
         dest.release();
         alloc.release();
         return fail("readers-pread consumed A after pread fail");
@@ -16601,7 +16775,8 @@ int test_restore_io_threads_cancel_does_not_poison_next(ninfer::DeviceContext& c
         return fail("readers-cancel spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-cancel match failed");
@@ -16706,7 +16881,8 @@ int test_restore_io_threads_single_state_owner(ninfer::DeviceContext& ctx) {
         return fail("readers-state-owner spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-state-owner match failed");
@@ -16818,7 +16994,8 @@ int test_restore_io_threads_idle_waits_for_restore(ninfer::DeviceContext& ctx) {
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-idle-wait match A failed");
@@ -16904,7 +17081,8 @@ int test_claim_does_not_wait_other_ram_idle(ninfer::DeviceContext& ctx) {
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("claim-duplex-idle match A failed");
@@ -17061,7 +17239,8 @@ int test_prefetch_before_retained_capture_pressure(ninfer::DeviceContext& ctx) {
                 const auto ram_b = capture_tokens(ram, pool, victim_source, ctx, tokens_b);
                 disk.note_ram_resident(ram_b, 0);
                 const auto prompt = text_prompt(tokens_a);
-                const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+                const auto match  = disk.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
                 require(match.has_value(), "pressure plan disk source");
                 const std::uint64_t entry_id = match.value().entry_id;
                 require(disk.claim(entry_id), "pressure claim disk source");
@@ -17181,7 +17360,8 @@ int test_restore_io_threads_emergency_waits_for_prefetch(ninfer::DeviceContext& 
     const auto ram_c = capture_tokens(ram, pool, alloc, ctx, tokens_c);
     disk.note_ram_resident(ram_c, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-emerg-wait match A failed");
@@ -17239,7 +17419,8 @@ int test_restore_io_threads_prefetch_at_most_two_pages(ninfer::DeviceContext& ct
         return fail("readers-prefetch-2 spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-prefetch-2 match failed");
@@ -17295,7 +17476,8 @@ int test_restore_io_threads_restore_does_not_double_fill_prefetch(ninfer::Device
         return fail("readers-no-dup spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-no-dup match failed");
@@ -17377,7 +17559,8 @@ int test_restore_io_threads_cancel_drains_state(ninfer::DeviceContext& ctx) {
         return fail("readers-cancel-state spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-cancel-state match failed");
@@ -17453,7 +17636,8 @@ int test_restore_io_threads_emergency_waits_for_in_hand_reader(ninfer::DeviceCon
     const auto ram_c = capture_tokens(ram, pool, alloc, ctx, tokens_c);
     disk.note_ram_resident(ram_c, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-emerg-claim match A failed");
@@ -17514,7 +17698,8 @@ int test_restore_io_threads_readers_sleep_while_emergency(ninfer::DeviceContext&
     const auto ram_c = capture_tokens(ram, pool, alloc, ctx, tokens_c);
     disk.note_ram_resident(ram_c, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-emerg-sleep match A failed");
@@ -17579,7 +17764,8 @@ int test_restore_io_threads_restore_waits_for_in_hand_emergency(ninfer::DeviceCo
     const auto ram_c = capture_tokens(ram, pool, alloc, ctx, tokens_c);
     disk.note_ram_resident(ram_c, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-restore-emerg match A failed");
@@ -17679,7 +17865,8 @@ int test_restore_io_threads_prefetch_waits_for_in_hand_idle(ninfer::DeviceContex
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-prefetch-idle match A failed");
@@ -17739,7 +17926,8 @@ int test_restore_io_threads_wait_idle_waits_for_in_hand_reader(ninfer::DeviceCon
         return fail("readers-wait-idle-claim spill A failed");
     }
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-wait-idle-claim match A failed");
@@ -17806,7 +17994,8 @@ int test_restore_io_threads_restore_waits_for_taken_emergency(ninfer::DeviceCont
     const auto ram_c = capture_tokens(ram, pool, alloc, ctx, tokens_c);
     disk.note_ram_resident(ram_c, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-restore-taken match A failed");
@@ -17906,7 +18095,8 @@ int test_restore_io_threads_prefetch_does_not_cancel_in_hand_idle(ninfer::Device
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-prefetch-nocancel match A failed");
@@ -17979,7 +18169,8 @@ int test_restore_io_threads_already_does_not_treat_unfilled_as_page0(ninfer::Dev
         return fail("readers-already-00 spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-already-00 match failed");
@@ -18121,7 +18312,8 @@ int test_restore_io_threads_idle_beats_queued_prefetch(ninfer::DeviceContext& ct
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-idle-gt-prefetch match A failed");
@@ -18173,8 +18365,8 @@ int test_restore_io_threads_emergency_waits_for_filled_window(ninfer::DeviceCont
         alloc.release();
         return fail("readers-filled-window parent spill failed");
     }
-    const auto match_p = disk.plan_match(
-        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens)));
+    const auto match_p = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens))));
     if (!match_p) {
         alloc.release();
         return fail("readers-filled-window parent match failed");
@@ -18238,8 +18430,8 @@ int test_restore_io_threads_destructor_joins_queued_emergency(ninfer::DeviceCont
         alloc.release();
         return fail("readers-dtor-join parent spill failed");
     }
-    const auto match_p = disk.plan_match(
-        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens)));
+    const auto match_p = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens))));
     if (!match_p) {
         alloc.release();
         return fail("readers-dtor-join parent match failed");
@@ -18370,8 +18562,8 @@ int test_publication_allocation_preserves_generation(ninfer::DeviceContext& ctx,
                     const auto seed = capture_tokens(ram, pool, source, ctx, tokens);
                     disk.note_ram_resident(seed, 0);
                     if (!disk.emergency_spill_ram(seed)) { return fail("publication seed failed"); }
-                    const auto match = disk.plan_match(
-                        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+                    const auto match = disk.plan_match(q36::detail::prefix_query(
+                        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
                     if (!match) { return fail("publication seed missing"); }
                     previous = match->entry_id;
                 }
@@ -18402,8 +18594,8 @@ int test_publication_allocation_preserves_generation(ninfer::DeviceContext& ctx,
                     (previous != 0 && disk.test_disk_io_pins(previous) != 0)) {
                     return fail("publication allocation stranded ownership");
                 }
-                const auto failed = disk.plan_match(
-                    text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+                const auto failed = disk.plan_match(q36::detail::prefix_query(
+                    text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
                 if ((previous == 0 && failed) ||
                     (previous != 0 && disk.test_load_meta(previous).execution_frontier != 64)) {
                     return fail("publication allocation replaced the previous generation");
@@ -18430,8 +18622,8 @@ int test_publication_allocation_preserves_generation(ninfer::DeviceContext& ctx,
             // the store; compare actual restored KV against its captured source.
             {
                 q36::detail::KVDiskCache disk(cfg);
-                const auto match = disk.plan_match(
-                    text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+                const auto match = disk.plan_match(q36::detail::prefix_query(
+                    text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
                 if (!match || match->execution_frontier != tokens.size() ||
                     !disk.claim(match->entry_id)) {
                     return fail("publication retry missing on reopen");
