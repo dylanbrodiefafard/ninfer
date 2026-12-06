@@ -21,7 +21,9 @@
 //                                              lane, then prefill_step (one super-chunk of
 //                                              16,384 tokens) per call; the session's mask is
 //                                              armed before the completing step
-//   decode_batch                               mask arming and one compact Program::decode
+//   copy_reusable_prompt                       the retained lane's prompt tokens
+//   decode_batch                               cycle-exit and mask arming, then one compact
+//                                              Program::decode or DSpark round
 //   resolve_prefill_lane, resolve_pending_batch the published token becomes the next input; a
 //                                              terminal row retains its Program lane
 //                                              (Program::retain_lane) or closes it
@@ -51,6 +53,12 @@
 // disposable request (cache_write: false) forks it into another lane and
 // leaves it unchanged. A cancelled prefill, a request without prefix reuse and a failed request
 // release their lanes.
+//
+// Generation recovery (runtime::GenerationRecoveryContext, the frontend's DeepSeek splice): a
+// retry retains its lane and continues it at the turn checkpoint of its prompt (the spliced prompt
+// drops the failed attempt's tokens), so only the closing turn, the feedback and the generation
+// header are prefilled. While a request reasons, each decode round arms the cycle exit of its
+// first sampled token (runtime/contract/typical_cycle.h).
 //
 // Host KV tiers (opt-in --kv-ram-capacity, with the SSD tier --kv-disk-* behind it): before the
 // executor releases a cache-writing retained lane it stores the lane in the RAM tier, keyed by its
@@ -257,8 +265,10 @@ public:
     void set_suppressed_tokens_lane(std::uint32_t lane, std::span<const TokenId> tokens);
     void clear_suppressed_tokens_lane(std::uint32_t lane);
 
-    // Typical-cycle exclusion is not part of this identity's sampling.
-    void set_typical_cycle_reasoning_lane(std::uint32_t /*lane*/, bool /*enabled*/) noexcept {}
+    // Whether the lane's next decode rounds arm the cycle exit (the executor's generation
+    // recovery while the request is in reasoning); decode_batch reports each armed row in
+    // cycle_exclusions.
+    void set_typical_cycle_reasoning_lane(std::uint32_t lane, bool enabled);
 
     void resolve_prefill_lane(std::uint32_t lane, bool terminal);
     void resolve_pending_batch(std::span<const std::uint32_t> lanes,
@@ -274,11 +284,13 @@ public:
     // when the request allows reuse (true), or closes the lane (false).
     [[nodiscard]] bool retain_reusable_lane(std::uint32_t lane);
 
-    // Generation recovery is absent (the frontend's supports_generation_recovery is false).
-    [[nodiscard]] bool copy_reusable_prompt(std::uint32_t, std::uint32_t, std::vector<TokenId>&,
-                                            std::uint32_t&) const noexcept {
-        return false;
-    }
+    // A generation-recovery retry's splice prefix: the first `prompt_tokens` tokens of the
+    // retained lane's state (its request's prompt), and in `rewrite_frontier` its turn checkpoint
+    // when that lies within them (else 0). False, with both cleared, unless the lane is retained
+    // with that many tokens.
+    [[nodiscard]] bool copy_reusable_prompt(std::uint32_t lane, std::uint32_t prompt_tokens,
+                                            std::vector<TokenId>& tokens,
+                                            std::uint32_t& rewrite_frontier) const;
 
     // A cancelled prefill holds a partial prompt the request never published; the executor
     // closes its lane.

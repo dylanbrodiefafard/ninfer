@@ -13,6 +13,7 @@
 #include "core/device.h"
 #include "core/host_memory.h"
 #include "core/paged_kv_cache.h"
+#include "runtime/contract/typical_cycle.h"
 #include "runtime/kv_tiers/host_tiers.h"
 #include "runtime/kv_tiers/prefix_identity.h"
 #include "runtime/speculation/batch_policy.h"
@@ -234,6 +235,9 @@ public:
         std::uint64_t use_tick = 0;
         // The sampled token and its log probabilities, until resolution; then the next input.
         SampledToken sampled;
+        // The executor's cycle-exit gate: the request is in reasoning under generation recovery,
+        // so each decode round excludes the continuation of a near-square suffix of its output.
+        bool typical_cycle_reasoning = false;
         GenerationTimings timings;
         // DSpark: the request-local width policy and proposal calibration, its statistics, and
         // the pending round's drafted extent, licensed tokens and adaptive arm (0: the round is
@@ -481,9 +485,10 @@ public:
         entry.generated.clear();
         entry.tokens.clear();
         leave_retention(entry);
-        entry.next_input    = 0;
-        entry.disk_entry_id = 0;
-        entry.use_tick      = 0;
+        entry.next_input              = 0;
+        entry.disk_entry_id           = 0;
+        entry.use_tick                = 0;
+        entry.typical_cycle_reasoning = false;
         if (lane) { program.close_lane(*lane); }
     }
 
@@ -559,6 +564,26 @@ public:
     // Whether the lane's next sampled token is restricted by its output session.
     [[nodiscard]] static bool masked(const LaneRecord& entry) noexcept {
         return entry.output != nullptr && entry.output->has_token_masks();
+    }
+
+    // Arms the cycle exit of the decode-ready lane's next sampled token and returns whether it
+    // excludes one: a reasoning p-less row at positive temperature excludes the continuation of
+    // the least near-square period of its output (runtime/contract/typical_cycle.h), unless that
+    // token is one the session never lets the exclusion remove (the reasoning close).
+    [[nodiscard]] bool arm_typical_exclude(LaneRecord& entry) {
+        TokenId exclude = -1;
+        if (entry.typical_cycle_reasoning && entry.output != nullptr) {
+            exclude = runtime::typical_exclude_for_sample(
+                true, entry.sampling.p_less, entry.sampling.temperature, entry.generated);
+            if (exclude >= 0 && !entry.output->reasoning_cycle_exclusion_allowed(exclude)) {
+                exclude = -1;
+            }
+        }
+        if (exclude != entry.sampling.typical_exclude) {
+            entry.sampling.typical_exclude = exclude;
+            program.set_sampling(entry.lane.value(), entry.sampling);
+        }
+        return exclude >= 0;
     }
 
     // The mask fill of a round whose row r samples lane `rows[r]`'s next token. Runs on CUDA's
@@ -878,10 +903,16 @@ EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     summary.window_output_tokens = summary.effective_output_tokens;
     summary.transient_bytes      = 0;
     summary.transient_alignment  = 1;
-    // One quantum per prefill step (super-chunk) and per decoded token after the first.
+    // One quantum per prefill step (super-chunk) and per decoded token after the first. A
+    // generation-recovery retry prefills a suffix of the reserved context in one step at most per
+    // super-chunk, and resolves its first token, at most maximum_attempts times.
     summary.service_work_quanta =
         prefill_steps(summary.prompt_tokens) +
         (summary.effective_output_tokens == 0 ? 0U : summary.effective_output_tokens - 1U);
+    if (prompt.generation_recovery_context()) {
+        summary.service_work_quanta += runtime::GenerationRecoveryContext::maximum_attempts *
+                                       (prefill_steps(base.reserve_tokens_) + 2U);
+    }
 
     base.sampling_ = options.sampling;
     base.suppressed_tokens_.reserve(options.suppressed_token_count);
@@ -1087,15 +1118,16 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     entry.prompt.assign(tokens.begin(), tokens.end());
     entry.tokens.clear();
     entry.generated.clear();
-    entry.appended       = reuse;
-    entry.output         = output;
-    entry.reserve_tokens = base.reserve_tokens_;
-    entry.token_logprobs = base.token_logprobs_;
-    entry.allow_reuse    = base.retain_;
-    entry.cache_write    = base.cache_write_;
-    entry.timings        = {};
-    entry.policy         = {};
-    entry.stats          = {};
+    entry.appended                = reuse;
+    entry.output                  = output;
+    entry.reserve_tokens          = base.reserve_tokens_;
+    entry.token_logprobs          = base.token_logprobs_;
+    entry.allow_reuse             = base.retain_;
+    entry.cache_write             = base.cache_write_;
+    entry.typical_cycle_reasoning = false;
+    entry.timings                 = {};
+    entry.policy                  = {};
+    entry.stats                   = {};
     if (impl_->dspark) {
         entry.stats.backend      = SpeculativeBackend::DSpark;
         entry.stats.enabled      = true;
@@ -1137,6 +1169,8 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     const std::size_t batch = lanes.size();
     bool logprobs           = false;
     bool any_masked         = false;
+    // Rows whose first sampled token excludes a cycle continuation (cycle_exclusions).
+    std::array<bool, kMaxLanes> excluded{};
     for (std::size_t row = 0; row < batch; ++row) {
         Impl::LaneRecord& entry = self.record(lanes[row]);
         if (std::find(lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(row),
@@ -1148,6 +1182,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
             self.program.position(*entry.lane) >= self.program.reserved(*entry.lane)) {
             throw std::logic_error("deepseek-v4.1-flash decode row is not decode-ready");
         }
+        excluded.at(row)           = self.arm_typical_exclude(entry);
         self.decode_masked.at(row) = Impl::masked(entry) ? 1U : 0U;
         any_masked                 = any_masked || self.decode_masked.at(row) != 0;
         self.decode_lanes.at(row)  = *entry.lane;
@@ -1157,6 +1192,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     if (self.dspark && !logprobs) {
         if (std::optional<runtime::BatchedGeneratedRound> round =
                 self.speculative_round(lanes, budgets)) {
+            std::copy_n(excluded.begin(), batch, round->cycle_exclusions.begin());
             return *round;
         }
     }
@@ -1207,9 +1243,10 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         }
     }
     self.pending_size = pending;
-    round.tokens      = std::span<const TokenId>(self.round_tokens).first(batch);
-    round.row_counts  = std::span<const std::int32_t>(self.round_counts).first(batch);
-    round.row_stride  = 1;
+    std::copy_n(excluded.begin(), batch, round.cycle_exclusions.begin());
+    round.tokens     = std::span<const TokenId>(self.round_tokens).first(batch);
+    round.row_counts = std::span<const std::int32_t>(self.round_counts).first(batch);
+    round.row_stride = 1;
     if (logprobs) {
         round.logprobs = runtime::RoundLogprobs{
             .token_logprobs = std::span<const float>(self.round_logprobs).first(batch),
@@ -1226,6 +1263,10 @@ std::uint32_t EngineProgram::prefill_remaining_tokens(std::uint32_t lane) const 
     const Impl::LaneRecord& entry = impl_->record(lane);
     if (entry.phase != Impl::Phase::Prefill) { return 0; }
     return static_cast<std::uint32_t>(entry.prompt.size() - entry.appended);
+}
+
+void EngineProgram::set_typical_cycle_reasoning_lane(std::uint32_t lane, bool enabled) {
+    impl_->record(lane).typical_cycle_reasoning = enabled;
 }
 
 void EngineProgram::set_suppressed_tokens_lane(std::uint32_t lane,
@@ -1323,6 +1364,24 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
 
 bool EngineProgram::retain_reusable_lane(std::uint32_t lane) {
     return impl_->retain(impl_->record(lane));
+}
+
+bool EngineProgram::copy_reusable_prompt(std::uint32_t lane, std::uint32_t prompt_tokens,
+                                         std::vector<TokenId>& tokens,
+                                         std::uint32_t& rewrite_frontier) const {
+    tokens.clear();
+    rewrite_frontier              = 0;
+    const Impl::LaneRecord& entry = impl_->record(lane);
+    if (entry.phase != Impl::Phase::Retained || !entry.lane ||
+        entry.tokens.size() < prompt_tokens) {
+        return false;
+    }
+    tokens.assign(entry.tokens.begin(), entry.tokens.begin() + prompt_tokens);
+    if (const std::optional<std::int64_t> checkpoint = impl_->program.checkpoint(*entry.lane);
+        checkpoint && *checkpoint <= prompt_tokens) {
+        rewrite_frontier = static_cast<std::uint32_t>(*checkpoint);
+    }
+    return true;
 }
 
 bool EngineProgram::has_retained_lane(std::uint32_t lane) const noexcept {

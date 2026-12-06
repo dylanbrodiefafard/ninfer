@@ -337,6 +337,14 @@ set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4
   ninfer_deepseek_v4_1_flash_output_session_test
   PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)
 set_property(TEST ninfer_deepseek_v4_1_flash_grammar_test APPEND PROPERTY LABELS slow)
+# Generation recovery through the ConcurrentExecutor with the real DeepSeek frontend and a scripted
+# Program (forced token sequences): duplicate DSML call, repeated reasoning and reasoning-limit
+# retries. The executor's worker binds a CUDA device; skips without the vocabulary's artifact.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_recovery_executor_test
+  SOURCES targets/deepseek_v4_1_flash/test_recovery_executor.cpp
+  LIBRARIES ninfer_engine ninfer_deepseek_v4_1_flash_frontend ninfer_artifact CUDA::cudart)
+set_tests_properties(ninfer_deepseek_v4_1_flash_recovery_executor_test PROPERTIES
+  SKIP_RETURN_CODE 77)
 # The decode-round mask exchange on the GPU (no artifact): eager and graph rounds, row errors and
 # overlap with a stand-in forward.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_mask_exchange_test

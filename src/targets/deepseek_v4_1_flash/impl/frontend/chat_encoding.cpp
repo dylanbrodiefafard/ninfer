@@ -202,7 +202,7 @@ void render_arguments(PromptBuilder& out, const std::string& arguments_json) {
     }
 }
 
-void render_tool_calls(PromptBuilder& out, const std::vector<ToolCall>& calls) {
+void render_tool_calls(PromptBuilder& out, std::span<const ToolCall> calls) {
     out.framing("\n\n<").framing(kDsml).framing(" calls>\n");
     for (std::size_t i = 0; i < calls.size(); ++i) {
         if (i != 0) { out.framing("\n"); }
@@ -285,6 +285,26 @@ void sort_tool_results(std::vector<Merged>& messages) {
     }
 }
 
+// A merged user turn: its text and tool-result blocks, "\n\n" apart.
+void render_user_turn(PromptBuilder& out, const Merged& message) {
+    out.framing(kUser);
+    for (std::size_t block = 0; block < message.blocks.size(); ++block) {
+        if (block != 0) { out.framing("\n\n"); }
+        if (message.blocks[block].tool_result) {
+            out.framing("<tool_result>")
+                .literal(message.blocks[block].text)
+                .framing("</tool_result>");
+        } else {
+            out.literal(message.blocks[block].text);
+        }
+    }
+}
+
+// The generation header after the conversation's last turn.
+void render_generation_header(PromptBuilder& out, bool open_reasoning) {
+    out.framing(kAssistant).framing(open_reasoning ? kThinkOpen : kThinkClose);
+}
+
 // `find_last_user_index`: the latest user turn with text, or mid-conversation system turn.
 std::ptrdiff_t last_user_index(const std::vector<Merged>& messages) {
     for (auto index = static_cast<std::ptrdiff_t>(messages.size()) - 1; index >= 0; --index) {
@@ -356,17 +376,7 @@ RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
             }
             break;
         case MessageRole::User:
-            prompt.framing(kUser);
-            for (std::size_t block = 0; block < message.blocks.size(); ++block) {
-                if (block != 0) { prompt.framing("\n\n"); }
-                if (message.blocks[block].tool_result) {
-                    prompt.framing("<tool_result>")
-                        .literal(message.blocks[block].text)
-                        .framing("</tool_result>");
-                } else {
-                    prompt.literal(message.blocks[block].text);
-                }
-            }
+            render_user_turn(prompt, message);
             break;
         case MessageRole::LatestReminder:
             prompt.framing(kLatestReminder).literal(message.content);
@@ -388,12 +398,40 @@ RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
         if (next_turn_follows) { continue; }
         if (message.role == MessageRole::User ||
             (message.role == MessageRole::System && index > 0)) {
-            prompt.framing(kAssistant);
-            const bool open = thinking && (!drop_thinking || position >= last_user);
-            prompt.framing(open ? kThinkOpen : kThinkClose);
+            render_generation_header(prompt, thinking && (!drop_thinking || position >= last_user));
         }
     }
     return prompt.take();
+}
+
+RenderedPrompt render_recovery_suffix(bool reasoning_open, std::span<const ToolCall> closing_calls,
+                                      std::span<const EncoderMessage> following,
+                                      ThinkingMode thinking) {
+    if (following.empty()) {
+        throw std::invalid_argument("a recovery suffix needs a turn after the closed one");
+    }
+    PromptBuilder suffix;
+    // The open turn closes as an assistant turn with empty reasoning and content.
+    if (reasoning_open) { suffix.framing(kThinkClose); }
+    if (!closing_calls.empty()) { render_tool_calls(suffix, closing_calls); }
+    suffix.framing(kEos);
+    for (const Merged& message : merge_messages(following)) {
+        switch (message.role) {
+        case MessageRole::System:
+            suffix.framing(kSystem).literal(message.content);
+            break;
+        case MessageRole::User:
+            render_user_turn(suffix, message);
+            break;
+        case MessageRole::Assistant:
+        case MessageRole::LatestReminder:
+        case MessageRole::Tool:
+            throw std::invalid_argument(
+                "a recovery suffix renders only system, user and tool turns after the closed one");
+        }
+    }
+    render_generation_header(suffix, thinking == ThinkingMode::Thinking);
+    return suffix.take();
 }
 
 } // namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal

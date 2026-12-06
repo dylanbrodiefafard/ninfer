@@ -27,6 +27,8 @@ struct PreparedPromptData {
     std::vector<std::string> tools;
     // The request's response or tool grammar; nullptr when output is unconstrained.
     std::shared_ptr<const fi::TokenGrammarData> grammar;
+    // A thinking chat's generation-recovery context; nullptr for token prompts.
+    std::shared_ptr<const runtime::GenerationRecoveryContext> recovery;
 };
 
 namespace {
@@ -174,6 +176,39 @@ void publish(runtime::PublishedOutput& output, OutputChannel channel, std::strin
     output.push_back(OutputDelta{.channel = channel, .text = std::move(text), .logprobs = {}});
 }
 
+// Whether `prompt` ends with a generation header, and whether that header opened reasoning.
+std::optional<bool> open_generation_header(std::span<const TokenId> prompt) noexcept {
+    if (prompt.size() < 2 || prompt[prompt.size() - 2] != fi::kAssistantToken) {
+        return std::nullopt;
+    }
+    if (prompt.back() == fi::kThinkOpenToken) { return true; }
+    if (prompt.back() == fi::kThinkCloseToken) { return false; }
+    return std::nullopt;
+}
+
+// The tokens of a recovery suffix (fi::render_recovery_suffix) for the feedback `insert`: a
+// leading assistant message holds the rejected call batch the closed turn carries, the rest are
+// the following turns. std::invalid_argument for an insert of another shape.
+std::vector<TokenId> recovery_suffix_tokens(const fi::Tokenizer& tokenizer, bool reasoning_open,
+                                            std::span<const ChatMessage> insert, bool thinking) {
+    std::span<const ToolCall> closing_calls;
+    if (!insert.empty() && insert.front().role == ChatRole::Assistant) {
+        const ChatMessage& closed = insert.front();
+        if (closed.tool_calls.empty() || !closed.parts.empty() ||
+            !closed.reasoning_content.empty()) {
+            throw std::invalid_argument("a recovery insert's assistant turn holds only calls");
+        }
+        closing_calls = closed.tool_calls;
+        insert        = insert.subspan(1);
+    }
+    const std::vector<fi::EncoderMessage> following =
+        encoder_messages(std::vector<ChatMessage>(insert.begin(), insert.end()));
+    const fi::RenderedPrompt suffix =
+        fi::render_recovery_suffix(reasoning_open, closing_calls, following,
+                                   thinking ? fi::ThinkingMode::Thinking : fi::ThinkingMode::Chat);
+    return tokenizer.encode(suffix.text, suffix.literal_spans);
+}
+
 } // namespace
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -199,6 +234,11 @@ double PreparedPrompt::prepare_seconds() const noexcept {
     return data_ == nullptr ? 0.0 : data_->prepare_seconds;
 }
 
+std::shared_ptr<const runtime::GenerationRecoveryContext>
+PreparedPrompt::generation_recovery_context() const noexcept {
+    return data_ == nullptr ? nullptr : data_->recovery;
+}
+
 PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
 
 class OutputSession::Impl {
@@ -216,12 +256,17 @@ public:
         bool in_reasoning              = false;
         bool has_content               = false;
         bool terminal                  = false;
+        // Retry: the token that used up the budget requested a clean retry.
+        bool limit_retry_pending = false;
     };
 
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, bool raw_,
-         State initial, std::shared_ptr<const fi::TokenGrammarData> grammar_)
+         State initial, std::shared_ptr<const fi::TokenGrammarData> grammar_,
+         std::shared_ptr<const runtime::GenerationRecoveryContext> recovery_,
+         runtime::ReasoningLimitAction limit_action_)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_), state(initial),
-          preview_state(std::move(initial)), grammar(std::move(grammar_)) {
+          preview_state(std::move(initial)), grammar(std::move(grammar_)),
+          recovery(std::move(recovery_)), limit_action(limit_action_) {
         if (grammar) {
             // A model stop the caller disabled continues generation; the grammar must not treat
             // it as the end of the document.
@@ -344,6 +389,8 @@ public:
     std::shared_ptr<const fi::TokenGrammarData> grammar;
     // The grammar's matcher over committed tokens, with its own pending preview.
     std::optional<runtime::grammar::TokenGrammarState> grammar_state;
+    std::shared_ptr<const runtime::GenerationRecoveryContext> recovery;
+    runtime::ReasoningLimitAction limit_action = runtime::ReasoningLimitAction::Close;
 };
 
 OutputSession::OutputSession() noexcept                           = default;
@@ -453,6 +500,13 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             }
             return complete(count, limit_reason);
         }
+        // Retry: the first time the budget is used up, the round ends here and the executor
+        // retries without reasoning instead of sampling the forced close.
+        if (Impl::at_limit(s) && m.limit_action == runtime::ReasoningLimitAction::Retry &&
+            s.limit.retries == 0) {
+            s.limit_retry_pending = true;
+            return complete(count, FinishReason::None);
+        }
         // The next token's eligible domain changes: the budget forces the close, or the close
         // ended reasoning (model stops become eligible and the close is suppressed).
         const bool left_reasoning = m.state.in_reasoning && !s.in_reasoning;
@@ -522,8 +576,15 @@ ReasoningLimitStats OutputSession::reasoning_limit_stats() const noexcept {
     return impl_ == nullptr ? ReasoningLimitStats{} : impl_->state.limit;
 }
 
+bool OutputSession::reasoning_limit_retry_required() const noexcept {
+    return impl_ != nullptr && !impl_->state.terminal && impl_->state.limit_retry_pending;
+}
+
 std::optional<TokenId> OutputSession::reasoning_limit_forced_close_token() const noexcept {
-    if (impl_ == nullptr || !Impl::at_limit(impl_->state)) { return std::nullopt; }
+    if (impl_ == nullptr || impl_->limit_action != runtime::ReasoningLimitAction::Close ||
+        !Impl::at_limit(impl_->state)) {
+        return std::nullopt;
+    }
     return fi::kThinkCloseToken;
 }
 
@@ -545,6 +606,12 @@ bool OutputSession::model_stop_tokens_allowed() const noexcept {
 std::optional<TokenId> OutputSession::suppressed_reasoning_end_token() const noexcept {
     if (impl_ == nullptr || impl_->raw || impl_->state.in_reasoning) { return std::nullopt; }
     return fi::kThinkCloseToken;
+}
+
+bool OutputSession::reasoning_cycle_exclusion_allowed(TokenId token) const noexcept {
+    return impl_ != nullptr && impl_->state.in_reasoning && !impl_->raw && token >= 0 &&
+           static_cast<std::size_t>(token) < kFrontendTokenDomain &&
+           token != fi::kThinkCloseToken && token != fi::kEosToken && !impl_->stop_token(token);
 }
 
 bool OutputSession::has_token_grammar() const noexcept {
@@ -619,6 +686,11 @@ std::span<const ToolCall> OutputSession::tool_calls() const noexcept {
     return impl_->state.calls;
 }
 
+std::shared_ptr<const runtime::GenerationRecoveryContext>
+OutputSession::generation_recovery_context() const noexcept {
+    return impl_ == nullptr ? nullptr : impl_->recovery;
+}
+
 bool OutputSession::terminal() const noexcept { return impl_ != nullptr && impl_->state.terminal; }
 
 std::vector<std::string> Frontend::unconstrained_tool_call_names(std::string_view text,
@@ -649,13 +721,66 @@ Frontend::Frontend(std::string_view bpe_vocabulary_json)
 PreparedPrompt Frontend::prepare(PromptInput input) const {
     const auto start                                 = std::chrono::steady_clock::now();
     const std::optional<OutputConstraint> constraint = input.options.output_constraint;
+    std::shared_ptr<const runtime::GenerationRecoveryContext> recovery =
+        runtime::GenerationRecoveryContext::analyze(input);
     auto data = std::make_unique<PreparedPromptData>(encode_chat(*tokenizer_, std::move(input)));
+    data->recovery = std::move(recovery);
     // The grammar's reasoning prologue follows the rendered generation header.
     data->grammar = grammar_->compile(data->tools, data->starts_in_reasoning, constraint);
     static_cast<void>(checked_token_count(data->token_ids.size()));
     data->prepare_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return PreparedPrompt(std::move(data));
+}
+
+std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
+    std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
+    std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking) const {
+    const std::optional<bool> reasoning_open = open_generation_header(prefix);
+    if (!reasoning_open || insert.empty()) { return std::nullopt; }
+    try {
+        const auto start = std::chrono::steady_clock::now();
+        const std::vector<TokenId> suffix =
+            recovery_suffix_tokens(*tokenizer_, *reasoning_open, insert, enable_thinking);
+        auto data       = std::make_unique<PreparedPromptData>();
+        data->token_ids = std::move(prefix);
+        data->token_ids.insert(data->token_ids.end(), suffix.begin(), suffix.end());
+        static_cast<void>(checked_token_count(data->token_ids.size()));
+        data->starts_in_reasoning = enable_thinking;
+        data->tools               = source.options.tool_jsons;
+        data->grammar =
+            grammar_->compile(data->tools, enable_thinking, source.options.output_constraint);
+        data->recovery = std::move(recovery);
+        data->prepare_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        return PreparedPrompt(std::move(data));
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    } catch (const std::out_of_range&) { return std::nullopt; }
+}
+
+std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt,
+                                                    const RecoveryContext& context,
+                                                    std::uint32_t maximum_attempts) const {
+    if (!prompt || maximum_attempts > RecoveryContext::maximum_attempts ||
+        !open_generation_header(prompt.token_ids())) {
+        throw std::invalid_argument("invalid bounded recovery envelope");
+    }
+    // Each attempt appends one suffix; closing an open reasoning header takes the most tokens,
+    // and either generation header takes two.
+    std::uint64_t bound = prompt.token_ids().size();
+    for (std::uint32_t attempt = 1; attempt <= maximum_attempts; ++attempt) {
+        std::size_t longest = 0;
+        for (const std::vector<ChatMessage>& insert : context.recovery_insert_variants(attempt)) {
+            longest =
+                std::max(longest, recovery_suffix_tokens(*tokenizer_, true, insert, true).size());
+        }
+        bound += longest;
+    }
+    if (bound > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("recovery envelope exceeds the token count range");
+    }
+    return static_cast<std::uint32_t>(bound);
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input) const {
@@ -689,7 +814,10 @@ PromptCapabilities Frontend::prompt_capabilities() const noexcept {
 
 OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const StopPolicy& caller_stop,
-                                            const OutputOptions& output) const {
+                                            const OutputOptions& output,
+                                            bool /*generation_recovery*/,
+                                            const OutputSession* recovery_source,
+                                            runtime::ReasoningLimitAction action) const {
     if (!prompt) { throw std::invalid_argument("output session of an empty prompt"); }
     const PreparedPromptData& data = *prompt.data_;
     StopPolicy policy;
@@ -710,7 +838,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         throw std::invalid_argument("constrained output cannot be published raw");
     }
     const bool reasoning = data.starts_in_reasoning && !output.raw;
-    if (output.thinking_token_budget && (*output.thinking_token_budget == 0 || !reasoning)) {
+    const bool continued = recovery_source != nullptr && recovery_source->impl_ != nullptr;
+    if (output.thinking_token_budget &&
+        (*output.thinking_token_budget == 0 || output.raw || (!reasoning && !continued))) {
         throw std::invalid_argument("thinking_token_budget must be positive and needs a thinking "
                                     "prompt without raw output");
     }
@@ -727,8 +857,15 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         .has_content      = false,
         .terminal         = false,
     };
+    // A retry continues its failed attempt's budget ledger; a requested limit retry is spent.
+    if (continued) {
+        const OutputSession::Impl::State& source = recovery_source->impl_->state;
+        initial.limit                            = source.limit;
+        if (source.limit_retry_pending) { ++initial.limit.retries; }
+    }
     return OutputSession(std::make_unique<OutputSession::Impl>(
-        tokenizer_, std::move(policy), output.raw, std::move(initial), data.grammar));
+        tokenizer_, std::move(policy), output.raw, std::move(initial), data.grammar, data.recovery,
+        action));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return default_stop_; }
