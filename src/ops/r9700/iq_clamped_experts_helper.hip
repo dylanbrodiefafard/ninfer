@@ -111,8 +111,9 @@ constexpr int kItemMaxTokens = 64;
 constexpr int kBlockTokens   = 16;
 constexpr int kW8MaxTokens   = 8;
 
-// Calls of at most this many columns (the helper mailbox's decode and verification rounds) keep
-// items of at most kW8MaxTokens columns; wider calls (prefill sub-chunks) take Wb items.
+// Calls of at most this many columns (decode and verification rounds up to 96 columns) keep items
+// of at most kW8MaxTokens columns; wider calls (mailbox rounds of 97 to kExpertMailboxMaxTokens
+// columns and prefill sub-chunks) take Wb items.
 constexpr int kW8CallTokens = 96;
 
 // The item cap of a call, the widest item its kernels carry: max_tokens itself up to 8 (Simt and

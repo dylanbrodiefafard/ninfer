@@ -233,6 +233,9 @@ __global__ void __launch_bounds__(kThreads)
     if (thread == 0) { round = wire::ingress(request.slot.wire); }
 
     if constexpr (kRank) {
+        // The wrapper admits the fused route selection only at tokens <= kIqPairRouteMaxTokens,
+        // the rows IqRankRoutes holds. The no-op clamp states that bound to every reader below.
+        tokens = tokens < kIqPairRouteMaxTokens ? tokens : kIqPairRouteMaxTokens;
         __shared__ IqRankRoutes ranked;
         iq_rank_routes(router.logits, router.bias, router.scale, tokens, ranked);
         __syncthreads();
@@ -306,7 +309,13 @@ __global__ void __launch_bounds__(kThreads)
         }
         request.slot.map[thread] = row;
     }
-    if (!writable) { return; }
+    if (!writable) {
+        // A sealed slot publishes nothing; stamp it so round timing never reads a stale end.
+        if (thread == 0 && request.slot.times != nullptr) {
+            request.slot.times->publish_end = wire::now_ns();
+        }
+        return;
+    }
     __syncthreads();
     input.compact_codes  = request.codes;
     input.compact_scales = request.scales;

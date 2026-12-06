@@ -353,8 +353,9 @@ struct EngineOptions {
     // Flash-Next DFlash2 only. Numeric lane-round and request statistics, appended as JSONL.
     std::filesystem::path speculation_log_path;
     // Flash-Next and DeepSeek: up to two distinct full normalized PCI addresses for gfx1201
-    // expert-compute helpers. Two addresses enter startup validation, but two-helper execution
-    // is not available. Empty leaves ordinary CUDA-only execution unchanged.
+    // expert-compute helpers. Two addresses enter startup validation; Flash-Next then refuses
+    // two-helper execution and DeepSeek runs its unqualified pair on qualifying links. Empty
+    // leaves ordinary CUDA-only execution unchanged.
     std::vector<std::string> expert_helper_pcis;
     // With two expert helper addresses only: the role rule (ExpertHelperRoles); unset selects
     // Auto. A value with fewer than two addresses is rejected.

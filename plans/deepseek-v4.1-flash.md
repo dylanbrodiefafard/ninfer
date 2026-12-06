@@ -4842,7 +4842,8 @@ Branch contents, in first-parent order (A/B arms are adjacent commits):
 | `89ddc4442` | S12o adaptive pair residency | off (`--expert-residency adaptive`) |
 | `87a36a449` | S16a R9700 import/group fusion (pair Mapped and Split48 routes) | on |
 | `8941606bf` | S16b captured index hoist | on |
-| (next) | contract text and this runbook | — |
+| `3d1cda108` | contract text and this runbook | — |
+| (next) | review fixes: pair timing origin for adaptive residency, help and comment text | — |
 
 Not on the branch: S13d (its prearmed narrow wire is a one-helper mailbox layout that S13e's
 fused pair publication bypasses; a pair version would be new design inside
@@ -4865,7 +4866,10 @@ for r in 847a23938 76d6ac897 9b5e4593a 89ddc4442 87a36a449; do out/tmp-pair/buil
 ```
 
 `--rev` exports the commit to `out/tmp-pair/src-<rev>` and builds `/build/deepseek-pair-<rev>`.
-The head build is `8941606bf`'s arm (the runbook commit changes only text).
+The head build is `8941606bf`'s arm plus the review fix, which changes only the adaptive pair's
+timing samples (the later of the two concurrent bank publications is each layer's origin; before
+it, nearly every sampled round was discarded and adaptive residency never moved a record) and
+text; static arms are unaffected. Run S12o's ABBA on the head build only.
 
 **Step 0: install and container (no GPU process, about 10 min).** Stop the production server.
 Read the new card from KFD sysfs (no GPU context): `out/tmp-pair/find-helpers.sh` prints each
@@ -4975,6 +4979,23 @@ Compare with the one-helper S14a record (code 483.3, prose 433.3 client tok/s).
 including startup and teardown. Optional ranks 4–6 add about 1 h 10 min; run them in rank
 order while the window allows, and cut from the bottom. Record every result (pass/fail, gains
 and drifts, GPU time) under a dated night-window section here, then merge only qualified items.
+
+**Widening past 128 columns (S19, C20 × 8 = 160).** The pair code is written for the C16
+width of 128 and has spots that do not conflict textually. The partition's `kPairThreads = 128`
+(one thread per column) fails `static_assert(kPairThreads >= kIqPartitionMaxTokens)`; it needs at
+least 160 threads (192 keeps whole warps) and `kPairThreads / 32 >= kColumnWords` rechecked,
+with `kColumnWords = kIqPartitionMaxTokens / 32` becoming 5. The pair key packs
+`kDeltaBias = kIqPartitionMaxTokens × kIqPairMaxColumnNs`, so its two bit-width static_asserts in
+`iq_pair_round_partition.h` must be rechecked at 160. The pair mailbox publish sizes its ballots
+from the width, and the tests list 128 explicitly. The Mapped import grid grows from 33 to 41 CTAs
+of 256 threads (`import_blocks(Mapped, 160)`); the route-plane copy stays at two units per thread.
+Mapped copy CTAs spin on CTA 0, which is safe only if the whole grid is co-resident. 41 CTAs is
+less than gfx1201's 64 compute units, so an idle device holds the grid in one wave. But
+co-residency also depends on what else occupies the R9700 when the import launches, namely the
+previous layer's expert kernels on another stream. That argument is unverified at 33 as well and
+is cross-device mailbox design: S19 should flag it and qualify it on hardware (the Step 1 mailbox
+tests at full width), not assume it. Also update the "T <= 128" strings in
+`iq_expert_partition.h`/`.cpp` and "two at 128 columns" in `expert_mailbox.hip`.
 
 **Afterwards.** DSpark re-pricing on the pair, the S13b C1-only singleton down epilogue
 (dispatch only at width 1), the K13 re-port, per-layer acquire traces for both helpers, the

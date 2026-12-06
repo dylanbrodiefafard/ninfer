@@ -68,25 +68,27 @@ void PairExpertCopy::note_round(eo::RoundShape shape, bool sampled) {
         ends_[i] = sides[i].ends;
     }
     if (!std::ranges::all_of(sides, &eo::RoundSides::valid)) { return; }
+    // One fused launch publishes both banks from concurrent CTAs, so either publication can end
+    // first; the later of the two is each layer's common origin. The join acquires hot, then cold.
+    const auto origin = [&](std::size_t l) {
+        return std::max(stamps[0].cuda[0][l].publish_end, stamps[1].cuda[0][l].publish_end);
+    };
     for (std::size_t l = 0; l < kLayers; ++l) {
         const auto& hot  = stamps[0].cuda[0][l];
         const auto& cold = stamps[1].cuda[0][l];
-        if (hot.publish_end > cold.publish_end || cold.publish_end > hot.acquire_start ||
-            hot.acquire_end > cold.acquire_start) {
-            return;
-        }
+        if (origin(l) > hot.acquire_start || hot.acquire_end > cold.acquire_start) { return; }
     }
     ++measured_;
     const bool c1 = shape.rows == 1 && shape.width == 1;
     if (c1) { ++c1_rounds_; }
     for (std::size_t l = 0; l < kLayers; ++l) {
-        const auto& hot  = stamps[0].cuda[0][l];
-        const auto& cold = stamps[1].cuda[0][l];
-        const auto& cost = placement_.pair_round_cost(static_cast<std::int32_t>(l));
-        // Use H2 publication as the common P-clock origin. Ordered acquires expose a
-        // helper only if they actually had to wait. Estimate hidden service from local HIP
-        // durations and compact wire cost, never by subtracting clocks across devices.
-        busy_[l][0] += static_cast<double>(hot.acquire_start - cold.publish_end);
+        const auto& hot      = stamps[0].cuda[0][l];
+        const auto published = origin(l);
+        const auto& cost     = placement_.pair_round_cost(static_cast<std::int32_t>(l));
+        // The later publication is the common P-clock origin. Ordered acquires expose a helper
+        // only if they actually had to wait. Estimate hidden service from local HIP durations
+        // and compact wire cost, never by subtracting clocks across devices.
+        busy_[l][0] += static_cast<double>(hot.acquire_start - published);
         for (std::size_t i = 0; i < sides.size(); ++i) {
             const auto& counts = sides[i].packets[0][l];
             if (c1) {
@@ -101,10 +103,9 @@ void PairExpertCopy::note_round(eo::RoundShape shape, bool sampled) {
             // not an additional charge for the same transfer.
             const double service_ns = std::max(1000 * sides[i].hip_busy[0][l], wire_ns);
             constexpr std::uint64_t kWaitNoiseNs = 2000;
-            const double exposed_ns =
-                packet.acquire_end - packet.acquire_start > kWaitNoiseNs
-                    ? static_cast<double>(packet.acquire_end - cold.publish_end)
-                    : 0;
+            const double exposed_ns = packet.acquire_end - packet.acquire_start > kWaitNoiseNs
+                                          ? static_cast<double>(packet.acquire_end - published)
+                                          : 0;
             busy_[l][i + 1] += std::max(service_ns, exposed_ns);
             if (c1 && counts.routes == 1 && exposed_ns > 0) {
                 // Calibrate from exposed singleton packets on this slot alone. Use its own
