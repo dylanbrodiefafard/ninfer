@@ -231,8 +231,12 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
  * Deferral (optional): with a deferral, every routed expert e with slots[e] != 0 that a token
  * routes to is read from slots[e] instead of expert_table[e], and only after `ready`: the shared
  * and the other routed experts are computed first on `stream`, which then waits for `ready` and
- * computes the deferred experts. y is bit-identical to the call without a deferral on the same
- * record bytes, since every assignment's contribution and the merge order are unchanged.
+ * computes the deferred experts. At a geometry with F3 records (Flash-Next, whose expert cache
+ * defers its admitted misses) y is bit-identical to the call without a deferral on the same record
+ * bytes, since every assignment's contribution and the merge order are unchanged, so a layer's
+ * output does not depend on the cache's state. At the Qwen4 geometry a call of at most four tokens
+ * without a deferral runs dedicated decode kernels whose accumulation association differs, so the
+ * two agree only to the Op's numerical criterion there.
  *
  * Workspace: moe_experts_workspace_capacity_bytes(geometry, T, profile) bytes from a 256-byte
  * aligned arena cursor; the allocations are released on return.
