@@ -1371,6 +1371,14 @@ runtime::expert_offload::ExpertMovement* Program::expert_movement() noexcept {
 #endif
 }
 
+runtime::expert_offload::ExpertHelperSet* Program::expert_helpers() noexcept {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    return helpers_.get();
+#else
+    return nullptr;
+#endif
+}
+
 bool Program::service_expert_movement(bool counted_round) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (!movement_) { return false; }

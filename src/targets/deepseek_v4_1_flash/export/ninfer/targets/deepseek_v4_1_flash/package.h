@@ -57,6 +57,7 @@ namespace targets::deepseek_v4_1_flash {
 
 class LoadedModel;
 class EngineProgram;
+class Program;
 
 /** A request's plan, independent of the lane it runs on: one lane and the pages of the prompt
  *  plus the whole output (the last sampled token is never appended). */
@@ -394,6 +395,11 @@ public:
     // else std::invalid_argument.
     [[nodiscard]] ScoreResult score(PreparedPrompt&& prompt, RequestPlan&& plan,
                                     runtime::TransientRegion transient, ScoreOptions options = {});
+
+    // Qualification only: the lane Program this adapter drives, through which the helper real
+    // tests inject expert-helper faults before an executor runs it. Valid for this object's
+    // lifetime; calls follow the Program's single-thread rule.
+    [[nodiscard]] Program& program() noexcept;
 
 private:
     // The executor reaches the absent features only through answers above that keep it out of

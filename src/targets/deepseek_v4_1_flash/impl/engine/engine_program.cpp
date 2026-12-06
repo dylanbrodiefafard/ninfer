@@ -867,6 +867,8 @@ GenerationTimings EngineProgram::generation_timings_lane(std::uint32_t lane) con
     return impl_->records.at(lane).timings;
 }
 
+Program& EngineProgram::program() noexcept { return impl_->program; }
+
 MemorySummary EngineProgram::memory_summary() const noexcept {
     const Program::Memory memory = impl_->program.memory();
     MemorySummary out;

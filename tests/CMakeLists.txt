@@ -923,6 +923,29 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   set_tests_properties(ninfer_qwen3_8_flash_next_helper_real_test PROPERTIES
     SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 480)
 
+  # deepseek-v4.1-flash with its R9700 expert helper (NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI) on the
+  # real artifact and Engram tier: injected helper faults at Engine and Program level, and adaptive
+  # residency under a stress schedule. One process per mode: a poisoned helper keeps its bank
+  # until exit.
+  add_executable(ninfer_deepseek_v4_1_flash_helper_real_test
+    targets/deepseek_v4_1_flash/test_helper_real.cpp)
+  ninfer_internal_includes(ninfer_deepseek_v4_1_flash_helper_real_test)
+  target_include_directories(ninfer_deepseek_v4_1_flash_helper_real_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/deepseek_v4_1_flash/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_27b/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/export)
+  target_link_libraries(ninfer_deepseek_v4_1_flash_helper_real_test PRIVATE
+    ninfer_engine ninfer_deepseek_v4_1_flash)
+  foreach(mode IN ITEMS engine-fault program-fault residency-fault residency-schedule)
+    string(REPLACE "-" "_" test_mode "${mode}")
+    add_test(NAME ninfer_deepseek_v4_1_flash_helper_${test_mode}_real_test
+      COMMAND ${NINFER_TEST_LAUNCHER}
+        $<TARGET_FILE:ninfer_deepseek_v4_1_flash_helper_real_test> --${mode})
+    set_tests_properties(ninfer_deepseek_v4_1_flash_helper_${test_mode}_real_test PROPERTIES
+      SKIP_RETURN_CODE 77 LABELS "cuda;hip" TIMEOUT 1200)
+  endforeach()
+
   add_library(ninfer_expert_mailbox_test_hip OBJECT test_expert_mailbox_hip.hip)
   ninfer_hip_target(ninfer_expert_mailbox_test_hip)
   ninfer_add_test(ninfer_expert_mailbox_test

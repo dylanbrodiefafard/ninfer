@@ -38,8 +38,9 @@
 #include <vector>
 
 namespace ninfer::runtime::expert_offload {
+class ExpertHelperSet;
 class ExpertMovement;
-}
+} // namespace ninfer::runtime::expert_offload
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
@@ -406,6 +407,11 @@ public:
     // NINFER_ENABLE_HIP_EXPERT_HELPER). Tooling may queue exchanges (ExpertMovement::request) and
     // read its statistics.
     [[nodiscard]] runtime::expert_offload::ExpertMovement* expert_movement() noexcept;
+
+    // Qualification only: the expert helper set (null without a helper or without
+    // NINFER_ENABLE_HIP_EXPERT_HELPER), through which the helper real tests inject round and x4
+    // copy faults.
+    [[nodiscard]] runtime::expert_offload::ExpertHelperSet* expert_helpers() noexcept;
 
     // Tooling: while held, boundaries do not service movement, so no move commits and the
     // residency stays fixed (copies already queued still run); counted rounds still count.
