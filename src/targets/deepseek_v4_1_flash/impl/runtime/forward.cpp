@@ -419,6 +419,10 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         };
         pair_mailbox.emplace(ops::IqPairMailbox{bank(0), bank(1)});
     }
+    // At larger packed widths the selector needs a second merge pass, losing its benefit.
+    const bool fused_routes = pair_mailbox.has_value() && t <= ops::kIqPairRouteMaxTokens;
+#else
+    constexpr bool fused_routes = false;
 #endif
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         const LayerWeights& w    = model_.layers.at(static_cast<std::size_t>(layer));
@@ -541,7 +545,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                        static_cast<std::ptrdiff_t>(layer) * route_stride(),
                    DType::I32, {kRoutes, t});
         ops::bf16_projection(ffn_input, w.router_gate, logits, stream);
-        ops::sqrt_softplus_route(logits, w.router_bias, kRouteScale, ids, weights, stream);
+        if (!fused_routes) {
+            ops::sqrt_softplus_route(logits, w.router_bias, kRouteScale, ids, weights, stream);
+        }
         ops::I8G32Activation hidden = columns(b.shared_hidden_i8, t);
         Tensor shared               = columns(b.shared_output, 1, t);
         Tensor routed               = columns(b.routed_output, 1, t);
@@ -559,19 +565,22 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
             local = choose_side ? partition_plane(0) : experts_.local_experts(layer);
             if (pair_mailbox) {
                 // One launch partitions (with mirrors) and publishes both packets; with mirrors
-                // it writes the primary's inclusion mask into `local`'s plane.
-                if (choose_side) {
-                    ops::iq_pair_mailbox_publish(
-                        ffn_input_i8, ids, weights,
-                        ops::IqPairMirrorDispatch{experts_.mirror_eligibility(layer),
-                                                  experts_.pair_round_cost(layer), local},
-                        *pair_mailbox, wire_layer, stream);
+                // it writes the primary's inclusion mask into `local`'s plane. Narrow rounds
+                // also select the routes in that launch.
+                const ops::IqPairMailboxDispatch dispatch =
+                    choose_side ? ops::IqPairMailboxDispatch{ops::IqPairMirrorDispatch{
+                                      experts_.mirror_eligibility(layer),
+                                      experts_.pair_round_cost(layer), local}}
+                                : ops::IqPairMailboxDispatch{ops::IqPairDurableMasks{
+                                      {experts_.helper_excluded(0, layer),
+                                       experts_.helper_excluded(1, layer)}}};
+                if (fused_routes) {
+                    ops::iq_pair_route_publish(ffn_input_i8, logits, w.router_bias, kRouteScale,
+                                               ids, weights, dispatch, *pair_mailbox, wire_layer,
+                                               stream);
                 } else {
-                    ops::iq_pair_mailbox_publish(
-                        ffn_input_i8, ids, weights,
-                        ops::IqPairDurableMasks{{experts_.helper_excluded(0, layer),
-                                                 experts_.helper_excluded(1, layer)}},
-                        *pair_mailbox, wire_layer, stream);
+                    ops::iq_pair_mailbox_publish(ffn_input_i8, ids, weights, dispatch,
+                                                 *pair_mailbox, wire_layer, stream);
                 }
             } else {
                 if (choose_side) {

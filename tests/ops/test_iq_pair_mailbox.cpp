@@ -7,16 +7,20 @@
 #include "core/expert_mailbox.h"
 #include "ninfer/ops/iq_clamped_experts.h"
 #include "ninfer/ops/iq_expert_partition.h"
+#include "ninfer/ops/sqrt_softplus_route.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -28,6 +32,8 @@ using namespace ninfer;
 constexpr int kHidden                  = ops::kIqExpertHidden;
 constexpr int kGroups                  = kHidden / 32;
 constexpr int kRoutes                  = ops::kIqExpertRoutesPerToken;
+constexpr int kExperts                 = ops::kIqExpertsPerLayer;
+constexpr float kRouteScale            = 2.5F;
 constexpr int kMask                    = ops::kIqExpertMaskWords;
 constexpr int kStride                  = ops::kIqPairMaskStrideWords;
 constexpr int kCapacity                = ops::kIqPartitionMaxTokens;
@@ -43,6 +49,7 @@ constexpr ExpertMailboxGeometry kGeometry{kLayer + 1,
 
 enum class Routes { Both, Mixed, Local, Hot, Cold };
 enum class Fault { None, HotInvalidCrossAbort, ColdInvalid, HotSealed };
+enum class Publish { Separate, Pair, RankedPair };
 
 void require(bool ok, const char* what) {
     if (!ok) { throw std::runtime_error(what); }
@@ -104,6 +111,65 @@ struct Input {
         }
     }
 };
+
+struct RouterInput {
+    std::vector<float> logits;
+    std::array<float, kExperts> bias;
+};
+
+// Choose inputs with represented scores exactly zero (exp(-128) underflows in FP32) or the
+// roots of exact squares large enough for FP32 softplus to be x. The independent full sort
+// uses float comparisons, not router keys. Include cross-warp ties, NaNs and ties with unequal
+// unbiased scores, including interleaved large and small terms that expose sum order.
+RouterInput rank_fixture(Input& in) {
+    RouterInput router{std::vector<float>(static_cast<std::size_t>(in.tokens) * kExperts), {}};
+    for (int e = 0; e < kExperts; ++e) {
+        router.bias[e] = e % 31 == 0 ? -0x1p24F : static_cast<float>(e % 3 - 2);
+    }
+    router.bias[31] = -0x1p24F + 2.0F;
+    router.bias[62] = -0x1p24F + 4.0F;
+    router.bias[65] = -10.0F;
+    router.bias[97] = router.bias[129] = router.bias[161] = -12.0F;
+    for (int t = 0; t < in.tokens; ++t) {
+        std::array<float, kExperts> score{};
+        std::array<int, kExperts> order{};
+        const auto offset = static_cast<std::size_t>(t) * kExperts;
+        for (int e = 0; e < kExperts; ++e) {
+            float s = 0.0F;
+            if (t % 6 == 1 && e % 31 == 0) {
+                s = 0x1p24F;
+            } else if (t % 6 == 1 && e % 32 == 1) {
+                s = 13.0F;
+            } else if ((t == 3 || in.tokens == 1) && (e == 1 || e == 2 || e == kExperts - 1)) {
+                // Both helper packets must consume the ranks, including the mirrored candidate.
+                s = 25.0F;
+            } else if (t % 6 >= 2 && (43 * e + 57 * t) % 191 < 87) {
+                s = static_cast<float>(12 + ((e ^ t) % 5));
+            }
+            if (t == 2 && (e == 5 || e == 74)) {
+                constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+                s                    = e == 5 ? kNan : -kNan;
+            }
+            score[e]                  = s;
+            router.logits[offset + e] = s == 0.0F ? -128.0F : std::isnan(s) ? s : s * s;
+            order[e]                  = e;
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            const float left  = score[a] + router.bias[a];
+            const float right = score[b] + router.bias[b];
+            return !std::isnan(left) && (std::isnan(right) || left > right);
+        });
+        const auto winners = std::span(order).first<kRoutes>();
+        const float total  = std::accumulate(winners.begin(), winners.end(), 0.0F,
+                                             [&](float sum, int e) { return sum + score[e]; });
+        for (std::size_t r = 0; r < winners.size(); ++r) {
+            const auto i  = static_cast<std::size_t>(t) * kRoutes + r;
+            in.ids[i]     = winners[r];
+            in.weights[i] = score[winners[r]] / (total + 1e-20F) * kRouteScale;
+        }
+    }
+    return router;
+}
 
 using Mask = std::array<std::uint32_t, kMask>;
 
@@ -344,7 +410,8 @@ void await(const auto& ready, const char* what) {
     }
 }
 
-void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError failure, bool sealed) {
+void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError failure,
+                bool write_blocked) {
     const auto& host = *bank.host;
     const auto& ctrl = host.control;
     require(host.request.copy_guard == 0, "request writer guard was not released");
@@ -356,14 +423,15 @@ void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError fail
                     host.cuda_failure.ring == ExpertDecodeRing::Primary,
                 "failure attribution");
     }
-    require(host.request.word == (sealed
-                                      ? expert_decode_word(ctrl.sequence - 1, kLayer,
-                                                           ExpertDecodeStatus::Skip, ctrl.tokens, 0)
-                                      : packet.word(ctrl.sequence, ctrl.tokens)),
-            "request bits");
-    const auto check_plane = [sealed, count = packet.count](const auto& actual, const auto& prefix,
-                                                            std::size_t width, auto untouched) {
-        const auto written = sealed ? 0 : count * width;
+    const auto expected_word = write_blocked
+                                   ? expert_decode_word(ctrl.sequence - 1, kLayer,
+                                                        ExpertDecodeStatus::Skip, ctrl.tokens, 0)
+                                   : packet.word(ctrl.sequence, ctrl.tokens);
+    require(host.request.word == expected_word, "request bits");
+    const auto check_plane = [write_blocked,
+                              count = packet.count](const auto& actual, const auto& prefix,
+                                                    std::size_t width, auto untouched) {
+        const auto written = write_blocked ? 0 : count * width;
         if (written != 0) {
             require(std::memcmp(actual.data(), prefix.data(), written * sizeof(untouched)) == 0,
                     "compact packet prefix bytes");
@@ -384,11 +452,12 @@ void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError fail
 }
 
 void check_device(const DeviceContext& device, const Input& in,
-                  const std::array<Packet, 2>& packets, bool fused, Fault fault) {
+                  const std::array<Packet, 2>& packets, Publish publish, Fault fault,
+                  const RouterInput* router = nullptr) {
     DeviceArena arena(std::size_t{8} << 20);
     auto x                 = ops::allocate_i8g32_activation(arena, kHidden, in.group_stride);
-    const auto ids         = arena.alloc(DType::I32, {kRoutes, in.tokens});
-    const auto weights     = arena.alloc(DType::FP32, {kRoutes, in.tokens});
+    auto ids               = arena.alloc(DType::I32, {kRoutes, in.tokens});
+    auto weights           = arena.alloc(DType::FP32, {kRoutes, in.tokens});
     auto y                 = arena.alloc(DType::FP32, {kHidden, in.tokens});
     auto partition         = arena.alloc(DType::I32, {kStride, ops::kIqPairPartitionPlanes});
     const auto eligibility = arena.alloc(DType::I32, {kStride, ops::kIqPairEligibilityPlanes});
@@ -400,8 +469,17 @@ void check_device(const DeviceContext& device, const Input& in,
     upload(x.codes, in.codes);
     upload(x.group_params, in.params);
     x = ops::i8g32_activation_columns(x, 0, in.tokens);
-    upload(ids, in.ids);
-    upload(weights, in.weights);
+    Tensor logits;
+    Tensor bias;
+    if (router != nullptr) {
+        logits = arena.alloc(DType::FP32, {kExperts, in.tokens});
+        bias   = arena.alloc(DType::FP32, {kExperts});
+        upload(logits, router->logits);
+        upload(bias, router->bias);
+    } else {
+        upload(ids, in.ids);
+        upload(weights, in.weights);
+    }
     std::array<std::uint32_t, kStride * ops::kIqPairEligibilityPlanes> copies{};
     copies[0]                                      = 1U << 1;
     copies[kStride]                                = 1U << 2;
@@ -422,42 +500,87 @@ void check_device(const DeviceContext& device, const Input& in,
             ? ops::IqPairMailboxDispatch{ops::IqPairMirrorDispatch{eligibility, kCosts, primary}}
             : ops::IqPairMailboxDispatch{ops::IqPairDurableMasks{durable}};
     const auto stream = device.stream;
-    if (fused && in.mirror && in.tokens == 47) {
-        const auto reject = [](const auto& call) {
-            try {
-                call();
-            } catch (const std::invalid_argument&) { return; }
-            throw std::runtime_error("pair mailbox accepted overlapping live tensors");
-        };
+    const auto reject = [](const auto& call, const char* what) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error(what);
+    };
+    if (publish == Publish::Pair && in.mirror && in.tokens == 47) {
         auto aliased   = views;
         aliased[1].map = aliased[0].map;
-        reject([&] {
-            ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, aliased, kLayer, stream);
-        });
+        reject(
+            [&] {
+                ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, aliased, kLayer, stream);
+            },
+            "pair publish accepted overlapping bank maps");
         aliased[1].map = views[1].map;
         // The last live group lies beyond the logical byte count of this padded column slice.
         aliased[1].count = reinterpret_cast<std::uint32_t*>(
             static_cast<std::int8_t*>(x.codes.data) + (kGroups - 1) * x.codes.nb[2]);
-        reject([&] {
-            ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, aliased, kLayer, stream);
-        });
-        reject([&] {
-            const Tensor bad_primary(eligibility.data, DType::I32, {kMask});
-            ops::iq_pair_mailbox_publish(
-                x, ids, weights, ops::IqPairMirrorDispatch{eligibility, kCosts, bad_primary}, views,
-                kLayer, stream);
-        });
+        reject(
+            [&] {
+                ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, aliased, kLayer, stream);
+            },
+            "pair publish accepted a count overlapping the last activation group");
+        reject(
+            [&] {
+                const Tensor bad_primary(eligibility.data, DType::I32, {kMask});
+                ops::iq_pair_mailbox_publish(
+                    x, ids, weights, ops::IqPairMirrorDispatch{eligibility, kCosts, bad_primary},
+                    views, kLayer, stream);
+            },
+            "pair publish accepted primary output overlapping eligibility");
         aliased[1].count = views[1].count;
         aliased[1].map   = static_cast<std::int32_t*>(y.data);
-        reject([&] { ops::iq_pair_mailbox_acquire_join(aliased, kLayer, y, stream); });
+        reject([&] { ops::iq_pair_mailbox_acquire_join(aliased, kLayer, y, stream); },
+               "pair join accepted an output overlapping a bank map");
+
+        constexpr int kWide    = ops::kIqPairRouteMaxTokens + 1;
+        const auto wide_logits = arena.alloc(DType::FP32, {kExperts, kWide});
+        const auto wide_bias   = arena.alloc(DType::FP32, {kExperts});
+        auto wide_ids          = ids.slice(1, 0, kWide);
+        auto wide_weights      = weights.slice(1, 0, kWide);
+        const auto wide_x      = ops::i8g32_activation_columns(x, 0, kWide);
+        reject(
+            [&] {
+                ops::iq_pair_route_publish(wide_x, wide_logits, wide_bias, kRouteScale, wide_ids,
+                                           wide_weights, dispatch, views, kLayer, stream);
+            },
+            "ranked pair publish accepted T above the fused width limit");
+    }
+    if (publish == Publish::RankedPair && in.mirror && in.tokens == ops::kIqPairRouteMaxTokens &&
+        fault == Fault::None) {
+        Tensor aliased_weights(ids.data, DType::FP32, {kRoutes, in.tokens});
+        reject(
+            [&] {
+                ops::iq_pair_route_publish(x, logits, bias, kRouteScale, ids, aliased_weights,
+                                           dispatch, views, kLayer, stream);
+            },
+            "ranked pair publish accepted overlapping route IDs and weights");
+        auto aliased   = views;
+        aliased[1].map = static_cast<std::int32_t*>(ids.data);
+        reject(
+            [&] {
+                ops::iq_pair_route_publish(x, logits, bias, kRouteScale, ids, weights, dispatch,
+                                           aliased, kLayer, stream);
+            },
+            "ranked pair publish accepted a Cold map overlapping the Hot route IDs");
     }
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
     definition.capture(stream, [&] {
-        if (fused) {
+        if (publish == Publish::RankedPair) {
+            ops::iq_pair_route_publish(x, logits, bias, kRouteScale, ids, weights, dispatch, views,
+                                       kLayer, stream);
+            ops::iq_pair_mailbox_acquire_join(views, kLayer, y, stream);
+        } else if (publish == Publish::Pair) {
             ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, views, kLayer, stream);
             ops::iq_pair_mailbox_acquire_join(views, kLayer, y, stream);
         } else {
+            if (router != nullptr) {
+                ops::sqrt_softplus_route(logits, bias, kRouteScale, ids, weights, stream);
+            }
             if (in.mirror) {
                 ops::iq_pair_round_partition(ids, eligibility, kCosts, partition, stream);
             }
@@ -478,18 +601,26 @@ void check_device(const DeviceContext& device, const Input& in,
         }
     });
     graph.instantiate(definition);
-    const bool sealed      = fault == Fault::HotSealed;
+    // Hot's preposted failure installs a seal even in the narrow fixture. Only Split48 DMA
+    // honors the seal on publication; a mapped request is written but its response still drains.
+    const bool hot_failed = fault == Fault::HotSealed;
+    const bool hot_write_blocked =
+        hot_failed && in.tokens >= static_cast<int>(kExpertMailboxDmaTokens);
     const bool cross_abort = fault == Fault::HotInvalidCrossAbort;
     std::array<ExpertCudaPacketTimes, 2> previous{};
     for (const auto sequence : {kFirstSequence, kFirstSequence + 3}) {
         for (int bank = 0; bank < 2; ++bank) {
-            mock[bank].start(sequence + bank, in.tokens, bank == 0 && sealed);
+            mock[bank].start(sequence + bank, in.tokens, bank == 0 && hot_failed);
         }
         upload(y, in.local);
+        if (router != nullptr) {
+            CUDA_CHECK(cudaMemset(ids.data, 0xff, ids.bytes()));
+            CUDA_CHECK(cudaMemset(weights.data, 0xff, weights.bytes()));
+        }
         graph.launch(stream);
         try {
             for (int bank = 0; bank < 2; ++bank) {
-                if (bank == 0 && sealed) { continue; }
+                if (bank == 0 && hot_write_blocked) { continue; }
                 auto& header = mock[bank].host->request;
                 await(
                     [&] {
@@ -501,7 +632,7 @@ void check_device(const DeviceContext& device, const Input& in,
             }
             // Cold is published first, but cannot outrank Hot's acquire or FP32 add.
             if (!cross_abort) { mock[1].respond(packets[1], 1, fault == Fault::ColdInvalid); }
-            if (!sealed) { mock[0].respond(packets[0], 0, cross_abort); }
+            if (!hot_failed) { mock[0].respond(packets[0], 0, cross_abort); }
             if (cross_abort) {
                 auto& failure = mock[0].host->cuda_failure.code;
                 await(
@@ -524,7 +655,8 @@ void check_device(const DeviceContext& device, const Input& in,
         }
         device.synchronize();
         check_bank(mock[0], packets[0],
-                   cross_abort ? ExpertWireError::Protocol : ExpertWireError::None, sealed);
+                   cross_abort ? ExpertWireError::Protocol : ExpertWireError::None,
+                   hot_write_blocked);
         check_bank(mock[1], packets[1],
                    cross_abort                   ? ExpertWireError::Cancelled
                    : fault == Fault::ColdInvalid ? ExpertWireError::Protocol
@@ -539,7 +671,18 @@ void check_device(const DeviceContext& device, const Input& in,
                 cudaMemcpy(actual.data(), primary.data, primary.bytes(), cudaMemcpyDeviceToHost));
             require(actual == want, "primary inclusion bits");
         }
-        if (fused || fault == Fault::None) {
+        if (router != nullptr) {
+            std::vector<std::int32_t> actual_ids(in.ids.size());
+            std::vector<float> actual_weights(in.weights.size());
+            CUDA_CHECK(
+                cudaMemcpy(actual_ids.data(), ids.data, ids.bytes(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(actual_weights.data(), weights.data, weights.bytes(),
+                                  cudaMemcpyDeviceToHost));
+            require(actual_ids == in.ids, "selected expert IDs and rank order");
+            require(std::memcmp(actual_weights.data(), in.weights.data(), weights.bytes()) == 0,
+                    "selected route weight bits");
+        }
+        if (publish != Publish::Separate || fault == Fault::None) {
             const auto want = expected_output(in, packets, fault);
             std::vector<float> actual(want.size());
             CUDA_CHECK(cudaMemcpy(actual.data(), y.data, y.bytes(), cudaMemcpyDeviceToHost));
@@ -551,8 +694,8 @@ void check_device(const DeviceContext& device, const Input& in,
             mock[bank].times.copy_to_host(&times, sizeof(times));
             stamps[bank]  = times.cuda[0][kLayer];
             const auto& s = stamps[bank];
-            require((bank == 0 && sealed ? s.publish_end == 0
-                                         : s.publish_end > previous[bank].acquire_end) &&
+            require((bank == 0 && hot_write_blocked ? s.publish_end == 0
+                                                    : s.publish_end > previous[bank].acquire_end) &&
                         s.acquire_start >= s.publish_end && s.acquire_start <= s.acquire_end &&
                         (packets[bank].count != 0 || s.acquire_start == s.acquire_end),
                     "bank timestamps must be fresh, ordered, and zero-wait for SKIP");
@@ -591,8 +734,29 @@ void run(bool cpu) {
             if (device == nullptr) {
                 check_cpu(in, packets);
             } else {
-                check_device(*device, in, packets, false, fault);
-                check_device(*device, in, packets, true, fault);
+                check_device(*device, in, packets, Publish::Separate, fault);
+                check_device(*device, in, packets, Publish::Pair, fault);
+            }
+        }
+        for (const int tokens : {1, 4, ops::kIqPairRouteMaxTokens}) {
+            for (const bool mirror : {false, true}) {
+                Input in(tokens, Routes::Both, mirror);
+                const auto router = rank_fixture(in);
+                const std::array packets{expected_packet(in, 0), expected_packet(in, 1)};
+                if (device == nullptr) {
+                    check_cpu(in, packets);
+                } else {
+                    check_device(*device, in, packets, Publish::Separate, Fault::None, &router);
+                    check_device(*device, in, packets, Publish::RankedPair, Fault::None, &router);
+                    if (tokens == ops::kIqPairRouteMaxTokens) {
+                        require(packets[0].count != 0 && packets[1].count != 0,
+                                "ranked fault fixture must reach both banks");
+                        for (const Fault fault :
+                             {Fault::HotSealed, Fault::HotInvalidCrossAbort, Fault::ColdInvalid}) {
+                            check_device(*device, in, packets, Publish::RankedPair, fault, &router);
+                        }
+                    }
+                }
             }
         }
     };

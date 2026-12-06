@@ -5,6 +5,7 @@
 #include "ninfer/ops/iq_expert_partition.h"
 #include "ninfer/ops/iq_expert_record.h"
 #include "ops/kernel/iq_pair_round_partition.h"
+#include "ops/kernel/iq_rank_routes.cuh"
 #include "ops/kernel/moe_partition.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
@@ -18,26 +19,28 @@ using IqPartition =
     MoePartitionGeometry<kIqExpertsPerLayer, kIqExpertRoutesPerToken, kIqPartitionMaxTokens>;
 static_assert(kMoePartitionInactiveExpert == kIqPartitionInactiveExpert);
 
-constexpr int kGroups            = kIqExpertHidden / 32;
-constexpr int kPairThreads       = 128;
-constexpr int kPairKeysPerThread = 3;
-constexpr int kPairKeys          = kPairThreads * kPairKeysPerThread;
-// One thread per column, one warp per 32-column reach word, and one key per expert and direction.
-static_assert(kPairThreads >= kIqPartitionMaxTokens && kPairThreads / 32 >= iq_pair::kColumnWords &&
-              kPairKeys == 2 * kIqExpertsPerLayer);
+constexpr int kGroups          = kIqExpertHidden / 32;
+constexpr int kPairThreads     = 128;
+constexpr int kPairRankThreads = 32 * kIqPairRouteMaxTokens;
+constexpr int kPairKeys        = 2 * kIqExpertsPerLayer;
+// One thread per column and one warp per 32-column reach word on the 128-thread route.
+static_assert(kPairThreads >= kIqPartitionMaxTokens && kPairThreads / 32 >= iq_pair::kColumnWords);
 
 // One CTA computes the assignment for at most 128 columns and 192 experts. A thread gathers one
 // column's routes into shared per-expert incidence masks, and warp ballots form each bank's column
 // reach. After a block barrier, threads rank active mirrored experts from those masks. The
 // block sorts the helper and primary candidates together; lane 0 scans them and emits
-// the three 16-byte-aligned mask planes. No pass rereads the global route array.
+// the three 16-byte-aligned mask planes. At 256 threads the sort pads its last 128 keys
+// with sentinels; the prefix scan sees only the first 384. No pass rereads the route array.
+template <int kThreads>
 __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
                                       const std::uint32_t* __restrict__ eligibility,
                                       IqPairRoundCost cost, std::uint32_t* __restrict__ partition,
                                       int tokens) {
-    namespace pair = iq_pair;
-    using Sort     = cub::BlockRadixSort<std::uint32_t, kPairThreads, kPairKeysPerThread>;
-    __shared__ Sort::TempStorage sort;
+    namespace pair               = iq_pair;
+    constexpr int kKeysPerThread = (kPairKeys + kThreads - 1) / kThreads;
+    using Sort                   = cub::BlockRadixSort<std::uint32_t, kThreads, kKeysPerThread>;
+    __shared__ typename Sort::TempStorage sort;
     __shared__ pair::Round round;
     __shared__ std::uint32_t sorted[kPairKeys];
     __shared__ std::uint8_t remaining[kIqPartitionMaxTokens];
@@ -52,7 +55,7 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
         if (thread == 0) { pair::write_partition(eligibility, nullptr, {}, partition); }
         return;
     }
-    for (int i = thread; i < kIqExpertsPerLayer * pair::kColumnWords; i += kPairThreads) {
+    for (int i = thread; i < kIqExpertsPerLayer * pair::kColumnWords; i += kThreads) {
         round.columns[i / pair::kColumnWords][i % pair::kColumnWords] = 0;
     }
     if (thread < 3) { round.active[thread] = 0; }
@@ -88,15 +91,16 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
         }
     }
     __syncthreads();
-    std::uint32_t keys[kPairKeysPerThread];
+    std::uint32_t keys[kKeysPerThread];
     bool mirrored = false;
 #pragma unroll
-    for (int i = 0; i < kPairKeysPerThread; ++i) {
-        const int key_index = thread + i * kPairThreads;
-        const bool to_p     = key_index >= kIqExpertsPerLayer;
-        const int expert    = key_index % kIqExpertsPerLayer;
-        int side            = -1;
+    for (int i = 0; i < kKeysPerThread; ++i) {
+        const int key_index = thread + i * kThreads;
         keys[i]             = pair::kUnusedKey;
+        if (key_index >= kPairKeys) { continue; }
+        const bool to_p  = key_index >= kIqExpertsPerLayer;
+        const int expert = key_index % kIqExpertsPerLayer;
+        int side         = -1;
         if (pair::any_column(round, expert)) {
             side    = pair::owner(eligibility, expert);
             keys[i] = pair::candidate(round, eligibility, cost, expert, side, to_p);
@@ -123,7 +127,10 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
     }
     // The all-ones sentinel follows every valid key (iq_pair's key bound).
     Sort(sort).SortBlockedToStriped(keys);
-    for (int i = 0; i < kPairKeysPerThread; ++i) { sorted[i * kPairThreads + thread] = keys[i]; }
+    for (int i = 0; i < kKeysPerThread; ++i) {
+        const auto index = static_cast<unsigned>(i * kThreads) + threadIdx.x;
+        if (index < kPairKeys) { sorted[index] = keys[i]; }
+    }
     __syncthreads();
     if (thread == 0) {
         const auto best = pair::choose(round, sorted, kPairKeys, cost, remaining, tokens);
@@ -134,7 +141,7 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
 __global__ void __launch_bounds__(kPairThreads)
     pair_round_partition(const std::int32_t* ids, const std::uint32_t* eligibility,
                          IqPairRoundCost cost, std::uint32_t* partition, int tokens) {
-    select_pair_partition(ids, eligibility, cost, partition, tokens);
+    select_pair_partition<kPairThreads>(ids, eligibility, cost, partition, tokens);
 }
 
 // A compact row is the token's A8 activation in the helper's row-major planes: for every group g,
@@ -204,16 +211,19 @@ struct PairPublish {
     std::uint32_t* primary;
 };
 
-// Two 128-thread CTAs, one per mailbox. On the mirror route both independently select the
-// same partition in shared memory so neither waits for a different SM; only Hot writes the
-// primary mask. A thread computes all six routes of its token. Warp ballots and a block
-// barrier give the stable compact index; a shared inverse map lets the block stripe the
-// I8G32-to-A8 copy directly into the pinned slot. Only the slot leader touches the guard and
-// publication word. Every payload writer fences at system scope before the final CTA barrier.
-template <bool kMirrors>
-__global__ void __launch_bounds__(kPairThreads)
+// Two CTAs, one per mailbox. For T <= 8, the fused route uses eight warps per CTA to rank
+// independently into shared arrays; a block barrier makes them visible to partition and pack.
+// The preselected route uses four warps and reads global ids/weights. Both CTAs independently
+// select the mirror partition when enabled. Only Hot writes the global ranks and primary mask.
+// One thread packs its token's six routes. Warp ballots and a block barrier give the stable
+// compact index; a shared inverse map lets the block stripe the 16-byte-aligned I8G32-to-A8
+// copy directly into the pinned slot. Only the slot leader touches the guard and publication
+// word. Every payload writer fences at system scope before the final CTA barrier.
+template <bool kMirrors, bool kRank, int kThreads = kRank ? kPairRankThreads : kPairThreads>
+__global__ void __launch_bounds__(kThreads)
     pair_mailbox_publish(I8G32RowPayload::Args input, const std::int32_t* ids, const float* weights,
-                         PairPublish publish, std::uint32_t layer, int tokens) {
+                         IqPairRouteSelection router, PairPublish publish, std::uint32_t layer,
+                         int tokens) {
     namespace wire      = expert_wire_cuda;
     const auto& request = publish.request[blockIdx.x];
     const int thread    = static_cast<int>(threadIdx.x);
@@ -222,10 +232,22 @@ __global__ void __launch_bounds__(kPairThreads)
     wire::Ingress round{};
     if (thread == 0) { round = wire::ingress(request.slot.wire); }
 
+    if constexpr (kRank) {
+        __shared__ IqRankRoutes ranked;
+        iq_rank_routes(router.logits, router.bias, router.scale, tokens, ranked);
+        __syncthreads();
+        if (blockIdx.x == 0 && thread < tokens * IqRankRoutes::kKeep) {
+            router.ids[thread]     = ranked.ids[thread];
+            router.weights[thread] = ranked.weights[thread];
+        }
+        ids     = ranked.ids;
+        weights = ranked.weights;
+    }
+
     const std::uint32_t* excluded = request.excluded;
     if constexpr (kMirrors) {
         __shared__ std::uint32_t partition[kIqPairPartitionPlanes * kIqPairMaskStrideWords];
-        select_pair_partition(ids, publish.eligibility, publish.cost, partition, tokens);
+        select_pair_partition<kThreads>(ids, publish.eligibility, publish.cost, partition, tokens);
         __syncthreads();
         if (blockIdx.x == 0 && thread < IqPartition::kMaskWords) {
             publish.primary[thread] = partition[thread];
@@ -233,20 +255,23 @@ __global__ void __launch_bounds__(kPairThreads)
         excluded = partition + (1 + blockIdx.x) * kIqPairMaskStrideWords;
     }
 
-    __shared__ unsigned ballots[iq_pair::kColumnWords];
-    __shared__ int source[kIqPartitionMaxTokens];
+    constexpr int kMaxTokens   = kRank ? kIqPairRouteMaxTokens : kIqPartitionMaxTokens;
+    constexpr int kBallotWords = (kMaxTokens + 31) / 32;
+    __shared__ unsigned ballots[kBallotWords];
+    __shared__ int source[kMaxTokens];
     __shared__ bool writable;
     int routes[kIqExpertRoutesPerToken];
     unsigned owned = 0U;
     if (thread < tokens) {
 #pragma unroll
         for (int i = 0; i < kIqExpertRoutesPerToken; ++i) {
-            const int expert = iq_pair::clamp_id(ids[thread * kIqExpertRoutesPerToken + i]);
+            const int id     = ids[thread * kIqExpertRoutesPerToken + i];
+            const int expert = kRank ? id : iq_pair::clamp_id(id);
             routes[i]        = expert;
             owned |= !iq_pair::contains(excluded, expert) ? (1U << i) : 0U;
         }
     }
-    if (warp < iq_pair::kColumnWords) {
+    if (warp < kBallotWords) {
         const auto ballot = __ballot_sync(0xffffffffU, owned != 0U);
         if (lane == 0) { ballots[warp] = ballot; }
     }
@@ -256,13 +281,17 @@ __global__ void __launch_bounds__(kPairThreads)
     __syncthreads();
     int count = 0;
 #pragma unroll
-    for (int w = 0; w < iq_pair::kColumnWords; ++w) { count += __popc(ballots[w]); }
+    for (int w = 0; w < kBallotWords; ++w) { count += __popc(ballots[w]); }
     if (thread == 0) { *request.slot.count = static_cast<std::uint32_t>(count); }
     if (thread < tokens) {
         int row = -1;
         if (owned != 0U) {
-            row = __popc(ballots[warp] & ((1U << lane) - 1U));
-            for (int w = 0; w < warp; ++w) { row += __popc(ballots[w]); }
+            if constexpr (kRank) {
+                row = __popc(ballots[0] & ((1U << lane) - 1U));
+            } else {
+                row = __popc(ballots[warp] & ((1U << lane) - 1U));
+                for (int w = 0; w < warp; ++w) { row += __popc(ballots[w]); }
+            }
             source[row] = thread;
             if (writable) {
 #pragma unroll
@@ -281,7 +310,7 @@ __global__ void __launch_bounds__(kPairThreads)
     __syncthreads();
     input.compact_codes  = request.codes;
     input.compact_scales = request.scales;
-    I8G32RowPayload::copy(input, source, count, thread, kPairThreads);
+    I8G32RowPayload::copy(input, source, count, thread, kThreads);
     __threadfence_system();
     __syncthreads();
     if (thread == 0) {
@@ -496,8 +525,9 @@ void iq_pair_round_partition_launch(const std::int32_t* expert_ids,
 }
 
 void iq_pair_mailbox_publish_launch(const I8G32Activation& x, const std::int32_t* expert_ids,
-                                    const float* route_weights, const std::uint32_t* eligibility,
-                                    IqPairRoundCost cost, std::uint32_t* primary,
+                                    const float* route_weights, IqPairRouteSelection router,
+                                    const std::uint32_t* eligibility, IqPairRoundCost cost,
+                                    std::uint32_t* primary,
                                     const std::array<const std::uint32_t*, 2>& excluded,
                                     const IqPairMailbox& banks, std::uint32_t layer,
                                     std::int32_t tokens, cudaStream_t stream) {
@@ -521,12 +551,20 @@ void iq_pair_mailbox_publish_launch(const I8G32Activation& x, const std::int32_t
                                           static_cast<std::int64_t>(sizeof(float)),
                                       nullptr,
                                       nullptr};
-    if (eligibility == nullptr) {
-        pair_mailbox_publish<false>
-            <<<2, kPairThreads, 0, stream>>>(input, expert_ids, route_weights, args, layer, tokens);
+    if (router.logits != nullptr) {
+        if (eligibility == nullptr) {
+            pair_mailbox_publish<false, true><<<2, kPairRankThreads, 0, stream>>>(
+                input, nullptr, nullptr, router, args, layer, tokens);
+        } else {
+            pair_mailbox_publish<true, true><<<2, kPairRankThreads, 0, stream>>>(
+                input, nullptr, nullptr, router, args, layer, tokens);
+        }
+    } else if (eligibility == nullptr) {
+        pair_mailbox_publish<false, false><<<2, kPairThreads, 0, stream>>>(
+            input, expert_ids, route_weights, {}, args, layer, tokens);
     } else {
-        pair_mailbox_publish<true>
-            <<<2, kPairThreads, 0, stream>>>(input, expert_ids, route_weights, args, layer, tokens);
+        pair_mailbox_publish<true, false><<<2, kPairThreads, 0, stream>>>(
+            input, expert_ids, route_weights, {}, args, layer, tokens);
     }
     CUDA_CHECK(cudaGetLastError());
 }

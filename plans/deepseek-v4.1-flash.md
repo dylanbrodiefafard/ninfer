@@ -2537,6 +2537,21 @@ passed; the pair mock passed memcheck, racecheck, synccheck and initcheck. HIP-o
 execution excluding queue and idle checks. No R9700 ran; pair timing, physical transport and
 admission qualification remain pending.
 
+###### S15e pair route selection
+
+At packed widths T ≤ 8, each pair publication CTA independently selects the six routes per
+column from the biased router scores. Eight warps build and merge the per-group shortlists;
+partition selection and compaction consume the ranks in shared memory. Only Hot writes the
+full route IDs and weights for local experts and route counts, and the primary mask when mirrors
+are enabled. Pair decode and verification at larger widths still select routes in a separate Op;
+prefill and one-helper execution do not use the fused selector.
+
+On the C16 integration head (`deepseek-pair`), S12c's captured coefficient fork already starts
+the FFN coefficients on a side stream right after the attention write, with persistent scratch,
+so S15e's own pair-only coefficient fork was dropped in the merge; the fused publication only
+replaces the router Op. The width cut follows the one-helper crossover; the pair's exact CUDA oracle, sanitizer runs, and static code and prose
+P5 ABBA on the physical pair are pending. No two-helper speed or admission claim is made.
+
 #### S11a adaptive expert residency
 
 **S11a result (K12)** (2026-11-30, RTX 5090 and one R9700 at `0000:13:00.0`, CUDA 13.1,

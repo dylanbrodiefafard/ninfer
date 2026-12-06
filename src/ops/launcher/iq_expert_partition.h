@@ -26,9 +26,19 @@ void iq_pair_round_partition_launch(const std::int32_t* expert_ids,
                                     std::uint32_t* partition, std::int32_t tokens,
                                     cudaStream_t stream);
 
+// A non-null logits pointer selects the fused kernel and writes both ranked output planes.
+struct IqPairRouteSelection {
+    const float* logits;
+    const float* bias;
+    float scale;
+    std::int32_t* ids;
+    float* weights;
+};
+
 void iq_pair_mailbox_publish_launch(const I8G32Activation& x, const std::int32_t* expert_ids,
-                                    const float* route_weights, const std::uint32_t* eligibility,
-                                    IqPairRoundCost cost, std::uint32_t* primary,
+                                    const float* route_weights, IqPairRouteSelection router,
+                                    const std::uint32_t* eligibility, IqPairRoundCost cost,
+                                    std::uint32_t* primary,
                                     const std::array<const std::uint32_t*, 2>& excluded,
                                     const IqPairMailbox& banks, std::uint32_t layer,
                                     std::int32_t tokens, cudaStream_t stream);

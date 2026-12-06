@@ -9,6 +9,7 @@
 #include "ninfer/ops/sqrt_softplus_route.h"
 
 #include "ops/common/warp.cuh"
+#include "ops/kernel/sqrt_softplus_score.cuh"
 
 #include <cstdint>
 
@@ -33,7 +34,7 @@ __global__ void sqrt_softplus_route_kernel(const float* __restrict__ logits,
         const int e = lane + kWarpSize * i;
         if (e < experts) {
             const float x = logits[static_cast<std::int64_t>(column) * experts + e];
-            score[i]      = sqrtf(fmaxf(x, 0.0F) + log1pf(expf(-fabsf(x))));
+            score[i]      = detail::sqrt_softplus_score(x);
             biased[i]     = score[i] + bias[e];
         } else {
             score[i]  = 0.0F;
