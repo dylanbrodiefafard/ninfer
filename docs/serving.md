@@ -1379,6 +1379,19 @@ positions, with up to 1,048,576 tokens per request. `--kv-capacity auto` reserve
 rounded up to 64-token pages for each lane and rejects totals above 46,875 pages. With a smaller
 explicit pool, requests that cannot be funded together wait in the FIFO. Adaptive DSpark uses ordinary decode for active
 batches of 13–16; fixed K1–5 still uses block verification.
+A completed or cancelled DeepSeek request that allows prefix reuse leaves its lane retained at the
+exact state of the tokens it appended: its prompt and every published token but the last, or
+every published token when a cancellation lands after a round appended the last one. A request
+whose prompt extends those tokens by at least one token continues the lane and prefills only the
+extension (`cached_tokens` reports the reused length, `reuse_source` is `vram_resident`); any
+other prompt runs cold. Tool-using conversations keep every turn's reasoning in the prompt, so a
+client that sends back each assistant turn's `reasoning_content` and tool calls unchanged extends
+the retained frontier; a re-rendered turn that differs in any token does not. `cache_write: false`
+forks the retained lane into another lane and leaves it unchanged; on a one-lane server, where no
+other lane exists and DeepSeek has no RAM tier, such a turn runs cold and releases the retained
+lane. Admission releases retained lanes, disposable branches first, then least recently used,
+when it needs their lane or pages. DeepSeek has no RAM or SSD KV tier, idle eviction, live
+suspension or context checkpoints.
 
 qwen3.8-flash-next runs the same scheduler with its own Program: an ordinary decode round replays
 one graph; DFlash2 uses two graphs around the host n-gram gather, over all decode-ready lanes

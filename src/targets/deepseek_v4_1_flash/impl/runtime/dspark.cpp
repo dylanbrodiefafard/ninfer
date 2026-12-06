@@ -155,6 +155,20 @@ Dspark::Dspark(const ModelView& model, const ExpertPlacement& experts, std::int3
                           cudaMemcpyHostToDevice));
 }
 
+void Dspark::copy_lane(std::int32_t destination, std::int32_t source, cudaStream_t stream) {
+    if (destination == source || destination < 0 || destination >= lanes_ || source < 0 ||
+        source >= lanes_) {
+        throw std::invalid_argument("DSpark: a ring copy needs two distinct lanes");
+    }
+    // Each stage's ring holds the lanes' blocks consecutively, so a lane's blocks are one
+    // strided copy across the stages.
+    const std::size_t pitch = kRingBytes * static_cast<std::size_t>(lanes_);
+    auto* base              = static_cast<std::byte*>(rings_storage_.p);
+    CUDA_CHECK(cudaMemcpy2DAsync(base + kRingBytes * static_cast<std::size_t>(destination), pitch,
+                                 base + kRingBytes * static_cast<std::size_t>(source), pitch,
+                                 kRingBytes, kDsparkStages, cudaMemcpyDeviceToDevice, stream));
+}
+
 void Dspark::project(const Tensor& features, const Tensor& positions, const Tensor& lanes,
                      cudaStream_t stream) {
     const std::int32_t n = features.ne[1];

@@ -80,6 +80,10 @@ public:
     void project(const Tensor& features, const Tensor& positions, const Tensor& lanes,
                  cudaStream_t stream);
 
+    // Copies lane `source`'s block of every stage ring into lane `destination` (distinct lanes
+    // in [0, lanes)), enqueued on `stream`.
+    void copy_lane(std::int32_t destination, std::int32_t source, cudaStream_t stream);
+
     /**
      * The draft of `rows` lanes (1..lanes) and `hops` drafts (1..5): buffers() must hold the
      * block inputs (row b at columns 5 b .. 5 b + 4: tokens [x_b, noise x 4], positions P_b ..

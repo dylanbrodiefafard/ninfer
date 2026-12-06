@@ -144,6 +144,27 @@ answers:
   While refill work remains, an idle worker's next boundary is the delay the Program returns:
   1 ms, backing off to 64 ms while an orphaned readback stays busy.
 
+### DeepSeek-V4.1-Flash behind the same executor
+
+`deepseek-v4.1-flash/gsq-rco-coder` drives its lane Program
+(`src/targets/deepseek_v4_1_flash/impl/runtime/program.h`) through its `EngineProgram`
+(`src/targets/deepseek_v4_1_flash/export/ninfer/targets/deepseek_v4_1_flash/package.h`, whose header
+lists the mapping) with completion reservation and chunked execution off:
+
+- **State substrate.** Compressed KV and index keys of the four KV source layers live in a
+  `PagedKVPool` of 64-position pages (890 bytes per position); the 40 sliding-window rings, the
+  ratio-2 compressor pending pairs and, with DSpark, the drafter's three rings are fixed per-lane
+  slots; the Engram history and position are host lane control.
+- **Retention.** A request that allows prefix reuse retains its Program lane at its published
+  frontier (terminal resolution, or cancellation in or between rounds), trimmed to the pages of
+  that frontier. A plan whose prompt extends the retained tokens by at least
+  `Program::minimum_held_append()` tokens reuses the lane (`VramResident`, `AppendAtFrontier`);
+  the window state allows no earlier frontier. `cache_write: false` forks the lane
+  (`Program::fork_lane`: slot, DSpark rings and page copies) into another free lane; with one lane
+  it plans cold. A cancelled prefill closes its lane. Without host tiers a retained lane's capture
+  stores nothing, `preserve_retained_lane` is unreachable, and admission evicts retained lanes,
+  disposable first, then least recently used.
+
 ### 1.5 Frontend types from the target instance
 
 `ConcurrentExecutor<Instance>` takes its prompt, output-session and generation-recovery vocabulary

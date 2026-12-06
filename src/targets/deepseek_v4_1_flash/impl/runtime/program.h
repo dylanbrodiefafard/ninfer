@@ -300,6 +300,39 @@ public:
     // Releases the lane and its pages; valid at any point after open_lane.
     void close_lane(Lane lane);
 
+    // ---- Retention: a lane's complete state at its position, kept for a later continuation ----
+    //
+    // A lane's continuation state is its fixed slot (the 40 sliding-window rings and the ratio-2
+    // compressor pending pairs), the pages holding its positions, its DSpark rings (with DSpark)
+    // and its host control (position and Engram history). Penalty counts and sampling belong to
+    // a request and are reset when a continuation is reopened or forked.
+
+    // The fewest tokens an append to a lane that already holds positions may carry: the
+    // continuation must produce the logits of a new last position. The full forward needs one.
+    [[nodiscard]] static constexpr std::int64_t minimum_held_append() noexcept { return 1; }
+
+    // Keeps the open lane's state and returns its pages beyond its position, so its reservation
+    // becomes its position and no forward can append to it until reopen_lane. std::logic_error
+    // while a verify or speculative round is pending.
+    void retain_lane(Lane lane);
+
+    // Whether reopen_lane(lane, reserve_tokens, ...) would succeed now.
+    [[nodiscard]] bool can_reopen(Lane lane, std::int64_t reserve_tokens) const noexcept;
+
+    // Continues a retained (or any open) lane for a new request: grows its reservation to
+    // reserve_tokens (position + minimum_held_append() .. max_context), zeroes its penalty counts
+    // and replaces its sampling. Returns false, changing nothing, when the pages are not free.
+    // Throws std::invalid_argument for a closed lane, an invalid reservation or sampling.
+    [[nodiscard]] bool reopen_lane(Lane lane, std::int64_t reserve_tokens,
+                                   const LaneSampling& sampling);
+
+    // Opens a free lane holding an independent copy of open lane `source`'s continuation state
+    // at its position, with reserve_tokens positions (as reopen_lane) and fresh penalty counts.
+    // nullopt when can_admit(reserve_tokens) is false. The source is unchanged. Returns with the
+    // copies complete. Throws std::invalid_argument as reopen_lane.
+    [[nodiscard]] std::optional<Lane> fork_lane(Lane source, std::int64_t reserve_tokens,
+                                                const LaneSampling& sampling);
+
     // Replaces the lane's sampling from its next sampled token on; std::invalid_argument for
     // invalid parameters.
     void set_sampling(Lane lane, const LaneSampling& sampling);
@@ -376,7 +409,8 @@ public:
      * Resolves the last speculate(): row b published `published[b]` (0..counts[b]) of its licensed
      * tokens. Its first max(published[b], 1) verify columns are committed (the anchor and the
      * published drafts; the last published token is the lane's next input), and penalty counts of
-     * licensed tokens beyond the published prefix are undone. A row published 0 must be closed.
+     * licensed tokens beyond the published prefix are undone. A row published 0 commits only its
+     * anchor and ends its request: the lane must be closed or retained (retain_lane).
      */
     void resolve_speculation(std::span<const std::int32_t> published);
 
@@ -445,6 +479,10 @@ private:
     void require_no_pending_verify() const;
     // The lane's control after checking that it is open; std::invalid_argument otherwise.
     [[nodiscard]] LaneControl& open_control(Lane lane);
+    // Enqueues the zeroing of the lane's penalty counts on the device stream.
+    void reset_token_counts(Lane lane);
+    // std::invalid_argument unless reserve_tokens leaves room for a held append to `source`.
+    void validate_continuation(const LaneControl& source, std::int64_t reserve_tokens) const;
     [[nodiscard]] ops::SamplingConfig sampling_config(Lane lane) const;
     // Hashes `segments` and uploads the `t` columns of pinned input words filled by the caller.
     // Stage also gathers and uploads the Engram rows; Append leaves that work to the forward's

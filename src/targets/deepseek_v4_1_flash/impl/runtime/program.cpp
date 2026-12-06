@@ -428,9 +428,7 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
         std::find_if(lanes_.begin(), lanes_.end(), [](const LaneControl& l) { return !l.open; });
     const auto lane = static_cast<Lane>(it - lanes_.begin());
     if (!state_->reserve(lane, reserve_tokens, device_.stream)) { return std::nullopt; }
-    CUDA_CHECK(cudaMemsetAsync(
-        static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::ptrdiff_t>(lane) * kVocab, 0,
-        static_cast<std::size_t>(kVocab) * sizeof(std::int32_t), device_.stream));
+    reset_token_counts(lane);
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
     *it = LaneControl{.open     = true,
                       .position = 0,
@@ -446,6 +444,73 @@ void Program::close_lane(Lane lane) {
     state_->release(lane, device_.stream);
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
     lanes_[static_cast<std::size_t>(lane)] = LaneControl{};
+}
+
+void Program::reset_token_counts(Lane lane) {
+    CUDA_CHECK(cudaMemsetAsync(
+        static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::ptrdiff_t>(lane) * kVocab, 0,
+        static_cast<std::size_t>(kVocab) * sizeof(std::int32_t), device_.stream));
+}
+
+void Program::validate_continuation(const LaneControl& source, std::int64_t reserve_tokens) const {
+    if (reserve_tokens < source.position + minimum_held_append() ||
+        reserve_tokens > options_.max_context) {
+        throw std::invalid_argument(
+            "DeepSeek program: a continuation must reserve room past its position");
+    }
+}
+
+void Program::retain_lane(Lane lane) {
+    require_no_pending_verify();
+    LaneControl& l = open_control(lane);
+    state_->trim(lane, l.position, device_.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    l.reserved = l.position;
+}
+
+bool Program::can_reopen(Lane lane, std::int64_t reserve_tokens) const noexcept {
+    if (lane < 0 || lane >= options_.lanes) { return false; }
+    const LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
+    if (!l.open || reserve_tokens < l.position + minimum_held_append() ||
+        reserve_tokens > options_.max_context) {
+        return false;
+    }
+    const std::int64_t added = state_->pages_to_reserve(lane, reserve_tokens);
+    return added >= 0 && added <= state_->free_pages();
+}
+
+bool Program::reopen_lane(Lane lane, std::int64_t reserve_tokens, const LaneSampling& sampling) {
+    require_no_pending_verify();
+    validate_sampling(sampling);
+    LaneControl& l = open_control(lane);
+    validate_continuation(l, reserve_tokens);
+    if (!state_->reserve(lane, reserve_tokens, device_.stream)) { return false; }
+    reset_token_counts(lane);
+    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    l.reserved = std::max(l.reserved, reserve_tokens);
+    l.sampling = sampling;
+    return true;
+}
+
+std::optional<Lane> Program::fork_lane(Lane source, std::int64_t reserve_tokens,
+                                       const LaneSampling& sampling) {
+    require_no_pending_verify();
+    const LaneControl& from = open_control(source);
+    validate_continuation(from, reserve_tokens);
+    const std::optional<Lane> lane = open_lane(reserve_tokens, sampling);
+    if (!lane) { return std::nullopt; }
+    try {
+        state_->copy_lane(*lane, source, from.position, device_.stream);
+        if (dspark_) { dspark_->copy_lane(*lane, source, device_.stream); }
+        CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    } catch (...) {
+        close_lane(*lane);
+        throw;
+    }
+    LaneControl& to = lanes_[static_cast<std::size_t>(*lane)];
+    to.position     = from.position;
+    to.history      = from.history;
+    return lane;
 }
 
 void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
