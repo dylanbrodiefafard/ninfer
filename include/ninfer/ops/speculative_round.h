@@ -102,7 +102,8 @@ void speculative_prepare_verify_ids(const Tensor& anchors, const Tensor& drafts,
  *   I32 [K,B], logits is BF16 [physical_rows,K+1,B], and current_extents/lengths/anchors/
  *   licensed_counts/accepted are I32 [B]. Optional selector_ids is I32 [C,K,B] and selector_q
  *   is FP32 [C,K,B] with C>=1 (product C=16); both null or both non-null. token_domain is in
- *   [1,physical_rows], K>=1, B>=1, and configs points to a device-resident SamplingConfig[B].
+ *   [1,physical_rows], 1<=K<=15 (K+1 verification columns per row), B>=1, and configs points to
+ *   a device-resident SamplingConfig[B].
  *   Tensor arguments, configs, and configs[b].token_counts do not overlap except for the
  *   explicitly mutated objects.
  *

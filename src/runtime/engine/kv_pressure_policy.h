@@ -44,8 +44,8 @@ struct KvPressureVictims {
 static_assert(kMaximumConcurrency <= 32, "KvPressureVictims::mask holds one bit per resident");
 
 // Every nonempty subset of the eligible residents, ranked: 2^E - 1 sets for E eligible residents.
-// Only a RAM-on target marks a resident suspend_ready, and every RAM-on target admits at most
-// twelve requests, so E <= 12 and the ranking holds at most 4,095 sets.
+// The executor ranks victims only for chunked (RAM-on) execution, and every RAM-on target admits
+// at most twelve requests, so E <= 12 and the ranking holds at most 4,095 sets.
 struct KvPressureVictimOrder {
     std::vector<KvPressureVictims> sets;
 

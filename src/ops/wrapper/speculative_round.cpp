@@ -64,7 +64,7 @@ std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(std::int32
                                                                       std::int32_t min_batch,
                                                                       std::int32_t max_batch) {
     if (token_domain <= 0 || min_drafts <= 0 || max_drafts < min_drafts || min_batch <= 0 ||
-        max_batch < min_batch || max_drafts == std::numeric_limits<std::int32_t>::max()) {
+        max_batch < min_batch || max_drafts >= kSamplerMaxColumns) {
         throw std::invalid_argument("speculative accept workspace: invalid draft interval");
     }
     const std::size_t row_bytes =
@@ -142,7 +142,10 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
     constexpr const char* op = "speculative_accept_greedy_drafts";
     const std::int32_t k     = drafts.ne[0];
     const std::int32_t batch = drafts.ne[1];
-    if (k < 1) { throw std::invalid_argument("speculative_accept_greedy_drafts: K must be >=1"); }
+    if (k < 1 || k >= kSamplerMaxColumns) {
+        throw std::invalid_argument("speculative_accept_greedy_drafts: K must be in [1," +
+                                    std::to_string(kSamplerMaxColumns - 1) + "]");
+    }
     if (batch < 1) {
         throw std::invalid_argument("speculative_accept_greedy_drafts: B must be >=1");
     }

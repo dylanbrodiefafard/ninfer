@@ -164,25 +164,25 @@ int main() {
         check(!ninfer::runtime::persistent_backfill_is_safe(no_lane, two_large, tiny, two_lanes),
               "2-page leftover fit ignored that both lanes are occupied");
 
-    // All sixteen lanes hold completion reservations in a 3M-token pool. The earliest donor
+    // All twenty lanes hold completion reservations in a 4M-token pool. The earliest donor
     // is the last occupied lane, and its full reservation, not just a decode window, matters.
-    constexpr AdmissionResources wide_pool{16, 46875, 0};
+    constexpr AdmissionResources wide_pool{20, 62500, 0};
     constexpr AdmissionResources wide_head{1, 4096, 0};
-    std::array<ActiveAdmissionSnapshot, 16> wide{};
+    std::array<ActiveAdmissionSnapshot, 20> wide{};
     for (std::size_t i = 0; i < wide.size(); ++i) {
-        wide[i] = {.request_id = i + 1, .resources = {1, 2800, 0}, .remaining_work_quanta = 60};
+        wide[i] = {.request_id = i + 1, .resources = {1, 3000, 0}, .remaining_work_quanta = 60};
     }
     wide.back().remaining_work_quanta = 20;
     const auto wide_protection =
-        ninfer::runtime::make_admission_protection(6, 17, wide_head, wide, wide_pool);
-    failures += check(wide_protection.donor_count == 1 && wide_protection.donor_ids[0] == 16 &&
+        ninfer::runtime::make_admission_protection(6, 21, wide_head, wide, wide_pool);
+    failures += check(wide_protection.donor_count == 1 && wide_protection.donor_ids[0] == 20 &&
                           wide_protection.temporal_credit == 20 &&
                           !ninfer::runtime::protected_head_safe_without_temporal(wide_protection,
                                                                                  wide, wide_pool),
-                      "C16 completion reservations did not block behind the earliest release");
+                      "C20 completion reservations did not block behind the earliest release");
     failures += check(ninfer::runtime::protected_head_safe_without_temporal(
-                          wide_protection, std::span(wide).first(15), wide_pool),
-                      "released C16 reservation did not fund the protected request");
+                          wide_protection, std::span(wide).first(19), wide_pool),
+                      "released C20 reservation did not fund the protected request");
 
     // Decode debt state machine: one ready donor in C=3 freezes two admissions. A terminal
     // prefill freeing its lane does not refund debt, so a continuous stream cannot starve decode.

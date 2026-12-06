@@ -133,11 +133,11 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > With two helpers, the primary adds the present hot then cold partial in that fixed order,
 > omitting an absent partial rather than adding zero. Request state has model-defined formats: FP8 sliding-window rings and compressor, Engram and
 > drafter histories in per-lane slots, and FP4 compressed-KV and index-key rows in its paged pool,
-> sized by `--kv-capacity` (at most 3,000,000 tokens; `auto` reserves
-> `max_concurrency × ceil(max_context / 64)` pages and rejects totals above 46,875 pages);
+> sized by `--kv-capacity` (at most 4,000,000 tokens; `auto` reserves
+> `max_concurrency × ceil(max_context / 64)` pages and rejects totals above 62,500 pages);
 > `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
 > sub-chunks of at most 4,096 tokens and is interrupted only at 16,384-token super-chunk
-> boundaries. It serves one to sixteen requests under the same Engine scheduling, retains idle
+> boundaries. It serves one to twenty requests under the same Engine scheduling, retains idle
 > lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; it
 > has no RAM or SSD continuation tier, idle-timeout eviction, live suspension or context
 > checkpoint, and reserves output KV to completion. Its optional DSpark companion, converted from
@@ -221,7 +221,7 @@ Change these rows:
 | `--expert-residency static\|adaptive` and its tuning options | static by default; adaptive in a HIP-enabled build, with or without a helper, over the shared offload runtime (§4.5). `--expert-residency-gate` is not supported |
 | `--ngram-table PATH` | required; the identity's Engram tier file, validated by its header |
 | `--ngram-ram-capacity BYTES` | default 4 GiB (D5); 0 disables |
-| `--kv-capacity` (at most 3,000,000), `--max-context` (at most 1,048,576), `--max-concurrency 1..16`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × ceil(max_context / 64) pages, at most 46,875 pages |
+| `--kv-capacity` (at most 4,000,000), `--max-context` (at most 1,048,576), `--max-concurrency 1..20`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × ceil(max_context / 64) pages, at most 62,500 pages |
 | `--spec none\|dspark`, `--draft-tokens 1..5`, `--adaptive-draft` | DSpark when the companion is present, otherwise off |
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
 | `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
@@ -670,9 +670,10 @@ The index codes and scales are separate planes, so every row stays 16-byte-align
 
 **Capacity.** Output KV is reserved to completion (`prompt + effective_output − 1`,
 `concurrent-inference-architecture.md` §6.2), so the pool must hold every active lane's
-reservation. The ceiling is 46,875 physical pages (3,000,000 tokens). Auto multiplies the lane
-count by the page-rounded context length. At 131,072 context this is 1,572,864 tokens at C12
-and 2,097,152 at C16. At C16 the largest automatic context is 187,456 tokens per lane.
+reservation. The ceiling is 62,500 physical pages (4,000,000 tokens). Auto multiplies the lane
+count by the page-rounded context length. At 131,072 context this is 1,572,864 tokens at C12,
+2,097,152 at C16 and 2,621,440 at C20. At C20 the largest automatic context is 200,000 tokens
+per lane.
 A larger context (up to 1,048,576 per lane) needs reduced concurrency or an explicit pool when
 `auto` exceeds the ceiling. With an explicit pool, the sum of page-rounded reservations limits
 admission independently of the configured lane count.
@@ -847,7 +848,7 @@ independent of context (about 60 MB for selection at any context, §5.1).
 
 | Flash-Next feature | v1 | Reason |
 |---|---|---|
-| C1–C16 Engine scheduling, FIFO ingress, compact batches, prefill interruption at super-chunk boundaries, spare-lane short prefill | yes | the Engine is shared; Qwen remains at C1–C12 |
+| C1–C20 Engine scheduling, FIFO ingress, compact batches, prefill interruption at super-chunk boundaries, spare-lane short prefill | yes | the Engine is shared; Qwen remains at C1–C12 |
 | Retained idle lanes, exact-prefix reuse at the current frontier | yes | 890 B/token: a 64K conversation is 58 MB |
 | Disposable turns (`cache_write: false`) | yes | fork is 5.6 MB plus page copies |
 | Reasoning-token budgets | yes | the close id 128822 |
@@ -4934,7 +4935,12 @@ C20-wide but needs a CUDA device and runs in GPU step 1. Op oracle cases added f
 (S8 linear, pair and grouped at 17, 18, 20, 24, 25; sampler B 20; DSpark B 13, 17, 20; partition
 T 17, 20, 120, 160; helper Op T 17, 20, 96, 120, 160; mailbox IQ payloads T 17, 20, 120, 128,
 160). P5 accepts `--lanes 12|16|20` and `--speed-batches` (ordered, repeated cells), checks
-B 20 against solo and graph/eager, and verifies the dense programmatic edges at T 20.
+B 20 against solo and graph/eager, and verifies the dense programmatic edges at T 20. Pinned
+clang-tidy 22.1.8 on the changed lines: 0 diagnostics. A read-only Opus review found no blocker;
+its fixes: `speculative_accept_greedy_drafts` and its capacity query now reject K > 15 (the
+widened multi-block route would otherwise admit K + 1 = 17..20 columns into the speculative
+kernels' 16-column arrays; product K is at most 7), and stale comments, the admission-policy
+test (now C20 in a 62,500-page pool) and this plan's contract sections were updated.
 
 GPU qualification (scripts and runbook in `out/tmp-s19/` of the worktree, `steps.sh` lists them):
 one R9700 now, about 1 h 45 min locked — CUDA oracles, memcheck, racecheck (never the mailbox),

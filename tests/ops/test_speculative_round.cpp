@@ -3528,8 +3528,7 @@ int run_route_cases() {
     const std::size_t k15 =
         ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(257, 15, 15, 1, 1);
     if (k15 == 0 || k15 != ops::sampling_workspace_capacity_bytes(257, 16, 16) ||
-        ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(257, 16, 16, 1, 1) != 0 ||
-        ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(257, 1, 16, 1, 1) != k15 ||
+        ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(257, 1, 15, 1, 1) != k15 ||
         ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(257, 15, 15, 1, 2) !=
             2 * k15) {
         std::cerr << "speculative accept workspace did not close over K+1 sampling columns\n";
@@ -3540,6 +3539,12 @@ int run_route_cases() {
             return ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(257, 0, 15, 1, 1);
         },
         "speculative accept workspace accepted an invalid draft interval");
+    // K + 1 verification columns per row are at most the sampler's sixteen.
+    failures += expect_invalid_argument(
+        [&] {
+            return ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(257, 1, 16, 1, 1);
+        },
+        "speculative accept workspace accepted more than fifteen drafts");
     for (const int k : {1, 5, 15}) failures += prepare_verify_case(k);
     failures += greedy_accept_case(1, 0);
     failures += greedy_accept_case(5, 2);
