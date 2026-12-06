@@ -5138,6 +5138,22 @@ request, and that partial reports were not written atomically. `268cbfad2` fixes
 timeouts are limited to the task's remaining budget, no tool runs past the deadline, and reports
 are replaced atomically and keep the interrupted level's records.
 
+*DeepSeek vs Flash-Next coding-agent comparison (prepared 2026-12-06, CPU only).* The same
+synthetic minikit tasks run against production Flash-Next (a plain client of port 8002, no locks,
+started by hand at a quiet moment) and against DeepSeek in the GPU window (`serve-step.sh compare`
+next to the suite), with one shared settings file: C1 then C4 (4 and 8 tasks), seeds from 2200,
+`max_tokens` 6144, thinking budget 2048, effort `xhigh` (Flash-Next's default; DeepSeek's alias of
+`max`, so the DeepSeek server is built from `deepseek-xhigh`), temperature 1.5 under each server's
+default p-less sampler, every fourth task on Anthropic, streaming, the same tools and system prompt,
+and one untimed warm-up task per side. `compare_agent_runs.py` reports both runs side by side
+(success per task, call validity and malformed counts, turns, TTFT p50/p95, decode tok/s, wall
+time, tokens) and flags differing settings and tasks cut by time. Differences that cannot be
+removed: each model renders its own chat template and tool-call format (Qwen `<tool_call>` XML,
+DeepSeek DSML), the effort scales differ in meaning, Flash-Next reuses retained prefixes across
+turns (DeepSeek re-prefills each turn) and serves under live user load (its scheduler load is
+sampled), and top-p/top-k/min-p stay at each model's p-less defaults. The S22 smoke now expects
+`xhigh` to be accepted.
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 ## 9. Risks, open questions and user decisions
