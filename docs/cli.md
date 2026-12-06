@@ -612,7 +612,9 @@ encoder's output, so a replayed prompt stores exactly the global KV, encoder sli
 compressor state and Engram history a full prefill stores. Only the decoder's sliding-window rings
 over the last 128 positions, the DSpark drafter's rings built from them, and the first sampled token
 are approximate. A prompt that spans several 16,384-token super-chunks leaves its last 128 tokens
-to the final super-chunk. Expect about half the prefill work for prompts much longer than 128
+to the final super-chunk. An append to a sequence that already holds positions replays its own last
+128 tokens when it has at least that many, and otherwise runs the full forward over the held
+decoder state. Expect about half the prefill work for prompts much longer than 128
 tokens; the gain is smaller at a few thousand tokens, where the 128-token decoder tail still reads
 the decoder's expert weights once.
 

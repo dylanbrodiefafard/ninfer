@@ -861,16 +861,20 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
     }
     constexpr auto kTail       = static_cast<std::size_t>(kReplayTokens);
     constexpr auto kSuperChunk = static_cast<std::size_t>(kSuperChunkTokens);
-    // Bounded replay takes every prompt append to a lane that already holds positions, and a
-    // first prompt longer than one window (a shorter one sees no position before the tail, so its
-    // full forward is the replay). The decoder tail is the append's last 128 tokens, so an append
-    // to a held lane must hold them: a shorter one would need the encoder outputs of held
-    // positions, which the lane does not keep.
+    // Bounded replay takes a first prompt longer than one window (a shorter one sees no position
+    // before the tail, so its full forward is the replay) and an append of at least one window to
+    // a lane that already holds positions; the decoder tail is the append's last 128 tokens. A
+    // shorter append to a held lane runs the full forward as an ordinary continuation: the lane's
+    // decoder rings, written by its decode rounds or by the decoder tail of its last prefill, are
+    // valid for it, whereas replaying it would need the encoder outputs of held positions, which
+    // the lane does not keep. A lane mid-replay continues its replay, whose earlier steps left at
+    // least the whole tail to the completing one.
     const bool replay = options_.prefill_mode == PrefillMode::DecoderReplay &&
-                        (l.replay_pending || l.position > 0 || remaining.size() > kTail);
-    if (replay && remaining.size() < kTail) {
-        throw std::logic_error("DeepSeek program: a bounded-replay prompt append to a lane that "
-                               "holds positions must hold its 128-token decoder tail");
+                        (l.replay_pending || remaining.size() > kTail ||
+                         (l.position > 0 && remaining.size() == kTail));
+    if (l.replay_pending && remaining.size() < kTail) {
+        throw std::logic_error("DeepSeek program: the completing step of a bounded-replay prompt "
+                               "must hold its 128-token decoder tail");
     }
     std::size_t n = std::min(remaining.size(), kSuperChunk);
     if (replay && remaining.size() > kSuperChunk && remaining.size() - kSuperChunk < kTail) {

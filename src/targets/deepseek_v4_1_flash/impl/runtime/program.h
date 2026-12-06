@@ -326,15 +326,16 @@ public:
      * first prompt of at most 128 tokens runs the full forward, which then equals the replay.
      * Encoder state and global KV equal the full forward's; the decoder rings, the DSpark rings
      * (both filled from the tail) and the sampled distribution are the approximation. The tail
-     * reads no decoder state older than itself, so a replayed append to a lane that holds
-     * positions gives the result a replay of the lane's whole sequence would (decode then reads
-     * the tail's rings, as after any prefill). Such an append must hold the whole tail (128
-     * tokens or more; std::logic_error otherwise, before any work): the official rule replays the
-     * last 128 prompt tokens, and the lane keeps no encoder output of positions it holds. A step
-     * that leaves a replayed prompt incomplete appends fewer than kSuperChunkTokens tokens when
-     * needed so that the completing step holds the whole tail, and leaves the lane mid-replay:
-     * its decoder state lags its position, so until the completing step every other forward on
-     * the lane (decode, verify, speculate, append) throws std::logic_error.
+     * reads no decoder state older than itself, so a replayed append of 128 tokens or more to a
+     * lane that holds positions gives the result a replay of the lane's whole sequence would
+     * (decode then reads the tail's rings, as after any prefill). A shorter append to a lane that
+     * holds positions runs the full forward as an ordinary continuation of the lane's decoder
+     * rings, since the lane keeps no encoder output of the held positions a replay of it would
+     * read. A step that leaves a replayed prompt incomplete appends fewer than kSuperChunkTokens
+     * tokens when needed so that the completing step holds the whole tail, and leaves the lane
+     * mid-replay: its decoder state lags its position, so until the completing step every other
+     * forward on the lane (decode, verify, speculate, append) throws std::logic_error, as does a
+     * completing step shorter than the tail.
      */
     [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining,
                                            const RoundMasks* masks = nullptr);

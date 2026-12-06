@@ -740,10 +740,12 @@ encoder, and mHC carries no state across tokens, so the encoder state and global
 forward's. The decoder rings, the DSpark rings (filled from the tail's layer 37–39 features) and
 the first sampled distribution are the approximation. A prompt whose last super-chunk would hold
 fewer than 128 tokens ends the previous one early. A lane mid-replay (encoded past its decoder
-state) refuses every forward but the prompt's next step. An append to a lane that holds positions
-replays its own last 128 tokens and reads no older decoder state, so it equals a replay of the whole
-sequence; a shorter append to a held lane is refused (the official rule replays the last 128
-prompt tokens, and the lane keeps no encoder output of held positions). Prompts of at most 128
+state) refuses every forward but the prompt's next step. An append of at least 128 tokens to a
+lane that holds positions replays its own last 128 tokens and reads no older decoder state, so it
+equals a replay of the whole sequence; a shorter append to a held lane runs the full forward as
+an ordinary continuation: the held lane's decoder rings (from decode or from its last prefill's
+tail) are valid for it, whereas replaying it would need the encoder output of held positions, which
+the lane does not keep. Prompts of at most 128
 tokens, decode, verification, `score` and tooling appends run the full forward. Expected gain (to be
 measured, S20 gate): the 128-column tail still reads almost every decoder expert once, and the
 host-side Engram gather per sub-chunk is not halved, so about ×1.2–1.4 at 4K and ×1.6–1.9 at
@@ -5122,10 +5124,15 @@ implement replay.
   rules: a lane mid-replay refuses decode, verify, speculate and appends; a replayed append to a
   held lane reads no decoder state older than its own tail, so it equals a cold replay of the whole
   sequence (tested bitwise against replay-, full- and cold-history lanes); an append shorter than
-  128 to a held lane is refused, because [TR]'s rule replays the last 128 prompt tokens including
-  cached rows and the lane keeps no encoder output of held positions. Not adopted: running short
-  appends as a full-forward continuation (deviates from [TR] and AMD), a per-lane ring of layer-20
-  inputs in the decode graphs (10–21 MB per lane and a decode-path node for no current caller).
+  128 to a held lane runs the full forward as an ordinary continuation over the lane's decoder
+  rings, which decode or the last prefill's tail wrote and which are valid for it (tested bitwise
+  against a full-forward append of the same suffix to the same history). This departs from [TR]'s
+  rule, which replays the last 128 prompt tokens including cached rows (AMD recomputes their
+  encoder rows); the lane keeps no encoder output of held positions, and the continuation is the
+  exact full forward over a replayed history, so it adds no approximation beyond that history's
+  own. S21 (branch deepseek-s21) keeps `minimum_held_append()` at 1 in both modes accordingly.
+  Not adopted: a per-lane ring of layer-20 inputs in the decode graphs (10–21 MB per lane and a
+  decode-path node), encoder replay for frontier hits.
 
 *Implementation.* `SwaStaging::history` (`SwaHistory::Truncated`) gives `sparse_mqa_attention` a
 window floor at the staging start (one comparison in `window_row`). `Forward` runs an encoder span
@@ -5150,8 +5157,12 @@ comment. Design alternatives (Opus): added the AGENTS.md contract sentence, a sp
 case (4,096 + 50 tokens against 2,000-column sub-chunks), made the reference-replay comparison a
 required gate on a prompt whose tail straddles two sub-chunks, stated the keep buffer's single-step
 lifetime, widened the KL window to 160 positions with first-position reporting, fixed §4.6's
-retention row and the speed claim. Kept the short-append refusal (reviewer preferred full-forward
-continuation; see above). A re-review of the fixes found two low items (a NaN-padded log
+retention row and the speed claim. The short-append rule first refused such appends; on the
+coordinator's decision once S21 (branch deepseek-s21) added retention, it runs them as a
+full-forward continuation (the reviewer's preference; see above). An Opus review of that change
+found the predicate and the continuation's state sound and the new test's logits comparison
+vacuous (the sink-less append runs no head); fixed with a logits sink and an argmax check against
+the sampled token. A re-review of the fixes found two low items (a NaN-padded log
 line in the reference, a stale test comment), both fixed.
 
 *GPU gates (prepared in `out/worktrees/deepseek-s20/out/tmp-s20`, runbook.txt; about 65–85 min of
@@ -5169,8 +5180,9 @@ prefill compute cut with CUDA graphs and up to 12% slower without them (NInfer's
 weight/compute-bound, not launch-bound; the eager tail is ~20 layers × 30–50 launches).
 
 *Follow-ups.* Layer-39 trim to the head row in both modes (AMD; ~5% of the tail, ~2.5% of full
-prefill); overlap the next sub-chunk's Engram gather; when retention lands, short-suffix replay by
-recomputing encoder rows over [L−128, held) without rewriting global KV (AMD's path), and §4.6
+prefill); overlap the next sub-chunk's Engram gather; if short held appends show a quality gap,
+[TR]-style recompute of the encoder rows over [L−128, held) without rewriting global KV (AMD's
+path); §4.6
 exact truncation reuse, which replay makes cheaper (only the 20 encoder layers' rings plus layer
 20's compression need rebuilding, about 127 × 20 rows, then a 128-row decoder tail).
 

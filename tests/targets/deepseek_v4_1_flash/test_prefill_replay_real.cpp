@@ -21,8 +21,9 @@
 //     history and suffix cold, in one prompt: equal as well, since prefill arithmetic does not
 //     depend on where sub-chunks and steps split a sequence (P5 found 4,096- and 512-column
 //     prefill bit-identical);
-//   - short continuation: a replayed suffix shorter than the tail is refused before any work, and
-//     the lane stays decodable.
+//   - short continuation: a suffix shorter than the tail appended to a replayed history runs the
+//     full forward over the held decoder rings, so its logits, sampled token and following decode
+//     rounds equal a full-forward append of the same suffix to the same history bit for bit.
 //
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM. With
 // NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI (a HIP-enabled build) every Program splits its routed
@@ -361,18 +362,45 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         for (const ds::Lane lane : lanes) { program.close_lane(lane); }
     }
 
-    // Short continuation: refused before any work; the lane stays decodable.
+    // Short continuation: a suffix shorter than the tail, appended to a replayed history after a
+    // decode round, is a full-forward continuation. Lane 0 takes it through prefill_step, lane 1
+    // through a full-forward (prefill-route) append; both must agree bit for bit from the suffix
+    // on, which also shows that the step did not take the replay path (whose 50-row decoder tail
+    // would truncate every decoder window at the suffix).
     {
-        const ds::Lane lane       = open(program);
-        const ds::SampledToken at = prefill(program, lane, prompt_tokens(600, 950U)).first;
-        const std::int64_t held   = program.position(lane);
-        require_refusal(
-            [&] { static_cast<void>(program.prefill_step(lane, prompt_tokens(50, 951U))); }, kTail,
-            "a 50-token replayed suffix");
-        require(program.position(lane) == held, "a refused suffix changed the lane");
-        ds::SampledToken next;
-        static_cast<void>(decode_logits(program, lane, at.token, next));
-        program.close_lane(lane);
+        const Tokens history = prompt_tokens(600, 950U);
+        const Tokens suffix  = prompt_tokens(50, 951U);
+        const std::array<ds::Lane, 2> lanes{open(program), open(program)};
+        for (const ds::Lane lane : lanes) {
+            const ds::SampledToken at = prefill(program, lane, history).first;
+            ds::SampledToken next;
+            static_cast<void>(decode_logits(program, lane, at.token, next));
+        }
+        const auto [stepped, stepped_logits] = prefill(program, lanes[0], suffix);
+        // The append runs its head only for a logits sink, which receives its last position.
+        Logits appended_logits;
+        const ds::Program::LogitsSink sink = [&](std::int64_t, std::span<const float> row) {
+            appended_logits.assign(row.begin(), row.end());
+        };
+        program.append(lanes[1], suffix,
+                       {.route = ds::Program::AppendRoute::Prefill, .logits = &sink});
+        require(program.position(lanes[0]) == program.position(lanes[1]),
+                "a short continuation and its append hold different positions");
+        require(bit_equal(stepped_logits, appended_logits),
+                "a short continuation differs from the full-forward append of its suffix");
+        // Greedy lanes (LaneSampling{}): the step samples the argmax of the shared logits.
+        require(argmax(appended_logits) == stepped.token,
+                "a short continuation sampled a token other than its logits' argmax");
+        std::int32_t token = stepped.token;
+        for (std::int32_t step = 0; step < 4; ++step) {
+            std::array<ds::SampledToken, 2> next;
+            const Logits a = decode_logits(program, lanes[0], token, next[0]);
+            const Logits b = decode_logits(program, lanes[1], token, next[1]);
+            require(bit_equal(a, b) && next[0].token == next[1].token,
+                    "decode after a short continuation differs from decode after its append");
+            token = next[0].token;
+        }
+        for (const ds::Lane lane : lanes) { program.close_lane(lane); }
     }
 }
 
