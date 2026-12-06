@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "runtime/contract/generation_recovery.h"
 #include "runtime/contract/published_output.h"
 #include "runtime/contract/types.h"
 #include <ninfer/targets/qwen3_6/generation_recovery.h>
@@ -25,7 +26,6 @@ class Frontend;
 class FrontendTestAccess;
 class PreparedPromptAccess;
 class EncodedHistoryPrepare;
-class GenerationRecoveryContext;
 
 class PreparedPrompt {
 public:
@@ -109,7 +109,7 @@ public:
     [[nodiscard]] bool has_token_grammar() const noexcept;
     [[nodiscard]] bool has_token_masks() const noexcept;
     [[nodiscard]] std::span<const ToolCall> tool_calls() const noexcept;
-    [[nodiscard]] std::shared_ptr<const GenerationRecoveryContext>
+    [[nodiscard]] std::shared_ptr<const runtime::GenerationRecoveryContext>
     generation_recovery_context() const noexcept;
     [[nodiscard]] bool terminal() const noexcept;
     // Read-only snapshot of committed grammar, node-major. Node zero is the
@@ -131,8 +131,8 @@ class Frontend {
 public:
     using PreparedPrompt  = qwen3_6::PreparedPrompt;
     using OutputSession   = qwen3_6::OutputSession;
-    using RecoveryContext = GenerationRecoveryContext;
-    using RecoveryNotice  = GenerationRecoveryNotice;
+    using RecoveryContext = runtime::GenerationRecoveryContext;
+    using RecoveryNotice  = runtime::GenerationRecoveryNotice;
 
     static constexpr bool supports_generation_recovery = true;
 
@@ -153,14 +153,18 @@ public:
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
     // Resident prompt prefix plus its matching turn close, the insert fragment, and
     // the selected native generation prologue. Empty if the suffix cannot round-trip.
-    [[nodiscard]] std::optional<PreparedPrompt> splice_recovery_prompt(
-        std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
-        std::shared_ptr<const GenerationRecoveryContext> recovery, bool enable_thinking) const;
+    [[nodiscard]] std::optional<PreparedPrompt>
+    splice_recovery_prompt(std::vector<TokenId> prefix, const PromptInput& source,
+                           std::span<const ChatMessage> insert,
+                           std::shared_ptr<const runtime::GenerationRecoveryContext> recovery,
+                           bool enable_thinking) const;
     // Absolute original prompt plus native suffix growth only. Generated IDs
     // consume the existing output allowance and must not be charged twice.
-    [[nodiscard]] std::uint32_t recovery_prompt_token_bound(
-        const PreparedPrompt& prompt, const GenerationRecoveryContext& context,
-        std::uint32_t maximum_attempts = GenerationRecoveryContext::maximum_attempts) const;
+    [[nodiscard]] std::uint32_t
+    recovery_prompt_token_bound(const PreparedPrompt& prompt,
+                                const runtime::GenerationRecoveryContext& context,
+                                std::uint32_t maximum_attempts =
+                                    runtime::GenerationRecoveryContext::maximum_attempts) const;
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;

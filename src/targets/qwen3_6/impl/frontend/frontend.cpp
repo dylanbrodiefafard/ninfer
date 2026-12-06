@@ -982,7 +982,8 @@ public:
          bool starts_in_reasoning, bool tool_output_enabled_, TokenId reasoning_end_token_,
          std::span<const TokenId> model_stop_tokens_,
          std::shared_ptr<const TokenGrammarData> grammar,
-         std::shared_ptr<const GenerationRecoveryContext> recovery, bool generation_recovery)
+         std::shared_ptr<const runtime::GenerationRecoveryContext> recovery,
+         bool generation_recovery)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           model_stop_tokens(model_stop_tokens_.begin(), model_stop_tokens_.end()),
           preserve_special(output.raw || output.preserve_special_tokens),
@@ -1040,7 +1041,7 @@ public:
     bool preview_ready = false;
     std::unique_ptr<fi::TokenGrammarState> token_grammar;
     std::shared_ptr<const TokenGrammarData> grammar_data;
-    std::shared_ptr<const GenerationRecoveryContext> recovery_context;
+    std::shared_ptr<const runtime::GenerationRecoveryContext> recovery_context;
     ToolPublication tools;
     ToolPublication preview_tools;
 };
@@ -1571,7 +1572,7 @@ std::span<const ToolCall> OutputSession::tool_calls() const noexcept {
     return impl_ ? std::span<const ToolCall>(impl_->tools.calls) : std::span<const ToolCall>{};
 }
 
-std::shared_ptr<const GenerationRecoveryContext>
+std::shared_ptr<const runtime::GenerationRecoveryContext>
 OutputSession::generation_recovery_context() const noexcept {
     return impl_ ? impl_->recovery_context : nullptr;
 }
@@ -1754,7 +1755,7 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
         throw RequestError(RequestErrorKind::InvalidOutputConstraint,
                            "output constraints require a generation prompt");
     }
-    const auto recovery = GenerationRecoveryContext::analyze(input);
+    const auto recovery = runtime::GenerationRecoveryContext::analyze(input);
     const auto finish   = [&](std::unique_ptr<PreparedPromptData> data) {
         data->token_grammar       = grammar;
         data->generation_recovery = recovery;
@@ -1879,10 +1880,12 @@ bool insert_enables_tool_output(const PromptInput& source, std::span<const ChatM
 
 } // namespace
 
-std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt,
-                                                    const GenerationRecoveryContext& context,
-                                                    std::uint32_t maximum_attempts) const {
-    if (!impl_ || !prompt.data_ || maximum_attempts > GenerationRecoveryContext::maximum_attempts) {
+std::uint32_t
+Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt,
+                                      const runtime::GenerationRecoveryContext& context,
+                                      std::uint32_t maximum_attempts) const {
+    if (!impl_ || !prompt.data_ ||
+        maximum_attempts > runtime::GenerationRecoveryContext::maximum_attempts) {
         throw std::invalid_argument("invalid bounded recovery envelope");
     }
     const auto original = checked_token_count(prompt.data_->token_ids.size());
@@ -1941,9 +1944,11 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
     return static_cast<std::uint32_t>(bound);
 }
 
-std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
-    std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
-    std::shared_ptr<const GenerationRecoveryContext> recovery, bool enable_thinking) const {
+std::optional<PreparedPrompt>
+Frontend::splice_recovery_prompt(std::vector<TokenId> prefix, const PromptInput& source,
+                                 std::span<const ChatMessage> insert,
+                                 std::shared_ptr<const runtime::GenerationRecoveryContext> recovery,
+                                 bool enable_thinking) const {
     if (impl_ == nullptr || prefix.empty() || insert.empty()) { return std::nullopt; }
     try {
         std::string thinking_decoded;
@@ -2070,7 +2075,7 @@ PreparedPrompt EncodedHistoryPrepare::prepare(const Frontend& frontend, PromptIn
         throw RequestError(RequestErrorKind::InvalidOutputConstraint,
                            "output constraints require a generation prompt");
     }
-    const auto recovery = GenerationRecoveryContext::analyze(input);
+    const auto recovery = runtime::GenerationRecoveryContext::analyze(input);
     const auto finish   = [&](std::unique_ptr<PreparedPromptData> data) {
         data->token_grammar       = grammar;
         data->generation_recovery = recovery;

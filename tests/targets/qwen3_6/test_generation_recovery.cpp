@@ -1,4 +1,5 @@
 #include <ninfer/targets/qwen3_6/generation_recovery.h>
+#include "runtime/contract/generation_recovery.h"
 #include "runtime/contract/reasoning_recovery.h"
 #include "runtime/engine/recovery_prefill.h"
 #include <algorithm>
@@ -8,7 +9,7 @@
 #include <vector>
 
 using namespace ninfer;
-using ninfer::targets::qwen3_6::GenerationRecoveryContext;
+using ninfer::runtime::GenerationRecoveryContext;
 using ninfer::runtime::RecoveryPrefillInput;
 using ninfer::runtime::RecoveryPrefillRoute;
 using ninfer::runtime::kRecoveryBudgetExhausted;
@@ -199,8 +200,8 @@ int main() {
           "attempt 2 did not stack a distinct system notice");
     check(notice[0].role != ChatRole::User && stored.messages.size() > notice.size(),
           "history was a prefix of the reasoning insert");
-    const auto replay_notice = context->recovery_insert(
-        {}, 1, ninfer::targets::qwen3_6::GenerationRecoveryNotice::ReasoningReplay);
+    const auto replay_notice =
+        context->recovery_insert({}, 1, ninfer::runtime::GenerationRecoveryNotice::ReasoningReplay);
     check(replay_notice.size() == 1 && replay_notice[0].tool_calls.empty() &&
               replay_notice[0].role == ChatRole::System &&
               replay_notice[0].parts[0].text.find(

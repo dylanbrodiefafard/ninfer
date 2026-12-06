@@ -9,7 +9,7 @@
 #include "ninfer/ops/sampling.h"
 #include "core/decode_graph.h"
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
-#include <ninfer/targets/qwen3_6/generation_recovery.h>
+#include "runtime/contract/generation_recovery.h"
 #include <ninfer/targets/qwen3_6/round_state.h>
 
 #include "targets/qwen3_6/impl/runtime/adaptive_draft.h"
