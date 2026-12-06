@@ -2057,7 +2057,8 @@ estimator batch-wide. Total tok/s:
 
 Per-request widths pay where rows differ, which is the serving case: about +10-12% on mixed
 batches and +2-5% on uniform content, provided packed verification costs what its token total
-costs. Uniform round times are not linear in tokens (C8: 15.2 ms at K5, 19.3 at K6), so the
+costs. Most of that came from round-time steps that §9.14 then removed; the regenerated
+estimate and the decision are in §9.14. Uniform round times are not linear in tokens (C8: 15.2 ms at K5, 19.3 at K6), so the
 packed route's real cost per total is the first thing the design must establish.
 
 ### 9.14 Verification-band route crossovers (2026-12-06)
@@ -2087,8 +2088,22 @@ verification at C >= 5 runs 33-96 tokens. Two were fixed; both are measured in E
   C8 K3 and C1 K7 unchanged.
 
 Together the three fixes take C8 K7 from 21.4 to 17.6 ms (-18%) and C12 K4 from 20.8 to 17.3 ms
-(-17%). The §9.13 headroom table predates them and must be regenerated before the per-request
-width experiment is judged.
+(-17%).
+
+Rejected: a 48-column small-T tile for the Qwen4 FP8 GDN input projection at T = 41-48 (its
+small-T route ends at 40, a Flash-Next frontier). The cold-weight Op bench put it at 41.0 against
+51.2 us (-20%) and slicing at 40 columns at no gain, but Engine rounds of 41-48 tokens did not
+move (C8 K5 -0.7%, C6 K7 +0.4%, C12 K3 -0.4%, two interleaved repeats).
+
+**Goal 5 decision (per-request width).** Regenerated on this baseline (same method as §9.13), the
+per-row picker over the best fixed arm: C4 prose +2.6%, code +2.2%, half/half +6.6%; C8 prose
++0.8%, code +3.9%, half/half +4.8% (best fixed C8: prose 1,603, code 2,610, mixed 2,122 tok/s,
+against 1,556 / 2,297 / 1,977 before the fixes). That is before the packed route's own shape cost
+(the design predicts +0.5-1.3% per round) and with a replay estimator that saw full K7 walks.
+The design's acceptance bar is +6% on mixed content at C4 and C8 with no cell below -1%
+(`out/qwen4/designs/per_request_width_design.md`, about 4K changed lines); C8 already misses it
+in replay. Not pursued: the batch-wide picker stays. Revisit if serving logs show batches whose
+rows differ more than half prose, half code.
 
 ## 10. Risks
 
