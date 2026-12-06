@@ -180,8 +180,8 @@ lists the mapping) with completion reservation and chunked execution off:
   and a native-format splice (the failed turn closed with empty reasoning and content, the
   rejected DSML batch or a system notice, the generation header). A retry retains its lane and
   `copy_reusable_prompt` returns the prompt, so the spliced plan resumes at the turn checkpoint;
-  the splice's completing step keeps that checkpoint (`TurnCheckpoint::KeepExisting`), which the
-  client's next turn extends.
+  a splice that rewound its lane there keeps that checkpoint in its completing step
+  (`TurnCheckpoint::KeepExisting`), since the client's next turn extends it.
   `decode_batch` arms the cycle exit of reasoning p-less rows and reports it in
   `cycle_exclusions`.
 - **Host tiers.** With the opt-in RAM tier (owned by `runtime::kv_tiers::HostTiers`, to which the

@@ -233,7 +233,9 @@ public:
      * (chat_encoding.h render_recovery_suffix). The result equals prepare() of the conversation
      * with those turns added: without declared tools and preserve_thinking, where the encoder
      * drops the failed turn's reasoning, the prefix's reasoning-opening header token becomes the
-     * closed one instead of being followed by the reasoning close. The prompt keeps `source`'s
+     * closed one instead of being followed by the reasoning close. The exception is such a
+     * conversation ending with tool results, whose native render would also drop reasoning inside
+     * the resident prefix: it keeps the reasoning-kept splice. The prompt keeps `source`'s
      * tools and output constraint, carries `recovery` and is a recovery_splice(). nullopt when the
      * prefix does not end with a generation header, the insert is not of that shape, or it does
      * not render.

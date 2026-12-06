@@ -205,9 +205,9 @@ struct PrefillStep {
 
 /** Whether the prefill_step that completes a prompt takes the lane's turn checkpoint at the
  *  prompt's last position minus one (Capture) or leaves the lane's existing checkpoint in place
- *  (KeepExisting; a lane without one captures). A generation-recovery splice keeps the checkpoint
- *  of the prompt it retries, which the client's next turn extends; no later turn shares the
- *  splice's own last position. */
+ *  (KeepExisting; a lane without one captures). A generation-recovery splice that rewinds its
+ *  lane to the turn checkpoint of the prompt it retries keeps it, since the client's next turn
+ *  extends it and no later turn shares the splice's own last position. */
 enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting };
 
 /**

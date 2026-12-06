@@ -65,7 +65,8 @@
 // retry retains its lane and continues it at the turn checkpoint of its prompt (the spliced prompt
 // drops the failed attempt's tokens), so only the closing turn, the feedback and the generation
 // header are prefilled, and keeps that checkpoint (TurnCheckpoint::KeepExisting), which the
-// client's next turn extends. While a request reasons, each decode round arms the cycle exit of its
+// client's next turn extends; a retry resumed elsewhere (its lane's frontier, a host tier entry or
+// cold) takes its own. While a request reasons, each decode round arms the cycle exit of its
 // first sampled token (runtime/contract/typical_cycle.h).
 //
 // Host KV tiers (opt-in --kv-ram-capacity, with the SSD tier --kv-disk-* behind it): before the
@@ -128,8 +129,9 @@ private:
     bool reuse_ = false;
     // False: a disposable turn, which forks a retained lane instead of consuming it.
     bool cache_write_ = true;
-    // The prompt is a generation-recovery splice: its completing step keeps the lane's turn
-    // checkpoint (Program's TurnCheckpoint::KeepExisting) instead of taking its own.
+    // The prompt is a generation-recovery splice: when it rewinds its retained lane to the turn
+    // checkpoint, its completing step keeps that checkpoint (Program's
+    // TurnCheckpoint::KeepExisting) instead of taking its own.
     bool recovery_splice_ = false;
 };
 

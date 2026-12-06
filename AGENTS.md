@@ -181,8 +181,8 @@ that continued a retained lane or tier entry returns the lane to retention at th
 which the continuation made its turn checkpoint. Generation recovery (cycle exit and the
 repeated-reasoning, duplicate-tool and reasoning-limit retries) runs in the native format: the
 failed turn closes empty or with the rejected DSML batch, feedback follows as `<tool_result>` or
-system turns, and the retry resumes at and keeps the original turn checkpoint. Chunked execution stays off; it has no
-idle eviction, suspension, system-prompt entries or context-checkpoint ladder. Its DSpark
+system turns, and a retry resumed at its lane's turn checkpoint keeps it. Chunked execution stays
+off; it has no idle eviction, suspension, system-prompt entries or context-checkpoint ladder. Its DSpark
 companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–16 run adaptive
 K0. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse

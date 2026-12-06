@@ -746,9 +746,18 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     if (!reasoning_open || insert.empty()) { return std::nullopt; }
     // Without declared tools and preserved reasoning, the encoder drops the reasoning of every
     // assistant turn before the latest user or system turn, which the inserted notice becomes:
-    // the failed turn renders with the closed generation header and no reasoning. Its header
-    // token is replaced in place; a retry resumes at the turn checkpoint before it either way.
-    if (*reasoning_open && !source.options.preserve_thinking && source.options.tool_jsons.empty()) {
+    // when the source ends with that latest turn, only the failed turn changes, rendering with
+    // the closed generation header and no reasoning, so its header token is replaced in place (a
+    // retry resumes at the turn checkpoint before it either way). A source ending with tool
+    // results would also drop earlier turns' reasoning in the prefix; it keeps the reasoning-kept
+    // splice.
+    const bool source_ends_turn =
+        !source.messages.empty() &&
+        (source.messages.back().role == ChatRole::User ||
+         (source.messages.size() > 1 && (source.messages.back().role == ChatRole::System ||
+                                         source.messages.back().role == ChatRole::Developer)));
+    if (*reasoning_open && !source.options.preserve_thinking && source.options.tool_jsons.empty() &&
+        source_ends_turn) {
         prefix.back()  = fi::kThinkCloseToken;
         reasoning_open = false;
     }

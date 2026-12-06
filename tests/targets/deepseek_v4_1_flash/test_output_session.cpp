@@ -258,6 +258,18 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
                       prepared_tokens(frontend, chat_two),
               "a second dropped-reasoning splice is the native conversation");
         check(!prompt.recovery_splice(), "a prepared prompt is not a splice");
+
+        // Ending with tool results, the native render would also drop reasoning in the resident
+        // prefix: the splice keeps the prefix whole and closes the open reasoning after it.
+        ninfer::PromptInput tool_tail = input;
+        tool_tail.options.tool_jsons.clear();
+        tool_tail.options.preserve_thinking = false;
+        const Tokens tail_ids               = prepared_tokens(frontend, tool_tail);
+        const std::optional<ds::PreparedPrompt> kept =
+            frontend.splice_recovery_prompt(tail_ids, tool_tail, notice, context, true);
+        check(kept && std::equal(tail_ids.begin(), tail_ids.end(), kept->token_ids().begin()) &&
+                  kept->token_ids()[tail_ids.size()] == fi::kThinkCloseToken,
+              "a splice after tool results keeps its prefix and closes the reasoning");
     }
     check(!frontend.splice_recovery_prompt(Tokens(prompt_ids.begin(), prompt_ids.end() - 1), input,
                                            notice, context, true) &&

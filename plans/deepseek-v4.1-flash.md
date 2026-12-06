@@ -5300,12 +5300,16 @@ CPU-checked; GPU gates pending).** Branch `deepseek-s24` off `4a2c4c884` (S21b);
   per-lane pinned host spill of the old checkpoint, exact at ~0.2 ms; kept as is because only a
   regenerate after a cancelled frontier continuation needs it).
 - `2ef8820bf` docs: serving.md, concurrent-inference-architecture.md, AGENTS.md.
-- Review fixes (follow-up commit): a splice's completing step keeps the lane's turn checkpoint
+- Review fixes (`e74b9d027` and a re-review follow-up): a splice that rewinds its own VRAM lane to
+  the turn checkpoint keeps it in its completing step
   (`Program::TurnCheckpoint::KeepExisting`, from `PreparedPrompt::recovery_splice`), so the
   client's next turn, which re-renders the original conversation, still resumes at P-1 instead of
   re-prefilling the whole context; without tools or preserved reasoning the splice rewrites the
   prefix's header token to the closed one, so it equals the encoder's drop-thinking render
-  (tested for two attempts); failed rows report no cycle exclusion; docs corrected.
+  (tested for two attempts; a conversation ending with tool results keeps the reasoning-kept
+  splice, since its native render would change the resident prefix); a retry resumed at a
+  frontier, host entry or cold captures its own checkpoint; failed rows report no cycle
+  exclusion; docs corrected.
 - Known limit (shared executor, as Flash-Next RAM-off): outside chunked execution a retry must fit
   the pages the original request admitted, so a `ReasoningLimitAction::Retry` with a budget below
   the notice suffix (~170 tokens beyond the page slack) exhausts instead of retrying. The Engine
@@ -5324,8 +5328,11 @@ container, as in S21b); format via the commit hook. Reviews (Opus, read-only): c
 no high-severity issue (no state/token divergence; four medium/low: checkpoint loss on revert,
 drop-thinking splice, the Retry page limit, failed-row exclusions; all fixed or documented above);
 design kept the ownership move, splice shape, revert design and unconditional suspension, and
-asked for the kept retry checkpoint and the exact drop-thinking header (both done). GPU gates
-(`out/tmp-s24/runbook.txt`, ~56-78 min): device unit tests (the scripted-Program DeepSeek recovery
+asked for the kept retry checkpoint and the exact drop-thinking header (both done); the
+re-review of the fix found no correctness bug and narrowed both (keep only on a VRAM checkpoint
+rewind; no rewrite after tool results), done. GPU gates
+(`out/tmp-s24/runbook.txt`, ~56-78 min; Engine tests use the `-dspark` artifact, since the base
+artifact has no DSpark companion and the suites open DSpark Engines): device unit tests (the scripted-Program DeepSeek recovery
 executor test: duplicate-call, repeated-reasoning and limit retries), `--prefill` (100K
 interruption with TTFT and bitwise outputs; cancel revert at frontier and checkpoint, plain and
 DSpark), the S21 suite, `--kv-tiers`, the 27B recovery KV test, and a served re-run of the S22 P8

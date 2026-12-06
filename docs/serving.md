@@ -664,11 +664,12 @@ end-of-sentence token); a duplicate-tool retry closes it with the rejected DSML 
 call answered by a `<tool_result>` feedback block in the following user turn, and a reasoning
 retry appends the engine notice as a mid-conversation system turn. The generation header
 follows. Each splice equals the native render of the conversation with those turns added: without
-tools or preserved reasoning, the failed turn's header becomes the closed `<｜Assistant｜></think>`
-the encoder gives an assistant turn before the notice. The retry resumes the retained lane at its
-turn checkpoint (the prompt's last position minus one), so it prefills only the closing turn, the
-feedback and the header, and keeps that checkpoint, so the client's next turn, which re-renders
-the original conversation, reuses it. The cycle
+tools or preserved reasoning, the failed turn's header becomes the closed
+`<｜Assistant｜></think>` the encoder gives an assistant turn before the notice (a conversation
+that ends with tool results keeps the reasoning-kept splice instead). The retry resumes the
+retained lane at its turn checkpoint (the prompt's last position minus one), so it prefills only
+the closing turn, the feedback and the header, and keeps that checkpoint, so the client's next
+turn, which re-renders the original conversation, reuses it. The cycle
 exit never excludes the dedicated `</think>` token or a stop token. DeepSeek has no reasoning
 replay, so framing repair never triggers.
 
@@ -1433,7 +1434,7 @@ retained lane or a RAM/SSD entry and is cancelled during its prefill returns tha
 retention at the state it resumed (its frontier, or its turn checkpoint), so the next turn reuses
 it. A continuation at the frontier makes that state the lane's turn checkpoint when it starts, so
 after a revert, until the lane's next completed prompt, a request that shares only the tokens
-before the previous prompt's last position (a regenerated reply) prefills cold.
+before the previous prompt's last position (a regenerated reply) cannot resume on that lane.
 
 qwen3.8-flash-next runs the same scheduler with its own Program: an ordinary decode round replays
 one graph; DFlash2 uses two graphs around the host n-gram gather, over all decode-ready lanes
