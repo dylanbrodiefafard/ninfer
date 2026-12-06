@@ -135,6 +135,8 @@ Options:
                        DFlash2 (pipeline-check and lanes-time require it)
   --draft-tokens K     fixed K in [0,7]; lanes-bench also uses it as the adaptive ceiling
   --adaptive-draft     lanes-bench: the online arm picker over K0..--draft-tokens
+  --speculation-log    lanes-bench: write each concurrency's Engine speculation log (rounds,
+                       arms, acceptance, device round times) to c<C>/speculation.jsonl
   --interleave N       lanes-check: interleave an N-token prefill with the B=2 decode rounds
   --interleave-tokens PATH  raw I32 tokens of the interleaved prompt (N + 1024 tokens)
   --prompt-offset K    lanes-bench, lanes-trace and lanes-time: row i takes prompt i + K (default 0)
@@ -304,6 +306,8 @@ struct Options {
     bool expert_adaptive = false;
 #endif
     std::filesystem::path expert_route_profile;
+    // lanes-bench: write c<C>/speculation.jsonl for every concurrency.
+    bool speculation_log = false;
     std::optional<BenchSampler> bench_sampler;
     std::optional<float> bench_temperature;
     std::optional<std::uint64_t> bench_seed;
@@ -410,6 +414,8 @@ Options parse(std::span<char*> args) {
             options.speculative.draft_tokens = static_cast<std::uint32_t>(parse_int(value(), flag));
         } else if (flag == "--adaptive-draft") {
             options.speculative.adaptive_draft = true;
+        } else if (flag == "--speculation-log") {
+            options.speculation_log = true;
         } else if (flag == "--helper-pipeline") {
             const std::string_view which = value();
             if (which != "on" && which != "off") {
@@ -573,6 +579,9 @@ Options parse(std::span<char*> args) {
                                     "--expert-helper-pci");
     }
 #endif
+    if (options.speculation_log && !options.lanes_bench_mode) {
+        throw std::invalid_argument("--speculation-log applies only to lanes-bench");
+    }
     if (!options.expert_route_profile.empty() && !options.lanes_time_mode) {
         throw std::invalid_argument("--expert-route-profile applies only to lanes-time");
     }

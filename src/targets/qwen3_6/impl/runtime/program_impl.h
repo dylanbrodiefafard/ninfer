@@ -5710,24 +5710,24 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                 const std::uint32_t budget_extent = std::min(next_budget, next_cap);
                 next_caps[row]                    = budget_extent;
                 next_length = std::max(next_length, base_E + static_cast<std::uint32_t>(count_i));
-                if (extent > 0) {
-                    if (lanes.size() == 1) {
-                        if (budget_extent > 0) {
-                            runtime::AdaptiveDraftConfig cfg;
-                            cfg.hop_rates      = hop_rates();
-                            cfg.captured_ks    = arms;
-                            cfg.round_time     = &adaptive_t_by_batch[batch_idx];
-                            cfg.length_tokens  = base_E + static_cast<std::uint32_t>(count_i);
-                            cfg.switch_seconds = kAdaptiveSwitchSeconds;
-                            (void)runtime::adaptive_draft_next(
-                                cfg, request.adaptive, static_cast<std::uint32_t>(accepted_i),
-                                extent, budget_extent, batch_arm, explore_k.has_value());
-                        }
-                    } else {
-                        runtime::adaptive_record_round(
-                            request.adaptive, static_cast<std::uint32_t>(accepted_i), extent,
-                            batch_arm, hop_rates(), explore_k.has_value());
+                // A row that drafted nothing is recorded as well: its round ages the request's
+                // content factors (adaptive_draft.h).
+                if (lanes.size() == 1) {
+                    if (budget_extent > 0) {
+                        runtime::AdaptiveDraftConfig cfg;
+                        cfg.hop_rates      = hop_rates();
+                        cfg.captured_ks    = arms;
+                        cfg.round_time     = &adaptive_t_by_batch[batch_idx];
+                        cfg.length_tokens  = base_E + static_cast<std::uint32_t>(count_i);
+                        cfg.switch_seconds = kAdaptiveSwitchSeconds;
+                        (void)runtime::adaptive_draft_next(
+                            cfg, request.adaptive, static_cast<std::uint32_t>(accepted_i), extent,
+                            budget_extent, batch_arm, explore_k.has_value());
                     }
+                } else {
+                    runtime::adaptive_record_round(request.adaptive,
+                                                   static_cast<std::uint32_t>(accepted_i), extent,
+                                                   batch_arm, hop_rates(), explore_k.has_value());
                 }
             }
             request.speculative_stats.live_draft_tokens =

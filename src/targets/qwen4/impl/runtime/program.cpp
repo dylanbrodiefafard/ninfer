@@ -1481,6 +1481,7 @@ ProgramMemory Program::memory() const noexcept {
             static_cast<std::size_t>(residency_.flex_slots()) *
             static_cast<std::size_t>(expert_record_bytes(ops::MoeExpertCodec::F3G32)),
 #endif
+        .graph_bytes = forward_.graph_memory().bytes(),
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         .helper = helper_ ? std::optional<ExpertHelperMemory>(helper_->memory()) : std::nullopt,
 #endif

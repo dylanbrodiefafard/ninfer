@@ -115,6 +115,24 @@ void dflash_program_cases(const Inputs& inputs) {
         }
         const auto chosen = settle(lanes, anchors, limits);
         require(chosen >= 0 && chosen <= fn::kDflashMaxK, "the picker left the captured arms");
+        // A round in which a row drafts nothing still ages its content factors by one discount,
+        // so a request held at K0 by a run of rejections relaxes toward the engine-global hazards
+        // instead of staying there.
+        const auto aged = program.state().dflash_lane(lanes[0]).adaptive;
+        require(std::any_of(std::begin(aged.hazard_expected), std::end(aged.hazard_expected),
+                            [](float expected) { return expected > 0.0F; }),
+                "the drafting rounds left no content evidence to age");
+        program.force_adaptive_arm(0);
+        require(settle(lanes, anchors, limits) == 0, "the forced K0 round drafted");
+        program.force_adaptive_arm(std::nullopt);
+        const auto& relaxed = program.state().dflash_lane(lanes[0]).adaptive;
+        for (std::size_t hop = 0; hop < ninfer::runtime::kAdaptiveMaxHops; ++hop) {
+            require(relaxed.hazard_failures[hop] ==
+                            aged.hazard_failures[hop] * ninfer::runtime::kAdaptiveDiscount &&
+                        relaxed.hazard_expected[hop] ==
+                            aged.hazard_expected[hop] * ninfer::runtime::kAdaptiveDiscount,
+                    "a K0 round did not age the request's content factors");
+        }
         // Round time is per batch size, so a lone request starts measuring again at K0.
         require(settle(std::span(lanes).first(1), std::span(anchors).first(1),
                        std::span(limits).first(1)) == 0,

@@ -23,7 +23,7 @@ measurements of this target; a stage gate replaces each one with a measurement.
 | S7a DFlash2 against MTP | not started | |
 | S7b kernel tuning | first decode-round profile with bounds done; no tuning yet | §9.7b |
 | S7c drafter correctness oracle | superseded by the engine tap A/B: the drafter was trained on layer L+1's gated read (AL 3.36 → 4.39 in distribution); the engine uses that tap | §9.7c, §9.7d |
-| S8 memory, placement, speed | placement done: every record resident in a fixed VRAM slot, an automatic prior-ranked host tail only when the measured budget cannot hold them; the C1–C12 600K speed table and the n-gram RAM tier default are open | §7, §9.8 |
+| S8 memory, placement, speed | done: every record resident in a fixed VRAM slot (host tail only when the measured budget cannot hold them); Section 6 total confirmed at C8/600K; C1–C12 600K speed measured; the n-gram RAM tier stays off by default; the picker's K0 lock fixed | §7, §7.1, §9.8 |
 | S9 serving | partly done: the chat template landed in S6; the rest is open | §9.6 finding 4 |
 | Hard retrieval suite | never run (§1.4 c) | |
 
@@ -36,15 +36,16 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
      card defers to an unpublished SGLang day-0 build), so the `dflash-acceptance` Engine test
      guards it. Flash-Next keeps the stream mean until it is re-measured with its own artifact.
    - The shared online picker replaces the static speculation tables for both Qwen4-family
-     identities and is within the best fixed arm's run-to-run spread on the docs panel at C1, C4
-     and C8, and +1.7% against fixed K7 on warm chat at C1.
+     identities. After the K0-lock fix (§9.8) it is within noise of the best fixed arm at C4,
+     2.4% behind fixed K1 at C12 (exploration of the expensive arms), and within a few percent
+     at C1, where five seeds cannot resolve the difference.
    - Open: the CPU oracle `tools/reference/qwen4_35b_a3b/dflash2.py` remains unvalidated and is
      no longer needed to decide the tap.
-2. **S8.**
-   - Placement and the cold-start misses: done (§9.8).
-   - Let the adaptive policy turn the drafter off at high concurrency: it loses at C12, and K0
-     costs 2–9% (§9.7 finding 3).
-   - Measure p-less speed at C1 to C12 at 600K, and decide the n-gram RAM tier default (§7.1).
+2. **S8: done** (§9.8). With resident experts, drafting wins at every C (fixed K1 beats plain
+   decode by 13% at C12), so §9.7 finding 3's "drafter off at high concurrency" no longer
+   applies. Picker follow-ups, which are shared with Qwen3.8-27B and need its artifact to
+   re-measure: the exploration band lets K5–K7 explore at C12 (§9.8 finding 6), and an
+   Engine-side slow round after prefill can corrupt an arm's single timing sample (finding 7).
 3. **S7b.** Tune Ops to 80% of their `tools.kdev` bounds (`docs/maintainer/kernel-iteration.md`),
    in the §9.7b order:
    1. fuse the MoE control chain (14–20% of a round, launch bound);
@@ -232,9 +233,10 @@ and diagnose before §1.4.
 
 ### 1.4 Validation after conversion
 
-GPU checks, in order. Each records its result in a new subsection `§9.8 Portable conversion
-qualification (<date>)` with the hardware, driver, CUDA version, commit, converter receipt
-digests and the numbers named below. A check that fails its criterion stops the sequence.
+GPU checks, in order. Each records its result in a new subsection `Portable conversion
+qualification (<date>)` after the stage results of Section 9, with the hardware, driver, CUDA
+version, commit, converter receipt digests and the numbers named below. A check that fails its
+criterion stops the sequence.
 
 **(a) KL against BF16.**
 
@@ -244,7 +246,7 @@ digests and the numbers named below. A check that fails its criterion stops the 
      `git ls-files 'src/*.cpp' 'src/*.cu' 'src/*.h'` (git pathspecs match recursively);
    - for each source, concatenate the files in sorted path order, separated by `"\n\n"`, and
      tokenize the whole string with
-     `tokenizers.Tokenizer.from_file("$MODELS/qwen4-35b-a3b-bf16/tokenizer.json")`,
+     `tokenizers.Tokenizer.from_file("$MODELS/qwen4-35b-a3b-bf16/tokenizer-compat/tokenizer.json")`,
      `encode(text, add_special_tokens=False)`;
    - cut the ids into consecutive 2048-token windows (W windows) and keep windows
      `floor(i * W / 8)` for `i = 0..7`;
@@ -660,7 +662,9 @@ artifact itself may stay on the pool, because it is read once at startup.
 The row width becomes 128, so a 130-byte record and 31 records per page. The default host
 footprint is the row cache alone: 2^20 rows, about 130 MB. `--ngram-ram-capacity` stays off by
 default, as for Flash-Next. S8 measures the miss rate and round time with the tier off, at 1 GiB
-and at 4 GiB; the default grows only if a larger tier gives a large decode speedup.
+and at 4 GiB; the default grows only if a larger tier gives a large decode speedup. It did not
+(§9.8): 4 GiB cuts prose rounds by 5–6% at C8/C12 and code or C1 rounds by at most 1%, so the
+tier stays an opt-in for prose-heavy serving at high concurrency.
 
 Miss cost. Each token reads 16 rows, so a C8 round at verify width 8 makes 1,024 row lookups and a
 C1 K7 round makes 128. On DeepSeek with a 4 GiB tier, code traffic was served almost entirely
@@ -1754,13 +1758,81 @@ server pays it once per batch size.
 **Findings.**
 1. The picker's first measurement of each arm costs one-shot requests up to 14%; timing the arms
    from startup graph replays would remove it, which is picker work, not placement.
-2. No Qwen4 Program reports its graph memory in the Engine's `MemorySummary` (`graphs=0.00 MiB`),
-   although the resident and helper paths measure it.
+2. Resolved: a Qwen4 Program reports the graph memory it measures (resident and helper paths) as
+   `MemorySummary::cuda_graph_observed_bytes`; serve prints `graphs=376.00 MiB` at C8.
 3. The prior's out-of-sample check reuses the S7 prompts; Section 7 states the limit.
 4. `dflash-program` failed intermittently on both builds (baseline 6 of 12 runs, resident 17 of
    19): its free-picker run required every transaction kind, which held under the deterministic
    K table but not under the timing-driven online picker of `27031ab6d`. The coverage
    requirement now applies only to fixed and forced arms; the free run keeps its state checks.
+5. The adaptive picker could lock a request at K0 (fixed below).
+6. At C12 adaptive is 2.4% behind fixed K1, repeatably (1,799–1,805 against 1,843–1,844 tok/s,
+   1,024 outputs per row). The speculation log attributes it to the non-K1 rounds: about 50 of
+   654, with K5–K7 at 4–7 rounds each, which cost about twice a K1 round. With the engine-global
+   hazards near their prior, K7's content-neutral rate sits at the exploration band (0.75 of the
+   best arm's), so it is not thinned. The band and rate are shared with Qwen3.8-27B; retune only
+   with both targets measured.
+7. A slow round of about +2.6 ms appears among the first few decode rounds after a prefill in
+   Engine runs only (Program-level runs show at most +0.9 ms). The device timer spans graph A,
+   the host n-gram gather and graph B. When it lands on an arm's single measurement sample, the
+   arm looks slow until its evidence expires (about 710 rounds). Cause not established.
+
+**C1–C12 at 600K** (lanes-bench, docs prompts 0–11, p-less 1.5, seed 7, 512 outputs per row,
+one run, before the K0-lock fix; decode tok/s and accepted tokens per round):
+
+| Arm | C1 | C2 | C4 | C6 | C8 | C12 |
+|---|---:|---:|---:|---:|---:|---:|
+| none | 251.4 | 465.2 | 784.2 | 1049.8 | 1268.4 | 1634.0 |
+| K0 | 254.8 | 451.0 | 782.0 | 1025.1 | 1233.8 | 1604.0 |
+| K1 | 342.1 / 1.69 | 594.5 / 1.70 | 950.0 / 1.68 | **1229.3** / 1.65 | 1482.2 / 1.64 | **1849.9** / 1.64 |
+| K2 | 382.4 / 2.00 | 679.3 / 2.16 | **1082.8** / 2.17 | 1228.2 / 2.05 | **1505.1** / 2.00 | 1685.4 / 2.01 |
+| K3 | 398.1 / 2.21 | 714.9 / 2.38 | 1023.2 / 2.20 | 1144.9 / 2.16 | 1385.4 / 2.16 | 1548.2 / 2.15 |
+| K4 | **486.7** / 2.84 | **756.1** / 2.78 | 1011.2 / 2.53 | 1151.5 / 2.27 | 1170.0 / 2.23 | 1202.9 / 2.16 |
+| K5 | 401.0 / 2.46 | 674.6 / 2.58 | 923.0 / 2.59 | 974.7 / 2.39 | 1078.9 / 2.25 | 1126.0 / 2.34 |
+| K6 | 440.0 / 2.81 | 659.5 / 2.65 | 878.1 / 2.67 | 928.0 / 2.45 | 928.2 / 2.43 | 1022.0 / 2.33 |
+| K7 | 449.5 / 2.99 | 638.2 / 2.70 | 878.3 / 2.70 | 829.4 / 2.40 | 838.1 / 2.30 | 941.1 / 2.33 |
+| adaptive | 312.7 / 2.49 | 706.1 / 2.80 | 1030.1 / 2.23 | 1212.7 / 2.03 | 1482.4 / 2.13 | 1721.9 / 1.65 |
+
+Seeded p-less output is deterministic for a fixed arm but differs between arms, so a C1 cell
+compares different texts: over seeds 1–5 one prompt's K4 ranged from 329 to 617 tok/s. The C1
+adaptive cell spent 272 of 368 rounds at K0, the lock below.
+
+**K0 lock.** On prose, runs of 5–7 hop-0 rejections are common. After one, K0 rightly wins, but a
+K0 round drafts nothing, and the Programs recorded only drafting rows. The request's content
+factor therefore stopped ageing and only exploration rounds (about one in 41 at C1) could move
+it. Every round a row takes part in now ages its content factors, drafting or not
+(`adaptive_draft.h`; Qwen4 and Qwen3.8-27B Programs), and the `dflash-program` Engine test checks
+that a forced K0 round ages them by exactly one discount; the check fails without the fix. After
+the fix (prompt sets 0 and 4, 1,024 outputs per row, adaptive against the best fixed arm):
+
+| Prompts | C1 | C4 | C12 |
+|---|---|---|---|
+| 0 | 471.5 vs K4 463.0 (+1.8%) | 1082.3 vs K2 1086.0 (−0.3%) | 1797.2 vs K1 1847.0 (−2.7%) |
+| 4 | 358.8 vs K7 410.7 (−12.6%) | 1057.0 vs K2 1014.5 (+4.2%) | 1782.7 vs K1 1818.3 (−2.0%) |
+
+Means over seeds 1–5 at C1: prompt 0, adaptive 430.8 against K4 461.0 (best mean); prompt 4,
+408.8 against K4 415.2. The per-arm spread across seeds (up to ±30%) leaves a few-percent C1
+difference unresolved.
+
+**N-gram RAM tier** (lanes-time, teacher-forced K3, 4,096-token prompts, 1,024 rounds after 20
+warm-up; median round ms and page reads per round; row lookups are identical across tiers):
+
+| Prompts | Tier | C1 | C8 | C12 |
+|---|---|---|---|---|
+| prose | off | 5.40 / 35 | 11.69 / 315 | 16.00 / 437 |
+| prose | 1 GiB | 5.40 / 32 | 11.54 / 296 | 15.66 / 411 |
+| prose | 4 GiB | 5.38 / 26 | 11.05 / 242 | 15.02 / 333 |
+| code | off | 5.33 / 17 | 10.89 / 90 | 15.17 / 260 |
+| code | 4 GiB | 5.32 / 13 | 10.87 / 69 | 14.99 / 199 |
+
+The rows are first read at layer 1, so the gather overlaps only graph A (the embedding and layer
+0) and is otherwise on the critical path. 4 GiB saves 5.4–6.1% on prose at C8/C12 and at most
+1.2% elsewhere, at 4 GiB of host RAM; the default stays off (Section 7.1).
+
+**Memory at C8, 600K NVFP4** (`ninfer-serve` startup report): free after weights 27.96 GiB,
+runtime reservation 6.00 GiB, graphs 0.37 GiB, resident experts 16.88 GiB, free after startup
+3.75 GiB. Section 6 predicted 3.77 GiB spare; weights and context take 3.88 GiB (estimated 3.19)
+and KV, lane state and workspace 6.96 GiB (estimated 7.65), so the total holds.
 
 ## 10. Risks
 

@@ -215,6 +215,9 @@ struct ProgramMemory {
     // host tail read through mapped memory. Both zero for the slot cache, whose bytes are above.
     std::size_t resident_expert_bytes = 0;
     std::size_t tail_expert_bytes     = 0;
+    // Device memory the decode graphs' capture and upload took (Forward::graph_memory), measured
+    // only by a helper Program or a resident placement; zero, unmeasured, otherwise.
+    std::size_t graph_bytes = 0;
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     std::optional<ExpertHelperMemory> helper;
 #endif

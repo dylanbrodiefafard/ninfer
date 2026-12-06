@@ -237,15 +237,18 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
                 ++stats.accepted_per_position[static_cast<std::size_t>(hop)];
             }
         }
-        // Matcher licensing can truncate a device walk even when every licensed token is
-        // published; such a prefix is not an acceptance observation.
-        if (adaptive_width() && pending_speculative_ && extent > 0 &&
-            counts[row] == pending_round_.raw_counts[row]) {
-            runtime::adaptive_record_round(state_.dflash_lane(pending_lanes_[row]).adaptive,
-                                           static_cast<std::uint32_t>(pending_round_.accepted[row]),
-                                           static_cast<std::uint32_t>(extent),
-                                           static_cast<std::uint32_t>(pending_k_), &adaptive_hops_,
-                                           pending_explored_);
+        // A row that drafts nothing (K0, or no room) is recorded too: its round ages the content
+        // evidence without a trial, so a request held at K0 by a run of rejections relaxes
+        // toward the engine-global hazards and the picker retries a drafting arm. Matcher
+        // licensing can truncate a device walk even when every licensed token is published;
+        // such a prefix is not an acceptance observation.
+        if (adaptive_width() && pending_speculative_ &&
+            (extent == 0 || counts[row] == pending_round_.raw_counts[row])) {
+            const auto accepted = extent == 0 ? 0 : pending_round_.accepted[row];
+            runtime::adaptive_record_round(
+                state_.dflash_lane(pending_lanes_[row]).adaptive,
+                static_cast<std::uint32_t>(accepted), static_cast<std::uint32_t>(extent),
+                static_cast<std::uint32_t>(pending_k_), &adaptive_hops_, pending_explored_);
         }
         const auto& config = round_sampling_[row];
         if (pending_speculative_ && pending_k_ > 0 && extent > 0 && config.p_less != 0 &&

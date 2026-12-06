@@ -77,6 +77,11 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
                                          ? ninfer::KvCacheStorage::BFloat16
                                          : ninfer::KvCacheStorage::Nvfp4;
         engine_options.speculative = options.speculative;
+        if (options.speculation_log) {
+            const auto directory = options.out / ("c" + std::to_string(lanes));
+            std::filesystem::create_directories(directory);
+            engine_options.speculation_log_path = directory / "speculation.jsonl";
+        }
         engine_options.kv_capacity = ninfer::KvCapacityPolicy::automatic();
         if (options.kv_capacity) {
             engine_options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(

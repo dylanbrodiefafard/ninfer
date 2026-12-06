@@ -576,8 +576,9 @@ are at most about a tenth of the hazard (greedy: flat in k; p-less: hop 0 fails 
 at k=6/7), while content moves it several-fold, and with lighter shrinkage the learned ratios
 were mostly noise. `c_i` is the request's discounted failures at hop i over its discounted
 expected failures `Σ H` (the `H` in force before each round), with prior weight 1. Every round
-decays all of a request's hops, so a hop the picker stops reaching relaxes to its prior, which
-inherits half of `c_{i-1}`'s departure from 1. A new request starts at `c = 1`, so it scores
+decays all of a request's hops, including a round in which the request drafts nothing, so a hop
+the picker stops reaching relaxes to its prior, which inherits half of `c_{i-1}`'s departure
+from 1. A new request starts at `c = 1`, so it scores
 the learned hazards.
 
 **MTP** drafts autoregressively, so hop i does not depend on k. Each `r_i` is a discounted

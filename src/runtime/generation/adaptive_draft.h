@@ -25,9 +25,11 @@
 //   H_{k,i}  = (failures + b * rho_k * P_i) / (trials + b).
 // Exploration runs one round in kAdaptiveExploreEvery.
 // c_i is the request's content factor on H: discounted failures over discounted expected
-// failures sum(H) at hop i, using H in force before each round. Every recorded round decays
-// all hops, so a hop the picker stops reaching relaxes to its prior, and that prior inherits
-// half of c_{i-1}'s departure from 1. c only predicts; it never feeds H.
+// failures sum(H) at hop i, using H in force before each round. Every round the request takes
+// part in decays all hops, including a round in which it drafts nothing (arm 0, or no budget),
+// so a hop the picker stops reaching relaxes to its prior, and that prior inherits half of
+// c_{i-1}'s departure from 1; otherwise a run of rejections that makes arm 0 win would hold the
+// request there, since arm 0 produces no observation. c only predicts; it never feeds H.
 //
 // MTP pooled model. MTP drafts autoregressively, so hop i does not depend on k: r_i is a
 // discounted Beta, updated only when the prefix reached i, and E[Y] truncates at the first
@@ -697,6 +699,11 @@ inline std::uint32_t adaptive_draft_next(const AdaptiveDraftConfig& cfg, Adaptiv
                                          bool explored) {
     if (cfg.captured_ks.empty()) { return state.live_k; }
     if (drafted == 0) {
+        // A DFlash row that drafts nothing still ages its content factors; the MTP model changes
+        // only on observed hops.
+        if (cfg.hop_rates != nullptr) {
+            adaptive_record_round(state, 0, 0, round_k, cfg.hop_rates, explored);
+        }
         return state.live_k == kAdaptiveNoArm ? kAdaptiveNoArm
                                               : std::min(state.live_k, budget_extent);
     }

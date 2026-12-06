@@ -1921,6 +1921,7 @@ MemorySummary EngineProgram::memory_summary() const noexcept {
     out.expert_cache_flex_bytes    = memory.flex_cache_bytes;
     out.expert_resident_bytes      = memory.resident_expert_bytes;
     out.expert_tail_bytes          = memory.tail_expert_bytes;
+    out.cuda_graph_observed_bytes  = memory.graph_bytes;
     out.expert_flex_region_extents = static_cast<std::uint32_t>(impl_->program.extents().extents());
     out.expert_flex_demand_extents =
         static_cast<std::uint32_t>(impl_->program.flex_demand().extents);
