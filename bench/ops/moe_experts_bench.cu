@@ -7,6 +7,13 @@
 // replay of the Op with the L2 flushed beforehand. Bytes count each distinct routed record once:
 // host records as PCIe bytes, VRAM records plus the shared expert as DRAM bytes.
 //
+// The decode suite does not reproduce the Op's cost inside Engine rounds, and it can rank routes
+// the wrong way: at Qwen4 eight-token calls it measured a candidate stream route 13% faster than
+// the queued route, while Engine rounds (round time with and without the Op, divided by the 40
+// layers) gave the queued route 60.0 against 63.6 us per layer at C8 decode and 51.9 against 52.8
+// us at one lane verifying seven drafts (plans/qwen4-35b-a3b.md, section 9.10b). Decide between
+// routes on Engine round time.
+//
 // Two suites:
 //   placement  k distinct uniformly random experts per token, or skewed (per-expert bias, so
 //              fewer distinct experts and some with more tokens than one tile), with every record
@@ -446,17 +453,24 @@ void run_placement_point(int tokens, const PlacementConfig& config,
     print(point, stores.geometry, "-", measure(point, stores));
 }
 
-// Lanes x consecutive tokens per lane of the decode suite's token extents: one lane without drafts
-// (T = 1), then lanes verifying three draft tokens each.
-std::pair<int, int> decode_shape(int tokens) {
+// Lanes x consecutive tokens per lane of the decode suite's token extents. With `lanes` 0 (no
+// --lanes): one lane without drafts (T = 1), then lanes verifying three draft tokens each.
+// Otherwise `lanes` lanes of T / lanes tokens, e.g. 1 x 8 for one lane verifying seven drafts.
+std::pair<int, int> decode_shape(int tokens, int lanes) {
+    if (lanes != 0) {
+        if (lanes < 1 || lanes > 12 || tokens < lanes || tokens % lanes != 0) {
+            throw std::invalid_argument("--lanes L takes 1..12 lanes dividing T");
+        }
+        return {lanes, tokens / lanes};
+    }
     if (tokens >= 4 && tokens % 4 == 0 && tokens / 4 <= 12) { return {tokens / 4, 4}; }
     if (tokens >= 1 && tokens <= 12) { return {tokens, 1}; }
     throw std::invalid_argument("decode T is 1..12, or a multiple of 4 up to 48");
 }
 
 // `mapped` is the number of missed experts, or -1 for a tenth of the distinct routed experts.
-void run_decode_point(int tokens, int mapped, const Stores& stores) {
-    const auto [lanes, lane_tokens] = decode_shape(tokens);
+void run_decode_point(int tokens, int lanes_option, int mapped, const Stores& stores) {
+    const auto [lanes, lane_tokens] = decode_shape(tokens, lanes_option);
     Point point;
     point.ids      = make_lane_routes(stores.geometry, lanes, lane_tokens,
                                       11U + static_cast<std::uint32_t>(tokens));
@@ -506,6 +520,7 @@ int main(int argc, char** argv) {
         int warmup                                      = 3;
         int repeat                                      = 20;
         int mapped                                      = -1;
+        int lanes                                       = 0;
         ops::MoeGeometry geometry                       = ops::kFlashNextMoe;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
@@ -513,6 +528,8 @@ int main(int argc, char** argv) {
                 const int tokens = parse_number<int>(argv[++i], "--tokens");
                 placement_tokens = {tokens};
                 decode_tokens    = {tokens};
+            } else if (arg == "--lanes" && i + 1 < argc) {
+                lanes = parse_number<int>(argv[++i], "--lanes");
             } else if (arg == "--mapped" && i + 1 < argc) {
                 mapped = parse_number<int>(argv[++i], "--mapped");
                 if (mapped < 0) { throw std::invalid_argument("--mapped must be nonnegative"); }
@@ -553,16 +570,19 @@ int main(int argc, char** argv) {
             } else {
                 throw std::invalid_argument(
                     "usage: ninfer_moe_experts_bench [--geometry flash-next|qwen4] "
-                    "[--suite placement|decode] [--tokens T] "
+                    "[--suite placement|decode] [--tokens T] [--lanes L] "
                     "[--config 0..2] [--activations a16|a8|both] [--mapped M] [--repeat N] "
                     "(placement "
                     "configs: 0 vram uniform, 1 host uniform, 2 mixed skewed; activations apply "
                     "to the placement suite; --mapped sets the decode suite's missed experts; "
-                    "decode T is 1..12 lanes x 1 token, or 4..48 as lanes x 4 tokens)");
+                    "decode T is 1..12 lanes x 1 token, or 4..48 as lanes x 4 tokens, unless "
+                    "--lanes L splits it into L lanes of T / L consecutive tokens)");
             }
         }
         if (suite != Suite::Placement) {
-            for (const int tokens : decode_tokens) { static_cast<void>(decode_shape(tokens)); }
+            for (const int tokens : decode_tokens) {
+                static_cast<void>(decode_shape(tokens, lanes));
+            }
         }
         print_device_caps("moe_experts");
         Stores stores;
@@ -612,7 +632,9 @@ int main(int argc, char** argv) {
             }
         }
         if (suite != Suite::Placement) {
-            for (const int tokens : decode_tokens) { run_decode_point(tokens, mapped, stores); }
+            for (const int tokens : decode_tokens) {
+                run_decode_point(tokens, lanes, mapped, stores);
+            }
         }
         return 0;
     } catch (const std::exception& error) {
