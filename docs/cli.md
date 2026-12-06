@@ -415,7 +415,9 @@ in [0,7] (the drafter's block of eight bounds it), and `--adaptive-draft` turns 
 the ceiling. Each round runs one shared arm in [K0, ceiling], chosen by the online picker the
 Qwen3.8-27B also uses: it maximizes the batch's expected published tokens per second, with the
 expected tokens from per-hop rejection hazards learned from exploration rounds (one round in 32
-runs a uniformly drawn arm, so the hazards carry no selection bias) scaled by each request's own
+draws a uniform arm, and a drawn arm predicted below three quarters of the best arm's rate runs
+only one such draw in eight; neither depends on a request's content, so the hazards carry no
+selection bias) scaled by each request's own
 content factor, and the seconds from each arm's device round time at the current batch size and
 context length. Round-time evidence ages with every round at its batch size; an arm without
 fresh evidence (never measured, or not run for about 710 rounds at that batch size) gets one

@@ -54,9 +54,11 @@ struct Package {
                                                                  DeviceContext& device,
                                                                  artifact::LoadProgress* progress);
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model);
-    // Builds the Program over all free device memory after the model: QSA state for the Engine's
-    // KV capacity (Automatic: max_concurrency * max_context), then the expert cache. `arenas` comes
-    // from Program::start_host_arenas for the same options and device.
+    // Builds the Program over the device memory left after the model: QSA state for the Engine's
+    // KV capacity (Automatic: max_concurrency * max_context, capped at the whole pages that fit
+    // beside every routed record and the Program's other allocations, and at least one request's
+    // context), then every routed record in its fixed slot. `arenas` comes from
+    // Program::start_host_arenas for the same options and device.
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, const EngineOptions& options, DeviceContext& device,
                    std::future<Program::HostArenas> arenas);
