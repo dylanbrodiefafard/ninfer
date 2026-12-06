@@ -640,7 +640,11 @@ private:
         std::uint32_t window_budget_origin = 0;
         std::size_t suspension_bytes       = 0;
         bool growth_blocked                = false;
-        bool recovery_waiting_resources    = false;
+        // The window grant or recovery retry waits for retained lanes' RAM captures to land, or
+        // for a parked admission to release the victims it holds; KV-pressure planning does
+        // not take this request as its recipient meanwhile.
+        bool retained_reclaim_pending   = false;
+        bool recovery_waiting_resources = false;
         ExecutionWindow recovery_window;
         std::uint32_t suspension_count  = 0;
         std::uint32_t resumed_at_output = 0;
@@ -730,6 +734,8 @@ private:
         bool victims_evicted     = false;
         bool restored            = false;
         bool needs_prefill       = false;
+        // start_prefill_lane was entered; the lane's resident state may have changed.
+        bool prefill_attempted = false;
         // Set for a generation-recovery retry: its lane and output stay with the retry,
         // so a failed host restore replans or cold-prefills this lane from the base plan.
         std::optional<BasePlan> recovery_base;
@@ -922,7 +928,6 @@ private:
             std::erase(suspended_, request);
             std::erase(pressure_victims_, request);
             std::erase(recovery_queue_, request);
-            if (replacement_ == request) replacement_.reset();
             if (growth_priority_ == request->id) growth_priority_ = 0;
             request->decode_ready               = false;
             request->recovery_pending           = false;
@@ -1405,13 +1410,33 @@ private:
             }
             request->recovery_window = {summary.admission, summary.window_output_tokens,
                                         summary.suspension_bytes};
-            if (!post_release_fits(summary.admission, request.get(), {}) ||
-                (!request->completion_member && !instance_.program->reserve_suspension_credit(
-                                                    request->id, summary.suspension_bytes))) {
+            if (!post_release_fits(summary.admission, request.get(), {})) {
                 request->recovery_waiting_resources = true;
                 request->growth_blocked             = true;
+                request->retained_reclaim_pending   = false;
                 return;
             }
+            // Free retained lanes still hold pool pages the accounting above does not see:
+            // capture and release them before the retry reserves, or wait for their copies.
+            // The live image keeps its current credit until the pages are secured.
+            const auto reclaim =
+                reclaim_retained_kv(lane, summary.admission, false, nothing_else_runnable());
+            if (reclaim != RetainedReclaim::Fits) {
+                // Recovery runs only without a copy-hold, so a Short reclaim leaves the retry an
+                // ordinary blocked lane that KV-pressure planning may fund.
+                request->recovery_waiting_resources = true;
+                request->growth_blocked             = true;
+                request->retained_reclaim_pending   = reclaim == RetainedReclaim::Pending;
+                return;
+            }
+            if (!request->completion_member && !instance_.program->reserve_suspension_credit(
+                                                   request->id, summary.suspension_bytes)) {
+                request->recovery_waiting_resources = true;
+                request->growth_blocked             = true;
+                request->retained_reclaim_pending   = false;
+                return;
+            }
+            request->retained_reclaim_pending   = false;
             request->recovery_waiting_resources = false;
             if (growth_priority_ == request->id) growth_priority_ = 0;
             request->growth_blocked       = false;
@@ -2062,9 +2087,7 @@ private:
                                      (!live_transfer_ || live_transfer_->request->id != request.id),
                 .useful_chunk_since_resume =
                     request.suspension_count == 0 ||
-                    window_consumed(request) - request.resumed_at_output >= 8192,
-                .suspension_bytes = request.suspension_bytes,
-                .suspension_count = request.suspension_count};
+                    window_consumed(request) - request.resumed_at_output >= 8192};
     }
 
     [[nodiscard]] std::vector<KvPressureRequest> pressure_snapshot() const {
@@ -2077,67 +2100,120 @@ private:
         return requests;
     }
 
-    // Releases one retained lane after saving its continuation to the host tiers (RAM, or the
-    // disk tier directly when RAM cannot hold it), so a later turn restores it instead of
-    // recomputing it. Unless `may_block` (nothing else can make progress meanwhile), the capture
-    // never waits for a disk write: while it is in flight the lane stays retained and this
-    // returns false for a later boundary to retry. A capture the tiers cannot store (no host
-    // tier, a failed spill) still releases the lane.
-    [[nodiscard]] bool release_retained_lane(std::uint32_t lane, bool may_block) {
-        std::uint64_t ram_id = 0;
-        bool deferred        = false;
-        (void)instance_.program->capture_retained_lane(lane, &ram_id, may_block, &deferred);
-        if (deferred) { return false; }
-        // The capture's page copies read the lane's pages before they are released; the tier
-        // waits for all its pending copies, normally just this one.
-        if (ram_id != 0) { instance_.program->wait_kv_ram_copies(); }
-        instance_.program->evict_retained_lane(lane);
-        invalidate_lane_plans(lane);
-        return true;
+    // Outcome of funding a reservation on `lane` from free retained lanes.
+    //   Fits:    the reservation fits now; any victims were saved and released.
+    //   Pending: enough retained KV exists, but a victim's save is still in flight (its RAM
+    //            copies or a direct disk write); the caller keeps its claim and retries at a
+    //            later boundary while peers decode.
+    //   Short:   releasing every eligible retained lane still cannot fund it.
+    enum class RetainedReclaim : std::uint8_t { Fits, Pending, Short };
+
+    // A parked copy-hold owns its fork source and, until it evicts them, its victims; another
+    // transaction must neither capture nor release them.
+    [[nodiscard]] bool held_by_copy_hold(std::uint32_t lane) const noexcept {
+        if (!copy_hold_) return false;
+        const CopyHold& hold = *copy_hold_;
+        if (hold.fork_source == lane) return true;
+        if (hold.victims_evicted) return false;
+        const auto victims = std::span(hold.victim_lanes).first(hold.victim_count);
+        return std::find(victims.begin(), victims.end(), lane) != victims.end();
     }
 
-    // The retained lane, outside `skipped`, whose release costs least
-    // (Program::retained_lane_precedes).
-    [[nodiscard]] std::optional<std::uint32_t>
-    cheapest_retained_lane(const std::array<bool, kMaximumConcurrency>& skipped) const {
-        std::optional<std::uint32_t> victim;
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (slots_[lane] || skipped.at(lane) || !instance_.program->has_retained_lane(lane)) {
+    // True when no admitted lane can run a decode round or a prefill step this boundary, so a
+    // host wait for a retained lane's save stalls nothing.
+    [[nodiscard]] bool nothing_else_runnable() const {
+        return !prefill_lane_ && build_round_membership().empty();
+    }
+
+    // A retained lane whose current continuation a reclaim has already saved. Its plan version
+    // changes whenever the lane is reused, released or restored into, which voids the mark.
+    [[nodiscard]] bool reclaim_saved(std::uint32_t lane) const noexcept {
+        return reclaim_capture_versions_[lane] == lane_plan_versions_[lane] + 1;
+    }
+
+    // Funds `resources` on `lane` (its own reservation counts, and with `vacate` its retained
+    // continuation too) by releasing only as many free retained lanes as it needs, cheapest
+    // first (Program::retained_lane_precedes). Each victim is saved to the host tiers before its
+    // pages are released, so a later turn restores it instead of recomputing it; a save the tiers
+    // cannot store still releases the lane. Saves never block unless `may_block` (nothing else
+    // can make progress): a victim whose save would wait for a disk write is passed over for
+    // the next one, and released victims wait for their RAM copies at a later boundary. A
+    // pending result keeps every saved victim retained and marked, so the retry neither saves
+    // it twice nor loses it.
+    [[nodiscard]] RetainedReclaim reclaim_retained_kv(std::uint32_t lane,
+                                                      const AdmissionResources& resources,
+                                                      bool vacate, bool may_block) {
+        const auto eligible = [&](std::uint32_t other) {
+            return other != lane && !slots_[other] && !held_by_copy_hold(other) &&
+                   instance_.program->has_retained_lane(other);
+        };
+        std::array<std::uint32_t, kMaximumConcurrency> victims{};
+        std::size_t count  = 0;
+        const bool vacates = vacate && instance_.program->has_retained_lane(lane);
+        if (vacates) victims[count++] = lane;
+        // Prove the reservation can be funded at all before saving anything.
+        {
+            auto all       = victims;
+            auto all_count = count;
+            for (std::uint32_t other = 0; other < max_concurrency_; ++other) {
+                if (eligible(other)) all[all_count++] = other;
+            }
+            if (!instance_.program->kv_fits_after_releasing(lane, resources,
+                                                            std::span(all).first(all_count)))
+                return RetainedReclaim::Short;
+        }
+        std::array<std::uint64_t, kMaximumConcurrency> saved_ids{};
+        std::size_t saved_count = 0;
+        // Saves `victim` unless a reclaim already did; false while its save is in flight.
+        const auto save = [&](std::uint32_t victim) {
+            if (reclaim_saved(victim)) return true;
+            std::uint64_t ram_id = 0;
+            bool deferred        = false;
+            (void)instance_.program->capture_retained_lane(victim, &ram_id, may_block, &deferred,
+                                                           std::span(saved_ids).first(saved_count));
+            if (deferred) return false;
+            if (ram_id != 0) saved_ids[saved_count++] = ram_id;
+            reclaim_capture_versions_[victim] = lane_plan_versions_[victim] + 1;
+            return true;
+        };
+        if (vacates && !save(lane)) return RetainedReclaim::Pending;
+        std::array<bool, kMaximumConcurrency> passed{};
+        while (!instance_.program->kv_fits_after_releasing(lane, resources,
+                                                           std::span(victims).first(count))) {
+            std::optional<std::uint32_t> victim;
+            for (std::uint32_t other = 0; other < max_concurrency_; ++other) {
+                if (!eligible(other) || passed.at(other) ||
+                    std::find(victims.begin(), victims.begin() + count, other) !=
+                        victims.begin() + count)
+                    continue;
+                if (!victim || instance_.program->retained_lane_precedes(other, *victim))
+                    victim = other;
+            }
+            // Every eligible lane together fits, so only passed-over saves can be missing.
+            if (!victim) return RetainedReclaim::Pending;
+            if (!save(*victim)) {
+                passed.at(*victim) = true;
                 continue;
             }
-            if (!victim || instance_.program->retained_lane_precedes(lane, *victim)) {
-                victim = lane;
-            }
+            victims[count++] = *victim;
         }
-        return victim;
-    }
-
-    // True when some admitted request other than `lane` (none: any) occupies a slot, so a
-    // boundary that waits for a disk write would stall it.
-    [[nodiscard]] bool others_admitted(std::optional<std::uint32_t> lane) const noexcept {
-        for (std::uint32_t other = 0; other < max_concurrency_; ++other) {
-            if (other != lane && slots_[other] != nullptr) { return true; }
+        if (count == 0) return RetainedReclaim::Fits;
+        // The saves' page copies read the victims' pages before they are released.
+        if (!instance_.program->kv_ram_copies_ready()) {
+            if (!may_block) return RetainedReclaim::Pending;
+            instance_.program->wait_kv_ram_copies();
         }
-        return false;
-    }
-
-    // Releases every retained lane whose save is not in flight, saving each first. Returns
-    // whether every retained lane was released.
-    [[nodiscard]] bool reclaim_completed_gpu_cache(bool may_block) {
-        bool released = true;
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (!slots_[lane] && instance_.program->has_retained_lane(lane)) {
-                released = release_retained_lane(lane, may_block) && released;
-            }
+        for (const std::uint32_t victim : std::span(victims).first(count)) {
+            instance_.program->evict_retained_lane(victim);
+            invalidate_lane_plans(victim);
         }
-        return released;
+        return RetainedReclaim::Fits;
     }
 
     // Window growth is committed before decode membership is built. Live transfer plans hold
     // released capacity exclusively: peers may spend their existing windows, but cannot grow.
     void refresh_execution_windows() {
-        if (!chunked_execution_ || live_transfer_ || !pressure_victims_.empty() || replacement_)
-            return;
+        if (!chunked_execution_ || live_transfer_ || !pressure_victims_.empty()) return;
         select_completion_cohort();
         if (growth_priority_ != 0 &&
             std::any_of(slots_.begin(), slots_.end(), [&](const auto& request) {
@@ -2145,13 +2221,15 @@ private:
                        request->recovery_waiting_resources;
             }))
             return;
-        bool changed    = false;
+        bool changed = false;
+        // Returns true while the grant waits for retained lanes' RAM captures to land.
         const auto grow = [&](const std::shared_ptr<Request>& request) {
-            if (!request || !request->decode_ready || request->recovery_pending) return;
-            const bool was_blocked  = request->growth_blocked;
-            request->growth_blocked = window_remaining(*request) == 0;
-            changed                 = changed || was_blocked != request->growth_blocked;
-            if (!request->growth_blocked) return;
+            if (!request || !request->decode_ready || request->recovery_pending) return false;
+            request->retained_reclaim_pending = false;
+            const bool was_blocked            = request->growth_blocked;
+            request->growth_blocked           = window_remaining(*request) == 0;
+            changed                           = changed || was_blocked != request->growth_blocked;
+            if (!request->growth_blocked) return false;
             const auto lane      = *request->lane;
             const auto consumed  = window_consumed(*request);
             const auto remaining = request->budget->remaining();
@@ -2162,27 +2240,42 @@ private:
                                                        request->id, window.suspension_bytes)) {
                     continue;
                 }
-                // Retained lanes fund the window one at a time, cheapest first, each saved
-                // before its pages are released; a lane whose save is in flight is skipped.
+                // Free retained lanes fund the window (reclaim_retained_kv). While their saves
+                // land, this lane sits out and keeps its claim; peers keep decoding.
                 bool granted = instance_.program->grant_window(lane, window);
-                std::array<bool, kMaximumConcurrency> deferred{};
-                while (!granted) {
-                    const auto victim = cheapest_retained_lane(deferred);
-                    if (!victim) { break; }
-                    if (!release_retained_lane(*victim, !others_admitted(lane))) {
-                        deferred.at(*victim) = true;
-                        continue;
+                if (!granted) {
+                    const auto reclaim =
+                        reclaim_retained_kv(lane, window.admission, false, nothing_else_runnable());
+                    if (reclaim == RetainedReclaim::Pending) {
+                        request->retained_reclaim_pending = true;
+                        if (!request->completion_member) {
+                            (void)instance_.program->reserve_suspension_credit(
+                                request->id, request->suspension_bytes);
+                        }
+                        return true;
                     }
-                    granted = instance_.program->grant_window(lane, window);
+                    // The accounting fits but retained lanes cannot free the pages. While a
+                    // copy-hold keeps its victims and fork source mapped, the hold resolves it
+                    // and the pressure plan must not take this lane as its recipient. Otherwise
+                    // the pages are held by state the accounting does not model; a smaller grant
+                    // is tried, and failing all, the lane stays an ordinary blocked lane that
+                    // the pressure plan may fund by suspending newer residents.
+                    if (reclaim == RetainedReclaim::Short) {
+                        if (!copy_hold_) continue;
+                        request->retained_reclaim_pending = true;
+                    }
+                    if (reclaim == RetainedReclaim::Fits)
+                        granted = instance_.program->grant_window(lane, window);
                 }
                 if (granted) {
-                    request->window_output_tokens = window.output_tokens;
-                    request->admission_resources  = window.admission;
-                    request->suspension_bytes     = window.suspension_bytes;
-                    request->growth_blocked       = false;
+                    request->retained_reclaim_pending = false;
+                    request->window_output_tokens     = window.output_tokens;
+                    request->admission_resources      = window.admission;
+                    request->suspension_bytes         = window.suspension_bytes;
+                    request->growth_blocked           = false;
                     ++cumulative_stats_.kv_window_extensions;
                     changed = true;
-                    return;
+                    return false;
                 }
             }
             // No window was granted: return the credit to the held window. Besides this
@@ -2193,23 +2286,54 @@ private:
                 (void)instance_.program->reserve_suspension_credit(request->id,
                                                                    request->suspension_bytes);
             }
+            return false;
         };
         if (growth_priority_ != 0) {
             for (const auto& request : slots_) {
-                if (request && request->id == growth_priority_) grow(request);
+                // Capacity released for this recipient stays held until its captures land.
+                if (request && request->id == growth_priority_ && grow(request)) {
+                    if (changed) publish_runtime_stats();
+                    return;
+                }
             }
             growth_priority_ = 0;
         }
         // Protected members consume growth first; backed peers can evacuate into secured RAM.
         for (const auto& request : slots_) {
-            if (request && request->completion_member) grow(request);
+            if (request && request->completion_member) (void)grow(request);
         }
         for (const auto& request : slots_) {
-            if (request && !request->completion_member) grow(request);
+            if (request && !request->completion_member) (void)grow(request);
         }
         // Stable decode rounds do not take the stats mutex. Publish only a window grant or
         // blocked-state transition, before the resulting decode membership can execute.
         if (changed) { publish_runtime_stats(); }
+    }
+
+    struct ResourceTotals {
+        std::uint64_t main    = 0;
+        std::uint64_t backend = 0;
+        std::uint32_t lanes   = 0;
+    };
+
+    [[nodiscard]] ResourceTotals
+    post_release_totals(const AdmissionResources& desired, const Request* replaced,
+                        std::span<const std::shared_ptr<Request>> victims,
+                        const Request* adjusted                      = nullptr,
+                        const AdmissionResources* adjusted_resources = nullptr) const {
+        ResourceTotals totals{desired.main_kv_pages, desired.backend_kv_pages,
+                              desired.active_lanes};
+        for (const auto& request : slots_) {
+            if (!request || request.get() == replaced ||
+                std::find(victims.begin(), victims.end(), request) != victims.end())
+                continue;
+            const auto& held =
+                request.get() == adjusted ? *adjusted_resources : request->admission_resources;
+            totals.main += held.main_kv_pages;
+            totals.backend += held.backend_kv_pages;
+            ++totals.lanes;
+        }
+        return totals;
     }
 
     [[nodiscard]] bool
@@ -2217,26 +2341,20 @@ private:
                       std::span<const std::shared_ptr<Request>> victims,
                       const Request* adjusted                      = nullptr,
                       const AdmissionResources* adjusted_resources = nullptr) const {
-        std::uint64_t main    = desired.main_kv_pages;
-        std::uint64_t backend = desired.backend_kv_pages;
-        std::uint32_t lanes   = desired.active_lanes;
-        for (const auto& request : slots_) {
-            if (!request || request.get() == replaced ||
-                std::find(victims.begin(), victims.end(), request) != victims.end())
-                continue;
-            const auto& held =
-                request.get() == adjusted ? *adjusted_resources : request->admission_resources;
-            main += held.main_kv_pages;
-            backend += held.backend_kv_pages;
-            ++lanes;
-        }
-        return main <= admission_capacity_.main_kv_pages &&
-               backend <= admission_capacity_.backend_kv_pages &&
-               lanes <= admission_capacity_.active_lanes;
+        const auto totals =
+            post_release_totals(desired, replaced, victims, adjusted, adjusted_resources);
+        return totals.main <= admission_capacity_.main_kv_pages &&
+               totals.backend <= admission_capacity_.backend_kv_pages &&
+               totals.lanes <= admission_capacity_.active_lanes;
     }
 
+    // Probe answers whether shrinking residents' unused windows to their floors could fund the
+    // transaction, without changing anything; Apply performs the shrink.
+    enum class WindowReclaim : std::uint8_t { Probe, Apply };
+
     bool reclaim_unused_windows(const AdmissionResources& desired, const Request* replaced,
-                                std::span<const std::shared_ptr<Request>> victims = {}) {
+                                std::span<const std::shared_ptr<Request>> victims = {},
+                                WindowReclaim mode = WindowReclaim::Apply) {
         if (post_release_fits(desired, replaced, victims)) return true;
 
         struct Donor {
@@ -2263,6 +2381,24 @@ private:
                                                           minimum.admission.main_kv_pages) +
                                current.backend_kv_pages - minimum.admission.backend_kv_pages;
             if (slack != 0) donors[count++] = {request, minimum, slack};
+        }
+        // Shrink nothing unless every donor at its floor proves the whole transaction: a
+        // partial reclaim would strip peers' windows without serving the requester.
+        {
+            const auto totals           = post_release_totals(desired, replaced, victims);
+            std::uint64_t main_slack    = 0;
+            std::uint64_t backend_slack = 0;
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto& current = donors[index].request->admission_resources;
+                const auto& floor   = donors[index].minimum.admission;
+                main_slack += current.main_kv_pages - floor.main_kv_pages;
+                backend_slack += current.backend_kv_pages - floor.backend_kv_pages;
+            }
+            if (totals.lanes > admission_capacity_.active_lanes ||
+                totals.main > admission_capacity_.main_kv_pages + main_slack ||
+                totals.backend > admission_capacity_.backend_kv_pages + backend_slack)
+                return false;
+            if (mode == WindowReclaim::Probe) return true;
         }
         const auto precedes = [](const auto& a, const auto& b) {
             if (a.slack != b.slack) return a.slack > b.slack;
@@ -2388,31 +2524,68 @@ private:
                                      ? request->window_output_tokens
                                      : std::max(request->window_output_tokens, consumed + grant);
             const auto window  = instance_.program->plan_suspended_window(request->id, desired);
-            if (!post_release_fits(window.admission, nullptr, {})) continue;
+            // Beside other residents, a resume must also leave room for its next growth grant,
+            // up to its lifetime output, or that grant suspends it again at once. When no
+            // resident can decode or start a queued retry, the margin would only stall the
+            // worker, so the resume then needs just its window. A retry still waiting on its
+            // own resources only starts once it fits and needs no new RAM credit.
+            const auto retry_startable = [&](const std::shared_ptr<Request>& queued) {
+                return queued->lane &&
+                       (!queued->recovery_waiting_resources ||
+                        (queued->completion_member &&
+                         post_release_fits(queued->recovery_window.admission, queued.get(), {})));
+            };
+            const bool others_resident =
+                std::any_of(slots_.begin(), slots_.begin() + max_concurrency_,
+                            [](const auto& slot) { return slot != nullptr; }) &&
+                (!kv_pressure_.no_executable_work() ||
+                 std::any_of(recovery_queue_.begin(), recovery_queue_.end(), retry_startable));
+            const std::uint32_t headroom_end =
+                std::max(desired, std::min(desired + kResumeMarginTokens,
+                                           consumed + request->budget->remaining()));
+            const auto required =
+                others_resident
+                    ? instance_.program->plan_suspended_window(request->id, headroom_end).admission
+                    : window.admission;
+            if (!post_release_fits(required, nullptr, {})) continue;
             if (!joins_cohort &&
                 !instance_.program->reserve_suspension_credit(request->id, window.suspension_bytes))
                 continue;
+            std::optional<std::uint32_t> target;
+            std::optional<std::uint32_t> empty;
             for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                if (slots_[lane]) continue;
-                // A retained lane is saved before the resume replaces it; one whose save is in
-                // flight is skipped for another free lane or a later boundary.
-                if (instance_.program->has_retained_lane(lane) &&
-                    !release_retained_lane(lane, !others_admitted(std::nullopt))) {
-                    continue;
+                // Prefer a free lane the window fits without releasing anything, then the
+                // cheapest retained lane, which the resume vacates.
+                if (slots_[lane] || held_by_copy_hold(lane)) continue;
+                if (!instance_.program->has_retained_lane(lane)) {
+                    if (instance_.program->kv_fits_after_releasing(lane, window.admission, {})) {
+                        target = lane;
+                        break;
+                    }
+                    if (!empty) empty = lane;
+                } else if (!target || instance_.program->retained_lane_precedes(lane, *target)) {
+                    target = lane;
                 }
-                const bool claimed = joins_cohort && !request->completion_member;
-                if (claimed && !claim_completion(request)) continue;
-                if (!instance_.program->start_resume(lane, request->id, window)) {
-                    if (claimed) release_completion_claim(request);
-                    continue;
-                }
-                suspended_.erase(position);
-                request->lane = lane;
-                slots_[lane]  = request;
-                invalidate_lane_plans(lane);
-                live_transfer_.emplace(LiveTransfer{request, lane, true, window});
-                return true;
             }
+            if (!target) target = empty;
+            if (!target) return false;
+            const auto lane = *target;
+            const auto reclaim =
+                reclaim_retained_kv(lane, window.admission, true, nothing_else_runnable());
+            if (reclaim == RetainedReclaim::Pending) return false;
+            if (reclaim == RetainedReclaim::Short) continue;
+            const bool claimed = joins_cohort && !request->completion_member;
+            if (claimed && !claim_completion(request)) continue;
+            if (!instance_.program->start_resume(lane, request->id, window)) {
+                if (claimed) release_completion_claim(request);
+                continue;
+            }
+            suspended_.erase(position);
+            request->lane = lane;
+            slots_[lane]  = request;
+            invalidate_lane_plans(lane);
+            live_transfer_.emplace(LiveTransfer{request, lane, true, window});
+            return true;
         }
         return false;
     }
@@ -2420,16 +2593,14 @@ private:
     AdmissionProgress try_admit_windowed() {
         if (growth_priority_ != 0) return AdmissionProgress::None;
         const auto admitted = pressure_snapshot();
-        if (!replacement_ && !kv_pressure_.allows_ingress(admitted.size(), !suspended_.empty()))
-            return AdmissionProgress::None;
+        if (!kv_pressure_.allows_ingress(admitted)) return AdmissionProgress::None;
         const auto queued = pending_snapshot();
         if (!queued.empty() && window_head_id_ != queued.front()->id) {
             window_head_id_     = queued.front()->id;
             window_head_bypass_ = max_concurrency_ - 1;
         }
         for (const auto& request : queued) {
-            if (replacement_ && request != replacement_) continue;
-            if (!replacement_ && request->id != window_head_id_ && window_head_bypass_ == 0) break;
+            if (request->id != window_head_id_ && window_head_bypass_ == 0) break;
             try {
                 ensure_base_plan(request);
                 if (!admission_resources_fit(request->completion_resources, admission_capacity_)) {
@@ -2437,7 +2608,6 @@ private:
                         request, std::make_exception_ptr(
                                      RequestError(RequestErrorKind::ContextLengthExceeded,
                                                   "request exceeds Engine exclusive KV capacity")));
-                    replacement_.reset();
                     return AdmissionProgress::ControlProgress;
                 }
                 const bool joins_cohort = completion_fits(request);
@@ -2485,41 +2655,30 @@ private:
                     choice = find_admission_lane(request);
                 }
                 if (!funded || !choice) {
-                    // A selected replacement owns its credit across the held capture and
-                    // retries. Other unsuccessful probes must not pin live-image capacity.
-                    if (replacement_ == request) break;
+                    // An unsuccessful probe must not pin live-image capacity.
                     instance_.program->release_suspension_credit(request->id);
                     continue;
                 }
-                const bool replacement_admission = replacement_ == request;
                 if (joins_cohort) {
                     if (!claim_completion(request)) {
                         throw std::logic_error("completion cohort changed during admission claim");
                     }
-                    // A selected replacement may have secured an empty credit before a
-                    // completion departure made this request eligible for the cohort.
+                    // A reclaim probe may have secured credit; a member needs no own image.
                     instance_.program->release_suspension_credit(request->id);
                 }
                 const auto progress =
                     admit_planned_request(request, *choice, BackfillClass::None, 0);
                 // A finalization token may immediately complete the request and release its
-                // lane. The original admission still spends its finite fairness allowance.
+                // lane; it still counts as admitted.
                 const bool was_admitted = request->budget.has_value() ||
                                           request->begin.has_value() ||
                                           (copy_hold_ && copy_hold_->request == request);
                 if (was_admitted) {
-                    if (!replacement_admission) kv_pressure_.record_ingress();
                     if (request->id != window_head_id_ && window_head_bypass_ != 0)
                         --window_head_bypass_;
-                    if (replacement_ == request) replacement_.reset();
                 } else {
-                    if (!replacement_admission || progress != AdmissionProgress::None)
-                        instance_.program->release_suspension_credit(request->id);
-                    if (!replacement_admission || progress != AdmissionProgress::None)
-                        release_completion_claim(request);
-                    if (replacement_admission && progress != AdmissionProgress::None &&
-                        replacement_ == request)
-                        replacement_.reset();
+                    instance_.program->release_suspension_credit(request->id);
+                    release_completion_claim(request);
                 }
                 return progress;
             } catch (...) {
@@ -2530,14 +2689,8 @@ private:
                 instance_.program->release_suspension_credit(request->id);
                 release_completion_claim(request);
                 (void)remove_pending_error(request, error);
-                if (replacement_ == request) replacement_.reset();
                 return AdmissionProgress::ControlProgress;
             }
-        }
-        if (replacement_ && std::find(queued.begin(), queued.end(), replacement_) == queued.end()) {
-            instance_.program->release_suspension_credit(replacement_->id);
-            release_completion_claim(replacement_);
-            replacement_.reset();
         }
         return AdmissionProgress::None;
     }
@@ -2545,38 +2698,30 @@ private:
     bool plan_kv_pressure() {
         if (!chunked_execution_ || live_transfer_ || copy_hold_ || prefill_lane_) return false;
         while (!pressure_victims_.empty()) {
+            // A cancelled recipient or a peer completion can make the remaining captures
+            // unnecessary; drop them and re-plan from the current residents.
+            const auto recipient =
+                std::find_if(slots_.begin(), slots_.end(), [&](const auto& request) {
+                    return request && request->id == growth_priority_;
+                });
+            if (growth_priority_ == 0 || recipient == slots_.end() ||
+                post_release_fits(pressure_growth_, recipient->get(), {})) {
+                pressure_victims_.clear();
+                break;
+            }
             const auto victim = pressure_victims_.front();
             pressure_victims_.pop_front();
             if (begin_live_suspension(victim)) return true;
         }
-        // A blocked cohort member may be a useful queued-replacement victim. Exchange its
-        // claim only after funding it and proving a progressing backed successor's envelope.
-        if (suspended_.empty() && !pending_snapshot().empty()) {
-            for (const auto& member : slots_) {
-                if (!member || !member->completion_member || !member->growth_blocked) continue;
-                std::shared_ptr<Request> successor;
-                for (const auto& candidate : slots_) {
-                    if (candidate && !candidate->completion_member && candidate->decode_ready &&
-                        !candidate->growth_blocked && !candidate->recovery_pending &&
-                        completion_fits(candidate, member.get()) &&
-                        (!successor || candidate->queue_order < successor->queue_order)) {
-                        successor = candidate;
-                    }
-                }
-                if (successor && instance_.program->reserve_suspension_credit(
-                                     member->id, member->suspension_bytes)) {
-                    release_completion_claim(member);
-                    if (!claim_completion(successor)) {
-                        throw std::logic_error("completion handoff lost its future capacity claim");
-                    }
-                    instance_.program->release_suspension_credit(successor->id);
-                    break;
-                }
-            }
-        }
-        const auto all = pressure_snapshot();
-        kv_pressure_.observe(all, !build_round_membership().empty());
-        if (replacement_) return false;
+        // Capacity already released for a recipient stays with it while its captures land.
+        if (growth_priority_ != 0 &&
+            std::any_of(slots_.begin(), slots_.end(), [&](const auto& request) {
+                return request && request->id == growth_priority_ &&
+                       request->retained_reclaim_pending;
+            }))
+            return false;
+        kv_pressure_.observe(pressure_snapshot(), !build_round_membership().empty());
+        if (!kv_pressure_.pressure_needed()) return false;
         std::vector<KvPressureRequest> resident;
         std::vector<std::shared_ptr<Request>> requests;
         for (const auto& request : slots_) {
@@ -2585,172 +2730,106 @@ private:
                 requests.push_back(request);
             }
         }
-        std::shared_ptr<Request> recipient;
-        ExecutionWindow growth;
-        for (const auto& request : requests) {
-            if (request->growth_blocked && request->completion_member) recipient = request;
-        }
-        if (!recipient) {
-            for (const auto& request : requests) {
-                if (request->growth_blocked &&
-                    (!recipient || request->queue_order < recipient->queue_order))
-                    recipient = request;
+        // A blocked completion member grows first; otherwise the oldest blocked resident.
+        std::size_t recipient_index = requests.size();
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            const auto& request = requests[i];
+            // A grant waiting for retained lanes' RAM copies already fits; peers keep decoding.
+            if (!request->growth_blocked || request->retained_reclaim_pending) continue;
+            if (recipient_index == requests.size()) {
+                recipient_index = i;
+                continue;
             }
+            const auto& chosen = requests[recipient_index];
+            if (request->completion_member != chosen->completion_member
+                    ? request->completion_member
+                    : request->queue_order < chosen->queue_order)
+                recipient_index = i;
         }
-        std::shared_ptr<Request> replacement;
-        std::vector<std::shared_ptr<Request>> replacement_options;
-        AdmissionResources needed;
-        auto reason = KvPressureReason::Growth;
-        if (recipient && kv_pressure_.pressure_needed()) {
-            growth = recipient->recovery_waiting_resources
-                         ? recipient->recovery_window
-                         : instance_.program->plan_window(
-                               *recipient->lane,
-                               window_consumed(*recipient) +
-                                   std::min<std::uint32_t>(8192, recipient->budget->remaining()));
-            needed = growth.admission;
-            if (!recipient->completion_member && !instance_.program->reserve_suspension_credit(
-                                                     recipient->id, growth.suspension_bytes)) {
-                bool funded = false;
-                if (!recipient->recovery_waiting_resources) {
-                    for (auto grant =
-                             std::min<std::uint32_t>(8192, recipient->budget->remaining()) / 2;
-                         grant != 0; grant /= 2) {
-                        growth = instance_.program->plan_window(
-                            *recipient->lane, window_consumed(*recipient) + grant);
-                        if (instance_.program->reserve_suspension_credit(recipient->id,
-                                                                         growth.suspension_bytes)) {
-                            needed = growth.admission;
-                            funded = true;
-                            break;
-                        }
-                    }
-                }
-                if (!funded) return false;
-            }
-        } else if (kv_pressure_.allows_ingress(all.size(), !suspended_.empty())) {
-            for (const auto& pending : pending_snapshot()) {
-                if (window_head_id_ != 0 && pending->id != window_head_id_ &&
-                    window_head_bypass_ == 0)
-                    break;
-                if (pending->cancelled.load(std::memory_order_acquire)) continue;
-                try {
-                    ensure_base_plan(pending);
-                } catch (...) {
-                    (void)remove_pending_error(pending, std::current_exception());
-                    continue;
-                }
-                if (!admission_resources_fit(pending->completion_resources, admission_capacity_))
-                    continue;
-                replacement_options.push_back(pending);
-            }
-            if (replacement_options.empty()) return false;
-            reason = KvPressureReason::WaitingReplacement;
-            recipient.reset();
-        } else
-            return false;
-
-        // Returns the recipient's credit, which may have grown to the growth window above, to
-        // the window the recipient holds.
-        const auto restore_recipient_credit = [&] {
-            if (recipient && !recipient->completion_member) {
-                (void)instance_.program->reserve_suspension_credit(recipient->id,
-                                                                   recipient->suspension_bytes);
-            }
-        };
-        // A retained lane whose save is still in flight funds the transaction at a later
-        // boundary; suspending an active request meanwhile would trade live work for optional
-        // cache state.
-        if (!reclaim_completed_gpu_cache(build_round_membership().empty())) {
-            restore_recipient_credit();
-            return false;
+        if (recipient_index == requests.size()) return false;
+        const auto recipient      = requests[recipient_index];
+        auto growth               = recipient->recovery_waiting_resources
+                                        ? recipient->recovery_window
+                                        : instance_.program->plan_window(
+                                              *recipient->lane,
+                                              window_consumed(*recipient) +
+                                                  std::min<std::uint32_t>(8192, recipient->budget->remaining()));
+        AdmissionResources needed = growth.admission;
+        const auto ranked         = kv_pressure_.ranked_victims(resident, recipient_index);
+        {
+            // Securing the recipient's larger RAM credit can evict optional RAM entries. Do it
+            // only when donors or every eligible victim could fund at least its smallest grant.
+            const auto smallest =
+                recipient->recovery_waiting_resources
+                    ? recipient->recovery_window.admission
+                    : instance_.program
+                          ->plan_window(*recipient->lane, window_consumed(*recipient) + 1)
+                          .admission;
+            std::vector<std::shared_ptr<Request>> everyone;
+            everyone.reserve(ranked.size());
+            for (const std::size_t index : ranked) everyone.push_back(requests[index]);
+            if (!post_release_fits(smallest, recipient.get(), everyone) &&
+                !reclaim_unused_windows(smallest, recipient.get(), {}, WindowReclaim::Probe))
+                return false;
         }
-        if (recipient && reclaim_unused_windows(needed, recipient.get())) {
-            growth_priority_ = recipient->id;
-            return true;
-        }
-        // Shrinking can change victim transfer costs, but never snapshot membership/order.
-        for (std::size_t i = 0; i < requests.size(); ++i)
-            resident[i] = pressure_snapshot(*requests[i]);
-        const auto victim_order = kv_pressure_.ranked_victims(resident, reason);
-        // A waiting replacement with no legal victim cannot make progress. Do not evict
-        // optional prefixes to fund a RAM image for an impossible transaction.
-        if (reason == KvPressureReason::WaitingReplacement && victim_order.candidates().empty()) {
-            return false;
-        }
-        if (recipient) replacement_options.push_back(nullptr);
-        for (const auto& option : replacement_options) {
-            replacement              = option;
-            bool replacement_claimed = false;
-            if (replacement) {
-                needed = replacement->base_plan->summary().admission;
-                // Hold completion capacity through capture and physical admission. A queued
-                // member does not need RAM backing, but its future must remain exclusive.
-                replacement_claimed = claim_completion(replacement);
-                if (replacement_claimed) {
-                    instance_.program->release_suspension_credit(replacement->id);
-                } else if (!instance_.program->reserve_suspension_credit(
-                               replacement->id,
-                               replacement->base_plan->summary().suspension_bytes)) {
-                    continue;
-                }
-            }
-            for (const auto& candidate : victim_order.candidates()) {
-                std::vector<std::shared_ptr<Request>> victims;
-                bool contains_recipient = false;
-                for (std::size_t i = 0; i < requests.size(); ++i) {
-                    if ((candidate.mask & (1U << i)) == 0) continue;
-                    victims.push_back(requests[i]);
-                    contains_recipient = contains_recipient || requests[i] == recipient;
-                }
-                if (contains_recipient) continue;
-                bool fits = post_release_fits(needed, recipient.get(), victims);
-                if (!fits && !recipient) {
-                    fits = reclaim_unused_windows(needed, nullptr, victims);
-                }
-                if (!fits && recipient && !recipient->recovery_waiting_resources) {
-                    for (auto grant =
-                             std::min<std::uint32_t>(8192, recipient->budget->remaining()) / 2;
-                         grant != 0; grant /= 2) {
-                        const auto smaller = instance_.program->plan_window(
-                            *recipient->lane, window_consumed(*recipient) + grant);
-                        if (!post_release_fits(smaller.admission, recipient.get(), victims))
-                            continue;
-                        if (!recipient->completion_member &&
-                            !instance_.program->reserve_suspension_credit(recipient->id,
-                                                                          smaller.suspension_bytes))
-                            continue;
-                        needed = smaller.admission;
-                        fits   = true;
+        if (!recipient->completion_member &&
+            !instance_.program->reserve_suspension_credit(recipient->id, growth.suspension_bytes)) {
+            bool funded = false;
+            if (!recipient->recovery_waiting_resources) {
+                for (auto grant = std::min<std::uint32_t>(8192, recipient->budget->remaining()) / 2;
+                     grant != 0; grant /= 2) {
+                    growth = instance_.program->plan_window(*recipient->lane,
+                                                            window_consumed(*recipient) + grant);
+                    if (instance_.program->reserve_suspension_credit(recipient->id,
+                                                                     growth.suspension_bytes)) {
+                        needed = growth.admission;
+                        funded = true;
                         break;
                     }
                 }
-                if (!fits) continue;
-                for (const auto& victim : victims) pressure_victims_.push_back(victim);
-                if (replacement) {
-                    replacement_ = std::move(replacement);
-                    kv_pressure_.record_ingress();
-                } else
-                    growth_priority_ = recipient->id;
-                const auto victim = pressure_victims_.front();
-                pressure_victims_.pop_front();
-                if (begin_live_suspension(victim)) return true;
-                pressure_victims_.clear();
-                if (replacement_) {
-                    instance_.program->release_suspension_credit(replacement_->id);
-                    release_completion_claim(replacement_);
-                    replacement_.reset();
-                }
-                growth_priority_ = 0;
-                restore_recipient_credit();
-                return false;
             }
-            if (replacement) {
-                instance_.program->release_suspension_credit(replacement->id);
-                if (replacement_claimed) release_completion_claim(replacement);
-            }
+            if (!funded) return false;
         }
-        restore_recipient_credit();
+
+        if (reclaim_unused_windows(needed, recipient.get())) {
+            growth_priority_ = recipient->id;
+            return true;
+        }
+        // Suspend the shortest latest-first prefix whose release fits the growth, preferring a
+        // smaller useful grant to another capture. Captures run one at a time; the released
+        // capacity stays held for this recipient until the last capture completes.
+        std::vector<std::shared_ptr<Request>> victims;
+        for (const std::size_t index : ranked) {
+            victims.push_back(requests[index]);
+            bool fits = post_release_fits(needed, recipient.get(), victims);
+            if (!fits && !recipient->recovery_waiting_resources) {
+                for (auto grant = std::min<std::uint32_t>(8192, recipient->budget->remaining()) / 2;
+                     grant != 0; grant /= 2) {
+                    const auto smaller = instance_.program->plan_window(
+                        *recipient->lane, window_consumed(*recipient) + grant);
+                    if (!post_release_fits(smaller.admission, recipient.get(), victims)) continue;
+                    if (!recipient->completion_member &&
+                        !instance_.program->reserve_suspension_credit(recipient->id,
+                                                                      smaller.suspension_bytes))
+                        continue;
+                    needed = smaller.admission;
+                    fits   = true;
+                    break;
+                }
+            }
+            if (!fits) continue;
+            pressure_victims_.assign(victims.begin() + 1, victims.end());
+            pressure_growth_ = needed;
+            growth_priority_ = recipient->id;
+            if (begin_live_suspension(victims.front())) return true;
+            pressure_victims_.clear();
+            growth_priority_ = 0;
+            break;
+        }
+        if (!recipient->completion_member) {
+            (void)instance_.program->reserve_suspension_credit(recipient->id,
+                                                               recipient->suspension_bytes);
+        }
         return false;
     }
 
@@ -3405,7 +3484,12 @@ private:
             return AdmissionProgress::ControlProgress;
         }
         const bool replan = hold.replan_restore;
-        instance_.program->abort_lane(lane);
+        // A lane reused in place that nothing has restored into or started on still holds its
+        // retained conversation; keep it rather than discard it uncaptured.
+        if (hold.restored || hold.prefill_attempted ||
+            !instance_.program->has_retained_lane(lane)) {
+            instance_.program->abort_lane(lane);
+        }
         copy_hold_.reset();
         slots_[lane].reset();
         invalidate_lane_plans(lane);
@@ -3459,6 +3543,23 @@ private:
                     invalidate_lane_plans(victim);
                 }
                 hold.victims_evicted = true;
+            }
+
+            // While this hold was parked, peers' window grants may have spent the pages its
+            // admission counted on, and retained lanes outside its victims still hold pages the
+            // admission accounting does not see. Re-fit before anything reserves: free retained
+            // lanes fund the reservation, and a reservation they cannot fund replans the
+            // admission instead of failing the Program reservation, which is Engine-fatal.
+            if (!hold.restored) {
+                const auto reclaim = reclaim_retained_kv(lane, hold.plan.summary().admission, false,
+                                                         membership_empty);
+                if (reclaim == RetainedReclaim::Short) {
+                    return fail_host_restore(membership_empty,
+                                             std::make_exception_ptr(CacheRestoreFailure(
+                                                 "admission KV entitlement no longer fits",
+                                                 CacheRestoreFailureKind::StalePlan)));
+                }
+                if (reclaim == RetainedReclaim::Pending) { return AdmissionProgress::CopyHold; }
             }
 
             if (hold.fork_source && !hold.restored) {
@@ -3516,6 +3617,7 @@ private:
             end_copy_hold(request);
             const auto pace            = prefill_pace(hold.plan.summary().prompt_tokens -
                                                       hold.plan.summary().reusable_prompt_tokens);
+            hold.prefill_attempted     = true;
             const auto prefill_started = Clock::now();
             const PrefillStepResult first = instance_.program->start_prefill_lane(
                 lane, std::move(request->prompt), std::move(hold.plan), transient, pace,
@@ -3645,9 +3747,10 @@ private:
         for (std::uint32_t other = 0; other < max_concurrency_; ++other) {
             others_decoding = others_decoding || (other != lane && slots_[other] != nullptr);
         }
-        const bool captures_lane = instance_.program->has_retained_lane(lane) &&
-                                   (ram_hit || disk_hit || choice.fork_source ||
-                                    winning_plan.summary().reusable_prompt_tokens == 0);
+        const bool captures_lane =
+            instance_.program->has_retained_lane(lane) &&
+            (ram_hit || disk_hit || choice.fork_source ||
+             !instance_.program->retained_lane_extended_by(lane, winning_plan));
         // A full RAM tier is spilling an entry on the disk worker so that this
         // admission's captures can evict it instead of dropping it unsaved.
         // Keep decoding until the spill lands; nothing is claimed or captured yet.
@@ -3741,10 +3844,13 @@ private:
                     // image is dropped, this free lane can release its GPU pages.
                     // A capture held back by a pending disk spill is retried
                     // instead, keeping the victim's GPU pages until it lands.
+                    // A pending window reclaim may already have saved this continuation.
                     bool deferred = false;
-                    (void)instance_.program->capture_retained_lane(
-                        *victim, &ram_id, !others_decoding, &deferred,
-                        std::span(captured_ram_ids).first(captured_ram_count));
+                    if (!reclaim_saved(*victim)) {
+                        (void)instance_.program->capture_retained_lane(
+                            *victim, &ram_id, !others_decoding, &deferred,
+                            std::span(captured_ram_ids).first(captured_ram_count));
+                    }
                     if (deferred) { return defer_for_reclaim(); }
                     if (ram_id != 0) { captured_ram_ids[captured_ram_count++] = ram_id; }
                     victims[victim_count++] = *victim;
@@ -3754,13 +3860,19 @@ private:
             if (captures_lane && !choice.preserve_source) {
                 std::uint64_t ram_id = 0;
                 bool deferred        = false;
-                (void)instance_.program->capture_retained_lane(
-                    lane, &ram_id, !others_decoding, &deferred,
-                    std::span(captured_ram_ids).first(captured_ram_count));
+                if (!reclaim_saved(lane)) {
+                    (void)instance_.program->capture_retained_lane(
+                        lane, &ram_id, !others_decoding, &deferred,
+                        std::span(captured_ram_ids).first(captured_ram_count));
+                }
                 if (deferred) { return defer_for_reclaim(); }
                 if (ram_id != 0) { captured_ram_ids[captured_ram_count++] = ram_id; }
-                if (std::find(victims.begin(), victims.begin() + victim_count, lane) ==
-                    victims.begin() + victim_count) {
+                // A partial reuse in place keeps the lane: only its saved continuation (a turn
+                // this prompt does not extend) leaves VRAM.
+                const bool reuses_lane = !ram_hit && !disk_hit && !choice.fork_source &&
+                                         winning_plan.summary().reusable_prompt_tokens != 0;
+                if (!reuses_lane && std::find(victims.begin(), victims.begin() + victim_count,
+                                              lane) == victims.begin() + victim_count) {
                     victims[victim_count++] = lane;
                 }
             }
@@ -4029,9 +4141,8 @@ private:
             !instance_.program->prefill_suspendable(*prefill_lane_)) {
             return false;
         }
-        if (chunked_execution_ &&
-            (live_transfer_ || replacement_ || growth_priority_ != 0 ||
-             !kv_pressure_.allows_ingress(pressure_snapshot().size(), !suspended_.empty()))) {
+        if (chunked_execution_ && (live_transfer_ || growth_priority_ != 0 ||
+                                   !kv_pressure_.allows_ingress(pressure_snapshot()))) {
             return false;
         }
         const auto queued = pending_snapshot();
@@ -4087,14 +4198,10 @@ private:
                 instance_.request_memory.deactivate();
                 prefill_interruptible_ = false;
                 (void)admit_planned_request(request, *selected, BackfillClass::None, 0);
-                if (chunked_execution_) {
-                    if (request->budget || request->begin ||
-                        (copy_hold_ && copy_hold_->request == request)) {
-                        kv_pressure_.record_ingress();
-                    } else {
-                        release_completion_claim(request);
-                        instance_.program->release_suspension_credit(request->id);
-                    }
+                if (chunked_execution_ && !request->budget && !request->begin &&
+                    !(copy_hold_ && copy_hold_->request == request)) {
+                    release_completion_claim(request);
+                    instance_.program->release_suspension_credit(request->id);
                 }
                 suspended_prefill_must_advance_ = request->lane.has_value();
                 return suspended_prefill_must_advance_;
@@ -4406,11 +4513,6 @@ private:
         const auto parked = suspended_;
         for (const auto& request : parked) { publish_failure(request); }
         pressure_victims_.clear();
-        if (replacement_) {
-            detail::run_secondary_cleanup(
-                [&] { instance_.program->release_suspension_credit(replacement_->id); });
-            replacement_.reset();
-        }
         if (prefill_lane_) {
             instance_.request_memory.deactivate();
             prefill_lane_.reset();
@@ -4573,9 +4675,7 @@ private:
                     if (!live_transfer_ && !copy_hold_ && !prefill_lane_) {
                         const auto snapshot = pressure_snapshot();
                         kv_pressure_.observe(snapshot, !build_round_membership().empty());
-                        if (!replacement_ && growth_priority_ == 0 && try_resume_live_request()) {
-                            continue;
-                        }
+                        if (growth_priority_ == 0 && try_resume_live_request()) { continue; }
                     }
                 }
                 resume_suspended_prefill();
@@ -4664,8 +4764,7 @@ private:
                     continue;
                 }
 
-                if (!live_transfer_ && pressure_victims_.empty() && !replacement_ &&
-                    start_generation_recovery()) {
+                if (!live_transfer_ && pressure_victims_.empty() && start_generation_recovery()) {
                     continue;
                 }
 
@@ -4748,16 +4847,18 @@ private:
     };
 
     const bool chunked_execution_;
+    static constexpr std::uint32_t kResumeMarginTokens = 8192;
     KvPressurePolicy kv_pressure_;
     std::vector<std::shared_ptr<Request>> completion_cohort_;
     std::deque<std::shared_ptr<Request>> suspended_;
     std::optional<LiveTransfer> live_transfer_;
     std::deque<std::shared_ptr<Request>> pressure_victims_;
-    std::shared_ptr<Request> replacement_;
+    AdmissionResources pressure_growth_{};
     std::uint64_t growth_priority_    = 0;
     std::uint64_t window_head_id_     = 0;
     std::uint32_t window_head_bypass_ = 0;
     std::array<std::uint64_t, kMaximumConcurrency> lane_plan_versions_{};
+    std::array<std::uint64_t, kMaximumConcurrency> reclaim_capture_versions_{};
     std::optional<AdmissionProtection> protection_;
     std::uint64_t next_protection_epoch_ = 1;
     RuntimeStats cumulative_stats_;
