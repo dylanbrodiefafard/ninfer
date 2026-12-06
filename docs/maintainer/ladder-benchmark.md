@@ -194,6 +194,11 @@ share the cap, so the cap is part of a published result.
 Placement costs about 70 trials per family. A job with explicit `levels` skips it, which is how
 a second server process is run on exactly the items of the first.
 
+Placement depends only on its own trials, so a job whose placement spans several sessions places
+the same levels as one that runs it at once: each probe round decides from the trials of that
+round and the rounds before it, never from the refinement's, and the levels are written to
+`placement.json` only once every placement trial has run.
+
 ## Arms, seeds, and racing
 
 An arm is a named set of request-body fields; temperature is the usual one. All arms of a job

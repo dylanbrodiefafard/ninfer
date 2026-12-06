@@ -312,7 +312,8 @@ class LadderRunner:
             self._write_spec()
             self._check_server()
             bands = self._place()
-            self._run_main(bands)
+            if bands is not None:
+                self._run_main(bands)
         finally:
             self._store.close()
 
@@ -362,7 +363,15 @@ class LadderRunner:
                 "the job's max_concurrency"
             )
 
-    def _place(self) -> dict[str, tuple[int, ...]]:
+    def _place(self) -> dict[str, tuple[int, ...]] | None:
+        """Main-stage levels of every procedural family, or None when the time budget ended
+        placement before it finished.
+
+        Placement is a function of its own trials alone, so a job resumed in another session
+        reaches the same levels: each probe round decides from the trials of that round and the
+        rounds before it, never from trials a later round or the refinement added, and the levels
+        are recorded only once every placement trial has run.
+        """
         spec = self._spec
         bands = {
             family.name: family.levels
@@ -391,7 +400,7 @@ class LadderRunner:
                 for index in range(placement.items_per_level)
             ]
             self._execute(_ListSource(trials, self._store), "placement", measure=False)
-            counts = self._placement_counts()
+            counts = self._placement_counts(through_round=round_index)
             # A family the reference arm still solves at least half the time at its highest
             # probed level has not reached its ladder yet: probe further up.
             unresolved = []
@@ -427,6 +436,8 @@ class LadderRunner:
         if refine:
             self._execute(_ListSource(refine, self._store), "placement", measure=False)
             counts = self._placement_counts()
+        if self.budget_exhausted:
+            return None
         report = {}
         for name in placing:
             band: Band = choose_band(counts.get(name, {}), placement)
@@ -443,10 +454,17 @@ class LadderRunner:
         self._write_json(PLACEMENT_FILE, report)
         return bands
 
-    def _placement_counts(self) -> dict[str, dict[int, tuple[int, int]]]:
+    def _placement_counts(
+        self, through_round: int | None = None
+    ) -> dict[str, dict[int, tuple[int, int]]]:
+        """Placement outcomes `family -> level -> (successes, trials)`, limited to the probe
+        rounds up to `through_round` when given. A refinement trial that repeats a probe item
+        is that probe trial and keeps its round."""
         counts: dict[str, dict[int, tuple[int, int]]] = {}
         for row in self._store.rows():
             if row["stage"] != "placement" or row["status"] != "ok":
+                continue
+            if through_round is not None and row["round"] > through_round:
                 continue
             family = counts.setdefault(row["family"], {})
             successes, attempts = family.get(row["level"], (0, 0))

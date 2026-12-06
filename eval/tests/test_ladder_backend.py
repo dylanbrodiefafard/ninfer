@@ -194,6 +194,47 @@ class LadderBackendTest(unittest.TestCase):
             # Nothing completed in the first session is requested again.
             self.assertEqual(len(model.requests), second["counts"]["completed"])
 
+    def test_placement_spread_over_sessions_reaches_the_uninterrupted_levels(self):
+        # Seed 6 with the 50% level at 11 is a case in which the refinement's extra items at
+        # the top probe level, 11, are solved at least half the time where the probe's were
+        # not; a probe decision that saw them would probe further up and move the band.
+        body = """
+          seed: 6
+          families: {{mult: {{}}}}
+          items_per_family: 20
+          arms: [{{id: t12, temperature: 1.2}}]
+{budget}"""
+        model = FakeModel(level_50=11.0, latency_seconds=0.02)
+        with tempfile.TemporaryDirectory() as tmp, FakeServer(model) as server:
+            root = Path(tmp)
+            (root / "whole").mkdir()
+            (root / "sessions").mkdir()
+            whole_dir, _ = run_suite(
+                write_config(root / "whole", server.base_url, body.format(budget=""))
+            )
+            whole = load_job("whole", find_job_dir(whole_dir, None))
+
+            config = write_config(
+                root / "sessions",
+                server.base_url,
+                body.format(budget="          max_wall_seconds: 0.05\n"),
+            )
+            run_dir, result = run_suite(config)
+            job_dir = find_job_dir(run_dir, None)
+            # The first session ends inside the probe: no levels are recorded for it.
+            self.assertEqual(result["status"], "partial")
+            self.assertFalse((job_dir / "placement.json").exists())
+            for _ in range(200):
+                if result["status"] == "completed":
+                    break
+                _, result = run_suite(config, resume=run_dir)
+            self.assertEqual(result["status"], "completed")
+
+            sessions = load_job("sessions", job_dir)
+            self.assertEqual(sessions.placement, whole.placement)
+            main_levels = {row["level"] for row in sessions.rows if row["stage"] == "main"}
+            self.assertEqual(main_levels, set(whole.placement["mult"]["levels"]))
+
     def test_rejected_request_body_fails_the_job_at_once(self):
         body = """
           families: {mult: {levels: [4]}}
