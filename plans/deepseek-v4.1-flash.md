@@ -4920,8 +4920,9 @@ Width audit (every Op the forward, DSpark and the R9700 IQ path reach at T 17–
 
 | Op | Route at T 17–20 before | Decision | Expected cost |
 |---|---|---|---|
-| S8 dense (`q_a\|kv`, `q_b`, `output_a` linear, `output_b`, shared gate/up and down, Engram KV, head) | staged route (tiles of 8 × 3), one CTA per 64–128 rows | third decode-band tile: band T ≤ 24, same K split and weight pass | tile entry ≈ the S15a tile-2 step (+1.3–3.4 µs per projection, ≈ 0.5 ms per round at T 17), then ≈ 0.4 µs per column per layer (≈ 16 µs per round per column); the staged route has 8–80 CTAs for the small problems at these widths |
-| `output_a` I8G32 | linear (above) + quantizer above T 8 | unchanged; inherits the third tile | as above plus the existing quantizer launch |
+| S8 dense `q_a\|kv`, shared gate/up (target and DSpark) | staged route (tiles of 8 × 3), 8–36 CTAs per weight | third decode-band tile: band T ≤ 24, same K split and weight pass (per-problem `decode_token_tiles`) | measured: `q_a\|kv` 32.7 → 15.2–15.8 µs, gate/up 32.4–32.7 → 27.2–29.8 µs at T 17–24 |
+| S8 dense `q_b`, `output_a`, `output_b`, shared down, Engram KV, head, DSpark main_proj | staged route, 40–1,010 CTAs | unchanged (band T ≤ 16) | the third tile measured 1.2–1.8× slower than the staged route at T 17–24 (below) |
+| `output_a` I8G32 | linear (above) + quantizer above T 8 | unchanged | n/a |
 | `sample` | single-CTA-per-row fallback above B 16 | multi-block route to B 20 (`kSamplerMultiblockMaxColumns`; speculative W stays ≤ 16) | ≈ linear in B; p-less workers per column 1024 / B |
 | `dspark_draft_sample` | rejected above B 16 (static 48 KiB tile) | third score tile for B 17–20, 60 KiB dynamic shared memory (opt-in), B ≤ 12 and ≤ 16 tiles unchanged | one CTA per SM instead of two; the hop stays bound by the 66 MB Markov head read, expected 0–5% per hop over B 16 (fixed arms only) |
 | R9700 `iq_clamped_experts_helper` | item cap 8 at T ≤ 96, cap 64 (Wb kernels) above | cap 8 through the widest round (`kIqHelperRoundMaxTokens` = mailbox width); T 17–20 already cap 8 | T 17–20 unchanged; T 97–160 (fixed K5 at C17–C20, W8 P5) avoid the Wb register/LDS footprint; a few hot experts take extra items |
@@ -4949,9 +4950,24 @@ helper Op and mailbox payload/atomicity, cold Op ABBA of the dense decode projec
 On the pair (merge build with `deepseek-pair`), about 1 h 20 min: P5 teacher-forced ABBA B16/B20
 (16,20,20,16 ×2 in two Programs) and served C16, C20, C20, C16 on code and prose, panels extended
 with four distinct P5 streams and four served prompts per kind. Gates: oracles and sanitizers
-pass; the third tile wins beyond drift at T 17–20 for every dense Op (a loss at 21–24 narrows the
-band to 16 or 20 columns); B20 within the route floor and graph/eager identical; C20 aggregate
+pass; the third tile wins beyond drift at T 17–20 for every dense Op that takes it (an Op that
+loses keeps the staged route); B20 within the route floor and graph/eager identical; C20 aggregate
 above C16 beyond drift on both panels before C20 becomes the serving default.
+
+Op A/B (RTX 5090, cold CUDA-graph ABBA, 2026-12-07; base 5a783153b). With the third tile on
+every problem, it won only where the staged route is CTA-starved: `q_a|kv` −52 to −54% and shared
+gate/up −9 to −16% at T 17–24. It lost on every other problem: `q_b` +64–78%, `output_a`
++73–84%, `output_b` +45–59%, shared down +18–26%, Engram KV +17–26%, head +43–52%. Cause, from
+the code and SASS: the decode band reads the whole activation once per 16-row tile (the staged
+route once per 64 or 128 rows from a shared-memory ring), and at the same 168-register
+allocation the three-tile loop issues 3 activation loads before its first dependent MMA where the
+two-tile loop issues 18, so each super-block exposes several L2 round trips; the head (8,080
+single-warp CTAs) goes from 299 µs at T 16 to 417 µs at T 17. The band is therefore per problem
+(`decode_token_tiles` in `s8_a8_plan.cpp`): three tiles for attn_q_a, attn_kv and both formats'
+shared gate/up, two for the rest. The 8/16 controls run byte-identical SASS in both arms
+(cuobjdump of every NTiles 1/2 instantiation); the −0.6 to −1.3% control offsets of Engram KV
+and the head, reproduced in both legs of each arm, are a per-binary effect on the two largest
+memory-bound streams, not a code change.
 
 ## 9. Risks, open questions and user decisions
 

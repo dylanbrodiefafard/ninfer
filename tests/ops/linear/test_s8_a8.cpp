@@ -34,9 +34,9 @@ constexpr std::array kProblems{
     ProblemCase{"W8 dspark main_proj [5120,15360]", QType::W8G32_F16S, 5120, 15360, 1, 113U},
 };
 
-// The P2 widths plus the route boundaries: the decode band ends at T = 24 (its token tile changes
-// at 9 and 17; 20 is the widest decode round), the staged route's token tile grows to 72 columns
-// and then repeats (73, 137).
+// The P2 widths plus the route boundaries: the decode band ends at T = 16 or 24 by problem (its
+// token tile changes at 9, and at 17 for the three-tile problems; 20 is the widest decode round),
+// the staged route's token tile grows to 72 columns and then repeats (73, 137).
 constexpr std::array<std::int32_t, 21> kFp32Tokens{1,  2,  3,  4,  6,  8,  9,  12, 16,  17,  18,
                                                    20, 24, 25, 36, 48, 64, 72, 73, 137, 4096};
 constexpr std::array<std::int32_t, 8> kBf16Tokens{1, 9, 16, 17, 20, 25, 72, 4096};

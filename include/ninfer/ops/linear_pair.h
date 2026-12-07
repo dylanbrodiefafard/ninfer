@@ -38,7 +38,7 @@ void linear_pair(const Tensor& x, const Weight& first_weight, const Weight& seco
  * `linear` admits is admitted.
  *
  * Each output is bitwise the result of the corresponding single `linear` call at the same T and
- * carries its numerical contract. In the decode band (T <= 24) both projections run as one
+ * carries its numerical contract. In their shared decode band (T <= 24) both projections run as one
  * launch; wider T runs one launch per projection. No workspace and no persistent state;
  * asynchronous on `stream` and graph-capturable; invalid arguments throw std::invalid_argument
  * before any work is queued. `prologue` can permit early reads of both decode-band weights,

@@ -11,13 +11,21 @@
 
 namespace ninfer::ops::detail {
 
-// Decode-band launches (T <= 8 kS8A8DecodeMaxTokenTiles = 24, one decode round of up to twenty
-// requests) hold every token in one CTA of one 16-row tile with K split over up to
-// kS8A8DecodeMaxKSplit warps; each further 8-token tile adds one MMA and one activation fragment
-// load per sub-block to every warp over the same weight pass. Wider launches use the
-// activation-staged route with token tiles of up to 8 kS8A8StagedMaxTokenTiles columns and a
-// per-problem (row warps, K split) pair from kS8A8StagedConfigs; its CTA count is N / (16 row
-// warps) per token tile, too few to stream the smaller weights at decode widths.
+// Decode-band launches hold every token in one CTA of one 16-row tile with K split over up to
+// kS8A8DecodeMaxKSplit warps; each further 8-token tile adds one MMA, one activation fragment load
+// and two group-parameter loads per sub-block to every warp over the same weight pass. A problem's
+// band ends at its registered tile count of kS8A8DecodeMinTokenTiles (T <= 16) or
+// kS8A8DecodeMaxTokenTiles (T <= 24, one decode round of up to twenty requests). Wider launches
+// use the activation-staged route with token tiles of up to 8 kS8A8StagedMaxTokenTiles columns
+// and a per-problem (row warps, K split) pair from kS8A8StagedConfigs.
+//
+// The third tile pays only where the staged route cannot stream the weight: its CTA count is
+// N / (16 row warps) per token tile, 8 to 36 CTAs for attn_q_a, attn_kv and the shared expert's
+// gate and up. Elsewhere the staged route is faster at T = 17..24: it reads each activation
+// slice once per 64 or 128 rows rather than once per 16-row tile, and the three-tile decode loop
+// keeps fewer activation loads in flight per warp than the two-tile loop at the same register
+// allocation (RTX 5090 Op A/B, plans/deepseek-v4.1-flash.md S19).
+inline constexpr int kS8A8DecodeMinTokenTiles = 2;
 inline constexpr int kS8A8DecodeMaxTokenTiles = 3;
 inline constexpr int kS8A8DecodeMaxKSplit     = 10;
 inline constexpr int kS8A8StagedMaxTokenTiles = 9;
@@ -73,7 +81,8 @@ void validate_s8_a8_call(const S8A8Problem& problem, const Weight& weight, const
 
 // Validates a `linear_pair` call: each projection as validate_s8_a8_call, plus one weight format
 // and K for both, one output dtype, disjoint outputs and one decode-band configuration (the
-// pair's single launch shares the K split). Throws std::invalid_argument naming `op`.
+// pair's single launch shares the K split and the band's width). Throws std::invalid_argument
+// naming `op`.
 void validate_s8_a8_pair(const S8A8Problem& first, const Weight& first_weight,
                          const Tensor& first_out, const S8A8Problem& second,
                          const Weight& second_weight, const Tensor& second_out,

@@ -107,10 +107,10 @@ void launch_typed(const S8A8LinearArgs& args, const S8A8Launch& launch,
         }
         return;
     }
-    // The staged route starts above the decode band's widest tile.
-    launch_staged_tiles<Weights, Out, kS8A8DecodeMaxTokenTiles + 1>(args, launch, stream);
+    // The staged route starts above the narrowest registered decode band.
+    launch_staged_tiles<Weights, Out, kS8A8DecodeMinTokenTiles + 1>(args, launch, stream);
     if (second != nullptr) {
-        launch_staged_tiles<Weights, Out, kS8A8DecodeMaxTokenTiles + 1>(*second, *second_launch,
+        launch_staged_tiles<Weights, Out, kS8A8DecodeMinTokenTiles + 1>(*second, *second_launch,
                                                                         stream);
     }
 }

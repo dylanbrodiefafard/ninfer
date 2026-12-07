@@ -37,6 +37,7 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
+#include "ops/linear/s8/s8_a8_plan.h"
 #include "runtime/expert_offload/expert_movement.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
@@ -596,20 +597,28 @@ int exchange_test(ds::Program& program, const std::vector<Stream>& streams,
 
 // Inspect the production graph, including the coefficient and index forks. Only edges into
 // dense kernels are counted; other programmatic consumers (IQ, attention, index) do not
-// establish that a weight prologue survived capture.
+// establish that a weight prologue survived capture. Each producer feeds one weight-prologue
+// projection, which has an edge in every layer while `columns` lies in its decode band and none
+// on the staged route above it.
 void check_weight_prologue_edges(const ds::Program& program, std::int32_t columns) {
+    namespace s8 = ninfer::ops::detail;
+    using ninfer::QType;
     constexpr std::string_view kLinear  = "s8_a8_linear_kernel";
     constexpr std::string_view kGrouped = "s8_a8_grouped_quantized_kernel";
 
     struct Producer {
         std::string_view name;
+        s8::S8A8Problem consumer;
         std::int32_t observed = 0;
     };
 
     std::array producers{
-        Producer{"mhc_mix_kernel"},
-        Producer{"swa_kv_append_normalized_query_kernel"},
-        Producer{"i8g32_produce_kernel"},
+        // attn_q_a of the q_a|kv pair, which shares the pair's band.
+        Producer{"mhc_mix_kernel", {QType::W8G32_F16S, 1280, 5120, 1}},
+        // attn_q_b.
+        Producer{"swa_kv_append_normalized_query_kernel", {QType::GGML_Q5_K, 32768, 1280, 1}},
+        // The shared expert's down projection.
+        Producer{"i8g32_produce_kernel", {QType::GGML_Q5_K, 5120, 2304, 1}},
     };
     const auto kernel_name = [](cudaGraphNode_t node) -> std::string_view {
         cudaKernelNodeParams params{};
@@ -645,10 +654,14 @@ void check_weight_prologue_edges(const ds::Program& program, std::int32_t column
     }
     std::int32_t matched = 0;
     for (const Producer& producer : producers) {
-        if (producer.observed != ds::kLayers) {
+        const std::int32_t expected =
+            s8::select_s8_a8_launch(producer.consumer, columns).route == s8::S8A8Route::DecodeBand
+                ? ds::kLayers
+                : 0;
+        if (producer.observed != expected) {
             throw std::runtime_error(
                 "P5: dense programmatic edges at T=" + std::to_string(columns) + " for " +
-                std::string(producer.name) + ": expected " + std::to_string(ds::kLayers) +
+                std::string(producer.name) + ": expected " + std::to_string(expected) +
                 ", captured " + std::to_string(producer.observed));
         }
         matched += producer.observed;

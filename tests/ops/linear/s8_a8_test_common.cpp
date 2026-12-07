@@ -37,7 +37,7 @@ namespace {
 constexpr double kFp32UnitRoundoff = 1.0 / 16777216.0;
 constexpr double kBf16UnitRoundoff = 1.0 / 256.0;
 
-// The decode band's widest call (three eight-token tiles).
+// The widest decode-band call of the three-tile problems; a staged call for the others.
 constexpr std::int32_t kDecodeBandTokens = 24;
 
 struct HostWeight {
@@ -337,7 +337,7 @@ int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
     for (const std::int32_t t : bf16_tokens) { run(0, t, DType::BF16); }
     for (const std::int32_t t : {1, 73}) { run(kSliceFirst, t, DType::FP32); }
     // The widest call of each decode-band token tile runs the same independent FP64 oracle with the
-    // dependency wait.
+    // dependency wait (T = 24 is staged for the two-tile problems, where the wait does not apply).
     if (p.groups == 1) {
         for (const std::int32_t t : {1, 16, kDecodeBandTokens}) {
             run(kSliceFirst, t, DType::FP32, ops::I8G32WeightPrologue::ImmutableWeights);

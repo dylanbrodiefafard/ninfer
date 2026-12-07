@@ -13,8 +13,9 @@
 // which is the exact sub-block contribution up to FP32 rounding of the scale products and the
 // accumulation.
 //
-// Two routes share this arithmetic: the decode band below (T <= 24, every token in one CTA) and
-// the activation-staged route of s8_a8_staged.cuh for wider T.
+// Two routes share this arithmetic: the decode band below (T <= 16 or T <= 24 by registered
+// problem, every token in one CTA) and the activation-staged route of s8_a8_staged.cuh for wider
+// T (s8_a8_plan.h gives each problem's band).
 //
 // Decode-band mapping. A CTA has KSplit warps over one 16-row tile; warp kw owns
 // super-blocks [kw KB / KSplit, (kw + 1) KB / KSplit) of its K (KB = K / 256), for all T <=

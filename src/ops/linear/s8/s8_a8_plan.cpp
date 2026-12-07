@@ -13,37 +13,42 @@ namespace {
 
 struct Registered {
     S8A8Problem problem;
-    std::int32_t decode_k_split;   // warps per row tile along K in the decode band
-    std::int32_t staged_row_warps; // row tiles per CTA in the staged route
-    std::int32_t staged_k_split;   // warps per row tile along K in the staged route
+    std::int32_t decode_token_tiles; // 8-token tiles of the widest decode-band call
+    std::int32_t decode_k_split;     // warps per row tile along K in the decode band
+    std::int32_t staged_row_warps;   // row tiles per CTA in the staged route
+    std::int32_t staged_k_split;     // warps per row tile along K in the staged route
 };
 
 // The DeepSeek-V4.1-Flash dense projections, tuned on the RTX 5090 under CUDA graphs with cold
-// weights (plans/deepseek-v4.1-flash.md §5.2). decode_k_split is the fastest of K splits 2..10 at
-// T = 1, 6 and 16 (1 for the head, whose 8,080 row tiles fill the GPU); the third decode-band
-// tile (T = 17..24) reuses it untuned. The staged pair is the faster of (8, 1) and (4, 2) at the
-// verify widths T = 24 (measured when the staged route began at 17) and 72, which (4, 2) wins
-// wherever K / 256 is even; (8, 1) is faster at prefill widths for some of those problems, and
-// is the only choice for an odd K / 256 or the large-N problems.
+// weights (plans/deepseek-v4.1-flash.md §5.2). decode_token_tiles is the faster route at
+// T = 17..24 in a cold A/B of the two (S19): three tiles for attn_q_a, attn_kv and the shared
+// expert's gate and up, whose staged launches have too few CTAs (about 2.1x and 1.1-1.2x faster
+// in the band), two for the rest, whose staged route is 1.2-1.8x faster there. decode_k_split is
+// the fastest of K splits 2..10 at T = 1, 6 and 16 (1 for the head, whose 8,080 row tiles fill
+// the GPU); the third tile reuses it untuned. The staged pair is the faster of (8, 1) and (4, 2)
+// at the verify widths T = 24 and 72, which (4, 2) wins wherever K / 256 is even; (8, 1) is
+// faster at prefill widths for some of those problems, and is the only choice for an odd
+// K / 256 or the large-N problems.
 constexpr Registered kRegistered[] = {
-    {{QType::GGML_Q5_K, 32768, 1280, 1}, 5, 8, 1},  // attn_q_b
-    {kQ5kGroupedOutput, kQ5kGroupedKSplit, 4, 2},   // attn_output_a (grouped)
-    {{QType::GGML_Q5_K, 5120, 8192, 1}, 3, 4, 2},   // attn_output_b
-    {{QType::GGML_Q5_K, 2304, 5120, 1}, 8, 4, 2},   // shared expert gate, up
-    {{QType::GGML_Q5_K, 5120, 2304, 1}, 3, 8, 1},   // shared expert down
-    {{QType::GGML_Q5_K, 25600, 6144, 1}, 2, 8, 1},  // engram_kv
-    {{QType::GGML_Q5_K, 129280, 5120, 1}, 1, 8, 1}, // output head
-    {{QType::W8G32_F16S, 1280, 5120, 1}, 10, 4, 2}, // attn_q_a
-    {{QType::W8G32_F16S, 512, 5120, 1}, 10, 4, 2},  // attn_kv
+    {{QType::GGML_Q5_K, 32768, 1280, 1}, 2, 5, 8, 1},  // attn_q_b
+    {kQ5kGroupedOutput, 2, kQ5kGroupedKSplit, 4, 2},   // attn_output_a (grouped)
+    {{QType::GGML_Q5_K, 5120, 8192, 1}, 2, 3, 4, 2},   // attn_output_b
+    {{QType::GGML_Q5_K, 2304, 5120, 1}, 3, 8, 4, 2},   // shared expert gate, up
+    {{QType::GGML_Q5_K, 5120, 2304, 1}, 2, 3, 8, 1},   // shared expert down
+    {{QType::GGML_Q5_K, 25600, 6144, 1}, 2, 2, 8, 1},  // engram_kv
+    {{QType::GGML_Q5_K, 129280, 5120, 1}, 2, 1, 8, 1}, // output head
+    {{QType::W8G32_F16S, 1280, 5120, 1}, 3, 10, 4, 2}, // attn_q_a
+    {{QType::W8G32_F16S, 512, 5120, 1}, 3, 10, 4, 2},  // attn_kv
     // The DSpark drafter's requantized projections (plans/deepseek-v4.1-flash.md Section 3.2) at
-    // the shapes of the target's Q5_K problems above, with their configurations, plus main_proj.
-    // Not separately tuned: the drafter runs at T = 5 B (B lanes) and T <= 72 (ring maintenance).
-    {{QType::W8G32_F16S, 32768, 1280, 1}, 5, 8, 1},  // dspark attn_q_b
-    {{QType::W8G32_F16S, 8192, 4096, 8}, 2, 4, 2},   // dspark attn_output_a (grouped)
-    {{QType::W8G32_F16S, 5120, 8192, 1}, 3, 4, 2},   // dspark attn_output_b
-    {{QType::W8G32_F16S, 2304, 5120, 1}, 8, 4, 2},   // dspark shared expert gate, up
-    {{QType::W8G32_F16S, 5120, 2304, 1}, 3, 8, 1},   // dspark shared expert down
-    {{QType::W8G32_F16S, 5120, 15360, 1}, 10, 4, 2}, // dspark main_proj
+    // the shapes of the target's Q5_K problems above, with their configurations, plus main_proj
+    // (two decode tiles, as its target-shaped neighbour attn_output_b). Not separately tuned: the
+    // drafter runs at T = 5 B (B lanes) and T <= 72 (ring maintenance).
+    {{QType::W8G32_F16S, 32768, 1280, 1}, 2, 5, 8, 1},  // dspark attn_q_b
+    {{QType::W8G32_F16S, 8192, 4096, 8}, 2, 2, 4, 2},   // dspark attn_output_a (grouped)
+    {{QType::W8G32_F16S, 5120, 8192, 1}, 2, 3, 4, 2},   // dspark attn_output_b
+    {{QType::W8G32_F16S, 2304, 5120, 1}, 3, 8, 4, 2},   // dspark shared expert gate, up
+    {{QType::W8G32_F16S, 5120, 2304, 1}, 2, 3, 8, 1},   // dspark shared expert down
+    {{QType::W8G32_F16S, 5120, 15360, 1}, 2, 10, 4, 2}, // dspark main_proj
 };
 
 [[nodiscard]] constexpr bool is_staged_config(std::int32_t row_warps, std::int32_t k_split) {
@@ -53,14 +58,15 @@ constexpr Registered kRegistered[] = {
     return false;
 }
 
-// Every registered problem keeps every decode warp's K range non-empty, uses an instantiated
-// staged configuration whose K split divides K / 256, fills whole staged CTAs and keeps each
-// staged CTA's rows inside one group.
+// Every registered problem has an instantiated decode-band width, keeps every decode warp's K
+// range non-empty, uses an instantiated staged configuration whose K split divides K / 256, fills
+// whole staged CTAs and keeps each staged CTA's rows inside one group.
 constexpr bool registry_is_launchable() {
     for (const Registered& r : kRegistered) {
         const std::int32_t group_rows = r.problem.n / r.problem.groups;
         const std::int32_t k_blocks   = r.problem.k / 256;
-        if (r.problem.k % 256 != 0 || r.decode_k_split < 1 ||
+        if (r.problem.k % 256 != 0 || r.decode_token_tiles < kS8A8DecodeMinTokenTiles ||
+            r.decode_token_tiles > kS8A8DecodeMaxTokenTiles || r.decode_k_split < 1 ||
             r.decode_k_split > kS8A8DecodeMaxKSplit || r.decode_k_split > k_blocks ||
             !is_staged_config(r.staged_row_warps, r.staged_k_split) ||
             k_blocks % r.staged_k_split != 0 || r.problem.n % (16 * r.staged_row_warps) != 0 ||
@@ -123,7 +129,7 @@ S8A8Launch select_s8_a8_launch(const S8A8Problem& problem, std::int32_t tokens) 
     if (registered == nullptr || tokens <= 0) {
         throw std::invalid_argument("s8_a8_linear: unregistered problem or T");
     }
-    if (tokens <= 8 * kS8A8DecodeMaxTokenTiles) {
+    if (tokens <= 8 * registered->decode_token_tiles) {
         return {S8A8Route::DecodeBand, div_up(tokens, 8), 1, registered->decode_k_split};
     }
     const std::int32_t token_tiles = std::min(div_up(tokens, 8), kS8A8StagedMaxTokenTiles);
@@ -164,8 +170,8 @@ void validate_s8_a8_pair(const S8A8Problem& first, const Weight& first_weight,
         throw std::invalid_argument(std::string(op) + ": " + what);
     };
     // The registered pairs: attn_q_a with attn_kv, and the shared expert's gate with up (GGML_Q5_K
-    // for the target, W8G32_F16S for DSpark). Each shares its decode-band K split (10 and 8 in
-    // kRegistered), which the single launch requires.
+    // for the target, W8G32_F16S for DSpark). Each shares its decode-band width (three tiles) and
+    // K split (10 and 8) in kRegistered, which the single launch requires.
     const auto is = [](const S8A8Problem& p, QType qtype, std::int32_t n, std::int32_t k) {
         return p.qtype == qtype && p.n == n && p.k == k && p.groups == 1;
     };
@@ -175,8 +181,11 @@ void validate_s8_a8_pair(const S8A8Problem& first, const Weight& first_weight,
         (is(first, QType::GGML_Q5_K, 2304, 5120) && is(second, QType::GGML_Q5_K, 2304, 5120)) ||
         (is(first, QType::W8G32_F16S, 2304, 5120) && is(second, QType::W8G32_F16S, 2304, 5120));
     if (!q_a_kv && !gate_up) { fail("unregistered pair of weight problems"); }
-    if (find_registered(first)->decode_k_split != find_registered(second)->decode_k_split) {
-        fail("the pair's problems must share their decode-band K split");
+    const Registered& first_registered  = *find_registered(first);
+    const Registered& second_registered = *find_registered(second);
+    if (first_registered.decode_token_tiles != second_registered.decode_token_tiles ||
+        first_registered.decode_k_split != second_registered.decode_k_split) {
+        fail("the pair's problems must share their decode-band width and K split");
     }
     if (first_out.dtype != second_out.dtype) { fail("both outputs must have one dtype"); }
 
