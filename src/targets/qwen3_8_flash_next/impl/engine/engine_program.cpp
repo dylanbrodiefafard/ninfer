@@ -11,8 +11,10 @@
 #include "core/host_memory.h"
 #include "core/startup_phase.h"
 #include "artifact/reader.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_disk_cache.h"
+#include "runtime/kv_tiers/ram_store.h"
+#include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 #include <openssl/evp.h>
 #include "runtime/contract/typical_cycle.h"
 #include "targets/qwen3_6/impl/runtime/score_index.h"
@@ -38,8 +40,9 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 
-using Clock    = std::chrono::steady_clock;
-namespace tier = qwen3_6::detail;
+using Clock      = std::chrono::steady_clock;
+namespace tier   = runtime::kv_tiers;
+namespace family = qwen3_6::detail;
 
 // The external table is immutable while the Engine runs. Disk reuse binds its complete contents,
 // not a pathname or timestamps, because any changed row changes the represented model inputs.
@@ -260,27 +263,25 @@ public:
         }
         if (options.kv_disk_capacity_bytes != 0) {
             const artifact::Reader reader(options.artifact_path);
-            std::vector<artifact::TensorContentSelection> tensors;
-            for (const auto& object : reader.objects()) {
-                if (const auto* tensor = std::get_if<artifact::TensorDescriptor>(&object)) {
-                    tensors.push_back({tensor->name, std::nullopt});
-                }
-            }
             auto fingerprint = tier::make_disk_fingerprint(
                 reader.identity().model_id, reader.identity().weights_id,
-                reader.tensor_content_identity(tensors), options.kv_cache,
+                reader.all_tensors_content_identity(), options.kv_cache,
                 options.speculative.backend, program.state().pool(), nullptr, nullptr, nullptr);
-            fingerprint.flash_next_state_bytes = image_bytes;
-            fingerprint.flash_next_ngram_identity =
-                table_content_identity(options.ngram_table_path);
-            fingerprint.flash_next_select_budget =
-                static_cast<std::uint32_t>(program_options.forward.select_budget);
+            // The continuation's numerical identity also binds the external n-gram table and the
+            // QSA selection budget.
+            fingerprint.continuation_bytes = image_bytes;
+            fingerprint.target_state =
+                tier::TargetStateDescriptor{}
+                    .str(table_content_identity(options.ngram_table_path))
+                    .u32(static_cast<std::uint32_t>(program_options.forward.select_budget))
+                    .take();
             tier::DiskOpenConfig config;
             config.location           = options.kv_disk_location;
             config.capacity_bytes     = options.kv_disk_capacity_bytes;
             config.compress           = options.kv_disk_compress;
             config.max_context        = options.max_context;
             config.ram                = ram.get();
+            config.identity_codec     = &family::prefix_identity_codec();
             config.fingerprint        = std::move(fingerprint);
             config.text_pool          = &program.state().pool();
             config.logical_page_bytes = paged_kv_logical_page_bytes(program.state().pool());
@@ -323,7 +324,7 @@ public:
         bool cache_write   = true;
         bool turn_closed   = false;
         bool tier_restored = false;
-        tier::ResidentPrefixIdentity identity;
+        family::ResidentPrefixIdentity identity;
         std::optional<std::uint32_t> system_capture;
         std::uint64_t disk_entry_id = 0;
         // Retention-scoped direct disk persistence (leave_retention resets it): the pending
@@ -736,87 +737,60 @@ public:
             source.tail_hidden_valid         = true;
             source.ledger                    = ledger;
             source.identity                  = &identity;
-            source.hash_f                    = tier::prefix_hash_at(ledger, identity, frontier);
+            source.hash_f                    = family::prefix_hash_at(ledger, identity, frontier);
             source.text                      = &program.state().pages(*entry.lane);
             source.text_pool                 = &program.state().pool();
             source.text_pages                = pages_for_tokens(frontier);
-            source.flash_next_state          = image(cut ? entry.rewrite_image : entry.tier_image);
+            source.continuation              = image(cut ? entry.rewrite_image : entry.tier_image);
             source.current_state.copies_done = entry.capture_done;
             if (!system && !cut && entry.rewrite) {
                 source.rewrite_valid    = true;
                 source.rewrite_kind     = entry.rewrite->kind;
                 source.rewrite_frontier = entry.rewrite->frontier;
                 source.hash_c_valid     = true;
-                source.hash_c = tier::prefix_hash_at(ledger, identity, source.rewrite_frontier);
-                source.flash_next_rewrite = image(entry.rewrite_image);
+                source.hash_c = family::prefix_hash_at(ledger, identity, source.rewrite_frontier);
+                source.rewrite_continuation = image(entry.rewrite_image);
             }
             if (!system && entry.rollback_frontier != 0 && entry.rollback_frontier <= frontier) {
                 tier::RamLadderHead head;
-                head.frontier         = entry.rollback_frontier;
-                head.hash             = tier::prefix_hash_at(ledger, identity, head.frontier);
-                head.kind             = tier::ContextCheckpointKind::TurnRollback;
-                head.flash_next_state = image(entry.rollback_image);
-                head.copies_done      = entry.capture_done;
+                head.frontier     = entry.rollback_frontier;
+                head.hash         = family::prefix_hash_at(ledger, identity, head.frontier);
+                head.kind         = tier::ContextCheckpointKind::TurnRollback;
+                head.continuation = image(entry.rollback_image);
+                head.copies_done  = entry.capture_done;
                 source.ladder_heads.push_back(head);
             }
             source.disk_entry_id = entry.disk_entry_id;
             source.stream        = device.copy_stream;
             device.order_copy_after_compute();
-            for (;;) {
-                const auto result = ram->capture(source);
-                if (result.status == tier::RamCaptureStatus::Captured) {
-                    if (live_owner != 0) {
-                        const auto [block, count] = ram->live_credit_view(live_owner);
-                        auto* counts =
-                            static_cast<std::byte*>(block) + count - kSamplingCountsBytes;
-                        CUDA_CHECK(cudaMemcpyAsync(
-                            counts, program.state().token_counts(*entry.lane), kSamplingCountsBytes,
-                            cudaMemcpyDeviceToHost, device.copy_stream));
-                    }
-                    program.extents().record_tier_copy(entry.capture_done);
-                    if (id != nullptr) { *id = result.entry_id; }
-                    if (disk && !system && live_owner == 0) {
-                        disk->note_ram_resident(result.entry_id, source.disk_entry_id);
-                        if (!tiers_shutdown) { disk->request_idle_spill(); }
-                    }
-                    return CaptureOutcome::Ram;
+            const tier::RamStoreResult stored =
+                tier::store_in_ram(*ram, disk.get(), source, may_block, keep);
+            switch (stored.outcome) {
+            case tier::RamStoreOutcome::Captured:
+                if (live_owner != 0) {
+                    const auto [block, count] = ram->live_credit_view(live_owner);
+                    auto* counts = static_cast<std::byte*>(block) + count - kSamplingCountsBytes;
+                    CUDA_CHECK(cudaMemcpyAsync(counts, program.state().token_counts(*entry.lane),
+                                               kSamplingCountsBytes, cudaMemcpyDeviceToHost,
+                                               device.copy_stream));
                 }
-                if (result.status == tier::RamCaptureStatus::Oversize) {
-                    if (disk_route) { return persist_on_disk(entry, source, frontier, may_block); }
-                    ram->record_drop();
-                    return CaptureOutcome::Dropped;
+                program.extents().record_tier_copy(entry.capture_done);
+                if (id != nullptr) { *id = stored.entry_id; }
+                if (disk && !system && live_owner == 0) {
+                    disk->note_ram_resident(stored.entry_id, source.disk_entry_id);
+                    if (!tiers_shutdown) { disk->request_idle_spill(); }
                 }
-                if (result.status == tier::RamCaptureStatus::Dropped) {
-                    return CaptureOutcome::Dropped;
-                }
-                if (disk) {
-                    const auto reclaimed = disk->reclaim_ram_entry(may_block, keep);
-                    if (reclaimed == tier::RamReclaim::Evicted ||
-                        reclaimed == tier::RamReclaim::Retry) {
-                        continue;
-                    }
-                    if (reclaimed == tier::RamReclaim::Pending) { return CaptureOutcome::Deferred; }
-                    ram->record_drop();
-                    return CaptureOutcome::Dropped;
-                }
-                if (ram->retired_fence_pending()) {
-                    if (!may_block) { return CaptureOutcome::Deferred; }
-                    if (ram->wait_retired_copies()) { continue; }
-                }
-                const auto victims = ram->unpinned_ids();
-                const auto victim =
-                    std::find_if(victims.begin(), victims.end(), [&](auto candidate) {
-                        return std::find(keep.begin(), keep.end(), candidate) == keep.end();
-                    });
-                if (victim == victims.end()) {
-                    if (system && ram->evict_system_prompt()) { continue; }
-                    ram->record_drop();
-                    return CaptureOutcome::Dropped;
-                }
-                if (!may_block && !ram->copies_ready(*victim)) { return CaptureOutcome::Deferred; }
-                ram->wait_entry_copies(*victim);
-                (void)ram->evict_one_unpinned(*victim);
+                return CaptureOutcome::Ram;
+            case tier::RamStoreOutcome::Oversize:
+                if (disk_route) { return persist_on_disk(entry, source, frontier, may_block); }
+                ram->record_drop();
+                return CaptureOutcome::Dropped;
+            case tier::RamStoreOutcome::Deferred:
+                return CaptureOutcome::Deferred;
+            case tier::RamStoreOutcome::Dropped:
+                return CaptureOutcome::Dropped;
             }
+            throw std::logic_error("Flash-Next RAM store outcome is invalid");
         } catch (const std::bad_alloc&) {
             ram->record_drop();
             return CaptureOutcome::Dropped;
@@ -1137,8 +1111,9 @@ RequestPlan EngineProgram::plan_ram_reuse(const PreparedPrompt& prompt,
     RequestPlan plan;
     plan.base_ = base;
     if (!impl_->ram || !base.allow_reuse_ || base.force_cold_) { return plan; }
-    const auto& data = qwen3_6::PreparedPromptAccess::view(prompt);
-    const auto match = impl_->ram->plan_match(data, tier::prefix_hash_chain(data));
+    const auto& data  = qwen3_6::PreparedPromptAccess::view(prompt);
+    const auto hashes = family::prefix_hash_chain(data);
+    const auto match  = impl_->ram->plan_match(family::prefix_query(data, hashes));
     if (!match) { return plan; }
     auto& summary                  = plan.base_.summary_;
     summary.reuse_source           = PrefixReuseSource::HostRam;
@@ -1156,8 +1131,9 @@ RequestPlan EngineProgram::plan_disk_reuse(const PreparedPrompt& prompt,
     RequestPlan plan;
     plan.base_ = base;
     if (!impl_->disk || !base.allow_reuse_ || base.force_cold_) { return plan; }
-    const auto& data = qwen3_6::PreparedPromptAccess::view(prompt);
-    const auto match = impl_->disk->plan_match(data, tier::prefix_hash_chain(data));
+    const auto& data  = qwen3_6::PreparedPromptAccess::view(prompt);
+    const auto hashes = family::prefix_hash_chain(data);
+    const auto match  = impl_->disk->plan_match(family::prefix_query(data, hashes));
     if (!match) { return plan; }
     auto& summary                     = plan.base_.summary_;
     summary.reuse_source              = PrefixReuseSource::HostDisk;
@@ -1305,8 +1281,10 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     entry.system_capture.reset();
     if (impl_->ram && impl_->system_prompt_limit != 0 && base.cache_write_ && base.allow_reuse_ &&
         data.system_prompt_frontier && *data.system_prompt_frontier > reuse) {
-        const auto hashes = tier::prefix_hash_chain(data);
-        if (!impl_->ram->has_system_prompt(data, hashes.at(*data.system_prompt_frontier))) {
+        const auto hashes = family::prefix_hash_chain(data);
+        if (!impl_->ram->has_system_prompt(family::prefix_query(data, hashes),
+                                           *data.system_prompt_frontier,
+                                           hashes.at(*data.system_prompt_frontier))) {
             entry.system_capture = data.system_prompt_frontier;
         }
     }

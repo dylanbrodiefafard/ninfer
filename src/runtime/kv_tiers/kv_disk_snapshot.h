@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace ninfer::targets::qwen3_6::detail {
+namespace ninfer::runtime::kv_tiers {
 
 struct KvDiskCopySeconds {
     double save = 0;
@@ -34,4 +34,4 @@ struct KvDiskSnapshot {
     std::uint64_t sequence       = 0; // strictly increasing per read; later reads saw later state
 };
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

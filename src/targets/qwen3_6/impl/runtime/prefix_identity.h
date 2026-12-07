@@ -2,6 +2,9 @@
 
 // Compact host identity for the model inputs licensed by the resident KV/GDN state.
 
+#include "runtime/kv_tiers/prefix_identity.h"
+#include "runtime/kv_tiers/reuse_readiness.h"
+
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 
 #include <array>
@@ -12,20 +15,11 @@
 
 namespace ninfer::targets::qwen3_6::detail {
 
-struct PrefixHash128 {
-    std::uint64_t lo = 0;
-    std::uint64_t hi = 0;
+using runtime::kv_tiers::PrefixHash128;
 
-    [[nodiscard]] friend bool operator==(const PrefixHash128& a, const PrefixHash128& b) noexcept {
-        return a.lo == b.lo && a.hi == b.hi;
-    }
-
-    [[nodiscard]] friend bool operator!=(const PrefixHash128& a, const PrefixHash128& b) noexcept {
-        return !(a == b);
-    }
-};
-
-class ResidentPrefixIdentity {
+// The resident represented inputs beyond token ids: token types, the three MRoPE position axes
+// and the Vision items. The KV tiers store its packed image (pack/unpack) opaquely.
+class ResidentPrefixIdentity final : public runtime::kv_tiers::PrefixIdentityImage {
 public:
     void reserve(std::size_t tokens);
     void clear() noexcept;
@@ -49,8 +43,8 @@ public:
         return vision_items_;
     }
 
-    [[nodiscard]] std::size_t packed_bytes() const;
-    void pack(void* dst) const;
+    [[nodiscard]] std::size_t packed_bytes() const override;
+    void pack(void* dst) const override;
     void unpack(const void* src, std::size_t bytes);
 
     void test_tamper_content_digest(std::size_t item, std::uint8_t byte);
@@ -77,6 +71,20 @@ private:
                                                   std::size_t limit);
 
 [[nodiscard]] std::vector<PrefixHash128> prefix_hash_chain(const PreparedPromptData& prompt);
+
+// Whether the prompt's first `count` represented inputs beyond token ids equal those of a packed
+// ResidentPrefixIdentity image, compared in place. A malformed image throws std::logic_error.
+[[nodiscard]] bool packed_identity_matches(const PreparedPromptData& prompt,
+                                           std::span<const std::byte> packed, std::size_t count);
+
+// The KV tiers' lookup of `prompt`: its token ids, `hash_chain` (prefix_hash_chain(prompt)) and
+// the in-place identity comparison. The query refers to both arguments, which outlive it.
+[[nodiscard]] runtime::kv_tiers::PrefixQuery
+prefix_query(const PreparedPromptData& prompt, std::span<const PrefixHash128> hash_chain,
+             const runtime::kv_tiers::ReuseBackendPolicy& policy = {});
+
+// The family's packed-identity codec for the disk tier (a static immutable object).
+[[nodiscard]] const runtime::kv_tiers::PrefixIdentityCodec& prefix_identity_codec() noexcept;
 
 [[nodiscard]] PrefixHash128 prefix_hash_at(std::span<const TokenId> tokens,
                                            const ResidentPrefixIdentity& identity,

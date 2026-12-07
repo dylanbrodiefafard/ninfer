@@ -5,9 +5,9 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
-#include "targets/qwen3_6/impl/runtime/context_checkpoint.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_snapshot.h"
-#include "targets/qwen3_6/impl/runtime/prefix_identity.h"
+#include "runtime/kv_tiers/reuse_readiness.h"
+#include "runtime/kv_tiers/kv_ram_snapshot.h"
+#include "runtime/kv_tiers/prefix_identity.h"
 
 #include "ninfer/types.h"
 
@@ -24,7 +24,7 @@
 
 #include <cuda_runtime_api.h>
 
-namespace ninfer::targets::qwen3_6::detail {
+namespace ninfer::runtime::kv_tiers {
 
 struct RamLadderHead {
     std::uint32_t frontier = 0;
@@ -38,9 +38,9 @@ struct RamLadderHead {
     std::size_t recurrent_bytes = 0;
     std::size_t hidden_bytes    = 0;
     std::size_t dflash_bytes    = 0;
-    // Complete Flash-Next continuation (GDN, PLE history and tail logits), in its target-owned
-    // exact host-image layout. The pinned bytes live through copies_done.
-    std::span<const std::byte> flash_next_state;
+    // The head's complete target continuation image (see RamCaptureSource::continuation). The
+    // pinned bytes live through copies_done.
+    std::span<const std::byte> continuation;
     // The head's fence; capture re-records it after the host-callback reads of the images.
     cudaEvent_t copies_done = nullptr;
 };
@@ -82,7 +82,7 @@ struct RamLadderImage {
     std::size_t recurrent_bytes = 0;
     std::size_t hidden_bytes    = 0;
     std::size_t dflash_bytes    = 0;
-    std::span<const std::byte> flash_next_state;
+    std::span<const std::byte> continuation;
 };
 
 struct RamCaptureSource {
@@ -101,7 +101,8 @@ struct RamCaptureSource {
     std::uint32_t rewrite_frontier        = 0;
 
     std::span<const TokenId> ledger;
-    const ResidentPrefixIdentity* identity = nullptr;
+    // The ledger's target identity, stored as its packed image; null for a token-only identity.
+    const PrefixIdentityImage* identity = nullptr;
     PrefixHash128 hash_f{};
     PrefixHash128 hash_c{};
     bool hash_c_valid = false;
@@ -124,10 +125,12 @@ struct RamCaptureSource {
     const Tensor* tail_hidden               = nullptr;
     const Tensor* rewrite_checkpoint_hidden = nullptr;
 
-    // Flash-Next uses these complete pinned images instead of the family GDN/hidden fields.
-    // Transport treats their registered target layout as exact bytes, never as family state.
-    std::span<const std::byte> flash_next_state;
-    std::span<const std::byte> flash_next_rewrite;
+    // A target whose continuation state is not made of the GDN, hidden and DFlash fields above
+    // stores it as complete pinned images of a target-owned layout instead: the state at the
+    // execution frontier and, with rewrite_valid, at the rewrite checkpoint. The tiers carry
+    // them as exact bytes of the fingerprinted size (DiskFingerprint::continuation_bytes).
+    std::span<const std::byte> continuation;
+    std::span<const std::byte> rewrite_continuation;
     std::vector<RamLadderHead> ladder_heads;
 
     std::uint64_t disk_entry_id = 0;
@@ -153,12 +156,12 @@ struct RamRestoreTarget {
     Tensor* tail_hidden               = nullptr;
     Tensor* rewrite_checkpoint_hidden = nullptr;
 
-    std::span<std::byte> flash_next_state;
-    std::span<std::byte> flash_next_rewrite;
+    std::span<std::byte> continuation;
+    std::span<std::byte> rewrite_continuation;
     // Orders all previous readers/writers of both images; re-recorded after host copies.
-    cudaEvent_t flash_next_writable = nullptr;
-    PrefixReusePath reuse           = PrefixReusePath::FullReset;
-    std::uint32_t reuse_base        = 0;
+    cudaEvent_t continuation_writable = nullptr;
+    PrefixReusePath reuse             = PrefixReusePath::FullReset;
+    std::uint32_t reuse_base          = 0;
     // False when the request drops the entry's rewrite checkpoint on an append or staged
     // restore: nothing reads that set, so it is not restored. A rewrite-checkpoint restore
     // likewise skips the frontier set it overwrites.
@@ -183,7 +186,8 @@ struct RamRestoredHost {
     std::uint32_t rewrite_frontier        = 0;
     bool backend_image_present            = false;
     std::vector<TokenId> ledger;
-    ResidentPrefixIdentity identity;
+    // The packed target identity image (empty for a token-only identity).
+    std::vector<std::byte> identity;
     std::vector<RamLadderIndex> ladders;
     std::vector<RamLadderImage> ladder_images;
     std::uint64_t disk_entry_id = 0;
@@ -216,9 +220,8 @@ public:
     KVRamCache(KVRamCache&&)                 = delete;
     KVRamCache& operator=(KVRamCache&&)      = delete;
 
-    [[nodiscard]] std::optional<RamMatch> plan_match(const PreparedPromptData& prompt,
-                                                     std::span<const PrefixHash128> hash_chain,
-                                                     const ReuseBackendPolicy& policy = {});
+    // The longest ready exact match of the query's prefix among unclaimed entries.
+    [[nodiscard]] std::optional<RamMatch> plan_match(const PrefixQuery& query);
 
     // Entries leave the index without waiting: a consumed, discarded or evicted entry is
     // retired, and its pinned block is freed once its copy and block fences have completed and
@@ -247,10 +250,11 @@ public:
         const PagedKVPool& text, const PagedKVPool* backend, std::uint32_t text_pages,
         std::uint32_t backend_pages, std::size_t ledger_tokens, std::size_t identity_bytes,
         std::size_t conv_bytes, std::size_t recurrent_bytes, std::size_t hidden_bytes,
-        std::size_t cyclic_bytes, std::size_t checkpoint_count, std::size_t flash_next_bytes = 0);
+        std::size_t cyclic_bytes, std::size_t checkpoint_count, std::size_t continuation_bytes = 0);
     [[nodiscard]] RamCaptureResult capture(const RamCaptureSource& source);
     [[nodiscard]] bool is_system_prompt(std::uint64_t entry_id) const;
-    [[nodiscard]] bool has_system_prompt(const PreparedPromptData& prompt,
+    // Whether a system-prompt entry holds exactly the query's first `frontier` positions.
+    [[nodiscard]] bool has_system_prompt(const PrefixQuery& query, std::uint32_t frontier,
                                          PrefixHash128 hash) const;
     bool evict_system_prompt();
     // Ordinary conversations only; system snapshots never enter disk spill enumeration.
@@ -297,8 +301,8 @@ public:
         std::size_t hidden_bytes                     = 0;
         std::size_t rewrite_hidden_bytes             = 0;
         std::size_t cyclic_bytes                     = 0;
-        std::span<const std::byte> flash_next_state;
-        std::span<const std::byte> flash_next_rewrite;
+        std::span<const std::byte> continuation;
+        std::span<const std::byte> rewrite_continuation;
         std::vector<RamLadderImage> ladder_images;
     };
 
@@ -333,7 +337,8 @@ public:
 
     void record_drop();
 
-    void test_tamper_identity_digest(std::uint64_t entry_id, std::uint8_t byte);
+    // The entry's stored packed identity image, writable in place.
+    [[nodiscard]] std::span<std::byte> test_identity_bytes(std::uint64_t entry_id);
     [[nodiscard]] std::size_t test_pending_copy_count() const noexcept;
 
     void test_fail_next_ticket_write() noexcept { fail_next_ticket_write_ = true; }
@@ -404,8 +409,8 @@ private:
         RewriteCheckpointHidden,
         DflashLocal,
         DflashRewriteCheckpoint,
-        FlashNextCurrent,
-        FlashNextRewrite,
+        Continuation,
+        RewriteContinuation,
         Count
     };
 
@@ -516,4 +521,4 @@ private:
     mutable std::atomic<bool> copy_sync_entered_{false};
 };
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

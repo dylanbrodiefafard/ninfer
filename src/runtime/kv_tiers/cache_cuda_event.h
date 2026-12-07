@@ -4,7 +4,7 @@
 
 #include <new>
 
-namespace ninfer::targets::qwen3_6::detail {
+namespace ninfer::runtime::kv_tiers {
 
 // CUDA documents memory exhaustion separately from asynchronous launch failures
 // for event creation. Optional cache ownership can recover only the former.
@@ -25,4 +25,4 @@ inline void create_cache_cuda_event(cudaEvent_t* event, unsigned int flags) {
     *event = candidate;
 }
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

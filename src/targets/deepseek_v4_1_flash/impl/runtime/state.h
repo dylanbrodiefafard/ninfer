@@ -89,6 +89,24 @@ public:
     void copy_slot(SlotImage to, std::int32_t to_lane, SlotImage from, std::int32_t from_lane,
                    SlotParts parts, cudaStream_t stream);
 
+    // Bytes of one lane's slot in one image: its block of every layer's ring, then of every
+    // pending source.
+    [[nodiscard]] static std::size_t lane_slot_bytes() noexcept;
+
+    // Copies image `image` of `lane`'s slot to `host` (lane_slot_bytes() bytes in the order
+    // lane_slot_bytes() describes), enqueued on `stream`; the caller keeps the lane's slot
+    // unchanged and `host` alive until the copy completes.
+    void save_slot(SlotImage image, std::int32_t lane, void* host, cudaStream_t stream) const;
+
+    // Copies `host` (a save_slot image) over image `image` of `lane`'s slot, enqueued on
+    // `stream`; the caller keeps `host` unchanged until the copy completes.
+    void load_slot(SlotImage image, std::int32_t lane, const void* host, cudaStream_t stream);
+
+    // The pool and a lane's allocation in it (the host KV tiers copy pages through them).
+    [[nodiscard]] PagedKVPool& pool() noexcept { return *pool_; }
+
+    [[nodiscard]] PagedKVAllocation& pages(std::int32_t lane) { return allocation(lane); }
+
     [[nodiscard]] const ops::SwaRing& ring(std::int32_t layer) const {
         return rings_.at(static_cast<std::size_t>(layer));
     }

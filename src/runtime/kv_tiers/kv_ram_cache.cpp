@@ -1,7 +1,7 @@
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
 
 #include "core/device.h"
-#include "targets/qwen3_6/impl/runtime/cache_cuda_event.h"
+#include "runtime/kv_tiers/cache_cuda_event.h"
 
 #include <algorithm>
 #include <chrono>
@@ -15,7 +15,8 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::targets::qwen3_6::detail {
+namespace ninfer::runtime::kv_tiers {
+
 namespace {
 
 constexpr std::uint32_t kRamMagic      = 0x4D41524E;
@@ -291,29 +292,30 @@ HeaderView read_header(const void* block, std::size_t bytes) {
         index.hash.lo  = meta.u64();
         index.hash.hi  = meta.u64();
         RamLadderImage image;
-        image.frontier            = index.frontier;
-        image.hash                = index.hash;
-        image.kind                = index.kind;
-        const auto conv_off       = meta.u64();
-        const auto rec_off        = meta.u64();
-        const auto hidden_off     = meta.u64();
-        const auto dflash_off     = meta.u64();
-        image.conv_bytes          = static_cast<std::size_t>(meta.u64());
-        image.recurrent_bytes     = static_cast<std::size_t>(meta.u64());
-        image.hidden_bytes        = static_cast<std::size_t>(meta.u64());
-        image.dflash_bytes        = static_cast<std::size_t>(meta.u64());
-        image.conv                = image.conv_bytes != 0 ? raw + conv_off : nullptr;
-        image.recurrent           = image.recurrent_bytes != 0 ? raw + rec_off : nullptr;
-        image.hidden              = image.hidden_bytes != 0 ? raw + hidden_off : nullptr;
-        image.dflash              = image.dflash_bytes != 0 ? raw + dflash_off : nullptr;
-        const auto flash_next_off = meta.u64();
-        const auto flash_next_len = meta.u64();
-        if (flash_next_off > h.entry_bytes || flash_next_len > h.entry_bytes - flash_next_off) {
-            throw std::logic_error("RAM Flash-Next checkpoint image is truncated");
+        image.frontier              = index.frontier;
+        image.hash                  = index.hash;
+        image.kind                  = index.kind;
+        const auto conv_off         = meta.u64();
+        const auto rec_off          = meta.u64();
+        const auto hidden_off       = meta.u64();
+        const auto dflash_off       = meta.u64();
+        image.conv_bytes            = static_cast<std::size_t>(meta.u64());
+        image.recurrent_bytes       = static_cast<std::size_t>(meta.u64());
+        image.hidden_bytes          = static_cast<std::size_t>(meta.u64());
+        image.dflash_bytes          = static_cast<std::size_t>(meta.u64());
+        image.conv                  = image.conv_bytes != 0 ? raw + conv_off : nullptr;
+        image.recurrent             = image.recurrent_bytes != 0 ? raw + rec_off : nullptr;
+        image.hidden                = image.hidden_bytes != 0 ? raw + hidden_off : nullptr;
+        image.dflash                = image.dflash_bytes != 0 ? raw + dflash_off : nullptr;
+        const auto continuation_off = meta.u64();
+        const auto continuation_len = meta.u64();
+        if (continuation_off > h.entry_bytes ||
+            continuation_len > h.entry_bytes - continuation_off) {
+            throw std::logic_error("RAM continuation checkpoint image is truncated");
         }
-        if (flash_next_len != 0) {
-            image.flash_next_state = {reinterpret_cast<const std::byte*>(raw + flash_next_off),
-                                      static_cast<std::size_t>(flash_next_len)};
+        if (continuation_len != 0) {
+            image.continuation = {reinterpret_cast<const std::byte*>(raw + continuation_off),
+                                  static_cast<std::size_t>(continuation_len)};
         }
         h.ladders.push_back(index);
         h.ladder_images.push_back(image);
@@ -371,12 +373,25 @@ RamRestoredHost host_from_header(const void* block, const HeaderView& header) {
     }
     out.ledger.resize(header.ledger_frontier);
     if (!out.ledger.empty()) { std::memcpy(out.ledger.data(), ledger, header.length[0]); }
-    const auto* identity = section_ptr(block, header, 1);
-    out.identity.unpack(identity, static_cast<std::size_t>(header.length[1]));
+    const auto* identity = reinterpret_cast<const std::byte*>(section_ptr(block, header, 1));
+    out.identity.assign(identity, identity + header.length[1]);
     out.ladders       = header.ladders;
     out.ladder_images = header.ladder_images;
     out.disk_entry_id = header.disk_entry_id;
     return out;
+}
+
+// The entry's ledger and packed identity, read in place from its block.
+StoredPrefix stored_prefix(const void* block, const HeaderView& header) {
+    if (header.length[0] != header.ledger_frontier * sizeof(TokenId)) {
+        throw std::logic_error("RAM entry ledger size mismatch");
+    }
+    return StoredPrefix{
+        .tokens   = {reinterpret_cast<const TokenId*>(section_ptr(block, header, 0)),
+                     header.ledger_frontier},
+        .identity = {reinterpret_cast<const std::byte*>(section_ptr(block, header, 1)),
+                     static_cast<std::size_t>(header.length[1])},
+    };
 }
 
 } // namespace
@@ -844,17 +859,17 @@ bool KVRamCache::is_system_prompt(std::uint64_t entry_id) const {
     return require(entry_id).system_prompt;
 }
 
-bool KVRamCache::has_system_prompt(const PreparedPromptData& prompt, PrefixHash128 hash) const {
-    if (!prompt.system_prompt_frontier) { return false; }
+bool KVRamCache::has_system_prompt(const PrefixQuery& query, std::uint32_t frontier,
+                                   PrefixHash128 hash) const {
     std::lock_guard lock(io_mutex_);
     for (const auto id : fifo_) {
         const auto& record = require(id);
-        if (!record.system_prompt || record.execution_frontier != *prompt.system_prompt_frontier ||
+        if (!record.system_prompt || record.execution_frontier != frontier ||
             record.hash_f != hash) {
             continue;
         }
-        const auto host = host_from_header(record.block, read_header(record.block, record.bytes));
-        if (prefix_matches(prompt, host.ledger, host.identity, record.execution_frontier)) {
+        const HeaderView header = read_header(record.block, record.bytes);
+        if (query_matches(query, stored_prefix(record.block, header), record.execution_frontier)) {
             return true;
         }
     }
@@ -1037,10 +1052,9 @@ KVRamCache::HostKvView KVRamCache::host_kv(std::uint64_t entry_id) const {
     view.hidden_bytes             = static_cast<std::size_t>(header.tail_hidden_bytes);
     view.rewrite_hidden_bytes     = static_cast<std::size_t>(header.length[9]);
     view.cyclic_bytes             = static_cast<std::size_t>(header.cyclic_lane_bytes);
-    view.flash_next_state         = {
-        reinterpret_cast<const std::byte*>(section_ptr(record.block, header, 12)),
-        static_cast<std::size_t>(header.length[12])};
-    view.flash_next_rewrite = {
+    view.continuation = {reinterpret_cast<const std::byte*>(section_ptr(record.block, header, 12)),
+                         static_cast<std::size_t>(header.length[12])};
+    view.rewrite_continuation = {
         reinterpret_cast<const std::byte*>(section_ptr(record.block, header, 13)),
         static_cast<std::size_t>(header.length[13])};
     view.ladder_images = header.ladder_images;
@@ -1048,9 +1062,8 @@ KVRamCache::HostKvView KVRamCache::host_kv(std::uint64_t entry_id) const {
     return view;
 }
 
-std::optional<RamMatch> KVRamCache::plan_match(const PreparedPromptData& prompt,
-                                               std::span<const PrefixHash128> hash_chain,
-                                               const ReuseBackendPolicy& policy) {
+std::optional<RamMatch> KVRamCache::plan_match(const PrefixQuery& query) {
+    const auto hash_chain = query.hash_chain;
     std::lock_guard lock(io_mutex_);
     if (fail_next_plan_metadata_allocation_.exchange(false, std::memory_order_acq_rel)) {
         throw std::bad_alloc();
@@ -1074,22 +1087,22 @@ std::optional<RamMatch> KVRamCache::plan_match(const PreparedPromptData& prompt,
         }
         if (!frontier_hash && !checkpoint_hash && !ladder_hash) { continue; }
 
-        const HeaderView header    = read_header(record.block, record.bytes);
-        const RamRestoredHost host = host_from_header(record.block, header);
-        const ResidentReuseState state{
-            .mtp_kv_valid            = host.mtp_kv_valid,
-            .dflash_context_frontier = host.dflash_context_frontier,
-            .tail_hidden_valid       = host.tail_hidden_valid,
+        const HeaderView header = read_header(record.block, record.bytes);
+        const ReuseReadiness state{
+            .mtp_kv_valid            = header.mtp_kv_valid,
+            .dflash_context_frontier = header.dflash_context_frontier,
+            .tail_hidden_valid       = header.tail_hidden_valid,
         };
+        const StoredPrefix stored = stored_prefix(record.block, header);
         RamMatch candidate;
         candidate.entry_id  = id;
         const auto consider = [&](PrefixReusePath path, std::uint32_t base) {
             if (base == 0 ||
-                !reuse_candidate_ready(state, path, base, prompt.token_ids.size(), policy)) {
+                !reuse_candidate_ready(state, path, base, query.tokens.size(), query.policy)) {
                 return;
             }
             ++exact_comparisons_;
-            if (!prefix_matches(prompt, host.ledger, host.identity, base)) { return; }
+            if (!query_matches(query, stored, base)) { return; }
             if (base > candidate.reuse_base) {
                 candidate.reuse      = path;
                 candidate.reuse_base = base;
@@ -1157,7 +1170,7 @@ std::size_t KVRamCache::live_image_budget(const PagedKVPool& text, const PagedKV
                                           std::size_t conv_bytes, std::size_t recurrent_bytes,
                                           std::size_t hidden_bytes, std::size_t cyclic_bytes,
                                           std::size_t checkpoint_count,
-                                          std::size_t flash_next_bytes) {
+                                          std::size_t continuation_bytes) {
     std::size_t bytes =
         header_bytes_for(static_cast<std::uint32_t>(text.plane_count()),
                          backend ? static_cast<std::uint32_t>(backend->plane_count()) : 0,
@@ -1178,14 +1191,14 @@ std::size_t KVRamCache::live_image_budget(const PagedKVPool& text, const PagedKV
     add(hidden_bytes);
     add(cyclic_bytes);
     add(cyclic_bytes);
-    add(flash_next_bytes);
-    add(flash_next_bytes);
+    add(continuation_bytes);
+    add(continuation_bytes);
     for (std::size_t i = 0; i < checkpoint_count; ++i) {
         add(conv_bytes);
         add(recurrent_bytes);
         add(hidden_bytes);
         add(cyclic_bytes);
-        add(flash_next_bytes);
+        add(continuation_bytes);
     }
     return align_up(bytes, kDeviceAlign);
 }
@@ -1316,7 +1329,7 @@ void KVRamCache::release_live_credit(std::uint64_t owner) {
 }
 
 RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
-    if (source.identity == nullptr || source.text == nullptr || source.text_pool == nullptr) {
+    if (source.text == nullptr || source.text_pool == nullptr) {
         throw std::invalid_argument("RAM capture source is incomplete");
     }
     if (source.ledger.size() != source.ledger_frontier ||
@@ -1382,7 +1395,7 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
     std::array<std::size_t, kSectionCount> lengths{};
     std::array<std::size_t, kSectionCount> aligns{};
     lengths[0]  = source.ledger.size() * sizeof(TokenId);
-    lengths[1]  = source.identity->packed_bytes();
+    lengths[1]  = source.identity != nullptr ? source.identity->packed_bytes() : 0;
     lengths[2]  = paged_kv_host_image_bytes(*source.text_pool, header.text_mapped_pages);
     lengths[3]  = source.backend_pool
                       ? paged_kv_host_image_bytes(*source.backend_pool, header.backend_mapped_pages)
@@ -1398,12 +1411,11 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
     lengths[10] = source.dflash_local ? source.dflash_local->lane_host_bytes() : 0;
     lengths[11] =
         source.dflash_local && source.rewrite_valid ? source.dflash_local->lane_host_bytes() : 0;
-    lengths[12] = source.flash_next_state.size();
-    lengths[13] = source.rewrite_valid ? source.flash_next_rewrite.size() : 0;
-    if (!source.flash_next_state.empty() &&
-        (source.gdn != nullptr || source.tail_hidden != nullptr ||
-         (source.rewrite_valid && lengths[13] != lengths[12]))) {
-        throw std::invalid_argument("RAM Flash-Next continuation schema is inconsistent");
+    lengths[12] = source.continuation.size();
+    lengths[13] = source.rewrite_valid ? source.rewrite_continuation.size() : 0;
+    if (!source.continuation.empty() && (source.gdn != nullptr || source.tail_hidden != nullptr ||
+                                         (source.rewrite_valid && lengths[13] != lengths[12]))) {
+        throw std::invalid_argument("RAM target continuation schema is inconsistent");
     }
     if ((lengths[5] != 0 || lengths[7] != 0) &&
         (source.rewrite_state.conv == nullptr || source.rewrite_state.recurrent == nullptr)) {
@@ -1428,23 +1440,23 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
     }
 
     struct LadderLayout {
-        std::uint64_t conv_off       = 0;
-        std::uint64_t rec_off        = 0;
-        std::uint64_t hidden_off     = 0;
-        std::uint64_t dflash_off     = 0;
-        std::uint64_t conv_len       = 0;
-        std::uint64_t rec_len        = 0;
-        std::uint64_t hidden_len     = 0;
-        std::uint64_t dflash_len     = 0;
-        std::uint64_t flash_next_off = 0;
-        std::uint64_t flash_next_len = 0;
+        std::uint64_t conv_off         = 0;
+        std::uint64_t rec_off          = 0;
+        std::uint64_t hidden_off       = 0;
+        std::uint64_t dflash_off       = 0;
+        std::uint64_t conv_len         = 0;
+        std::uint64_t rec_len          = 0;
+        std::uint64_t hidden_len       = 0;
+        std::uint64_t dflash_len       = 0;
+        std::uint64_t continuation_off = 0;
+        std::uint64_t continuation_len = 0;
     };
 
     std::vector<LadderLayout> ladder_layout(source.ladder_heads.size());
     for (std::size_t i = 0; i < source.ladder_heads.size(); ++i) {
         const RamLadderHead& head = source.ladder_heads[i];
-        if (head.flash_next_state.size() != lengths[12]) {
-            throw std::invalid_argument("RAM Flash-Next checkpoint geometry mismatch");
+        if (head.continuation.size() != lengths[12]) {
+            throw std::invalid_argument("RAM continuation checkpoint geometry mismatch");
         }
         auto place = [&](std::size_t bytes, std::uint64_t& off, std::uint64_t& len) {
             if (bytes == 0) { return; }
@@ -1457,8 +1469,8 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
         place(head.recurrent_bytes, ladder_layout[i].rec_off, ladder_layout[i].rec_len);
         place(head.hidden_bytes, ladder_layout[i].hidden_off, ladder_layout[i].hidden_len);
         place(head.dflash_bytes, ladder_layout[i].dflash_off, ladder_layout[i].dflash_len);
-        place(head.flash_next_state.size(), ladder_layout[i].flash_next_off,
-              ladder_layout[i].flash_next_len);
+        place(head.continuation.size(), ladder_layout[i].continuation_off,
+              ladder_layout[i].continuation_len);
     }
     header.entry_bytes  = align_up(cursor, kDeviceAlign);
     header.header_bytes = header_bytes;
@@ -1565,8 +1577,8 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
             w.u64(layout.rec_len);
             w.u64(layout.hidden_len);
             w.u64(layout.dflash_len);
-            w.u64(layout.flash_next_off);
-            w.u64(layout.flash_next_len);
+            w.u64(layout.continuation_off);
+            w.u64(layout.continuation_len);
         }
 
         if (lengths[0] != 0) {
@@ -1650,7 +1662,7 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
                 {raw + header.offset[11], source.rewrite_state.dflash, lengths[11]});
         }
         for (const auto& [index, image] :
-             {std::pair{12U, source.flash_next_state}, std::pair{13U, source.flash_next_rewrite}}) {
+             {std::pair{12U, source.continuation}, std::pair{13U, source.rewrite_continuation}}) {
             if (lengths[index] != 0) {
                 host_copies.push_back({raw + header.offset[index], image.data(), lengths[index]});
             }
@@ -1658,9 +1670,9 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
         for (std::size_t i = 0; i < source.ladder_heads.size(); ++i) {
             const RamLadderHead& head  = source.ladder_heads[i];
             const LadderLayout& layout = ladder_layout[i];
-            if (layout.flash_next_len != 0) {
-                host_copies.push_back({raw + layout.flash_next_off, head.flash_next_state.data(),
-                                       head.flash_next_state.size()});
+            if (layout.continuation_len != 0) {
+                host_copies.push_back({raw + layout.continuation_off, head.continuation.data(),
+                                       head.continuation.size()});
             }
             if (layout.conv_len != 0) {
                 if (head.conv == nullptr) {
@@ -1827,10 +1839,10 @@ RamRestoredHost KVRamCache::unpack_device(std::uint64_t entry_id, const RamResto
             header.length[9] != target.rewrite_checkpoint_hidden->bytes()) {
             throw std::logic_error("RAM entry rewrite-checkpoint hidden geometry mismatch");
         }
-        if (header.length[12] != target.flash_next_state.size() ||
+        if (header.length[12] != target.continuation.size() ||
             (target.keep_rewrite_checkpoint && header.length[13] != 0 &&
-             header.length[13] != target.flash_next_rewrite.size())) {
-            throw std::logic_error("RAM Flash-Next continuation geometry mismatch");
+             header.length[13] != target.rewrite_continuation.size())) {
+            throw std::logic_error("RAM target continuation geometry mismatch");
         }
         drop_pending_save(entry_id);
     }
@@ -1939,9 +1951,9 @@ RamRestoredHost KVRamCache::unpack_device(std::uint64_t entry_id, const RamResto
                                     (!context_head || header.rewrite_frontier <= target.reuse_base);
         std::vector<HostCopy> rewrite_copies;
         rewrite_copies.reserve(5);
-        if (!target.flash_next_state.empty()) {
+        if (!target.continuation.empty()) {
             const auto image =
-                context_head ? matched_head->flash_next_state
+                context_head ? matched_head->continuation
                 : is_rewrite_checkpoint_restore(target.reuse)
                     ? std::span<const std::byte>(
                           reinterpret_cast<const std::byte*>(section_ptr(raw, header, 13)),
@@ -1949,13 +1961,13 @@ RamRestoredHost KVRamCache::unpack_device(std::uint64_t entry_id, const RamResto
                     : std::span<const std::byte>(
                           reinterpret_cast<const std::byte*>(section_ptr(raw, header, 12)),
                           static_cast<std::size_t>(header.length[12]));
-            if (image.size() != target.flash_next_state.size()) {
-                throw std::logic_error("RAM selected Flash-Next continuation is incomplete");
+            if (image.size() != target.continuation.size()) {
+                throw std::logic_error("RAM selected target continuation is incomplete");
             }
-            rewrite_copies.push_back({target.flash_next_state.data(), image.data(), image.size()});
+            rewrite_copies.push_back({target.continuation.data(), image.data(), image.size()});
         }
         if (unpack_rewrite && header.length[13] != 0) {
-            rewrite_copies.push_back({target.flash_next_rewrite.data(), raw + header.offset[13],
+            rewrite_copies.push_back({target.rewrite_continuation.data(), raw + header.offset[13],
                                       static_cast<std::size_t>(header.length[13])});
         }
         if (unpack_rewrite && target.gdn != nullptr &&
@@ -1993,7 +2005,8 @@ RamRestoredHost KVRamCache::unpack_device(std::uint64_t entry_id, const RamResto
         }
         // After every earlier reader or writer of the lane's image, but not behind the KV and
         // state H2D above: the block's contents completed before prior_done was waited.
-        const std::array image_fences{target.rewrite_state.copies_done, target.flash_next_writable};
+        const std::array image_fences{target.rewrite_state.copies_done,
+                                      target.continuation_writable};
         host_copies_.run(rewrite_copies, image_fences, target.stream);
     } catch (...) {
         std::lock_guard lock(io_mutex_);
@@ -2026,14 +2039,12 @@ void KVRamCache::copy_from_entry(std::uint64_t entry_id, std::span<const HostCop
     host_copies_.run_detached(copies, image_fences, record.block_done);
 }
 
-void KVRamCache::test_tamper_identity_digest(std::uint64_t entry_id, std::uint8_t byte) {
-    Record& record          = require(entry_id);
+std::span<std::byte> KVRamCache::test_identity_bytes(std::uint64_t entry_id) {
+    std::lock_guard lock(io_mutex_);
+    const Record& record    = require(entry_id);
     const HeaderView header = read_header(record.block, record.bytes);
-    auto* identity_bytes    = section_ptr(record.block, header, 1);
-    ResidentPrefixIdentity identity;
-    identity.unpack(identity_bytes, static_cast<std::size_t>(header.length[1]));
-    identity.test_tamper_content_digest(0, byte);
-    identity.pack(identity_bytes);
+    return {reinterpret_cast<std::byte*>(section_ptr(record.block, header, 1)),
+            static_cast<std::size_t>(header.length[1])};
 }
 
 std::size_t KVRamCache::test_pending_copy_count() const noexcept {
@@ -2056,4 +2067,4 @@ bool KVRamCache::test_copy_sync_entered() const {
     return copy_sync_entered_.load(std::memory_order_acquire);
 }
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

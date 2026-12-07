@@ -6,8 +6,8 @@
 #include "core/paged_kv_cache.h"
 #include "cuda_stream_gate.h"
 #include "rewrite_state_host_image.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_disk_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 
 #include <ninfer/targets/qwen3_6/vision_control.h>
@@ -97,8 +97,7 @@ int fail(const char* message) {
 
 // The FIFO-oldest entry that is neither claimed nor I/O-pinned: the victim production reads
 // from unpinned_ids().
-std::optional<std::uint64_t>
-oldest_unpinned(const ninfer::targets::qwen3_6::detail::KVRamCache& cache) {
+std::optional<std::uint64_t> oldest_unpinned(const ninfer::runtime::kv_tiers::KVRamCache& cache) {
     const auto ids = cache.unpinned_ids();
     if (ids.empty()) { return std::nullopt; }
     return ids.front();
@@ -109,7 +108,8 @@ oldest_unpinned(const ninfer::targets::qwen3_6::detail::KVRamCache& cache) {
 struct DecodedCheckpointImage {
     std::uint32_t frontier = 0;
     q36::detail::PrefixHash128 hash{};
-    q36::detail::ContextCheckpointKind kind = q36::detail::ContextCheckpointKind::Ladder;
+    ninfer::runtime::kv_tiers::ContextCheckpointKind kind =
+        ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
     std::shared_ptr<ninfer::PinnedHostBuffer> conv;
     std::shared_ptr<ninfer::PinnedHostBuffer> recurrent;
     std::shared_ptr<ninfer::PinnedHostBuffer> hidden;
@@ -124,22 +124,24 @@ struct CheckpointImageBytes {
 };
 
 std::optional<std::vector<DecodedCheckpointImage>>
-decode_checkpoint_images(q36::detail::KVDiskCache& disk, const q36::detail::DiskRestoredHost& host,
+decode_checkpoint_images(ninfer::runtime::kv_tiers::KVDiskCache& disk,
+                         const ninfer::runtime::kv_tiers::DiskRestoredHost& host,
                          CheckpointImageBytes bytes) {
     const auto buffer = [](std::size_t n) -> std::shared_ptr<ninfer::PinnedHostBuffer> {
         if (n == 0) { return nullptr; }
-        return std::make_shared<ninfer::PinnedHostBuffer>(n, q36::detail::kDiskPageIoAlignment);
+        return std::make_shared<ninfer::PinnedHostBuffer>(
+            n, ninfer::runtime::kv_tiers::kDiskPageIoAlignment);
     };
     const auto data = [](const std::shared_ptr<ninfer::PinnedHostBuffer>& image) {
         return image ? image->data() : nullptr;
     };
     std::vector<DecodedCheckpointImage> images;
-    std::vector<q36::detail::DiskCheckpointImageTarget> targets;
+    std::vector<ninfer::runtime::kv_tiers::DiskCheckpointImageTarget> targets;
     for (const auto& ladder : host.ladders) {
         DecodedCheckpointImage image{
             ladder.frontier,         ladder.hash,          ladder.kind,         buffer(bytes.conv),
             buffer(bytes.recurrent), buffer(bytes.hidden), buffer(bytes.dflash)};
-        targets.push_back(q36::detail::DiskCheckpointImageTarget{
+        targets.push_back(ninfer::runtime::kv_tiers::DiskCheckpointImageTarget{
             .frontier        = image.frontier,
             .hash            = image.hash,
             .kind            = image.kind,
@@ -166,7 +168,8 @@ struct PackedObjectLocation {
 };
 
 std::optional<PackedObjectLocation>
-packed_object_location(const fs::path& root, q36::detail::DiskObjectKind kind, std::uint64_t id) {
+packed_object_location(const fs::path& root, ninfer::runtime::kv_tiers::DiskObjectKind kind,
+                       std::uint64_t id) {
     const auto bytes = [&]() -> std::vector<std::uint8_t> {
         std::ifstream in(root / "PACKSET", std::ios::binary);
         std::vector<std::uint8_t> out((std::istreambuf_iterator<char>(in)), {});
@@ -184,11 +187,11 @@ packed_object_location(const fs::path& root, q36::detail::DiskObjectKind kind, s
         std::memcpy(&stored, payload.data() + 32, sizeof(stored));
         char name[32]{};
         std::snprintf(name, sizeof(name), "%08u.pack", segment);
-        const char* dir = kind == q36::detail::DiskObjectKind::Main      ? "main"
-                          : kind == q36::detail::DiskObjectKind::Backend ? "backend"
-                          : kind == q36::detail::DiskObjectKind::State   ? "state"
-                          : kind == q36::detail::DiskObjectKind::Ledger  ? "ledger"
-                                                                         : "identity";
+        const char* dir = kind == ninfer::runtime::kv_tiers::DiskObjectKind::Main      ? "main"
+                          : kind == ninfer::runtime::kv_tiers::DiskObjectKind::Backend ? "backend"
+                          : kind == ninfer::runtime::kv_tiers::DiskObjectKind::State   ? "state"
+                          : kind == ninfer::runtime::kv_tiers::DiskObjectKind::Ledger  ? "ledger"
+                                                                                       : "identity";
         return PackedObjectLocation{root / "packs" / "1" / dir / name, offset, extent, stored};
     };
     std::optional<PackedObjectLocation> found;
@@ -238,8 +241,8 @@ packed_object_location(const fs::path& root, q36::detail::DiskObjectKind kind, s
     }
 }
 
-bool packed_read_prefix(const fs::path& root, q36::detail::DiskObjectKind kind, std::uint64_t id,
-                        void* dst, std::size_t bytes) {
+bool packed_read_prefix(const fs::path& root, ninfer::runtime::kv_tiers::DiskObjectKind kind,
+                        std::uint64_t id, void* dst, std::size_t bytes) {
     const auto loc = packed_object_location(root, kind, id);
     if (!loc || bytes > loc->stored) { return false; }
     std::ifstream in(loc->path, std::ios::binary);
@@ -248,8 +251,8 @@ bool packed_read_prefix(const fs::path& root, q36::detail::DiskObjectKind kind, 
     return static_cast<bool>(in);
 }
 
-bool packed_write_prefix(const fs::path& root, q36::detail::DiskObjectKind kind, std::uint64_t id,
-                         const void* src, std::size_t bytes) {
+bool packed_write_prefix(const fs::path& root, ninfer::runtime::kv_tiers::DiskObjectKind kind,
+                         std::uint64_t id, const void* src, std::size_t bytes) {
     const auto loc = packed_object_location(root, kind, id);
     if (!loc || bytes > loc->extent) { return false; }
     const int fd = ::open(loc->path.c_str(), O_WRONLY);
@@ -260,8 +263,8 @@ bool packed_write_prefix(const fs::path& root, q36::detail::DiskObjectKind kind,
     return ok;
 }
 
-bool packed_write_at(const fs::path& root, q36::detail::DiskObjectKind kind, std::uint64_t id,
-                     std::uint64_t relative, const void* src, std::size_t bytes) {
+bool packed_write_at(const fs::path& root, ninfer::runtime::kv_tiers::DiskObjectKind kind,
+                     std::uint64_t id, std::uint64_t relative, const void* src, std::size_t bytes) {
     const auto loc = packed_object_location(root, kind, id);
     if (!loc || relative > loc->extent || bytes > loc->extent - relative) { return false; }
     const int fd = ::open(loc->path.c_str(), O_WRONLY);
@@ -371,22 +374,23 @@ q36::PreparedPromptData text_prompt(std::vector<ninfer::TokenId> tokens) {
     return prompt;
 }
 
-std::optional<std::uint64_t> capture_or_evict(q36::detail::KVRamCache& cache,
-                                              const q36::detail::RamCaptureSource& source) {
+std::optional<std::uint64_t>
+capture_or_evict(ninfer::runtime::kv_tiers::KVRamCache& cache,
+                 const ninfer::runtime::kv_tiers::RamCaptureSource& source) {
     // Test fixtures often seed source tensors through streams other than the capture stream.
     // Establish the production caller's compute->copy ordering contract before capture.
     CUDA_CHECK(cudaDeviceSynchronize());
     for (;;) {
         const auto result = cache.capture(source);
-        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Captured) {
+        if (result.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Captured) {
             return result.entry_id;
         }
-        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Oversize) {
+        if (result.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Oversize) {
             // The production fallback without a direct disk route records the drop.
             cache.record_drop();
             return std::nullopt;
         }
-        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Dropped) {
+        if (result.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Dropped) {
             return std::nullopt;
         }
         // The blocking caller's policy: a victim's block is reusable once its copies land,
@@ -455,11 +459,10 @@ struct TmpDir {
     TmpDir& operator=(const TmpDir&) = delete;
 };
 
-q36::detail::RamCaptureSource make_source(q36::PreparedPromptData& retained,
-                                          q36::detail::ResidentPrefixIdentity& identity,
-                                          ninfer::PagedKVAllocation& alloc,
-                                          ninfer::PagedKVPool& pool, cudaStream_t stream,
-                                          std::uint32_t execution_frontier) {
+ninfer::runtime::kv_tiers::RamCaptureSource
+make_source(q36::PreparedPromptData& retained, q36::detail::ResidentPrefixIdentity& identity,
+            ninfer::PagedKVAllocation& alloc, ninfer::PagedKVPool& pool, cudaStream_t stream,
+            std::uint32_t execution_frontier) {
     retained.token_types.assign(retained.token_ids.size(), 0);
     const std::size_t tokens = retained.token_ids.size();
     retained.positions.resize(3 * tokens);
@@ -470,7 +473,7 @@ q36::detail::RamCaptureSource make_source(q36::PreparedPromptData& retained,
         }
     }
     identity.assign(retained);
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = execution_frontier;
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = execution_frontier;
@@ -484,7 +487,7 @@ q36::detail::RamCaptureSource make_source(q36::PreparedPromptData& retained,
     return source;
 }
 
-std::uint64_t capture_tokens(q36::detail::KVRamCache& ram, ninfer::PagedKVPool& pool,
+std::uint64_t capture_tokens(ninfer::runtime::kv_tiers::KVRamCache& ram, ninfer::PagedKVPool& pool,
                              ninfer::PagedKVAllocation& alloc, ninfer::DeviceContext& ctx,
                              const std::vector<ninfer::TokenId>& prompt_tokens) {
     auto prompt   = text_prompt(prompt_tokens);
@@ -500,8 +503,9 @@ std::uint64_t capture_tokens(q36::detail::KVRamCache& ram, ninfer::PagedKVPool& 
     return *id;
 }
 
-std::uint64_t capture_prepared_prompt(q36::detail::KVRamCache& ram, ninfer::PagedKVPool& pool,
-                                      ninfer::PagedKVAllocation& alloc, ninfer::DeviceContext& ctx,
+std::uint64_t capture_prepared_prompt(ninfer::runtime::kv_tiers::KVRamCache& ram,
+                                      ninfer::PagedKVPool& pool, ninfer::PagedKVAllocation& alloc,
+                                      ninfer::DeviceContext& ctx,
                                       const q36::PreparedPromptData& prompt) {
     const std::size_t tokens = prompt.token_ids.size();
     if (prompt.token_types.size() != tokens || prompt.positions.size() != 3 * tokens) {
@@ -521,7 +525,7 @@ std::uint64_t capture_prepared_prompt(q36::detail::KVRamCache& ram, ninfer::Page
 
     q36::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
-    q36::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(tokens);
     source.ledger_frontier    = static_cast<std::uint32_t>(retained.token_ids.size());
     source.text_kv_valid      = source.execution_frontier;
@@ -540,8 +544,9 @@ std::uint64_t capture_prepared_prompt(q36::detail::KVRamCache& ram, ninfer::Page
     return *id;
 }
 
-std::uint64_t capture_tokens_hidden(q36::detail::KVRamCache& ram, ninfer::PagedKVPool& pool,
-                                    ninfer::PagedKVAllocation& alloc, ninfer::DeviceContext& ctx,
+std::uint64_t capture_tokens_hidden(ninfer::runtime::kv_tiers::KVRamCache& ram,
+                                    ninfer::PagedKVPool& pool, ninfer::PagedKVAllocation& alloc,
+                                    ninfer::DeviceContext& ctx,
                                     const std::vector<ninfer::TokenId>& prompt_tokens,
                                     ninfer::Tensor& hidden) {
     auto prompt   = text_prompt(prompt_tokens);
@@ -571,13 +576,14 @@ bool wait_pred(Pred pred, std::chrono::milliseconds limit) {
 // test blocks on the held window instead of returning, so a regression fails instead of
 // hanging.
 struct UnlockedIoHold {
-    q36::detail::KVDiskCache& disk;
-    q36::detail::DiskUnlockedIo window;
+    ninfer::runtime::kv_tiers::KVDiskCache& disk;
+    ninfer::runtime::kv_tiers::DiskUnlockedIo window;
     std::atomic<bool> done{false};
     std::atomic<bool> fired{false};
     std::jthread watchdog;
 
-    UnlockedIoHold(q36::detail::KVDiskCache& cache, q36::detail::DiskUnlockedIo held)
+    UnlockedIoHold(ninfer::runtime::kv_tiers::KVDiskCache& cache,
+                   ninfer::runtime::kv_tiers::DiskUnlockedIo held)
         : disk(cache), window(held) {
         disk.test_hold_unlocked_io(window, true);
     }
@@ -615,7 +621,7 @@ struct UnlockedIoHold {
 
 // Keep executor mutations serial while opening a dequeued worker gate only
 // after cancellation has invalidated that job's generation.
-void cancel_restore_releasing_dequeued_job(q36::detail::KVDiskCache& disk) {
+void cancel_restore_releasing_dequeued_job(ninfer::runtime::kv_tiers::KVDiskCache& disk) {
     const auto epoch = disk.test_restore_epoch();
     std::jthread controller([&] {
         (void)wait_pred([&] { return disk.test_restore_epoch() != epoch; },
@@ -625,20 +631,21 @@ void cancel_restore_releasing_dequeued_job(q36::detail::KVDiskCache& disk) {
     disk.cancel_restore();
 }
 
-q36::detail::DiskOpenConfig
-disk_config(const fs::path& location, q36::detail::KVRamCache& ram, ninfer::PagedKVPool& text,
-            const ninfer::PagedKVPool* backend, ninfer::SpeculativeBackend speculative,
-            std::size_t capacity, std::uint32_t max_context,
+ninfer::runtime::kv_tiers::DiskOpenConfig
+disk_config(const fs::path& location, ninfer::runtime::kv_tiers::KVRamCache& ram,
+            ninfer::PagedKVPool& text, const ninfer::PagedKVPool* backend,
+            ninfer::SpeculativeBackend speculative, std::size_t capacity, std::uint32_t max_context,
             ninfer::KvDiskCompress compress             = ninfer::KvDiskCompress::Off,
             const ninfer::LinearAttentionStatePool* gdn = nullptr,
             const ninfer::CyclicKVCache* cyclic         = nullptr) {
-    q36::detail::DiskOpenConfig cfg;
+    ninfer::runtime::kv_tiers::DiskOpenConfig cfg;
     cfg.location       = location;
     cfg.capacity_bytes = capacity;
     cfg.compress       = compress;
     cfg.max_context    = max_context;
     cfg.ram            = &ram;
-    cfg.fingerprint    = q36::detail::make_disk_fingerprint(
+    cfg.identity_codec = &q36::detail::prefix_identity_codec();
+    cfg.fingerprint    = ninfer::runtime::kv_tiers::make_disk_fingerprint(
         "qwen3.8-27b", "nvfp4", "disk-test-artifact", ninfer::KvCacheStorage::Int8Group64,
         speculative, text, backend, gdn, cyclic);
     cfg.text_pool          = &text;
@@ -651,7 +658,7 @@ disk_config(const fs::path& location, q36::detail::KVRamCache& ram, ninfer::Page
     return cfg;
 }
 
-int wait_restore_bounded(q36::detail::KVDiskCache& disk, ninfer::DeviceContext& ctx,
+int wait_restore_bounded(ninfer::runtime::kv_tiers::KVDiskCache& disk, ninfer::DeviceContext& ctx,
                          const char* label) {
     std::atomic<bool> done{false};
     std::exception_ptr error;
@@ -676,8 +683,9 @@ int wait_restore_bounded(q36::detail::KVDiskCache& disk, ninfer::DeviceContext& 
     return 0;
 }
 
-int claim_and_restore_match(q36::detail::KVDiskCache& disk, ninfer::DeviceContext& ctx,
-                            ninfer::PagedKVPool& pool, const q36::detail::DiskMatch& match,
+int claim_and_restore_match(ninfer::runtime::kv_tiers::KVDiskCache& disk,
+                            ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool,
+                            const ninfer::runtime::kv_tiers::DiskMatch& match,
                             std::uint32_t text_dst_pages, const char* claim_fail,
                             const char* hung) {
     if (!disk.claim(match.entry_id, match.hash_f, match.execution_frontier)) {
@@ -685,7 +693,7 @@ int claim_and_restore_match(q36::detail::KVDiskCache& disk, ninfer::DeviceContex
     }
     auto dest = pool.reserve(4);
     dest.materialize_pages(text_dst_pages, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = text_dst_pages;
@@ -844,21 +852,21 @@ int test_device_scatter_page_unpack(ninfer::DeviceContext& ctx) {
 
 int test_lock_and_fingerprint(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("lock");
-    q36::detail::KVRamCache ram(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(8ULL << 20);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
     {
-        q36::detail::KVDiskCache first(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache first(cfg);
         bool threw = false;
         try {
-            q36::detail::KVDiskCache second(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache second(cfg);
         } catch (const std::runtime_error&) { threw = true; }
         if (!threw) { return fail("same-process second KVDiskCache did not throw"); }
     }
     cfg.fingerprint.model_id = "other";
     bool threw               = false;
     try {
-        q36::detail::KVDiskCache mismatch(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache mismatch(cfg);
     } catch (const std::runtime_error& e) {
         threw = std::string(e.what()).find("model_id") != std::string::npos;
     }
@@ -867,13 +875,13 @@ int test_lock_and_fingerprint(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
     cfg.fingerprint.artifact_tensor_identity = "different-file-same-model-and-weights";
     threw                                    = false;
     try {
-        q36::detail::KVDiskCache mismatch(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache mismatch(cfg);
     } catch (const std::runtime_error& e) {
         threw = std::string(e.what()).find("artifact_tensor_identity") != std::string::npos;
     }
     if (!threw) { return fail("same-profile different artifact reused the disk cache"); }
     cfg.fingerprint.artifact_tensor_identity = "disk-test-artifact";
-    { q36::detail::KVDiskCache unchanged(cfg); }
+    { ninfer::runtime::kv_tiers::KVDiskCache unchanged(cfg); }
     (void)ctx;
     return 0;
 }
@@ -891,7 +899,7 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
     ninfer::DeviceArena source_arena(source_plan.bytes);
     ninfer::PagedKVPool source_pool({source_arena.base(), source_arena.capacity()},
                                     source_plan.layout);
-    q36::detail::KVRamCache source_ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache source_ram(16ULL << 20);
     auto source_blocker = source_pool.reserve(4);
     source_blocker.materialize_pages(4, ctx.stream);
     auto source = source_pool.reserve(2);
@@ -944,13 +952,14 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
     source_cfg.fingerprint.weights_id = "nvfp4";
     source_cfg.fingerprint.kv_cache   = ninfer::KvCacheStorage::Nvfp4;
     {
-        q36::detail::KVDiskCache disk(source_cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(source_cfg);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             source.release();
             return fail("Vision disk capacity fixture did not spill");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || match->reuse_base != prompt.token_ids.size()) {
             source.release();
             return fail("Vision disk capacity fixture did not match before reopen");
@@ -961,7 +970,7 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
     ninfer::DeviceArena target_arena(target_plan.bytes);
     ninfer::PagedKVPool target_pool({target_arena.base(), target_arena.capacity()},
                                     target_plan.layout);
-    q36::detail::KVRamCache target_ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache target_ram(16ULL << 20);
     auto target_blocker = target_pool.reserve(2);
     target_blocker.materialize_pages(2, ctx.stream);
     auto target_cfg = disk_config(dir.path, target_ram, target_pool, nullptr,
@@ -974,8 +983,9 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
         return fail("canonical disk plane schema changed with resident pool capacity");
     }
     {
-        q36::detail::KVDiskCache reopened(target_cfg);
-        const auto match = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(target_cfg);
+        const auto match = reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || match->reuse_base != prompt.token_ids.size()) {
             source.release();
             return fail("Vision disk entry did not reopen across resident pool capacity");
@@ -983,8 +993,8 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
 
         auto changed_media = prompt;
         changed_media.vision_items[0].content_digest[0] ^= 0xff;
-        const auto changed =
-            reopened.plan_match(changed_media, q36::detail::prefix_hash_chain(changed_media));
+        const auto changed = reopened.plan_match(q36::detail::prefix_query(
+            changed_media, q36::detail::prefix_hash_chain(changed_media)));
         if (changed && changed->reuse_base > item.token_spans.front().begin) {
             source.release();
             return fail("Vision disk identity reused beyond changed media content");
@@ -1002,7 +1012,7 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
             source.release();
             return fail("Vision disk capacity fixture did not use distinct nonzero page IDs");
         }
-        q36::detail::DiskRestoreTarget target;
+        ninfer::runtime::kv_tiers::DiskRestoreTarget target;
         target.text           = &destination;
         target.text_pool      = &target_pool;
         target.text_dst_pages = 1;
@@ -1051,7 +1061,7 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
     incompatible_cfg.fingerprint.kv_cache   = ninfer::KvCacheStorage::Nvfp4;
     bool rejected                           = false;
     try {
-        q36::detail::KVDiskCache incompatible(incompatible_cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache incompatible(incompatible_cfg);
     } catch (const std::runtime_error& e) {
         rejected = std::string(e.what()).find("text_plane_schema") != std::string::npos;
     }
@@ -1068,7 +1078,7 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
         }
         rejected = false;
         try {
-            q36::detail::KVDiskCache incompatible(changed);
+            ninfer::runtime::kv_tiers::KVDiskCache incompatible(changed);
         } catch (const std::runtime_error& error) {
             rejected = std::string_view(error.what()).find(setting) != std::string_view::npos;
         }
@@ -1076,22 +1086,22 @@ int exercise_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx,
         // Equal nondefault profiles must also survive serialization and reopen.
         TmpDir profile_dir("attention-profile");
         changed.location = profile_dir.path;
-        { q36::detail::KVDiskCache first(changed); }
-        { q36::detail::KVDiskCache reopened(changed); }
+        { ninfer::runtime::kv_tiers::KVDiskCache first(changed); }
+        { ninfer::runtime::kv_tiers::KVDiskCache reopened(changed); }
     }
     auto inactive                                = target_cfg;
     inactive.fingerprint.attention.xattn_min_len = 0;
-    { q36::detail::KVDiskCache reopened(inactive); }
+    { ninfer::runtime::kv_tiers::KVDiskCache reopened(inactive); }
     TmpDir xattn_dir("xattn-threshold");
     auto active                            = target_cfg;
     active.location                        = xattn_dir.path;
     active.fingerprint.attention.xattn_tau = 0.9f;
-    { q36::detail::KVDiskCache first(active); }
-    { q36::detail::KVDiskCache reopened(active); }
+    { ninfer::runtime::kv_tiers::KVDiskCache first(active); }
+    { ninfer::runtime::kv_tiers::KVDiskCache reopened(active); }
     active.fingerprint.attention.xattn_min_len = 0;
     rejected                                   = false;
     try {
-        q36::detail::KVDiskCache incompatible(active);
+        ninfer::runtime::kv_tiers::KVDiskCache incompatible(active);
     } catch (const std::runtime_error& error) {
         rejected = std::string_view(error.what()).find("xattn_min_len") != std::string_view::npos;
     }
@@ -1112,7 +1122,7 @@ int test_vision_disk_reopen_across_pool_capacity(ninfer::DeviceContext& ctx) {
 int test_ram_io_pin_and_capture_id(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
-    q36::detail::KVRamCache ram(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(8ULL << 20);
     const auto id = capture_tokens(ram, pool, alloc, ctx, {10, 11, 12, 13});
     if (oldest_unpinned(ram) != std::optional<std::uint64_t>(id)) {
         alloc.release();
@@ -1120,7 +1130,8 @@ int test_ram_io_pin_and_capture_id(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
     }
     ram.pin_for_io(id);
     const auto prompt = text_prompt({10, 11, 12, 13});
-    if (!ram.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!ram.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         ram.unpin_for_io(id);
         alloc.release();
         return fail("plan_match hid an I/O-pinned RAM entry");
@@ -1145,13 +1156,13 @@ int test_ram_io_pin_and_capture_id(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
 
 int test_flush_reports_progress(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("flush-prog");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     fill_logical_pages(pool, alloc, 3);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens_a(64, 1);
     std::vector<ninfer::TokenId> tokens_b(64, 2);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
@@ -1184,13 +1195,13 @@ int test_flush_reports_progress(ninfer::DeviceContext& ctx, ninfer::PagedKVPool&
 
 int test_spill_match_extend_branch(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("spill");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     fill_logical_pages(pool, alloc, 3);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     std::vector<ninfer::TokenId> aligned(64, 7);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, aligned);
@@ -1200,7 +1211,8 @@ int test_spill_match_extend_branch(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         return fail("emergency spill of aligned chat failed");
     }
     const auto prompt_a = text_prompt(aligned);
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
     if (!match_a || match_a->reuse_base != 64) {
         alloc.release();
         return fail("disk did not match spilled aligned chat");
@@ -1222,7 +1234,8 @@ int test_spill_match_extend_branch(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         return fail("aligned extend spill failed");
     }
     const auto prompt_b = text_prompt(extended);
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_b  = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_b || match_b->entry_id != match_a->entry_id) {
         alloc.release();
         return fail("aligned extend did not refresh the same entry");
@@ -1241,7 +1254,8 @@ int test_spill_match_extend_branch(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         return fail("unaligned create spill failed");
     }
     const auto prompt_u = text_prompt(unaligned);
-    const auto match_u  = disk.plan_match(prompt_u, q36::detail::prefix_hash_chain(prompt_u));
+    const auto match_u  = disk.plan_match(
+        q36::detail::prefix_query(prompt_u, q36::detail::prefix_hash_chain(prompt_u)));
     if (!match_u) {
         alloc.release();
         return fail("unaligned chat did not match");
@@ -1275,7 +1289,8 @@ int test_spill_match_extend_branch(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         return fail("branch spill failed");
     }
     const auto prompt_c = text_prompt(child);
-    const auto match_c  = disk.plan_match(prompt_c, q36::detail::prefix_hash_chain(prompt_c));
+    const auto match_c  = disk.plan_match(
+        q36::detail::prefix_query(prompt_c, q36::detail::prefix_hash_chain(prompt_c)));
     if (!match_c || match_c->entry_id == match_a->entry_id) {
         alloc.release();
         return fail("branch did not create a child entry");
@@ -1297,7 +1312,7 @@ int test_spill_sharing_respects_identity(ninfer::DeviceContext& ctx, ninfer::Pag
     for (const bool extend : {false, true}) {
         for (const bool changed_media : {false, true}) {
             TmpDir dir("sharing-identity");
-            q36::detail::KVRamCache ram(64ULL << 20);
+            ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
             auto alloc = pool.reserve(4);
             alloc.materialize_pages(3, ctx.stream);
             fill_logical_pages(pool, alloc, 11);
@@ -1326,14 +1341,14 @@ int test_spill_sharing_respects_identity(ninfer::DeviceContext& ctx, ninfer::Pag
                 extend ? 3 : 2,
                 std::vector<std::uint8_t>(ninfer::paged_kv_logical_page_bytes(pool)));
             {
-                q36::detail::KVDiskCache disk(cfg);
+                ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
                 const auto ram_parent = capture_prepared_prompt(ram, pool, alloc, ctx, parent);
                 disk.note_ram_resident(ram_parent, 0);
                 if (!disk.emergency_spill_ram(ram_parent)) {
                     return fail("identity parent spill failed");
                 }
-                const auto parent_match =
-                    disk.plan_match(parent, q36::detail::prefix_hash_chain(parent));
+                const auto parent_match = disk.plan_match(
+                    q36::detail::prefix_query(parent, q36::detail::prefix_hash_chain(parent)));
                 if (!parent_match) { return fail("identity parent match failed"); }
                 const auto parent_pages = disk.test_main_page_ids(parent_match->entry_id);
                 ninfer::pack_paged_kv_logical_page_to_host(alloc, pool, 0, expected[0].data(),
@@ -1354,8 +1369,8 @@ int test_spill_sharing_respects_identity(ninfer::DeviceContext& ctx, ninfer::Pag
                 if (!disk.emergency_spill_ram(ram_child)) {
                     return fail("identity child spill failed");
                 }
-                const auto child_match =
-                    disk.plan_match(child, q36::detail::prefix_hash_chain(child));
+                const auto child_match = disk.plan_match(
+                    q36::detail::prefix_query(child, q36::detail::prefix_hash_chain(child)));
                 if (!child_match) { return fail("identity child match failed"); }
                 const auto child_pages = disk.test_main_page_ids(child_match->entry_id);
                 if (child_pages[0] != parent_pages[0] || child_pages[1] == parent_pages[1]) {
@@ -1363,14 +1378,15 @@ int test_spill_sharing_respects_identity(ninfer::DeviceContext& ctx, ninfer::Pag
                 }
             }
             {
-                q36::detail::KVDiskCache disk(cfg);
-                const auto match = disk.plan_match(child, q36::detail::prefix_hash_chain(child));
+                ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
+                const auto match = disk.plan_match(
+                    q36::detail::prefix_query(child, q36::detail::prefix_hash_chain(child)));
                 if (!match || !disk.claim(match->entry_id)) {
                     return fail("identity child reopen failed");
                 }
                 auto dest = pool.reserve(4);
                 dest.materialize_pages(expected.size(), ctx.stream);
-                q36::detail::DiskRestoreTarget target;
+                ninfer::runtime::kv_tiers::DiskRestoreTarget target;
                 target.text           = &dest;
                 target.text_pool      = &pool;
                 target.text_dst_pages = expected.size();
@@ -1412,7 +1428,7 @@ int test_mtp_f1_backend_pages(ninfer::DeviceContext& ctx) {
     text_alloc.materialize_pages(1, ctx.stream);
     fill_logical_pages(text, text_alloc, 41);
     TmpDir dir("mtp");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto prompt   = text_prompt({42});
     auto retained = prompt;
     retained.token_ids.push_back(0);
@@ -1431,14 +1447,15 @@ int test_mtp_f1_backend_pages(ninfer::DeviceContext& ctx) {
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, text, &backend, ninfer::SpeculativeBackend::Mtp,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         text_alloc.release();
         backend_alloc.release();
         return fail("MTP F=1 spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         text_alloc.release();
         backend_alloc.release();
@@ -1456,7 +1473,7 @@ int test_mtp_f1_backend_pages(ninfer::DeviceContext& ctx) {
 
 int test_ladders_and_rollback(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("ladders");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -1470,24 +1487,24 @@ int test_ladders_and_rollback(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(64, 0x11);
-    q36::detail::RamLadderHead rollback;
-    rollback.frontier             = 3;
-    rollback.hash                 = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind                 = q36::detail::ContextCheckpointKind::TurnRollback;
-    rollback.hidden               = hidden_host.data();
-    rollback.hidden_bytes         = 64;
-    q36::detail::RamLadderHead l1 = rollback;
-    l1.frontier                   = 4;
-    l1.hash                       = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    l1.kind                       = q36::detail::ContextCheckpointKind::Ladder;
-    q36::detail::RamLadderHead l2 = l1;
-    l2.frontier                   = 6;
-    l2.hash                       = q36::detail::prefix_hash_at(retained.token_ids, identity, 6);
-    q36::detail::RamLadderHead l3 = l1;
-    l3.frontier                   = 5;
-    l3.hash                       = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
-    source.ladder_heads           = {rollback, l1, l2, l3};
-    auto id                       = capture_or_evict(ram, source);
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
+    rollback.frontier     = 3;
+    rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
+    rollback.hidden       = hidden_host.data();
+    rollback.hidden_bytes = 64;
+    ninfer::runtime::kv_tiers::RamLadderHead l1 = rollback;
+    l1.frontier                                 = 4;
+    l1.hash = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
+    l1.kind = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead l2 = l1;
+    l2.frontier                                 = 6;
+    l2.hash = q36::detail::prefix_hash_at(retained.token_ids, identity, 6);
+    ninfer::runtime::kv_tiers::RamLadderHead l3 = l1;
+    l3.frontier                                 = 5;
+    l3.hash             = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
+    source.ladder_heads = {rollback, l1, l2, l3};
+    auto id             = capture_or_evict(ram, source);
     if (!id) {
         alloc.release();
         return fail("ladder capture failed");
@@ -1496,31 +1513,32 @@ int test_ladders_and_rollback(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("ladder spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("ladder spill did not match");
     }
     const auto meta = disk.test_load_meta(match->entry_id);
-    if (meta.rollback.kind != q36::detail::ContextCheckpointKind::TurnRollback ||
+    if (meta.rollback.kind != ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback ||
         meta.rollback.frontier != 3) {
         alloc.release();
         return fail("turn-rollback was not stored in the rollback slot");
     }
     if (meta.ladders[0].frontier != 6 || meta.ladders[1].frontier != 5 ||
-        meta.ladders[0].kind != q36::detail::ContextCheckpointKind::Ladder ||
-        meta.ladders[1].kind != q36::detail::ContextCheckpointKind::Ladder) {
+        meta.ladders[0].kind != ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder ||
+        meta.ladders[1].kind != ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder) {
         alloc.release();
         return fail("disk did not keep the two highest-F Ladder heads");
     }
     if (meta.ladders[0].frontier == meta.rollback.frontier ||
-        meta.ladders[1].kind == q36::detail::ContextCheckpointKind::TurnRollback) {
+        meta.ladders[1].kind == ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback) {
         alloc.release();
         return fail("turn-rollback was selected as a ladder");
     }
@@ -1542,7 +1560,7 @@ int test_dflash_cyclic(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     CUDA_CHECK(cudaMemcpy(layer.k.slice(3, 0, 1).data, k_pattern.data(), k_pattern.size(),
                           cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamLegacy));
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto prompt   = text_prompt({1, 2, 3, 4});
@@ -1552,10 +1570,10 @@ int test_dflash_cyclic(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     auto source         = make_source(retained, identity, alloc, pool, ctx.copy_stream, 4);
     source.dflash_local = &cyclic;
     source.dflash_lane  = 0;
-    q36::detail::RamLadderHead ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder;
     ladder.frontier     = 2;
     ladder.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 2);
-    ladder.kind         = q36::detail::ContextCheckpointKind::Ladder;
+    ladder.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
     ladder.dflash       = nullptr;
     ladder.dflash_bytes = cyclic.lane_host_bytes();
     std::vector<unsigned char> cyclic_host(cyclic.lane_host_bytes());
@@ -1572,17 +1590,18 @@ int test_dflash_cyclic(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     ram.wait_pending_copies();
     auto cfg        = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::DFlash,
                                   32ULL << 20, 4096);
-    cfg.fingerprint = q36::detail::make_disk_fingerprint(
+    cfg.fingerprint = ninfer::runtime::kv_tiers::make_disk_fingerprint(
         "qwen3.8-27b", "nvfp4", "disk-test-artifact", ninfer::KvCacheStorage::Int8Group64,
         ninfer::SpeculativeBackend::DFlash, pool, nullptr, nullptr, &cyclic);
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("DFlash cyclic spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("DFlash cyclic match failed");
@@ -1599,16 +1618,17 @@ int test_dflash_cyclic(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     ninfer::DeviceArena destination_arena(destination_builder.finish(256));
     ninfer::CyclicKVCache destination({destination_arena.base(), destination_arena.capacity()},
                                       destination_layout);
-    cfg.fingerprint = q36::detail::make_disk_fingerprint(
+    cfg.fingerprint = ninfer::runtime::kv_tiers::make_disk_fingerprint(
         "qwen3.8-27b", "nvfp4", "disk-test-artifact", ninfer::KvCacheStorage::Int8Group64,
         ninfer::SpeculativeBackend::DFlash, pool, nullptr, nullptr, &destination);
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto match = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto match = reopened.plan_match(
+        q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || !reopened.claim(match->entry_id)) {
         alloc.release();
         return fail("DFlash cyclic did not reopen across a lane count change");
     }
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &alloc;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -1637,14 +1657,14 @@ int test_dflash_cyclic(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
 
 int test_crash_before_meta(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("crash");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
     std::uint64_t parent = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_a = capture_tokens(ram, pool, alloc, ctx, {1, 2, 3, 4});
         disk.note_ram_resident(ram_a, 0);
         if (!disk.emergency_spill_ram(ram_a)) {
@@ -1652,7 +1672,8 @@ int test_crash_before_meta(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool
             return fail("crash-sim parent spill failed");
         }
         const auto prompt = text_prompt({1, 2, 3, 4});
-        const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match  = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("crash-sim parent did not match");
@@ -1665,16 +1686,17 @@ int test_crash_before_meta(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool
         disk.test_arm_crash_before_meta();
         (void)disk.emergency_spill_ram(ram_b);
     }
-    q36::detail::KVDiskCache reopened(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
     const auto prompt = text_prompt({1, 2, 3, 4});
-    const auto match  = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match  = reopened.plan_match(
+        q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || match->entry_id != parent || match->reuse_base != 4) {
         alloc.release();
         return fail("crash after objects before meta lost the old generation");
     }
     const auto ext_prompt = text_prompt({1, 2, 3, 4, 5, 6, 7, 8});
-    const auto ext_match =
-        reopened.plan_match(ext_prompt, q36::detail::prefix_hash_chain(ext_prompt));
+    const auto ext_match  = reopened.plan_match(
+        q36::detail::prefix_query(ext_prompt, q36::detail::prefix_hash_chain(ext_prompt)));
     if (ext_match && ext_match->reuse_base == 8) {
         alloc.release();
         return fail("crash-sim published the new generation");
@@ -1685,13 +1707,13 @@ int test_crash_before_meta(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool
 
 int test_skip_too_long_gc(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("skip");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            8ULL << 20, 4096);
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         std::vector<ninfer::TokenId> long_chat(80, 1);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, long_chat);
         disk.note_ram_resident(ram_id, 0);
@@ -1701,7 +1723,7 @@ int test_skip_too_long_gc(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool)
         }
     }
     cfg.max_context = 16;
-    q36::detail::KVDiskCache small(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache small(cfg);
     if (small.test_skipped_count() == 0) {
         alloc.release();
         return fail("too-long entry was not skipped");
@@ -1710,9 +1732,9 @@ int test_skip_too_long_gc(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool)
         alloc.release();
         return fail("skipped too-long tree was billed against unique_bytes");
     }
-    if (small.plan_match(
+    if (small.plan_match(q36::detail::prefix_query(
             text_prompt(std::vector<ninfer::TokenId>(80, 1)),
-            q36::detail::prefix_hash_chain(text_prompt(std::vector<ninfer::TokenId>(80, 1))))) {
+            q36::detail::prefix_hash_chain(text_prompt(std::vector<ninfer::TokenId>(80, 1)))))) {
         alloc.release();
         return fail("skipped too-long entry remained hittable");
     }
@@ -1728,7 +1750,7 @@ int test_skip_too_long_gc(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool)
 
 int test_zstd_fail_writes_raw(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("zstd");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     ninfer::DeviceBuffer hid(256);
@@ -1749,14 +1771,15 @@ int test_zstd_fail_writes_raw(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096, ninfer::KvDiskCompress::Zstd);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.test_force_zstd_fail();
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("zstd-fail spill dropped instead of writing raw");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("zstd-fail raw spill did not match");
@@ -1767,8 +1790,8 @@ int test_zstd_fail_writes_raw(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
         return fail("zstd-fail did not persist hidden");
     }
     unsigned char codec = 0xff;
-    if (!packed_read_prefix(dir.path, q36::detail::DiskObjectKind::State, meta.current_hidden_id,
-                            &codec, 1) ||
+    if (!packed_read_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State,
+                            meta.current_hidden_id, &codec, 1) ||
         codec != 0) {
         alloc.release();
         return fail("zstd-fail did not write a raw codec header");
@@ -1779,7 +1802,7 @@ int test_zstd_fail_writes_raw(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
 
 int test_zstd_reopen_with_compress_off(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("zstd-reopen");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     fill_logical_pages(pool, alloc, 44);
@@ -1804,13 +1827,14 @@ int test_zstd_reopen_with_compress_off(ninfer::DeviceContext& ctx, ninfer::Paged
     cfg.hidden_bytes = 256;
     std::uint64_t entry = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("zstd spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("zstd spill did not match");
@@ -1818,7 +1842,7 @@ int test_zstd_reopen_with_compress_off(ninfer::DeviceContext& ctx, ninfer::Paged
         entry               = match->entry_id;
         const auto meta     = disk.test_load_meta(entry);
         unsigned char codec = 0xff;
-        if (!packed_read_prefix(dir.path, q36::detail::DiskObjectKind::State,
+        if (!packed_read_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State,
                                 meta.current_hidden_id, &codec, 1) ||
             codec != 1) {
             alloc.release();
@@ -1826,8 +1850,9 @@ int test_zstd_reopen_with_compress_off(ninfer::DeviceContext& ctx, ninfer::Paged
         }
     }
     cfg.compress = ninfer::KvDiskCompress::Off;
-    q36::detail::KVDiskCache reopened(cfg);
-    if (!reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (!reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         alloc.release();
         return fail("compress-off reopen lost the zstd generation");
     }
@@ -1836,7 +1861,7 @@ int test_zstd_reopen_with_compress_off(ninfer::DeviceContext& ctx, ninfer::Paged
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {256});
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -1882,7 +1907,7 @@ int test_zstd_reopen_with_compress_off(ninfer::DeviceContext& ctx, ninfer::Paged
 
 int test_zstd_capacity_uses_physical_bytes(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("zstd-capacity");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     constexpr std::size_t hidden_bytes = 1U << 20;
@@ -1904,13 +1929,14 @@ int test_zstd_capacity_uses_physical_bytes(ninfer::DeviceContext& ctx, ninfer::P
     ram.wait_pending_copies();
     const std::size_t logical_page = ninfer::paged_kv_logical_page_bytes(pool);
     const std::size_t page_file =
-        (logical_page + q36::detail::kDiskPageHeaderBytes + q36::detail::kDiskPageIoAlignment - 1) &
-        ~(static_cast<std::size_t>(q36::detail::kDiskPageIoAlignment) - 1);
+        (logical_page + ninfer::runtime::kv_tiers::kDiskPageHeaderBytes +
+         ninfer::runtime::kv_tiers::kDiskPageIoAlignment - 1) &
+        ~(static_cast<std::size_t>(ninfer::runtime::kv_tiers::kDiskPageIoAlignment) - 1);
     const std::size_t capacity = page_file + (128U << 10);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None, capacity,
                            4096, ninfer::KvDiskCompress::Zstd);
     cfg.hidden_bytes = hidden_bytes;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*ram_id, 0);
     if (!disk.emergency_spill_ram(*ram_id)) {
         alloc.release();
@@ -1921,7 +1947,8 @@ int test_zstd_capacity_uses_physical_bytes(ninfer::DeviceContext& ctx, ninfer::P
         alloc.release();
         return fail("zstd capacity was not charged at physical encoded bytes");
     }
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         alloc.release();
         return fail("physically admitted zstd generation was not restorable");
     }
@@ -1931,15 +1958,15 @@ int test_zstd_capacity_uses_physical_bytes(ninfer::DeviceContext& ctx, ninfer::P
 
 int test_packset_bootstrap_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir fresh("pack-bootstrap");
-    q36::detail::KVRamCache fresh_ram(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache fresh_ram(8ULL << 20);
     auto fresh_cfg = disk_config(fresh.path, fresh_ram, pool, nullptr,
                                  ninfer::SpeculativeBackend::None, 32ULL << 20, 4096);
-    { q36::detail::KVDiskCache disk(fresh_cfg); }
+    { ninfer::runtime::kv_tiers::KVDiskCache disk(fresh_cfg); }
     std::error_code ec;
     fs::remove(fresh.path / "PACKSET", ec);
     if (ec) { return fail("bootstrap could not create a partial PACKSET tree"); }
     try {
-        q36::detail::KVDiskCache recovered(fresh_cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache recovered(fresh_cfg);
         if (!fs::exists(fresh.path / "PACKSET")) {
             return fail("bootstrap recovery did not republish PACKSET");
         }
@@ -1949,10 +1976,10 @@ int test_packset_bootstrap_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVP
     }
 
     TmpDir partial_map("pack-bootstrap-partial-map");
-    q36::detail::KVRamCache partial_map_ram(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache partial_map_ram(8ULL << 20);
     auto partial_map_cfg = disk_config(partial_map.path, partial_map_ram, pool, nullptr,
                                        ninfer::SpeculativeBackend::None, 32ULL << 20, 4096);
-    { q36::detail::KVDiskCache disk(partial_map_cfg); }
+    { ninfer::runtime::kv_tiers::KVDiskCache disk(partial_map_cfg); }
     fs::remove(partial_map.path / "PACKSET", ec);
     if (ec) { return fail("partial map fixture could not remove PACKSET"); }
     const auto partial_base = partial_map.path / "maps" / "objects-1.base";
@@ -1960,7 +1987,7 @@ int test_packset_bootstrap_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVP
     const auto partial_before = read_bytes(partial_base);
     bool partial_rejected     = false;
     try {
-        q36::detail::KVDiskCache should_reject(partial_map_cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache should_reject(partial_map_cfg);
     } catch (const std::exception&) { partial_rejected = true; }
     if (!partial_rejected) { return fail("bootstrap accepted a partial map-only tree"); }
     if (read_bytes(partial_base) != partial_before || fs::exists(partial_map.path / "PACKSET")) {
@@ -1968,14 +1995,14 @@ int test_packset_bootstrap_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVP
     }
 
     TmpDir nonempty("pack-bootstrap-nonempty");
-    q36::detail::KVRamCache nonempty_ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache nonempty_ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto nonempty_cfg     = disk_config(nonempty.path, nonempty_ram, pool, nullptr,
                                         ninfer::SpeculativeBackend::None, 32ULL << 20, 4096);
     std::uint64_t main_id = 0;
     {
-        q36::detail::KVDiskCache disk(nonempty_cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(nonempty_cfg);
         const auto ram_id = capture_tokens(nonempty_ram, pool, alloc, ctx, {7, 8, 9, 10});
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
@@ -1983,15 +2010,16 @@ int test_packset_bootstrap_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVP
             return fail("bootstrap nonempty fixture spill failed");
         }
         const auto prompt = text_prompt({7, 8, 9, 10});
-        const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match  = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || disk.test_main_page_ids(match->entry_id).empty()) {
             alloc.release();
             return fail("bootstrap nonempty fixture has no indexed main page");
         }
         main_id = disk.test_main_page_ids(match->entry_id).front();
     }
-    const auto pack =
-        packed_object_location(nonempty.path, q36::detail::DiskObjectKind::Main, main_id);
+    const auto pack = packed_object_location(
+        nonempty.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, main_id);
     if (!pack) {
         alloc.release();
         return fail("bootstrap nonempty fixture has no main pack");
@@ -2004,7 +2032,7 @@ int test_packset_bootstrap_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVP
     }
     bool rejected = false;
     try {
-        q36::detail::KVDiskCache should_reject(nonempty_cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache should_reject(nonempty_cfg);
     } catch (const std::exception&) { rejected = true; }
     const auto after = read_bytes(pack->path);
     alloc.release();
@@ -2016,14 +2044,14 @@ int test_packset_bootstrap_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVP
 int test_pack_map_recovery_boundaries(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     const std::vector<ninfer::TokenId> tokens(128, 13);
     auto create_store = [&](const fs::path& path, std::uint32_t batch) {
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto alloc = pool.reserve(4);
         alloc.materialize_pages(3, ctx.stream);
         auto cfg = disk_config(path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                64ULL << 20, 4096);
         cfg.pack_page_batch = batch;
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
             disk.note_ram_resident(ram_id, 0);
             if (!disk.emergency_spill_ram(ram_id)) {
@@ -2036,19 +2064,21 @@ int test_pack_map_recovery_boundaries(ninfer::DeviceContext& ctx, ninfer::PagedK
         return true;
     };
     auto matches = [&](const fs::path& path) {
-        q36::detail::KVRamCache ram(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(8ULL << 20);
         auto cfg = disk_config(path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                64ULL << 20, 4096);
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto prompt = text_prompt(tokens);
-        return disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)).has_value();
+        return disk
+            .plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))
+            .has_value();
     };
     auto construction_rejected = [&](const fs::path& path) {
-        q36::detail::KVRamCache ram(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(8ULL << 20);
         auto cfg = disk_config(path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                64ULL << 20, 4096);
         try {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         } catch (const std::exception&) { return true; }
         return false;
     };
@@ -2057,7 +2087,8 @@ int test_pack_map_recovery_boundaries(ninfer::DeviceContext& ctx, ninfer::PagedK
             std::uint32_t frame = 0;
             std::memcpy(&frame, bytes.data() + off, sizeof(frame));
             if (frame != 60) { break; }
-            if (bytes[off + 16] == static_cast<std::uint8_t>(q36::detail::DiskObjectKind::Main)) {
+            if (bytes[off + 16] ==
+                static_cast<std::uint8_t>(ninfer::runtime::kv_tiers::DiskObjectKind::Main)) {
                 return std::vector<std::uint8_t>(bytes.begin() + static_cast<std::ptrdiff_t>(off),
                                                  bytes.begin() +
                                                      static_cast<std::ptrdiff_t>(off + 64));
@@ -2185,7 +2216,7 @@ int test_pack_map_recovery_boundaries(ninfer::DeviceContext& ctx, ninfer::PagedK
         auto conflict        = frame;
         std::uint64_t offset = 0;
         std::memcpy(&offset, conflict.data() + 24, sizeof(offset));
-        offset += q36::detail::kDiskPageIoAlignment;
+        offset += ninfer::runtime::kv_tiers::kDiskPageIoAlignment;
         std::memcpy(conflict.data() + 24, &offset, sizeof(offset));
         const std::uint32_t crc = test_crc32c(conflict.data(), 60);
         std::memcpy(conflict.data() + 60, &crc, sizeof(crc));
@@ -2218,13 +2249,13 @@ int test_pack_map_recovery_boundaries(ninfer::DeviceContext& ctx, ninfer::PagedK
 int test_pack_page_batch_variants(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     for (const std::uint32_t batch : {1U, 4U, 8U}) {
         TmpDir dir((std::string("pack-batch-") + std::to_string(batch)).c_str());
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto alloc = pool.reserve(4);
         alloc.materialize_pages(3, ctx.stream);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                64ULL << 20, 4096);
         cfg.pack_page_batch = batch;
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const std::vector<ninfer::TokenId> tokens(128, static_cast<ninfer::TokenId>(batch + 20));
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
@@ -2233,7 +2264,8 @@ int test_pack_page_batch_variants(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
             return fail("pack page batch variant spill failed");
         }
         const auto prompt = text_prompt(tokens);
-        const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match  = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("pack page batch variant was not hittable");
@@ -2243,10 +2275,10 @@ int test_pack_page_batch_variants(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
             alloc.release();
             return fail("pack page batch variant stored too few pages");
         }
-        const auto first =
-            packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, pages[0]);
-        const auto second =
-            packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, pages[1]);
+        const auto first = packed_object_location(
+            dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, pages[0]);
+        const auto second = packed_object_location(
+            dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, pages[1]);
         if (!first || !second || first->path != second->path ||
             second->offset != first->offset + first->extent) {
             alloc.release();
@@ -2272,7 +2304,7 @@ std::uint64_t pack_file_bytes(const fs::path& root) {
 int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("idle-defrag-state");
     constexpr std::size_t hidden_bytes = 5ULL << 20;
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto source = pool.reserve(2);
     source.materialize_pages(1, ctx.stream);
     fill_logical_pages(pool, source, 39);
@@ -2284,7 +2316,7 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     cfg.hidden_bytes = hidden_bytes;
     const auto kept  = text_prompt(std::vector<ninfer::TokenId>(64, 143));
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         for (int round = 0; round < 3; ++round) {
             hidden_data.fill(static_cast<std::uint8_t>(71 + round));
             auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 141 + round));
@@ -2311,14 +2343,15 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
             disk.forget_ram_resident(*id);
         }
         disk.wait_idle_and_fsync();
-        const auto match = disk.plan_match(kept, q36::detail::prefix_hash_chain(kept));
+        const auto match =
+            disk.plan_match(q36::detail::prefix_query(kept, q36::detail::prefix_hash_chain(kept)));
         if (!match) {
             source.release();
             return fail("large defrag entry missing");
         }
         const auto id = disk.test_load_meta(match->entry_id).current_hidden_id;
         const auto before =
-            packed_object_location(dir.path, q36::detail::DiskObjectKind::State, id);
+            packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, id);
         if (!before || before->offset == 0) {
             source.release();
             return fail("large defrag location missing");
@@ -2329,14 +2362,15 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
         }
         const auto storage = pack_file_bytes(dir.path);
         {
-            UnlockedIoHold first_move(disk, q36::detail::DiskUnlockedIo::DefragMapped);
+            UnlockedIoHold first_move(disk,
+                                      ninfer::runtime::kv_tiers::DiskUnlockedIo::DefragMapped);
             disk.set_cache_idle(true);
             if (!first_move.entered()) {
                 first_move.release();
                 source.release();
                 return fail("large defrag first page did not move");
             }
-            UnlockedIoHold hold(disk, q36::detail::DiskUnlockedIo::DefragCopy);
+            UnlockedIoHold hold(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::DefragCopy);
             first_move.release();
             if (!hold.entered()) {
                 hold.release();
@@ -2348,7 +2382,7 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
             disk.wait_idle_and_fsync();
         }
         const auto cancelled =
-            packed_object_location(dir.path, q36::detail::DiskObjectKind::State, id);
+            packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, id);
         if (!cancelled || cancelled->offset != before->offset) {
             source.release();
             return fail("partial large relocation published");
@@ -2356,8 +2390,8 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
         disk.set_cache_idle(true);
         if (!wait_pred(
                 [&] {
-                    const auto now =
-                        packed_object_location(dir.path, q36::detail::DiskObjectKind::State, id);
+                    const auto now = packed_object_location(
+                        dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, id);
                     return now && now->offset < before->offset &&
                            fs::file_size(now->path) < before->offset + before->extent;
                 },
@@ -2373,8 +2407,9 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
             return fail("large state defrag grew storage");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto match = reopened.plan_match(kept, q36::detail::prefix_hash_chain(kept));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto match =
+        reopened.plan_match(q36::detail::prefix_query(kept, q36::detail::prefix_hash_chain(kept)));
     if (!match || !reopened.claim(match->entry_id)) {
         source.release();
         return fail("large defrag reopen failed");
@@ -2384,7 +2419,7 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     ninfer::DeviceBuffer result(hidden_bytes);
     ninfer::Tensor result_tensor(result.p, ninfer::DType::U8,
                                  {static_cast<std::int64_t>(hidden_bytes)});
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &destination;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -2408,13 +2443,13 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
 }
 
 int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
-    using Fault  = q36::detail::DiskFaultPoint;
-    using Window = q36::detail::DiskUnlockedIo;
+    using Fault  = ninfer::runtime::kv_tiers::DiskFaultPoint;
+    using Window = ninfer::runtime::kv_tiers::DiskUnlockedIo;
     // Success, four durability failures, interrupted copy/publication, a held reader,
     // and crash snapshots on either side of durable location publication.
     for (int scenario = 0; scenario < 11; ++scenario) {
         TmpDir dir("idle-defrag");
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto source = pool.reserve(2);
         source.materialize_pages(2, ctx.stream);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -2423,7 +2458,7 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
         std::vector<std::uint8_t> expected;
         const std::vector<ninfer::TokenId> kept(128, 103);
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             for (int round = 0; round < 3; ++round) {
                 fill_logical_pages(pool, source, static_cast<std::uint8_t>(51 + round));
                 const auto ram_id = capture_tokens(ram, pool, source, ctx,
@@ -2441,20 +2476,21 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
             }
             disk.wait_idle_and_fsync();
             const auto prompt = text_prompt(kept);
-            const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match) {
                 source.release();
                 return fail("defrag fixture missing");
             }
-            page = disk.test_main_page_ids(match->entry_id).at(0);
-            const auto before =
-                packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, page);
+            page              = disk.test_main_page_ids(match->entry_id).at(0);
+            const auto before = packed_object_location(
+                dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page);
             if (!before || before->offset == 0) {
                 source.release();
                 return fail("defrag fixture has no movable page");
             }
             expected.resize(before->stored);
-            if (!packed_read_prefix(dir.path, q36::detail::DiskObjectKind::Main, page,
+            if (!packed_read_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page,
                                     expected.data(), expected.size())) {
                 source.release();
                 return fail("defrag oracle read failed");
@@ -2467,8 +2503,8 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
             // Write-behind permission alone must not trigger relocation during active decoding.
             disk.request_idle_spill();
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
-            const auto active_location =
-                packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, page);
+            const auto active_location = packed_object_location(
+                dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page);
             if (!active_location || active_location->offset != before->offset) {
                 source.release();
                 return fail("write-behind triggered defrag without Engine idle permission");
@@ -2485,8 +2521,8 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                     return fail("defrag durability fault did not execute");
                 }
                 disk.wait_idle_and_fsync();
-                const auto failed =
-                    packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, page);
+                const auto failed = packed_object_location(
+                    dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page);
                 if (!failed || failed->offset != before->offset) {
                     source.release();
                     return fail("failed relocation changed the durable location");
@@ -2503,8 +2539,8 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                 disk.set_cache_idle(false);
                 hold.release();
                 disk.wait_idle_and_fsync();
-                const auto cancelled =
-                    packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, page);
+                const auto cancelled = packed_object_location(
+                    dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page);
                 if (!cancelled || cancelled->offset != before->offset) {
                     source.release();
                     return fail("interrupted relocation published its destination");
@@ -2514,8 +2550,9 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                 std::vector<std::uint8_t> actual(expected.size());
                 std::atomic<bool> read_ok{false};
                 std::jthread reader([&] {
-                    read_ok.store(disk.test_read_object(q36::detail::DiskObjectKind::Main, page,
-                                                        actual.data(), actual.size()));
+                    read_ok.store(
+                        disk.test_read_object(ninfer::runtime::kv_tiers::DiskObjectKind::Main, page,
+                                              actual.data(), actual.size()));
                 });
                 if (!hold.entered()) {
                     hold.release();
@@ -2527,7 +2564,7 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                 const bool moved = wait_pred(
                     [&] {
                         const auto now = packed_object_location(
-                            dir.path, q36::detail::DiskObjectKind::Main, page);
+                            dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page);
                         return now && now->offset < before->offset;
                     },
                     std::chrono::seconds(5));
@@ -2556,14 +2593,14 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                 hold.release();
                 auto recovered_cfg     = cfg;
                 recovered_cfg.location = crash.path;
-                q36::detail::KVDiskCache recovered(recovered_cfg);
+                ninfer::runtime::kv_tiers::KVDiskCache recovered(recovered_cfg);
                 std::vector<std::uint8_t> actual(expected.size());
-                const auto location =
-                    packed_object_location(crash.path, q36::detail::DiskObjectKind::Main, page);
+                const auto location = packed_object_location(
+                    crash.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page);
                 const bool was_moved = location && location->offset < before->offset;
                 if (!location || was_moved != (scenario == 9) ||
-                    !recovered.test_read_object(q36::detail::DiskObjectKind::Main, page,
-                                                actual.data(), actual.size()) ||
+                    !recovered.test_read_object(ninfer::runtime::kv_tiers::DiskObjectKind::Main,
+                                                page, actual.data(), actual.size()) ||
                     actual != expected) {
                     source.release();
                     return fail("defrag crash recovery selected invalid payload or location");
@@ -2587,8 +2624,8 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                 if (disk.emergency_spill_ram(unsaved) ||
                     pack_file_bytes(dir.path) != frozen_storage ||
                     fs::file_size(before->path) < before->offset + before->extent ||
-                    !disk.test_read_object(q36::detail::DiskObjectKind::Main, page, actual.data(),
-                                           actual.size()) ||
+                    !disk.test_read_object(ninfer::runtime::kv_tiers::DiskObjectKind::Main, page,
+                                           actual.data(), actual.size()) ||
                     actual != expected) {
                     source.release();
                     return fail("ambiguous relocation reused space or corrupted its source");
@@ -2598,14 +2635,14 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                 if (!wait_pred(
                         [&] {
                             const auto now = packed_object_location(
-                                dir.path, q36::detail::DiskObjectKind::Main, page);
+                                dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page);
                             return now && now->offset < before->offset &&
                                    fs::file_size(now->path) < before->offset + before->extent;
                         },
                         std::chrono::seconds(5))) {
                     disk.wait_idle_and_fsync();
-                    const auto now =
-                        packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, page);
+                    const auto now = packed_object_location(
+                        dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page);
                     std::cerr << "defrag scenario=" << scenario << " before=" << before->offset
                               << " after=" << (now ? now->offset : UINT64_MAX)
                               << " file_bytes=" << fs::file_size(before->path)
@@ -2616,9 +2653,9 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                 disk.wait_idle_and_fsync();
                 const auto pages = disk.test_main_page_ids(match->entry_id);
                 const auto first = packed_object_location(
-                    dir.path, q36::detail::DiskObjectKind::Main, pages.at(0));
+                    dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, pages.at(0));
                 const auto second = packed_object_location(
-                    dir.path, q36::detail::DiskObjectKind::Main, pages.at(1));
+                    dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, pages.at(1));
                 if (!first || !second || first->path != second->path ||
                     second->offset != first->offset + first->extent) {
                     source.release();
@@ -2631,16 +2668,17 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                 return fail("idle defrag grew pack storage or lost its accounting");
             }
         }
-        q36::detail::KVDiskCache reopened(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
         const auto prompt = text_prompt(kept);
-        const auto match  = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match  = reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || !reopened.claim(match->entry_id)) {
             source.release();
             return fail("defrag lost its retained entry on reopen");
         }
         auto destination = pool.reserve(2);
         destination.materialize_pages(2, ctx.stream);
-        q36::detail::DiskRestoreTarget target;
+        ninfer::runtime::kv_tiers::DiskRestoreTarget target;
         target.text           = &destination;
         target.text_pool      = &pool;
         target.text_dst_pages = 2;
@@ -2660,16 +2698,16 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
 }
 
 int test_bounded_storage_churn(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool,
-                               q36::detail::DiskFaultPoint fault) {
+                               ninfer::runtime::kv_tiers::DiskFaultPoint fault) {
     TmpDir dir("bounded-storage");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto source = pool.reserve(2);
     source.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            128ULL << 10, 4096);
     std::vector<ninfer::TokenId> latest;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.test_arm_fault(fault);
         for (int round = 0; round < 320; ++round) {
             fill_logical_pages(pool, source, static_cast<std::uint8_t>(round));
@@ -2697,21 +2735,23 @@ int test_bounded_storage_churn(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
                 return fail("metadata grew without a bounded index checkpoint");
             }
         }
-        if (fault != q36::detail::DiskFaultPoint::None && disk.snapshot().drops == 0) {
+        if (fault != ninfer::runtime::kv_tiers::DiskFaultPoint::None &&
+            disk.snapshot().drops == 0) {
             source.release();
             return fail("index checkpoint fault did not execute during storage churn");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
     const auto prompt = text_prompt(latest);
-    const auto match  = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match  = reopened.plan_match(
+        q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || !reopened.claim(match->entry_id)) {
         source.release();
         return fail("bounded storage lost its newest entry after restart");
     }
     auto destination = pool.reserve(2);
     destination.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &destination;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -2731,13 +2771,13 @@ int test_bounded_storage_churn(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
 int test_retirement_waits_for_payload_reader(ninfer::DeviceContext& ctx,
                                              ninfer::PagedKVPool& pool) {
     TmpDir dir("retired-reader");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto source = pool.reserve(2);
     source.materialize_pages(1, ctx.stream);
     fill_logical_pages(pool, source, 31);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const std::vector<ninfer::TokenId> first(64, 71);
     const auto ram_id = capture_tokens(ram, pool, source, ctx, first);
     disk.note_ram_resident(ram_id, 0);
@@ -2746,28 +2786,30 @@ int test_retirement_waits_for_payload_reader(ninfer::DeviceContext& ctx,
         return fail("reader lease spill failed");
     }
     const auto prompt = text_prompt(first);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         source.release();
         return fail("reader lease fixture is missing");
     }
-    const auto page     = disk.test_main_page_ids(match->entry_id).front();
-    const auto location = packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, page);
+    const auto page = disk.test_main_page_ids(match->entry_id).front();
+    const auto location =
+        packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page);
     if (!location) {
         source.release();
         return fail("reader lease page is missing");
     }
     std::vector<std::uint8_t> expected(location->stored), actual(location->stored);
-    if (!packed_read_prefix(dir.path, q36::detail::DiskObjectKind::Main, page, expected.data(),
-                            expected.size())) {
+    if (!packed_read_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page,
+                            expected.data(), expected.size())) {
         source.release();
         return fail("reader lease oracle read failed");
     }
-    UnlockedIoHold hold(disk, q36::detail::DiskUnlockedIo::PayloadRead);
+    UnlockedIoHold hold(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadRead);
     std::atomic<bool> read_ok{false};
     std::jthread reader([&] {
-        read_ok.store(disk.test_read_object(q36::detail::DiskObjectKind::Main, page, actual.data(),
-                                            actual.size()));
+        read_ok.store(disk.test_read_object(ninfer::runtime::kv_tiers::DiskObjectKind::Main, page,
+                                            actual.data(), actual.size()));
     });
     if (!hold.entered()) {
         hold.release();
@@ -2790,7 +2832,7 @@ int test_retirement_waits_for_payload_reader(ninfer::DeviceContext& ctx,
     if (!evicted || !spilled || !returned || !read_ok.load() || expected != actual) {
         return fail("retirement blocked on or overwrote an in-flight payload reader");
     }
-    if (packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, page)) {
+    if (packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page)) {
         return fail("retired extent was not released after its reader drained");
     }
     return 0;
@@ -2799,7 +2841,7 @@ int test_retirement_waits_for_payload_reader(ninfer::DeviceContext& ctx,
 int test_backing_file_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     for (int damage = 0; damage < 3; ++damage) {
         TmpDir dir("backing-recovery");
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto source = pool.reserve(2);
         source.materialize_pages(1, ctx.stream);
         fill_logical_pages(pool, source, 47);
@@ -2808,7 +2850,7 @@ int test_backing_file_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
         const std::vector<ninfer::TokenId> original(64, 51);
         fs::path path;
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             const auto id = capture_tokens(ram, pool, source, ctx, original);
             disk.note_ram_resident(id, 0);
             if (!disk.emergency_spill_ram(id)) {
@@ -2817,14 +2859,15 @@ int test_backing_file_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
             }
             disk.wait_idle_and_fsync();
             const auto prompt = text_prompt(original);
-            const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match) {
                 source.release();
                 return fail("backing recovery fixture missing");
             }
-            const auto pages = disk.test_main_page_ids(match->entry_id);
-            const auto location =
-                packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, pages.at(0));
+            const auto pages    = disk.test_main_page_ids(match->entry_id);
+            const auto location = packed_object_location(
+                dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, pages.at(0));
             if (!location) {
                 source.release();
                 return fail("backing recovery location missing");
@@ -2838,10 +2881,11 @@ int test_backing_file_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
         } else {
             fs::resize_file(path, 2ULL << 30);
         }
-        q36::detail::KVDiskCache disk(cfg);
-        const auto prompt = text_prompt(original);
-        const bool retained =
-            disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)).has_value();
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
+        const auto prompt   = text_prompt(original);
+        const bool retained = disk.plan_match(q36::detail::prefix_query(
+                                                  prompt, q36::detail::prefix_hash_chain(prompt)))
+                                  .has_value();
         if (retained != (damage == 2) ||
             disk.snapshot().storage_bytes != pack_file_bytes(dir.path) ||
             pack_file_bytes(dir.path) > cfg.capacity_bytes) {
@@ -2869,16 +2913,16 @@ int test_backing_file_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
 }
 
 int test_retirement_durability_failure(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
-    using Fault = q36::detail::DiskFaultPoint;
+    using Fault = ninfer::runtime::kv_tiers::DiskFaultPoint;
     for (const auto fault : {Fault::AfterDeleteAppend, Fault::AfterDeleteSync}) {
         TmpDir dir("retire-failure");
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto source = pool.reserve(2);
         source.materialize_pages(1, ctx.stream);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                128ULL << 10, 4096);
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             for (int round = 0; round < 2; ++round) {
                 fill_logical_pages(pool, source, static_cast<std::uint8_t>(30 + round));
                 const auto id = capture_tokens(ram, pool, source, ctx,
@@ -2914,10 +2958,11 @@ int test_retirement_durability_failure(ninfer::DeviceContext& ctx, ninfer::Paged
                 return fail("retirement failure lost physical accounting");
             }
         }
-        q36::detail::KVDiskCache reopened(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
         for (int round = 1; round < 3; ++round) {
             const auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 90 + round));
-            const auto match  = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !reopened.claim(match->entry_id)) {
                 source.release();
                 return fail("retirement fault lost a retained entry");
@@ -2925,7 +2970,7 @@ int test_retirement_durability_failure(ninfer::DeviceContext& ctx, ninfer::Paged
             fill_logical_pages(pool, source, static_cast<std::uint8_t>(30 + round));
             auto destination = pool.reserve(2);
             destination.materialize_pages(1, ctx.stream);
-            q36::detail::DiskRestoreTarget target;
+            ninfer::runtime::kv_tiers::DiskRestoreTarget target;
             target.text           = &destination;
             target.text_pool      = &pool;
             target.text_dst_pages = 1;
@@ -2949,7 +2994,7 @@ int test_retirement_durability_failure(ninfer::DeviceContext& ctx, ninfer::Paged
 }
 
 int test_bounded_storage(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
-    using Fault  = q36::detail::DiskFaultPoint;
+    using Fault  = ninfer::runtime::kv_tiers::DiskFaultPoint;
     int failures = test_retirement_waits_for_payload_reader(ctx, pool);
     failures += test_backing_file_recovery(ctx, pool);
     failures += test_retirement_durability_failure(ctx, pool);
@@ -2964,7 +3009,7 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
     using ninfer::SpeculativeBackend;
     for (int scenario = 0; scenario < 9; ++scenario) {
         TmpDir dir("match-unready");
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto source_pages = pool.reserve(2);
         source_pages.materialize_pages(2, ctx.stream);
         fill_logical_pages(pool, source_pages, 63);
@@ -2972,8 +3017,8 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
                              : scenario == 2 || scenario == 4 || scenario == 7
                                  ? SpeculativeBackend::DFlash
                                  : SpeculativeBackend::Mtp;
-        const q36::detail::ReuseBackendPolicy policy{backend, backend == SpeculativeBackend::Mtp,
-                                                     backend == SpeculativeBackend::DFlash};
+        const ninfer::runtime::kv_tiers::ReuseBackendPolicy policy{
+            backend, backend == SpeculativeBackend::Mtp, backend == SpeculativeBackend::DFlash};
         auto cfg =
             disk_config(dir.path, ram, pool, backend == SpeculativeBackend::None ? nullptr : &pool,
                         backend, 64ULL << 20, 4096);
@@ -2984,7 +3029,7 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
         const auto expected_path = scenario == 8 ? ninfer::PrefixReusePath::RestoreContextCheckpoint
                                                  : ninfer::PrefixReusePath::AppendAtFrontier;
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             auto capture = [&](std::uint32_t frontier, bool valid) {
                 auto retained = prompt;
                 retained.token_ids.resize(frontier);
@@ -3009,7 +3054,7 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
                     source.rewrite_frontier = 96;
                     source.hash_c_valid     = true;
                     source.hash_c = q36::detail::prefix_hash_at(retained.token_ids, identity, 96);
-                    q36::detail::RamLadderHead head;
+                    ninfer::runtime::kv_tiers::RamLadderHead head;
                     head.frontier = 64;
                     head.hash     = q36::detail::prefix_hash_at(retained.token_ids, identity, 64);
                     source.ladder_heads.push_back(head);
@@ -3025,7 +3070,7 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
             };
             const auto invalid = capture(128, false);
             expected           = scenario == 8 ? invalid : capture(expected_base, true);
-            const auto match   = disk.plan_match(prompt, chain, policy);
+            const auto match   = disk.plan_match(q36::detail::prefix_query(prompt, chain, policy));
             if (!match || match->entry_id != expected || match->reuse_base != expected_base ||
                 match->reuse != expected_path || match->committed_generation == 0) {
                 std::cerr << "unready disk scenario=" << scenario << " expected=" << expected
@@ -3034,8 +3079,9 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
             }
         }
         {
-            q36::detail::KVDiskCache reopened(cfg);
-            const auto match = reopened.plan_match(prompt, chain, policy);
+            ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+            const auto match =
+                reopened.plan_match(q36::detail::prefix_query(prompt, chain, policy));
             if (!match || match->entry_id != expected || match->reuse_base != expected_base ||
                 match->reuse != expected_path) {
                 std::cerr << "disk reopen readiness scenario=" << scenario
@@ -3047,12 +3093,12 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
                 const auto backend_ids = reopened.test_backend_page_ids(expected);
                 if (backend_ids.empty()) { return fail("MTP valid extent was not stored"); }
                 reopened.test_break_object(backend_ids.front(),
-                                           q36::detail::DiskObjectKind::Backend);
+                                           ninfer::runtime::kv_tiers::DiskObjectKind::Backend);
             }
         }
         if (scenario == 8) {
-            q36::detail::KVDiskCache corrupted(cfg);
-            if (corrupted.plan_match(prompt, chain, policy)) {
+            ninfer::runtime::kv_tiers::KVDiskCache corrupted(cfg);
+            if (corrupted.plan_match(q36::detail::prefix_query(prompt, chain, policy))) {
                 return fail("MTP valid backend corruption survived reopen");
             }
         }
@@ -3065,13 +3111,13 @@ int test_disk_match_filters_unready_heads(ninfer::DeviceContext& ctx, ninfer::Pa
 int test_disk_claim_rejects_refreshed_generation(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     TmpDir dir("claim-generation");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto pages = pool.reserve(1);
     pages.materialize_pages(1, ctx.stream);
     fill_logical_pages(pool, pages, 71);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 71));
     auto capture      = [&](bool valid, std::uint64_t ticket) {
         auto retained = prompt;
@@ -3090,7 +3136,7 @@ int test_disk_claim_rejects_refreshed_generation(ninfer::DeviceContext& ctx,
     };
     const auto id    = capture(true, 0);
     const auto chain = q36::detail::prefix_hash_chain(prompt);
-    const auto match = disk.plan_match(prompt, chain);
+    const auto match = disk.plan_match(q36::detail::prefix_query(prompt, chain));
     if (!match || match->committed_generation == 0) {
         return fail("generation fixture match missing");
     }
@@ -3102,9 +3148,11 @@ int test_disk_claim_rejects_refreshed_generation(ninfer::DeviceContext& ctx,
         disk.release(id);
         return fail("claim accepted changed same-hash frontier generation");
     }
-    if (disk.plan_match(prompt, chain)) { return fail("refreshed invalid tail remained reusable"); }
+    if (disk.plan_match(q36::detail::prefix_query(prompt, chain))) {
+        return fail("refreshed invalid tail remained reusable");
+    }
     if (capture(true, id) != id) { return fail("generation retry refresh failed"); }
-    const auto fresh = disk.plan_match(prompt, chain);
+    const auto fresh = disk.plan_match(q36::detail::prefix_query(prompt, chain));
     if (!fresh || fresh->committed_generation <= match->committed_generation ||
         !disk.claim(id, fresh->hash_f, fresh->execution_frontier, fresh->reuse_base, fresh->reuse,
                     fresh->committed_generation)) {
@@ -3125,7 +3173,7 @@ int test_disk_claim_rejects_refreshed_generation(ninfer::DeviceContext& ctx,
     disk.note_ram_resident(*refresh_ram, id);
     bool claimed = false;
     {
-        UnlockedIoHold fsync(disk, q36::detail::DiskUnlockedIo::CommitMetaRenamed);
+        UnlockedIoHold fsync(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::CommitMetaRenamed);
         disk.test_arm_fail_rollback_meta();
         disk.request_idle_spill();
         if (!fsync.entered()) {
@@ -3161,7 +3209,7 @@ int test_disk_claim_rejects_refreshed_generation(ninfer::DeviceContext& ctx,
     {
         auto dest = pool.reserve(1);
         dest.materialize_pages(1, ctx.stream);
-        q36::detail::DiskRestoreTarget target;
+        ninfer::runtime::kv_tiers::DiskRestoreTarget target;
         target.text                 = &dest;
         target.text_pool            = &pool;
         target.text_dst_pages       = 1;
@@ -3177,7 +3225,7 @@ int test_disk_claim_rejects_refreshed_generation(ninfer::DeviceContext& ctx,
     }
     // Planning skips a claimed entry, so the published generation is visible once released.
     disk.release(id);
-    const auto after_refresh = disk.plan_match(prompt, chain);
+    const auto after_refresh = disk.plan_match(q36::detail::prefix_query(prompt, chain));
     if (!after_refresh || after_refresh->committed_generation <= fresh->committed_generation) {
         return fail("failed refresh rollback did not publish the new generation");
     }
@@ -3196,7 +3244,7 @@ int test_unlink_retry_under_allocation_pressure(ninfer::DeviceContext& ctx,
                                                 ninfer::PagedKVPool& pool) {
     for (bool unlock : {false, true}) {
         TmpDir dir("unlink-allocation");
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto source = pool.reserve(1);
         source.materialize_pages(1, ctx.stream);
         fill_logical_pages(pool, source, 31);
@@ -3204,7 +3252,7 @@ int test_unlink_retry_under_allocation_pressure(ninfer::DeviceContext& ctx,
                                64ULL << 20, 4096);
         const auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 31));
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             const auto ram_id =
                 capture_tokens(ram, pool, source, ctx, std::vector<ninfer::TokenId>(64, 31));
             disk.note_ram_resident(ram_id, 0);
@@ -3225,13 +3273,15 @@ int test_unlink_retry_under_allocation_pressure(ninfer::DeviceContext& ctx,
             }
             // Reacquiring the mutex proves the unlocked cleanup path restored
             // its caller's ownership even though filesystem work threw.
-            if (disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+            if (disk.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
                 return fail("unlink failure resurrected tombstoned entry");
             }
         }
         {
-            q36::detail::KVDiskCache reopened(cfg);
-            if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+            ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+            if (reopened.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
                 return fail("unlink retry failure resurrected entry after reopen");
             }
         }
@@ -3257,11 +3307,11 @@ int test_spill_batch_allocation_and_promotion(ninfer::DeviceContext& ctx) {
     for (bool emergency : {false, true}) {
         for (std::uint32_t batch : {2U, 4U, 8U}) {
             TmpDir dir("batch-allocation");
-            q36::detail::KVRamCache ram(32ULL << 20);
+            ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
             auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    64ULL << 20, 4096);
             cfg.pack_page_batch = batch;
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             const std::vector<ninfer::TokenId> tokens(512, 53);
             const auto ram_id = capture_tokens(ram, pool, source, ctx, tokens);
             disk.note_ram_resident(ram_id, 0);
@@ -3301,11 +3351,12 @@ int test_spill_batch_allocation_and_promotion(ninfer::DeviceContext& ctx) {
                 return fail("batch allocation prevented subsequent spill");
             }
             const auto prompt = text_prompt(tokens);
-            auto match        = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            auto match        = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !disk.claim(match->entry_id, match->hash_f, match->execution_frontier)) {
                 return fail("batch allocation retry did not produce a claimable entry");
             }
-            q36::detail::DiskRestoreTarget target;
+            ninfer::runtime::kv_tiers::DiskRestoreTarget target;
             target.text           = &dest;
             target.text_pool      = &pool;
             target.text_dst_pages = 8;
@@ -3330,10 +3381,10 @@ int test_spill_batch_allocation_and_promotion(ninfer::DeviceContext& ctx) {
     }
     {
         TmpDir dir("promotion-allocation");
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                64ULL << 20, 4096);
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id =
             capture_tokens(ram, pool, source, ctx, std::vector<ninfer::TokenId>(512, 59));
         disk.note_ram_resident(ram_id, 0);
@@ -3378,12 +3429,13 @@ int test_pack_rollover_and_partial_pwritev(ninfer::DeviceContext& ctx, ninfer::P
     constexpr std::uint64_t kSegmentBytes = 1ULL << 30;
     const std::uint64_t payload           = ninfer::paged_kv_logical_page_bytes(pool);
     const std::uint64_t extent =
-        (q36::detail::kDiskPageHeaderBytes + payload + q36::detail::kDiskPageIoAlignment - 1) &
-        ~(static_cast<std::uint64_t>(q36::detail::kDiskPageIoAlignment) - 1);
+        (ninfer::runtime::kv_tiers::kDiskPageHeaderBytes + payload +
+         ninfer::runtime::kv_tiers::kDiskPageIoAlignment - 1) &
+        ~(static_cast<std::uint64_t>(ninfer::runtime::kv_tiers::kDiskPageIoAlignment) - 1);
     auto exercise = [&](const char* name, std::uint64_t tail, std::uint32_t expected_segment,
                         std::uint64_t expected_offset, bool partial) -> int {
         TmpDir dir(name);
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto alloc = pool.reserve(2);
         alloc.materialize_pages(1, ctx.stream);
         fill_logical_pages(pool, alloc, partial ? 41 : 57);
@@ -3391,8 +3443,8 @@ int test_pack_rollover_and_partial_pwritev(ninfer::DeviceContext& ctx, ninfer::P
                                2ULL << 30, 4096);
         const std::vector<ninfer::TokenId> tokens(64, partial ? 41 : 57);
         {
-            q36::detail::KVDiskCache disk(cfg);
-            disk.test_set_pack_position(q36::detail::DiskObjectKind::Main, 0, tail);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
+            disk.test_set_pack_position(ninfer::runtime::kv_tiers::DiskObjectKind::Main, 0, tail);
             if (partial) { disk.test_arm_partial_pwritev(7); }
             const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
             disk.note_ram_resident(ram_id, 0);
@@ -3401,16 +3453,18 @@ int test_pack_rollover_and_partial_pwritev(ninfer::DeviceContext& ctx, ninfer::P
                 return fail("pack rollover/partial spill failed");
             }
             const auto prompt = text_prompt(tokens);
-            const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match) {
                 alloc.release();
                 return fail("pack rollover/partial entry was not hittable");
             }
             const auto pages = disk.test_main_page_ids(match->entry_id);
             const auto loc =
-                pages.empty() ? std::optional<PackedObjectLocation>{}
-                              : packed_object_location(dir.path, q36::detail::DiskObjectKind::Main,
-                                                       pages.front());
+                pages.empty()
+                    ? std::optional<PackedObjectLocation>{}
+                    : packed_object_location(
+                          dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, pages.front());
             if (!loc || loc->offset != expected_offset ||
                 loc->path.filename() !=
                     (expected_segment == 0 ? "00000000.pack" : "00000001.pack") ||
@@ -3419,9 +3473,10 @@ int test_pack_rollover_and_partial_pwritev(ninfer::DeviceContext& ctx, ninfer::P
                 return fail("pack rollover chose the wrong segment boundary");
             }
         }
-        q36::detail::KVDiskCache reopened(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
         const auto prompt = text_prompt(tokens);
-        if (!reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (!reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("partial pwritev/rollover record failed restart audit");
         }
@@ -3434,12 +3489,13 @@ int test_pack_rollover_and_partial_pwritev(ninfer::DeviceContext& ctx, ninfer::P
         rc != 0) {
         return rc;
     }
-    return exercise("pack-roll-next", kSegmentBytes - extent + q36::detail::kDiskPageIoAlignment, 1,
-                    0, false);
+    return exercise("pack-roll-next",
+                    kSegmentBytes - extent + ninfer::runtime::kv_tiers::kDiskPageIoAlignment, 1, 0,
+                    false);
 }
 
 int test_spill_durability_phase_matrix(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
-    using Fault               = q36::detail::DiskFaultPoint;
+    using Fault               = ninfer::runtime::kv_tiers::DiskFaultPoint;
     const std::array pre_meta = {
         Fault::AfterRecordWrite, Fault::AfterPackSync,     Fault::AfterMapAppend,
         Fault::AfterMapSync,     Fault::AfterMetaTmpWrite, Fault::AfterMetaTmpSync,
@@ -3448,23 +3504,23 @@ int test_spill_durability_phase_matrix(ninfer::DeviceContext& ctx, ninfer::Paged
                                     Fault::AfterEntryParentSync};
     auto exercise                = [&](Fault point, bool published, int ordinal) -> int {
         TmpDir dir((std::string("spill-phase-") + std::to_string(ordinal)).c_str());
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto alloc = pool.reserve(2);
         alloc.materialize_pages(1, ctx.stream);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                64ULL << 20, 4096);
         const std::vector<ninfer::TokenId> tokens(64, 101 + ordinal);
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
             disk.note_ram_resident(ram_id, 0);
             disk.test_arm_fault(point);
             (void)disk.emergency_spill_ram(ram_id);
         }
-        q36::detail::KVDiskCache reopened(cfg);
-        const auto prompt = text_prompt(tokens);
-        const bool matched =
-            static_cast<bool>(reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)));
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        const auto prompt  = text_prompt(tokens);
+        const bool matched = static_cast<bool>(reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt))));
         if (matched != published) {
             alloc.release();
             return fail("spill durability phase exposed the wrong restart generation");
@@ -3483,24 +3539,24 @@ int test_spill_durability_phase_matrix(ninfer::DeviceContext& ctx, ninfer::Paged
 }
 
 int test_packset_bootstrap_phase_matrix(ninfer::PagedKVPool& pool) {
-    using Fault             = q36::detail::DiskFaultPoint;
+    using Fault             = ninfer::runtime::kv_tiers::DiskFaultPoint;
     const std::array points = {Fault::AfterPacksetTmpWrite, Fault::AfterPacksetTmpSync,
                                Fault::AfterPacksetRename, Fault::AfterPacksetRootSync};
     int ordinal             = 0;
     for (Fault point : points) {
         TmpDir dir((std::string("packset-phase-") + std::to_string(ordinal++)).c_str());
-        q36::detail::KVRamCache ram(8ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(8ULL << 20);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                16ULL << 20, 4096);
         cfg.test_fault_point = point;
         bool threw           = false;
         try {
-            q36::detail::KVDiskCache failed(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache failed(cfg);
         } catch (...) { threw = true; }
         if (!threw) { return fail("PACKSET bootstrap phase fault did not interrupt publication"); }
         cfg.test_fault_point = Fault::None;
         try {
-            q36::detail::KVDiskCache reopened(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
         } catch (const std::exception& e) {
             std::cerr << "PACKSET bootstrap recovery threw: " << e.what() << '\n';
             return fail("PACKSET bootstrap phase was not restart recoverable");
@@ -3510,20 +3566,20 @@ int test_packset_bootstrap_phase_matrix(ninfer::PagedKVPool& pool) {
 }
 
 int test_tombstone_durability_phase_matrix(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
-    using Fault             = q36::detail::DiskFaultPoint;
+    using Fault             = ninfer::runtime::kv_tiers::DiskFaultPoint;
     const std::array points = {Fault::AfterTombstoneTmpWrite, Fault::AfterTombstoneTmpSync,
                                Fault::AfterTombstoneRename, Fault::AfterTombstoneDirSync};
     int ordinal             = 0;
     for (Fault point : points) {
         TmpDir dir((std::string("tombstone-phase-") + std::to_string(ordinal)).c_str());
-        q36::detail::KVRamCache ram(24ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(24ULL << 20);
         auto alloc = pool.reserve(2);
         alloc.materialize_pages(1, ctx.stream);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                32ULL << 20, 4096);
         const std::vector<ninfer::TokenId> tokens(64, 171 + ordinal);
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
             disk.note_ram_resident(ram_id, 0);
             if (!disk.emergency_spill_ram(ram_id)) {
@@ -3535,10 +3591,10 @@ int test_tombstone_durability_phase_matrix(ninfer::DeviceContext& ctx, ninfer::P
         }
         // A failed eviction returns the entry to service and removes any tombstone its
         // attempt renamed, so every phase reopens with the entry.
-        q36::detail::KVDiskCache reopened(cfg);
-        const auto prompt = text_prompt(tokens);
-        const bool matched =
-            static_cast<bool>(reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)));
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        const auto prompt  = text_prompt(tokens);
+        const bool matched = static_cast<bool>(reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt))));
         std::error_code ec;
         const bool tombstoned =
             fs::exists(dir.path / "tombstones", ec) && !fs::is_empty(dir.path / "tombstones", ec);
@@ -3555,12 +3611,12 @@ int test_tombstone_durability_phase_matrix(ninfer::DeviceContext& ctx, ninfer::P
 int test_physical_preflight_rejects_before_pack_write(ninfer::DeviceContext& ctx,
                                                       ninfer::PagedKVPool& pool) {
     TmpDir dir("pack-preflight");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const std::vector<ninfer::TokenId> tokens{71, 72, 73, 74};
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -3577,7 +3633,8 @@ int test_physical_preflight_rejects_before_pack_write(ninfer::DeviceContext& ctx
     }
     const auto after = read_bytes(active_map_path(dir.path, ".log"));
     if (before != after || disk.snapshot().used_bytes != 0 ||
-        disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("pack-preflight wrote or published data before physical admission");
     }
@@ -3588,12 +3645,12 @@ int test_physical_preflight_rejects_before_pack_write(ninfer::DeviceContext& ctx
 int test_low_free_recycled_extent_rejects_without_write(ninfer::DeviceContext& ctx,
                                                         ninfer::PagedKVPool& pool) {
     TmpDir dir("pack-low-free-garbage");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     std::vector<std::vector<ninfer::TokenId>> retained;
     const auto total_bytes = [](const auto& snapshot) {
         std::uint64_t total = 0;
@@ -3646,13 +3703,15 @@ int test_low_free_recycled_extent_rejects_without_write(ninfer::DeviceContext& c
     }
     for (std::size_t i = 1; i < retained.size(); ++i) {
         const auto prompt = text_prompt(retained[i]);
-        if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        if (!disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("low-free refusal lost an existing retained entry");
         }
     }
     const auto rejected_prompt = text_prompt(rejected);
-    if (disk.plan_match(rejected_prompt, q36::detail::prefix_hash_chain(rejected_prompt))) {
+    if (disk.plan_match(q36::detail::prefix_query(
+            rejected_prompt, q36::detail::prefix_hash_chain(rejected_prompt)))) {
         alloc.release();
         return fail("low-free refusal published the rejected entry");
     }
@@ -3665,7 +3724,8 @@ int test_low_free_recycled_extent_rejects_without_write(ninfer::DeviceContext& c
         return fail("low-free exact append-plus-slack boundary was rejected");
     }
     const auto accepted_prompt = text_prompt(accepted);
-    if (!disk.plan_match(accepted_prompt, q36::detail::prefix_hash_chain(accepted_prompt))) {
+    if (!disk.plan_match(q36::detail::prefix_query(
+            accepted_prompt, q36::detail::prefix_hash_chain(accepted_prompt)))) {
         alloc.release();
         return fail("low-free exact boundary spill was not published");
     }
@@ -3675,12 +3735,12 @@ int test_low_free_recycled_extent_rejects_without_write(ninfer::DeviceContext& c
 
 int test_restore_pread_fail(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("pread");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {2, 3, 4, 5});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
@@ -3688,17 +3748,18 @@ int test_restore_pread_fail(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& poo
         return fail("pread-fail spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("pread-fail match failed");
     }
     const auto pages = disk.test_main_page_ids(match->entry_id);
     disk.claim(match->entry_id);
-    disk.test_break_object(pages.front(), q36::detail::DiskObjectKind::Main);
+    disk.test_break_object(pages.front(), ninfer::runtime::kv_tiers::DiskObjectKind::Main);
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -3730,7 +3791,8 @@ int test_restore_pread_fail(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& poo
         return fail("cancel_restore left copies_ready false");
     }
     disk.release(match->entry_id);
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         dest.release();
         alloc.release();
         return fail("restore pread fail consumed the pin");
@@ -3743,15 +3805,15 @@ int test_restore_pread_fail(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& poo
 int test_cancelled_restore_job_does_not_poison_next(ninfer::DeviceContext& ctx,
                                                     ninfer::PagedKVPool& pool) {
     TmpDir dir("stale-job");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_restore_job_barrier(); }
     } barrier{disk};
@@ -3770,8 +3832,10 @@ int test_cancelled_restore_job_does_not_poison_next(ninfer::DeviceContext& ctx,
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("stale-job did not persist two distinct entries");
@@ -3779,7 +3843,7 @@ int test_cancelled_restore_job_does_not_poison_next(ninfer::DeviceContext& ctx,
 
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -3816,7 +3880,7 @@ int test_cancelled_restore_job_does_not_poison_next(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("stale-job A stored no main pages");
     }
-    disk.test_break_object(pages_a.front(), q36::detail::DiskObjectKind::Main);
+    disk.test_break_object(pages_a.front(), ninfer::runtime::kv_tiers::DiskObjectKind::Main);
     cancel_restore_releasing_dequeued_job(disk);
     disk.release(match_a->entry_id);
 
@@ -3893,7 +3957,8 @@ int test_cancelled_restore_job_does_not_poison_next(ninfer::DeviceContext& ctx,
     }
     cancel_restore_releasing_dequeued_job(disk);
     disk.release(match_b->entry_id);
-    if (!disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)))) {
         dest.release();
         alloc.release();
         return fail("stale-job restore consumed the inclusive B entry");
@@ -3906,7 +3971,7 @@ int test_cancelled_restore_job_does_not_poison_next(ninfer::DeviceContext& ctx,
 int test_stale_state_load_does_not_publish_wrong_head(ninfer::DeviceContext& ctx,
                                                       ninfer::PagedKVPool& pool) {
     TmpDir dir("stale-state");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -3920,10 +3985,10 @@ int test_stale_state_load_does_not_publish_wrong_head(ninfer::DeviceContext& ctx
     ninfer::Tensor hidden_cur(hid_cur.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden_cur;
     std::vector<unsigned char> rollback_host(64, 0xbb);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier     = 3;
     rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind         = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.hidden       = rollback_host.data();
     rollback.hidden_bytes = 64;
     source.ladder_heads   = {rollback};
@@ -3937,10 +4002,10 @@ int test_stale_state_load_does_not_publish_wrong_head(ninfer::DeviceContext& ctx
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096);
     cfg.hidden_bytes = 64;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_restore_state_barrier(); }
     } barrier{disk};
@@ -3950,13 +4015,15 @@ int test_stale_state_load_does_not_publish_wrong_head(ninfer::DeviceContext& ctx
         alloc.release();
         return fail("stale-state spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("stale-state exact match failed");
     }
     auto prompt3  = text_prompt({3, 3, 3});
-    const auto rb = disk.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+    const auto rb = disk.plan_match(
+        q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
     if (!rb || rb->reuse_base != 3 || rb->reuse != ninfer::PrefixReusePath::RestoreTurnRollback) {
         alloc.release();
         return fail("stale-state did not advertise the rollback head");
@@ -3970,7 +4037,7 @@ int test_stale_state_load_does_not_publish_wrong_head(ninfer::DeviceContext& ctx
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {64});
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget current;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget current;
     current.text           = &dest;
     current.text_pool      = &pool;
     current.text_dst_pages = 1;
@@ -3991,7 +4058,7 @@ int test_stale_state_load_does_not_publish_wrong_head(ninfer::DeviceContext& ctx
     }
     disk.cancel_restore();
     hid_out.fill(0);
-    q36::detail::DiskRestoreTarget rollback_tgt;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget rollback_tgt;
     rollback_tgt.text           = &dest;
     rollback_tgt.text_pool      = &pool;
     rollback_tgt.text_dst_pages = 1;
@@ -4037,16 +4104,16 @@ int test_stale_state_load_does_not_publish_wrong_head(ninfer::DeviceContext& ctx
 int test_stale_state_failure_does_not_poison_next(ninfer::DeviceContext& ctx,
                                                   ninfer::PagedKVPool& pool) {
     TmpDir dir("stale-fail");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096);
     cfg.hidden_bytes = 64;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_restore_state_barrier(); }
     } barrier{disk};
@@ -4095,8 +4162,10 @@ int test_stale_state_failure_does_not_poison_next(ninfer::DeviceContext& ctx,
         return fail("stale-fail spill B failed");
     }
 
-    const auto match_a = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("stale-fail did not persist two entries");
@@ -4114,7 +4183,7 @@ int test_stale_state_failure_does_not_poison_next(ninfer::DeviceContext& ctx,
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {64});
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -4134,7 +4203,7 @@ int test_stale_state_failure_does_not_poison_next(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("stale-fail state load did not enter the I/O window");
     }
-    disk.test_break_object(hidden_id, q36::detail::DiskObjectKind::State);
+    disk.test_break_object(hidden_id, ninfer::runtime::kv_tiers::DiskObjectKind::State);
     disk.cancel_restore();
     disk.release(match_a->entry_id);
     if (!disk.claim(match_b->entry_id)) {
@@ -4177,15 +4246,15 @@ int test_stale_state_failure_does_not_poison_next(ninfer::DeviceContext& ctx,
 int test_copy_event_lease_survives_next_restore(ninfer::DeviceContext& ctx,
                                                 ninfer::PagedKVPool& pool) {
     TmpDir dir("copy-lease");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_copy_lease_barrier(); }
     } barrier{disk};
@@ -4204,8 +4273,10 @@ int test_copy_event_lease_survives_next_restore(ninfer::DeviceContext& ctx,
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("copy-lease did not persist two entries");
@@ -4216,7 +4287,7 @@ int test_copy_event_lease_survives_next_restore(ninfer::DeviceContext& ctx,
     }
     auto dest_a = pool.reserve(2);
     dest_a.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target_a;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target_a;
     target_a.text           = &dest_a;
     target_a.text_pool      = &pool;
     target_a.text_dst_pages = 1;
@@ -4263,7 +4334,7 @@ int test_copy_event_lease_survives_next_restore(ninfer::DeviceContext& ctx,
     }
     auto dest_b = pool.reserve(2);
     dest_b.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target_b;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target_b;
     target_b.text           = &dest_b;
     target_b.text_pool      = &pool;
     target_b.text_dst_pages = 1;
@@ -4331,15 +4402,15 @@ int test_copy_event_lease_survives_next_restore(ninfer::DeviceContext& ctx,
 int test_wait_copies_does_not_follow_replacement_generation(ninfer::DeviceContext& ctx,
                                                             ninfer::PagedKVPool& pool) {
     TmpDir dir("wait-epoch");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() {
             disk.test_release_restore_job_barrier();
@@ -4361,8 +4432,10 @@ int test_wait_copies_does_not_follow_replacement_generation(ninfer::DeviceContex
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("wait-epoch did not persist two entries");
@@ -4373,7 +4446,7 @@ int test_wait_copies_does_not_follow_replacement_generation(ninfer::DeviceContex
     }
     auto dest_a = pool.reserve(2);
     dest_a.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target_a;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target_a;
     target_a.text           = &dest_a;
     target_a.text_pool      = &pool;
     target_a.text_dst_pages = 1;
@@ -4429,7 +4502,7 @@ int test_wait_copies_does_not_follow_replacement_generation(ninfer::DeviceContex
     }
     auto dest_b = pool.reserve(2);
     dest_b.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target_b;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target_b;
     target_b.text           = &dest_b;
     target_b.text_pool      = &pool;
     target_b.text_dst_pages = 1;
@@ -4465,12 +4538,12 @@ int test_wait_copies_does_not_follow_replacement_generation(ninfer::DeviceContex
 int test_disk_load_timing_survives_session_close(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     TmpDir dir("load-timing");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {2, 3, 4, 5});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
@@ -4478,7 +4551,8 @@ int test_disk_load_timing_survives_session_close(ninfer::DeviceContext& ctx,
         return fail("load-timing spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("load-timing match failed");
@@ -4489,7 +4563,7 @@ int test_disk_load_timing_survives_session_close(ninfer::DeviceContext& ctx,
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -4534,12 +4608,12 @@ int test_disk_load_timing_survives_session_close(ninfer::DeviceContext& ctx,
 
 int test_restore_load_includes_pread(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("load-pread");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {2, 3, 4, 5});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
@@ -4547,7 +4621,8 @@ int test_restore_load_includes_pread(ninfer::DeviceContext& ctx, ninfer::PagedKV
         return fail("pread-load spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("pread-load match failed");
@@ -4558,7 +4633,7 @@ int test_restore_load_includes_pread(ninfer::DeviceContext& ctx, ninfer::PagedKV
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -4613,13 +4688,13 @@ int test_restore_load_includes_pread(ninfer::DeviceContext& ctx, ninfer::PagedKV
 
 int test_restore_load_is_ssd_to_host_wall(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("load-host-wall");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(6);
     alloc.materialize_pages(3, ctx.stream);
     fill_logical_pages(pool, alloc, 21);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens(192, 13);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -4629,7 +4704,8 @@ int test_restore_load_is_ssd_to_host_wall(ninfer::DeviceContext& ctx, ninfer::Pa
     }
     (void)disk.harvest_copy_seconds();
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || disk.test_main_page_ids(match->entry_id).size() < 3) {
         alloc.release();
         return fail("host-wall spill did not store three main pages");
@@ -4640,7 +4716,7 @@ int test_restore_load_is_ssd_to_host_wall(ninfer::DeviceContext& ctx, ninfer::Pa
     }
     auto dest = pool.reserve(6);
     dest.materialize_pages(3, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 3;
@@ -4701,12 +4777,12 @@ int test_restore_load_is_ssd_to_host_wall(ninfer::DeviceContext& ctx, ninfer::Pa
 
 int test_h2d_not_billed_until_wait_copies(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("h2d-wait");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {2, 3, 4, 5});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
@@ -4715,7 +4791,8 @@ int test_h2d_not_billed_until_wait_copies(ninfer::DeviceContext& ctx, ninfer::Pa
     }
     (void)disk.harvest_copy_seconds();
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("h2d-wait match failed");
@@ -4726,7 +4803,7 @@ int test_h2d_not_billed_until_wait_copies(ninfer::DeviceContext& ctx, ninfer::Pa
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -4761,12 +4838,12 @@ int test_h2d_not_billed_until_wait_copies(ninfer::DeviceContext& ctx, ninfer::Pa
 int test_abandoned_prefetch_does_not_bill_load(ninfer::DeviceContext& ctx,
                                                ninfer::PagedKVPool& pool) {
     TmpDir dir("prefetch-bill");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {2, 3, 4, 5});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
@@ -4775,7 +4852,8 @@ int test_abandoned_prefetch_does_not_bill_load(ninfer::DeviceContext& ctx,
     }
     (void)disk.harvest_copy_seconds();
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("prefetch-bill match failed");
@@ -4811,7 +4889,7 @@ int test_abandoned_prefetch_does_not_bill_load(ninfer::DeviceContext& ctx,
 int test_cancelled_state_read_does_not_bill_load(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     TmpDir dir("state-bill");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -4834,10 +4912,10 @@ int test_cancelled_state_read_does_not_bill_load(ninfer::DeviceContext& ctx,
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096);
     cfg.hidden_bytes = 64;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() {
             disk.test_set_state_decode_stall_ms(0);
@@ -4850,7 +4928,8 @@ int test_cancelled_state_read_does_not_bill_load(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("state-bill spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("state-bill match failed");
@@ -4863,7 +4942,7 @@ int test_cancelled_state_read_does_not_bill_load(ninfer::DeviceContext& ctx,
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {64});
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -4900,10 +4979,10 @@ int test_cancelled_state_read_does_not_bill_load(ninfer::DeviceContext& ctx,
 
 int test_wait_copies_injected_failure_is_not_pread(ninfer::PagedKVPool& pool) {
     TmpDir dir("wait-fail");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.test_arm_fail_wait_copies();
     bool injected_failure_thrown = false;
     try {
@@ -4922,12 +5001,12 @@ int test_wait_copies_injected_failure_is_not_pread(ninfer::PagedKVPool& pool) {
 int test_wait_copies_after_close_leases_ticket(ninfer::DeviceContext& ctx,
                                                ninfer::PagedKVPool& pool) {
     TmpDir dir("wait-ticket");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {2, 3, 4, 5});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
@@ -4935,7 +5014,8 @@ int test_wait_copies_after_close_leases_ticket(ninfer::DeviceContext& ctx,
         return fail("wait-ticket spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("wait-ticket match failed");
@@ -4946,7 +5026,7 @@ int test_wait_copies_after_close_leases_ticket(ninfer::DeviceContext& ctx,
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -4992,15 +5072,15 @@ int test_wait_copies_after_close_leases_ticket(ninfer::DeviceContext& ctx,
 int test_released_prefetch_does_not_poison_restore(ninfer::DeviceContext& ctx,
                                                    ninfer::PagedKVPool& pool) {
     TmpDir dir("prefetch-release");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_restore_job_barrier(); }
     } barrier{disk};
@@ -5019,8 +5099,10 @@ int test_released_prefetch_does_not_poison_restore(ninfer::DeviceContext& ctx,
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("prefetch-release did not persist two entries");
@@ -5068,7 +5150,7 @@ int test_released_prefetch_does_not_poison_restore(ninfer::DeviceContext& ctx,
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -5100,13 +5182,13 @@ int test_released_prefetch_does_not_poison_restore(ninfer::DeviceContext& ctx,
 int test_stale_prefetch_does_not_survive_inplace_extend(ninfer::DeviceContext& ctx,
                                                         ninfer::PagedKVPool& pool) {
     TmpDir dir("prefetch-extend");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 11);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> parent_tokens(63, 4);
     const auto ram_p = capture_tokens(ram, pool, alloc, ctx, parent_tokens);
     disk.note_ram_resident(ram_p, 0);
@@ -5114,8 +5196,8 @@ int test_stale_prefetch_does_not_survive_inplace_extend(ninfer::DeviceContext& c
         alloc.release();
         return fail("prefetch-extend parent spill failed");
     }
-    const auto match_p = disk.plan_match(
-        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens)));
+    const auto match_p = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens))));
     if (!match_p || match_p->reuse_base != 63) {
         alloc.release();
         return fail("prefetch-extend parent did not match at frontier 63");
@@ -5152,8 +5234,8 @@ int test_stale_prefetch_does_not_survive_inplace_extend(ninfer::DeviceContext& c
         alloc.release();
         return fail("prefetch-extend in-place spill failed");
     }
-    const auto match_c = disk.plan_match(text_prompt(child_tokens),
-                                         q36::detail::prefix_hash_chain(text_prompt(child_tokens)));
+    const auto match_c = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(child_tokens), q36::detail::prefix_hash_chain(text_prompt(child_tokens))));
     if (!match_c || match_c->entry_id != entry_id) {
         alloc.release();
         return fail("prefetch-extend did not refresh the same disk entry");
@@ -5172,7 +5254,7 @@ int test_stale_prefetch_does_not_survive_inplace_extend(ninfer::DeviceContext& c
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -5218,15 +5300,15 @@ int test_stale_prefetch_does_not_survive_inplace_extend(ninfer::DeviceContext& c
 int test_abandoned_prefetch_failure_does_not_poison_other_restore(ninfer::DeviceContext& ctx,
                                                                   ninfer::PagedKVPool& pool) {
     TmpDir dir("prefetch-fail-other");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_page_read_barrier(); }
     } barrier{disk};
@@ -5245,8 +5327,10 @@ int test_abandoned_prefetch_failure_does_not_poison_other_restore(ninfer::Device
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("prefetch-fail-other did not persist two entries");
@@ -5289,7 +5373,7 @@ int test_abandoned_prefetch_failure_does_not_poison_other_restore(ninfer::Device
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -5321,12 +5405,12 @@ int test_abandoned_prefetch_failure_does_not_poison_other_restore(ninfer::Device
 int test_restore_ticket_survives_host_wait_until_stream_wait(ninfer::DeviceContext& ctx,
                                                              ninfer::PagedKVPool& pool) {
     TmpDir dir("ticket-stream");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {2, 3, 4, 5});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
@@ -5334,7 +5418,8 @@ int test_restore_ticket_survives_host_wait_until_stream_wait(ninfer::DeviceConte
         return fail("ticket-stream spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("ticket-stream match failed");
@@ -5345,7 +5430,7 @@ int test_restore_ticket_survives_host_wait_until_stream_wait(ninfer::DeviceConte
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text                = &dest;
     target.text_pool           = &pool;
     target.text_dst_pages      = 1;
@@ -5409,12 +5494,12 @@ int test_restore_ticket_survives_host_wait_until_stream_wait(ninfer::DeviceConte
 int test_restore_state_setup_failure_does_not_spin(ninfer::DeviceContext& ctx,
                                                    ninfer::PagedKVPool& pool) {
     TmpDir dir("state-setup-fail");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {2, 3, 4, 5});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
@@ -5422,7 +5507,8 @@ int test_restore_state_setup_failure_does_not_spin(ninfer::DeviceContext& ctx,
         return fail("state-setup-fail spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("state-setup-fail match failed");
@@ -5433,7 +5519,7 @@ int test_restore_state_setup_failure_does_not_spin(ninfer::DeviceContext& ctx,
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text             = &dest;
     target.text_pool        = &pool;
     target.text_dst_pages   = 1;
@@ -5518,15 +5604,15 @@ int test_restore_state_setup_failure_does_not_spin(ninfer::DeviceContext& ctx,
 int test_cancel_before_h2d_releases_ticket_event(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     TmpDir dir("cancel-no-h2d");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_restore_job_barrier(); }
     } barrier{disk};
@@ -5538,7 +5624,8 @@ int test_cancel_before_h2d_releases_ticket_event(ninfer::DeviceContext& ctx,
         return fail("cancel-no-h2d spill failed");
     }
     const auto prompt = text_prompt({2, 3, 4, 5});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("cancel-no-h2d match failed");
@@ -5549,7 +5636,7 @@ int test_cancel_before_h2d_releases_ticket_event(ninfer::DeviceContext& ctx,
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -5586,16 +5673,16 @@ int test_cancel_before_h2d_releases_ticket_event(ninfer::DeviceContext& ctx,
 int test_stale_state_io_aborts_between_objects(ninfer::DeviceContext& ctx,
                                                ninfer::PagedKVPool& pool) {
     TmpDir dir("stale-decode");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096);
     cfg.hidden_bytes = 64;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() {
             disk.test_set_state_decode_stall_ms(0);
@@ -5613,20 +5700,20 @@ int test_stale_state_io_aborts_between_objects(ninfer::DeviceContext& ctx,
     auto source_a        = make_source(retained_a, identity_a, alloc, pool, ctx.copy_stream, 8);
     source_a.tail_hidden = &hidden_a;
     std::vector<unsigned char> hid_host(64, 0x11);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier     = 3;
     rollback.hash         = q36::detail::prefix_hash_at(retained_a.token_ids, identity_a, 3);
-    rollback.kind         = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.hidden       = hid_host.data();
     rollback.hidden_bytes = 64;
-    q36::detail::RamLadderHead l1 = rollback;
-    l1.frontier                   = 6;
+    ninfer::runtime::kv_tiers::RamLadderHead l1 = rollback;
+    l1.frontier                                 = 6;
     l1.hash = q36::detail::prefix_hash_at(retained_a.token_ids, identity_a, 6);
-    l1.kind = q36::detail::ContextCheckpointKind::Ladder;
-    q36::detail::RamLadderHead l2 = rollback;
-    l2.frontier                   = 5;
+    l1.kind = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead l2 = rollback;
+    l2.frontier                                 = 5;
     l2.hash               = q36::detail::prefix_hash_at(retained_a.token_ids, identity_a, 5);
-    l2.kind               = q36::detail::ContextCheckpointKind::Ladder;
+    l2.kind               = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
     source_a.ladder_heads = {rollback, l1, l2};
     auto ram_a            = capture_or_evict(ram, source_a);
     if (!ram_a) {
@@ -5663,8 +5750,10 @@ int test_stale_state_io_aborts_between_objects(ninfer::DeviceContext& ctx,
         return fail("stale-decode spill B failed");
     }
 
-    const auto match_a = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("stale-decode did not persist two entries");
@@ -5677,7 +5766,7 @@ int test_stale_state_io_aborts_between_objects(ninfer::DeviceContext& ctx,
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {64});
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -5743,12 +5832,12 @@ int test_stale_state_io_aborts_between_objects(ninfer::DeviceContext& ctx,
 int test_page_read_throw_does_not_stick_inflight(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     TmpDir dir("page-throw");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, {2, 3, 4, 5});
     disk.note_ram_resident(ram_a, 0);
@@ -5764,8 +5853,10 @@ int test_page_read_throw_does_not_stick_inflight(ninfer::DeviceContext& ctx,
     }
     const auto prompt_a = text_prompt({2, 3, 4, 5});
     const auto prompt_b = text_prompt({6, 7, 8, 9});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("page-throw did not persist two entries");
@@ -5776,7 +5867,7 @@ int test_page_read_throw_does_not_stick_inflight(ninfer::DeviceContext& ctx,
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -5836,7 +5927,7 @@ int test_page_read_throw_does_not_stick_inflight(ninfer::DeviceContext& ctx,
 int test_capture_returns_id(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
-    q36::detail::KVRamCache ram(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(8ULL << 20);
     const auto first = capture_tokens(ram, pool, alloc, ctx, {1, 1, 1, 1});
     if (oldest_unpinned(ram) != std::optional<std::uint64_t>(first)) {
         alloc.release();
@@ -5848,10 +5939,10 @@ int test_capture_returns_id(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& poo
 
 int test_wait_copies_idle_does_not_hang(ninfer::PagedKVPool& pool) {
     TmpDir dir("idle-wait");
-    q36::detail::KVRamCache ram(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(8ULL << 20);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            16ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     if (!disk.copies_ready()) { return fail("idle disk copies_ready was false"); }
     std::atomic<bool> done{false};
     std::thread waiter([&] {
@@ -5872,13 +5963,13 @@ int test_wait_copies_idle_does_not_hang(ninfer::PagedKVPool& pool) {
 
 int test_restore_three_pages_and_prefetch(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("restore3");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(6);
     alloc.materialize_pages(3, ctx.stream);
     fill_logical_pages(pool, alloc, 21);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens(192, 13);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -5887,7 +5978,8 @@ int test_restore_three_pages_and_prefetch(ninfer::DeviceContext& ctx, ninfer::Pa
         return fail("three-page spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || disk.test_main_page_ids(match->entry_id).size() < 3) {
         alloc.release();
         return fail("three-page spill did not store three main pages");
@@ -5895,7 +5987,7 @@ int test_restore_three_pages_and_prefetch(ninfer::DeviceContext& ctx, ninfer::Pa
     disk.claim(match->entry_id);
     auto dest = pool.reserve(6);
     dest.materialize_pages(3, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 3;
@@ -5992,13 +6084,13 @@ int test_restore_three_pages_and_prefetch(ninfer::DeviceContext& ctx, ninfer::Pa
 int test_restore_completion_waits_for_final_scatter(ninfer::DeviceContext& ctx,
                                                     ninfer::PagedKVPool& pool) {
     TmpDir dir("scatter-join");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto source = pool.reserve(2);
     source.materialize_pages(1, ctx.stream);
     fill_logical_pages(pool, source, 73);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, source, ctx, {7, 3, 7, 3});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
@@ -6006,14 +6098,15 @@ int test_restore_completion_waits_for_final_scatter(ninfer::DeviceContext& ctx,
         return fail("scatter-join spill failed");
     }
     const auto prompt = text_prompt({7, 3, 7, 3});
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || !disk.claim(match->entry_id)) {
         source.release();
         return fail("scatter-join claim failed");
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -6096,12 +6189,12 @@ int test_restore_completion_waits_for_final_scatter(ninfer::DeviceContext& ctx,
 
 int test_extend_preserves_disk_claim(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("claim-extend");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> aligned(64, 4);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, aligned);
     disk.note_ram_resident(ram_a, 0);
@@ -6109,8 +6202,8 @@ int test_extend_preserves_disk_claim(ninfer::DeviceContext& ctx, ninfer::PagedKV
         alloc.release();
         return fail("claim-extend parent spill failed");
     }
-    const auto match_a =
-        disk.plan_match(text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto match_a = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!match_a) {
         alloc.release();
         return fail("claim-extend parent match failed");
@@ -6138,13 +6231,13 @@ int test_extend_preserves_disk_claim(ninfer::DeviceContext& ctx, ninfer::PagedKV
 
 int test_claimed_generation_not_extended(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("claim-gen");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     fill_logical_pages(pool, alloc, 11);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> aligned(64, 4);
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
     disk.note_ram_resident(ram_b, 0);
@@ -6152,8 +6245,8 @@ int test_claimed_generation_not_extended(ninfer::DeviceContext& ctx, ninfer::Pag
         alloc.release();
         return fail("claimed-gen spill of B failed");
     }
-    const auto match_b =
-        disk.plan_match(text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!match_b || match_b->reuse_base != 64) {
         alloc.release();
         return fail("claimed-gen did not match B");
@@ -6186,8 +6279,8 @@ int test_claimed_generation_not_extended(ninfer::DeviceContext& ctx, ninfer::Pag
         alloc.release();
         return fail("claimed disk page list changed under restore");
     }
-    const auto match_c = disk.plan_match(text_prompt(extended),
-                                         q36::detail::prefix_hash_chain(text_prompt(extended)));
+    const auto match_c = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
     if (!match_c || match_c->entry_id == match_b->entry_id) {
         disk.release(match_b->entry_id);
         alloc.release();
@@ -6195,7 +6288,7 @@ int test_claimed_generation_not_extended(ninfer::DeviceContext& ctx, ninfer::Pag
     }
     auto dest = pool.reserve(4);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -6230,13 +6323,13 @@ int test_claimed_generation_not_extended(ninfer::DeviceContext& ctx, ninfer::Pag
 int test_claimed_parent_branch_clones_partial_page(ninfer::DeviceContext& ctx,
                                                    ninfer::PagedKVPool& pool) {
     TmpDir dir("claim-e63");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 11);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> parent_tokens(63, 4);
     const auto ram_p = capture_tokens(ram, pool, alloc, ctx, parent_tokens);
     disk.note_ram_resident(ram_p, 0);
@@ -6244,8 +6337,8 @@ int test_claimed_parent_branch_clones_partial_page(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("claimed-E63 parent spill failed");
     }
-    const auto match_p = disk.plan_match(
-        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens)));
+    const auto match_p = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens))));
     if (!match_p || match_p->reuse_base != 63) {
         alloc.release();
         return fail("claimed-E63 parent did not match at frontier 63");
@@ -6275,8 +6368,8 @@ int test_claimed_parent_branch_clones_partial_page(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("claimed-E63 child spill failed");
     }
-    const auto match_c = disk.plan_match(text_prompt(child_tokens),
-                                         q36::detail::prefix_hash_chain(text_prompt(child_tokens)));
+    const auto match_c = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(child_tokens), q36::detail::prefix_hash_chain(text_prompt(child_tokens))));
     if (!match_c || match_c->entry_id == match_p->entry_id) {
         disk.release(match_p->entry_id);
         alloc.release();
@@ -6300,7 +6393,7 @@ int test_claimed_parent_branch_clones_partial_page(ninfer::DeviceContext& ctx,
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -6353,14 +6446,14 @@ int test_claimed_parent_branch_clones_partial_page(ninfer::DeviceContext& ctx,
 // (before the rename, or by rolling it back); the claimed generation stays in memory and on disk.
 int test_claim_returns_during_in_flight_idle_extend(ninfer::DeviceContext& ctx,
                                                     ninfer::PagedKVPool& pool) {
-    using Window = q36::detail::DiskUnlockedIo;
+    using Window = ninfer::runtime::kv_tiers::DiskUnlockedIo;
     for (const Window window :
          {Window::PayloadWrite, Window::CommitSync, Window::CommitMetaRenamed}) {
         const bool commit = window != Window::PayloadWrite;
         TmpDir dir(window == Window::PayloadWrite ? "claim-idle-write"
                    : window == Window::CommitSync ? "claim-idle-sync"
                                                   : "claim-idle-renamed");
-        q36::detail::KVRamCache ram(64ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
         auto alloc = pool.reserve(4);
         alloc.materialize_pages(3, ctx.stream);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -6369,15 +6462,15 @@ int test_claim_returns_during_in_flight_idle_extend(ninfer::DeviceContext& ctx,
         std::uint64_t entry_b    = 0;
         std::uint32_t frontier_b = 0;
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
             disk.note_ram_resident(ram_b, 0);
             if (!disk.emergency_spill_ram(ram_b)) {
                 alloc.release();
                 return fail("claim-idle spill of B failed");
             }
-            const auto match_b = disk.plan_match(
-                text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+            const auto match_b = disk.plan_match(q36::detail::prefix_query(
+                text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
             if (!match_b) {
                 alloc.release();
                 return fail("claim-idle match of B failed");
@@ -6429,9 +6522,9 @@ int test_claim_returns_during_in_flight_idle_extend(ninfer::DeviceContext& ctx,
             }
             disk.release(entry_b);
         }
-        q36::detail::KVDiskCache reopened(cfg);
-        const auto match = reopened.plan_match(
-            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        const auto match = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match || match->entry_id != entry_b || match->reuse_base != frontier_b) {
             alloc.release();
             return fail("reopen after a claim-abandoned extend lost the claimed generation");
@@ -6444,7 +6537,7 @@ int test_claim_returns_during_in_flight_idle_extend(ninfer::DeviceContext& ctx,
 int test_cancel_after_meta_rename_keeps_parent(ninfer::DeviceContext& ctx,
                                                ninfer::PagedKVPool& pool) {
     TmpDir dir("rename-cancel");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -6453,15 +6546,15 @@ int test_cancel_after_meta_rename_keeps_parent(ninfer::DeviceContext& ctx,
     const auto frontier_b = static_cast<std::uint32_t>(aligned.size());
     std::uint64_t entry_b = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
         disk.note_ram_resident(ram_b, 0);
         if (!disk.emergency_spill_ram(ram_b)) {
             alloc.release();
             return fail("rename-cancel spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("rename-cancel match of B failed");
@@ -6491,9 +6584,9 @@ int test_cancel_after_meta_rename_keeps_parent(ninfer::DeviceContext& ctx,
             return fail("cancel after meta rename dropped the parent generation");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto match = reopened.plan_match(text_prompt(aligned),
-                                           q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto match = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!match || match->entry_id != entry_b || match->reuse_base != frontier_b) {
         alloc.release();
         return fail("reopen after rename-cancel did not hit the original generation");
@@ -6504,12 +6597,12 @@ int test_cancel_after_meta_rename_keeps_parent(ninfer::DeviceContext& ctx,
 
 int test_claim_missing_after_fifo_evict(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("claim-miss");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            std::size_t{192} * 1024, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens_a(192, 1);
     std::vector<ninfer::TokenId> tokens_b(192, 2);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
@@ -6524,8 +6617,8 @@ int test_claim_missing_after_fifo_evict(ninfer::DeviceContext& ctx, ninfer::Page
         alloc.release();
         return fail("claim-miss spill B failed");
     }
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
     if (!match_b) {
         alloc.release();
         return fail("claim-miss match B failed");
@@ -6555,7 +6648,7 @@ int test_claim_missing_after_fifo_evict(ninfer::DeviceContext& ctx, ninfer::Page
 int test_stale_plan_claim_rejects_extended_generation(ninfer::DeviceContext& ctx,
                                                       ninfer::PagedKVPool& pool) {
     TmpDir dir("stale-plan");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     ninfer::DeviceBuffer hid_a(256);
@@ -6569,7 +6662,7 @@ int test_stale_plan_claim_rejects_extended_generation(ninfer::DeviceContext& ctx
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    64ULL << 20, 4096);
     cfg.hidden_bytes = 256;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> aligned(64, 4);
     auto prompt_a   = text_prompt(aligned);
     auto retained_a = prompt_a;
@@ -6589,7 +6682,8 @@ int test_stale_plan_claim_rejects_extended_generation(ninfer::DeviceContext& ctx
         alloc.release();
         return fail("stale-plan spill of F=64 failed");
     }
-    const auto planned = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
+    const auto planned = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
     if (!planned || planned->execution_frontier != 64) {
         alloc.release();
         return fail("stale-plan match of F=64 failed");
@@ -6654,7 +6748,7 @@ int test_stale_plan_claim_rejects_extended_generation(ninfer::DeviceContext& ctx
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {256});
     auto dest = pool.reserve(4);
     dest.materialize_pages(3, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -6691,7 +6785,7 @@ int test_stale_plan_claim_rejects_extended_generation(ninfer::DeviceContext& ctx
 int test_post_rename_failure_keeps_a_valid_generation(ninfer::DeviceContext& ctx,
                                                       ninfer::PagedKVPool& pool) {
     TmpDir dir("post-rename");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -6701,15 +6795,15 @@ int test_post_rename_failure_keeps_a_valid_generation(ninfer::DeviceContext& ctx
     extended.push_back(0);
     extended.resize(128, 5);
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
         disk.note_ram_resident(ram_b, 0);
         if (!disk.emergency_spill_ram(ram_b)) {
             alloc.release();
             return fail("post-rename spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("post-rename match of B failed");
@@ -6738,30 +6832,31 @@ int test_post_rename_failure_keeps_a_valid_generation(ninfer::DeviceContext& ctx
             alloc.release();
             return fail("post-rename fsync failure marked RAM durable");
         }
-        const auto live128 = disk.plan_match(text_prompt(extended),
-                                             q36::detail::prefix_hash_chain(text_prompt(extended)));
+        const auto live128 = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
         if (!live128 || live128->reuse_base != 128) {
             alloc.release();
             return fail("post-rename fsync failure did not publish the new generation");
         }
         for (std::uint64_t id : pages_b) {
-            if (id != 0 &&
-                !packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, id)) {
+            if (id != 0 && !packed_object_location(
+                               dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, id)) {
                 alloc.release();
                 return fail("post-rename failure deleted the previous generation's objects");
             }
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto hit128 = reopened.plan_match(text_prompt(extended),
-                                            q36::detail::prefix_hash_chain(text_prompt(extended)));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto hit128 = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
     if (!hit128 || hit128->reuse_base != 128) {
         alloc.release();
         return fail("post-rename failure did not keep the new generation hittable");
     }
     const auto meta = reopened.test_load_meta(hit128->entry_id);
     for (std::uint64_t id : meta.main_page_ids) {
-        if (id != 0 && !packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, id)) {
+        if (id != 0 && !packed_object_location(
+                           dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, id)) {
             alloc.release();
             return fail("post-rename new meta references a missing page object");
         }
@@ -6780,7 +6875,7 @@ int test_post_rename_failure_keeps_a_valid_generation(ninfer::DeviceContext& ctx
 int test_rollback_meta_failure_keeps_a_valid_generation(ninfer::DeviceContext& ctx,
                                                         ninfer::PagedKVPool& pool) {
     TmpDir dir("rollback-fail");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -6790,15 +6885,15 @@ int test_rollback_meta_failure_keeps_a_valid_generation(ninfer::DeviceContext& c
     extended.push_back(0);
     extended.resize(128, 5);
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
         disk.note_ram_resident(ram_b, 0);
         if (!disk.emergency_spill_ram(ram_b)) {
             alloc.release();
             return fail("rollback-fail spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("rollback-fail match of B failed");
@@ -6821,16 +6916,17 @@ int test_rollback_meta_failure_keeps_a_valid_generation(ninfer::DeviceContext& c
         disk.cancel_idle_spill();
         disk.wait_idle_and_fsync();
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto hit128 = reopened.plan_match(text_prompt(extended),
-                                            q36::detail::prefix_hash_chain(text_prompt(extended)));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto hit128 = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
     if (!hit128 || hit128->reuse_base != 128) {
         alloc.release();
         return fail("rollback meta failure did not keep a consistent generation hittable");
     }
     const auto meta = reopened.test_load_meta(hit128->entry_id);
     for (std::uint64_t id : meta.main_page_ids) {
-        if (id != 0 && !packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, id)) {
+        if (id != 0 && !packed_object_location(
+                           dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, id)) {
             alloc.release();
             return fail("rollback-fail new meta references a missing page object");
         }
@@ -6848,7 +6944,7 @@ int test_rollback_meta_failure_keeps_a_valid_generation(ninfer::DeviceContext& c
 
 int test_stale_manifest_discovers_branch(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("stale-man");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -6860,7 +6956,7 @@ int test_stale_manifest_discovers_branch(ninfer::DeviceContext& ctx, ninfer::Pag
     const auto man = dir.path / "MANIFEST";
     const auto bak = dir.path / "MANIFEST.bak";
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_a = capture_tokens(ram, pool, alloc, ctx, aligned);
         disk.note_ram_resident(ram_a, 0);
         if (!disk.emergency_spill_ram(ram_a)) {
@@ -6869,8 +6965,8 @@ int test_stale_manifest_discovers_branch(ninfer::DeviceContext& ctx, ninfer::Pag
         }
         disk.wait_idle_and_fsync();
         fs::copy_file(man, bak);
-        const auto match_a = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_a = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_a) {
             alloc.release();
             return fail("stale-manifest parent match failed");
@@ -6885,15 +6981,15 @@ int test_stale_manifest_discovers_branch(ninfer::DeviceContext& ctx, ninfer::Pag
         disk.wait_idle_and_fsync();
     }
     fs::copy_file(bak, man, fs::copy_options::overwrite_existing);
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto hit =
-        reopened.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto hit = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
     if (!hit || hit->reuse_base < 64) {
         alloc.release();
         return fail("stale MANIFEST hid the durable branch generation");
     }
-    const auto parent = reopened.plan_match(text_prompt(aligned),
-                                            q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto parent = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!parent) {
         alloc.release();
         return fail("stale MANIFEST hid the durable parent generation");
@@ -6911,7 +7007,7 @@ int test_stale_manifest_discovers_branch(ninfer::DeviceContext& ctx, ninfer::Pag
 
 int test_gc_skipped_shared_pages(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("skip-share");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -6922,15 +7018,15 @@ int test_gc_skipped_shared_pages(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     child.resize(70, 11);
     std::uint64_t shared_page = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_a = capture_tokens(ram, pool, alloc, ctx, aligned);
         disk.note_ram_resident(ram_a, 0);
         if (!disk.emergency_spill_ram(ram_a)) {
             alloc.release();
             return fail("skip-share parent spill failed");
         }
-        const auto match_a = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_a = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_a) {
             alloc.release();
             return fail("skip-share parent match failed");
@@ -6942,8 +7038,8 @@ int test_gc_skipped_shared_pages(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
             alloc.release();
             return fail("skip-share branch spill failed");
         }
-        const auto match_c =
-            disk.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+        const auto match_c = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
         if (!match_c) {
             alloc.release();
             return fail("skip-share branch match failed");
@@ -6958,7 +7054,7 @@ int test_gc_skipped_shared_pages(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     }
     cfg.max_context = 16;
     {
-        q36::detail::KVDiskCache skipped(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache skipped(cfg);
         if (skipped.test_skipped_count() < 2) {
             alloc.release();
             return fail("skip-share did not skip parent and branch");
@@ -6972,20 +7068,22 @@ int test_gc_skipped_shared_pages(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
             return fail("skip-share GC did not leave one skipped tree");
         }
         if (shared_page == 0 ||
-            !packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, shared_page)) {
+            !packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main,
+                                    shared_page)) {
             alloc.release();
             return fail("skip-share GC deleted a page still owned by the surviving tree");
         }
         skipped.wait_idle_and_fsync();
-        if (!packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, shared_page)) {
+        if (!packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main,
+                                    shared_page)) {
             alloc.release();
             return fail("retirement dropped a shared object retained only by a skipped tree");
         }
     }
     cfg.max_context = 4096;
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto hit =
-        reopened.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto hit = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
     if (!hit) {
         alloc.release();
         return fail("GC of one skipped tree corrupted the shared-page survivor");
@@ -7003,7 +7101,7 @@ int test_gc_skipped_shared_pages(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
 
 int test_truncated_page_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("trunc-page");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -7011,15 +7109,15 @@ int test_truncated_page_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
     std::vector<ninfer::TokenId> tokens{2, 3, 4, 5};
     std::uint64_t page_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("trunc-page spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("trunc-page match failed");
@@ -7031,15 +7129,16 @@ int test_truncated_page_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
         }
         page_id = pages.front();
     }
-    const auto page = packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, page_id);
+    const auto page =
+        packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page_id);
     if (!page) {
         alloc.release();
         return fail("trunc-page could not locate packed page");
     }
-    fs::resize_file(page->path, page->offset + q36::detail::kDiskPageHeaderBytes);
-    q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    fs::resize_file(page->path, page->offset + ninfer::runtime::kv_tiers::kDiskPageHeaderBytes);
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("header-only truncated page remained hittable");
     }
@@ -7053,7 +7152,7 @@ int test_truncated_page_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
 
 int test_truncated_state_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("trunc-state");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     ninfer::DeviceBuffer hid(4096);
@@ -7078,13 +7177,14 @@ int test_truncated_state_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::
     cfg.hidden_bytes = 4096;
     std::uint64_t hidden_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("trunc-state spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("trunc-state match failed");
@@ -7095,8 +7195,9 @@ int test_truncated_state_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::
             return fail("trunc-state stored no hidden object");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto match = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto match = reopened.plan_match(
+        q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || !reopened.claim(match->entry_id)) {
         alloc.release();
         return fail("direct-state truncation setup was not hittable");
@@ -7105,7 +7206,7 @@ int test_truncated_state_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::
     dest.materialize_pages(1, ctx.stream);
     ninfer::DeviceBuffer hid_out(4096);
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {4096});
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -7124,7 +7225,7 @@ int test_truncated_state_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::
     }
 
     struct DirectStateBarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
         bool active = true;
 
         ~DirectStateBarrierGuard() {
@@ -7132,8 +7233,8 @@ int test_truncated_state_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::
         }
     } barrier_guard{reopened};
 
-    const auto hidden_loc =
-        packed_object_location(dir.path, q36::detail::DiskObjectKind::State, hidden_id);
+    const auto hidden_loc = packed_object_location(
+        dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, hidden_id);
     if (!hidden_loc) {
         reopened.test_release_direct_state_read_barrier();
         reopened.cancel_restore();
@@ -7142,7 +7243,8 @@ int test_truncated_state_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::
         alloc.release();
         return fail("trunc-state could not locate packed state");
     }
-    fs::resize_file(hidden_loc->path, hidden_loc->offset + q36::detail::kDiskStatePayloadOffset);
+    fs::resize_file(hidden_loc->path,
+                    hidden_loc->offset + ninfer::runtime::kv_tiers::kDiskStatePayloadOffset);
     reopened.test_release_direct_state_read_barrier();
     barrier_guard.active = false;
     bool threw           = false;
@@ -7162,7 +7264,7 @@ int test_truncated_state_payload_is_skipped(ninfer::DeviceContext& ctx, ninfer::
 
 int test_live_state_gap_crc_is_checked(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("state-gap-crc");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     ninfer::DeviceBuffer hid(4096);
@@ -7185,27 +7287,28 @@ int test_live_state_gap_crc_is_checked(ninfer::DeviceContext& ctx, ninfer::Paged
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096);
     cfg.hidden_bytes = 4096;
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     disk.note_ram_resident(*ram_id, 0);
     if (!disk.emergency_spill_ram(*ram_id)) {
         alloc.release();
         return fail("state-gap-crc spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("state-gap-crc match failed");
     }
-    const auto hidden_id = disk.test_load_meta(match->entry_id).current_hidden_id;
-    const auto hidden_loc =
-        packed_object_location(dir.path, q36::detail::DiskObjectKind::State, hidden_id);
+    const auto hidden_id  = disk.test_load_meta(match->entry_id).current_hidden_id;
+    const auto hidden_loc = packed_object_location(
+        dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, hidden_id);
     if (!hidden_loc) {
         alloc.release();
         return fail("state-gap-crc could not locate hidden state");
     }
     const unsigned char corrupt = 0xa7;
-    if (!packed_write_at(dir.path, q36::detail::DiskObjectKind::State, hidden_id,
-                         q36::detail::kDiskCodecHeaderBytes, &corrupt, 1)) {
+    if (!packed_write_at(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, hidden_id,
+                         ninfer::runtime::kv_tiers::kDiskCodecHeaderBytes, &corrupt, 1)) {
         alloc.release();
         return fail("state-gap-crc could not corrupt reserved gap");
     }
@@ -7217,7 +7320,7 @@ int test_live_state_gap_crc_is_checked(ninfer::DeviceContext& ctx, ninfer::Paged
     dest.materialize_pages(1, ctx.stream);
     ninfer::DeviceBuffer hid_out(4096);
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {4096});
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -7240,7 +7343,7 @@ int test_live_state_gap_crc_is_checked(ninfer::DeviceContext& ctx, ninfer::Paged
 
 int test_empty_codec_state_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("empty-codec");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     ninfer::DeviceBuffer hid(256);
@@ -7264,13 +7367,14 @@ int test_empty_codec_state_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedK
                            32ULL << 20, 4096);
     std::uint64_t hidden_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("empty-codec spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("empty-codec match failed");
@@ -7281,21 +7385,22 @@ int test_empty_codec_state_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedK
             return fail("empty-codec stored no hidden object");
         }
     }
-    std::vector<std::uint8_t> hdr(q36::detail::kDiskCodecHeaderBytes, 0);
-    hdr[0]                  = 0;
-    hdr[1]                  = static_cast<std::uint8_t>(q36::detail::DiskStateKind::TailHidden);
+    std::vector<std::uint8_t> hdr(ninfer::runtime::kv_tiers::kDiskCodecHeaderBytes, 0);
+    hdr[0] = 0;
+    hdr[1] = static_cast<std::uint8_t>(ninfer::runtime::kv_tiers::DiskStateKind::TailHidden);
     const std::uint64_t unc = 256;
     const std::uint64_t cmp = 0;
     std::memcpy(hdr.data() + 4, &unc, 8);
     std::memcpy(hdr.data() + 12, &cmp, 8);
-    if (!packed_write_prefix(dir.path, q36::detail::DiskObjectKind::State, hidden_id, hdr.data(),
-                             hdr.size())) {
+    if (!packed_write_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, hidden_id,
+                             hdr.data(), hdr.size())) {
         alloc.release();
         return fail("empty-codec could not patch packed state");
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("empty-codec state remained hittable");
         }
@@ -7315,7 +7420,7 @@ int test_empty_codec_state_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedK
 int test_wrapped_compressed_bytes_is_skipped(ninfer::DeviceContext& ctx,
                                              ninfer::PagedKVPool& pool) {
     TmpDir dir("wrap-cmp");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     ninfer::DeviceBuffer hid(256);
@@ -7339,13 +7444,14 @@ int test_wrapped_compressed_bytes_is_skipped(ninfer::DeviceContext& ctx,
                            32ULL << 20, 4096);
     std::uint64_t hidden_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("wrap-cmp spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("wrap-cmp match failed");
@@ -7356,21 +7462,22 @@ int test_wrapped_compressed_bytes_is_skipped(ninfer::DeviceContext& ctx,
             return fail("wrap-cmp stored no hidden object");
         }
     }
-    std::vector<std::uint8_t> hdr(q36::detail::kDiskCodecHeaderBytes, 0);
-    hdr[0]                  = 1;
-    hdr[1]                  = static_cast<std::uint8_t>(q36::detail::DiskStateKind::TailHidden);
+    std::vector<std::uint8_t> hdr(ninfer::runtime::kv_tiers::kDiskCodecHeaderBytes, 0);
+    hdr[0] = 1;
+    hdr[1] = static_cast<std::uint8_t>(ninfer::runtime::kv_tiers::DiskStateKind::TailHidden);
     const std::uint64_t unc = 256;
     const std::uint64_t cmp = std::numeric_limits<std::uint64_t>::max();
     std::memcpy(hdr.data() + 4, &unc, 8);
     std::memcpy(hdr.data() + 12, &cmp, 8);
-    if (!packed_write_prefix(dir.path, q36::detail::DiskObjectKind::State, hidden_id, hdr.data(),
-                             hdr.size())) {
+    if (!packed_write_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, hidden_id,
+                             hdr.data(), hdr.size())) {
         alloc.release();
         return fail("wrap-cmp could not patch packed state");
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("wrapped compressed_bytes remained hittable");
         }
@@ -7389,7 +7496,7 @@ int test_wrapped_compressed_bytes_is_skipped(ninfer::DeviceContext& ctx,
 
 int test_short_page_id_vector_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("short-pages");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -7397,15 +7504,15 @@ int test_short_page_id_vector_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
     std::vector<ninfer::TokenId> tokens{2, 3, 4, 5};
     std::uint64_t entry_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("short-pages spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("short-pages match failed");
@@ -7435,9 +7542,9 @@ int test_short_page_id_vector_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
                   static_cast<std::streamsize>(bytes.size()));
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(text_prompt(tokens),
-                                q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("short page-id vector remained hittable");
         }
@@ -7457,7 +7564,7 @@ int test_short_page_id_vector_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
 int test_corrupt_unselected_checkpoint_is_omitted(ninfer::DeviceContext& ctx,
                                                   ninfer::PagedKVPool& pool) {
     TmpDir dir("omit-head");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -7471,21 +7578,21 @@ int test_corrupt_unselected_checkpoint_is_omitted(ninfer::DeviceContext& ctx,
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(64, 0x11);
-    q36::detail::RamLadderHead rollback;
-    rollback.frontier             = 3;
-    rollback.hash                 = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind                 = q36::detail::ContextCheckpointKind::TurnRollback;
-    rollback.hidden               = hidden_host.data();
-    rollback.hidden_bytes         = 64;
-    q36::detail::RamLadderHead l1 = rollback;
-    l1.frontier                   = 6;
-    l1.hash                       = q36::detail::prefix_hash_at(retained.token_ids, identity, 6);
-    l1.kind                       = q36::detail::ContextCheckpointKind::Ladder;
-    q36::detail::RamLadderHead l2 = l1;
-    l2.frontier                   = 5;
-    l2.hash                       = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
-    source.ladder_heads           = {rollback, l1, l2};
-    auto id                       = capture_or_evict(ram, source);
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
+    rollback.frontier     = 3;
+    rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
+    rollback.hidden       = hidden_host.data();
+    rollback.hidden_bytes = 64;
+    ninfer::runtime::kv_tiers::RamLadderHead l1 = rollback;
+    l1.frontier                                 = 6;
+    l1.hash = q36::detail::prefix_hash_at(retained.token_ids, identity, 6);
+    l1.kind = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead l2 = l1;
+    l2.frontier                                 = 5;
+    l2.hash             = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
+    source.ladder_heads = {rollback, l1, l2};
+    auto id             = capture_or_evict(ram, source);
     if (!id) {
         alloc.release();
         return fail("omit-head capture failed");
@@ -7494,13 +7601,14 @@ int test_corrupt_unselected_checkpoint_is_omitted(ninfer::DeviceContext& ctx,
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("omit-head spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("omit-head match failed");
@@ -7512,15 +7620,15 @@ int test_corrupt_unselected_checkpoint_is_omitted(ninfer::DeviceContext& ctx,
         return fail("omit-head stored no ladder hidden");
     }
     {
-        std::vector<std::uint8_t> hdr(q36::detail::kDiskCodecHeaderBytes, 0);
+        std::vector<std::uint8_t> hdr(ninfer::runtime::kv_tiers::kDiskCodecHeaderBytes, 0);
         hdr[0] = 0;
-        hdr[1] = static_cast<std::uint8_t>(q36::detail::DiskStateKind::LadderHidden);
+        hdr[1] = static_cast<std::uint8_t>(ninfer::runtime::kv_tiers::DiskStateKind::LadderHidden);
         const std::uint64_t unc = 64;
         const std::uint64_t cmp = 0;
         std::memcpy(hdr.data() + 4, &unc, 8);
         std::memcpy(hdr.data() + 12, &cmp, 8);
-        if (!packed_write_prefix(dir.path, q36::detail::DiskObjectKind::State, hidden_id,
-                                 hdr.data(), hdr.size())) {
+        if (!packed_write_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State,
+                                 hidden_id, hdr.data(), hdr.size())) {
             alloc.release();
             return fail("omit-head could not patch packed checkpoint state");
         }
@@ -7540,7 +7648,7 @@ int test_corrupt_unselected_checkpoint_is_omitted(ninfer::DeviceContext& ctx,
 
 int test_corrupt_checkpoint_fails_restore(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("ckpt-pread");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -7554,16 +7662,16 @@ int test_corrupt_checkpoint_fails_restore(ninfer::DeviceContext& ctx, ninfer::Pa
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(64, 0x11);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier     = 3;
     rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind         = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.hidden       = hidden_host.data();
     rollback.hidden_bytes = 64;
-    q36::detail::RamLadderHead ladder = rollback;
-    ladder.frontier                   = 5;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder = rollback;
+    ladder.frontier                                 = 5;
     ladder.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
-    ladder.kind         = q36::detail::ContextCheckpointKind::Ladder;
+    ladder.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
     source.ladder_heads = {rollback, ladder};
     auto id             = capture_or_evict(ram, source);
     if (!id) {
@@ -7575,13 +7683,14 @@ int test_corrupt_checkpoint_fails_restore(ninfer::DeviceContext& ctx, ninfer::Pa
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096);
     cfg.hidden_bytes = 64;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("ckpt-pread spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("ckpt-pread match failed");
@@ -7597,12 +7706,12 @@ int test_corrupt_checkpoint_fails_restore(ninfer::DeviceContext& ctx, ninfer::Pa
         alloc.release();
         return fail("ckpt-pread claim failed");
     }
-    disk.test_break_object(hidden_id, q36::detail::DiskObjectKind::State);
+    disk.test_break_object(hidden_id, ninfer::runtime::kv_tiers::DiskObjectKind::State);
     ninfer::DeviceBuffer hid_out(64);
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {64});
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -7620,8 +7729,8 @@ int test_corrupt_checkpoint_fails_restore(ninfer::DeviceContext& ctx, ninfer::Pa
     std::vector<ninfer::PinnedHostBuffer> head_hidden;
     head_hidden.reserve(host->ladders.size());
     for (const auto& saved : host->ladders) {
-        head_hidden.emplace_back(64, q36::detail::kDiskPageIoAlignment);
-        target.checkpoint_images.push_back(q36::detail::DiskCheckpointImageTarget{
+        head_hidden.emplace_back(64, ninfer::runtime::kv_tiers::kDiskPageIoAlignment);
+        target.checkpoint_images.push_back(ninfer::runtime::kv_tiers::DiskCheckpointImageTarget{
             .frontier     = saved.frontier,
             .hash         = saved.hash,
             .kind         = saved.kind,
@@ -7658,7 +7767,8 @@ int test_corrupt_checkpoint_fails_restore(ninfer::DeviceContext& ctx, ninfer::Pa
     }
     disk.cancel_restore();
     disk.release(match->entry_id);
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         dest.release();
         alloc.release();
         return fail("corrupt checkpoint restore consumed the inclusive entry");
@@ -7670,7 +7780,7 @@ int test_corrupt_checkpoint_fails_restore(ninfer::DeviceContext& ctx, ninfer::Pa
 
 int test_missing_ledger_skips_entry(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("miss-ledger");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -7678,15 +7788,15 @@ int test_missing_ledger_skips_entry(ninfer::DeviceContext& ctx, ninfer::PagedKVP
     std::vector<ninfer::TokenId> tokens{2, 3, 4, 5};
     std::uint64_t ledger_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("miss-ledger spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("miss-ledger match failed");
@@ -7697,17 +7807,17 @@ int test_missing_ledger_skips_entry(ninfer::DeviceContext& ctx, ninfer::PagedKVP
             return fail("miss-ledger stored no ledger object");
         }
     }
-    const auto ledger =
-        packed_object_location(dir.path, q36::detail::DiskObjectKind::Ledger, ledger_id);
+    const auto ledger = packed_object_location(
+        dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Ledger, ledger_id);
     if (!ledger) {
         alloc.release();
         return fail("miss-ledger could not locate packed ledger");
     }
     fs::resize_file(ledger->path, ledger->offset);
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(text_prompt(tokens),
-                                q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("missing ledger remained hittable");
         }
@@ -7726,7 +7836,7 @@ int test_missing_ledger_skips_entry(ninfer::DeviceContext& ctx, ninfer::PagedKVP
 
 int test_manifest_duplicate_ids_rebuild(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("dup-man");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -7734,15 +7844,15 @@ int test_manifest_duplicate_ids_rebuild(ninfer::DeviceContext& ctx, ninfer::Page
     std::vector<ninfer::TokenId> tokens{2, 3, 4, 5};
     std::uint64_t entry_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("dup-manifest spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("dup-manifest match failed");
@@ -7760,8 +7870,9 @@ int test_manifest_duplicate_ids_rebuild(ninfer::DeviceContext& ctx, ninfer::Page
         auto u64 = [&](std::uint64_t v) {
             for (int s = 0; s < 64; s += 8) { man.push_back(static_cast<std::uint8_t>(v >> s)); }
         };
-        man.insert(man.end(), q36::detail::kDiskManifestMagic, q36::detail::kDiskManifestMagic + 8);
-        u32(q36::detail::kDiskFormatVersion);
+        man.insert(man.end(), ninfer::runtime::kv_tiers::kDiskManifestMagic,
+                   ninfer::runtime::kv_tiers::kDiskManifestMagic + 8);
+        u32(ninfer::runtime::kv_tiers::kDiskFormatVersion);
         u32(2);
         u64(entry_id);
         u64(entry_id);
@@ -7770,9 +7881,9 @@ int test_manifest_duplicate_ids_rebuild(ninfer::DeviceContext& ctx, ninfer::Page
                   static_cast<std::streamsize>(man.size()));
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        const auto match = reopened.plan_match(text_prompt(tokens),
-                                               q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        const auto match = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match || match->entry_id != entry_id) {
             alloc.release();
             return fail("duplicate MANIFEST hid the durable generation");
@@ -7792,7 +7903,7 @@ int test_manifest_duplicate_ids_rebuild(ninfer::DeviceContext& ctx, ninfer::Page
 
 int test_meta_entry_id_mismatch_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("id-mismatch");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -7800,15 +7911,15 @@ int test_meta_entry_id_mismatch_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
     std::vector<ninfer::TokenId> tokens{2, 3, 4, 5};
     std::uint64_t entry_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("id-mismatch spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("id-mismatch match failed");
@@ -7819,9 +7930,9 @@ int test_meta_entry_id_mismatch_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
     const auto dst = dir.path / "entries" / std::to_string(entry_id + 1000);
     fs::copy(src, dst, fs::copy_options::recursive);
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        const auto match = reopened.plan_match(text_prompt(tokens),
-                                               q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        const auto match = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match || match->entry_id != entry_id) {
             alloc.release();
             return fail("directory/meta id mismatch hid the matching generation");
@@ -7845,7 +7956,7 @@ int test_meta_entry_id_mismatch_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
 
 int test_refresh_clears_absent_rollback(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("refresh-rb");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -7859,10 +7970,10 @@ int test_refresh_clears_absent_rollback(ninfer::DeviceContext& ctx, ninfer::Page
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(64, 0x11);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier     = 3;
     rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind         = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.hidden       = hidden_host.data();
     rollback.hidden_bytes = 64;
     source.ladder_heads   = {rollback};
@@ -7875,13 +7986,14 @@ int test_refresh_clears_absent_rollback(ninfer::DeviceContext& ctx, ninfer::Page
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("refresh-rollback first spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || disk.test_load_meta(match->entry_id).rollback.frontier != 3) {
         alloc.release();
         return fail("refresh-rollback did not persist the rollback slot");
@@ -7913,16 +8025,16 @@ int test_refresh_clears_absent_rollback(ninfer::DeviceContext& ctx, ninfer::Page
 int test_plan_match_does_not_wait_on_payload_io(ninfer::DeviceContext& ctx,
                                                 ninfer::PagedKVPool& pool) {
     TmpDir dir("plan-ssd");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens(64, 6);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
-    UnlockedIoHold write(disk, q36::detail::DiskUnlockedIo::PayloadWrite);
+    UnlockedIoHold write(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadWrite);
     std::atomic<bool> spilled{false};
     std::thread spiller([&] { spilled.store(disk.emergency_spill_ram(ram_id)); });
     if (!write.entered()) {
@@ -7933,7 +8045,8 @@ int test_plan_match_does_not_wait_on_payload_io(ninfer::DeviceContext& ctx,
     }
     write.arm();
     const auto unrelated = text_prompt({1, 2, 3, 4});
-    (void)disk.plan_match(unrelated, q36::detail::prefix_hash_chain(unrelated));
+    (void)disk.plan_match(
+        q36::detail::prefix_query(unrelated, q36::detail::prefix_hash_chain(unrelated)));
     const bool prompt = write.disarm();
     write.release();
     spiller.join();
@@ -7952,7 +8065,7 @@ int test_plan_match_does_not_wait_on_payload_io(ninfer::DeviceContext& ctx,
 int test_populate_does_not_hold_mutex_across_pread(ninfer::DeviceContext& ctx,
                                                    ninfer::PagedKVPool& pool) {
     TmpDir dir("pop-ssd");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -7966,10 +8079,10 @@ int test_populate_does_not_hold_mutex_across_pread(ninfer::DeviceContext& ctx,
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {4096});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(4096, 0x22);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier     = 3;
     rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind         = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.hidden       = hidden_host.data();
     rollback.hidden_bytes = 64;
     source.ladder_heads   = {rollback};
@@ -7983,13 +8096,14 @@ int test_populate_does_not_hold_mutex_across_pread(ninfer::DeviceContext& ctx,
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096);
     cfg.hidden_bytes = 4096;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("populate-mutex spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("populate-mutex match failed");
@@ -7999,7 +8113,7 @@ int test_populate_does_not_hold_mutex_across_pread(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("populate-mutex load_host missed the live entry");
     }
-    UnlockedIoHold read(disk, q36::detail::DiskUnlockedIo::PayloadRead);
+    UnlockedIoHold read(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadRead);
     std::thread populator([&] { (void)decode_checkpoint_images(disk, *host, {.hidden = 4096}); });
     if (!read.entered()) {
         read.release();
@@ -8009,7 +8123,8 @@ int test_populate_does_not_hold_mutex_across_pread(ninfer::DeviceContext& ctx,
     }
     read.arm();
     const auto unrelated = text_prompt({9, 9, 9, 9});
-    (void)disk.plan_match(unrelated, q36::detail::prefix_hash_chain(unrelated));
+    (void)disk.plan_match(
+        q36::detail::prefix_query(unrelated, q36::detail::prefix_hash_chain(unrelated)));
     const bool returned = read.disarm();
     read.release();
     populator.join();
@@ -8024,12 +8139,12 @@ int test_populate_does_not_hold_mutex_across_pread(ninfer::DeviceContext& ctx,
 // Releases a held spill encode on scope exit, and from a watchdog if a call under test
 // blocks on the held spill instead of returning, so a regression fails instead of hanging.
 struct EncodeHold {
-    q36::detail::KVDiskCache& disk;
+    ninfer::runtime::kv_tiers::KVDiskCache& disk;
     std::atomic<bool> done{false};
     std::atomic<bool> fired{false};
     std::jthread watchdog;
 
-    explicit EncodeHold(q36::detail::KVDiskCache& cache) : disk(cache) {
+    explicit EncodeHold(ninfer::runtime::kv_tiers::KVDiskCache& cache) : disk(cache) {
         disk.test_hold_spill_encode(true);
     }
 
@@ -8062,12 +8177,12 @@ struct EncodeHold {
 int test_ram_restore_does_not_wait_for_spill(ninfer::DeviceContext& ctx,
                                              ninfer::PagedKVPool& pool) {
     TmpDir dir("restore-during-spill");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096, ninfer::KvDiskCompress::Zstd);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const std::vector<ninfer::TokenId> tokens(64, 57);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -8100,7 +8215,9 @@ int test_ram_restore_does_not_wait_for_spill(ninfer::DeviceContext& ctx,
     if (!wait_pred(
             [&] {
                 return ram.snapshot().used_bytes == 0 &&
-                       disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)).has_value();
+                       disk.plan_match(q36::detail::prefix_query(
+                                           prompt, q36::detail::prefix_hash_chain(prompt)))
+                           .has_value();
             },
             std::chrono::seconds(10))) {
         failures += fail("spill of the consumed entry did not commit and free its block");
@@ -8116,12 +8233,12 @@ int test_ram_restore_does_not_wait_for_spill(ninfer::DeviceContext& ctx,
 int test_abandoned_capture_cancels_spill_without_waiting(ninfer::DeviceContext& ctx,
                                                          ninfer::PagedKVPool& pool) {
     TmpDir dir("abandon-spill");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096, ninfer::KvDiskCompress::Zstd);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const std::vector<ninfer::TokenId> tokens(64, 61);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -8148,7 +8265,8 @@ int test_abandoned_capture_cancels_spill_without_waiting(ninfer::DeviceContext& 
     }
     disk.wait_idle_and_fsync();
     const auto prompt = text_prompt(tokens);
-    if (disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         failures += fail("abandoned capture was committed to disk");
     }
     alloc.release();
@@ -8161,18 +8279,19 @@ int test_abandoned_capture_cancels_spill_without_waiting(ninfer::DeviceContext& 
 int test_claim_during_encode_aborts_idle_extend(ninfer::DeviceContext& ctx,
                                                 ninfer::PagedKVPool& pool) {
     TmpDir dir("claim-encode");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096, ninfer::KvDiskCompress::Zstd);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> aligned(64, 4);
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt_b = text_prompt(aligned);
     const auto match_b  = disk.emergency_spill_ram(ram_b)
-                              ? disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b))
+                              ? disk.plan_match(q36::detail::prefix_query(
+                                    prompt_b, q36::detail::prefix_hash_chain(prompt_b)))
                               : std::nullopt;
     if (!match_b) {
         alloc.release();
@@ -8222,11 +8341,12 @@ int test_claim_during_encode_aborts_idle_extend(ninfer::DeviceContext& ctx,
 }
 
 // One scheduler admission round against a committed disk entry: plan, claim and release.
-bool disk_admission_round(q36::detail::KVDiskCache& disk,
+bool disk_admission_round(ninfer::runtime::kv_tiers::KVDiskCache& disk,
                           const std::vector<ninfer::TokenId>& tokens,
                           std::uint64_t expected_entry) {
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || match->entry_id != expected_entry || !disk.claim(match->entry_id)) {
         return false;
     }
@@ -8234,10 +8354,11 @@ bool disk_admission_round(q36::detail::KVDiskCache& disk,
     return true;
 }
 
-std::uint64_t planned_entry(q36::detail::KVDiskCache& disk,
+std::uint64_t planned_entry(ninfer::runtime::kv_tiers::KVDiskCache& disk,
                             const std::vector<ninfer::TokenId>& tokens) {
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     return match ? match->entry_id : 0;
 }
 
@@ -8246,12 +8367,12 @@ std::uint64_t planned_entry(q36::detail::KVDiskCache& disk,
 // round completes while either window is held, and the held spill still commits.
 int test_spill_crc_runs_without_index_mutex(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("spill-crc-unlocked");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const std::vector<ninfer::TokenId> resident(64, 81);
     const auto resident_ram = capture_tokens(ram, pool, alloc, ctx, resident);
     disk.note_ram_resident(resident_ram, 0);
@@ -8273,7 +8394,7 @@ int test_spill_crc_runs_without_index_mutex(ninfer::DeviceContext& ctx, ninfer::
             return fail("spill-crc-unlocked raw spill never reached its encode");
         }
         hold.arm();
-        std::optional<q36::detail::KvDiskSnapshot> preparing;
+        std::optional<ninfer::runtime::kv_tiers::KvDiskSnapshot> preparing;
         const bool sampled = wait_pred(
             [&] {
                 if (!preparing) { preparing = disk.try_snapshot(); }
@@ -8297,14 +8418,14 @@ int test_spill_crc_runs_without_index_mutex(ninfer::DeviceContext& ctx, ninfer::
         const std::vector<ninfer::TokenId> tokens(64, 83);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
-        UnlockedIoHold hold(disk, q36::detail::DiskUnlockedIo::PageBatchCrc);
+        UnlockedIoHold hold(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PageBatchCrc);
         disk.request_idle_spill();
         if (!hold.entered()) {
             alloc.release();
             return fail("spill-crc-unlocked spill never reached its page-batch CRC build");
         }
         hold.arm();
-        std::optional<q36::detail::KvDiskSnapshot> active;
+        std::optional<ninfer::runtime::kv_tiers::KvDiskSnapshot> active;
         const bool sampled = wait_pred(
             [&] {
                 if (!active) { active = disk.try_snapshot(); }
@@ -8342,7 +8463,7 @@ int test_spill_crc_runs_without_index_mutex(ninfer::DeviceContext& ctx, ninfer::
 int test_capacity_eviction_tombstone_runs_without_index_mutex(ninfer::DeviceContext& ctx,
                                                               ninfer::PagedKVPool& pool) {
     TmpDir dir("evict-tombstone-unlocked");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -8352,7 +8473,7 @@ int test_capacity_eviction_tombstone_runs_without_index_mutex(ninfer::DeviceCont
     const std::vector<ninfer::TokenId> incoming(64, 93);
     std::size_t used = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         for (const auto* tokens : {&victim, &survivor}) {
             const auto ram_id = capture_tokens(ram, pool, alloc, ctx, *tokens);
             disk.note_ram_resident(ram_id, 0);
@@ -8368,13 +8489,14 @@ int test_capacity_eviction_tombstone_runs_without_index_mutex(ninfer::DeviceCont
     int failures               = 0;
     std::uint64_t victim_entry = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         victim_entry                       = planned_entry(disk, victim);
         const std::uint64_t survivor_entry = planned_entry(disk, survivor);
         const auto ram_id                  = capture_tokens(ram, pool, alloc, ctx, incoming);
         disk.note_ram_resident(ram_id, 0);
         {
-            UnlockedIoHold hold(disk, q36::detail::DiskUnlockedIo::EvictionTombstones);
+            UnlockedIoHold hold(disk,
+                                ninfer::runtime::kv_tiers::DiskUnlockedIo::EvictionTombstones);
             disk.request_idle_spill();
             if (!hold.entered()) {
                 alloc.release();
@@ -8404,7 +8526,7 @@ int test_capacity_eviction_tombstone_runs_without_index_mutex(ninfer::DeviceCont
             failures += fail("tombstoned eviction victim stayed indexed");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
     if (planned_entry(reopened, victim) != 0 || planned_entry(reopened, survivor) == 0 ||
         planned_entry(reopened, incoming) == 0) {
         failures += fail("unlocked capacity eviction exposed the wrong restart generation");
@@ -8420,7 +8542,7 @@ int test_capacity_eviction_tombstone_runs_without_index_mutex(ninfer::DeviceCont
 int test_capacity_eviction_tombstone_failure(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool,
                                              bool quarantine) {
     TmpDir dir(quarantine ? "evict-fail-quarantine" : "evict-fail-partial");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -8432,7 +8554,7 @@ int test_capacity_eviction_tombstone_failure(ninfer::DeviceContext& ctx, ninfer:
     const std::vector<ninfer::TokenId> incoming(128, 114);
     std::size_t used = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         for (const auto* tokens : {&failing, &evicted, &fallback}) {
             const auto ram_id = capture_tokens(ram, pool, alloc, ctx, *tokens);
             disk.note_ram_resident(ram_id, 0);
@@ -8448,13 +8570,14 @@ int test_capacity_eviction_tombstone_failure(ninfer::DeviceContext& ctx, ninfer:
     int failures                = 0;
     std::uint64_t failing_entry = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         failing_entry     = planned_entry(disk, failing);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, incoming);
         disk.note_ram_resident(ram_id, 0);
         disk.test_arm_fail_tombstone();
         {
-            UnlockedIoHold hold(disk, q36::detail::DiskUnlockedIo::EvictionTombstones);
+            UnlockedIoHold hold(disk,
+                                ninfer::runtime::kv_tiers::DiskUnlockedIo::EvictionTombstones);
             disk.request_idle_spill();
             if (!hold.entered()) {
                 alloc.release();
@@ -8479,7 +8602,7 @@ int test_capacity_eviction_tombstone_failure(ninfer::DeviceContext& ctx, ninfer:
             failures += fail("capacity eviction did not move past the failed victim");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
     if ((planned_entry(reopened, failing) != 0) != !quarantine ||
         planned_entry(reopened, evicted) != 0 || planned_entry(reopened, fallback) != 0 ||
         planned_entry(reopened, incoming) == 0) {
@@ -8495,7 +8618,7 @@ int test_capacity_eviction_tombstone_failure(ninfer::DeviceContext& ctx, ninfer:
 int test_invalidate_during_spill_defers_eviction(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     TmpDir dir("invalidate-spill");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -8509,13 +8632,13 @@ int test_invalidate_during_spill_defers_eviction(ninfer::DeviceContext& ctx,
     std::uint64_t entry_b = 0;
     int failures          = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
         disk.note_ram_resident(ram_b, 0);
-        const auto match_b =
-            disk.emergency_spill_ram(ram_b)
-                ? disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b))
-                : std::nullopt;
+        const auto match_b = disk.emergency_spill_ram(ram_b)
+                                 ? disk.plan_match(q36::detail::prefix_query(
+                                       prompt_b, q36::detail::prefix_hash_chain(prompt_b)))
+                                 : std::nullopt;
         if (!match_b) {
             alloc.release();
             return fail("invalidate-spill fixture spill of B failed");
@@ -8541,8 +8664,8 @@ int test_invalidate_during_spill_defers_eviction(ninfer::DeviceContext& ctx,
             if (!hold.disarm() || threw) {
                 failures += fail("invalidation of a spill-pinned entry threw or waited");
             }
-            const auto replanned =
-                disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+            const auto replanned = disk.plan_match(
+                q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
             if (disk.claim(entry_b) || (replanned && replanned->entry_id == entry_b) ||
                 !disk.test_entry_in_index(entry_b)) {
                 failures +=
@@ -8560,14 +8683,15 @@ int test_invalidate_during_spill_defers_eviction(ninfer::DeviceContext& ctx,
         if (!wait_pred([&] { return disk.ram_is_durable(ram_d); }, std::chrono::seconds(10))) {
             failures += fail("spill of the extension was not retried without its invalid parent");
         }
-        const auto match_d = disk.plan_match(prompt_d, q36::detail::prefix_hash_chain(prompt_d));
+        const auto match_d = disk.plan_match(
+            q36::detail::prefix_query(prompt_d, q36::detail::prefix_hash_chain(prompt_d)));
         if (!match_d || match_d->entry_id == entry_b) {
             failures += fail("abandoned Extend republished the invalid entry");
         }
         disk.wait_idle_and_fsync();
     }
     {
-        q36::detail::KVDiskCache reopened(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
         if (reopened.test_entry_in_index(entry_b) || reopened.claim(entry_b)) {
             failures += fail("invalidated entry resurrected on reopen");
         }
@@ -8581,12 +8705,12 @@ int test_invalidate_during_spill_defers_eviction(ninfer::DeviceContext& ctx,
 int test_discard_while_spill_pinned_defers_free(ninfer::DeviceContext& ctx,
                                                 ninfer::PagedKVPool& pool) {
     TmpDir dir("discard-note");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {4, 4, 4, 4});
     disk.note_ram_resident(ram_id, 0);
     const auto entry_bytes = ram.snapshot().used_bytes;
@@ -8614,7 +8738,7 @@ int test_discard_while_spill_pinned_defers_free(ninfer::DeviceContext& ctx,
 int test_checkpoint_images_survive_host_load(ninfer::DeviceContext& ctx,
                                              ninfer::PagedKVPool& pool) {
     TmpDir dir("images");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -8628,16 +8752,16 @@ int test_checkpoint_images_survive_host_load(ninfer::DeviceContext& ctx,
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {4096});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(4096, 0x22);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier     = 3;
     rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind         = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.hidden       = hidden_host.data();
     rollback.hidden_bytes = 4096;
-    q36::detail::RamLadderHead ladder = rollback;
-    ladder.frontier                   = 6;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder = rollback;
+    ladder.frontier                                 = 6;
     ladder.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 6);
-    ladder.kind         = q36::detail::ContextCheckpointKind::Ladder;
+    ladder.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
     source.ladder_heads = {rollback, ladder};
     auto id             = capture_or_evict(ram, source);
     if (!id) {
@@ -8648,13 +8772,14 @@ int test_checkpoint_images_survive_host_load(ninfer::DeviceContext& ctx,
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("checkpoint-image spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("checkpoint-image match failed");
@@ -8693,7 +8818,7 @@ int test_checkpoint_images_survive_host_load(ninfer::DeviceContext& ctx,
 int test_ram_header_ticket_roundtrip(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
-    q36::detail::KVRamCache ram(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(8ULL << 20);
     auto prompt   = text_prompt({3, 3, 3, 3});
     auto retained = prompt;
     retained.token_ids.push_back(0);
@@ -8731,12 +8856,12 @@ int test_ram_header_ticket_roundtrip(ninfer::DeviceContext& ctx, ninfer::PagedKV
 
 int test_inclusive_disk_after_ram_consume(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("inclusive");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {9, 9, 9, 9});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
@@ -8746,7 +8871,8 @@ int test_inclusive_disk_after_ram_consume(ninfer::DeviceContext& ctx, ninfer::Pa
     const auto prompt = text_prompt({9, 9, 9, 9});
     ram.claim(ram_id);
     ram.consume(ram_id);
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("disk hit disappeared after RAM consume");
@@ -8758,12 +8884,12 @@ int test_inclusive_disk_after_ram_consume(ninfer::DeviceContext& ctx, ninfer::Pa
 int test_wait_idle_after_prefetch_and_claimed_evict(ninfer::DeviceContext& ctx,
                                                     ninfer::PagedKVPool& pool) {
     TmpDir dir("idle-fsync");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            4ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, {1, 2, 3, 4});
     disk.note_ram_resident(ram_a, 0);
     if (!disk.emergency_spill_ram(ram_a)) {
@@ -8771,7 +8897,8 @@ int test_wait_idle_after_prefetch_and_claimed_evict(ninfer::DeviceContext& ctx,
         return fail("idle-fsync first spill failed");
     }
     const auto prompt_a = text_prompt({1, 2, 3, 4});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
     if (!match_a) {
         alloc.release();
         return fail("idle-fsync match failed");
@@ -8810,20 +8937,20 @@ int test_wait_idle_after_prefetch_and_claimed_evict(ninfer::DeviceContext& ctx,
 
 int test_wait_idle_with_live_prefetch(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("prefetch-idle");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {2, 2, 2, 2});
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
         alloc.release();
         return fail("prefetch-idle spill failed");
     }
-    const auto match = disk.plan_match(text_prompt({2, 2, 2, 2}),
-                                       q36::detail::prefix_hash_chain(text_prompt({2, 2, 2, 2})));
+    const auto match = disk.plan_match(q36::detail::prefix_query(
+        text_prompt({2, 2, 2, 2}), q36::detail::prefix_hash_chain(text_prompt({2, 2, 2, 2}))));
     if (!match) {
         alloc.release();
         return fail("prefetch-idle match failed");
@@ -8855,12 +8982,12 @@ int test_wait_idle_with_live_prefetch(ninfer::DeviceContext& ctx, ninfer::PagedK
 int test_cancel_idle_spill_unpins_peek_victim(ninfer::DeviceContext& ctx,
                                               ninfer::PagedKVPool& pool) {
     TmpDir dir("idle-d");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto d_id = capture_tokens(ram, pool, alloc, ctx, {3, 3, 3, 3});
     disk.note_ram_resident(d_id, 0);
     disk.request_idle_spill();
@@ -8889,12 +9016,12 @@ int test_cancel_idle_spill_unpins_peek_victim(ninfer::DeviceContext& ctx,
 
 int test_ticket_write_fail_unpins(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("ticket-fail");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens{4, 4, 4, 4};
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -8908,8 +9035,8 @@ int test_ticket_write_fail_unpins(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
         alloc.release();
         return fail("ticket-write failure left a leftover I/O pin");
     }
-    const auto match =
-        disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+    const auto match = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
     if (!match) {
         alloc.release();
         return fail("published SSD generation was not hittable after ticket-write failure");
@@ -8938,15 +9065,15 @@ int test_zero_kv_gdn_restore_and_cancel(ninfer::DeviceContext& ctx, ninfer::Page
     ninfer::LinearAttentionStatePool gdn({gdn_arena.base(), gdn_arena.capacity()}, gdn_layout);
     std::vector<unsigned char> conv(gdn.conv_host_image_bytes(), 0x5a);
     std::vector<unsigned char> rec(gdn.recurrent_host_image_bytes(), 0x5b);
-    if (conv.size() % q36::detail::kDiskPageIoAlignment != 0 ||
-        rec.size() % q36::detail::kDiskPageIoAlignment != 0) {
+    if (conv.size() % ninfer::runtime::kv_tiers::kDiskPageIoAlignment != 0 ||
+        rec.size() % ninfer::runtime::kv_tiers::kDiskPageIoAlignment != 0) {
         return fail("direct-state GDN test geometry is not aligned");
     }
     gdn.unpack_slot_from_host(0, conv.data(), rec.data(), ctx.stream);
     ninfer::DeviceBuffer hid(64);
     hid.fill(0x5c);
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     fill_logical_pages(pool, alloc, 0xaa);
@@ -8968,13 +9095,14 @@ int test_zero_kv_gdn_restore_and_cancel(ninfer::DeviceContext& ctx, ninfer::Page
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096, ninfer::KvDiskCompress::Off, &gdn, nullptr);
     cfg.hidden_bytes = 64;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("gdn spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("gdn match failed");
@@ -8989,7 +9117,7 @@ int test_zero_kv_gdn_restore_and_cancel(ninfer::DeviceContext& ctx, ninfer::Page
     std::vector<unsigned char> poison(ninfer::paged_kv_logical_page_bytes(pool), 0xff);
     ninfer::unpack_paged_kv_logical_page_from_host(dest, pool, poison.data(), 0, ctx.stream);
     ctx.synchronize_all();
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text             = &dest;
     target.text_pool        = &pool;
     target.text_dst_pages   = 0;
@@ -9116,7 +9244,7 @@ int test_rewrite_restore_skips_frontier_gdn(ninfer::DeviceContext& ctx, ninfer::
     std::vector<unsigned char> rewrite_rec(gdn.recurrent_host_image_bytes(), 0xb2);
     gdn.unpack_slot_from_host(0, frontier_conv.data(), frontier_rec.data(), ctx.stream);
     gdn.unpack_slot_from_host(1, rewrite_conv.data(), rewrite_rec.data(), ctx.stream);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto prompt   = text_prompt({5, 5, 5, 5});
@@ -9143,18 +9271,19 @@ int test_rewrite_restore_skips_frontier_gdn(ninfer::DeviceContext& ctx, ninfer::
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096, ninfer::KvDiskCompress::Off, &gdn);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("skip-current spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("skip-current match failed");
     }
-    auto restore_one = [&](const q36::detail::DiskMatch& restore_match,
+    auto restore_one = [&](const ninfer::runtime::kv_tiers::DiskMatch& restore_match,
                            ninfer::PrefixReusePath reuse, std::uint32_t reuse_base,
                            std::int32_t current_slot, std::int32_t checkpoint_slot,
                            const char* hung, bool keep_rewrite = true) -> int {
@@ -9164,7 +9293,7 @@ int test_rewrite_restore_skips_frontier_gdn(ninfer::DeviceContext& ctx, ninfer::
         }
         auto dest = pool.reserve(2);
         dest.materialize_pages(1, ctx.stream);
-        q36::detail::DiskRestoreTarget target;
+        ninfer::runtime::kv_tiers::DiskRestoreTarget target;
         target.text             = &dest;
         target.text_pool        = &pool;
         target.text_dst_pages   = 1;
@@ -9290,11 +9419,11 @@ int test_rewrite_restore_skips_frontier_gdn(ninfer::DeviceContext& ctx, ninfer::
     response_source.hash_c_valid     = true;
     response_source.hash_c =
         q36::detail::prefix_hash_at(response_retained.token_ids, response_identity, 2);
-    q36::detail::RamLadderHead response_ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead response_ladder;
     response_ladder.frontier = 1;
     response_ladder.hash =
         q36::detail::prefix_hash_at(response_retained.token_ids, response_identity, 1);
-    response_ladder.kind            = q36::detail::ContextCheckpointKind::Ladder;
+    response_ladder.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
     response_ladder.conv            = frontier_conv.data();
     response_ladder.conv_bytes      = frontier_conv.size();
     response_ladder.recurrent       = frontier_rec.data();
@@ -9313,8 +9442,8 @@ int test_rewrite_restore_skips_frontier_gdn(ninfer::DeviceContext& ctx, ninfer::
         return fail("response-checkpoint spill failed");
     }
     const auto response_prompt = text_prompt({6, 6, 7, 7});
-    const auto response_match =
-        disk.plan_match(response_prompt, q36::detail::prefix_hash_chain(response_prompt));
+    const auto response_match  = disk.plan_match(q36::detail::prefix_query(
+        response_prompt, q36::detail::prefix_hash_chain(response_prompt)));
     if (!response_match ||
         response_match->reuse != ninfer::PrefixReusePath::RestoreResponseCheckpoint) {
         alloc.release();
@@ -9387,7 +9516,7 @@ int test_pinned_state_h2d_matches_heap(ninfer::DeviceContext& ctx, ninfer::Paged
     ninfer::DeviceBuffer hid_rw(4096);
     hid_rw.fill(0xb3);
     ninfer::Tensor hidden_rw(hid_rw.p, ninfer::DType::U8, {4096});
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto prompt   = text_prompt({5, 5, 5, 5});
@@ -9420,13 +9549,14 @@ int test_pinned_state_h2d_matches_heap(ninfer::DeviceContext& ctx, ninfer::Paged
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::DFlash,
                                    32ULL << 20, 4096, ninfer::KvDiskCompress::Off, &gdn, &cyclic);
     cfg.hidden_bytes = 4096;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("pin-state spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("pin-state match failed");
@@ -9450,7 +9580,7 @@ int test_pinned_state_h2d_matches_heap(ninfer::DeviceContext& ctx, ninfer::Paged
     cyclic.copy_lane_from_host(cyclic_zero.data(), 0, ctx.stream);
     rewrite_cyclic.copy_lane_from_host(cyclic_zero.data(), 0, ctx.stream);
     ctx.synchronize_all();
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text             = &dest;
     target.text_pool        = &pool;
     target.text_dst_pages   = 1;
@@ -9547,21 +9677,21 @@ int test_pinned_state_h2d_matches_heap(ninfer::DeviceContext& ctx, ninfer::Paged
 
 int test_c1_order_disk_b_ram_c(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("c1-api");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(1, ctx.stream);
     fill_logical_pages(pool, alloc, 0xb0);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, {7, 7, 7, 7});
     disk.note_ram_resident(ram_b, 0);
     if (!disk.emergency_spill_ram(ram_b)) {
         alloc.release();
         return fail("C=1 API spill of B failed");
     }
-    const auto match_b = disk.plan_match(text_prompt({7, 7, 7, 7}),
-                                         q36::detail::prefix_hash_chain(text_prompt({7, 7, 7, 7})));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt({7, 7, 7, 7}), q36::detail::prefix_hash_chain(text_prompt({7, 7, 7, 7}))));
     if (!match_b) {
         alloc.release();
         return fail("C=1 API disk B match failed");
@@ -9591,7 +9721,7 @@ int test_c1_order_disk_b_ram_c(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
     }
     auto dest = pool.reserve(4);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -9634,7 +9764,7 @@ int test_c1_order_disk_b_ram_c(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
 
 int test_recapture_keeps_ladders(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("recap-ladders");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -9648,21 +9778,21 @@ int test_recapture_keeps_ladders(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(64, 0x11);
-    q36::detail::RamLadderHead rollback;
-    rollback.frontier             = 3;
-    rollback.hash                 = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind                 = q36::detail::ContextCheckpointKind::TurnRollback;
-    rollback.hidden               = hidden_host.data();
-    rollback.hidden_bytes         = 64;
-    q36::detail::RamLadderHead l1 = rollback;
-    l1.frontier                   = 6;
-    l1.hash                       = q36::detail::prefix_hash_at(retained.token_ids, identity, 6);
-    l1.kind                       = q36::detail::ContextCheckpointKind::Ladder;
-    q36::detail::RamLadderHead l2 = l1;
-    l2.frontier                   = 5;
-    l2.hash                       = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
-    source.ladder_heads           = {rollback, l1, l2};
-    auto id                       = capture_or_evict(ram, source);
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
+    rollback.frontier     = 3;
+    rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
+    rollback.hidden       = hidden_host.data();
+    rollback.hidden_bytes = 64;
+    ninfer::runtime::kv_tiers::RamLadderHead l1 = rollback;
+    l1.frontier                                 = 6;
+    l1.hash = q36::detail::prefix_hash_at(retained.token_ids, identity, 6);
+    l1.kind = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead l2 = l1;
+    l2.frontier                                 = 5;
+    l2.hash             = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
+    source.ladder_heads = {rollback, l1, l2};
+    auto id             = capture_or_evict(ram, source);
     if (!id) {
         alloc.release();
         return fail("recapture-ladder capture failed");
@@ -9671,13 +9801,14 @@ int test_recapture_keeps_ladders(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("recapture-ladder spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("recapture-ladder match failed");
@@ -9698,10 +9829,10 @@ int test_recapture_keeps_ladders(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
         alloc.release();
         return fail("recapture-ladder populate did not return rollback + two ladders");
     }
-    std::vector<q36::detail::RamLadderHead> recap_heads;
+    std::vector<ninfer::runtime::kv_tiers::RamLadderHead> recap_heads;
     recap_heads.reserve(images->size());
     for (const auto& image : *images) {
-        q36::detail::RamLadderHead head;
+        ninfer::runtime::kv_tiers::RamLadderHead head;
         head.frontier        = image.frontier;
         head.hash            = image.hash;
         head.kind            = image.kind;
@@ -9743,7 +9874,7 @@ int test_recapture_keeps_ladders(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
 
 int test_mixed_zstd_and_raw_hidden(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("mixed-codec");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     ninfer::DeviceBuffer hid_a(256);
@@ -9778,7 +9909,7 @@ int test_mixed_zstd_and_raw_hidden(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096, ninfer::KvDiskCompress::Zstd);
     cfg.hidden_bytes = 256;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id_a, 0);
     if (!disk.emergency_spill_ram(*id_a)) {
         alloc.release();
@@ -9803,8 +9934,10 @@ int test_mixed_zstd_and_raw_hidden(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         alloc.release();
         return fail("mixed-codec B raw spill failed");
     }
-    const auto match_a = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b) {
         alloc.release();
         return fail("mixed-codec match failed");
@@ -9816,7 +9949,7 @@ int test_mixed_zstd_and_raw_hidden(ninfer::DeviceContext& ctx, ninfer::PagedKVPo
         ninfer::Tensor tout(out.p, ninfer::DType::U8, {256});
         auto dest = pool.reserve(2);
         dest.materialize_pages(1, ctx.stream);
-        q36::detail::DiskRestoreTarget target;
+        ninfer::runtime::kv_tiers::DiskRestoreTarget target;
         target.text           = &dest;
         target.text_pool      = &pool;
         target.text_dst_pages = 1;
@@ -9872,7 +10005,7 @@ int test_dflash_open_skips_missing_cyclic(ninfer::DeviceContext& ctx, ninfer::Pa
     std::vector<unsigned char> cyclic_state(cyclic.lane_host_bytes(), 0x5a);
     cyclic.copy_lane_from_host(cyclic_state.data(), 0, ctx.stream);
     ctx.synchronize_all();
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto prompt   = text_prompt({1, 2, 3, 4});
@@ -9894,13 +10027,14 @@ int test_dflash_open_skips_missing_cyclic(ninfer::DeviceContext& ctx, ninfer::Pa
     std::uint64_t entry     = 0;
     std::uint64_t cyclic_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("dflash-skip spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("dflash-skip match failed");
@@ -9942,8 +10076,9 @@ int test_dflash_open_skips_missing_cyclic(ninfer::DeviceContext& ctx, ninfer::Pa
         out.write(reinterpret_cast<const char*>(bytes.data()),
                   static_cast<std::streamsize>(bytes.size()));
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         alloc.release();
         return fail("missing cyclic_id remained hittable");
     }
@@ -9975,7 +10110,7 @@ int test_mtp_refresh_grows_valid_tail(ninfer::DeviceContext& ctx) {
                 fill_logical_pages(text, text_alloc, 1);
                 fill_logical_pages(backend, backend_alloc, 2);
                 TmpDir dir("mtp-refresh-tail");
-                q36::detail::KVRamCache ram(64ULL << 20);
+                ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
                 auto prompt   = text_prompt(std::vector<ninfer::TokenId>(frontier, 42));
                 auto retained = prompt;
                 retained.token_ids.push_back(0);
@@ -9991,7 +10126,7 @@ int test_mtp_refresh_grows_valid_tail(ninfer::DeviceContext& ctx) {
                 std::vector<std::uint8_t> expected(ninfer::paged_kv_logical_page_bytes(backend));
                 const std::uint32_t tail_page = (frontier - 1) / 64;
                 {
-                    q36::detail::KVDiskCache disk(cfg);
+                    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
                     auto first = capture_or_evict(ram, source);
                     if (!first) { return fail("MTP tail parent capture failed"); }
                     ram.wait_pending_copies();
@@ -10031,8 +10166,9 @@ int test_mtp_refresh_grows_valid_tail(ninfer::DeviceContext& ctx) {
                         return fail("MTP unchanged Refresh rewrote proven backend pages");
                     }
                 }
-                q36::detail::KVDiskCache reopened(cfg);
-                auto match = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+                ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+                auto match = reopened.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
                 if (!match) { return fail("MTP tail Refresh disappeared after reopen"); }
                 if (!reopened.claim(match->entry_id, match->hash_f, match->execution_frontier)) {
                     return fail("MTP tail Refresh claim failed");
@@ -10040,7 +10176,7 @@ int test_mtp_refresh_grows_valid_tail(ninfer::DeviceContext& ctx) {
                 auto text_out = text.reserve(2), backend_out = backend.reserve(2);
                 text_out.materialize_pages(2, ctx.stream);
                 backend_out.materialize_pages(2, ctx.stream);
-                q36::detail::DiskRestoreTarget target;
+                ninfer::runtime::kv_tiers::DiskRestoreTarget target;
                 target.text              = &text_out;
                 target.text_pool         = &text;
                 target.text_dst_pages    = ninfer::pages_for_tokens(frontier);
@@ -10087,7 +10223,7 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
     fill_logical_pages(text, text_alloc, 1);
     fill_logical_pages(backend, backend_alloc, 2);
     TmpDir dir("mtp-cow");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     std::vector<ninfer::TokenId> t65(65, 42);
     auto prompt   = text_prompt(t65);
     auto retained = prompt;
@@ -10107,14 +10243,15 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, text, &backend, ninfer::SpeculativeBackend::Mtp,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         text_alloc.release();
         backend_alloc.release();
         return fail("MTP F=65 spill failed");
     }
-    const auto match65 = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match65 =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match65) {
         text_alloc.release();
         backend_alloc.release();
@@ -10162,13 +10299,13 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
     backend_alloc.release();
 
     TmpDir dir2("dflash2");
-    q36::detail::KVRamCache ram2(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram2(32ULL << 20);
     auto text_alloc2 = text.reserve(4);
     text_alloc2.materialize_pages(3, ctx.stream);
     auto cfg2 = disk_config(dir2.path, ram2, text, nullptr, ninfer::SpeculativeBackend::DFlash,
                             32ULL << 20, 4096);
     {
-        q36::detail::KVDiskCache disk2(cfg2);
+        ninfer::runtime::kv_tiers::KVDiskCache disk2(cfg2);
         std::vector<ninfer::TokenId> aligned(64, 3);
         const auto ram_a = capture_tokens(ram2, text, text_alloc2, ctx, aligned);
         disk2.note_ram_resident(ram_a, 0);
@@ -10176,8 +10313,8 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
             text_alloc2.release();
             return fail("DFlash2 create spill failed");
         }
-        const auto match = disk2.plan_match(text_prompt(aligned),
-                                            q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match = disk2.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match || !disk2.test_backend_page_ids(match->entry_id).empty()) {
             text_alloc2.release();
             return fail("DFlash2 stored backend pages");
@@ -10195,8 +10332,8 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
             text_alloc2.release();
             return fail("DFlash2 extend grew a backend pool");
         }
-        const auto live_match =
-            disk2.plan_match(text_prompt(ext), q36::detail::prefix_hash_chain(text_prompt(ext)));
+        const auto live_match = disk2.plan_match(q36::detail::prefix_query(
+            text_prompt(ext), q36::detail::prefix_hash_chain(text_prompt(ext))));
         if (!live_match) {
             text_alloc2.release();
             return fail("DFlash2 extend did not stay hittable");
@@ -10205,7 +10342,7 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
         {
             auto dest = text.reserve(4);
             dest.materialize_pages(2, ctx.stream);
-            q36::detail::DiskRestoreTarget target;
+            ninfer::runtime::kv_tiers::DiskRestoreTarget target;
             target.text              = &dest;
             target.text_pool         = &text;
             target.text_dst_pages    = 2;
@@ -10233,11 +10370,11 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
         disk2.wait_idle_and_fsync();
     }
     {
-        q36::detail::KVDiskCache reopened(cfg2);
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg2);
         std::vector<ninfer::TokenId> ext(64, 3);
         ext.resize(128, 4);
-        const auto hit =
-            reopened.plan_match(text_prompt(ext), q36::detail::prefix_hash_chain(text_prompt(ext)));
+        const auto hit = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(ext), q36::detail::prefix_hash_chain(text_prompt(ext))));
         if (!hit) {
             text_alloc2.release();
             return fail("DFlash2 reopen dropped the entry");
@@ -10253,12 +10390,12 @@ int test_mtp_backend_cow_and_dflash2(ninfer::DeviceContext& ctx) {
 
 int test_branch_share_point_l(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("branch-l");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> parent(128, 7);
     const auto ram_p = capture_tokens(ram, pool, alloc, ctx, parent);
     disk.note_ram_resident(ram_p, 0);
@@ -10266,8 +10403,8 @@ int test_branch_share_point_l(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
         alloc.release();
         return fail("branch-L parent spill failed");
     }
-    const auto match_p =
-        disk.plan_match(text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent)));
+    const auto match_p = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent))));
     if (!match_p) {
         alloc.release();
         return fail("branch-L parent match failed");
@@ -10283,8 +10420,8 @@ int test_branch_share_point_l(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
         alloc.release();
         return fail("branch-L child spill failed");
     }
-    const auto match_c =
-        disk.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+    const auto match_c = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
     if (!match_c || match_c->entry_id == match_p->entry_id) {
         alloc.release();
         return fail("branch-L did not create a child");
@@ -10304,14 +10441,14 @@ int test_branch_share_point_l(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
 
 int test_fingerprint_and_location_file(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("fp-file");
-    q36::detail::KVRamCache ram(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(8ULL << 20);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            16ULL << 20, 4096);
-    { q36::detail::KVDiskCache first(cfg); }
+    { ninfer::runtime::kv_tiers::KVDiskCache first(cfg); }
     cfg.fingerprint.weights_id = "other-weights";
     bool threw                 = false;
     try {
-        q36::detail::KVDiskCache mismatch(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache mismatch(cfg);
     } catch (const std::runtime_error& e) {
         threw = std::string(e.what()).find("weights_id") != std::string::npos;
     }
@@ -10321,12 +10458,12 @@ int test_fingerprint_and_location_file(ninfer::DeviceContext& ctx, ninfer::Paged
         std::ofstream out(file_path);
         out << "x";
     }
-    q36::detail::DiskOpenConfig file_cfg = cfg;
-    file_cfg.fingerprint.weights_id      = "nvfp4";
-    file_cfg.location                    = file_path;
-    threw                                = false;
+    ninfer::runtime::kv_tiers::DiskOpenConfig file_cfg = cfg;
+    file_cfg.fingerprint.weights_id                    = "nvfp4";
+    file_cfg.location                                  = file_path;
+    threw                                              = false;
     try {
-        q36::detail::KVDiskCache file_disk(file_cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache file_disk(file_cfg);
     } catch (const std::runtime_error& e) {
         threw = std::string(e.what()).find("directory") != std::string::npos;
     }
@@ -10346,13 +10483,13 @@ int test_fingerprint_and_location_file(ninfer::DeviceContext& ctx, ninfer::Paged
 int test_restore_second_entry_without_cancel(ninfer::DeviceContext& ctx,
                                              ninfer::PagedKVPool& pool) {
     TmpDir dir("restore-b2");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     fill_logical_pages(pool, alloc, 21);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens_b(192, 13);
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
@@ -10369,10 +10506,10 @@ int test_restore_second_entry_without_cancel(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("B2 spill of D failed");
     }
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
-    const auto match_d = disk.plan_match(text_prompt(tokens_d),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_d)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
+    const auto match_d = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_d), q36::detail::prefix_hash_chain(text_prompt(tokens_d))));
     if (!match_b || !match_d || match_b->entry_id == match_d->entry_id) {
         alloc.release();
         return fail("B2 did not produce two disk entries");
@@ -10381,7 +10518,7 @@ int test_restore_second_entry_without_cancel(ninfer::DeviceContext& ctx,
     disk.prefetch_window(match_b->entry_id, 3, 0);
     auto dest = pool.reserve(4);
     dest.materialize_pages(3, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 3;
@@ -10449,13 +10586,13 @@ int test_restore_second_entry_without_cancel(ninfer::DeviceContext& ctx,
 
 int test_cancel_restore_then_restore_other(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("cancel-h2d");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     fill_logical_pages(pool, alloc, 21);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens_b(192, 13);
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
@@ -10472,10 +10609,10 @@ int test_cancel_restore_then_restore_other(ninfer::DeviceContext& ctx, ninfer::P
         alloc.release();
         return fail("cancel-h2d spill of D failed");
     }
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
-    const auto match_d = disk.plan_match(text_prompt(tokens_d),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_d)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
+    const auto match_d = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_d), q36::detail::prefix_hash_chain(text_prompt(tokens_d))));
     if (!match_b || !match_d || match_b->entry_id == match_d->entry_id) {
         alloc.release();
         return fail("cancel-h2d did not produce two disk entries");
@@ -10483,7 +10620,7 @@ int test_cancel_restore_then_restore_other(ninfer::DeviceContext& ctx, ninfer::P
     disk.claim(match_b->entry_id);
     auto dest = pool.reserve(4);
     dest.materialize_pages(3, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 3;
@@ -10533,7 +10670,7 @@ int test_impossible_spill_preserves_residents(ninfer::DeviceContext& ctx,
                                               ninfer::PagedKVPool& pool) {
     for (int mode = 0; mode < 3; ++mode) {
         TmpDir dir("impossible-spill");
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto alloc = pool.reserve(4);
         alloc.materialize_pages(1, ctx.stream);
         fill_logical_pages(pool, alloc, 43);
@@ -10548,7 +10685,7 @@ int test_impossible_spill_preserves_residents(ninfer::DeviceContext& ctx,
                                32ULL << 20, 4096);
         std::uint64_t disk_a = 0;
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             disk.note_ram_resident(ram_a, 0);
             disk.note_ram_resident(ram_b, 0);
             if (!disk.emergency_spill_ram(ram_a) || !disk.emergency_spill_ram(ram_b)) {
@@ -10567,7 +10704,7 @@ int test_impossible_spill_preserves_residents(ninfer::DeviceContext& ctx,
         if (mode == 1) { std::copy(a.begin(), a.end(), incoming.begin()); }
         const auto ram_in = capture_tokens(ram, pool, alloc, ctx, incoming);
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             if (mode == 2 && !disk.claim(disk_a)) { return fail("capacity claim failed"); }
             disk.note_ram_resident(ram_in, mode == 1 ? disk_a : 0);
             const auto before = disk.snapshot();
@@ -10583,16 +10720,17 @@ int test_impossible_spill_preserves_residents(ninfer::DeviceContext& ctx,
             }
             disk.wait_idle_and_fsync();
         }
-        q36::detail::KVDiskCache reopened(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
         for (const auto& tokens : {a, b}) {
             const auto prompt = text_prompt(tokens);
-            const auto match  = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !reopened.claim(match->entry_id)) {
                 return fail("rejected disk spill lost a durable resident on reopen");
             }
             auto dest = pool.reserve(1);
             dest.materialize_pages(1, ctx.copy_stream);
-            q36::detail::DiskRestoreTarget target;
+            ninfer::runtime::kv_tiers::DiskRestoreTarget target;
             target.text           = &dest;
             target.text_pool      = &pool;
             target.text_dst_pages = 1;
@@ -10615,7 +10753,7 @@ int test_impossible_spill_preserves_residents(ninfer::DeviceContext& ctx,
 
 int test_refresh_does_not_exceed_capacity(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("refresh-cap");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(64, 4);
@@ -10641,13 +10779,14 @@ int test_refresh_does_not_exceed_capacity(ninfer::DeviceContext& ctx, ninfer::Pa
     std::size_t used = 0;
     std::uint64_t entry = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("refresh-cap first spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("refresh-cap first match failed");
@@ -10666,28 +10805,28 @@ int test_refresh_does_not_exceed_capacity(ninfer::DeviceContext& ctx, ninfer::Pa
     std::vector<unsigned char> hidden_host(256, 0x22);
     auto source2        = make_source(retained, identity, alloc, pool, ctx.copy_stream, 64);
     source2.tail_hidden = &hidden;
-    q36::detail::RamLadderHead rollback;
-    rollback.frontier             = 3;
-    rollback.hash                 = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind                 = q36::detail::ContextCheckpointKind::TurnRollback;
-    rollback.hidden               = hidden_host.data();
-    rollback.hidden_bytes         = 256;
-    q36::detail::RamLadderHead l1 = rollback;
-    l1.frontier                   = 4;
-    l1.hash                       = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    l1.kind                       = q36::detail::ContextCheckpointKind::Ladder;
-    q36::detail::RamLadderHead l2 = l1;
-    l2.frontier                   = 5;
-    l2.hash                       = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
-    source2.ladder_heads          = {rollback, l1, l2};
-    auto id2                      = capture_or_evict(ram, source2);
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
+    rollback.frontier     = 3;
+    rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
+    rollback.hidden       = hidden_host.data();
+    rollback.hidden_bytes = 256;
+    ninfer::runtime::kv_tiers::RamLadderHead l1 = rollback;
+    l1.frontier                                 = 4;
+    l1.hash = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
+    l1.kind = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead l2 = l1;
+    l2.frontier                                 = 5;
+    l2.hash              = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
+    source2.ladder_heads = {rollback, l1, l2};
+    auto id2             = capture_or_evict(ram, source2);
     if (!id2) {
         alloc.release();
         return fail("refresh-cap ladder capture failed");
     }
     ctx.synchronize_all();
     ram.wait_pending_copies();
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     ram.set_disk_entry_id(*id2, entry);
     disk.note_ram_resident(*id2, entry);
     (void)disk.emergency_spill_ram(*id2);
@@ -10702,7 +10841,7 @@ int test_refresh_does_not_exceed_capacity(ninfer::DeviceContext& ctx, ninfer::Pa
 int test_claim_rejects_checkpoint_only_refresh(ninfer::DeviceContext& ctx,
                                                ninfer::PagedKVPool& pool) {
     TmpDir dir("claim-ckpt");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -10716,10 +10855,10 @@ int test_claim_rejects_checkpoint_only_refresh(ninfer::DeviceContext& ctx,
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(64, 0x11);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier     = 3;
     rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind         = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.hidden       = hidden_host.data();
     rollback.hidden_bytes = 64;
     source.ladder_heads   = {rollback};
@@ -10732,14 +10871,15 @@ int test_claim_rejects_checkpoint_only_refresh(ninfer::DeviceContext& ctx,
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("claim-ckpt first spill failed");
     }
     auto prompt3       = text_prompt({3, 3, 3});
-    const auto planned = disk.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+    const auto planned = disk.plan_match(
+        q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
     if (!planned || planned->reuse_base != 3) {
         alloc.release();
         return fail("claim-ckpt did not plan the rollback head");
@@ -10778,7 +10918,7 @@ int test_claim_rejects_checkpoint_only_refresh(ninfer::DeviceContext& ctx,
 int test_claim_rejects_replaced_head_at_same_frontier(ninfer::DeviceContext& ctx,
                                                       ninfer::PagedKVPool& pool) {
     TmpDir dir("claim-kind");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -10792,10 +10932,10 @@ int test_claim_rejects_replaced_head_at_same_frontier(ninfer::DeviceContext& ctx
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(64, 0x11);
-    q36::detail::RamLadderHead ladder;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder;
     ladder.frontier     = 4;
     ladder.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    ladder.kind         = q36::detail::ContextCheckpointKind::Ladder;
+    ladder.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
     ladder.hidden       = hidden_host.data();
     ladder.hidden_bytes = 64;
     source.ladder_heads = {ladder};
@@ -10808,14 +10948,15 @@ int test_claim_rejects_replaced_head_at_same_frontier(ninfer::DeviceContext& ctx
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("claim-kind first spill failed");
     }
     auto prompt4       = text_prompt({3, 3, 3, 3});
-    const auto planned = disk.plan_match(prompt4, q36::detail::prefix_hash_chain(prompt4));
+    const auto planned = disk.plan_match(
+        q36::detail::prefix_query(prompt4, q36::detail::prefix_hash_chain(prompt4)));
     if (!planned || planned->reuse_base != 4 ||
         planned->reuse != ninfer::PrefixReusePath::RestoreContextCheckpoint) {
         alloc.release();
@@ -10826,8 +10967,8 @@ int test_claim_rejects_replaced_head_at_same_frontier(ninfer::DeviceContext& ctx
     const auto planned_f    = planned->execution_frontier;
     ram.claim(*id);
     ram.consume(*id);
-    q36::detail::RamLadderHead rollback = ladder;
-    rollback.kind                       = q36::detail::ContextCheckpointKind::TurnRollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback = ladder;
+    rollback.kind        = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     auto source2         = make_source(retained, identity, alloc, pool, ctx.copy_stream, 8);
     source2.tail_hidden  = &hidden;
     source2.ladder_heads = {rollback};
@@ -10862,7 +11003,7 @@ int test_claim_rejects_replaced_head_at_same_frontier(ninfer::DeviceContext& ctx
 
 int test_invalid_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("bad-kind");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -10876,10 +11017,10 @@ int test_invalid_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx, ninfer::
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(64, 0x11);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier     = 3;
     rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind         = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.hidden       = hidden_host.data();
     rollback.hidden_bytes = 64;
     source.ladder_heads   = {rollback};
@@ -10894,13 +11035,14 @@ int test_invalid_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx, ninfer::
                            32ULL << 20, 4096);
     std::uint64_t entry = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("bad-kind spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("bad-kind match failed");
@@ -10937,8 +11079,9 @@ int test_invalid_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx, ninfer::
                   static_cast<std::streamsize>(bytes.size()));
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("invalid checkpoint kind remained hittable");
         }
@@ -10958,7 +11101,7 @@ int test_invalid_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx, ninfer::
 int test_refresh_shares_pages_with_replacement_headroom(ninfer::DeviceContext& ctx,
                                                         ninfer::PagedKVPool& pool) {
     TmpDir dir("refresh-sib");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens_a(64, 4);
@@ -10968,15 +11111,15 @@ int test_refresh_shares_pages_with_replacement_headroom(ninfer::DeviceContext& c
     std::size_t used = 0;
     std::uint64_t entry_a = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
         disk.note_ram_resident(ram_a, 0);
         if (!disk.emergency_spill_ram(ram_a)) {
             alloc.release();
             return fail("refresh-sib spill of A failed");
         }
-        const auto match_a = disk.plan_match(text_prompt(tokens_a),
-                                             q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
+        const auto match_a = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
         if (!match_a) {
             alloc.release();
             return fail("refresh-sib match of A failed");
@@ -10993,7 +11136,7 @@ int test_refresh_shares_pages_with_replacement_headroom(ninfer::DeviceContext& c
     }
     // Keep room for the replacement ledger/identity while both old entries remain owned.
     cfg.capacity_bytes = used + used / 2;
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const auto ram_a2 = capture_tokens(ram, pool, alloc, ctx, tokens_a);
     ram.set_disk_entry_id(ram_a2, entry_a);
     disk.note_ram_resident(ram_a2, entry_a);
@@ -11001,8 +11144,8 @@ int test_refresh_shares_pages_with_replacement_headroom(ninfer::DeviceContext& c
         alloc.release();
         return fail("refresh-sib refresh of A failed");
     }
-    const auto hit_b = disk.plan_match(text_prompt(tokens_b),
-                                       q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+    const auto hit_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
     if (!hit_b) {
         alloc.release();
         return fail("refresh with replacement headroom evicted sibling B");
@@ -11018,7 +11161,7 @@ int test_refresh_shares_pages_with_replacement_headroom(ninfer::DeviceContext& c
 int test_raw_state_unequal_codec_bytes_is_skipped(ninfer::DeviceContext& ctx,
                                                   ninfer::PagedKVPool& pool) {
     TmpDir dir("raw-uneq");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     ninfer::DeviceBuffer hid(256);
@@ -11042,13 +11185,14 @@ int test_raw_state_unequal_codec_bytes_is_skipped(ninfer::DeviceContext& ctx,
                            32ULL << 20, 4096);
     std::uint64_t hidden_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("raw-uneq spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("raw-uneq match failed");
@@ -11060,25 +11204,26 @@ int test_raw_state_unequal_codec_bytes_is_skipped(ninfer::DeviceContext& ctx,
         }
         disk.wait_idle_and_fsync();
     }
-    std::vector<std::uint8_t> blob(q36::detail::kDiskCodecHeaderBytes);
-    if (!packed_read_prefix(dir.path, q36::detail::DiskObjectKind::State, hidden_id, blob.data(),
-                            blob.size())) {
+    std::vector<std::uint8_t> blob(ninfer::runtime::kv_tiers::kDiskCodecHeaderBytes);
+    if (!packed_read_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, hidden_id,
+                            blob.data(), blob.size())) {
         alloc.release();
         return fail("raw-uneq state blob too small to patch");
     }
-    blob[0]                 = static_cast<std::uint8_t>(q36::detail::DiskCodec::Raw);
+    blob[0]                 = static_cast<std::uint8_t>(ninfer::runtime::kv_tiers::DiskCodec::Raw);
     const std::uint64_t unc = 256;
     const std::uint64_t cmp = 128;
     std::memcpy(blob.data() + 4, &unc, 8);
     std::memcpy(blob.data() + 12, &cmp, 8);
-    if (!packed_write_prefix(dir.path, q36::detail::DiskObjectKind::State, hidden_id, blob.data(),
-                             blob.size())) {
+    if (!packed_write_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, hidden_id,
+                             blob.data(), blob.size())) {
         alloc.release();
         return fail("raw-uneq could not patch packed state");
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("raw unequal codec state remained hittable");
         }
@@ -11113,7 +11258,7 @@ int test_gdn_checkpoint_without_hidden_is_not_selected(ninfer::DeviceContext& ct
     std::vector<unsigned char> conv(gdn.conv_host_image_bytes(), 0x41);
     std::vector<unsigned char> rec(gdn.recurrent_host_image_bytes(), 0x42);
     gdn.unpack_slot_from_host(0, conv.data(), rec.data(), ctx.stream);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -11128,10 +11273,10 @@ int test_gdn_checkpoint_without_hidden_is_not_selected(ninfer::DeviceContext& ct
     hid.fill(0x11);
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier        = 3;
     rollback.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind            = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.conv            = conv.data();
     rollback.recurrent       = rec.data();
     rollback.conv_bytes      = conv.size();
@@ -11147,13 +11292,14 @@ int test_gdn_checkpoint_without_hidden_is_not_selected(ninfer::DeviceContext& ct
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096, ninfer::KvDiskCompress::Off, &gdn);
     cfg.hidden_bytes = 64;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("gdn-nohid spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("gdn-nohid frontier match failed");
@@ -11164,7 +11310,8 @@ int test_gdn_checkpoint_without_hidden_is_not_selected(ninfer::DeviceContext& ct
         return fail("gdn-nohid did not persist GDN-only rollback");
     }
     auto prompt3    = text_prompt({3, 3, 3});
-    const auto ckpt = disk.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+    const auto ckpt = disk.plan_match(
+        q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
     if (ckpt && ckpt->reuse_base == 3) {
         alloc.release();
         return fail("gdn-nohid advertised a hidden-less rollback head");
@@ -11191,12 +11338,12 @@ int test_gdn_checkpoint_without_hidden_is_not_selected(ninfer::DeviceContext& ct
 
 int test_load_host_misses_evicted_entry(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("load-evict");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, {1, 1, 1, 1});
     disk.note_ram_resident(ram_a, 0);
     if (!disk.emergency_spill_ram(ram_a)) {
@@ -11210,7 +11357,8 @@ int test_load_host_misses_evicted_entry(ninfer::DeviceContext& ctx, ninfer::Page
         return fail("load-evict spill of B failed");
     }
     const auto prompt_a = text_prompt({1, 1, 1, 1});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
     if (!match_a) {
         alloc.release();
         return fail("load-evict match of A failed");
@@ -11220,7 +11368,7 @@ int test_load_host_misses_evicted_entry(ninfer::DeviceContext& ctx, ninfer::Page
         alloc.release();
         return fail("load-evict fifo evict failed");
     }
-    std::optional<q36::detail::DiskRestoredHost> host;
+    std::optional<ninfer::runtime::kv_tiers::DiskRestoredHost> host;
     try {
         host = disk.load_host(id_a);
     } catch (...) {
@@ -11252,7 +11400,7 @@ int test_wrong_gdn_decoded_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
     std::vector<unsigned char> conv(gdn.conv_host_image_bytes(), 0x61);
     std::vector<unsigned char> rec(gdn.recurrent_host_image_bytes(), 0x62);
     gdn.unpack_slot_from_host(0, conv.data(), rec.data(), ctx.stream);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto prompt   = text_prompt({5, 5, 5, 5});
@@ -11273,13 +11421,14 @@ int test_wrong_gdn_decoded_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
                            32ULL << 20, 4096, ninfer::KvDiskCompress::Off, &gdn);
     std::uint64_t gdn_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("gdn-size spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("gdn-size match failed");
@@ -11291,22 +11440,23 @@ int test_wrong_gdn_decoded_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
         }
         disk.wait_idle_and_fsync();
     }
-    std::vector<std::uint8_t> blob(q36::detail::kDiskCodecHeaderBytes);
-    if (!packed_read_prefix(dir.path, q36::detail::DiskObjectKind::State, gdn_id, blob.data(),
-                            blob.size())) {
+    std::vector<std::uint8_t> blob(ninfer::runtime::kv_tiers::kDiskCodecHeaderBytes);
+    if (!packed_read_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, gdn_id,
+                            blob.data(), blob.size())) {
         alloc.release();
         return fail("gdn-size blob too small to patch");
     }
     const std::uint64_t unc = 1;
     std::memcpy(blob.data() + 4, &unc, 8);
-    if (!packed_write_prefix(dir.path, q36::detail::DiskObjectKind::State, gdn_id, blob.data(),
-                             blob.size())) {
+    if (!packed_write_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, gdn_id,
+                             blob.data(), blob.size())) {
         alloc.release();
         return fail("gdn-size could not patch packed state");
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("wrong GDN decoded size remained hittable");
         }
@@ -11326,12 +11476,12 @@ int test_wrong_gdn_decoded_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::P
 int test_plan_match_does_not_wait_on_manifest(ninfer::DeviceContext& ctx,
                                               ninfer::PagedKVPool& pool) {
     TmpDir dir("plan-manifest");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens(64, 6);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -11359,7 +11509,8 @@ int test_plan_match_does_not_wait_on_manifest(ninfer::DeviceContext& ctx,
         }
     });
     const auto unrelated = text_prompt({1, 2, 3, 4});
-    (void)disk.plan_match(unrelated, q36::detail::prefix_hash_chain(unrelated));
+    (void)disk.plan_match(
+        q36::detail::prefix_query(unrelated, q36::detail::prefix_hash_chain(unrelated)));
     planned.store(true);
     watchdog.join();
     disk.test_hold_manifest_io(false);
@@ -11382,7 +11533,7 @@ int test_plan_match_does_not_wait_on_manifest(ninfer::DeviceContext& ctx,
 int test_idle_cancel_during_capacity_eviction(ninfer::DeviceContext& ctx,
                                               ninfer::PagedKVPool& pool) {
     TmpDir dir("idle-cancel-evict");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -11390,7 +11541,7 @@ int test_idle_cancel_during_capacity_eviction(ninfer::DeviceContext& ctx,
     const auto first = capture_tokens(ram, pool, alloc, ctx, std::vector<ninfer::TokenId>(64, 21));
     std::size_t used = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(first, 0);
         if (!disk.emergency_spill_ram(first)) {
             alloc.release();
@@ -11400,7 +11551,7 @@ int test_idle_cancel_during_capacity_eviction(ninfer::DeviceContext& ctx,
         used = disk.snapshot().used_bytes;
     }
     cfg.capacity_bytes = used;
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const auto second = capture_tokens(ram, pool, alloc, ctx, std::vector<ninfer::TokenId>(64, 22));
     disk.note_ram_resident(second, 0);
     // The eviction's MANIFEST write is held until the cancellation has registered, so the
@@ -11419,7 +11570,7 @@ int test_idle_cancel_during_capacity_eviction(ninfer::DeviceContext& ctx,
     {
         // Any payload write from here on stays held: a cancel that waits for a spill installed
         // after the cancellation never returns while it is held.
-        UnlockedIoHold write(disk, q36::detail::DiskUnlockedIo::PayloadWrite);
+        UnlockedIoHold write(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadWrite);
         const std::uint64_t epoch = disk.test_idle_cancel_epoch();
         std::thread canceller([&] { disk.cancel_idle_spill(); });
         registered = wait_pred([&] { return disk.test_idle_cancel_epoch() != epoch; },
@@ -11444,14 +11595,14 @@ int test_idle_cancel_during_capacity_eviction(ninfer::DeviceContext& ctx,
 // not every pending RAM copy: an unrelated gated capture must not stall it.
 int test_spill_pin_waits_only_its_entry(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("spill-own-copy");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     fill_logical_pages(pool, alloc, 87);
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     cudaStream_t side = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     int failures = 0;
@@ -11464,7 +11615,7 @@ int test_spill_pin_waits_only_its_entry(ninfer::DeviceContext& ctx, ninfer::Page
         auto source         = make_source(own, own_identity, alloc, pool, ctx.copy_stream, 64);
         const auto captured = ram.capture(source);
         std::optional<std::uint64_t> own_id;
-        if (captured.status == q36::detail::RamCaptureStatus::Captured) {
+        if (captured.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Captured) {
             own_id = captured.entry_id;
         } else {
             failures += fail("spill-own-copy capture failed");
@@ -11475,7 +11626,7 @@ int test_spill_pin_waits_only_its_entry(ninfer::DeviceContext& ctx, ninfer::Page
         unrelated.token_ids.push_back(0);
         q36::detail::ResidentPrefixIdentity unrelated_identity;
         auto gated = make_source(unrelated, unrelated_identity, alloc, pool, side, 64);
-        if (ram.capture(gated).status != q36::detail::RamCaptureStatus::Captured) {
+        if (ram.capture(gated).status != ninfer::runtime::kv_tiers::RamCaptureStatus::Captured) {
             failures += fail("spill-own-copy gated capture failed");
         }
         if (failures == 0) {
@@ -11483,7 +11634,7 @@ int test_spill_pin_waits_only_its_entry(ninfer::DeviceContext& ctx, ninfer::Page
             std::atomic<bool> spilled{false};
             // Reaching the payload write proves the pin passed its own copy; the unrelated
             // capture stays gated until after the check, so a pin that waits on it never does.
-            UnlockedIoHold write(disk, q36::detail::DiskUnlockedIo::PayloadWrite);
+            UnlockedIoHold write(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadWrite);
             std::thread spiller([&] { spilled.store(disk.emergency_spill_ram(own_id.value())); });
             const bool prompt = write.entered();
             write.release();
@@ -11515,12 +11666,12 @@ int test_spill_pin_waits_only_its_entry(ninfer::DeviceContext& ctx, ninfer::Page
 // dropped unsaved and never spilled synchronously.
 int test_ram_reclaim_never_blocks_on_disk(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("ram-reclaim");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto older = capture_tokens(ram, pool, alloc, ctx, std::vector<ninfer::TokenId>(64, 27));
     disk.note_ram_resident(older, 0);
     const auto newer = capture_tokens(ram, pool, alloc, ctx, std::vector<ninfer::TokenId>(64, 28));
@@ -11535,20 +11686,21 @@ int test_ram_reclaim_never_blocks_on_disk(ninfer::DeviceContext& ctx, ninfer::Pa
         return std::find(ids.begin(), ids.end(), id) != ids.end();
     };
     int failures        = 0;
-    auto result         = q36::detail::RamReclaim::NoVictim;
+    auto result         = ninfer::runtime::kv_tiers::RamReclaim::NoVictim;
     std::uint64_t drops = 0;
     {
         // Every disk write from here on stays held: a reclaim that waits on one never returns
         // while it is held.
-        UnlockedIoHold write(disk, q36::detail::DiskUnlockedIo::PayloadWrite);
+        UnlockedIoHold write(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadWrite);
         write.arm();
         result = disk.reclaim_ram_entry(false);
-        if (result != q36::detail::RamReclaim::Evicted || resident(newer) || !resident(older)) {
+        if (result != ninfer::runtime::kv_tiers::RamReclaim::Evicted || resident(newer) ||
+            !resident(older)) {
             failures += fail("non-blocking reclaim did not evict the disk-durable entry first");
         }
         drops  = disk.snapshot().drops;
         result = disk.reclaim_ram_entry(false);
-        if (result == q36::detail::RamReclaim::Evicted || !resident(older)) {
+        if (result == ninfer::runtime::kv_tiers::RamReclaim::Evicted || !resident(older)) {
             failures += fail("non-blocking reclaim dropped the unsaved oldest entry");
         }
         if (!write.disarm()) {
@@ -11556,19 +11708,20 @@ int test_ram_reclaim_never_blocks_on_disk(ninfer::DeviceContext& ctx, ninfer::Pa
         }
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (result != q36::detail::RamReclaim::Evicted &&
+    while (result != ninfer::runtime::kv_tiers::RamReclaim::Evicted &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         result = disk.reclaim_ram_entry(false);
     }
-    if (result != q36::detail::RamReclaim::Evicted || resident(older)) {
+    if (result != ninfer::runtime::kv_tiers::RamReclaim::Evicted || resident(older)) {
         failures += fail("non-blocking reclaim never evicted the spilled entry");
     }
     if (disk.snapshot().drops != drops) {
         failures += fail("non-blocking reclaim dropped an unsaved RAM entry");
     }
     const auto prompt = text_prompt(std::vector<ninfer::TokenId>(64, 27));
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         failures += fail("reclaimed RAM entry is not on disk");
     }
     alloc.release();
@@ -11581,12 +11734,12 @@ int test_ram_reclaim_never_blocks_on_disk(ninfer::DeviceContext& ctx, ninfer::Pa
 int test_ram_reclaim_waits_for_inflight_spill(ninfer::DeviceContext& ctx,
                                               ninfer::PagedKVPool& pool) {
     TmpDir dir("ram-reclaim-inflight");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto older = capture_tokens(ram, pool, alloc, ctx, std::vector<ninfer::TokenId>(64, 37));
     disk.note_ram_resident(older, 0);
     const auto newer = capture_tokens(ram, pool, alloc, ctx, std::vector<ninfer::TokenId>(64, 38));
@@ -11597,10 +11750,10 @@ int test_ram_reclaim_waits_for_inflight_spill(ninfer::DeviceContext& ctx,
     };
     int failures     = 0;
     const auto drops = disk.snapshot().drops;
-    auto result      = q36::detail::RamReclaim::NoVictim;
+    auto result      = ninfer::runtime::kv_tiers::RamReclaim::NoVictim;
     {
         // The write-behind of the oldest entry stays in flight until the reclaim has returned.
-        UnlockedIoHold write(disk, q36::detail::DiskUnlockedIo::PayloadWrite);
+        UnlockedIoHold write(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadWrite);
         disk.request_idle_spill();
         if (!write.entered() || ram.test_io_pins(older) == 0) {
             alloc.release();
@@ -11608,7 +11761,7 @@ int test_ram_reclaim_waits_for_inflight_spill(ninfer::DeviceContext& ctx,
         }
         write.arm();
         result = disk.reclaim_ram_entry(false);
-        if (result == q36::detail::RamReclaim::Evicted || !resident(newer)) {
+        if (result == ninfer::runtime::kv_tiers::RamReclaim::Evicted || !resident(newer)) {
             failures += fail("reclaim dropped a newer entry while the oldest was spilling");
         }
         if (!write.disarm()) {
@@ -11616,12 +11769,13 @@ int test_ram_reclaim_waits_for_inflight_spill(ninfer::DeviceContext& ctx,
         }
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (result != q36::detail::RamReclaim::Evicted &&
+    while (result != ninfer::runtime::kv_tiers::RamReclaim::Evicted &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         result = disk.reclaim_ram_entry(false);
     }
-    if (result != q36::detail::RamReclaim::Evicted || resident(older) || !resident(newer)) {
+    if (result != ninfer::runtime::kv_tiers::RamReclaim::Evicted || resident(older) ||
+        !resident(newer)) {
         failures += fail("reclaim did not evict the spilled oldest entry");
     }
     if (disk.snapshot().drops != drops) {
@@ -11633,12 +11787,12 @@ int test_ram_reclaim_waits_for_inflight_spill(ninfer::DeviceContext& ctx,
 
 int test_ram_reclaim_allocation_failure(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("ram-reclaim-allocation");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto allocation = pool.reserve(4);
     allocation.materialize_pages(3, ctx.stream);
     auto config = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                               64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(config));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(config));
     const auto entry =
         capture_tokens(ram, pool, allocation, ctx, std::vector<ninfer::TokenId>(64, 47));
     disk.note_ram_resident(entry, 0);
@@ -11654,12 +11808,12 @@ int test_ram_reclaim_allocation_failure(ninfer::DeviceContext& ctx, ninfer::Page
         // their allocator, so this reproduces metadata pressure without perturbing disk I/O.
         fail_next_disk_allocation = true;
         bool escaped              = false;
-        auto result               = q36::detail::RamReclaim::NoVictim;
+        auto result               = ninfer::runtime::kv_tiers::RamReclaim::NoVictim;
         try {
             result = disk.reclaim_ram_entry(may_block);
         } catch (const std::bad_alloc&) { escaped = true; }
         const bool injected = !std::exchange(fail_next_disk_allocation, false);
-        if (!injected || escaped || result != q36::detail::RamReclaim::Failed ||
+        if (!injected || escaped || result != ninfer::runtime::kv_tiers::RamReclaim::Failed ||
             ram.fifo_ids() != std::vector<std::uint64_t>{entry} || disk.ram_reclaim_pending()) {
             failures +=
                 fail("optional RAM reclaim allocation failure escaped or changed its source");
@@ -11668,7 +11822,7 @@ int test_ram_reclaim_allocation_failure(ninfer::DeviceContext& ctx, ninfer::Page
     const auto after  = disk.snapshot();
     const auto reason = static_cast<std::size_t>(ninfer::KvDiskDropReason::OptionalAlloc);
     if (after.drop_reasons[reason] != before.drop_reasons[reason] + 2 ||
-        disk.reclaim_ram_entry(false) != q36::detail::RamReclaim::Evicted ||
+        disk.reclaim_ram_entry(false) != ninfer::runtime::kv_tiers::RamReclaim::Evicted ||
         !ram.fifo_ids().empty()) {
         failures += fail("RAM reclaim did not recover after allocation pressure cleared");
     }
@@ -11680,12 +11834,12 @@ int test_ram_reclaim_allocation_failure(ninfer::DeviceContext& ctx, ninfer::Page
 // target, or each retry recaptures it, targets it and rolls it back again.
 int test_ram_reclaim_skips_attempt_captures(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("ram-reclaim-attempt");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     const auto older = capture_tokens(ram, pool, alloc, ctx, std::vector<ninfer::TokenId>(64, 47));
     disk.note_ram_resident(older, 0);
     disk.test_arm_fail_prepare_spill();
@@ -11698,7 +11852,7 @@ int test_ram_reclaim_skips_attempt_captures(ninfer::DeviceContext& ctx, ninfer::
     disk.note_ram_resident(attempt, 0);
     // Every disk write from here on stays held: a reclaim that waits on one never returns
     // while it is held.
-    UnlockedIoHold write(disk, q36::detail::DiskUnlockedIo::PayloadWrite);
+    UnlockedIoHold write(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadWrite);
     write.arm();
     const auto resident = [&](std::uint64_t id) {
         const auto ids = ram.fifo_ids();
@@ -11708,8 +11862,8 @@ int test_ram_reclaim_skips_attempt_captures(ninfer::DeviceContext& ctx, ninfer::
     int failures     = 0;
     const auto drops = disk.snapshot().drops;
     const auto first = disk.reclaim_ram_entry(false, keep);
-    if (first != q36::detail::RamReclaim::Evicted || resident(older) || !resident(attempt) ||
-        disk.ram_reclaim_pending()) {
+    if (first != ninfer::runtime::kv_tiers::RamReclaim::Evicted || resident(older) ||
+        !resident(attempt) || disk.ram_reclaim_pending()) {
         failures += fail("reclaim targeted this attempt's capture instead of dropping the "
                          "unsavable older entry");
     }
@@ -11717,7 +11871,7 @@ int test_ram_reclaim_skips_attempt_captures(ninfer::DeviceContext& ctx, ninfer::
         failures += fail("dropping the unsavable older entry was not counted");
     }
     const auto second = disk.reclaim_ram_entry(false, keep);
-    if (second != q36::detail::RamReclaim::NoVictim || !resident(attempt) ||
+    if (second != ninfer::runtime::kv_tiers::RamReclaim::NoVictim || !resident(attempt) ||
         disk.ram_reclaim_pending()) {
         failures += fail("reclaim with only this attempt's capture left did not refuse");
     }
@@ -11734,15 +11888,15 @@ int test_ram_reclaim_skips_attempt_captures(ninfer::DeviceContext& ctx, ninfer::
 int test_restore_setup_ready_tracks_window_reads(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     TmpDir dir("restore-ready");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_page_read_barrier(); }
     } barrier{disk};
@@ -11758,8 +11912,10 @@ int test_restore_setup_ready_tracks_window_reads(ninfer::DeviceContext& ctx,
     }
     const auto prompt_a = text_prompt({12, 13, 14, 15});
     const auto prompt_b = text_prompt({16, 17, 18, 19});
-    const auto match_a  = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-    const auto match_b  = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_a  = disk.plan_match(
+        q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+    const auto match_b = disk.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_a || !match_b || !disk.claim(match_b->entry_id)) {
         alloc.release();
         return fail("restore-ready fixture could not claim the prefetched entry");
@@ -11791,12 +11947,12 @@ int test_restore_setup_ready_tracks_window_reads(ninfer::DeviceContext& ctx,
 
 int test_disk_fifo_evict_clears_ram_durable(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("ram-durable");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens(64, 9);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -11809,7 +11965,8 @@ int test_disk_fifo_evict_clears_ram_durable(ninfer::DeviceContext& ctx, ninfer::
         return fail("spill did not mark RAM durable");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("durable-clear match failed");
@@ -11834,7 +11991,8 @@ int test_disk_fifo_evict_clears_ram_durable(ninfer::DeviceContext& ctx, ninfer::
         alloc.release();
         return fail("emergency spill after disk FIFO-evict failed");
     }
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         alloc.release();
         return fail("re-spill after disk FIFO-evict was not hittable");
     }
@@ -11858,12 +12016,12 @@ int test_lock_does_not_wipe_tmp_before_flock(ninfer::DeviceContext& ctx,
         ::close(fd);
         return fail("could not take exclusive LOCK");
     }
-    q36::detail::KVRamCache ram(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(8ULL << 20);
     auto cfg   = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                              32ULL << 20, 4096);
     bool threw = false;
     try {
-        q36::detail::KVDiskCache second(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache second(cfg);
     } catch (const std::runtime_error& e) {
         threw = std::string(e.what()).find("locked") != std::string::npos;
     }
@@ -11881,7 +12039,9 @@ std::vector<std::uint64_t> read_manifest_ids(const fs::path& path) {
     std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(in)),
                                      std::istreambuf_iterator<char>());
     if (bytes.size() < 16) { return {}; }
-    if (std::memcmp(bytes.data(), q36::detail::kDiskManifestMagic, 8) != 0) { return {}; }
+    if (std::memcmp(bytes.data(), ninfer::runtime::kv_tiers::kDiskManifestMagic, 8) != 0) {
+        return {};
+    }
     std::uint32_t count = 0;
     std::memcpy(&count, bytes.data() + 12, 4);
     if (bytes.size() < 16 + static_cast<std::size_t>(count) * 8) { return {}; }
@@ -11895,12 +12055,12 @@ std::vector<std::uint64_t> read_manifest_ids(const fs::path& path) {
 int test_claim_does_not_hang_when_idle_spill_has_no_inflight(ninfer::DeviceContext& ctx,
                                                              ninfer::PagedKVPool& pool) {
     TmpDir dir("claim-idle-0");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> aligned(64, 4);
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
     disk.note_ram_resident(ram_b, 0);
@@ -11908,8 +12068,8 @@ int test_claim_does_not_hang_when_idle_spill_has_no_inflight(ninfer::DeviceConte
         alloc.release();
         return fail("claim-idle-0 spill of B failed");
     }
-    const auto match_b =
-        disk.plan_match(text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!match_b) {
         alloc.release();
         return fail("claim-idle-0 match of B failed");
@@ -11965,12 +12125,12 @@ int test_claim_does_not_hang_when_idle_spill_has_no_inflight(ninfer::DeviceConte
 
 int test_fifo_evict_rewrites_manifest(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("evict-man");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     std::vector<ninfer::TokenId> tokens_a(64, 1);
     std::vector<ninfer::TokenId> tokens_b(64, 2);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
@@ -11985,8 +12145,8 @@ int test_fifo_evict_rewrites_manifest(ninfer::DeviceContext& ctx, ninfer::PagedK
         alloc.release();
         return fail("evict-man spill B failed");
     }
-    const auto match_a = disk.plan_match(text_prompt(tokens_a),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
+    const auto match_a = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
     if (!match_a) {
         alloc.release();
         return fail("evict-man match A failed");
@@ -12013,7 +12173,7 @@ int test_smaller_capacity_open_persists_eviction(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     for (bool short_context : {false, true}) {
         TmpDir dir("small-cap");
-        q36::detail::KVRamCache ram(64ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
         auto alloc = pool.reserve(4);
         alloc.materialize_pages(3, ctx.stream);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -12023,7 +12183,7 @@ int test_smaller_capacity_open_persists_eviction(ninfer::DeviceContext& ctx,
         std::uint64_t id_a = 0;
         std::uint64_t id_b = 0;
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
             disk.note_ram_resident(ram_a, 0);
             if (!disk.emergency_spill_ram(ram_a)) {
@@ -12036,10 +12196,10 @@ int test_smaller_capacity_open_persists_eviction(ninfer::DeviceContext& ctx,
                 alloc.release();
                 return fail("small-cap spill B failed");
             }
-            const auto match_a = disk.plan_match(
-                text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
-            const auto match_b = disk.plan_match(
-                text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+            const auto match_a = disk.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
+            const auto match_b = disk.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
             if (!match_a || !match_b) {
                 alloc.release();
                 return fail("small-cap match failed");
@@ -12050,7 +12210,7 @@ int test_smaller_capacity_open_persists_eviction(ninfer::DeviceContext& ctx,
         }
         auto used = 0ULL;
         {
-            q36::detail::KVDiskCache measure(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache measure(cfg);
             used = measure.snapshot().used_bytes;
         }
         if (used == 0) {
@@ -12060,7 +12220,7 @@ int test_smaller_capacity_open_persists_eviction(ninfer::DeviceContext& ctx,
         cfg.capacity_bytes = used > 1 ? used - 1 : 1;
         cfg.max_context    = short_context ? 16 : 4096;
         {
-            q36::detail::KVDiskCache small(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache small(cfg);
             const auto ids      = read_manifest_ids(dir.path / "MANIFEST");
             const bool a_listed = std::find(ids.begin(), ids.end(), id_a) != ids.end();
             const bool b_listed = std::find(ids.begin(), ids.end(), id_b) != ids.end();
@@ -12076,12 +12236,12 @@ int test_smaller_capacity_open_persists_eviction(ninfer::DeviceContext& ctx,
         }
         cfg.capacity_bytes = 64ULL << 20;
         cfg.max_context    = 4096;
-        q36::detail::KVDiskCache reopened(cfg);
-        const auto hit_a = reopened.plan_match(
-            text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
-        const auto hit_b = reopened.plan_match(
-            text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
-        const int hits = (hit_a ? 1 : 0) + (hit_b ? 1 : 0);
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        const auto hit_a = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
+        const auto hit_b = reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
+        const int hits   = (hit_a ? 1 : 0) + (hit_b ? 1 : 0);
         if (hits > 1) {
             alloc.release();
             return fail("smaller-capacity eviction did not remain after reopen at full capacity");
@@ -12094,7 +12254,7 @@ int test_smaller_capacity_open_persists_eviction(ninfer::DeviceContext& ctx,
 int test_misplaced_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx,
                                               ninfer::PagedKVPool& pool) {
     TmpDir dir("slot-kind");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -12108,10 +12268,10 @@ int test_misplaced_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx,
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(64, 0x11);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier     = 3;
     rollback.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind         = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.hidden       = hidden_host.data();
     rollback.hidden_bytes = 64;
     source.ladder_heads   = {rollback};
@@ -12126,13 +12286,14 @@ int test_misplaced_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx,
                            32ULL << 20, 4096);
     std::uint64_t entry = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("slot-kind spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("slot-kind match failed");
@@ -12169,8 +12330,9 @@ int test_misplaced_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx,
                   static_cast<std::streamsize>(bytes.size()));
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("misplaced Ladder-in-rollback slot remained hittable");
         }
@@ -12190,12 +12352,12 @@ int test_misplaced_checkpoint_kind_is_skipped(ninfer::DeviceContext& ctx,
 int test_missing_current_hidden_is_not_advertised(ninfer::DeviceContext& ctx,
                                                   ninfer::PagedKVPool& pool) {
     TmpDir dir("hidden-adv");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens(64, 3);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -12204,7 +12366,8 @@ int test_missing_current_hidden_is_not_advertised(ninfer::DeviceContext& ctx,
         return fail("hidden-advert spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("hidden-advert match failed");
@@ -12232,7 +12395,7 @@ int test_missing_current_hidden_is_not_advertised(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("hidden-advert claim failed");
     }
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -12267,14 +12430,14 @@ bool disk_tree_has_regular_files(const fs::path& root) {
 int test_cancel_create_after_rename_does_not_leak(ninfer::DeviceContext& ctx,
                                                   ninfer::PagedKVPool& pool) {
     TmpDir dir("create-cancel");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
     std::vector<ninfer::TokenId> tokens(64, 4);
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         disk.test_arm_stall_after_meta_rename();
@@ -12294,8 +12457,8 @@ int test_cancel_create_after_rename_does_not_leak(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("cancelled Create left billed unique bytes");
         }
-        if (disk.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        if (disk.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("cancelled Create remained hittable");
         }
@@ -12308,9 +12471,9 @@ int test_cancel_create_after_rename_does_not_leak(ninfer::DeviceContext& ctx,
             return fail("cancelled Create left an entry directory");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("reopen resurrected a cancelled Create generation");
     }
@@ -12325,7 +12488,7 @@ int test_cancel_create_after_rename_does_not_leak(ninfer::DeviceContext& ctx,
 int test_cancel_branch_after_rename_drops_shared_refs(ninfer::DeviceContext& ctx,
                                                       ninfer::PagedKVPool& pool) {
     TmpDir dir("branch-cancel");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -12339,15 +12502,15 @@ int test_cancel_branch_after_rename_drops_shared_refs(ninfer::DeviceContext& ctx
     std::uint64_t parent_refs     = 0;
     std::size_t used_after_parent = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_p = capture_tokens(ram, pool, alloc, ctx, parent);
         disk.note_ram_resident(ram_p, 0);
         if (!disk.emergency_spill_ram(ram_p)) {
             alloc.release();
             return fail("branch-cancel parent spill failed");
         }
-        const auto match_p = disk.plan_match(text_prompt(parent),
-                                             q36::detail::prefix_hash_chain(text_prompt(parent)));
+        const auto match_p = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent))));
         if (!match_p) {
             alloc.release();
             return fail("branch-cancel parent match failed");
@@ -12389,24 +12552,26 @@ int test_cancel_branch_after_rename_drops_shared_refs(ninfer::DeviceContext& ctx
             alloc.release();
             return fail("cancelled Branch changed unique-byte billing");
         }
-        if (disk.plan_match(text_prompt(child),
-                            q36::detail::prefix_hash_chain(text_prompt(child))) &&
-            disk.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)))
+        if (disk.plan_match(q36::detail::prefix_query(
+                text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)))) &&
+            disk
+                    .plan_match(q36::detail::prefix_query(
+                        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))))
                     .value()
                     .reuse_base >= 70) {
             alloc.release();
             return fail("cancelled Branch remained hittable at the child frontier");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto hit_p = reopened.plan_match(text_prompt(parent),
-                                           q36::detail::prefix_hash_chain(text_prompt(parent)));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto hit_p = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent))));
     if (!hit_p || hit_p->entry_id != parent_id) {
         alloc.release();
         return fail("reopen lost the parent after cancelled Branch");
     }
-    const auto hit_c =
-        reopened.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+    const auto hit_c = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
     if (hit_c && hit_c->entry_id != parent_id && hit_c->reuse_base >= 70) {
         alloc.release();
         return fail("reopen resurrected a cancelled Branch generation");
@@ -12433,7 +12598,7 @@ int test_incomplete_rollback_does_not_poison_ladder_restore(ninfer::DeviceContex
     std::vector<unsigned char> conv(gdn.conv_host_image_bytes(), 0x41);
     std::vector<unsigned char> rec(gdn.recurrent_host_image_bytes(), 0x42);
     gdn.unpack_slot_from_host(0, conv.data(), rec.data(), ctx.stream);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -12449,20 +12614,20 @@ int test_incomplete_rollback_does_not_poison_ladder_restore(ninfer::DeviceContex
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     source.tail_hidden = &hidden;
     std::vector<unsigned char> hidden_host(64, 0x11);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier        = 3;
     rollback.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind            = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.conv            = conv.data();
     rollback.recurrent       = rec.data();
     rollback.conv_bytes      = conv.size();
     rollback.recurrent_bytes = rec.size();
-    q36::detail::RamLadderHead ladder = rollback;
-    ladder.kind                       = q36::detail::ContextCheckpointKind::Ladder;
-    ladder.hidden                     = hidden_host.data();
-    ladder.hidden_bytes               = 64;
-    source.ladder_heads               = {rollback, ladder};
-    auto id                           = capture_or_evict(ram, source);
+    ninfer::runtime::kv_tiers::RamLadderHead ladder = rollback;
+    ladder.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
+    ladder.hidden       = hidden_host.data();
+    ladder.hidden_bytes = 64;
+    source.ladder_heads = {rollback, ladder};
+    auto id             = capture_or_evict(ram, source);
     if (!id) {
         alloc.release();
         return fail("poison-rb capture failed");
@@ -12472,14 +12637,15 @@ int test_incomplete_rollback_does_not_poison_ladder_restore(ninfer::DeviceContex
     auto cfg         = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    32ULL << 20, 4096, ninfer::KvDiskCompress::Off, &gdn);
     cfg.hidden_bytes = 64;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("poison-rb spill failed");
     }
     auto prompt3     = text_prompt({3, 3, 3});
-    const auto match = disk.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+    const auto match = disk.plan_match(
+        q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
     if (!match || match->reuse_base != 3 ||
         match->reuse != ninfer::PrefixReusePath::RestoreContextCheckpoint) {
         alloc.release();
@@ -12500,7 +12666,7 @@ int test_incomplete_rollback_does_not_poison_ladder_restore(ninfer::DeviceContex
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {64});
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -12528,12 +12694,12 @@ int test_incomplete_rollback_does_not_poison_ladder_restore(ninfer::DeviceContex
 
 int test_shutdown_retries_failed_ram_spill(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("shut-retry");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, {4, 5, 6, 7});
     disk.note_ram_resident(ram_id, 0);
     disk.test_arm_crash_before_meta();
@@ -12551,7 +12717,8 @@ int test_shutdown_retries_failed_ram_spill(ninfer::DeviceContext& ctx, ninfer::P
         return fail("shutdown flush skipped a RAM generation whose prior spill failed");
     }
     const auto prompt = text_prompt({4, 5, 6, 7});
-    if (!disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+    if (!disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
         alloc.release();
         return fail("shutdown retry did not publish the recovered generation");
     }
@@ -12562,7 +12729,7 @@ int test_shutdown_retries_failed_ram_spill(ninfer::DeviceContext& ctx, ninfer::P
 int test_failed_entry_unlink_does_not_resurrect(ninfer::DeviceContext& ctx,
                                                 ninfer::PagedKVPool& pool) {
     TmpDir dir("unlink-res");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -12574,15 +12741,15 @@ int test_failed_entry_unlink_does_not_resurrect(ninfer::DeviceContext& ctx,
     std::uint64_t parent_id = 0;
     std::uint64_t child_id  = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_p = capture_tokens(ram, pool, alloc, ctx, parent);
         disk.note_ram_resident(ram_p, 0);
         if (!disk.emergency_spill_ram(ram_p)) {
             alloc.release();
             return fail("unlink-res parent spill failed");
         }
-        const auto parent_match = disk.plan_match(
-            text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent)));
+        const auto parent_match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent))));
         if (!parent_match) {
             alloc.release();
             return fail("unlink-res parent match failed");
@@ -12595,8 +12762,8 @@ int test_failed_entry_unlink_does_not_resurrect(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("unlink-res child spill failed");
         }
-        const auto child_match =
-            disk.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+        const auto child_match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
         if (!child_match || child_match->entry_id == parent_id) {
             alloc.release();
             return fail("unlink-res child match failed");
@@ -12615,15 +12782,15 @@ int test_failed_entry_unlink_does_not_resurrect(ninfer::DeviceContext& ctx,
         disk.release(parent_id);
         disk.wait_idle_and_fsync();
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto parent_hit = reopened.plan_match(
-        text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent)));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto parent_hit = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(parent), q36::detail::prefix_hash_chain(text_prompt(parent))));
     if (!parent_hit || parent_hit->entry_id != parent_id) {
         alloc.release();
         return fail("unlink-res lost the parent generation");
     }
-    const auto child_hit =
-        reopened.plan_match(text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child)));
+    const auto child_hit = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(child), q36::detail::prefix_hash_chain(text_prompt(child))));
     if (child_hit && child_hit->entry_id == child_id && child_hit->reuse_base >= 70) {
         alloc.release();
         return fail("failed entry-dir unlink resurrected the evicted child");
@@ -12650,7 +12817,7 @@ int test_oversized_state_object_does_not_abort_restore(ninfer::DeviceContext& ct
     std::vector<unsigned char> conv(gdn.conv_host_image_bytes(), 0x41);
     std::vector<unsigned char> rec(gdn.recurrent_host_image_bytes(), 0x42);
     gdn.unpack_slot_from_host(0, conv.data(), rec.data(), ctx.stream);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -12670,13 +12837,14 @@ int test_oversized_state_object_does_not_abort_restore(ninfer::DeviceContext& ct
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096, ninfer::KvDiskCompress::Off, &gdn);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     disk.note_ram_resident(*id, 0);
     if (!disk.emergency_spill_ram(*id)) {
         alloc.release();
         return fail("huge-state spill failed");
     }
-    const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("huge-state match failed");
@@ -12686,8 +12854,8 @@ int test_oversized_state_object_does_not_abort_restore(ninfer::DeviceContext& ct
         alloc.release();
         return fail("huge-state did not persist current GDN");
     }
-    const auto gdn_loc =
-        packed_object_location(dir.path, q36::detail::DiskObjectKind::State, meta.current_gdn_id);
+    const auto gdn_loc = packed_object_location(
+        dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, meta.current_gdn_id);
     const int fd = gdn_loc ? ::open(gdn_loc->path.c_str(), O_RDWR) : -1;
     if (fd < 0) {
         alloc.release();
@@ -12705,7 +12873,7 @@ int test_oversized_state_object_does_not_abort_restore(ninfer::DeviceContext& ct
     }
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text             = &dest;
     target.text_pool        = &pool;
     target.text_dst_pages   = 1;
@@ -12737,12 +12905,12 @@ int test_oversized_state_object_does_not_abort_restore(ninfer::DeviceContext& ct
 int test_cancel_create_fsync_does_not_hold_mutex(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     TmpDir dir("cancel-fsync");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     std::vector<ninfer::TokenId> tokens(64, 4);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -12756,13 +12924,14 @@ int test_cancel_create_fsync_does_not_hold_mutex(ninfer::DeviceContext& ctx,
     bool entered = false;
     bool prompt  = false;
     {
-        UnlockedIoHold fsync(disk, q36::detail::DiskUnlockedIo::StoreDirFsync);
+        UnlockedIoHold fsync(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::StoreDirFsync);
         std::jthread canceller([&] { disk.cancel_idle_spill(); });
         entered = fsync.entered();
         if (entered) {
             fsync.arm();
             const auto unrelated = text_prompt({1, 2, 3, 4});
-            (void)disk.plan_match(unrelated, q36::detail::prefix_hash_chain(unrelated));
+            (void)disk.plan_match(
+                q36::detail::prefix_query(unrelated, q36::detail::prefix_hash_chain(unrelated)));
             prompt = fsync.disarm();
         }
         fsync.release();
@@ -12783,7 +12952,7 @@ int test_cancel_create_fsync_does_not_hold_mutex(ninfer::DeviceContext& ctx,
 int test_refresh_does_not_evict_self_before_commit(ninfer::DeviceContext& ctx,
                                                    ninfer::PagedKVPool& pool) {
     TmpDir dir("refresh-self");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(1, ctx.stream);
     std::vector<ninfer::TokenId> tokens{4, 5, 6, 7};
@@ -12792,15 +12961,15 @@ int test_refresh_does_not_evict_self_before_commit(ninfer::DeviceContext& ctx,
     std::size_t used = 0;
     std::uint64_t entry_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("refresh-self first spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("refresh-self first match failed");
@@ -12826,7 +12995,7 @@ int test_refresh_does_not_evict_self_before_commit(ninfer::DeviceContext& ctx,
     }
     ctx.synchronize_all();
     ram.wait_pending_copies();
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     ram.set_disk_entry_id(*ram_id, entry_id);
     disk.note_ram_resident(*ram_id, entry_id);
     disk.test_arm_crash_before_meta();
@@ -12835,8 +13004,8 @@ int test_refresh_does_not_evict_self_before_commit(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("refresh FIFO-evicted its own committed generation");
     }
-    const auto hit =
-        disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+    const auto hit = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
     if (!hit || hit->entry_id != entry_id) {
         alloc.release();
         return fail("refresh evicted its committed generation before the replacement was durable");
@@ -12849,22 +13018,22 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
                                                   ninfer::PagedKVPool& pool) {
     auto spill_one = [&](const fs::path& location, std::uint64_t& ledger_id,
                          std::uint64_t& identity_id, std::uint64_t& entry_id) -> int {
-        q36::detail::KVRamCache ram(16ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
         auto alloc = pool.reserve(2);
         alloc.materialize_pages(1, ctx.stream);
         auto cfg = disk_config(location, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                32ULL << 20, 4096);
         std::vector<ninfer::TokenId> tokens{2, 3, 4, 5};
         {
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
             disk.note_ram_resident(ram_id, 0);
             if (!disk.emergency_spill_ram(ram_id)) {
                 alloc.release();
                 return fail("huge-host spill failed");
             }
-            const auto match = disk.plan_match(text_prompt(tokens),
-                                               q36::detail::prefix_hash_chain(text_prompt(tokens)));
+            const auto match = disk.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
             if (!match) {
                 alloc.release();
                 return fail("huge-host match failed");
@@ -12884,20 +13053,21 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
         if (const int rc = spill_one(dir.path, ledger_id, identity_id, entry_id); rc != 0) {
             return rc;
         }
-        const auto ledger =
-            packed_object_location(dir.path, q36::detail::DiskObjectKind::Ledger, ledger_id);
+        const auto ledger = packed_object_location(
+            dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Ledger, ledger_id);
         const int fd = ledger ? ::open(ledger->path.c_str(), O_RDWR) : -1;
         if (fd < 0) { return fail("huge-host could not open the ledger"); }
         const int truncated = ::ftruncate(fd, static_cast<off_t>(1ULL << 40));
         ::close(fd);
         if (truncated != 0) { return fail("huge-host could not extend the ledger"); }
-        q36::detail::KVRamCache ram(16ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                32ULL << 20, 4096);
         try {
-            q36::detail::KVDiskCache reopened(cfg);
-            if (!reopened.plan_match(text_prompt({2, 3, 4, 5}),
-                                     q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5})))) {
+            ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+            if (!reopened.plan_match(q36::detail::prefix_query(
+                    text_prompt({2, 3, 4, 5}),
+                    q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5}))))) {
                 return fail("oversized pack tail invalidated its bounded ledger extent");
             }
         } catch (const std::exception& e) {
@@ -12912,20 +13082,21 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
             return rc;
         }
         if (identity_id == 0) { return fail("huge-ident stored no identity"); }
-        const auto identity =
-            packed_object_location(dir.path, q36::detail::DiskObjectKind::Identity, identity_id);
+        const auto identity = packed_object_location(
+            dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Identity, identity_id);
         const int fd = identity ? ::open(identity->path.c_str(), O_RDWR) : -1;
         if (fd < 0) { return fail("huge-host could not open identity"); }
         const int truncated = ::ftruncate(fd, static_cast<off_t>(1ULL << 40));
         ::close(fd);
         if (truncated != 0) { return fail("huge-host could not extend identity"); }
-        q36::detail::KVRamCache ram(16ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                32ULL << 20, 4096);
         try {
-            q36::detail::KVDiskCache reopened(cfg);
-            if (!reopened.plan_match(text_prompt({2, 3, 4, 5}),
-                                     q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5})))) {
+            ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+            if (!reopened.plan_match(q36::detail::prefix_query(
+                    text_prompt({2, 3, 4, 5}),
+                    q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5}))))) {
                 return fail("oversized pack tail invalidated its bounded identity extent");
             }
         } catch (const std::exception& e) {
@@ -12940,8 +13111,8 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
             return rc;
         }
         std::vector<std::uint8_t> man(16 + 4, 0);
-        std::memcpy(man.data(), q36::detail::kDiskManifestMagic, 8);
-        const std::uint32_t version = q36::detail::kDiskFormatVersion;
+        std::memcpy(man.data(), ninfer::runtime::kv_tiers::kDiskManifestMagic, 8);
+        const std::uint32_t version = ninfer::runtime::kv_tiers::kDiskFormatVersion;
         const std::uint32_t n       = 0xffffffffu;
         std::memcpy(man.data() + 8, &version, 4);
         std::memcpy(man.data() + 12, &n, 4);
@@ -12950,13 +13121,14 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
             out.write(reinterpret_cast<const char*>(man.data()),
                       static_cast<std::streamsize>(man.size()));
         }
-        q36::detail::KVRamCache ram(16ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                32ULL << 20, 4096);
         try {
-            q36::detail::KVDiskCache reopened(cfg);
-            if (!reopened.plan_match(text_prompt({2, 3, 4, 5}),
-                                     q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5})))) {
+            ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+            if (!reopened.plan_match(q36::detail::prefix_query(
+                    text_prompt({2, 3, 4, 5}),
+                    q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5}))))) {
                 return fail("torn MANIFEST count did not rebuild from entries/");
             }
         } catch (const std::exception& e) {
@@ -12983,13 +13155,14 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
             out.write(reinterpret_cast<const char*>(bytes.data()),
                       static_cast<std::streamsize>(bytes.size()));
         }
-        q36::detail::KVRamCache ram(16ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                32ULL << 20, 4096);
         try {
-            q36::detail::KVDiskCache reopened(cfg);
-            if (reopened.plan_match(text_prompt({2, 3, 4, 5}),
-                                    q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5})))) {
+            ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+            if (reopened.plan_match(q36::detail::prefix_query(
+                    text_prompt({2, 3, 4, 5}),
+                    q36::detail::prefix_hash_chain(text_prompt({2, 3, 4, 5}))))) {
                 return fail("huge meta page-vector count remained hittable");
             }
         } catch (const std::exception& e) {
@@ -13003,7 +13176,7 @@ int test_oversized_host_files_are_skipped_on_open(ninfer::DeviceContext& ctx,
 int test_tombstone_survives_failed_entries_unlink(ninfer::DeviceContext& ctx,
                                                   ninfer::PagedKVPool& pool) {
     TmpDir dir("tombstone");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13011,15 +13184,15 @@ int test_tombstone_survives_failed_entries_unlink(ninfer::DeviceContext& ctx,
     std::vector<ninfer::TokenId> tokens(64, 9);
     std::uint64_t entry_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("tombstone spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("tombstone match failed");
@@ -13036,9 +13209,9 @@ int test_tombstone_survives_failed_entries_unlink(ninfer::DeviceContext& ctx,
         }
         disk.wait_idle_and_fsync();
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("failed entries/ unlink resurrected a tombstoned generation");
     }
@@ -13049,7 +13222,7 @@ int test_tombstone_survives_failed_entries_unlink(ninfer::DeviceContext& ctx,
 int test_text_kv_valid_cannot_hide_short_pages(ninfer::DeviceContext& ctx,
                                                ninfer::PagedKVPool& pool) {
     TmpDir dir("kv-valid");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13058,15 +13231,15 @@ int test_text_kv_valid_cannot_hide_short_pages(ninfer::DeviceContext& ctx,
     std::uint64_t entry_id = 0;
     std::size_t page_bytes = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("kv-valid spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match || match->reuse_base != 128) {
             alloc.release();
             return fail("kv-valid match failed");
@@ -13099,9 +13272,9 @@ int test_text_kv_valid_cannot_hide_short_pages(ninfer::DeviceContext& ctx,
         out.write(reinterpret_cast<const char*>(bytes.data()),
                   static_cast<std::streamsize>(bytes.size()));
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("short page vector hidden by text_kv_valid remained hittable");
     }
@@ -13112,7 +13285,7 @@ int test_text_kv_valid_cannot_hide_short_pages(ninfer::DeviceContext& ctx,
 int test_tombstone_does_not_poison_reused_ids(ninfer::DeviceContext& ctx,
                                               ninfer::PagedKVPool& pool) {
     TmpDir dir("tomb-reuse");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13121,15 +13294,15 @@ int test_tombstone_does_not_poison_reused_ids(ninfer::DeviceContext& ctx,
     std::vector<ninfer::TokenId> second(64, 11);
     std::uint64_t first_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, first);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("tomb-reuse first spill failed");
         }
-        const auto match =
-            disk.plan_match(text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))));
         if (!match) {
             alloc.release();
             return fail("tomb-reuse first match failed");
@@ -13143,15 +13316,15 @@ int test_tombstone_does_not_poison_reused_ids(ninfer::DeviceContext& ctx,
     }
     std::uint64_t second_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, second);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("tomb-reuse second spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(second),
-                                           q36::detail::prefix_hash_chain(text_prompt(second)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second))));
         if (!match) {
             alloc.release();
             return fail("tomb-reuse second match failed");
@@ -13162,14 +13335,14 @@ int test_tombstone_does_not_poison_reused_ids(ninfer::DeviceContext& ctx,
             return fail("new spill reused a tombstoned entry id");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(first),
-                            q36::detail::prefix_hash_chain(text_prompt(first)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))))) {
         alloc.release();
         return fail("tombstoned first generation was resurrected");
     }
-    if (!reopened.plan_match(text_prompt(second),
-                             q36::detail::prefix_hash_chain(text_prompt(second)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second))))) {
         alloc.release();
         return fail("new generation after a leftover tombstone was not hittable");
     }
@@ -13179,7 +13352,7 @@ int test_tombstone_does_not_poison_reused_ids(ninfer::DeviceContext& ctx,
 
 int test_listed_tombstone_is_not_loaded(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("tomb-listed");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13188,7 +13361,7 @@ int test_listed_tombstone_is_not_loaded(ninfer::DeviceContext& ctx, ninfer::Page
     const auto man = dir.path / "MANIFEST";
     const auto bak = dir.path / "MANIFEST.bak";
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
@@ -13204,9 +13377,9 @@ int test_listed_tombstone_is_not_loaded(ninfer::DeviceContext& ctx, ninfer::Page
         }
     }
     fs::copy_file(bak, man, fs::copy_options::overwrite_existing);
-    q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("stale MANIFEST resurrected a tombstoned generation");
     }
@@ -13217,7 +13390,7 @@ int test_listed_tombstone_is_not_loaded(ninfer::DeviceContext& ctx, ninfer::Page
 int test_tombstone_write_failure_does_not_unlink(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     TmpDir dir("tomb-fail");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13225,15 +13398,15 @@ int test_tombstone_write_failure_does_not_unlink(ninfer::DeviceContext& ctx,
     std::vector<ninfer::TokenId> tokens(64, 9);
     std::uint64_t entry_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("tomb-fail spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("tomb-fail match failed");
@@ -13249,9 +13422,9 @@ int test_tombstone_write_failure_does_not_unlink(ninfer::DeviceContext& ctx,
             return fail("tombstone write failure still destroyed the entry directory");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    if (!reopened.plan_match(text_prompt(tokens),
-                             q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("generation unlinked without a durable tombstone was lost");
     }
@@ -13262,7 +13435,7 @@ int test_tombstone_write_failure_does_not_unlink(ninfer::DeviceContext& ctx,
 int test_rollback_after_rename_keeps_previous(ninfer::DeviceContext& ctx,
                                               ninfer::PagedKVPool& pool) {
     TmpDir dir("rollback-rename");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13272,15 +13445,15 @@ int test_rollback_after_rename_keeps_previous(ninfer::DeviceContext& ctx,
     extended.push_back(0);
     extended.resize(128, 5);
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
         disk.note_ram_resident(ram_b, 0);
         if (!disk.emergency_spill_ram(ram_b)) {
             alloc.release();
             return fail("rollback-rename spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("rollback-rename match of B failed");
@@ -13302,13 +13475,13 @@ int test_rollback_after_rename_keeps_previous(ninfer::DeviceContext& ctx,
         }
         disk.cancel_idle_spill();
         disk.wait_idle_and_fsync();
-        const auto live128 = disk.plan_match(text_prompt(extended),
-                                             q36::detail::prefix_hash_chain(text_prompt(extended)));
+        const auto live128 = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
         if (live128 && live128->reuse_base == 128) {
             alloc.release();
             return fail("post-rollback-rename failure published the new generation in memory");
         }
-        if (!packed_object_location(dir.path, q36::detail::DiskObjectKind::Main,
+        if (!packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main,
                                     disk.test_main_page_ids(match_b->entry_id).front())) {
             alloc.release();
             return fail("uncertain rollback durability deleted objects of the new generation");
@@ -13322,11 +13495,11 @@ int test_rollback_after_rename_keeps_previous(ninfer::DeviceContext& ctx,
             return fail("uncertain rollback leaked a RAM I/O pin");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    const auto hit64  = reopened.plan_match(text_prompt(aligned),
-                                            q36::detail::prefix_hash_chain(text_prompt(aligned)));
-    const auto hit128 = reopened.plan_match(text_prompt(extended),
-                                            q36::detail::prefix_hash_chain(text_prompt(extended)));
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    const auto hit64  = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
+    const auto hit128 = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
     if (!hit64 || hit64->reuse_base != 64) {
         alloc.release();
         return fail("rollback after rename did not keep the previous generation");
@@ -13341,7 +13514,7 @@ int test_rollback_after_rename_keeps_previous(ninfer::DeviceContext& ctx,
 
 int test_wrong_hidden_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("hidden-sz");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -13366,13 +13539,14 @@ int test_wrong_hidden_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedK
     cfg.hidden_bytes = 64;
     std::uint64_t hidden_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("hidden-sz spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("hidden-sz match failed");
@@ -13383,22 +13557,23 @@ int test_wrong_hidden_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedK
             return fail("hidden-sz did not persist tail hidden");
         }
     }
-    std::vector<std::uint8_t> hdr(q36::detail::kDiskCodecHeaderBytes);
-    if (!packed_read_prefix(dir.path, q36::detail::DiskObjectKind::State, hidden_id, hdr.data(),
-                            hdr.size())) {
+    std::vector<std::uint8_t> hdr(ninfer::runtime::kv_tiers::kDiskCodecHeaderBytes);
+    if (!packed_read_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, hidden_id,
+                            hdr.data(), hdr.size())) {
         alloc.release();
         return fail("hidden-sz state object is truncated");
     }
     const std::uint64_t wrong = 8;
     std::memcpy(hdr.data() + 4, &wrong, 8);
     std::memcpy(hdr.data() + 12, &wrong, 8);
-    if (!packed_write_prefix(dir.path, q36::detail::DiskObjectKind::State, hidden_id, hdr.data(),
-                             hdr.size())) {
+    if (!packed_write_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, hidden_id,
+                             hdr.data(), hdr.size())) {
         return fail("hidden-sz could not patch pack");
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("wrong hidden decoded size remained hittable");
         }
@@ -13414,7 +13589,7 @@ int test_wrong_hidden_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedK
 int test_huge_identity_token_count_is_skipped(ninfer::DeviceContext& ctx,
                                               ninfer::PagedKVPool& pool) {
     TmpDir dir("ident-cnt");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13422,15 +13597,15 @@ int test_huge_identity_token_count_is_skipped(ninfer::DeviceContext& ctx,
     std::vector<ninfer::TokenId> tokens{2, 3, 4, 5};
     std::uint64_t identity_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("ident-cnt spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("ident-cnt match failed");
@@ -13446,15 +13621,15 @@ int test_huge_identity_token_count_is_skipped(ninfer::DeviceContext& ctx,
     std::array<std::uint8_t, 8> identity_hdr{};
     std::memcpy(identity_hdr.data(), &huge, 4);
     std::memcpy(identity_hdr.data() + 4, &item_count, 4);
-    if (!packed_write_prefix(dir.path, q36::detail::DiskObjectKind::Identity, identity_id,
-                             identity_hdr.data(), identity_hdr.size())) {
+    if (!packed_write_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Identity,
+                             identity_id, identity_hdr.data(), identity_hdr.size())) {
         alloc.release();
         return fail("ident-cnt could not patch pack");
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(text_prompt(tokens),
-                                q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("huge identity token count remained hittable");
         }
@@ -13484,7 +13659,7 @@ int test_huge_compressed_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
     std::vector<unsigned char> conv(gdn.conv_host_image_bytes(), 0x41);
     std::vector<unsigned char> rec(gdn.recurrent_host_image_bytes(), 0x42);
     gdn.unpack_slot_from_host(0, conv.data(), rec.data(), ctx.stream);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -13506,13 +13681,14 @@ int test_huge_compressed_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
                            32ULL << 20, 4096, ninfer::KvDiskCompress::Off, &gdn);
     std::uint64_t gdn_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("huge-cmp spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match) {
             alloc.release();
             return fail("huge-cmp match failed");
@@ -13523,21 +13699,22 @@ int test_huge_compressed_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
             return fail("huge-cmp did not persist current GDN");
         }
     }
-    std::vector<std::uint8_t> hdr(q36::detail::kDiskCodecHeaderBytes);
-    if (!packed_read_prefix(dir.path, q36::detail::DiskObjectKind::State, gdn_id, hdr.data(),
-                            hdr.size())) {
+    std::vector<std::uint8_t> hdr(ninfer::runtime::kv_tiers::kDiskCodecHeaderBytes);
+    if (!packed_read_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, gdn_id,
+                            hdr.data(), hdr.size())) {
         alloc.release();
         return fail("huge-cmp state object is truncated");
     }
     const std::uint64_t huge_cmp = (64ULL << 20) + 1;
     std::memcpy(hdr.data() + 12, &huge_cmp, 8);
-    if (!packed_write_prefix(dir.path, q36::detail::DiskObjectKind::State, gdn_id, hdr.data(),
-                             hdr.size())) {
+    if (!packed_write_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::State, gdn_id,
+                             hdr.data(), hdr.size())) {
         return fail("huge-cmp could not patch pack");
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
             alloc.release();
             return fail("huge compressed size remained hittable");
         }
@@ -13552,14 +13729,14 @@ int test_huge_compressed_size_is_skipped(ninfer::DeviceContext& ctx, ninfer::Pag
 
 int test_index_scan_is_capped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("scan-cap");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            32ULL << 20, 4096);
     std::vector<ninfer::TokenId> tokens{2, 3, 4, 5};
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
@@ -13572,9 +13749,9 @@ int test_index_scan_is_capped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
     }
     cfg.max_index_entries = 2;
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (!reopened.plan_match(text_prompt(tokens),
-                                 q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (!reopened.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("capped index scan dropped the committed generation");
         }
@@ -13590,22 +13767,22 @@ int test_index_scan_is_capped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
 int test_tombstone_survives_until_manifest_persist(ninfer::DeviceContext& ctx,
                                                    ninfer::PagedKVPool& pool) {
     TmpDir dir("tomb-persist");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
     std::vector<ninfer::TokenId> tokens(64, 9);
     std::uint64_t entry_id = 0;
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
     if (!disk.emergency_spill_ram(ram_id)) {
         alloc.release();
         return fail("tomb-persist spill failed");
     }
-    const auto match =
-        disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+    const auto match = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
     if (!match) {
         alloc.release();
         return fail("tomb-persist match failed");
@@ -13630,7 +13807,7 @@ int test_tombstone_survives_until_manifest_persist(ninfer::DeviceContext& ctx,
 int test_capped_extra_object_ids_are_not_reused(ninfer::DeviceContext& ctx,
                                                 ninfer::PagedKVPool& pool) {
     TmpDir dir("obj-hw");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13638,15 +13815,15 @@ int test_capped_extra_object_ids_are_not_reused(ninfer::DeviceContext& ctx,
     std::vector<ninfer::TokenId> first{2, 3, 4, 5};
     std::uint64_t high_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, first);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("obj-hw first spill failed");
         }
-        const auto match =
-            disk.plan_match(text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))));
         if (!match) {
             alloc.release();
             return fail("obj-hw first match failed");
@@ -13662,7 +13839,7 @@ int test_capped_extra_object_ids_are_not_reused(ninfer::DeviceContext& ctx,
     fs::create_directories(dir.path / "entries" / "99");
     cfg.max_index_entries = 1;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id =
             capture_tokens(ram, pool, alloc, ctx, std::vector<ninfer::TokenId>{9, 8, 7, 6});
         disk.note_ram_resident(ram_id, 0);
@@ -13673,9 +13850,9 @@ int test_capped_extra_object_ids_are_not_reused(ninfer::DeviceContext& ctx,
     }
     cfg.max_index_entries = 4096;
     {
-        q36::detail::KVDiskCache disk(cfg);
-        const auto match = disk.plan_match(
-            text_prompt({9, 8, 7, 6}), q36::detail::prefix_hash_chain(text_prompt({9, 8, 7, 6})));
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt({9, 8, 7, 6}), q36::detail::prefix_hash_chain(text_prompt({9, 8, 7, 6}))));
         if (!match) {
             alloc.release();
             return fail("capped high-water spill did not reopen");
@@ -13686,7 +13863,8 @@ int test_capped_extra_object_ids_are_not_reused(ninfer::DeviceContext& ctx,
             return fail("object-map high-water reused an id after capped reopen");
         }
     }
-    if (packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, high_id + 1)) {
+    if (packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main,
+                               high_id + 1)) {
         alloc.release();
         return fail("object-map fabricated an uncommitted high-water object");
     }
@@ -13696,7 +13874,7 @@ int test_capped_extra_object_ids_are_not_reused(ninfer::DeviceContext& ctx,
 
 int test_failed_object_write_does_not_leak(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("obj-fail");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg        = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13709,7 +13887,7 @@ int test_failed_object_write_does_not_leak(ninfer::DeviceContext& ctx, ninfer::P
         }
         return n;
     };
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const auto ram_id =
         capture_tokens(ram, pool, alloc, ctx, std::vector<ninfer::TokenId>{2, 3, 4, 5});
     disk.note_ram_resident(ram_id, 0);
@@ -13729,7 +13907,7 @@ int test_failed_object_write_does_not_leak(ninfer::DeviceContext& ctx, ninfer::P
 
 int test_kind_conflict_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("kind-col");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13738,15 +13916,15 @@ int test_kind_conflict_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
     std::uint64_t entry_id = 0;
     std::uint64_t page_id  = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("kind-col spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("kind-col match failed");
@@ -13759,9 +13937,9 @@ int test_kind_conflict_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
         }
         page_id = pages.front();
     }
-    std::vector<std::uint8_t> blob(q36::detail::kDiskCodecHeaderBytes + 8, 0);
-    blob[0]                   = 0;
-    blob[1]                   = static_cast<std::uint8_t>(q36::detail::DiskStateKind::TailHidden);
+    std::vector<std::uint8_t> blob(ninfer::runtime::kv_tiers::kDiskCodecHeaderBytes + 8, 0);
+    blob[0] = 0;
+    blob[1] = static_cast<std::uint8_t>(ninfer::runtime::kv_tiers::DiskStateKind::TailHidden);
     const std::uint64_t eight = 8;
     std::memcpy(blob.data() + 4, &eight, 8);
     std::memcpy(blob.data() + 12, &eight, 8);
@@ -13790,9 +13968,9 @@ int test_kind_conflict_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
                   static_cast<std::streamsize>(meta.size()));
     }
     try {
-        q36::detail::KVDiskCache reopened(cfg);
-        if (reopened.plan_match(text_prompt(tokens),
-                                q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+        ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+        if (reopened.plan_match(q36::detail::prefix_query(
+                text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
             alloc.release();
             return fail("conflicting object-kind namespaces remained hittable");
         }
@@ -13807,7 +13985,7 @@ int test_kind_conflict_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPoo
 
 int test_short_text_kv_valid_is_skipped(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("kv-short");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13815,15 +13993,15 @@ int test_short_text_kv_valid_is_skipped(ninfer::DeviceContext& ctx, ninfer::Page
     std::vector<ninfer::TokenId> tokens(128, 3);
     std::uint64_t entry_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("kv-short spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match || match->reuse_base != 128) {
             alloc.release();
             return fail("kv-short match failed");
@@ -13846,9 +14024,9 @@ int test_short_text_kv_valid_is_skipped(ninfer::DeviceContext& ctx, ninfer::Page
         out.write(reinterpret_cast<const char*>(bytes.data()),
                   static_cast<std::streamsize>(bytes.size()));
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("text_kv_valid shorter than execution_frontier remained hittable");
     }
@@ -13859,7 +14037,7 @@ int test_short_text_kv_valid_is_skipped(ninfer::DeviceContext& ctx, ninfer::Page
 int test_skipped_corrupt_ids_do_not_poison_valid_entry(ninfer::DeviceContext& ctx,
                                                        ninfer::PagedKVPool& pool) {
     TmpDir dir("skip-poison");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13869,15 +14047,15 @@ int test_skipped_corrupt_ids_do_not_poison_valid_entry(ninfer::DeviceContext& ct
     std::uint64_t long_id    = 0;
     std::uint64_t short_page = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_long = capture_tokens(ram, pool, alloc, ctx, long_chat);
         disk.note_ram_resident(ram_long, 0);
         if (!disk.emergency_spill_ram(ram_long)) {
             alloc.release();
             return fail("skip-poison long spill failed");
         }
-        const auto long_match = disk.plan_match(
-            text_prompt(long_chat), q36::detail::prefix_hash_chain(text_prompt(long_chat)));
+        const auto long_match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(long_chat), q36::detail::prefix_hash_chain(text_prompt(long_chat))));
         if (!long_match) {
             alloc.release();
             return fail("skip-poison long match failed");
@@ -13889,8 +14067,8 @@ int test_skipped_corrupt_ids_do_not_poison_valid_entry(ninfer::DeviceContext& ct
             alloc.release();
             return fail("skip-poison short spill failed");
         }
-        const auto short_match = disk.plan_match(
-            text_prompt(short_chat), q36::detail::prefix_hash_chain(text_prompt(short_chat)));
+        const auto short_match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(short_chat), q36::detail::prefix_hash_chain(text_prompt(short_chat))));
         if (!short_match) {
             alloc.release();
             return fail("skip-poison short match failed");
@@ -13919,9 +14097,9 @@ int test_skipped_corrupt_ids_do_not_poison_valid_entry(ninfer::DeviceContext& ct
                   static_cast<std::streamsize>(meta.size()));
     }
     cfg.max_context = 16;
-    q36::detail::KVDiskCache reopened(cfg);
-    if (!reopened.plan_match(text_prompt(short_chat),
-                             q36::detail::prefix_hash_chain(text_prompt(short_chat)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(short_chat), q36::detail::prefix_hash_chain(text_prompt(short_chat))))) {
         alloc.release();
         return fail("valid entry was poisoned by a skipped too-long tree");
     }
@@ -13931,7 +14109,7 @@ int test_skipped_corrupt_ids_do_not_poison_valid_entry(ninfer::DeviceContext& ct
 
 int test_eviction_reclaims_pack_extent(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("unlink-obj");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13940,15 +14118,15 @@ int test_eviction_reclaims_pack_extent(ninfer::DeviceContext& ctx, ninfer::Paged
     std::uint64_t entry_id = 0;
     std::uint64_t page_id  = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("unlink-obj spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("unlink-obj match failed");
@@ -13964,8 +14142,8 @@ int test_eviction_reclaims_pack_extent(ninfer::DeviceContext& ctx, ninfer::Paged
             alloc.release();
             return fail("unlink-obj evict failed");
         }
-        const auto location =
-            packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, page_id);
+        const auto location = packed_object_location(
+            dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page_id);
         if (location) {
             alloc.release();
             return fail("packed eviction retained a retired object mapping");
@@ -13976,7 +14154,7 @@ int test_eviction_reclaims_pack_extent(ninfer::DeviceContext& ctx, ninfer::Paged
         return fail("packed eviction left a completed tombstone");
     }
     const auto location =
-        packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, page_id);
+        packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, page_id);
     if (location) {
         alloc.release();
         return fail("packed eviction retained a dead extent mapping");
@@ -13988,7 +14166,7 @@ int test_eviction_reclaims_pack_extent(ninfer::DeviceContext& ctx, ninfer::Paged
 int test_ledger_frontier_must_be_execution_plus_one(ninfer::DeviceContext& ctx,
                                                     ninfer::PagedKVPool& pool) {
     TmpDir dir("ledger-f");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -13996,15 +14174,15 @@ int test_ledger_frontier_must_be_execution_plus_one(ninfer::DeviceContext& ctx,
     std::vector<ninfer::TokenId> tokens{2, 3, 4, 5};
     std::uint64_t entry_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("ledger-f spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("ledger-f match failed");
@@ -14031,9 +14209,9 @@ int test_ledger_frontier_must_be_execution_plus_one(ninfer::DeviceContext& ctx,
         out.write(reinterpret_cast<const char*>(bytes.data()),
                   static_cast<std::streamsize>(bytes.size()));
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(tokens),
-                            q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("ledger_frontier == execution_frontier remained hittable");
     }
@@ -14056,7 +14234,7 @@ int test_mtp_frontier_beyond_valid_backend_is_not_reused(ninfer::DeviceContext& 
     fill_logical_pages(text, text_alloc, 67);
     fill_logical_pages(backend, backend_alloc, 91);
     TmpDir dir("mtp-short");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     std::vector<ninfer::TokenId> t129(129, 42);
     auto prompt   = text_prompt(t129);
     auto retained = prompt;
@@ -14076,16 +14254,18 @@ int test_mtp_frontier_beyond_valid_backend_is_not_reused(ninfer::DeviceContext& 
     ram.wait_pending_copies();
     auto cfg = disk_config(dir.path, ram, text, &backend, ninfer::SpeculativeBackend::Mtp,
                            64ULL << 20, 4096);
-    const q36::detail::ReuseBackendPolicy policy{ninfer::SpeculativeBackend::Mtp, true, false};
+    const ninfer::runtime::kv_tiers::ReuseBackendPolicy policy{ninfer::SpeculativeBackend::Mtp,
+                                                               true, false};
     {
-        q36::detail::KVDiskCache disk(std::move(cfg));
+        ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             text_alloc.release();
             backend_alloc.release();
             return fail("mtp-short spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt), policy);
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt), policy));
         if (match) {
             text_alloc.release();
             backend_alloc.release();
@@ -14099,8 +14279,9 @@ int test_mtp_frontier_beyond_valid_backend_is_not_reused(ninfer::DeviceContext& 
     }
     auto cfg2 = disk_config(dir.path, ram, text, &backend, ninfer::SpeculativeBackend::Mtp,
                             64ULL << 20, 4096);
-    q36::detail::KVDiskCache reopened(cfg2);
-    if (reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt), policy)) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg2);
+    if (reopened.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt), policy))) {
         text_alloc.release();
         backend_alloc.release();
         return fail("MTP frontier beyond valid backend was reusable after reopen");
@@ -14114,7 +14295,7 @@ int test_fingerprint_state_over_64mib_is_accepted(ninfer::DeviceContext& ctx,
                                                   ninfer::PagedKVPool& pool) {
     TmpDir dir("big-state");
     constexpr std::uint64_t hidden_bytes = 65ULL << 20;
-    q36::detail::KVRamCache ram(192ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(192ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     fill_logical_pages(pool, alloc, 0x91);
@@ -14129,7 +14310,7 @@ int test_fingerprint_state_over_64mib_is_accepted(ninfer::DeviceContext& ctx,
     const std::vector<ninfer::TokenId> tokens_b(64, 89);
     std::uint64_t entry_b = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_a = capture_tokens_hidden(ram, pool, alloc, ctx, tokens_a, hidden);
         disk.note_ram_resident(ram_a, 0);
         if (!disk.emergency_spill_ram(ram_a)) {
@@ -14142,8 +14323,8 @@ int test_fingerprint_state_over_64mib_is_accepted(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("big-state spill B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                             q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
         if (!match_b) {
             alloc.release();
             return fail("big-state match B failed");
@@ -14154,9 +14335,10 @@ int test_fingerprint_state_over_64mib_is_accepted(ninfer::DeviceContext& ctx,
             return fail("big-state could not evict A");
         }
     }
-    q36::detail::KVDiskCache reopened(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
     const auto prompt_b = text_prompt(tokens_b);
-    const auto match_b  = reopened.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+    const auto match_b  = reopened.plan_match(
+        q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
     if (!match_b || match_b->entry_id != entry_b) {
         alloc.release();
         return fail("big-state reopen lost B");
@@ -14167,7 +14349,7 @@ int test_fingerprint_state_over_64mib_is_accepted(ninfer::DeviceContext& ctx,
                               {static_cast<std::int64_t>(hidden_bytes)});
     auto dest = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -14213,7 +14395,7 @@ int test_fingerprint_state_over_64mib_is_accepted(ninfer::DeviceContext& ctx,
 
 int test_torn_tombstone_does_not_drop_entry(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("torn-tomb");
-    q36::detail::KVRamCache ram(16ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(16ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(1, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -14221,15 +14403,15 @@ int test_torn_tombstone_does_not_drop_entry(ninfer::DeviceContext& ctx, ninfer::
     std::vector<ninfer::TokenId> tokens{2, 3, 4, 5};
     std::uint64_t entry_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
         disk.note_ram_resident(ram_id, 0);
         if (!disk.emergency_spill_ram(ram_id)) {
             alloc.release();
             return fail("torn-tomb spill failed");
         }
-        const auto match = disk.plan_match(text_prompt(tokens),
-                                           q36::detail::prefix_hash_chain(text_prompt(tokens)));
+        const auto match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
         if (!match) {
             alloc.release();
             return fail("torn-tomb match failed");
@@ -14242,9 +14424,9 @@ int test_torn_tombstone_does_not_drop_entry(ninfer::DeviceContext& ctx, ninfer::
                           std::ios::binary | std::ios::trunc);
         out.write("xx", 2);
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    if (!reopened.plan_match(text_prompt(tokens),
-                             q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("torn tombstone discarded a committed generation");
     }
@@ -14255,7 +14437,7 @@ int test_torn_tombstone_does_not_drop_entry(ninfer::DeviceContext& ctx, ninfer::
 int test_too_long_corrupt_identity_is_not_skipped(ninfer::DeviceContext& ctx,
                                                   ninfer::PagedKVPool& pool) {
     TmpDir dir("skip-ident");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -14265,15 +14447,15 @@ int test_too_long_corrupt_identity_is_not_skipped(ninfer::DeviceContext& ctx,
     std::uint64_t long_id     = 0;
     std::uint64_t identity_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_long = capture_tokens(ram, pool, alloc, ctx, long_chat);
         disk.note_ram_resident(ram_long, 0);
         if (!disk.emergency_spill_ram(ram_long)) {
             alloc.release();
             return fail("skip-ident long spill failed");
         }
-        const auto long_match = disk.plan_match(
-            text_prompt(long_chat), q36::detail::prefix_hash_chain(text_prompt(long_chat)));
+        const auto long_match = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(long_chat), q36::detail::prefix_hash_chain(text_prompt(long_chat))));
         if (!long_match) {
             alloc.release();
             return fail("skip-ident long match failed");
@@ -14288,19 +14470,19 @@ int test_too_long_corrupt_identity_is_not_skipped(ninfer::DeviceContext& ctx,
         }
     }
     const char junk[16] = {static_cast<char>(0xff)};
-    if (!packed_write_prefix(dir.path, q36::detail::DiskObjectKind::Identity, identity_id, junk,
-                             sizeof(junk))) {
+    if (!packed_write_prefix(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Identity,
+                             identity_id, junk, sizeof(junk))) {
         alloc.release();
         return fail("skip-ident could not corrupt packed identity");
     }
     cfg.max_context = 16;
-    q36::detail::KVDiskCache reopened(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
     if (reopened.test_skipped_count() != 0) {
         alloc.release();
         return fail("corrupt too-long identity was installed as a skipped tree");
     }
-    if (!reopened.plan_match(text_prompt(short_chat),
-                             q36::detail::prefix_hash_chain(text_prompt(short_chat)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(short_chat), q36::detail::prefix_hash_chain(text_prompt(short_chat))))) {
         alloc.release();
         return fail("valid sibling was lost after a corrupt too-long identity");
     }
@@ -14311,7 +14493,7 @@ int test_too_long_corrupt_identity_is_not_skipped(ninfer::DeviceContext& ctx,
 int test_stale_manifest_extras_keep_entry_id_order(ninfer::DeviceContext& ctx,
                                                    ninfer::PagedKVPool& pool) {
     TmpDir dir("extra-fifo");
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -14319,7 +14501,7 @@ int test_stale_manifest_extras_keep_entry_id_order(ninfer::DeviceContext& ctx,
     std::vector<ninfer::TokenId> first(64, 9);
     std::vector<ninfer::TokenId> second(64, 11);
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_a = capture_tokens(ram, pool, alloc, ctx, first);
         disk.note_ram_resident(ram_a, 0);
         if (!disk.emergency_spill_ram(ram_a)) {
@@ -14334,26 +14516,26 @@ int test_stale_manifest_extras_keep_entry_id_order(ninfer::DeviceContext& ctx,
         }
     }
     std::vector<std::uint8_t> empty_manifest(16, 0);
-    std::memcpy(empty_manifest.data(), q36::detail::kDiskManifestMagic, 8);
-    const std::uint32_t version = q36::detail::kDiskFormatVersion;
+    std::memcpy(empty_manifest.data(), ninfer::runtime::kv_tiers::kDiskManifestMagic, 8);
+    const std::uint32_t version = ninfer::runtime::kv_tiers::kDiskFormatVersion;
     std::memcpy(empty_manifest.data() + 8, &version, 4);
     {
         std::ofstream out(dir.path / "MANIFEST", std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(empty_manifest.data()),
                   static_cast<std::streamsize>(empty_manifest.size()));
     }
-    q36::detail::KVDiskCache reopened(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
     if (!reopened.test_fifo_evict_one()) {
         alloc.release();
         return fail("extra-fifo evict failed");
     }
-    if (reopened.plan_match(text_prompt(first),
-                            q36::detail::prefix_hash_chain(text_prompt(first)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))))) {
         alloc.release();
         return fail("stale-MANIFEST extras evicted the newer extra first");
     }
-    if (!reopened.plan_match(text_prompt(second),
-                             q36::detail::prefix_hash_chain(text_prompt(second)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second))))) {
         alloc.release();
         return fail("stale-MANIFEST extras did not keep the newer extra");
     }
@@ -14404,7 +14586,7 @@ int test_startup_allocation_preserves_ownership(ninfer::DeviceContext& ctx,
           std::tuple{4, 0, false}, std::tuple{4, 0, true}, std::tuple{5, 0, false}}) {
         if (selected_stage >= 0 && stage != selected_stage) { continue; }
         TmpDir dir("startup-allocation");
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto pages = pool.reserve(2);
         pages.materialize_pages(2, ctx.stream);
         fill_logical_pages(pool, pages, 91);
@@ -14416,7 +14598,7 @@ int test_startup_allocation_preserves_ownership(ninfer::DeviceContext& ctx,
         const std::vector<ninfer::TokenId> first(128, 91);
         const std::vector<ninfer::TokenId> second(32, 92);
         {
-            q36::detail::KVDiskCache seed(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache seed(cfg);
             for (const auto* tokens : {&first, &second}) {
                 const auto ram_id = capture_tokens(ram, pool, pages, ctx, *tokens);
                 seed.note_ram_resident(ram_id, 0);
@@ -14435,10 +14617,11 @@ int test_startup_allocation_preserves_ownership(ninfer::DeviceContext& ctx,
         startup_worker_timeout.store(false);
         startup_allocation_failures.store(0);
         denied_disk_caller_allocations.store(0);
-        q36::detail::KVDiskCache::test_startup_allocation_hook(inject_startup_allocation);
+        ninfer::runtime::kv_tiers::KVDiskCache::test_startup_allocation_hook(
+            inject_startup_allocation);
         {
-            q36::detail::KVDiskCache disk(cfg);
-            q36::detail::KVDiskCache::test_startup_allocation_hook(nullptr);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache::test_startup_allocation_hook(nullptr);
             startup_allocations_before_failure = -1;
             if (startup_allocation_failures.load() != (stage == 5 ? 0U : 1U) ||
                 startup_fault_armed.load() || startup_worker_timeout.load() ||
@@ -14458,7 +14641,8 @@ int test_startup_allocation_preserves_ownership(ninfer::DeviceContext& ctx,
                 return fail("failed startup publication leaked or duplicated ownership");
             }
             const auto healthy = text_prompt(second);
-            if (!disk.plan_match(healthy, q36::detail::prefix_hash_chain(healthy))) {
+            if (!disk.plan_match(
+                    q36::detail::prefix_query(healthy, q36::detail::prefix_hash_chain(healthy)))) {
                 return fail("startup allocation failure lost the healthy sibling");
             }
             const unsigned expected_evictions = indexed_first ? 2U : 1U;
@@ -14480,9 +14664,10 @@ int test_startup_allocation_preserves_ownership(ninfer::DeviceContext& ctx,
             // The failed optional entry remained on disk and can be loaded on
             // a later startup once transient allocation pressure has passed.
             cfg.max_context = 4096;
-            q36::detail::KVDiskCache retry(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache retry(cfg);
             const auto prompt = text_prompt(first);
-            if (!retry.plan_match(prompt, q36::detail::prefix_hash_chain(prompt))) {
+            if (!retry.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)))) {
                 return fail("startup allocation failure destroyed the durable image");
             }
         }
@@ -14496,7 +14681,7 @@ int test_startup_allocation_preserves_ownership(ninfer::DeviceContext& ctx,
 int test_prepare_spill_exception_releases_pins(ninfer::DeviceContext& ctx,
                                                ninfer::PagedKVPool& pool) {
     TmpDir dir("prep-throw");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -14505,15 +14690,15 @@ int test_prepare_spill_exception_releases_pins(ninfer::DeviceContext& ctx,
     std::vector<ninfer::TokenId> extended = aligned;
     extended.push_back(0);
     extended.resize(128, 5);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
     disk.note_ram_resident(ram_b, 0);
     if (!disk.emergency_spill_ram(ram_b)) {
         alloc.release();
         return fail("prep-throw spill of B failed");
     }
-    const auto match_b =
-        disk.plan_match(text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
     if (!match_b) {
         alloc.release();
         return fail("prep-throw match of B failed");
@@ -14534,8 +14719,8 @@ int test_prepare_spill_exception_releases_pins(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("prepare_spill exception leaked a RAM I/O pin");
     }
-    if (!disk.plan_match(text_prompt(aligned),
-                         q36::detail::prefix_hash_chain(text_prompt(aligned)))) {
+    if (!disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))))) {
         alloc.release();
         return fail("prepare_spill exception dropped the committed parent");
     }
@@ -14548,13 +14733,13 @@ int test_spill_queue_failure_preserves_other_ram_pin(ninfer::DeviceContext& ctx,
     for (bool emergency : {false, true}) {
         for (int queued : {0, 1, 2}) {
             TmpDir dir("spill-queue-pin");
-            q36::detail::KVRamCache ram(32ULL << 20);
+            ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
             auto pages = pool.reserve(2);
             pages.materialize_pages(2, ctx.stream);
             fill_logical_pages(pool, pages, 81);
             auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                    64ULL << 20, 4096);
-            q36::detail::KVDiskCache disk(cfg);
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
             const auto ram_id =
                 capture_tokens(ram, pool, pages, ctx, std::vector<ninfer::TokenId>(128, 81));
             disk.note_ram_resident(ram_id, 0);
@@ -14605,13 +14790,13 @@ int test_branch_ref_allocation_preserves_parent(ninfer::DeviceContext& ctx,
                                                 ninfer::PagedKVPool& pool) {
     for (bool emergency : {false, true}) {
         TmpDir dir("branch-ref-allocation");
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto pages = pool.reserve(2);
         pages.materialize_pages(2, ctx.stream);
         fill_logical_pages(pool, pages, 83);
         auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                                64ULL << 20, 4096);
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         std::vector<ninfer::TokenId> parent_tokens(128, 83);
         auto child_tokens     = parent_tokens;
         child_tokens[64]      = 84;
@@ -14654,7 +14839,8 @@ int test_branch_ref_allocation_preserves_parent(ninfer::DeviceContext& ctx,
             return fail("failed branch retained an untracked shared-object reference");
         }
         const auto parent_prompt = text_prompt(parent_tokens);
-        if (!disk.plan_match(parent_prompt, q36::detail::prefix_hash_chain(parent_prompt))) {
+        if (!disk.plan_match(q36::detail::prefix_query(
+                parent_prompt, q36::detail::prefix_hash_chain(parent_prompt)))) {
             return fail("failed branch lost parent reuse");
         }
         if (!disk.emergency_spill_ram(child_ram) ||
@@ -14674,13 +14860,13 @@ int test_branch_ref_allocation_preserves_parent(ninfer::DeviceContext& ctx,
 int test_failed_spill_jobs_do_not_commit_retry(ninfer::DeviceContext& ctx,
                                                ninfer::PagedKVPool& pool) {
     TmpDir dir("stale-job");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
     std::vector<ninfer::TokenId> tokens(128, 7);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
     disk.test_arm_fail_object_write();
@@ -14688,7 +14874,8 @@ int test_failed_spill_jobs_do_not_commit_retry(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("stale-job first spill succeeded after injected page write failure");
     }
-    if (disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)))) {
+    if (disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))))) {
         alloc.release();
         return fail("stale leftover commit published an incomplete generation");
     }
@@ -14696,8 +14883,8 @@ int test_failed_spill_jobs_do_not_commit_retry(ninfer::DeviceContext& ctx,
         alloc.release();
         return fail("retry after purged spill jobs failed");
     }
-    const auto match =
-        disk.plan_match(text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+    const auto match = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
     if (!match || match->reuse_base != 128) {
         alloc.release();
         return fail("retry after purged spill jobs was not hittable");
@@ -14714,7 +14901,7 @@ int test_failed_spill_jobs_do_not_commit_retry(ninfer::DeviceContext& ctx,
 int test_uncertainty_holds_reclaim_on_evict_and_reopen(ninfer::DeviceContext& ctx,
                                                        ninfer::PagedKVPool& pool) {
     TmpDir dir("hold-reclaim");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -14725,15 +14912,15 @@ int test_uncertainty_holds_reclaim_on_evict_and_reopen(ninfer::DeviceContext& ct
     extended.resize(128, 5);
     std::vector<std::uint64_t> pages_b;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
         disk.note_ram_resident(ram_b, 0);
         if (!disk.emergency_spill_ram(ram_b)) {
             alloc.release();
             return fail("hold-reclaim spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("hold-reclaim match of B failed");
@@ -14755,8 +14942,8 @@ int test_uncertainty_holds_reclaim_on_evict_and_reopen(ninfer::DeviceContext& ct
         }
         disk.wait_idle_and_fsync();
         for (std::uint64_t id : pages_b) {
-            if (id != 0 &&
-                !packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, id)) {
+            if (id != 0 && !packed_object_location(
+                               dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, id)) {
                 alloc.release();
                 return fail("uncertain rename deleted predecessor objects before reclamation");
             }
@@ -14766,8 +14953,8 @@ int test_uncertainty_holds_reclaim_on_evict_and_reopen(ninfer::DeviceContext& ct
             return fail("hold-reclaim evict failed");
         }
         for (std::uint64_t id : pages_b) {
-            if (id != 0 &&
-                packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, id)) {
+            if (id != 0 && packed_object_location(
+                               dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, id)) {
                 alloc.release();
                 return fail("durable eviction retained predecessor extents after releasing "
                             "uncertainty holds");
@@ -14778,15 +14965,15 @@ int test_uncertainty_holds_reclaim_on_evict_and_reopen(ninfer::DeviceContext& ct
     auto cfg2 = disk_config(dir2.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                             64ULL << 20, 4096);
     {
-        q36::detail::KVDiskCache disk(cfg2);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg2);
         const auto ram_b = capture_tokens(ram, pool, alloc, ctx, aligned);
         disk.note_ram_resident(ram_b, 0);
         if (!disk.emergency_spill_ram(ram_b)) {
             alloc.release();
             return fail("hold-reopen spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(aligned),
-                                             q36::detail::prefix_hash_chain(text_prompt(aligned)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))));
         if (!match_b) {
             alloc.release();
             return fail("hold-reopen match of B failed");
@@ -14809,14 +14996,14 @@ int test_uncertainty_holds_reclaim_on_evict_and_reopen(ninfer::DeviceContext& ct
         disk.cancel_idle_spill();
         disk.wait_idle_and_fsync();
     }
-    q36::detail::KVDiskCache reopened(cfg2);
-    if (!reopened.plan_match(text_prompt(aligned),
-                             q36::detail::prefix_hash_chain(text_prompt(aligned)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg2);
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(aligned), q36::detail::prefix_hash_chain(text_prompt(aligned))))) {
         alloc.release();
         return fail("reopen after uncertain rollback lost the previous generation");
     }
-    const auto hit128 = reopened.plan_match(text_prompt(extended),
-                                            q36::detail::prefix_hash_chain(text_prompt(extended)));
+    const auto hit128 = reopened.plan_match(q36::detail::prefix_query(
+        text_prompt(extended), q36::detail::prefix_hash_chain(text_prompt(extended))));
     if (hit128 && hit128->reuse_base == 128) {
         alloc.release();
         return fail("reopen after uncertain rollback kept the unpublished new generation");
@@ -14827,22 +15014,22 @@ int test_uncertainty_holds_reclaim_on_evict_and_reopen(ninfer::DeviceContext& ct
 
 int test_emergency_promote_survives_restore(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     TmpDir dir("em-promote");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
                            64ULL << 20, 4096);
     std::vector<ninfer::TokenId> tokens_a(64, 3);
     std::vector<ninfer::TokenId> tokens_b(128, 7);
-    q36::detail::KVDiskCache disk(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
     disk.note_ram_resident(ram_a, 0);
     if (!disk.emergency_spill_ram(ram_a)) {
         alloc.release();
         return fail("em-promote spill of A failed");
     }
-    const auto match_a = disk.plan_match(text_prompt(tokens_a),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
+    const auto match_a = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
     if (!match_a) {
         alloc.release();
         return fail("em-promote match of A failed");
@@ -14872,7 +15059,7 @@ int test_emergency_promote_survives_restore(ninfer::DeviceContext& ctx, ninfer::
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     auto dest = pool.reserve(4);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -14933,8 +15120,8 @@ int test_emergency_promote_survives_restore(ninfer::DeviceContext& ctx, ninfer::
         alloc.release();
         return fail("promoted emergency spill left RAM pinned");
     }
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
     if (!match_b || match_b->reuse_base != 128) {
         alloc.release();
         return fail("promoted emergency spill was not hittable");
@@ -14946,7 +15133,7 @@ int test_emergency_promote_survives_restore(ninfer::DeviceContext& ctx, ninfer::
 int test_corrupt_meta_does_not_delete_objects(ninfer::DeviceContext& ctx,
                                               ninfer::PagedKVPool& pool) {
     TmpDir dir("corrupt-meta");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -14956,15 +15143,15 @@ int test_corrupt_meta_does_not_delete_objects(ninfer::DeviceContext& ctx,
     std::uint64_t entry_a = 0;
     std::vector<std::uint64_t> pages_a;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_a = capture_tokens(ram, pool, alloc, ctx, first);
         disk.note_ram_resident(ram_a, 0);
         if (!disk.emergency_spill_ram(ram_a)) {
             alloc.release();
             return fail("corrupt-meta spill of A failed");
         }
-        const auto match_a =
-            disk.plan_match(text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first)));
+        const auto match_a = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))));
         if (!match_a) {
             alloc.release();
             return fail("corrupt-meta match of A failed");
@@ -14987,27 +15174,27 @@ int test_corrupt_meta_does_not_delete_objects(ninfer::DeviceContext& ctx,
     std::vector<std::uint64_t> page_sizes;
     for (std::uint64_t id : pages_a) {
         const auto location =
-            packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, id);
+            packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, id);
         if (!location || !fs::exists(location->path)) {
             alloc.release();
             return fail("corrupt-meta page missing before reopen");
         }
         page_sizes.push_back(location->extent);
     }
-    q36::detail::KVDiskCache reopened(cfg);
-    if (reopened.plan_match(text_prompt(first),
-                            q36::detail::prefix_hash_chain(text_prompt(first)))) {
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))))) {
         alloc.release();
         return fail("corrupt meta remained hittable");
     }
-    if (!reopened.plan_match(text_prompt(second),
-                             q36::detail::prefix_hash_chain(text_prompt(second)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second))))) {
         alloc.release();
         return fail("sibling was lost after a corrupt neighbor meta");
     }
     for (std::size_t i = 0; i < pages_a.size(); ++i) {
-        const auto location =
-            packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, pages_a[i]);
+        const auto location = packed_object_location(
+            dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main, pages_a[i]);
         if (!location || !fs::exists(location->path) || location->extent != page_sizes[i]) {
             alloc.release();
             return fail("orphan reclaim deleted objects of a corrupt entry meta");
@@ -15020,7 +15207,7 @@ int test_corrupt_meta_does_not_delete_objects(ninfer::DeviceContext& ctx,
 int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
                                                  ninfer::PagedKVPool& pool) {
     TmpDir dir("cap-extra");
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(3, ctx.stream);
     auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
@@ -15033,15 +15220,15 @@ int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
     std::uint64_t id_c = 0;
     std::vector<std::uint64_t> pages_b;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         const auto ram_a = capture_tokens(ram, pool, alloc, ctx, first);
         disk.note_ram_resident(ram_a, 0);
         if (!disk.emergency_spill_ram(ram_a)) {
             alloc.release();
             return fail("cap-extra spill of A failed");
         }
-        const auto match_a =
-            disk.plan_match(text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first)));
+        const auto match_a = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))));
         if (!match_a) {
             alloc.release();
             return fail("cap-extra match of A failed");
@@ -15053,8 +15240,8 @@ int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("cap-extra spill of B failed");
         }
-        const auto match_b = disk.plan_match(text_prompt(second),
-                                             q36::detail::prefix_hash_chain(text_prompt(second)));
+        const auto match_b = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second))));
         if (!match_b) {
             alloc.release();
             return fail("cap-extra match of B failed");
@@ -15067,8 +15254,8 @@ int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
             alloc.release();
             return fail("cap-extra spill of C failed");
         }
-        const auto match_c =
-            disk.plan_match(text_prompt(third), q36::detail::prefix_hash_chain(text_prompt(third)));
+        const auto match_c = disk.plan_match(q36::detail::prefix_query(
+            text_prompt(third), q36::detail::prefix_hash_chain(text_prompt(third))));
         if (!match_c) {
             alloc.release();
             return fail("cap-extra match of C failed");
@@ -15076,8 +15263,8 @@ int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
         id_c = match_c->entry_id;
     }
     std::vector<std::uint8_t> empty_manifest(16, 0);
-    std::memcpy(empty_manifest.data(), q36::detail::kDiskManifestMagic, 8);
-    const std::uint32_t version = q36::detail::kDiskFormatVersion;
+    std::memcpy(empty_manifest.data(), ninfer::runtime::kv_tiers::kDiskManifestMagic, 8);
+    const std::uint32_t version = ninfer::runtime::kv_tiers::kDiskFormatVersion;
     std::memcpy(empty_manifest.data() + 8, &version, 4);
     {
         std::ofstream out(dir.path / "MANIFEST", std::ios::binary | std::ios::trunc);
@@ -15085,21 +15272,21 @@ int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
                   static_cast<std::streamsize>(empty_manifest.size()));
     }
     cfg.max_index_entries = 1;
-    q36::detail::KVDiskCache reopened(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
     if (!reopened.test_entry_in_index(id_a) || reopened.test_entry_in_index(id_b) ||
         reopened.test_entry_in_index(id_c)) {
         alloc.release();
         return fail("capped extras did not keep the smallest entry id");
     }
-    if (!reopened.plan_match(text_prompt(first),
-                             q36::detail::prefix_hash_chain(text_prompt(first)))) {
+    if (!reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(first), q36::detail::prefix_hash_chain(text_prompt(first))))) {
         alloc.release();
         return fail("capped extras dropped the resident generation");
     }
-    if (reopened.plan_match(text_prompt(second),
-                            q36::detail::prefix_hash_chain(text_prompt(second))) ||
-        reopened.plan_match(text_prompt(third),
-                            q36::detail::prefix_hash_chain(text_prompt(third)))) {
+    if (reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(second), q36::detail::prefix_hash_chain(text_prompt(second)))) ||
+        reopened.plan_match(q36::detail::prefix_query(
+            text_prompt(third), q36::detail::prefix_hash_chain(text_prompt(third))))) {
         alloc.release();
         return fail("capped extras billed an unindexed extra as live");
     }
@@ -15109,7 +15296,8 @@ int test_capped_extras_keep_smallest_and_objects(ninfer::DeviceContext& ctx,
         return fail("capped extras deleted unindexed entry trees");
     }
     for (std::uint64_t id : pages_b) {
-        if (!packed_object_location(dir.path, q36::detail::DiskObjectKind::Main, id)) {
+        if (!packed_object_location(dir.path, ninfer::runtime::kv_tiers::DiskObjectKind::Main,
+                                    id)) {
             alloc.release();
             return fail("capped extras deleted unindexed extra objects");
         }
@@ -15135,7 +15323,7 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
     std::vector<unsigned char> conv(gdn.conv_host_image_bytes(), 0x41);
     std::vector<unsigned char> rec(gdn.recurrent_host_image_bytes(), 0x42);
     gdn.unpack_slot_from_host(0, conv.data(), rec.data(), ctx.stream);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(2);
     alloc.materialize_pages(2, ctx.stream);
     std::vector<ninfer::TokenId> tokens(8, 3);
@@ -15154,18 +15342,18 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
     source.rewrite_frontier = 4;
     source.hash_c_valid     = true;
     source.hash_c           = q36::detail::prefix_hash_at(retained.token_ids, identity, 4);
-    q36::detail::RamLadderHead rollback;
+    ninfer::runtime::kv_tiers::RamLadderHead rollback;
     rollback.frontier        = 3;
     rollback.hash            = q36::detail::prefix_hash_at(retained.token_ids, identity, 3);
-    rollback.kind            = q36::detail::ContextCheckpointKind::TurnRollback;
+    rollback.kind            = ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback;
     rollback.conv            = conv.data();
     rollback.recurrent       = rec.data();
     rollback.conv_bytes      = conv.size();
     rollback.recurrent_bytes = rec.size();
-    q36::detail::RamLadderHead ladder = rollback;
-    ladder.frontier                   = 5;
+    ninfer::runtime::kv_tiers::RamLadderHead ladder = rollback;
+    ladder.frontier                                 = 5;
     ladder.hash         = q36::detail::prefix_hash_at(retained.token_ids, identity, 5);
-    ladder.kind         = q36::detail::ContextCheckpointKind::Ladder;
+    ladder.kind         = ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder;
     source.ladder_heads = {rollback, ladder};
     auto id             = capture_or_evict(ram, source);
     if (!id) {
@@ -15183,13 +15371,14 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
                            32ULL << 20, 4096, ninfer::KvDiskCompress::Off, &gdn);
     std::uint64_t entry_id = 0;
     {
-        q36::detail::KVDiskCache disk(cfg);
+        ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
         disk.note_ram_resident(*id, 0);
         if (!disk.emergency_spill_ram(*id)) {
             alloc.release();
             return fail("zero-hid spill failed");
         }
-        const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto match = disk.plan_match(
+            q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
         if (!match || match->reuse_base != 8) {
             alloc.release();
             return fail("zero-hid exact frontier was not selected");
@@ -15210,10 +15399,11 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
         bool saw_ladder   = false;
         for (const auto& slot : host->ladders) {
             if (slot.frontier == 3 &&
-                slot.kind == q36::detail::ContextCheckpointKind::TurnRollback) {
+                slot.kind == ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback) {
                 saw_rollback = true;
             }
-            if (slot.frontier == 5 && slot.kind == q36::detail::ContextCheckpointKind::Ladder) {
+            if (slot.frontier == 5 &&
+                slot.kind == ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder) {
                 saw_ladder = true;
             }
         }
@@ -15235,21 +15425,24 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
             }
         }
         auto prompt3  = text_prompt({3, 3, 3});
-        const auto rb = disk.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+        const auto rb = disk.plan_match(
+            q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
         if (!rb || rb->reuse_base != 3 ||
             rb->reuse != ninfer::PrefixReusePath::RestoreTurnRollback) {
             alloc.release();
             return fail("zero-hid did not select the GDN-only rollback head");
         }
         auto prompt4  = text_prompt({3, 3, 3, 3});
-        const auto rw = disk.plan_match(prompt4, q36::detail::prefix_hash_chain(prompt4));
+        const auto rw = disk.plan_match(
+            q36::detail::prefix_query(prompt4, q36::detail::prefix_hash_chain(prompt4)));
         if (!rw || rw->reuse_base != 4 ||
             rw->reuse != ninfer::PrefixReusePath::RestoreTurnCheckpoint) {
             alloc.release();
             return fail("zero-hid did not select the GDN-only rewrite head");
         }
         auto prompt5  = text_prompt({3, 3, 3, 3, 3});
-        const auto ld = disk.plan_match(prompt5, q36::detail::prefix_hash_chain(prompt5));
+        const auto ld = disk.plan_match(
+            q36::detail::prefix_query(prompt5, q36::detail::prefix_hash_chain(prompt5)));
         if (!ld || ld->reuse_base != 5 ||
             ld->reuse != ninfer::PrefixReusePath::RestoreContextCheckpoint) {
             alloc.release();
@@ -15262,7 +15455,7 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
         }
         auto dest = pool.reserve(4);
         dest.materialize_pages(1, ctx.stream);
-        q36::detail::DiskRestoreTarget target;
+        ninfer::runtime::kv_tiers::DiskRestoreTarget target;
         target.text             = &dest;
         target.text_pool        = &pool;
         target.text_dst_pages   = 1;
@@ -15297,7 +15490,7 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
         }
         auto dest_rb = pool.reserve(4);
         dest_rb.materialize_pages(1, ctx.stream);
-        q36::detail::DiskRestoreTarget rb_target;
+        ninfer::runtime::kv_tiers::DiskRestoreTarget rb_target;
         rb_target.text             = &dest_rb;
         rb_target.text_pool        = &pool;
         rb_target.text_dst_pages   = 1;
@@ -15327,18 +15520,20 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
         disk.release(match->entry_id);
         dest_rb.release();
     }
-    q36::detail::KVDiskCache reopened(cfg);
+    ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
     if (!reopened.test_entry_in_index(entry_id)) {
         alloc.release();
         return fail("zero-hid reopen dropped the entry");
     }
-    const auto again = reopened.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto again = reopened.plan_match(
+        q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!again || again->reuse_base != 8) {
         alloc.release();
         return fail("zero-hid reopen lost exact reuse");
     }
     auto prompt3  = text_prompt({3, 3, 3});
-    const auto rb = reopened.plan_match(prompt3, q36::detail::prefix_hash_chain(prompt3));
+    const auto rb = reopened.plan_match(
+        q36::detail::prefix_query(prompt3, q36::detail::prefix_hash_chain(prompt3)));
     if (!rb || rb->reuse_base != 3) {
         alloc.release();
         return fail("zero-hid reopen lost the rollback head");
@@ -15354,10 +15549,9 @@ int test_zero_hidden_bytes_preserves_heads(ninfer::DeviceContext& ctx, ninfer::P
 
 constexpr std::uint32_t kRestoreReaders = 8;
 
-q36::detail::DiskOpenConfig reader_disk_config(const fs::path& location,
-                                               q36::detail::KVRamCache& ram,
-                                               ninfer::PagedKVPool& pool, std::size_t capacity,
-                                               std::uint32_t max_context) {
+ninfer::runtime::kv_tiers::DiskOpenConfig
+reader_disk_config(const fs::path& location, ninfer::runtime::kv_tiers::KVRamCache& ram,
+                   ninfer::PagedKVPool& pool, std::size_t capacity, std::uint32_t max_context) {
     auto cfg = disk_config(location, ram, pool, nullptr, ninfer::SpeculativeBackend::None, capacity,
                            max_context);
     cfg.restore_io_threads = kRestoreReaders;
@@ -15398,15 +15592,16 @@ int test_cancel_drains_dequeued_prefetch_before_invalidation(ninfer::DeviceConte
             source.materialize_pages(2, ctx.stream);
             dest.materialize_pages(2, ctx.stream);
             fill_logical_pages(pool, source, 61);
-            q36::detail::KVRamCache ram(32ULL << 20);
+            ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
             auto cfg               = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
             cfg.restore_io_threads = readers;
-            q36::detail::KVDiskCache disk(std::move(cfg));
+            ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
             const auto prompt = text_prompt(std::vector<ninfer::TokenId>(128, 23));
             const auto ram_id = capture_tokens(ram, pool, source, ctx, prompt.token_ids);
             disk.note_ram_resident(ram_id, 0);
             if (!disk.emergency_spill_ram(ram_id)) { return fail("cancel dequeued fixture spill"); }
-            const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !disk.claim(match->entry_id)) {
                 return fail("cancel dequeued fixture claim");
             }
@@ -15445,11 +15640,12 @@ int test_cancel_drains_dequeued_prefetch_before_invalidation(ninfer::DeviceConte
             if (!disk.emergency_spill_ram(ram_id)) {
                 return fail("cancel dequeued worker did not recover");
             }
-            const auto retry = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto retry = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!retry || !disk.claim(retry->entry_id)) {
                 return fail("cancel dequeued retry claim");
             }
-            q36::detail::DiskRestoreTarget target;
+            ninfer::runtime::kv_tiers::DiskRestoreTarget target;
             target.text           = &dest;
             target.text_pool      = &pool;
             target.text_dst_pages = 2;
@@ -15483,17 +15679,18 @@ int test_prefetch_queue_allocation_failure(ninfer::DeviceContext& ctx) {
             source.materialize_pages(2, ctx.stream);
             dest.materialize_pages(2, ctx.stream);
             fill_logical_pages(pool, source, 43);
-            q36::detail::KVRamCache ram(32ULL << 20);
+            ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
             auto cfg               = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
             cfg.restore_io_threads = readers;
-            q36::detail::KVDiskCache disk(std::move(cfg));
+            ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
             const auto prompt = text_prompt(std::vector<ninfer::TokenId>(128, 17));
             const auto ram_id = capture_tokens(ram, pool, source, ctx, prompt.token_ids);
             disk.note_ram_resident(ram_id, 0);
             if (!disk.emergency_spill_ram(ram_id)) {
                 return fail("prefetch allocation fixture spill");
             }
-            const auto match = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !disk.claim(match->entry_id)) {
                 return fail("prefetch allocation fixture claim");
             }
@@ -15502,7 +15699,7 @@ int test_prefetch_queue_allocation_failure(ninfer::DeviceContext& ctx) {
             try {
                 disk.prefetch_window(match->entry_id, 2, 0);
             } catch (const std::bad_alloc&) { allocation_escaped = true; }
-            q36::detail::DiskRestoreTarget target;
+            ninfer::runtime::kv_tiers::DiskRestoreTarget target;
             target.text           = &dest;
             target.text_pool      = &pool;
             target.text_dst_pages = 2;
@@ -15524,14 +15721,15 @@ int test_prefetch_queue_allocation_failure(ninfer::DeviceContext& ctx) {
             }
             if (successful_jobs == 0) {
                 if (!disk.claim(match->entry_id)) { return fail("setup allocation fixture claim"); }
-                q36::detail::KVDiskCache::test_fail_next_restore_setup_allocation();
+                ninfer::runtime::kv_tiers::KVDiskCache::test_fail_next_restore_setup_allocation();
                 bool setup_failed = false;
                 try {
                     (void)disk.restore_device(match->entry_id, target);
                 } catch (const std::bad_alloc&) { setup_failed = true; }
                 if (!setup_failed || !disk.copies_ready() || disk.test_retired_copy_events() != 0 ||
                     disk.test_disk_io_pins(match->entry_id) != 0 ||
-                    q36::detail::KVDiskCache::test_restore_setup_allocation_failure_pending()) {
+                    ninfer::runtime::kv_tiers::KVDiskCache::
+                        test_restore_setup_allocation_failure_pending()) {
                     disk.cancel_restore();
                     disk.release(match->entry_id);
                     return fail("failed restore setup retained an unreturned ticket or reader");
@@ -15565,7 +15763,7 @@ int test_failed_restore_invalidation_preserves_shared_entries(ninfer::DeviceCont
         source.materialize_pages(2, ctx.stream);
         dest.materialize_pages(2, ctx.stream);
         fill_logical_pages(pool, source, 37);
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         const auto prompt_a = text_prompt(std::vector<ninfer::TokenId>(128, 11));
         auto prompt_b       = prompt_a;
         std::fill(prompt_b.token_ids.begin() + 64, prompt_b.token_ids.end(), 29);
@@ -15573,7 +15771,7 @@ int test_failed_restore_invalidation_preserves_shared_entries(ninfer::DeviceCont
         auto require = [](bool ok, const char* why) {
             if (!ok) { throw std::runtime_error(why); }
         };
-        q36::detail::DiskRestoreTarget target;
+        ninfer::runtime::kv_tiers::DiskRestoreTarget target;
         target.text           = &dest;
         target.text_pool      = &pool;
         target.text_dst_pages = 2;
@@ -15582,11 +15780,12 @@ int test_failed_restore_invalidation_preserves_shared_entries(ninfer::DeviceCont
             {
                 auto cfg = disk_config(dir.path, ram, pool, nullptr,
                                        ninfer::SpeculativeBackend::None, 32ULL << 20, 4096);
-                q36::detail::KVDiskCache disk(std::move(cfg));
+                ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
                 const auto ram_a = capture_tokens(ram, pool, source, ctx, prompt_a.token_ids);
                 disk.note_ram_resident(ram_a, 0);
                 require(disk.emergency_spill_ram(ram_a), "invalidation persist A");
-                a = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a))
+                a = disk.plan_match(q36::detail::prefix_query(
+                                        prompt_a, q36::detail::prefix_hash_chain(prompt_a)))
                         .value()
                         .entry_id;
                 const auto ram_b = capture_tokens(ram, pool, source, ctx, prompt_b.token_ids);
@@ -15620,7 +15819,8 @@ int test_failed_restore_invalidation_preserves_shared_entries(ninfer::DeviceCont
                             "idle worker failed to spill after snapshot allocation failure");
                 }
                 require(disk.emergency_spill_ram(ram_b), "invalidation persist B branch");
-                b = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b))
+                b = disk.plan_match(q36::detail::prefix_query(
+                                        prompt_b, q36::detail::prefix_hash_chain(prompt_b)))
                         .value()
                         .entry_id;
                 const auto pages_a = disk.test_main_page_ids(a);
@@ -15646,7 +15846,7 @@ int test_failed_restore_invalidation_preserves_shared_entries(ninfer::DeviceCont
                     require(original_error,
                             "unexpected worker error became a recoverable cache miss");
                 }
-                disk.test_break_object(pages_a[1], q36::detail::DiskObjectKind::Main);
+                disk.test_break_object(pages_a[1], ninfer::runtime::kv_tiers::DiskObjectKind::Main);
                 require(disk.claim(a), "invalidation claim A");
                 const auto ticket = disk.restore_device(a, target);
                 bool recoverable  = false;
@@ -15665,8 +15865,8 @@ int test_failed_restore_invalidation_preserves_shared_entries(ninfer::DeviceCont
                 require(wait_pred([&] { return disk.test_pending_invalidations() == 0; },
                                   std::chrono::seconds(10)),
                         "disk worker did not process the invalidation");
-                const auto replanned =
-                    disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
+                const auto replanned = disk.plan_match(
+                    q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
                 require(!replanned || replanned->entry_id != a,
                         "invalid source selected by repeated request");
                 require(!disk.ram_is_durable(ram_a), "invalid source left RAM falsely durable");
@@ -15686,7 +15886,7 @@ int test_failed_restore_invalidation_preserves_shared_entries(ninfer::DeviceCont
             {
                 auto cfg = disk_config(dir.path, ram, pool, nullptr,
                                        ninfer::SpeculativeBackend::None, 32ULL << 20, 4096);
-                q36::detail::KVDiskCache disk(std::move(cfg));
+                ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
                 require(!disk.test_entry_in_index(a) && !disk.claim(a),
                         "invalid source resurrected on reopen");
                 require(disk.claim(b), "valid shared entry lost on reopen");
@@ -15723,7 +15923,7 @@ int test_prefetch_interleaving_matrix(ninfer::DeviceContext& ctx) {
                                                           {ninfer::DType::FP16, 1, 2}});
         ninfer::DeviceArena arena(plan.bytes);
         ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-        q36::detail::KVRamCache ram(32ULL << 20);
+        ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
         auto source_a = pool.reserve(pages);
         auto source_b = pool.reserve(pages);
         auto dest     = pool.reserve(pages);
@@ -15734,10 +15934,10 @@ int test_prefetch_interleaving_matrix(ninfer::DeviceContext& ctx) {
         fill_logical_pages(pool, source_b, 93);
         auto cfg               = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
         cfg.restore_io_threads = readers;
-        q36::detail::KVDiskCache disk(std::move(cfg));
+        ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
         struct Cleanup {
-            q36::detail::KVDiskCache& disk;
+            ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
             ~Cleanup() {
                 disk.test_release_restore_job_barrier();
@@ -15761,10 +15961,12 @@ int test_prefetch_interleaving_matrix(ninfer::DeviceContext& ctx) {
         require(disk.emergency_spill_ram(ram_b), "matrix spill B");
         const auto prompt_a = text_prompt(tokens_a);
         const auto prompt_b = text_prompt(tokens_b);
-        const auto a        = disk.plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-        const auto b        = disk.plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+        const auto a        = disk.plan_match(
+            q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+        const auto b = disk.plan_match(
+            q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
         require(a && b && a->entry_id != b->entry_id, "matrix distinct disk entries");
-        q36::detail::DiskRestoreTarget target;
+        ninfer::runtime::kv_tiers::DiskRestoreTarget target;
         target.text           = &dest;
         target.text_pool      = &pool;
         target.text_dst_pages = pages;
@@ -15932,7 +16134,7 @@ int test_disk_retirement_with_blocked_dma(ninfer::DeviceContext& ctx) {
                                               {ninfer::DType::FP16, 1, 2}});
                 ninfer::DeviceArena arena(plan.bytes);
                 ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-                q36::detail::KVRamCache ram(32ULL << 20);
+                ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
                 auto source_a    = pool.reserve(2);
                 auto source_b    = pool.reserve(2);
                 auto destination = pool.reserve(2);
@@ -15952,7 +16154,7 @@ int test_disk_retirement_with_blocked_dma(ninfer::DeviceContext& ctx) {
                 auto cfg               = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
                 cfg.restore_io_threads = readers;
                 cfg.hidden_bytes       = 64;
-                auto disk              = std::make_unique<q36::detail::KVDiskCache>(cfg);
+                auto disk = std::make_unique<ninfer::runtime::kv_tiers::KVDiskCache>(cfg);
                 const std::vector<ninfer::TokenId> tokens_a(128, 23), tokens_b(128, 47);
                 const auto ram_a =
                     capture_tokens_hidden(ram, pool, source_a, ctx, tokens_a, hidden_a);
@@ -15964,8 +16166,10 @@ int test_disk_retirement_with_blocked_dma(ninfer::DeviceContext& ctx) {
                     return fail("DMA retirement fixture spill failed");
                 }
                 const auto prompt_a = text_prompt(tokens_a), prompt_b = text_prompt(tokens_b);
-                const auto a = disk->plan_match(prompt_a, q36::detail::prefix_hash_chain(prompt_a));
-                const auto b = disk->plan_match(prompt_b, q36::detail::prefix_hash_chain(prompt_b));
+                const auto a = disk->plan_match(
+                    q36::detail::prefix_query(prompt_a, q36::detail::prefix_hash_chain(prompt_a)));
+                const auto b = disk->plan_match(
+                    q36::detail::prefix_query(prompt_b, q36::detail::prefix_hash_chain(prompt_b)));
                 if (!a || !b || !disk->claim(a->entry_id)) {
                     return fail("DMA retirement fixture claim failed");
                 }
@@ -15991,7 +16195,7 @@ int test_disk_retirement_with_blocked_dma(ninfer::DeviceContext& ctx) {
                     &gate);
 
                 struct ClearCompletionArm {
-                    q36::detail::KVDiskCache* disk;
+                    ninfer::runtime::kv_tiers::KVDiskCache* disk;
 
                     ~ClearCompletionArm() {
                         if (disk != nullptr) {
@@ -16000,7 +16204,7 @@ int test_disk_retirement_with_blocked_dma(ninfer::DeviceContext& ctx) {
                     }
                 } completion_arm{disk.get()};
 
-                q36::detail::DiskRestoreTarget target;
+                ninfer::runtime::kv_tiers::DiskRestoreTarget target;
                 target.text           = &destination;
                 target.text_pool      = &pool;
                 target.text_dst_pages = 2;
@@ -16051,7 +16255,7 @@ int test_disk_retirement_with_blocked_dma(ninfer::DeviceContext& ctx) {
                 disk->release(a->entry_id);
                 if (shutdown) {
                     disk.reset();
-                    disk = std::make_unique<q36::detail::KVDiskCache>(cfg);
+                    disk = std::make_unique<ninfer::runtime::kv_tiers::KVDiskCache>(cfg);
                 }
                 // Poison and immediately reuse both destinations after the first
                 // session retires. Late old DMA must not overwrite the next entry.
@@ -16112,7 +16316,7 @@ int test_queued_prefetch_promotion_progresses_past_idle(ninfer::DeviceContext& c
                                           {ninfer::DType::FP16, 1, 2}});
             ninfer::DeviceArena arena(plan.bytes);
             ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-            q36::detail::KVRamCache ram(32ULL << 20);
+            ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
             auto source      = pool.reserve(1);
             auto idle_source = pool.reserve(1);
             auto destination = pool.reserve(1);
@@ -16123,10 +16327,10 @@ int test_queued_prefetch_promotion_progresses_past_idle(ninfer::DeviceContext& c
             fill_logical_pages(pool, idle_source, 79);
             auto cfg               = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
             cfg.restore_io_threads = readers;
-            q36::detail::KVDiskCache disk(std::move(cfg));
+            ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
             struct Cleanup {
-                q36::detail::KVDiskCache& disk;
+                ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
                 ~Cleanup() {
                     disk.test_release_payload_take_barrier();
@@ -16141,7 +16345,8 @@ int test_queued_prefetch_promotion_progresses_past_idle(ninfer::DeviceContext& c
             disk.note_ram_resident(ram_a, 0);
             if (!disk.emergency_spill_ram(ram_a)) { return fail("promotion fixture spill failed"); }
             const auto prompt = text_prompt(tokens);
-            const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+            const auto match  = disk.plan_match(
+                q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
             if (!match || !disk.claim(match->entry_id)) {
                 return fail("promotion fixture claim failed");
             }
@@ -16157,7 +16362,7 @@ int test_queued_prefetch_promotion_progresses_past_idle(ninfer::DeviceContext& c
                 return fail("promotion fixture idle spill never started");
             }
             disk.prefetch_window(match->entry_id, 1, 0);
-            q36::detail::DiskRestoreTarget target;
+            ninfer::runtime::kv_tiers::DiskRestoreTarget target;
             target.text           = &destination;
             target.text_pool      = &pool;
             target.text_dst_pages = 1;
@@ -16223,12 +16428,12 @@ int test_restore_io_threads_roundtrip(ninfer::DeviceContext& ctx) {
                                                        {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(kPages);
     alloc.materialize_pages(kPages, ctx.stream);
     fill_logical_pages(pool, alloc, 21);
     auto cfg = reader_disk_config(dir.path, ram, pool, 64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens(static_cast<std::size_t>(kPages) * 64, 13);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -16237,7 +16442,8 @@ int test_restore_io_threads_roundtrip(ninfer::DeviceContext& ctx) {
         return fail("readers-roundtrip spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match || disk.test_main_page_ids(match->entry_id).size() < kPages) {
         alloc.release();
         return fail("readers-roundtrip did not store all main pages");
@@ -16248,7 +16454,7 @@ int test_restore_io_threads_roundtrip(ninfer::DeviceContext& ctx) {
     }
     auto dest = pool.reserve(kPages);
     dest.materialize_pages(kPages, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = kPages;
@@ -16320,7 +16526,8 @@ int test_restore_io_threads_roundtrip(ninfer::DeviceContext& ctx) {
         dest.release();
         return fail("readers-roundtrip writer spill after restore failed");
     }
-    if (!disk.plan_match(text_prompt(other), q36::detail::prefix_hash_chain(text_prompt(other)))) {
+    if (!disk.plan_match(q36::detail::prefix_query(
+            text_prompt(other), q36::detail::prefix_hash_chain(text_prompt(other))))) {
         alloc.release();
         dest.release();
         return fail("readers-roundtrip writer spill was not hittable");
@@ -16339,12 +16546,12 @@ int test_restore_io_threads_idle_extra_readers(ninfer::DeviceContext& ctx) {
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens(128, 4);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -16353,7 +16560,8 @@ int test_restore_io_threads_idle_extra_readers(ninfer::DeviceContext& ctx) {
         return fail("readers-idle spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-idle match failed");
@@ -16364,7 +16572,7 @@ int test_restore_io_threads_idle_extra_readers(ninfer::DeviceContext& ctx) {
     }
     auto dest = pool.reserve(4);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -16404,8 +16612,8 @@ int test_restore_io_threads_idle_extra_readers(ninfer::DeviceContext& ctx) {
         alloc.release();
         return fail("readers-idle spill B failed");
     }
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
     if (!match_b) {
         alloc.release();
         return fail("readers-idle match B failed");
@@ -16458,12 +16666,12 @@ int test_restore_io_threads_pread_fail(ninfer::DeviceContext& ctx) {
                                                        {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(kPages);
     alloc.materialize_pages(kPages, ctx.stream);
     fill_logical_pages(pool, alloc, 21);
     auto cfg = reader_disk_config(dir.path, ram, pool, 64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens_a(static_cast<std::size_t>(kPages) * 64, 13);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
     disk.note_ram_resident(ram_a, 0);
@@ -16479,10 +16687,10 @@ int test_restore_io_threads_pread_fail(ninfer::DeviceContext& ctx) {
         alloc.release();
         return fail("readers-pread spill B failed");
     }
-    const auto match_a = disk.plan_match(text_prompt(tokens_a),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_a)));
-    const auto match_b = disk.plan_match(text_prompt(tokens_b),
-                                         q36::detail::prefix_hash_chain(text_prompt(tokens_b)));
+    const auto match_a = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))));
+    const auto match_b = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(tokens_b), q36::detail::prefix_hash_chain(text_prompt(tokens_b))));
     if (!match_a || !match_b || match_a->entry_id == match_b->entry_id) {
         alloc.release();
         return fail("readers-pread did not persist two entries");
@@ -16496,10 +16704,10 @@ int test_restore_io_threads_pread_fail(ninfer::DeviceContext& ctx) {
         alloc.release();
         return fail("readers-pread claim A failed");
     }
-    disk.test_break_object(pages_a[3], q36::detail::DiskObjectKind::Main);
+    disk.test_break_object(pages_a[3], ninfer::runtime::kv_tiers::DiskObjectKind::Main);
     auto dest = pool.reserve(kPages);
     dest.materialize_pages(kPages, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = kPages;
@@ -16524,8 +16732,8 @@ int test_restore_io_threads_pread_fail(ninfer::DeviceContext& ctx) {
     }
     disk.cancel_restore();
     disk.release(match_a->entry_id);
-    if (!disk.plan_match(text_prompt(tokens_a),
-                         q36::detail::prefix_hash_chain(text_prompt(tokens_a)))) {
+    if (!disk.plan_match(q36::detail::prefix_query(
+            text_prompt(tokens_a), q36::detail::prefix_hash_chain(text_prompt(tokens_a))))) {
         dest.release();
         alloc.release();
         return fail("readers-pread consumed A after pread fail");
@@ -16580,15 +16788,15 @@ int test_restore_io_threads_cancel_does_not_poison_next(ninfer::DeviceContext& c
                                                        {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(kPages);
     alloc.materialize_pages(kPages, ctx.stream);
     fill_logical_pages(pool, alloc, 21);
     auto cfg = reader_disk_config(dir.path, ram, pool, 64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_restore_job_barrier(); }
     } barrier{disk};
@@ -16601,7 +16809,8 @@ int test_restore_io_threads_cancel_does_not_poison_next(ninfer::DeviceContext& c
         return fail("readers-cancel spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-cancel match failed");
@@ -16612,7 +16821,7 @@ int test_restore_io_threads_cancel_does_not_poison_next(ninfer::DeviceContext& c
     }
     auto dest = pool.reserve(kPages);
     dest.materialize_pages(kPages, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = kPages;
@@ -16681,7 +16890,7 @@ int test_restore_io_threads_single_state_owner(ninfer::DeviceContext& ctx) {
                                                        {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(kPages);
     alloc.materialize_pages(kPages, ctx.stream);
     fill_logical_pages(pool, alloc, 21);
@@ -16690,10 +16899,10 @@ int test_restore_io_threads_single_state_owner(ninfer::DeviceContext& ctx) {
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     auto cfg         = reader_disk_config(dir.path, ram, pool, 64ULL << 20, 4096);
     cfg.hidden_bytes = 64;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_restore_state_barrier(); }
     } barrier{disk};
@@ -16706,7 +16915,8 @@ int test_restore_io_threads_single_state_owner(ninfer::DeviceContext& ctx) {
         return fail("readers-state-owner spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-state-owner match failed");
@@ -16719,7 +16929,7 @@ int test_restore_io_threads_single_state_owner(ninfer::DeviceContext& ctx) {
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {64});
     auto dest = pool.reserve(kPages);
     dest.materialize_pages(kPages, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = kPages;
@@ -16793,15 +17003,15 @@ int test_restore_io_threads_idle_waits_for_restore(ninfer::DeviceContext& ctx) {
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_page_read_barrier(); }
     } barrier{disk};
@@ -16818,7 +17028,8 @@ int test_restore_io_threads_idle_waits_for_restore(ninfer::DeviceContext& ctx) {
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-idle-wait match A failed");
@@ -16829,7 +17040,7 @@ int test_restore_io_threads_idle_waits_for_restore(ninfer::DeviceContext& ctx) {
     }
     auto dest = pool.reserve(4);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -16886,12 +17097,12 @@ int test_claim_does_not_wait_other_ram_idle(ninfer::DeviceContext& ctx) {
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens_a(128, 4);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
     disk.note_ram_resident(ram_a, 0);
@@ -16904,14 +17115,15 @@ int test_claim_does_not_wait_other_ram_idle(ninfer::DeviceContext& ctx) {
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("claim-duplex-idle match A failed");
     }
     const auto drops_before = disk.snapshot().drops;
     // The other entry's idle pwrite stays held until the restore read has overlapped it.
-    UnlockedIoHold write(disk, q36::detail::DiskUnlockedIo::PayloadWrite);
+    UnlockedIoHold write(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadWrite);
     disk.request_idle_spill();
     if (!write.entered()) {
         alloc.release();
@@ -16930,7 +17142,7 @@ int test_claim_does_not_wait_other_ram_idle(ninfer::DeviceContext& ctx) {
     }
     auto dest = pool.reserve(4);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -17024,14 +17236,14 @@ int test_prefetch_before_retained_capture_pressure(ninfer::DeviceContext& ctx) {
                 make_source(retained, identity, retained_source, pool, ctx.copy_stream, pages * 64);
             std::size_t one_entry_bytes = 0;
             {
-                q36::detail::KVRamCache probe(32ULL << 20);
+                ninfer::runtime::kv_tiers::KVRamCache probe(32ULL << 20);
                 capture_tokens(probe, pool, source, ctx, tokens_a);
                 one_entry_bytes = probe.snapshot().used_bytes;
             }
-            q36::detail::KVRamCache ram(one_entry_bytes);
+            ninfer::runtime::kv_tiers::KVRamCache ram(one_entry_bytes);
             auto cfg               = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
             cfg.restore_io_threads = readers;
-            q36::detail::KVDiskCache disk(std::move(cfg));
+            ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
             const auto release_barriers = [&] {
                 disk.test_release_restore_job_barrier();
                 disk.test_release_slot_assign_barrier();
@@ -17039,7 +17251,7 @@ int test_prefetch_before_retained_capture_pressure(ninfer::DeviceContext& ctx) {
             };
 
             struct Cleanup {
-                q36::detail::KVDiskCache& disk;
+                ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
                 ~Cleanup() {
                     disk.test_release_restore_job_barrier();
@@ -17061,7 +17273,8 @@ int test_prefetch_before_retained_capture_pressure(ninfer::DeviceContext& ctx) {
                 const auto ram_b = capture_tokens(ram, pool, victim_source, ctx, tokens_b);
                 disk.note_ram_resident(ram_b, 0);
                 const auto prompt = text_prompt(tokens_a);
-                const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+                const auto match  = disk.plan_match(
+                    q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
                 require(match.has_value(), "pressure plan disk source");
                 const std::uint64_t entry_id = match.value().entry_id;
                 require(disk.claim(entry_id), "pressure claim disk source");
@@ -17086,7 +17299,7 @@ int test_prefetch_before_retained_capture_pressure(ninfer::DeviceContext& ctx) {
                             std::chrono::seconds(3)),
                         "pressure prefetch boundary");
                 require(ram.capture(capture_source).status ==
-                            q36::detail::RamCaptureStatus::NeedsEviction,
+                            ninfer::runtime::kv_tiers::RamCaptureStatus::NeedsEviction,
                         "retained capture must encounter RAM pressure");
                 disk.cancel_idle_spill();
                 require(oldest_unpinned(ram) == ram_b, "pressure selects RAM victim");
@@ -17107,10 +17320,10 @@ int test_prefetch_before_retained_capture_pressure(ninfer::DeviceContext& ctx) {
                 if (evicted) { disk.forget_ram_resident(ram_b); }
                 require(evicted, "pressure victim remained pinned");
                 const auto captured = ram.capture(capture_source);
-                require(captured.status == q36::detail::RamCaptureStatus::Captured,
+                require(captured.status == ninfer::runtime::kv_tiers::RamCaptureStatus::Captured,
                         "retained capture did not recover after pressure");
                 disk.note_ram_resident(captured.entry_id, 0);
-                q36::detail::DiskRestoreTarget target;
+                ninfer::runtime::kv_tiers::DiskRestoreTarget target;
                 target.text           = &dest;
                 target.text_pool      = &pool;
                 target.text_dst_pages = pages;
@@ -17156,15 +17369,15 @@ int test_restore_io_threads_emergency_waits_for_prefetch(ninfer::DeviceContext& 
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_page_read_barrier(); }
     } barrier{disk};
@@ -17181,7 +17394,8 @@ int test_restore_io_threads_emergency_waits_for_prefetch(ninfer::DeviceContext& 
     const auto ram_c = capture_tokens(ram, pool, alloc, ctx, tokens_c);
     disk.note_ram_resident(ram_c, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-emerg-wait match A failed");
@@ -17225,12 +17439,12 @@ int test_restore_io_threads_prefetch_at_most_two_pages(ninfer::DeviceContext& ct
                                                        {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(kPages);
     alloc.materialize_pages(kPages, ctx.stream);
     fill_logical_pages(pool, alloc, 21);
     auto cfg = reader_disk_config(dir.path, ram, pool, 64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens(static_cast<std::size_t>(kPages) * 64, 13);
     const auto ram_id = capture_tokens(ram, pool, alloc, ctx, tokens);
     disk.note_ram_resident(ram_id, 0);
@@ -17239,7 +17453,8 @@ int test_restore_io_threads_prefetch_at_most_two_pages(ninfer::DeviceContext& ct
         return fail("readers-prefetch-2 spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-prefetch-2 match failed");
@@ -17274,15 +17489,15 @@ int test_restore_io_threads_restore_does_not_double_fill_prefetch(ninfer::Device
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_restore_job_barrier(); }
     } barrier{disk};
@@ -17295,7 +17510,8 @@ int test_restore_io_threads_restore_does_not_double_fill_prefetch(ninfer::Device
         return fail("readers-no-dup spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-no-dup match failed");
@@ -17306,7 +17522,7 @@ int test_restore_io_threads_restore_does_not_double_fill_prefetch(ninfer::Device
     }
     auto dest = pool.reserve(4);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -17359,7 +17575,7 @@ int test_restore_io_threads_cancel_drains_state(ninfer::DeviceContext& ctx) {
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
@@ -17368,7 +17584,7 @@ int test_restore_io_threads_cancel_drains_state(ninfer::DeviceContext& ctx) {
     ninfer::Tensor hidden(hid.p, ninfer::DType::U8, {64});
     auto cfg         = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
     cfg.hidden_bytes = 64;
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens(128, 4);
     const auto ram_id = capture_tokens_hidden(ram, pool, alloc, ctx, tokens, hidden);
     disk.note_ram_resident(ram_id, 0);
@@ -17377,7 +17593,8 @@ int test_restore_io_threads_cancel_drains_state(ninfer::DeviceContext& ctx) {
         return fail("readers-cancel-state spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-cancel-state match failed");
@@ -17390,7 +17607,7 @@ int test_restore_io_threads_cancel_drains_state(ninfer::DeviceContext& ctx) {
     ninfer::Tensor hidden_out(hid_out.p, ninfer::DType::U8, {64});
     auto dest = pool.reserve(4);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -17428,15 +17645,15 @@ int test_restore_io_threads_emergency_waits_for_in_hand_reader(ninfer::DeviceCon
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_restore_job_barrier(); }
     } barrier{disk};
@@ -17453,7 +17670,8 @@ int test_restore_io_threads_emergency_waits_for_in_hand_reader(ninfer::DeviceCon
     const auto ram_c = capture_tokens(ram, pool, alloc, ctx, tokens_c);
     disk.note_ram_resident(ram_c, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-emerg-claim match A failed");
@@ -17496,12 +17714,12 @@ int test_restore_io_threads_readers_sleep_while_emergency(ninfer::DeviceContext&
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens_a(128, 4);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
     disk.note_ram_resident(ram_a, 0);
@@ -17514,7 +17732,8 @@ int test_restore_io_threads_readers_sleep_while_emergency(ninfer::DeviceContext&
     const auto ram_c = capture_tokens(ram, pool, alloc, ctx, tokens_c);
     disk.note_ram_resident(ram_c, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-emerg-sleep match A failed");
@@ -17524,7 +17743,7 @@ int test_restore_io_threads_readers_sleep_while_emergency(ninfer::DeviceContext&
         return fail("readers-emerg-sleep claim A failed");
     }
     // The emergency pwrite stays in hand until the parked prefetch has been observed.
-    UnlockedIoHold write(disk, q36::detail::DiskUnlockedIo::PayloadWrite);
+    UnlockedIoHold write(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadWrite);
     std::atomic<bool> spilled{false};
     std::thread emergency([&] { spilled.store(disk.emergency_spill_ram(ram_c)); });
     if (!write.entered()) {
@@ -17561,12 +17780,12 @@ int test_restore_io_threads_restore_waits_for_in_hand_emergency(ninfer::DeviceCo
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens_a(128, 4);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
     disk.note_ram_resident(ram_a, 0);
@@ -17579,7 +17798,8 @@ int test_restore_io_threads_restore_waits_for_in_hand_emergency(ninfer::DeviceCo
     const auto ram_c = capture_tokens(ram, pool, alloc, ctx, tokens_c);
     disk.note_ram_resident(ram_c, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-restore-emerg match A failed");
@@ -17590,13 +17810,13 @@ int test_restore_io_threads_restore_waits_for_in_hand_emergency(ninfer::DeviceCo
     }
     auto dest = pool.reserve(4);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
     target.stream         = ctx.copy_stream;
     // The emergency pwrite stays in hand until the restore has had time to (wrongly) read.
-    UnlockedIoHold write(disk, q36::detail::DiskUnlockedIo::PayloadWrite);
+    UnlockedIoHold write(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadWrite);
     std::atomic<bool> spilled{false};
     std::thread emergency([&] { spilled.store(disk.emergency_spill_ram(ram_c)); });
     if (!write.entered()) {
@@ -17661,12 +17881,12 @@ int test_restore_io_threads_prefetch_waits_for_in_hand_idle(ninfer::DeviceContex
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> tokens_a(128, 4);
     const auto ram_a = capture_tokens(ram, pool, alloc, ctx, tokens_a);
     disk.note_ram_resident(ram_a, 0);
@@ -17679,7 +17899,8 @@ int test_restore_io_threads_prefetch_waits_for_in_hand_idle(ninfer::DeviceContex
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-prefetch-idle match A failed");
@@ -17689,7 +17910,7 @@ int test_restore_io_threads_prefetch_waits_for_in_hand_idle(ninfer::DeviceContex
         return fail("readers-prefetch-idle claim A failed");
     }
     // The idle pwrite stays in hand until the prefetch has had time to (wrongly) read.
-    UnlockedIoHold write(disk, q36::detail::DiskUnlockedIo::PayloadWrite);
+    UnlockedIoHold write(disk, ninfer::runtime::kv_tiers::DiskUnlockedIo::PayloadWrite);
     disk.request_idle_spill();
     if (!write.entered()) {
         write.release();
@@ -17718,15 +17939,15 @@ int test_restore_io_threads_wait_idle_waits_for_in_hand_reader(ninfer::DeviceCon
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_restore_job_barrier(); }
     } barrier{disk};
@@ -17739,7 +17960,8 @@ int test_restore_io_threads_wait_idle_waits_for_in_hand_reader(ninfer::DeviceCon
         return fail("readers-wait-idle-claim spill A failed");
     }
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-wait-idle-claim match A failed");
@@ -17781,15 +18003,15 @@ int test_restore_io_threads_restore_waits_for_taken_emergency(ninfer::DeviceCont
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_payload_take_barrier(); }
     } barrier{disk};
@@ -17806,7 +18028,8 @@ int test_restore_io_threads_restore_waits_for_taken_emergency(ninfer::DeviceCont
     const auto ram_c = capture_tokens(ram, pool, alloc, ctx, tokens_c);
     disk.note_ram_resident(ram_c, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-restore-taken match A failed");
@@ -17817,7 +18040,7 @@ int test_restore_io_threads_restore_waits_for_taken_emergency(ninfer::DeviceCont
     }
     auto dest = pool.reserve(4);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -17878,15 +18101,15 @@ int test_restore_io_threads_prefetch_does_not_cancel_in_hand_idle(ninfer::Device
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() {
             disk.test_release_payload_take_barrier();
@@ -17906,7 +18129,8 @@ int test_restore_io_threads_prefetch_does_not_cancel_in_hand_idle(ninfer::Device
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-prefetch-nocancel match A failed");
@@ -17958,15 +18182,15 @@ int test_restore_io_threads_already_does_not_treat_unfilled_as_page0(ninfer::Dev
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_slot_assign_barrier(); }
     } barrier{disk};
@@ -17979,7 +18203,8 @@ int test_restore_io_threads_already_does_not_treat_unfilled_as_page0(ninfer::Dev
         return fail("readers-already-00 spill failed");
     }
     const auto prompt = text_prompt(tokens);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-already-00 match failed");
@@ -17990,7 +18215,7 @@ int test_restore_io_threads_already_does_not_treat_unfilled_as_page0(ninfer::Dev
     }
     auto dest = pool.reserve(4);
     dest.materialize_pages(2, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 2;
@@ -18031,15 +18256,15 @@ int test_restore_io_threads_payload_throw_does_not_leak_inflight(ninfer::DeviceC
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_payload_take_barrier(); }
     } barrier{disk};
@@ -18096,15 +18321,15 @@ int test_restore_io_threads_idle_beats_queued_prefetch(ninfer::DeviceContext& ct
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_payload_take_barrier(); }
     } barrier{disk};
@@ -18121,7 +18346,8 @@ int test_restore_io_threads_idle_beats_queued_prefetch(ninfer::DeviceContext& ct
     const auto ram_b = capture_tokens(ram, pool, alloc, ctx, tokens_b);
     disk.note_ram_resident(ram_b, 0);
     const auto prompt = text_prompt(tokens_a);
-    const auto match  = disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt));
+    const auto match =
+        disk.plan_match(q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt)));
     if (!match) {
         alloc.release();
         return fail("readers-idle-gt-prefetch match A failed");
@@ -18160,12 +18386,12 @@ int test_restore_io_threads_emergency_waits_for_filled_window(ninfer::DeviceCont
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 11);
     auto cfg = reader_disk_config(dir.path, ram, pool, 64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> parent_tokens(63, 4);
     const auto ram_p = capture_tokens(ram, pool, alloc, ctx, parent_tokens);
     disk.note_ram_resident(ram_p, 0);
@@ -18173,8 +18399,8 @@ int test_restore_io_threads_emergency_waits_for_filled_window(ninfer::DeviceCont
         alloc.release();
         return fail("readers-filled-window parent spill failed");
     }
-    const auto match_p = disk.plan_match(
-        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens)));
+    const auto match_p = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens))));
     if (!match_p) {
         alloc.release();
         return fail("readers-filled-window parent match failed");
@@ -18182,7 +18408,7 @@ int test_restore_io_threads_emergency_waits_for_filled_window(ninfer::DeviceCont
     const std::uint64_t entry_id = match_p->entry_id;
     auto dest                    = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -18225,12 +18451,12 @@ int test_restore_io_threads_destructor_joins_queued_emergency(ninfer::DeviceCont
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(64ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 11);
     auto cfg = reader_disk_config(dir.path, ram, pool, 64ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
     std::vector<ninfer::TokenId> parent_tokens(63, 4);
     const auto ram_p = capture_tokens(ram, pool, alloc, ctx, parent_tokens);
     disk.note_ram_resident(ram_p, 0);
@@ -18238,8 +18464,8 @@ int test_restore_io_threads_destructor_joins_queued_emergency(ninfer::DeviceCont
         alloc.release();
         return fail("readers-dtor-join parent spill failed");
     }
-    const auto match_p = disk.plan_match(
-        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens)));
+    const auto match_p = disk.plan_match(q36::detail::prefix_query(
+        text_prompt(parent_tokens), q36::detail::prefix_hash_chain(text_prompt(parent_tokens))));
     if (!match_p) {
         alloc.release();
         return fail("readers-dtor-join parent match failed");
@@ -18247,7 +18473,7 @@ int test_restore_io_threads_destructor_joins_queued_emergency(ninfer::DeviceCont
     const std::uint64_t entry_id = match_p->entry_id;
     auto dest                    = pool.reserve(2);
     dest.materialize_pages(1, ctx.stream);
-    q36::detail::DiskRestoreTarget target;
+    ninfer::runtime::kv_tiers::DiskRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = 1;
@@ -18303,15 +18529,15 @@ int test_emergency_spill_stopping_waits_for_in_hand_commit(ninfer::DeviceContext
                                   {ninfer::DType::FP16, 1, 2}});
     ninfer::DeviceArena arena(plan.bytes);
     ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
-    q36::detail::KVRamCache ram(32ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache ram(32ULL << 20);
     auto alloc = pool.reserve(4);
     alloc.materialize_pages(2, ctx.stream);
     fill_logical_pages(pool, alloc, 5);
     auto cfg = reader_disk_config(dir.path, ram, pool, 32ULL << 20, 4096);
-    q36::detail::KVDiskCache disk(std::move(cfg));
+    ninfer::runtime::kv_tiers::KVDiskCache disk(std::move(cfg));
 
     struct BarrierGuard {
-        q36::detail::KVDiskCache& disk;
+        ninfer::runtime::kv_tiers::KVDiskCache& disk;
 
         ~BarrierGuard() { disk.test_release_payload_take_barrier(); }
     } barrier{disk};
@@ -18355,7 +18581,7 @@ int test_publication_allocation_preserves_generation(ninfer::DeviceContext& ctx,
     for (const bool emergency : {false, true}) {
         for (const int action : {0, 1, 2, 3}) { // create, refresh, extend, branch
             TmpDir dir("publication-allocation");
-            q36::detail::KVRamCache ram(64ULL << 20);
+            ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
             auto source = pool.reserve(2);
             source.materialize_pages(2, ctx.stream);
             fill_logical_pages(pool, source, 37);
@@ -18364,14 +18590,14 @@ int test_publication_allocation_preserves_generation(ninfer::DeviceContext& ctx,
                                    64ULL << 20, 4096);
             std::vector<ninfer::TokenId> tokens(64, 4);
             {
-                q36::detail::KVDiskCache disk(cfg);
+                ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
                 std::uint64_t previous = 0;
                 if (action != 0) {
                     const auto seed = capture_tokens(ram, pool, source, ctx, tokens);
                     disk.note_ram_resident(seed, 0);
                     if (!disk.emergency_spill_ram(seed)) { return fail("publication seed failed"); }
-                    const auto match = disk.plan_match(
-                        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+                    const auto match = disk.plan_match(q36::detail::prefix_query(
+                        text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
                     if (!match) { return fail("publication seed missing"); }
                     previous = match->entry_id;
                 }
@@ -18402,8 +18628,8 @@ int test_publication_allocation_preserves_generation(ninfer::DeviceContext& ctx,
                     (previous != 0 && disk.test_disk_io_pins(previous) != 0)) {
                     return fail("publication allocation stranded ownership");
                 }
-                const auto failed = disk.plan_match(
-                    text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+                const auto failed = disk.plan_match(q36::detail::prefix_query(
+                    text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
                 if ((previous == 0 && failed) ||
                     (previous != 0 && disk.test_load_meta(previous).execution_frontier != 64)) {
                     return fail("publication allocation replaced the previous generation");
@@ -18429,9 +18655,9 @@ int test_publication_allocation_preserves_generation(ninfer::DeviceContext& ctx,
             // The old/new generation contract also survives closing and reopening
             // the store; compare actual restored KV against its captured source.
             {
-                q36::detail::KVDiskCache disk(cfg);
-                const auto match = disk.plan_match(
-                    text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens)));
+                ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
+                const auto match = disk.plan_match(q36::detail::prefix_query(
+                    text_prompt(tokens), q36::detail::prefix_hash_chain(text_prompt(tokens))));
                 if (!match || match->execution_frontier != tokens.size() ||
                     !disk.claim(match->entry_id)) {
                     return fail("publication retry missing on reopen");
@@ -18441,7 +18667,7 @@ int test_publication_allocation_preserves_generation(ninfer::DeviceContext& ctx,
                 auto dest = pool.reserve(pages);
                 dest.materialize_pages(pages, ctx.stream);
                 ctx.synchronize_all();
-                q36::detail::DiskRestoreTarget target;
+                ninfer::runtime::kv_tiers::DiskRestoreTarget target;
                 target.text           = &dest;
                 target.text_pool      = &pool;
                 target.text_dst_pages = pages;
@@ -18465,7 +18691,7 @@ int test_publication_allocation_preserves_generation(ninfer::DeviceContext& ctx,
 
 int test_disk_crc32c_matches_naive_oracle() {
     constexpr char kCheck[] = "123456789";
-    if (q36::detail::KVDiskCache::test_crc32c(std::span<const std::uint8_t>(
+    if (ninfer::runtime::kv_tiers::KVDiskCache::test_crc32c(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(kCheck), sizeof(kCheck) - 1)) != 0xe3069283U) {
         return fail("disk CRC32C failed the canonical check vector");
     }
@@ -18487,7 +18713,7 @@ int test_disk_crc32c_matches_naive_oracle() {
     for (std::size_t offset = 0; offset < 8; ++offset) {
         for (std::size_t size : kSizes) {
             const auto bytes = std::span<const std::uint8_t>(data.data() + offset, size);
-            if (q36::detail::KVDiskCache::test_crc32c(bytes) !=
+            if (ninfer::runtime::kv_tiers::KVDiskCache::test_crc32c(bytes) !=
                 test_crc32c(bytes.data(), bytes.size())) {
                 return fail("disk CRC32C diverged from the naive oracle");
             }

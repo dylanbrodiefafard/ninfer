@@ -402,24 +402,37 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_link_libraries(ninfer_expert_offload PRIVATE ninfer_expert_offload_hip ninfer_target_startup)
 endif()
 
+# Target-neutral host KV tiers (runtime/kv_tiers): the pinned RAM tier and the SSD tier (entry
+# index, LRU, pinned arena, spill worker and file format), their prefix identities and reuse
+# readiness. They depend on core containers only; targets supply their identity codecs and
+# continuation images.
+add_library(ninfer_kv_tiers STATIC
+  runtime/kv_tiers/host_tiers.cpp
+  runtime/kv_tiers/kv_disk_cache.cpp
+  runtime/kv_tiers/kv_ram_cache.cpp
+  runtime/kv_tiers/prefix_identity.cpp
+  runtime/kv_tiers/ram_store.cpp)
+ninfer_internal_includes(ninfer_kv_tiers)
+target_include_directories(ninfer_kv_tiers PRIVATE ${ZSTD_INCLUDE_DIRS})
+if(ZSTD_CFLAGS_OTHER)
+  target_compile_options(ninfer_kv_tiers PRIVATE ${ZSTD_CFLAGS_OTHER})
+endif()
+target_link_libraries(ninfer_kv_tiers PUBLIC ninfer_core PRIVATE ${ZSTD_LIBRARIES})
+
 add_subdirectory(targets/qwen3_6)
 add_subdirectory(targets/qwen3_6_27b)
 add_subdirectory(targets/qwen3_8_flash_next)
 add_subdirectory(targets/deepseek_v4_1_flash)
 
-target_include_directories(ninfer_engine PRIVATE ${ZSTD_INCLUDE_DIRS})
-if(ZSTD_CFLAGS_OTHER)
-  target_compile_options(ninfer_engine PRIVATE ${ZSTD_CFLAGS_OTHER})
-endif()
 target_link_libraries(ninfer_engine
   PRIVATE
     ninfer_artifact
     ninfer_core
+    ninfer_kv_tiers
     ninfer_ops
     ninfer_text
     ninfer_runtime_grammar
-    ninfer_media_decode
-    ${ZSTD_LIBRARIES})
+    ninfer_media_decode)
 add_library(ninfer::engine ALIAS ninfer_engine)
 
 if(NINFER_BUILD_SERVE)

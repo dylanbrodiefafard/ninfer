@@ -420,6 +420,16 @@ Reader& Reader::operator=(Reader&&) noexcept = default;
 
 const ArtifactIdentity& Reader::identity() const noexcept { return impl_->identity; }
 
+std::string Reader::all_tensors_content_identity() const {
+    std::vector<TensorContentSelection> tensors;
+    for (const ObjectDescriptor& object : objects()) {
+        if (const auto* tensor = std::get_if<TensorDescriptor>(&object)) {
+            tensors.push_back({tensor->name, std::nullopt});
+        }
+    }
+    return tensor_content_identity(tensors);
+}
+
 std::string
 Reader::tensor_content_identity(std::span<const TensorContentSelection> selections) const {
     struct ByteRange {

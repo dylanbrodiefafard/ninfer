@@ -67,6 +67,20 @@ void check_deepseek_capacity() {
     rejects(options, "--kv-capacity must be at most");
     options.max_concurrency = 17;
     rejects(options, "--max-concurrency");
+
+    // The RAM tier is opt-in up to 16 GiB; system-prompt entries and idle eviction stay off.
+    options.max_concurrency       = 4;
+    options.kv_capacity           = KvCapacityPolicy::explicit_capacity(3000000);
+    options.kv_ram_capacity_bytes = std::size_t{16} << 30;
+    DeepSeek::validate_options(options);
+    ++options.kv_ram_capacity_bytes;
+    rejects(options, "--kv-ram-capacity must be at most");
+    options.kv_ram_capacity_bytes = std::size_t{8} << 30;
+    options.kv_ram_system_prompts = 1;
+    rejects(options, "--kv-ram-system-prompts");
+    options.kv_ram_system_prompts = 0;
+    options.kv_idle_timeout       = 30;
+    rejects(options, "--kv-idle-timeout");
 }
 
 void check_flash_next_concurrency() {

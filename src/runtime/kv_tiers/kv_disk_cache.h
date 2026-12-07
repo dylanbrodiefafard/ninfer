@@ -3,9 +3,9 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_format.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_snapshot.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_disk_format.h"
+#include "runtime/kv_tiers/kv_disk_snapshot.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
 
 #include "ninfer/types.h"
 
@@ -36,7 +36,7 @@
 
 #include <cuda_runtime_api.h>
 
-namespace ninfer::targets::qwen3_6::detail {
+namespace ninfer::runtime::kv_tiers {
 
 struct UninitializedBytes {
     UninitializedBytes() = default;
@@ -117,7 +117,7 @@ struct DiskCheckpointImageTarget {
     std::size_t hidden_bytes    = 0;
     void* dflash                = nullptr;
     std::size_t dflash_bytes    = 0;
-    std::span<std::byte> flash_next_state;
+    std::span<std::byte> continuation;
     cudaEvent_t writable = nullptr;
 };
 
@@ -134,7 +134,8 @@ struct DiskRestoredHost {
     std::uint32_t rewrite_frontier        = 0;
     bool backend_image_present            = false;
     std::vector<TokenId> ledger;
-    ResidentPrefixIdentity identity;
+    // The packed target identity image (empty for a token-only identity).
+    std::vector<std::byte> identity;
     std::vector<RamLadderIndex> ladders;
     std::uint64_t disk_entry_id = 0;
 };
@@ -155,12 +156,12 @@ struct DiskRestoreTarget {
     Tensor* rewrite_checkpoint_hidden = nullptr;
 
     // Pinned target-owned images; the caller keeps them through restore completion/cancel.
-    std::span<std::byte> flash_next_state;
-    std::span<std::byte> flash_next_rewrite;
+    std::span<std::byte> continuation;
+    std::span<std::byte> rewrite_continuation;
     // Joins every previous reader/writer of both destination images before CPU decode writes.
-    cudaEvent_t flash_next_writable = nullptr;
-    PrefixReusePath reuse           = PrefixReusePath::FullReset;
-    std::uint32_t reuse_base        = 0;
+    cudaEvent_t continuation_writable = nullptr;
+    PrefixReusePath reuse             = PrefixReusePath::FullReset;
+    std::uint32_t reuse_base          = 0;
     // False when the request drops the entry's rewrite checkpoint on an append or staged
     // restore: nothing reads that set, so it is not restored. A rewrite-checkpoint restore
     // likewise skips the frontier set it overwrites.
@@ -260,6 +261,8 @@ struct DiskOpenConfig {
     KvDiskCompress compress    = KvDiskCompress::Off;
     std::uint32_t max_context  = 0;
     KVRamCache* ram            = nullptr;
+    // The target's identity codec, or null for a token-only identity; it outlives the cache.
+    const PrefixIdentityCodec* identity_codec = nullptr;
     DiskFingerprint fingerprint;
     const PagedKVPool* text_pool       = nullptr;
     const PagedKVPool* backend_pool    = nullptr;
@@ -282,9 +285,8 @@ public:
     KVDiskCache(KVDiskCache&&)                 = delete;
     KVDiskCache& operator=(KVDiskCache&&)      = delete;
 
-    [[nodiscard]] std::optional<DiskMatch> plan_match(const PreparedPromptData& prompt,
-                                                      std::span<const PrefixHash128> hash_chain,
-                                                      const ReuseBackendPolicy& policy = {});
+    // The longest ready exact match of the query's prefix among unclaimed available entries.
+    [[nodiscard]] std::optional<DiskMatch> plan_match(const PrefixQuery& query);
     // A nonzero `expected_committed_generation` that no longer matches the entry (a claim that
     // landed during an idle rewrite whose rollback failed) throws CacheRestoreFailure.
     [[nodiscard]] std::optional<DiskRestoredHost>
@@ -310,6 +312,8 @@ public:
     // from it abandons its commit.
     void invalidate_entry(std::uint64_t entry_id);
 
+    // Notes a captured RAM entry for spilling. std::logic_error when the entry carries a target
+    // identity and the cache has no identity codec, or the reverse.
     void note_ram_resident(std::uint64_t ram_id, std::uint64_t disk_ticket);
     void forget_ram_resident(std::uint64_t ram_id) noexcept;
     [[nodiscard]] bool ram_is_durable(std::uint64_t ram_id) const;
@@ -339,14 +343,15 @@ public:
     // retired RAM blocks it waits for are still pinned.
     [[nodiscard]] bool ram_reclaim_pending() const;
 
-    // Persists a complete Flash-Next continuation that the RAM tier reported Oversize straight
+    // Persists a complete target continuation that the RAM tier reported Oversize straight
     // from device memory. The entry has the format, integrity checks, planning and Create,
     // Extend, Refresh or Branch sharing of a spilled RAM entry (`source.disk_entry_id` names the
     // entry it continues), so restore is unchanged and never needs RAM. The disk worker writes
-    // it at emergency priority: it copies the QSA pages a batch at a time through a pinned
+    // it at emergency priority: it copies the pool pages a batch at a time through a pinned
     // bounce buffer of kSpillPageBatchPages pages and encodes the pinned continuation images in
-    // place. `source` is an ordinary (non-system, non-live) Flash-Next capture source without
-    // family GDN, hidden, backend or DFlash-cyclic state; `source.stream` follows every producer
+    // place. `source` is an ordinary (non-system, non-live) continuation capture source without
+    // family GDN, hidden, backend or DFlash-cyclic state, whose `identity` is set exactly when the
+    // cache has an identity codec; `source.stream` follows every producer
     // of the pages, and the images' own fences are joined here. The caller keeps the page
     // mapping and contents, the images, the allocation and the pool unchanged and alive until
     // the ticket leaves Pending or end_device_spill(ticket) returns, and ends every ticket it
@@ -669,7 +674,7 @@ private:
     struct IndexEntry {
         DiskMeta meta;
         std::vector<TokenId> ledger;
-        ResidentPrefixIdentity identity;
+        std::vector<std::byte> identity;
         std::vector<std::uint64_t> uncertainty_ids;
         bool pinned      = false;
         bool unavailable = false;
@@ -793,7 +798,7 @@ private:
     };
 
     // Pinned page bounce buffer, copy stream and source-ready fence of direct device spills;
-    // present only for Flash-Next continuation stores. Destroyed after the worker joins.
+    // present only for continuation-image stores. Destroyed after the worker joins.
     struct DeviceSpillTransport {
         explicit DeviceSpillTransport(std::size_t bounce_bytes);
         ~DeviceSpillTransport();
@@ -1041,6 +1046,13 @@ private:
     void bump_next_id(std::uint64_t& next, std::uint64_t seen) const noexcept;
     [[nodiscard]] bool object_kind_conflict(DiskObjectKind kind, std::uint64_t id) const noexcept;
     [[nodiscard]] bool meta_cannot_restore(const DiskMeta& meta) const noexcept;
+
+    // Whether every restorable entry carries an identity object (a target identity codec is
+    // configured); a token-only identity stores none.
+    [[nodiscard]] bool identity_required() const noexcept {
+        return config_.identity_codec != nullptr;
+    }
+
     [[nodiscard]] std::uint32_t backend_tokens_required(const DiskMeta& meta) const noexcept;
     void queue_unlink(const std::filesystem::path& path);
     [[nodiscard]] bool unlink_path(const std::filesystem::path& path);
@@ -1567,4 +1579,4 @@ DiskFingerprint make_disk_fingerprint(std::string model_id, std::string weights_
                                       const CyclicKVCache* cyclic,
                                       DiskAttentionProfile attention = {});
 
-} // namespace ninfer::targets::qwen3_6::detail
+} // namespace ninfer::runtime::kv_tiers

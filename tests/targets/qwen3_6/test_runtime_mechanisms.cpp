@@ -839,10 +839,12 @@ void test_prefill_context_marks() {
     expect(nothing.path == Path::FullReset && nothing.frontier == 0,
            "no matching head is FullReset");
 
-    expect(q36::detail::is_complete_checkpoint_restore(Path::RestoreContextCheckpoint),
-           "RestoreContextCheckpoint is a complete checkpoint restore");
-    expect(!q36::detail::is_rewrite_checkpoint_restore(Path::RestoreContextCheckpoint),
-           "RestoreContextCheckpoint is not a rewrite restore");
+    expect(
+        ninfer::runtime::kv_tiers::is_complete_checkpoint_restore(Path::RestoreContextCheckpoint),
+        "RestoreContextCheckpoint is a complete checkpoint restore");
+    expect(
+        !ninfer::runtime::kv_tiers::is_rewrite_checkpoint_restore(Path::RestoreContextCheckpoint),
+        "RestoreContextCheckpoint is not a rewrite restore");
     expect(q36::detail::mtp_complete_checkpoint_ready(Path::RestoreContextCheckpoint, 12288, 12287),
            "RestoreContextCheckpoint with mtp_kv_valid >= F-1 is not forced to FullReset");
     expect(
@@ -960,11 +962,11 @@ void test_prefill_context_marks() {
     expect(!q36::detail::mtp_prefix_reuse_ready(Path::AppendAtFrontier, 24576, 24575, false, true),
            "append without tail_hidden FullResets");
 
-    expect(q36::detail::is_staged_checkpoint_restore(Path::RestoreTurnRollback),
+    expect(ninfer::runtime::kv_tiers::is_staged_checkpoint_restore(Path::RestoreTurnRollback),
            "RestoreTurnRollback is a staged complete-checkpoint restore");
-    expect(q36::detail::is_complete_checkpoint_restore(Path::RestoreTurnRollback),
+    expect(ninfer::runtime::kv_tiers::is_complete_checkpoint_restore(Path::RestoreTurnRollback),
            "RestoreTurnRollback is a complete checkpoint restore");
-    expect(!q36::detail::is_rewrite_checkpoint_restore(Path::RestoreTurnRollback),
+    expect(!ninfer::runtime::kv_tiers::is_rewrite_checkpoint_restore(Path::RestoreTurnRollback),
            "RestoreTurnRollback is not a rewrite restore");
     expect(q36::detail::mtp_complete_checkpoint_ready(Path::RestoreTurnRollback, 1000, 999),
            "RestoreTurnRollback with mtp_kv_valid >= F-1 is ready");
@@ -988,7 +990,7 @@ void test_prefill_context_marks() {
         !q36::detail::occupy_keeps_context_checkpoint_head(Path::RestoreTurnRollback, 24576, 1000),
         "rollback restore drops heads after E");
 
-    using Kind = q36::detail::ContextCheckpointKind;
+    using Kind = ninfer::runtime::kv_tiers::ContextCheckpointKind;
     expect(q36::detail::should_capture_turn_rollback(Path::AppendAtFrontier, 1000, 1200, true, true,
                                                      false, true),
            "append with prompt_tokens > E pins rollback");
@@ -1067,13 +1069,13 @@ void test_prefill_context_marks() {
     expect(rewrite_tie_rollback.path == Path::RestoreTurnCheckpoint &&
                rewrite_tie_rollback.frontier == 800,
            "same-F rewrite vs rollback keeps rewrite");
-    expect(q36::detail::reuse_path_for_context_checkpoint_kind(Kind::TurnRollback) ==
+    expect(ninfer::runtime::kv_tiers::reuse_path_for_context_checkpoint_kind(Kind::TurnRollback) ==
                Path::RestoreTurnRollback,
            "turn_rollback kind reports restore_turn_rollback not restore_context_checkpoint");
-    expect(q36::detail::reuse_path_for_context_checkpoint_kind(Kind::Ladder) ==
+    expect(ninfer::runtime::kv_tiers::reuse_path_for_context_checkpoint_kind(Kind::Ladder) ==
                Path::RestoreContextCheckpoint,
            "ladder kind still reports restore_context_checkpoint");
-    expect(q36::detail::reuse_path_for_context_checkpoint_kind(Kind::OnDemand) ==
+    expect(ninfer::runtime::kv_tiers::reuse_path_for_context_checkpoint_kind(Kind::OnDemand) ==
                Path::RestoreContextCheckpoint,
            "reserved OnDemand kind is not RestoreTurnRollback");
     expect(!q36::detail::should_capture_turn_rollback(Path::FullReset, 1000, 1200, true, true,
@@ -1283,8 +1285,9 @@ void test_recovery_prefix_reuse() {
     {
         auto mtp         = state;
         mtp.mtp_kv_valid = 8;
-        mtp.context_checkpoints.push_back({8, q36::detail::prefix_hash_at(ledger, identity, 8),
-                                           q36::detail::ContextCheckpointKind::Ladder});
+        mtp.context_checkpoints.push_back(
+            {8, q36::detail::prefix_hash_at(ledger, identity, 8),
+             ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder});
         const auto sel = decide(mtp, prompt, Backend::Mtp);
         expect(sel.path == Path::RestoreContextCheckpoint && sel.frontier == 8,
                "an unready rewrite falls through to an earlier ready ladder");
@@ -1382,7 +1385,7 @@ void test_resident_reuse_decision() {
     state.mtp_kv_valid        = 3;
     state.context_checkpoints = {{4,
                                   q36::detail::prefix_hash_at(fixture.ledger, fixture.identity, 4),
-                                  q36::detail::ContextCheckpointKind::Ladder}};
+                                  ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder}};
     {
         const auto sel = decide(state, prompt, Backend::Mtp);
         expect(sel.path == Path::RestoreContextCheckpoint && sel.frontier == 4,
@@ -1399,7 +1402,7 @@ void test_resident_reuse_decision() {
     state.rewrite_frontier    = 4;
     state.context_checkpoints = {{2,
                                   q36::detail::prefix_hash_at(fixture.ledger, fixture.identity, 2),
-                                  q36::detail::ContextCheckpointKind::Ladder}};
+                                  ninfer::runtime::kv_tiers::ContextCheckpointKind::Ladder}};
     {
         const auto sel = decide(state, prompt, Backend::Mtp);
         expect(sel.path == Path::RestoreContextCheckpoint && sel.frontier == 2,
@@ -1407,7 +1410,7 @@ void test_resident_reuse_decision() {
     }
     state.context_checkpoints.push_back(
         {4, q36::detail::prefix_hash_at(fixture.ledger, fixture.identity, 4),
-         q36::detail::ContextCheckpointKind::TurnRollback});
+         ninfer::runtime::kv_tiers::ContextCheckpointKind::TurnRollback});
     {
         const auto sel = decide(state, prompt, Backend::Mtp);
         expect(sel.path == Path::RestoreContextCheckpoint && sel.frontier == 2,

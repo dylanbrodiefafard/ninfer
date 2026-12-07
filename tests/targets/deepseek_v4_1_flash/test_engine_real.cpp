@@ -29,6 +29,29 @@
 // cancellation, retention and constrained-output cases repeat with DSpark rounds (constrained rows
 // verify under per-column masks).
 //
+// With --kv-tiers it runs the host KV tier cases instead, on Engines of two lanes whose pool holds
+// one context (so a long request evicts every retained lane) and with the RAM tier on (chunked
+// execution stays off, as it always is for this target):
+//
+//   - RAM frontier: a retained 4,096-token turn evicted to RAM and restored for a turn that
+//     extends it equals the cold request of the whole prompt bitwise;
+//   - RAM turn checkpoint: after a 300-token reply, the retained lane evicted to RAM and restored
+//     at its checkpoint for the regenerated prompt equals the cold prompt bitwise;
+//   - cancellation after an eviction: a request cancelled once its admission has stored a retained
+//     lane in RAM (its own restore may still be in flight), while another request decodes, ends
+//     cancelled; the other request reaches its limit, the stored lane is restored for its
+//     continuation and a later request reproduces its reference;
+//   - SSD: a second Engine over the first one's disk directory (written at its shutdown) restores
+//     a frontier and a turn checkpoint from disk, each equal to its cold request bitwise;
+//   - a DSpark Engine repeats both RAM cases, and continues a p-less multi-token reply once as a
+//     disposable fork of the retained lane and once from RAM after the lane's eviction: both
+//     publish the same tokens with the same per-position acceptance, so the image carried the rings
+//     and the p-less calibration.
+//
+// Every tier Engine reports no execution window: chunked execution stays off with RAM on.
+//
+// The disk directory is created under TMPDIR (the disk tier tests run on the NVMe project pool).
+//
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
 // With NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI (a HIP-enabled build), every Engine splits its routed
 // experts with that R9700 expert helper. NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE=1 enables
@@ -40,17 +63,22 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -541,9 +569,263 @@ void dspark(ninfer::Engine& engine) {
     }
 }
 
+// The host KV tier Engines: two lanes over a pool of one context, the RAM tier and, with a
+// directory, the SSD tier.
+ninfer::EngineOptions tier_options(const char* artifact, const char* engram,
+                                   const std::filesystem::path& disk) {
+    ninfer::EngineOptions options = engine_options(artifact, engram, kContext);
+    options.max_concurrency       = 2;
+    options.kv_ram_capacity_bytes = std::size_t{2} << 30;
+    if (!disk.empty()) {
+        options.kv_disk_capacity_bytes = std::size_t{4} << 30;
+        options.kv_disk_location       = disk;
+    }
+    return options;
+}
+
+void require_host_reuse(const ninfer::GenerationResult& result, ninfer::PrefixReuseSource source,
+                        ninfer::PrefixReusePath path, std::size_t tokens,
+                        const std::string& label) {
+    require(result.prefix_reuse_source == source && result.prefix_reuse_path == path &&
+                result.reused_prompt_tokens == tokens,
+            label + ": reused " + std::to_string(result.reused_prompt_tokens) + " tokens from " +
+                std::to_string(static_cast<int>(result.prefix_reuse_source)) + " through " +
+                std::to_string(static_cast<int>(result.prefix_reuse_path)) + ", not " +
+                std::to_string(tokens) + " from the host tier");
+}
+
+// A turn and the prompts that resume it from a host tier at a sub-chunk boundary (4,096), so the
+// resumed prefill splits exactly as the cold request's: `whole` extends the frontier of `head`
+// (a one-token reply), and `checkpoint_prompt` (4,097 tokens) regenerates at its checkpoint
+// after a reply long enough to wrap the rings.
+struct TierPrompts {
+    static constexpr std::uint32_t kBoundary = 4096;
+
+    explicit TierPrompts(std::uint32_t seed)
+        : head(prompt_tokens(kBoundary, seed)), tail(suffix_tokens(700, seed + 1)),
+          whole(concat({&head, &tail})), checkpoint_prompt(prompt_tokens(kBoundary + 1, seed + 2)) {
+    }
+
+    Tokens head;
+    Tokens tail;
+    Tokens whole;
+    Tokens checkpoint_prompt;
+};
+
+// A retained request that reserves the whole pool (a one-context prompt with one output token,
+// which appends nothing): its admission evicts every retained lane, however short. Admission
+// releases only as many retained lanes as it needs, disposable ones first, so a shorter request
+// can leave a small ordinary lane resident in VRAM.
+void evict_all(ninfer::Engine& engine, std::uint32_t seed) {
+    const std::uint64_t captures = engine.runtime_stats().kv_ram_captures;
+    (void)run(engine, prompt_tokens(kContext, seed), greedy(1), "evicting request");
+    require(engine.runtime_stats().kv_ram_captures > captures,
+            "the evicting request stored no retained lane in RAM");
+}
+
+void ram_tier(ninfer::Engine& engine, const TierPrompts& prompts, const Tokens& whole_reference,
+              const Tokens& checkpoint_reference, bool same_placement, std::uint32_t seed) {
+    (void)run(engine, prompts.head, greedy(1), "RAM frontier turn");
+    evict_all(engine, seed);
+    const ninfer::GenerationResult resumed =
+        run(engine, prompts.whole, greedy(kShortOutputs), "RAM frontier restore");
+    require_host_reuse(resumed, ninfer::PrefixReuseSource::HostRam,
+                       ninfer::PrefixReusePath::AppendAtFrontier, TierPrompts::kBoundary,
+                       "RAM frontier restore");
+    if (same_placement) {
+        require_equal(resumed.generated_token_ids, whole_reference,
+                      "RAM frontier restore against the cold whole prompt");
+    }
+    if (checkpoint_reference.empty()) { return; }
+    (void)run(engine, prompts.checkpoint_prompt, greedy(300), "RAM checkpoint turn");
+    evict_all(engine, seed + 1);
+    const ninfer::GenerationResult regenerated =
+        run(engine, prompts.checkpoint_prompt, greedy(kShortOutputs), "RAM checkpoint restore");
+    require_host_reuse(regenerated, ninfer::PrefixReuseSource::HostRam,
+                       ninfer::PrefixReusePath::RestoreTurnCheckpoint, TierPrompts::kBoundary,
+                       "RAM checkpoint restore");
+    if (same_placement) {
+        require_equal(regenerated.generated_token_ids, checkpoint_reference,
+                      "RAM checkpoint restore against the cold prompt");
+    }
+}
+
+// The engine's published stats once no request is running or waiting.
+ninfer::RuntimeStats settled_stats(ninfer::Engine& engine) {
+    for (int i = 0; i < 1000; ++i) {
+        const ninfer::RuntimeStats stats = engine.runtime_stats();
+        if (stats.running_requests == 0 && stats.waiting_requests == 0) { return stats; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    throw std::runtime_error("requests still hold lanes after their results");
+}
+
+// A p-less DSpark reply continued by a disposable turn that forks the retained lane, then, once
+// that lane has been evicted, from the RAM tier: the same tokens and per-position acceptance.
+void dspark_calibration(ninfer::Engine& engine, bool same_placement) {
+    const Tokens first                = prompt_tokens(2000, 1050);
+    ninfer::RequestOptions reply      = p_less(64, 51);
+    reply.stop.include_model_defaults = false;
+    ninfer::RequestOptions next       = p_less(kShortOutputs, 52);
+    next.stop.include_model_defaults  = false;
+    const Tokens output    = run(engine, first, reply, "DSpark p-less turn").generated_token_ids;
+    const Tokens tail      = suffix_tokens(200, 1051);
+    const Tokens continued = concat({&first, &output, &tail});
+    const std::size_t frontier              = first.size() + output.size() - 1;
+    ninfer::RequestOptions forked           = next;
+    forked.execution.cache_write            = false;
+    const ninfer::GenerationResult resident = run(engine, continued, forked, "DSpark VRAM turn 2");
+    require_reused(resident, frontier, "DSpark VRAM turn 2");
+    evict_all(engine, 1060);
+    const ninfer::GenerationResult restored = run(engine, continued, next, "DSpark RAM turn 2");
+    require_host_reuse(restored, ninfer::PrefixReuseSource::HostRam,
+                       ninfer::PrefixReusePath::AppendAtFrontier, frontier, "DSpark RAM turn 2");
+    if (!same_placement) { return; }
+    require_equal(restored.generated_token_ids, resident.generated_token_ids,
+                  "DSpark RAM turn 2 against its VRAM fork");
+    require(restored.speculative.accepted_per_position ==
+                    resident.speculative.accepted_per_position &&
+                restored.speculative.rounds == resident.speculative.rounds,
+            "DSpark RAM turn 2 accepted differently from its VRAM fork");
+}
+
+void cancelled_eviction(ninfer::Engine& engine, const TierPrompts& prompts,
+                        const Tokens& whole_reference, bool same_placement) {
+    (void)run(engine, prompts.head, greedy(1), "stored turn");
+    const Tokens victim = prompt_tokens(kLongPrompt, 1100);
+    (void)run(engine, victim, greedy(1), "retained victim");
+    // A decoding request keeps the next admission's copies off the critical path, so its
+    // cancellation can land while its stores and restore are still in flight.
+    const std::uint64_t decoded      = engine.runtime_stats().committed_decode_tokens;
+    ninfer::GenerationHandle decoder = engine.submit(
+        engine.prepare_tokens(prompt_tokens(kShortPrompt, 1101), false), cold_greedy(200));
+    while (engine.runtime_stats().committed_decode_tokens < decoded + 2) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const std::uint64_t captures = engine.runtime_stats().kv_ram_captures;
+    const ninfer::CancellationView stored(
+        [&] { return engine.runtime_stats().kv_ram_captures > captures; });
+    const ninfer::GenerationResult cancelled =
+        engine.generate(engine.prepare_tokens(prompts.whole, false), greedy(1000), nullptr, stored);
+    require(cancelled.finish_reason == ninfer::FinishReason::Cancelled,
+            "the request cancelled during its eviction was not cancelled");
+    const ninfer::GenerationResult decoding = decoder.wait();
+    require(decoding.finish_reason == ninfer::FinishReason::OutputLimit &&
+                decoding.generated_token_ids.size() == 200,
+            "the request decoding beside a cancelled eviction did not reach its limit");
+    const Tokens victim_tail = suffix_tokens(64, 1102);
+    const Tokens continued   = concat({&victim, &victim_tail});
+    require_host_reuse(run(engine, continued, greedy(8), "evicted victim's continuation"),
+                       ninfer::PrefixReuseSource::HostRam,
+                       ninfer::PrefixReusePath::AppendAtFrontier, victim.size(),
+                       "evicted victim's continuation");
+    const Tokens replay =
+        run(engine, prompts.whole, cold_greedy(kShortOutputs), "after the cancelled eviction")
+            .generated_token_ids;
+    if (same_placement) {
+        require_equal(replay, whole_reference, "request after the cancelled eviction");
+    }
+    static_cast<void>(settled_stats(engine));
+}
+
+// Removes the test's disk directory however the test ends.
+struct TemporaryDirectory {
+    explicit TemporaryDirectory(std::filesystem::path where) : path(std::move(where)) {
+        std::filesystem::create_directories(path);
+    }
+
+    TemporaryDirectory(const TemporaryDirectory&)            = delete;
+    TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+
+    ~TemporaryDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+
+    std::filesystem::path path;
+};
+
+void require_no_windows(ninfer::Engine& engine) {
+    require(engine.runtime_stats().kv_execution_window_tokens == 0,
+            "a DeepSeek Engine with the RAM tier reports execution windows");
+}
+
+void kv_tiers(const char* artifact, const char* engram) {
+    const TemporaryDirectory directory(std::filesystem::temp_directory_path() /
+                                       ("deepseek-kv-tiers-" + std::to_string(::getpid())));
+    const std::filesystem::path& disk = directory.path;
+    const TierPrompts ram_prompts(1000);
+    const TierPrompts disk_prompts(1010);
+    Tokens ram_whole, ram_checkpoint, disk_whole, disk_checkpoint;
+    bool same_placement = false;
+    {
+        const ninfer::EngineOptions options = tier_options(artifact, engram, disk);
+        same_placement                      = stable_arithmetic(options);
+        ninfer::Engine engine(options);
+        require_no_windows(engine);
+        const ninfer::RequestOptions cold = cold_greedy(kShortOutputs);
+        ram_whole      = run(engine, ram_prompts.whole, cold, "cold whole").generated_token_ids;
+        ram_checkpoint = run(engine, ram_prompts.checkpoint_prompt, cold, "cold checkpoint prompt")
+                             .generated_token_ids;
+        disk_whole = run(engine, disk_prompts.whole, cold, "cold disk whole").generated_token_ids;
+        disk_checkpoint =
+            run(engine, disk_prompts.checkpoint_prompt, cold, "cold disk checkpoint prompt")
+                .generated_token_ids;
+        ram_tier(engine, ram_prompts, ram_whole, ram_checkpoint, same_placement, 1020);
+        std::cout << "RAM tier: frontier and turn checkpoint restored"
+                  << (same_placement ? ", equal to the cold requests\n" : "\n");
+        cancelled_eviction(engine, ram_prompts, ram_whole, same_placement);
+        std::cout << "RAM tier: cancellation after an eviction\n";
+        // Retained at shutdown, which stores both lanes and writes every RAM entry to disk.
+        (void)run(engine, disk_prompts.checkpoint_prompt, greedy(300), "SSD checkpoint turn");
+        (void)run(engine, disk_prompts.head, greedy(1), "SSD frontier turn");
+    }
+    {
+        ninfer::Engine engine(tier_options(artifact, engram, disk));
+        const ninfer::GenerationResult resumed =
+            run(engine, disk_prompts.whole, greedy(kShortOutputs), "SSD frontier restore");
+        require_host_reuse(resumed, ninfer::PrefixReuseSource::HostDisk,
+                           ninfer::PrefixReusePath::AppendAtFrontier, TierPrompts::kBoundary,
+                           "SSD frontier restore");
+        const ninfer::GenerationResult regenerated =
+            run(engine, disk_prompts.checkpoint_prompt, greedy(kShortOutputs),
+                "SSD checkpoint restore");
+        require_host_reuse(regenerated, ninfer::PrefixReuseSource::HostDisk,
+                           ninfer::PrefixReusePath::RestoreTurnCheckpoint, TierPrompts::kBoundary,
+                           "SSD checkpoint restore");
+        if (same_placement) {
+            require_equal(resumed.generated_token_ids, disk_whole,
+                          "SSD frontier restore against the cold whole prompt");
+            require_equal(regenerated.generated_token_ids, disk_checkpoint,
+                          "SSD checkpoint restore against the cold prompt");
+        }
+        std::cout << "SSD tier: frontier and turn checkpoint restored"
+                  << (same_placement ? ", equal to the cold requests\n" : "\n");
+    }
+    {
+        ninfer::EngineOptions options      = tier_options(artifact, engram, {});
+        options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
+        options.speculative.draft_tokens   = 5;
+        options.speculative.adaptive_draft = true;
+        ninfer::Engine engine(options);
+        require_no_windows(engine);
+        const TierPrompts prompts(1030);
+        const ninfer::RequestOptions cold = cold_greedy(kShortOutputs);
+        const Tokens whole =
+            run(engine, prompts.whole, cold, "DSpark cold whole").generated_token_ids;
+        const Tokens checkpoint =
+            run(engine, prompts.checkpoint_prompt, cold, "DSpark cold checkpoint prompt")
+                .generated_token_ids;
+        ram_tier(engine, prompts, whole, checkpoint, stable_arithmetic(options), 1040);
+        dspark_calibration(engine, stable_arithmetic(options));
+        std::cout << "DSpark RAM tier: frontier, turn checkpoint and p-less continuation restored"
+                  << (stable_arithmetic(options) ? ", equal to their references\n" : "\n");
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const char* artifact = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
     const char* engram   = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM");
     if (artifact == nullptr || engram == nullptr) {
@@ -551,7 +833,17 @@ int main() {
                      "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM are required\n";
         return 77;
     }
+    const bool tiers = argc == 2 && std::string_view(argv[1]) == "--kv-tiers";
+    if (argc > 1 && !tiers) {
+        std::cerr << "usage: " << argv[0] << " [--kv-tiers]\n";
+        return 2;
+    }
     try {
+        if (tiers) {
+            kv_tiers(artifact, engram);
+            std::cout << "PASS\n";
+            return 0;
+        }
         {
             const ninfer::EngineOptions options =
                 engine_options(artifact, engram, kLanes * kContext);

@@ -921,7 +921,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--model-id ID` | override the public OpenAI model alias | artifact `identity.model_id` |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
 | `--kv-capacity N\|auto` | explicit shared KV capacity, or automatic sizing for the selected target | `auto` |
-| `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
+| `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes; Qwen targets also use it for live suspension and output windows up to 8192 tokens; DeepSeek-V4.1-Flash: retained lanes only, at most 16384 (8192 recommended) | `off` |
 | `--kv-idle-timeout SECONDS` | Flash-Next RAM tier: timeout retained idle lanes except the most recently idle lane; ordinary state migrates complete to RAM and disposable state is released; `0` disables | `30` with Flash-Next RAM enabled; otherwise `0` |
 | `--kv-idle-headroom TOKENS` | Flash-Next idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
@@ -1391,10 +1391,24 @@ reasoning the template drops from history, a client that omits `reasoning_conten
 re-rendered with different tokens, or a regenerated reply. Any other prompt runs cold. `cache_write: false`
 forks the retained lane into another lane and leaves it unchanged, and the branch keeps no turn
 checkpoint of its own; where no fork can ever fit (a
-one-lane server, or an explicit pool smaller than the source plus the fork) and DeepSeek has no RAM
-tier, such a turn runs cold and may release the retained lane. Admission releases retained lanes, disposable branches first, then least recently used,
-when it needs their lane or pages. DeepSeek has no RAM or SSD KV tier, idle eviction, live
-suspension or context-checkpoint ladder.
+one-lane server, or an explicit pool smaller than the source plus the fork), such a turn runs cold
+and may release the retained lane. Admission releases retained lanes, disposable branches first,
+then least recently used, when it needs their lane or pages.
+
+DeepSeek's RAM tier is opt-in: `--kv-ram-capacity N` (8192 MiB recommended, at most 16384) stores
+a cache-writing retained lane in pinned host RAM before admission releases it, as its pages, its
+tokens and two continuation images of 5.8 MB (5.4 MB without DSpark: the lane's slot and DSpark
+rings with its Engram history and DSpark calibration, at the frontier and at the turn
+checkpoint). A later prompt that extends the stored frontier or turn checkpoint by at least one
+token restores it into an empty lane and continues exactly as the retained lane would
+(`reuse_source` `host_ram`). A full RAM tier evicts its oldest unclaimed entry, after writing it to
+the SSD tier when there is one. `--kv-disk-capacity` with `--kv-disk-location` adds that SSD tier
+behind RAM (`host_disk`), keyed by the artifact's tensor content (hashed at every start with the
+tier, which reads the whole artifact), the page geometry, the continuation layout and the Engram
+tier's content identity; entries are written behind while the Engine is idle or RAM needs room,
+and the rest at shutdown, so the tier survives restarts. Execution windows stay off.
+Disposable lanes are not stored. DeepSeek has no idle eviction (`--kv-idle-timeout` is rejected),
+system-prompt entries, live suspension or context-checkpoint ladder.
 
 qwen3.8-flash-next runs the same scheduler with its own Program: an ordinary decode round replays
 one graph; DFlash2 uses two graphs around the host n-gram gather, over all decode-ready lanes

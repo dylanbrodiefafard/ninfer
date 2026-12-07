@@ -524,23 +524,23 @@ void Program<Variant>::set_cache_idle(bool idle) {
 }
 
 template <>
-qwen3_6::detail::KvRamSnapshot Program<Variant>::kv_ram_snapshot() const noexcept {
+runtime::kv_tiers::KvRamSnapshot Program<Variant>::kv_ram_snapshot() const noexcept {
     return impl_->kv_ram_snapshot();
 }
 
 template <>
-qwen3_6::detail::KvRamCopySeconds Program<Variant>::harvest_kv_ram_copy_seconds() {
+runtime::kv_tiers::KvRamCopySeconds Program<Variant>::harvest_kv_ram_copy_seconds() {
     return impl_->harvest_kv_ram_copy_seconds();
 }
 
 template <>
-std::optional<qwen3_6::detail::KvDiskSnapshot>
+std::optional<runtime::kv_tiers::KvDiskSnapshot>
 Program<Variant>::try_kv_disk_snapshot() const noexcept {
     return impl_->try_kv_disk_snapshot();
 }
 
 template <>
-qwen3_6::detail::KvDiskCopySeconds Program<Variant>::harvest_kv_disk_copy_seconds() {
+runtime::kv_tiers::KvDiskCopySeconds Program<Variant>::harvest_kv_disk_copy_seconds() {
     return impl_->harvest_kv_disk_copy_seconds();
 }
 

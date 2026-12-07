@@ -440,7 +440,10 @@ VRAM at the exact state of its prompt and every output token but the last, so an
 conversation prefills only its new tokens (`cached_tokens` in the usage reports the reused
 length). A turn that re-renders or regenerates the last reply resumes from a snapshot taken at
 the end of the previous prompt; one that edits earlier content runs cold. Retained lanes give way, least recently
-used first, to requests that need their lane or pages. DeepSeek has no RAM or SSD KV tier.
+used first, to requests that need their lane or pages. With the opt-in RAM tier
+(`--kv-ram-capacity 8192` is the recommended size; at most 16384) a lane that gives way is stored
+in pinned host RAM first, and a later turn restores it exactly; `--kv-disk-capacity` and
+`--kv-disk-location` add an SSD tier behind it that survives restarts.
 
 ## Docker
 

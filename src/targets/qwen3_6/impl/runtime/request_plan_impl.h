@@ -448,20 +448,23 @@ RequestPlan ProgramImplCore::plan_ram_reuse(const PreparedPromptData& prompt,
         return RequestPlan(std::move(plan));
     }
 
-    const std::optional<qwen3_6::detail::RamMatch> match = kv_ram_cache_->plan_match(
-        prompt, planned_prompt_hashes(base),
-        qwen3_6::detail::ReuseBackendPolicy{speculative_backend, decoder->mtp_cache() != nullptr,
-                                            dflash.has_value()});
+    const std::optional<runtime::kv_tiers::RamMatch> match =
+        kv_ram_cache_->plan_match(qwen3_6::detail::prefix_query(
+            prompt, planned_prompt_hashes(base),
+            qwen3_6::detail::ReuseBackendPolicy{
+                speculative_backend, decoder->mtp_cache() != nullptr, dflash.has_value()}));
     if (!match || match->reuse_base == 0) {
         finish_request_plan(*plan, nullptr, prompt, base);
         return RequestPlan(std::move(plan));
     }
 
-    qwen3_6::detail::RamRestoredHost host = kv_ram_cache_->load_host(match->entry_id);
-    const bool system_prompt_entry        = kv_ram_cache_->is_system_prompt(match->entry_id);
+    runtime::kv_tiers::RamRestoredHost host = kv_ram_cache_->load_host(match->entry_id);
+    const bool system_prompt_entry          = kv_ram_cache_->is_system_prompt(match->entry_id);
+    qwen3_6::detail::ResidentPrefixIdentity identity;
+    identity.unpack(host.identity.data(), host.identity.size());
     ResidentStateView view;
     view.ledger             = &host.ledger;
-    view.identity           = &host.identity;
+    view.identity           = &identity;
     view.execution_frontier = host.execution_frontier;
     view.rewrite_checkpoint = RewriteCheckpoint{
         .valid    = host.rewrite_valid,
@@ -473,7 +476,7 @@ RequestPlan ProgramImplCore::plan_ram_reuse(const PreparedPromptData& prompt,
     view.dflash_context_frontier = host.dflash_context_frontier;
     view.tail_hidden_valid       = host.tail_hidden_valid;
     view.context_checkpoints.reserve(host.ladders.size());
-    for (const qwen3_6::detail::RamLadderIndex& head : host.ladders) {
+    for (const runtime::kv_tiers::RamLadderIndex& head : host.ladders) {
         view.context_checkpoints.push_back(ContextCheckpointIndex{
             .frontier = head.frontier, .hash = head.hash, .kind = head.kind});
     }
@@ -508,25 +511,28 @@ RequestPlan ProgramImplCore::plan_disk_reuse(const PreparedPromptData& prompt,
         return RequestPlan(std::move(plan));
     }
 
-    const std::optional<qwen3_6::detail::DiskMatch> match = kv_disk_cache_->plan_match(
-        prompt, planned_prompt_hashes(base),
-        qwen3_6::detail::ReuseBackendPolicy{speculative_backend, decoder->mtp_cache() != nullptr,
-                                            dflash.has_value()});
+    const std::optional<runtime::kv_tiers::DiskMatch> match =
+        kv_disk_cache_->plan_match(qwen3_6::detail::prefix_query(
+            prompt, planned_prompt_hashes(base),
+            qwen3_6::detail::ReuseBackendPolicy{
+                speculative_backend, decoder->mtp_cache() != nullptr, dflash.has_value()}));
     if (!match || match->reuse_base == 0) {
         finish_request_plan(*plan, nullptr, prompt, base);
         return RequestPlan(std::move(plan));
     }
 
-    std::optional<qwen3_6::detail::DiskRestoredHost> loaded =
+    std::optional<runtime::kv_tiers::DiskRestoredHost> loaded =
         kv_disk_cache_->load_host(match->entry_id);
     if (!loaded) {
         finish_request_plan(*plan, nullptr, prompt, base);
         return RequestPlan(std::move(plan));
     }
-    qwen3_6::detail::DiskRestoredHost host = std::move(*loaded);
+    runtime::kv_tiers::DiskRestoredHost host = std::move(*loaded);
+    qwen3_6::detail::ResidentPrefixIdentity identity;
+    identity.unpack(host.identity.data(), host.identity.size());
     ResidentStateView view;
     view.ledger             = &host.ledger;
-    view.identity           = &host.identity;
+    view.identity           = &identity;
     view.execution_frontier = host.execution_frontier;
     view.rewrite_checkpoint = RewriteCheckpoint{
         .valid    = host.rewrite_valid,
@@ -538,7 +544,7 @@ RequestPlan ProgramImplCore::plan_disk_reuse(const PreparedPromptData& prompt,
     view.dflash_context_frontier = host.dflash_context_frontier;
     view.tail_hidden_valid       = host.tail_hidden_valid;
     view.context_checkpoints.reserve(host.ladders.size());
-    for (const qwen3_6::detail::RamLadderIndex& head : host.ladders) {
+    for (const runtime::kv_tiers::RamLadderIndex& head : host.ladders) {
         view.context_checkpoints.push_back(ContextCheckpointIndex{
             .frontier = head.frontier, .hash = head.hash, .kind = head.kind});
     }

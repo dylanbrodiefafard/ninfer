@@ -4,8 +4,8 @@
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/types.h"
 #include "targets/qwen3_6/impl/runtime/kv_gpu_snapshot.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_snapshot.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_snapshot.h"
+#include "runtime/kv_tiers/kv_ram_snapshot.h"
+#include "runtime/kv_tiers/kv_disk_snapshot.h"
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 
 #include <cstddef>
@@ -273,11 +273,11 @@ public:
     void discard_ram_capture(std::uint64_t ram_id);
     void shutdown_kv_tiers(LoadProgress progress = {});
     void set_cache_idle(bool idle);
-    [[nodiscard]] qwen3_6::detail::KvRamSnapshot kv_ram_snapshot() const noexcept;
-    qwen3_6::detail::KvRamCopySeconds harvest_kv_ram_copy_seconds();
-    [[nodiscard]] std::optional<qwen3_6::detail::KvDiskSnapshot>
+    [[nodiscard]] runtime::kv_tiers::KvRamSnapshot kv_ram_snapshot() const noexcept;
+    runtime::kv_tiers::KvRamCopySeconds harvest_kv_ram_copy_seconds();
+    [[nodiscard]] std::optional<runtime::kv_tiers::KvDiskSnapshot>
     try_kv_disk_snapshot() const noexcept;
-    qwen3_6::detail::KvDiskCopySeconds harvest_kv_disk_copy_seconds();
+    runtime::kv_tiers::KvDiskCopySeconds harvest_kv_disk_copy_seconds();
     [[nodiscard]] qwen3_6::detail::KvGpuSnapshot kv_gpu_snapshot() const noexcept;
     [[nodiscard]] bool kv_ram_copies_ready() const;
     [[nodiscard]] bool kv_disk_copies_ready() const;

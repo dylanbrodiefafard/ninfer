@@ -138,9 +138,10 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
 > sub-chunks of at most 4,096 tokens and is interrupted only at 16,384-token super-chunk
 > boundaries. It serves one to sixteen requests under the same Engine scheduling, retains idle
-> lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; it
-> has no RAM or SSD continuation tier, idle-timeout eviction, live suspension or context
-> checkpoint, and reserves output KV to completion. Its optional DSpark companion, converted from
+> lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; an
+> opt-in RAM tier (SSD behind it) stores retained lanes before their release (S21b); it has no
+> idle-timeout eviction, live suspension or context checkpoint, and reserves output KV to
+> completion. Its optional DSpark companion, converted from
 > the base checkpoint's `mtp.*` tensors, enables chain-only K1–5 speculation with block
 > verification of its recorded 16-candidate proposal law under the running placement's measured
 > per-batch table; without it the identity runs without speculation. Reasoning effort is the
@@ -5189,6 +5190,82 @@ CPython stdlib prompts; ~15–20 min); multi-turn tool-call gate, cold against r
 Anthropic, p-less 1.5 C4 and greedy sequential (~50–65 min). Greedy turns after the first are
 reported, not required identical to the cold leg: the retained turn's earlier output was appended
 by decode rounds, the cold one re-prefills it. RAM and SSD variants wait for phases 2–3.
+
+**S21b, shared host KV tiers generalized and DeepSeek RAM/SSD tiers (2026-12-05, units (a)–(g)
+landed CPU-checked; GPU gates pending).** Branch `deepseek-s21b` off `7211a41d5`; no GPU run
+(production held both GPUs).
+
+*Landed, each a behaviour-preserving commit.*
+- (b) `3dec4bab0`: tier lookups take a `PrefixQuery` (token span, target prefix hash chain,
+  backend policy, optional exact identity comparison). Entries store the target identity as an
+  opaque packed image (`PrefixIdentityImage`); the disk tier validates, hashes and compares stored
+  images through the target's `PrefixIdentityCodec`, or as token ids alone without one (no
+  identity object on disk). The Qwen3.6 family supplies an in-place packed comparison and its
+  codec; the reuse readiness rule and checkpoint kinds moved with the tiers.
+- (a) `b098302a0`: the RAM and SSD tiers (entry container, index, LRU, pinned arena, spill worker,
+  file format) moved to `src/runtime/kv_tiers` (`ninfer::runtime::kv_tiers`, library
+  `ninfer_kv_tiers` over core containers and zstd); `RewriteCheckpointKind` is the tiers' enum,
+  aliased by the Qwen frontend. AGENTS.md lists the new owner.
+- (c) `edf5db443`: Flash-Next's images are the neutral `continuation` / `rewrite_continuation`
+  (enumerator values and layouts unchanged).
+- (d) `9d130bf84`: the disk fingerprint keys on `continuation_bytes` plus an opaque target-state
+  descriptor (`TargetStateDescriptor`); Flash-Next writes its n-gram identity and select budget as
+  that descriptor, a target without one keeps eight zero bytes, so every existing FINGERPRINT file
+  encodes and decodes to identical bytes (a mismatch would stop production at startup).
+- The 27B's GDN, hidden and DFlash sections are still transported by the neutral tiers as core
+  containers (`LinearAttentionStatePool`, `Tensor`, `CyclicKVCache`); splitting them into family
+  codecs is a section-model change of the entry layouts that needs the GPU tier tests to qualify.
+
+*Checks.* -Werror HIP build of everything after each unit; CPU tests (cpu label, runtime
+mechanisms, frontends, admission/idle-lane/capacity/kv-pressure, OpenAI/Anthropic/Responses schema,
+serve/CLI options) pass; clang-tidy 22.1.8 on changed lines 0 diagnostics (two TUs that include
+the generated xgrammar header cannot be analyzed in the tidy container). Opus correctness review of
+(a)–(d): no behaviour change for Flash-Next or 27B; its minor findings were fixed (restored identity
+unpacked before lane state changes, include order, device-spill contract wording, ownership table).
+GPU regression gate (mandatory before merge, ~35–47 min): `out/tmp-s21b/runbook.txt`.
+
+*Landed (e)–(g).*
+- Review fixes (follow-up commit): the target-neutral `kv_tiers::HostTiers` owns the RAM and SSD
+  tiers, the pending disk ticket and the copy-hold fence, and registers captured entries for
+  spilling (`store`); DeepSeek's EngineProgram forwards to it in one line each. Flash-Next keeps
+  its own glue for now (its capture interleaves live-credit and extent bookkeeping between the
+  store and the spill note); moving it onto `HostTiers` is a byte-identical refactor that needs
+  the Flash-Next tier GPU tests and is left for the merge stage. Images are copied once per
+  retention on the device stream; the restored position and Engram history length are checked
+  against the plan; the Engram identity is the tier header's value-relevant members (format,
+  version, codec, artifact binding, source table) as parsed by `EngramFeeder`, so a re-ranked hot
+  section keeps the SSD tier. The SSD tier hashes the whole artifact at every start with it (as
+  Flash-Next does); its startup cost is to be measured in the GPU step.
+- `d70c139a6`: the RAM capture's room-making loop is the shared `kv_tiers::store_in_ram` (Flash-Next
+  maps its outcomes unchanged); the disk tier rejects a RAM entry whose identity mode differs from
+  its codec when the entry is noted for spilling (the identity-mode guard).
+- `29c07b812`: `artifact::Reader::all_tensors_content_identity`, Flash-Next's fingerprint input
+  unchanged.
+- `0109c3882`: DeepSeek's tiers. A continuation image (`impl/engine/continuation_image.h`, layout
+  version 1: 256-byte header with position, Engram history and the DSpark p-less calibration, then
+  `Program::save_lane_image`'s slot and DSpark rings, 5.4 MB, 5.8 MB with DSpark) of the frontier
+  and, as the TurnClosure rewrite continuation, of the turn checkpoint; lane-owned pinned images
+  and fences exist only with the RAM tier. Ledger: retained tokens plus the unappended next input
+  (0 when none), token-only identity, backend policy None, no tail logits, so a host plan needs one
+  appended token. Capture at admission eviction, the score path's release and shutdown; disposable
+  lanes and oversize entries are not stored; preserve-in-RAM of fork sources stays off. A restore
+  opens an empty `Restored` lane with the plan's reservation; the tier copies the pages and the
+  selected image (the frontier's, or the checkpoint's for `RestoreTurnCheckpoint`; the other one is
+  never restored, since the request's completed prompt takes a new checkpoint), and the first
+  prefill step loads it. Disk fingerprint: the artifact's tensor content, the pool geometry,
+  `continuation_bytes`, and `continuation_state_descriptor` (layout version, lane image bytes,
+  DSpark, calibration grid, the Engram tier's content identity; the 129.5 GB table is not hashed). Options:
+  RAM opt-in, at most 16 GiB (8 GiB recommended), SSD requires RAM (the Engine's shared check),
+  system-prompt entries and idle eviction rejected. Engine tests: `--kv-tiers`
+  (`ninfer_deepseek_v4_1_flash_kv_tiers_real_test`). Docs and the AGENTS.md contract updated.
+- Left out: S20's prefill mode is not in the target-state descriptor; the merge stage adds it when
+  the S20 and S21b branches meet, so entries written under one prefill mode never restore under the
+  other.
+
+*Checks (e)–(g).* -Werror HIP build; CPU tests; clang-tidy on the changed lines; correctness and
+design reviews (below). GPU gates (`out/tmp-s21b/runbook.txt`): the regression steps 1–4 (step 4 a
+FINGERPRINT check of a directory the base build writes in the step), the DeepSeek tier and suite
+Engine tests, and the tool-call gate's RAM (c) and SSD (d) legs.
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
