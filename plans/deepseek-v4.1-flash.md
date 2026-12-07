@@ -531,6 +531,10 @@ are NInfer's, chosen to fit the existing accept Op exactly.
   the input type of `sample`, `token_logprobs` and the accept Op.
 - **Width policy.** v1 uses the measured per-batch K table with request-local step-down over arms
   K1–K5, from the shared `src/runtime/speculation` owner (§5.4), measured for each placement.
+  A request's arm only votes for the round's width: the round drafts the widest extent any row's
+  own arm and limits allow, and every row drafts that width up to its own output limit and reservation (S28), because
+  the drafter, routed experts, projections and head run on all b × width columns and a padding
+  column saves only its attention, index selection and state writes.
 - **Confidence scheduler.** DSpark's scheduler ([MODEL] §8 item 43) is a planned experiment, not a
   late candidate: a verify column costs about 15% of a K0 round here against 8% for Flash-Next, so
   stopping early at low confidence is worth more than it was for DFlash2. S9 logs c_i with every
@@ -5715,6 +5719,41 @@ belongs with S24/S25. Branch `deepseek-s27` from `44bb5d93d`.
   `tests/targets/deepseek_v4_1_flash/test_engine_real.cpp` is untouched.
 - GPU steps: `out/tmp-s27/runbook.txt`, about 34 min locked. The sanitizer runs come first
   (`cuda` mode, 5090 only), then the four helper modes.
+
+**S28, DSpark rows draft the round's width (2026-12-07, CPU-checked; GPU steps pending).** Branch
+`deepseek-s28` from `830793299`. S26's constrained-output diagnosis found a row whose request
+ceiling stepped down to K0 drafting nothing while the other rows kept the round at five hops: at
+static C4 the constrained json row spent 117 of 213 steps that way, at C12 64.
+- Cost evidence. The verify forward computes b × (hops + 1) columns, and only sparse MQA, index
+  selection and the ring/compressor state writes skip a padding column (position -1). The router,
+  routed experts (local and helper send), every projection, mHC and the head run on all of them,
+  and the drafter proposes every hop for every row. Making a padding column live adds about
+  0.08 ms (the K14 profile: sparse MQA 0.48 to 0.94 ms from C1 to C8, index selection flat at
+  0.11 ms), 0.1-0.6% of a K4 round, under 2% at 1M context. The constrained rows' chain-mask fill
+  already covers every column.
+- Policy (`dspark_policy.h`, `EngineProgram::speculative_round`): the round drafts the widest
+  extent any row's own arm and limits allow, and every row drafts that width up to its own output
+  limit and reservation. Only a row whose extent is its own arm observes the table; extended rows
+  do not, since block verification makes a truncated longer walk a biased observation of a
+  shorter arm. P-less calibration learns from every drafted hop (prefix-stable proposals). Fixed
+  arms, C1 and adaptive C13-C16 are unchanged.
+- Expected gain: about +3-7% constrained C4 (a collapsed row at first-hop acceptance about 0.35
+  adds about 0.5 tokens to a 13-token K4 round), less at C12; plain cells unchanged.
+- Follow-up candidate (design review): padding columns still route to experts, about 0.09-0.15
+  K0 rounds per column in the C4 table. Skipping routed-expert work for padding columns, as
+  Flash-Next's `valid_columns` routing does, with per-row extents priced against that column cost,
+  could save more for collapsed rows (about 13% of such a C4 round). First measure on the
+  Program: a C4 K4 round with one row at extent 0 against all rows at extent 4. A batch-yield
+  round width (narrowing when most rows collapsed) is the related root-cost-aware policy for
+  `src/runtime/speculation`.
+- Checks: `-Werror` HIP build of `/build/deepseek-s28`; `ctest -L cpu` including
+  `ninfer_deepseek_v4_1_flash_dspark_policy_test`; commit hook; clang-tidy on the changed lines.
+  Reviews: Opus correctness (no high findings; docs wording fixed) and design challenge (cost
+  confirmed; the own-arm truncated observation was declined for the block-verification bias; the
+  padding-skip lever recorded above).
+- GPU steps: `out/tmp-s28/runbook.txt` (Engine suite and DSpark logprobs on B, then a served
+  p-less ABBA against `830793299` at C1/C4/C12/C16 with S26's constrained client), about 55 min
+  locked.
 
 ## 9. Risks, open questions and user decisions
 
