@@ -96,11 +96,16 @@ namespace {
 
 using Tokens = std::vector<ninfer::TokenId>;
 
-constexpr std::uint32_t kLanes           = 4;
-constexpr std::uint32_t kContext         = 20480;
-constexpr std::uint32_t kShortPrompt     = 600;
-constexpr std::uint32_t kShortOutputs    = 32;
-constexpr std::uint32_t kLongPrompt      = 18000; // two prefill steps
+constexpr std::uint32_t kLanes        = 4;
+constexpr std::uint32_t kContext      = 20480;
+constexpr std::uint32_t kShortPrompt  = 600;
+constexpr std::uint32_t kShortOutputs = 32;
+constexpr std::uint32_t kLongPrompt   = 18000; // two prefill steps
+// The Engine's prefill step (super-chunk), and the suffix of a cancelled prefill: past two steps,
+// so the step during which the cancellation lands does not complete the prompt.
+constexpr std::uint32_t kPrefillStep     = 16384;
+constexpr std::uint32_t kCancelSuffix    = 2 * kPrefillStep + 300;
+constexpr std::uint32_t kCancelContext   = 36864;
 constexpr std::uint32_t kWaitPrompt      = 12000;
 constexpr std::uint32_t kWaitOutputs     = 16;
 constexpr std::uint32_t kReasoningBudget = 8;
@@ -489,9 +494,15 @@ void prefill_interruption(const char* artifact, const char* engram) {
 
 // Submits `prompt` and cancels it once its first prefill step has run; the step continues a
 // retained lane, so the cancelled request publishes nothing and the lane must return to the state
-// that step resumed.
+// that step resumed. Engine::generate polls the cancellation view every 10 ms while the worker
+// starts the next step at once, so the cancellation usually lands during the second step and takes
+// effect at its boundary: the suffix after `reused` must outlast two steps, or that boundary
+// completes the prompt.
 void cancel_after_first_step(ninfer::Engine& engine, const Tokens& prompt, std::size_t reused,
                              const std::string& label) {
+    if (prompt.size() - reused <= std::size_t{2} * kPrefillStep) {
+        throw std::logic_error(label + ": the cancelled suffix does not outlast two prefill steps");
+    }
     const std::uint64_t prefilled = engine.runtime_stats().computed_prefill_tokens;
     const ninfer::CancellationView cancel(
         [&] { return engine.runtime_stats().computed_prefill_tokens > prefilled; });
@@ -504,8 +515,9 @@ void cancel_after_first_step(ninfer::Engine& engine, const Tokens& prompt, std::
 }
 
 void cancel_revert(const char* artifact, const char* engram, bool dspark) {
-    ninfer::EngineOptions options = engine_options(artifact, engram, kContext);
+    ninfer::EngineOptions options = engine_options(artifact, engram, kCancelContext);
     options.max_concurrency       = 1;
+    options.max_context           = kCancelContext;
     if (dspark) {
         options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
         options.speculative.draft_tokens   = 5;
@@ -534,7 +546,7 @@ void cancel_revert(const char* artifact, const char* engram, bool dspark) {
     if (same_placement) {
         require_equal(rebuilt.generated_token_ids, reply, engine_label + " rebuilt first turn");
     }
-    const Tokens long_tail = suffix_tokens(kLongPrompt, 802);
+    const Tokens long_tail = suffix_tokens(kCancelSuffix, 802);
     cancel_after_first_step(engine, concat({&head, &reply, &long_tail}), frontier,
                             engine_label + " frontier");
     const ninfer::GenerationResult resumed =
@@ -557,7 +569,7 @@ void cancel_revert(const char* artifact, const char* engram, bool dspark) {
     require(regenerated.prefix_reuse_path == ninfer::PrefixReusePath::RestoreTurnCheckpoint,
             engine_label + ": the regenerated reply did not resume at the turn checkpoint");
     require_reused(regenerated, kShared, engine_label + " regenerated reply");
-    const Tokens diverged_tail = suffix_tokens(17000, 811);
+    const Tokens diverged_tail = suffix_tokens(kCancelSuffix, 811);
     cancel_after_first_step(engine, concat({&shared, &diverged_tail}), kShared,
                             engine_label + " turn checkpoint");
     const ninfer::GenerationResult again =
