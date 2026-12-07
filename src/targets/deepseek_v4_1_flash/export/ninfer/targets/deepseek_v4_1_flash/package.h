@@ -8,22 +8,43 @@
 // does not have in this version). Executor lane i binds the Program lane its open_lane returned
 // for the request it admits; a finished request closes its Program lane.
 //
-//   plan_request_base, plan_request_for_lane   host plan: pages for prompt + output - 1 tokens
-//   can_admit_lane(_after_*)                   executor lane free && Program::can_admit
+//   plan_request_base                          host plan: pages for prompt + output - 1 tokens
+//   plan_request_for_lane                      exact-prefix reuse of the lane's retained state
+//                                              at its frontier (VramResident, AppendAtFrontier)
+//                                              or turn checkpoint (RestoreTurnCheckpoint)
+//   can_admit_lane(_after_*)                   Program::can_admit for a free lane,
+//                                              Program::can_reopen for a consumed retained
+//                                              lane; releasing retained lanes credits their
+//                                              pages
 //   admission_capacity                         {lanes, kv_capacity_tokens / 64, 0}
-//   start_prefill_lane, advance_prefill_lane   open_lane, then prefill_step (one super-chunk of
+//   start_prefill_lane, advance_prefill_lane   open_lane, reopen_lane (retained) or the fork's
+//                                              lane, then prefill_step (one super-chunk of
 //                                              16,384 tokens) per call; the session's mask is
 //                                              armed before the completing step
 //   decode_batch                               mask arming and one compact Program::decode
 //   resolve_prefill_lane, resolve_pending_batch the published token becomes the next input; a
-//                                              terminal row closes its Program lane
-//   abort_lane                                 close_lane
+//                                              terminal row retains its Program lane
+//                                              (Program::retain_lane) or closes it
+//   abort_lane, evict_retained_lane            close_lane
+//   fork_retained_lane                         Program::fork_lane (cache_write: false)
 //   set_suppressed_tokens_lane & co.           set_sampling before the next sampled token
-//   score                                      Program::score (prefill schedule only)
-//   retained lanes, prefix reuse, RAM/disk tiers, windows, live suspension, mixed prefill,
-//   speculation, context checkpoints           absent: no lane is retained, plans carry no
-//                                              reuse, chunked execution is off, every tier
-//                                              query reports an empty tier
+//   score                                      Program::score (prefill schedule only), after
+//                                              releasing retained lanes it needs
+//   RAM/disk tiers, windows, live suspension, mixed prefill, context checkpoints
+//                                              absent: chunked execution is off, every tier
+//                                              query reports an empty tier, and a retained
+//                                              lane's capture stores nothing
+//
+// Retention (plans/deepseek-v4.1-flash.md Section 4.2): a request that allows prefix reuse and
+// ends after its prompt (terminal resolution, or cancellation in or between rounds) keeps its
+// Program lane at the exact state of the tokens it appended: its prompt and every published token
+// but the last, or every published token when a cancelled round appended the last one. A later
+// request whose prompt extends those tokens by at least Program::minimum_held_append() tokens
+// continues the lane; one that extends only the tokens before the lane's turn checkpoint (its last
+// prompt's final position minus one, Program::checkpoint) rewinds the lane there first; a
+// disposable request (cache_write: false) forks it into another lane and
+// leaves it unchanged. A cancelled prefill, a request without prefix reuse and a failed request
+// release their lanes.
 
 #include "ninfer/types.h"
 #include "runtime/contract/transient_region.h"
@@ -73,6 +94,12 @@ private:
     ResolvedSamplingParameters sampling_;
     std::vector<TokenId> suppressed_tokens_;
     bool token_logprobs_ = false;
+    // The request's end state may be retained (allow_prefix_reuse).
+    bool retain_ = false;
+    // Its prompt may reuse a retained lane (allow_prefix_reuse and not force_cold_prefill).
+    bool reuse_ = false;
+    // False: a disposable turn, which forks a retained lane instead of consuming it.
+    bool cache_write_ = true;
 };
 
 /** A base plan bound to the executor lane it was planned for. */
@@ -125,19 +152,14 @@ public:
     [[nodiscard]] RequestPlan plan_disk_reuse(const PreparedPrompt& prompt,
                                               const RequestBasePlan& base) const;
     [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept;
-
-    // No lane is retained, so releasing retention frees nothing.
+    // Whether the plan fits once the retained lanes `release_lanes` (and `lane` itself, unless
+    // the plan consumes it) are released; a fork's source is never released.
+    [[nodiscard]] bool
+    can_admit_lane_after_releasing(std::uint32_t lane, const RequestPlan& plan,
+                                   std::span<const std::uint32_t> release_lanes) const noexcept;
     [[nodiscard]] bool
     can_admit_lane_after_retained_eviction(std::uint32_t lane,
-                                           const RequestPlan& plan) const noexcept {
-        return can_admit_lane(lane, plan);
-    }
-
-    [[nodiscard]] bool can_admit_lane_after_releasing(
-        std::uint32_t lane, const RequestPlan& plan,
-        std::span<const std::uint32_t> /*release_lanes*/) const noexcept {
-        return can_admit_lane(lane, plan);
-    }
+                                           const RequestPlan& plan) const noexcept;
 
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
 
@@ -233,45 +255,57 @@ public:
                                std::span<const std::uint8_t> rejected = {});
     void abort_lane(std::uint32_t lane) noexcept;
 
-    // ---- Retention and prefix reuse: absent ----------------------------------------------------
+    // ---- Retention and prefix reuse ------------------------------------------------------------
 
-    // Nothing is retained; the executor aborts the lane.
-    [[nodiscard]] bool retain_reusable_lane(std::uint32_t /*lane*/) const noexcept { return false; }
+    // Ends a decode-ready lane's cancelled request: retains its state at the published frontier
+    // when the request allows reuse (true), or closes the lane (false).
+    [[nodiscard]] bool retain_reusable_lane(std::uint32_t lane);
 
+    // Generation recovery is absent (the frontend's supports_generation_recovery is false).
     [[nodiscard]] bool copy_reusable_prompt(std::uint32_t, std::uint32_t, std::vector<TokenId>&,
                                             std::uint32_t&) const noexcept {
         return false;
     }
 
+    // A cancelled prefill holds a partial prompt the request never published; the executor
+    // closes its lane.
     [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t /*lane*/) const noexcept {
         return false;
     }
 
-    [[nodiscard]] bool has_retained_lane(std::uint32_t /*lane*/) const noexcept { return false; }
+    [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool retained_lane_cache_writable(std::uint32_t lane) const noexcept;
+    // Release order: disposable branches first, then least recently used.
+    [[nodiscard]] bool retained_lane_precedes(std::uint32_t left,
+                                              std::uint32_t right) const noexcept;
 
-    [[nodiscard]] bool retained_lane_cache_writable(std::uint32_t) const noexcept { return false; }
+    // Opens `destination`'s Program lane as an independent copy of retained lane `source` for
+    // the disposable plan (planned on the source lane); the source is unchanged.
+    void fork_retained_lane(std::uint32_t destination, std::uint32_t source,
+                            const RequestPlan& plan);
 
-    [[nodiscard]] bool retained_lane_precedes(std::uint32_t, std::uint32_t) const noexcept {
-        return false;
-    }
-
-    void fork_retained_lane(std::uint32_t, std::uint32_t, const RequestPlan&) {
-        unsupported("retained lanes");
-    }
-
+    // Preserving a fork source in place needs the RAM tier, which can_admit_lane_after_releasing
+    // rules out; a call is a broken invariant.
     void retarget_plan_to_ram(RequestPlan&, std::uint64_t) { unsupported("the KV RAM tier"); }
 
     [[nodiscard]] bool preserve_retained_lane(std::uint32_t, std::uint64_t&, bool, bool&) {
-        unsupported("retained lanes");
+        unsupported("the KV RAM tier");
     }
 
-    void evict_retained_lane(std::uint32_t) { unsupported("retained lanes"); }
+    void evict_retained_lane(std::uint32_t lane);
 
+    // The turn checkpoint is taken at every completed prompt, so a closed turn needs no cut.
     void mark_turn_closed(std::uint32_t /*lane*/) noexcept {}
 
-    [[nodiscard]] bool capture_retained_lane(std::uint32_t, std::uint64_t* = nullptr, bool = true,
-                                             bool* = nullptr, std::span<const std::uint64_t> = {}) {
-        unsupported("retained lanes");
+    // Without a host tier nothing is stored: *ram_id is 0, nothing is deferred, and the executor
+    // then evicts the lane.
+    [[nodiscard]] bool
+    capture_retained_lane(std::uint32_t /*lane*/, std::uint64_t* ram_id = nullptr,
+                          bool /*may_block*/ = true, bool* deferred = nullptr,
+                          std::span<const std::uint64_t> /*keep*/ = {}) const noexcept {
+        if (ram_id != nullptr) { *ram_id = 0; }
+        if (deferred != nullptr) { *deferred = false; }
+        return false;
     }
 
     // ---- Host KV tiers: absent ------------------------------------------------------------------
@@ -402,6 +436,12 @@ private:
         throw std::logic_error(std::string("deepseek-v4.1-flash/gsq-rco-coder has no ") +
                                std::string(feature));
     }
+
+    // Whether the plan continues `lane`'s retained state in place (a cache-writing VRAM reuse),
+    // or forks its planned lane's retained state into another lane (a disposable VRAM reuse).
+    [[nodiscard]] static bool consumes_retained_lane(std::uint32_t lane,
+                                                     const RequestPlan& plan) noexcept;
+    [[nodiscard]] static bool forks_retained_lane(const RequestPlan& plan) noexcept;
 
     class Impl;
     std::unique_ptr<Impl> impl_;

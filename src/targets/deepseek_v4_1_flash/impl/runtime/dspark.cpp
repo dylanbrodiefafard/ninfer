@@ -29,6 +29,13 @@ constexpr std::int32_t kBlockInput = 4; // token, position, lane, window end
 constexpr std::size_t kRingBytes   = static_cast<std::size_t>(kWindowRow) * ops::kSwaRingSlots;
 constexpr ops::TailRope kRope      = ops::TailRope::Theta10000;
 
+// Words per row of the I32 input blocks: `words` rounded up to whole 16-byte units, so every
+// row view starts 16-byte aligned, as the Ops reading them (swa_kv_append,
+// sparse_mqa_block_attention, dspark_draft_sample) require at any lane count.
+constexpr std::int32_t aligned_row_words(std::int32_t words) noexcept {
+    return (words + 3) / 4 * 4;
+}
+
 std::int32_t checked_lanes(std::int32_t lanes) {
     if (lanes < 1 || lanes > ops::kDsparkMaxBatch) {
         throw std::invalid_argument("DSpark: lanes must be in [1," +
@@ -57,8 +64,8 @@ Dspark::Work Dspark::layout(Allocator& a, std::int32_t lanes, DsparkBuffers& buf
     const std::int32_t t = kDsparkBlock * lanes;
     const std::int32_t k = kDsparkBlock;
     const std::int32_t c = ops::kDsparkCandidates;
-    buffers.inputs       = a.alloc(DType::I32, {t, kBlockInput});
-    buffers.row_inputs   = a.alloc(DType::I32, {lanes, 2});
+    buffers.inputs       = a.alloc(DType::I32, {aligned_row_words(t), kBlockInput});
+    buffers.row_inputs   = a.alloc(DType::I32, {aligned_row_words(lanes), 2});
     buffers.drafts       = a.alloc(DType::I32, {k, lanes});
     buffers.selector_ids = a.alloc(DType::I32, {c, k, lanes});
     buffers.selector_q   = a.alloc(DType::FP32, {c, k, lanes});
@@ -125,12 +132,14 @@ std::size_t Dspark::workspace_bytes(std::int32_t lanes) {
 }
 
 std::size_t Dspark::device_bytes(std::int32_t lanes) {
-    return workspace_bytes(lanes) + kDsparkStages * kRingBytes * static_cast<std::size_t>(lanes);
+    return workspace_bytes(lanes) +
+           2 * kDsparkStages * kRingBytes * static_cast<std::size_t>(lanes);
 }
 
 Dspark::Dspark(const ModelView& model, const ExpertPlacement& experts, std::int32_t lanes)
     : model_(model), weights_(companion(model)), experts_(experts), lanes_(checked_lanes(lanes)),
-      rings_storage_(kDsparkStages * kRingBytes * static_cast<std::size_t>(lanes)),
+      // The live rings, then the checkpoint image.
+      rings_storage_(2 * kDsparkStages * kRingBytes * static_cast<std::size_t>(lanes)),
       arena_(workspace_bytes(lanes)) {
     auto* slot = static_cast<std::byte*>(rings_storage_.p);
     for (ops::SwaRing& ring : rings_) {
@@ -140,19 +149,39 @@ Dspark::Dspark(const ModelView& model, const ExpertPlacement& experts, std::int3
     work_              = layout(arena_, lanes, buffers_);
     DsparkBuffers& b   = buffers_;
     const auto t       = static_cast<std::ptrdiff_t>(kDsparkBlock) * lanes;
+    const auto pitch   = static_cast<std::ptrdiff_t>(b.inputs.ne[0]);
     auto* words        = static_cast<std::int32_t*>(b.inputs.data);
     b.token_ids        = Tensor(words, DType::I32, {static_cast<std::int32_t>(t)});
-    b.positions        = Tensor(words + t, DType::I32, {static_cast<std::int32_t>(t)});
-    b.lanes            = Tensor(words + 2 * t, DType::I32, {static_cast<std::int32_t>(t)});
-    b.window_ends      = Tensor(words + 3 * t, DType::I32, {static_cast<std::int32_t>(t)});
+    b.positions        = Tensor(words + pitch, DType::I32, {static_cast<std::int32_t>(t)});
+    b.lanes            = Tensor(words + 2 * pitch, DType::I32, {static_cast<std::int32_t>(t)});
+    b.window_ends      = Tensor(words + 3 * pitch, DType::I32, {static_cast<std::int32_t>(t)});
     auto* rows         = static_cast<std::int32_t*>(b.row_inputs.data);
     b.anchors          = Tensor(rows, DType::I32, {lanes});
-    b.anchor_positions = Tensor(rows + lanes, DType::I32, {lanes});
+    b.anchor_positions = Tensor(rows + b.row_inputs.ne[0], DType::I32, {lanes});
     // Stage 0 reads copy 0 of the four identical embedding copies (the identity pre mix).
     std::vector<float> first(static_cast<std::size_t>(kCopies) * static_cast<std::size_t>(t), 0.0F);
     for (std::ptrdiff_t c = 0; c < t; ++c) { first[static_cast<std::size_t>(kCopies * c)] = 1.0F; }
     CUDA_CHECK(cudaMemcpy(work_.first_pre.data, first.data(), first.size() * sizeof(float),
                           cudaMemcpyHostToDevice));
+}
+
+void Dspark::copy_rings(SlotImage to, std::int32_t to_lane, SlotImage from, std::int32_t from_lane,
+                        cudaStream_t stream) {
+    if (to_lane < 0 || to_lane >= lanes_ || from_lane < 0 || from_lane >= lanes_ ||
+        (to == from && to_lane == from_lane)) {
+        throw std::invalid_argument("DSpark: a ring copy needs two distinct lane images");
+    }
+    // Each stage's ring holds the lanes' blocks consecutively, so a lane's blocks are one
+    // strided copy across the stages; the checkpoint image follows the live one.
+    const std::size_t pitch = kRingBytes * static_cast<std::size_t>(lanes_);
+    auto* base              = static_cast<std::byte*>(rings_storage_.p);
+    const auto image_base   = [&](SlotImage image) {
+        return base + (image == SlotImage::Checkpoint ? kDsparkStages * pitch : 0);
+    };
+    CUDA_CHECK(
+        cudaMemcpy2DAsync(image_base(to) + kRingBytes * static_cast<std::size_t>(to_lane), pitch,
+                          image_base(from) + kRingBytes * static_cast<std::size_t>(from_lane),
+                          pitch, kRingBytes, kDsparkStages, cudaMemcpyDeviceToDevice, stream));
 }
 
 void Dspark::project(const Tensor& features, const Tensor& positions, const Tensor& lanes,

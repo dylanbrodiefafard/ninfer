@@ -149,7 +149,7 @@ Rows open_rows(ds::Program& program, const std::vector<std::vector<std::int32_t>
         std::span<const std::int32_t> rest = prompt;
         ds::PrefillStep step;
         while (!rest.empty()) {
-            step = program.prefill_step(*lane, rest);
+            step = program.prefill_step(*lane, rest, ds::TurnCheckpoint::Skip);
             rest = rest.subspan(static_cast<std::size_t>(step.consumed));
         }
         rows.lanes.push_back(*lane);

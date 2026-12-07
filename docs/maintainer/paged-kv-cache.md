@@ -739,6 +739,12 @@ The table below counts only KV payload, excluding static slab alignment:
 | 27B MTP | BF16 | 4096 | 0.2500 MiB | 0.2461 MiB |
 | 27B MTP | INT8-G64 | 2112 | 0.1289 MiB | 0.1269 MiB |
 | 27B MTP | NVFP4-G16 | 1152 | 0.0703 MiB | 0.0692 MiB |
+| DeepSeek-V4.1-Flash compressed KV | E2M1/E4M3 rows, index codes and UE8M0 scales | 890 | 0.0543 MiB | 0.0535 MiB |
+
+The DeepSeek pool declares twelve storage-only U8 planes (main, index-code and index-scale rows of
+four KV source layers, 32 or 64 compressed rows per page); its Ops view each plane as its own row
+layout. A retained DeepSeek lane keeps the pages of its frontier, and a disposable fork copies them
+with `copy_paged_kv_allocation`.
 
 The 4 MiB page group of 27B Main Text BF16 is distributed across all full-attention planes. For a
 single K or V plane of a single layer, the aggregate bytes per page ID are 128 KiB. A consumer always sees one pool-specific typed plane view, not a composite

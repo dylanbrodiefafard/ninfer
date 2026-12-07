@@ -11,14 +11,23 @@
 //   - chat: a thinking chat prompt publishes reasoning, and a reasoning-token budget forces the
 //     close after exactly that many reasoning tokens;
 //   - score: teacher-forced NLL over a prompt;
+//   - retention: a turn extending a retained lane's frontier reuses it; one that resumes at a
+//     prefill sub-chunk boundary equals the cold request of the whole prompt bitwise; a
+//     disposable turn (cache_write: false) forks the lane and equals the turn that then consumes
+//     the unchanged source bitwise; a request cancelled between decode rounds stays reusable at
+//     its published frontier, and a request without prefix reuse reuses nothing;
+//   - turn checkpoint: after a reply long enough to wrap the sliding-window rings, a regenerated
+//     prompt and a prompt that diverges at the old prompt's last position resume at the
+//     checkpoint and equal their cold requests bitwise (the checkpoint sits at a sub-chunk
+//     boundary), consumed and forked;
 //   - constrained output: one decode batch of a JSON-schema request with thinking and a
 //     reasoning budget, the same schema without thinking, a DSML tool call and a plain request,
 //     sampled with p-less at temperature 1.5: every constrained output is valid.
 //
 // A second Engine runs adaptive DSpark (the artifact must carry its dspark/ companion): a greedy
 // and a p-less request each draft, accept and publish whole speculative rounds; the concurrency,
-// cancellation and constrained-output cases repeat with DSpark rounds (constrained rows verify
-// under per-column masks).
+// cancellation, retention and constrained-output cases repeat with DSpark rounds (constrained rows
+// verify under per-column masks).
 //
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
 // With NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI (a HIP-enabled build), every Engine splits its routed
@@ -35,6 +44,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -71,12 +81,33 @@ Tokens prompt_tokens(std::uint32_t count, std::uint32_t seed) {
     return tokens;
 }
 
+// `count` deterministic in-vocabulary tokens that continue a prompt (no BOS).
+Tokens suffix_tokens(std::uint32_t count, std::uint32_t seed) {
+    Tokens tokens = prompt_tokens(count + 1, seed);
+    tokens.erase(tokens.begin());
+    return tokens;
+}
+
+Tokens concat(std::initializer_list<const Tokens*> parts) {
+    Tokens out;
+    for (const Tokens* part : parts) { out.insert(out.end(), part->begin(), part->end()); }
+    return out;
+}
+
 ninfer::RequestOptions greedy(std::uint32_t outputs) {
     ninfer::RequestOptions options;
     options.execution.requested_output_tokens = outputs;
     options.execution.sampling.temperature    = 0.0F;
     options.execution.sampling.p_less         = false;
     options.stop.include_model_defaults       = false;
+    return options;
+}
+
+// Greedy without prefix reuse: the concurrency, capacity and cancellation cases compare cold
+// prefills, which a resumed retained lane or turn checkpoint would replace.
+ninfer::RequestOptions cold_greedy(std::uint32_t outputs) {
+    ninfer::RequestOptions options       = greedy(outputs);
+    options.execution.allow_prefix_reuse = false;
     return options;
 }
 
@@ -109,7 +140,7 @@ bool stable_arithmetic(const ninfer::EngineOptions& options) {
 Tokens generate(ninfer::Engine& engine, const Tokens& prompt, std::uint32_t outputs,
                 const std::string& label) {
     const ninfer::GenerationResult result =
-        engine.generate(engine.prepare_tokens(prompt, false), greedy(outputs));
+        engine.generate(engine.prepare_tokens(prompt, false), cold_greedy(outputs));
     require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
                 result.generated_token_ids.size() == outputs,
             label + ": output limit");
@@ -135,7 +166,7 @@ void concurrency(ninfer::Engine& engine, bool same_placement) {
     handles.reserve(prompts.size());
     for (const Tokens& prompt : prompts) {
         handles.push_back(
-            engine.submit(engine.prepare_tokens(prompt, false), greedy(kShortOutputs)));
+            engine.submit(engine.prepare_tokens(prompt, false), cold_greedy(kShortOutputs)));
     }
     for (std::size_t row = 0; row < handles.size(); ++row) {
         const ninfer::GenerationResult result = handles[row].wait();
@@ -177,7 +208,7 @@ void capacity_waits(const char* artifact, const char* engram) {
     handles.reserve(prompts.size());
     for (const Tokens& prompt : prompts) {
         handles.push_back(
-            engine.submit(engine.prepare_tokens(prompt, false), greedy(kWaitOutputs)));
+            engine.submit(engine.prepare_tokens(prompt, false), cold_greedy(kWaitOutputs)));
     }
     std::uint32_t waited = 0;
     for (std::uint32_t i = 0; i < 3; ++i) {
@@ -228,6 +259,143 @@ void cancellation(ninfer::Engine& engine, bool same_placement) {
     std::cout << "cancellation: decode after " << cancelled_decode.generated_token_ids.size()
               << (same_placement ? " tokens; later request equal to its reference\n"
                                  : " tokens; later request reached its output limit\n");
+}
+
+ninfer::GenerationResult run(ninfer::Engine& engine, const Tokens& prompt,
+                             ninfer::RequestOptions options, const std::string& label) {
+    const std::uint32_t outputs = options.execution.requested_output_tokens;
+    ninfer::GenerationResult result =
+        engine.generate(engine.prepare_tokens(prompt, false), std::move(options));
+    require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
+                result.generated_token_ids.size() == outputs,
+            label + ": output limit");
+    return result;
+}
+
+void require_reused(const ninfer::GenerationResult& result, std::size_t tokens,
+                    const std::string& label) {
+    require(result.prefix_reuse_source == ninfer::PrefixReuseSource::VramResident &&
+                result.reused_prompt_tokens == tokens,
+            label + ": reused " + std::to_string(result.reused_prompt_tokens) + " tokens, not " +
+                std::to_string(tokens) + " from the retained lane");
+}
+
+void retention(ninfer::Engine& engine, bool same_placement) {
+    // A frontier at a sub-chunk boundary: the reused turn appends the suffix as the second
+    // prefill sub-chunk, exactly as the cold request of the whole prompt does.
+    constexpr std::uint32_t kAligned         = 4096;
+    const Tokens head                        = prompt_tokens(kAligned, 600);
+    const Tokens tail                        = suffix_tokens(700, 601);
+    const Tokens whole                       = concat({&head, &tail});
+    const ninfer::RequestOptions cold        = cold_greedy(kShortOutputs);
+    const ninfer::GenerationResult reference = run(engine, whole, cold, "cold whole prompt");
+    require(reference.reused_prompt_tokens == 0, "a request without prefix reuse reused a lane");
+    (void)run(engine, head, greedy(1), "aligned first turn");
+    const ninfer::GenerationResult resumed = run(engine, whole, greedy(kShortOutputs), "resumed");
+    require_reused(resumed, kAligned, "aligned continuation");
+    if (same_placement) {
+        require_equal(resumed.generated_token_ids, reference.generated_token_ids,
+                      "continuation at a sub-chunk boundary");
+    }
+
+    // An agent turn: the next prompt holds the previous output and a tool result.
+    const Tokens first = prompt_tokens(kShortPrompt, 610);
+    const Tokens output =
+        run(engine, first, greedy(kShortOutputs), "agent turn 1").generated_token_ids;
+    const Tokens result                   = suffix_tokens(300, 611);
+    const Tokens second                   = concat({&first, &output, &result});
+    const std::size_t frontier            = first.size() + output.size() - 1;
+    ninfer::RequestOptions disposable     = greedy(kShortOutputs);
+    disposable.execution.cache_write      = false;
+    const ninfer::GenerationResult forked = run(engine, second, disposable, "disposable turn");
+    require_reused(forked, frontier, "disposable fork");
+    // The fork's lane holds every token of `second` but keeps no turn checkpoint (a disposable
+    // turn suppresses future-reuse captures), so turn 2 consumes the source at its frontier.
+    const ninfer::GenerationResult consumed = run(engine, second, greedy(kShortOutputs), "turn 2");
+    require_reused(consumed, frontier, "consumed source after its fork");
+    if (same_placement) {
+        require_equal(forked.generated_token_ids, consumed.generated_token_ids,
+                      "fork against its unchanged source");
+    }
+    const Tokens third_result = suffix_tokens(200, 612);
+    const Tokens third        = concat({&second, &consumed.generated_token_ids, &third_result});
+    require_reused(run(engine, third, greedy(8), "agent turn 3"),
+                   second.size() + consumed.generated_token_ids.size() - 1, "agent turn 3");
+
+    // A request cancelled between decode rounds is retained at its published frontier.
+    const Tokens cancel_prompt  = prompt_tokens(kShortPrompt, 620);
+    const std::uint64_t decoded = engine.runtime_stats().committed_decode_tokens;
+    const ninfer::CancellationView cancel(
+        [&] { return engine.runtime_stats().committed_decode_tokens >= decoded + 8; });
+    const ninfer::GenerationResult cancelled =
+        engine.generate(engine.prepare_tokens(cancel_prompt, false), greedy(1000), nullptr, cancel);
+    require(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
+                !cancelled.generated_token_ids.empty(),
+            "retention: decode cancellation did not stop after output");
+    const Tokens resume_tail = suffix_tokens(50, 621);
+    const Tokens resume = concat({&cancel_prompt, &cancelled.generated_token_ids, &resume_tail});
+    // A cancellation between rounds leaves the last published token unappended; one observed
+    // when its round resolves leaves it appended.
+    const ninfer::GenerationResult after = run(engine, resume, greedy(8), "after cancellation");
+    const std::size_t published = cancel_prompt.size() + cancelled.generated_token_ids.size();
+    require_reused(after, after.reused_prompt_tokens == published ? published : published - 1,
+                   "continuation of a cancelled request");
+    std::cout << "retention: aligned continuation, fork and cancelled frontier reused"
+              << (same_placement ? "; continuation and fork equal to their references\n" : "\n");
+}
+
+void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
+    // The prompt ends one token past a sub-chunk boundary, so its checkpoint (position P - 1)
+    // resumes exactly where the cold request's second sub-chunk starts. The regenerated reply
+    // reserves less than the retained frontier, and other lanes are idle: admission must still
+    // prefer the checkpoint.
+    constexpr std::uint32_t kBoundary = 4096;
+    const Tokens prompt               = prompt_tokens(kBoundary + 1, 700);
+    const Tokens shared(prompt.begin(), prompt.begin() + kBoundary);
+    // Two prompts that diverge at P - 1: one forked, one consumed. The disposable fork takes no
+    // checkpoint of its own, so the consumed turn resumes the source's.
+    const Tokens fork_tail            = suffix_tokens(300, 701);
+    const Tokens consume_tail         = suffix_tokens(300, 702);
+    const Tokens fork_prompt          = concat({&shared, &fork_tail});
+    const Tokens consume_prompt       = concat({&shared, &consume_tail});
+    const ninfer::RequestOptions cold = cold_greedy(kShortOutputs);
+    const Tokens regenerate_reference =
+        run(engine, prompt, cold, "cold prompt").generated_token_ids;
+    const Tokens fork_reference =
+        run(engine, fork_prompt, cold, "cold forked prompt").generated_token_ids;
+    const Tokens consume_reference =
+        run(engine, consume_prompt, cold, "cold consumed prompt").generated_token_ids;
+
+    // 300 output tokens overwrite more than the 256-slot rings' window of the prompt end.
+    (void)run(engine, prompt, greedy(300), "long first reply");
+    const auto require_checkpoint = [](const ninfer::GenerationResult& result,
+                                       const std::string& label) {
+        require(result.prefix_reuse_source == ninfer::PrefixReuseSource::VramResident &&
+                    result.prefix_reuse_path == ninfer::PrefixReusePath::RestoreTurnCheckpoint &&
+                    result.reused_prompt_tokens == kBoundary,
+                label + ": did not resume at the turn checkpoint (reused " +
+                    std::to_string(result.reused_prompt_tokens) + ")");
+    };
+    const ninfer::GenerationResult regenerated =
+        run(engine, prompt, greedy(kShortOutputs), "regenerated reply");
+    require_checkpoint(regenerated, "regenerated reply");
+    ninfer::RequestOptions disposable     = greedy(kShortOutputs);
+    disposable.execution.cache_write      = false;
+    const ninfer::GenerationResult forked = run(engine, fork_prompt, disposable, "diverged fork");
+    require_checkpoint(forked, "diverged fork");
+    const ninfer::GenerationResult consumed =
+        run(engine, consume_prompt, greedy(kShortOutputs), "diverged turn");
+    require_checkpoint(consumed, "diverged turn");
+    if (same_placement) {
+        require_equal(regenerated.generated_token_ids, regenerate_reference,
+                      "regenerated reply against the cold prompt");
+        require_equal(forked.generated_token_ids, fork_reference,
+                      "diverged fork against the cold prompt");
+        require_equal(consumed.generated_token_ids, consume_reference,
+                      "diverged turn against the cold prompt");
+    }
+    std::cout << "turn checkpoint: regenerated, forked and consumed at position " << kBoundary
+              << (same_placement ? "; equal to the cold requests\n" : "\n");
 }
 
 void chat(ninfer::Engine& engine) {
@@ -390,6 +558,9 @@ int main() {
             ninfer::Engine engine(options);
             concurrency(engine, stable_arithmetic(options));
             cancellation(engine, stable_arithmetic(options));
+            // Before retention fills the lanes: the checkpoint must win over idle lanes too.
+            turn_checkpoint(engine, stable_arithmetic(options));
+            retention(engine, stable_arithmetic(options));
             chat(engine);
             score(engine);
             constrained(engine);
@@ -404,6 +575,9 @@ int main() {
             dspark(engine);
             concurrency(engine, stable_arithmetic(options));
             cancellation(engine, stable_arithmetic(options));
+            // Before retention fills the lanes: the checkpoint must win over idle lanes too.
+            turn_checkpoint(engine, stable_arithmetic(options));
+            retention(engine, stable_arithmetic(options));
             constrained(engine);
         }
     } catch (const std::exception& error) {

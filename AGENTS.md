@@ -163,8 +163,15 @@ model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity
 3,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
 rejects totals above 46,875 pages); `--kv-dtype` is rejected. Prefill runs the full forward in
 sub-chunks of at most 4,096 tokens, interrupted only at 16,384-token super-chunk boundaries. It
-serves one to sixteen requests under the same Engine scheduling without lane retention, reuse, RAM
-or SSD tiers, suspension or context checkpoints, and reserves output KV to completion. Its DSpark
+serves one to sixteen requests under the same Engine scheduling and reserves output KV to
+completion. A request that allows prefix reuse leaves its lane retained at the exact state of the
+tokens it appended (sliding-window rings, compressor pending pairs, its compressed-KV pages,
+Engram history, DSpark rings and calibration, committed tokens) for exact-prefix reuse at that
+frontier, or at a turn checkpoint (a slot and DSpark-ring snapshot at its last prompt's final
+position minus one; the append-only pool needs no page copy); disposable turns fork it into
+another lane and take no turn checkpoint of their own, and admission releases retained lanes,
+disposable first, then least recently used.
+It has no RAM or SSD tiers, idle eviction, suspension or context-checkpoint ladder. Its DSpark
 companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–16 run adaptive
 K0. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse

@@ -173,7 +173,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                     sizeof(std::int32_t)),
       inputs_(
           (static_cast<std::size_t>(kInputRows) * static_cast<std::size_t>(options_.prefill_chunk) +
-           static_cast<std::size_t>(options_.lanes)) *
+           static_cast<std::size_t>(options_.lanes) + 1) *
           sizeof(std::int32_t)),
       configs_(static_cast<std::size_t>(options_.prefill_chunk) *
                (sizeof(ops::SamplingConfig) + sizeof(std::int32_t))),
@@ -428,15 +428,15 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
         std::find_if(lanes_.begin(), lanes_.end(), [](const LaneControl& l) { return !l.open; });
     const auto lane = static_cast<Lane>(it - lanes_.begin());
     if (!state_->reserve(lane, reserve_tokens, device_.stream)) { return std::nullopt; }
-    CUDA_CHECK(cudaMemsetAsync(
-        static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::ptrdiff_t>(lane) * kVocab, 0,
-        static_cast<std::size_t>(kVocab) * sizeof(std::int32_t), device_.stream));
+    reset_token_counts(lane);
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    *it = LaneControl{.open     = true,
-                      .position = 0,
-                      .reserved = reserve_tokens,
-                      .sampling = sampling,
-                      .history  = {}};
+    *it = LaneControl{.open               = true,
+                      .position           = 0,
+                      .reserved           = reserve_tokens,
+                      .sampling           = sampling,
+                      .history            = {},
+                      .checkpoint         = std::nullopt,
+                      .checkpoint_history = {}};
     return lane;
 }
 
@@ -446,6 +446,110 @@ void Program::close_lane(Lane lane) {
     state_->release(lane, device_.stream);
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
     lanes_[static_cast<std::size_t>(lane)] = LaneControl{};
+}
+
+void Program::reset_token_counts(Lane lane) {
+    CUDA_CHECK(cudaMemsetAsync(
+        static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::ptrdiff_t>(lane) * kVocab, 0,
+        static_cast<std::size_t>(kVocab) * sizeof(std::int32_t), device_.stream));
+}
+
+void Program::retain_lane(Lane lane) {
+    require_no_pending_verify();
+    LaneControl& l = open_control(lane);
+    // The table upload is staged before trim returns, and any later use of the freed pages is
+    // ordered behind it on the same stream, so nothing waits here.
+    state_->trim(lane, l.position, device_.stream);
+    l.reserved = l.position;
+}
+
+std::optional<std::int64_t> Program::resume_position(const LaneControl& l,
+                                                     SlotImage image) noexcept {
+    if (!l.open) { return std::nullopt; }
+    return image == SlotImage::Live ? std::optional<std::int64_t>(l.position) : l.checkpoint;
+}
+
+bool Program::can_reopen(Lane lane, SlotImage image, std::int64_t reserve_tokens) const noexcept {
+    if (lane < 0 || lane >= options_.lanes) { return false; }
+    const std::optional<std::int64_t> frontier =
+        resume_position(lanes_[static_cast<std::size_t>(lane)], image);
+    if (!frontier || *frontier < 1 || reserve_tokens < *frontier + minimum_held_append() ||
+        reserve_tokens > options_.max_context) {
+        return false;
+    }
+    // A rewound lane first returns the pages past its reservation, so only the shortfall counts.
+    const std::int64_t added = state_->pages_to_reserve(lane, reserve_tokens);
+    return added >= 0 && added <= state_->free_pages();
+}
+
+bool Program::reopen_lane(Lane lane, SlotImage image, std::int64_t reserve_tokens,
+                          const LaneSampling& sampling) {
+    require_no_pending_verify();
+    validate_sampling(sampling);
+    LaneControl& l                             = open_control(lane);
+    const std::optional<std::int64_t> frontier = resume_position(l, image);
+    if (!frontier || *frontier < 1 || reserve_tokens < *frontier + minimum_held_append() ||
+        reserve_tokens > options_.max_context) {
+        throw std::invalid_argument(
+            "DeepSeek program: a continuation must reserve room past its resume position");
+    }
+    if (!can_reopen(lane, image, reserve_tokens)) { return false; }
+    // Every copy, table upload and the penalty-count reset precede the lane's next forward on
+    // the device stream.
+    cudaStream_t s = device_.stream;
+    if (image == SlotImage::Checkpoint) {
+        state_->copy_slot(SlotImage::Live, lane, SlotImage::Checkpoint, lane, SlotParts::All, s);
+        if (dspark_) { dspark_->copy_rings(SlotImage::Live, lane, SlotImage::Checkpoint, lane, s); }
+        l.position = *frontier;
+        l.history  = l.checkpoint_history;
+    }
+    // A rewind drops the pages of the abandoned positions beyond the new reservation.
+    state_->trim(lane, reserve_tokens, s);
+    if (!state_->reserve(lane, reserve_tokens, s)) {
+        throw std::logic_error("DeepSeek program: a checked continuation lost its pages");
+    }
+    reset_token_counts(lane);
+    l.reserved = reserve_tokens;
+    l.sampling = sampling;
+    return true;
+}
+
+std::optional<Lane> Program::fork_lane(Lane source, SlotImage image, std::int64_t reserve_tokens,
+                                       const LaneSampling& sampling) {
+    require_no_pending_verify();
+    const LaneControl& from = open_control(source);
+    std::int64_t frontier   = from.position;
+    if (image == SlotImage::Checkpoint) {
+        if (!from.checkpoint) {
+            throw std::invalid_argument("DeepSeek program: the fork source has no turn checkpoint");
+        }
+        frontier = *from.checkpoint;
+    }
+    if (reserve_tokens < frontier + minimum_held_append() ||
+        reserve_tokens > options_.max_context) {
+        throw std::invalid_argument(
+            "DeepSeek program: a continuation must reserve room past its position");
+    }
+    const std::optional<Lane> lane = open_lane(reserve_tokens, sampling);
+    if (!lane) { return std::nullopt; }
+    cudaStream_t s = device_.stream;
+    try {
+        state_->copy_pages(*lane, source, frontier, s);
+        state_->copy_slot(SlotImage::Live, *lane, image, source, SlotParts::All, s);
+        if (dspark_) { dspark_->copy_rings(SlotImage::Live, *lane, image, source, s); }
+        CUDA_CHECK(cudaStreamSynchronize(s));
+    } catch (...) {
+        close_lane(*lane);
+        throw;
+    }
+    LaneControl& to = lanes_[static_cast<std::size_t>(*lane)];
+    to.position     = frontier;
+    to.history      = image == SlotImage::Live ? from.history : from.checkpoint_history;
+    return lane;
+}
+
+std::optional<std::int64_t> Program::checkpoint(Lane lane) const {
+    return lanes_.at(static_cast<std::size_t>(lane)).checkpoint;
 }
 
 void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
@@ -717,7 +821,8 @@ void Program::run_prefill_round(const std::function<void()>& forward) {
 }
 
 void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
-                              bool last_logits, SampledToken* sample, const RoundMasks* masks) {
+                              bool last_logits, SampledToken* sample,
+                              TurnCheckpoint turn_checkpoint, const RoundMasks* masks) {
     LaneControl& l        = lanes_[static_cast<std::size_t>(lane)];
     const auto t          = static_cast<std::int32_t>(tokens.size());
     cudaStream_t s        = device_.stream;
@@ -733,12 +838,34 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     }
     const EngramFeeder::Segment segment{l.history, tokens};
     upload_columns(std::span(&segment, 1), t, WindowWrite::Stage);
-    // The commit column is the last one: the frontier the sub-chunk leaves.
+    // The commit column is the last one: the frontier the sub-chunk leaves. A sampling
+    // sub-chunk completes a prompt of P positions and, under TurnCheckpoint::Capture, takes the
+    // lane's turn checkpoint at P - 1; its second entry, the column before, is that checkpoint's
+    // compressor commit. A one-token prompt has no earlier position to resume at.
+    const bool checkpoint =
+        sample != nullptr && turn_checkpoint == TurnCheckpoint::Capture && p0 + t >= 2;
     std::int32_t* commit = words + std::ptrdiff_t{kInputRows} * t;
-    *commit              = t - 1;
+    commit[0]            = t - 1;
+    commit[1]            = t - 2;
     ForwardBuffers& b    = forward_->buffers();
-    CUDA_CHECK(cudaMemcpyAsync(b.commit_columns.data, commit, sizeof(std::int32_t),
+    CUDA_CHECK(cudaMemcpyAsync(b.commit_columns.data, commit,
+                               (checkpoint && t >= 2 ? 2 : 1) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
+    std::vector<std::int32_t> checkpoint_history;
+    if (checkpoint) {
+        // The checkpoint's pending pairs are those of P - 1. Before the sub-chunk they are the
+        // lane's, which a one-column sub-chunk keeps; a longer one commits its column t - 2.
+        state_->copy_slot(SlotImage::Checkpoint, lane, SlotImage::Live, lane, SlotParts::Pending,
+                          s);
+        checkpoint_history = l.history;
+        checkpoint_history.insert(checkpoint_history.end(), tokens.begin(), tokens.end() - 1);
+        constexpr auto kHistory = static_cast<std::size_t>(kEngramMaxNgram - 1);
+        if (checkpoint_history.size() > kHistory) {
+            checkpoint_history.erase(checkpoint_history.begin(),
+                                     checkpoint_history.end() -
+                                         static_cast<std::ptrdiff_t>(kHistory));
+        }
+    }
 
     // The mask of the sampled token is built while the sub-chunk's forward runs; the helper's
     // round joins only the compute stream, so the host branch keeps running past it.
@@ -751,6 +878,19 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     {
         const std::int32_t first = Forward::feature_first(t);
         project_features(t, b.positions.slice(0, first, t - first));
+    }
+    if (checkpoint) {
+        // The rings at P serve P - 1: a later append at P - 1 reads window rows [P - 128,
+        // P - 2], all still present, and rewrites slot P - 1 before any read of it; the DSpark
+        // rings hold the same rows. Compressed rows and index keys need nothing: the pool is
+        // append-only and rows at positions P - 1 and later stay invisible until rewritten.
+        state_->copy_slot(SlotImage::Checkpoint, lane, SlotImage::Live, lane, SlotParts::Rings, s);
+        if (dspark_) { dspark_->copy_rings(SlotImage::Checkpoint, lane, SlotImage::Live, lane, s); }
+        if (t >= 2) {
+            forward_->commit(t, b.commit_columns.slice(0, 1, 1), 1, s, SlotImage::Checkpoint);
+        }
+        l.checkpoint         = p0 + t - 1;
+        l.checkpoint_history = std::move(checkpoint_history);
     }
 
     if (append.routes != nullptr) { emit_routes(p0, t, *append.routes); }
@@ -779,7 +919,7 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
 }
 
 PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remaining,
-                                  const RoundMasks* masks) {
+                                  TurnCheckpoint turn_checkpoint, const RoundMasks* masks) {
     require_no_pending_verify();
     LaneControl& l = open_control(lane);
     if (remaining.empty()) {
@@ -798,7 +938,7 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         const std::size_t count = std::min(chunk, n - first);
         const bool last         = first + count == n;
         prefill_forward(lane, remaining.subspan(first, count), Append{}, false,
-                        last && step.complete ? &step.next : nullptr, masks);
+                        last && step.complete ? &step.next : nullptr, turn_checkpoint, masks);
     }
     service_expert_movement(false);
     return step;
@@ -1088,10 +1228,9 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
         draft_rows[i]     = anchors[static_cast<std::size_t>(i)];
         draft_rows[b + i] = p;
     }
-    DsparkBuffers& db = dspark_->buffers();
-    const std::size_t block_pitch =
-        static_cast<std::size_t>(db.token_ids.ne[0]) * sizeof(std::int32_t);
-    const std::size_t row_pitch = static_cast<std::size_t>(db.anchors.ne[0]) * sizeof(std::int32_t);
+    DsparkBuffers& db      = dspark_->buffers();
+    const auto block_pitch = static_cast<std::size_t>(db.inputs.nb[1]);
+    const auto row_pitch   = static_cast<std::size_t>(db.row_inputs.nb[1]);
     CUDA_CHECK(cudaMemcpy2DAsync(db.inputs.data, block_pitch, draft_inputs,
                                  static_cast<std::size_t>(block) * sizeof(std::int32_t),
                                  static_cast<std::size_t>(block) * sizeof(std::int32_t), 4,
@@ -1323,7 +1462,7 @@ void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Appe
         for (std::size_t first = 0; first < tokens.size(); first += chunk) {
             const std::size_t count = std::min(chunk, tokens.size() - first);
             prefill_forward(lane, tokens.subspan(first, count), append,
-                            first + count == tokens.size(), nullptr);
+                            first + count == tokens.size(), nullptr, TurnCheckpoint::Skip);
         }
         return;
     }

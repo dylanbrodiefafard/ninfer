@@ -5074,6 +5074,122 @@ DSpark tables) and every T ≤ 16 dispatch band re-checked at T 17–20: S8 deco
 help most at C16–C20, because they act on per-column routed work that grows with width; R5c
 adds about 0.4–0.6 ms at C20 on the pre-publish path.
 
+**S21, prompt and turn caching (2026-12-05, phase 1 landed CPU-checked; phases 2–3 designed,
+not implemented).** Branch `deepseek-s21` off `f3a5c13ae`; GPU gates prepared, not run
+(production held both GPUs).
+
+*Phase 1 (landed): VRAM retention, exact-prefix reuse at the current frontier, disposable forks.*
+- Complete continuation state of a lane: the 40 SWA ring slices (5,406,720 B), the 3 ratio-2
+  compressor pending pairs (12,288 B), the compressed-KV pages of `[0, position)` (890 B/token),
+  the 3 DSpark ring slices (405,504 B), host position and Engram history (last 3 tokens), the
+  EngineProgram ledger (prompt plus published tokens actually appended) and the DSpark p-less
+  calibration. Penalty counts, sampling, the width policy and statistics are per request and reset.
+  There are no pending DSpark features: committed columns project into the rings at commit.
+- A request that allows prefix reuse keeps its lane at terminal resolution or cancellation (in or
+  between rounds; a cancelled round appended its input, so the ledger then holds every published
+  token), trimmed to `pages_for(position)`; a cancelled prefill closes. A prompt that extends the
+  ledger by at least `Program::minimum_held_append()` tokens reopens the lane (`VramResident`,
+  `AppendAtFrontier`). `cache_write: false` forks it (`Program::fork_lane`: slot, DSpark rings,
+  `copy_paged_kv_allocation`) into another lane; where no fork can ever fit (one lane, or an
+  explicit pool smaller than source plus fork) it plans cold. Release order: disposable, then LRU.
+- The compressed-KV pool moved onto the core `PagedKVPool` (twelve storage-only U8 planes,
+  `{row bytes × rows / 64, 64, 1, pages}`, viewed by the Ops as `{row bytes, rows, pages}`);
+  DeepSeek's own page allocator is gone. This is also what lets the shared tiers carry its pages.
+- Chunked execution, funded windows and live suspension stay off (completion reservation): S19's
+  20 lanes would make the executor's 2^E victim ranking infeasible, and under `auto` retained plus
+  active pages never exceed the pool.
+- Checks: -Werror HIP build of everything; clang-tidy 22.1.8 on changed lines 0 diagnostics; CPU
+  tests (cpu label, OpenAI/Anthropic schema, admission/kv-pressure/idle-lane/capacity, options)
+  pass. Two Opus reviews: correctness found an infeasible-fork failure on small explicit pools
+  (fixed: cold plan), a `score()` that released retained lanes before validating (fixed), dead
+  code and doc wording (fixed); design review recommended the items below and removing needless
+  stream syncs (done).
+
+*Phase 1b (landed 2026-12-05): turn checkpoint.* The prefill step that completes a prompt of P
+positions snapshots the fixed slot and DSpark rings as their state at P − 1 into a second slot
+image (5.6 MB per lane on the device; 112 MB at 20 lanes, taken from the expert budget). The rings
+at P already hold every row an append at P − 1 reads and that append rewrites slot P − 1 first;
+the pending pairs are committed from column P − 2 (a one-column last sub-chunk keeps the lane's);
+the append-only pool needs no page copy. A prompt that shares the previous prompt only up to its
+last token (thinking turns whose reasoning the template drops, clients that drop
+`reasoning_content`, re-rendered or regenerated replies) rewinds the retained lane there
+(`RestoreTurnCheckpoint`), consumed or forked; the full frontier is preferred when it matches.
+`Program::reopen_lane(lane, image, ...)` rewinds and re-reserves in one checked call, returning
+the abandoned reply's pages beyond the new reservation. Engine test (run before the retention
+case, so idle lanes compete with the checkpoint lane): after a 300-token reply (rings wrapped), a
+regenerated prompt reserving less than the retained frontier and two prompts diverging at P − 1
+at a sub-chunk boundary equal their cold requests bitwise. The tool-call gate gains `drop`
+history legs (checkpoint-only reuse). Correctness review (Opus) verified rings, pending parity
+cases, pool visibility, DSpark windows and the commit buffer; its findings were fixed: admission
+tested a checkpoint plan against the live frontier (it ran cold whenever another lane was idle),
+a rewound lane kept the dropped reply's pages, an unused checkpoint copy on forks, the rewind ran
+before the fallible re-reservation, and a one-token prompt recorded a checkpoint at 0.
+
+*S20 interaction (decided by the coordinator).* `minimum_held_append()` stays 1 in both prefill
+modes. In replay mode a held-lane append shorter than 128 tokens runs as a full-forward
+continuation: the held lane's decoder rings are valid (decode or the replayed tail wrote them),
+so this is the same arithmetic as multi-token decode after a replayed prefill. S20 implements
+that side; S21 keeps the minimum at 1. A checkpoint taken at P − 1 inside a replayed tail holds
+the tail's decoder rings; a restore followed by a short full-forward append is the same rule.
+
+*Conflicts.* S19: text conflicts in AGENTS.md, README, cli.md, serving.md (lane and pool numbers
+beside the new retention text); no code conflict. S20: AGENTS.md, README, serving.md and
+`program.h` (both add Program members). deepseek-pair is not helper-only: its opt-in flex
+mirrors lend free KV extents to the expert cache through its own `KvPageInventory` in
+`state.{h,cpp}` and `program.cpp`, which conflicts with the `PagedKVPool` move. Resolution for
+the merge stage (not merged here): replace `KvPageInventory` with the core pool's loan states, as
+Flash-Next does: lowest-free allocation already leaves whole top extents free;
+`PagedKVPool::withhold_pages(first, count)` lends a free extent to the mirrors and
+`restore_pages` returns it before admission maps it (the reclaim callback of `take()` becomes
+the pool owner's restore-before-materialize step); `State::reserve` restores withheld extents its
+materialization needs. Retained lanes and turn checkpoints hold pages that are then not
+lendable, so with flex mirrors on DeepSeek adopts Flash-Next's idle rule: `--kv-idle-timeout`
+releases idle retained lanes (exempting the most recently idle) only while lendable extents are
+fewer than flex demand plus `--kv-idle-headroom`; with mirrors off retention is unchanged.
+
+*Next (ranked).*
+1. Phase 1b, a generation-opener slot checkpoint (`RestoreTurnCheckpoint`): the global KV is
+   append-only and rows past a frontier are invisible until rewritten, so restoring an earlier
+   frontier needs only a 5.6 MB slot snapshot, no page copy. It turns thinking turns without
+   tools (`drop_thinking` diverges at P − 1), clients that drop `reasoning_content`, re-render
+   mismatches and regenerate into reply-sized prefills. Do it before the RAM tier: the tier entry
+   must carry the image.
+2. Record why reuse misses (longest common prefix against the retained frontier). Known risks:
+   non-string DSML parameters re-dumped with different separators, parser-normalized whitespace,
+   non-canonical BPE at temperature 1.5.
+3. Phases 2–3 (not started; larger than one stage). The shared tiers are family-shaped well
+   beyond their interfaces: `kv_ram_cache.cpp` and `kv_disk_cache.cpp` reference GDN state about
+   130 times, ladders about 65, tail hidden state about 40 and Flash-Next's images about 45, and
+   eight tests plus the 27B and Flash-Next real tests bind them. Work units, each a committed,
+   behaviour-preserving step with the kv-tier unit tests and the Flash-Next/27B real tier tests
+   (RAM/SSD bitwise restore) as its gate: (a) a neutral owner (`src/runtime/kv_tiers/`) for the
+   entry container, index, LRU, pinned arena, spill worker and file format, leaving the family
+   payload codecs in `qwen3_6`; (b) token-span `plan_match` and `prefix_hash_chain` with an
+   optional resident identity; (c) target-neutral opaque continuation and checkpoint images
+   (replacing `flash_next_state`/`flash_next_rewrite`); (d) a fingerprint over an opaque
+   target-state descriptor; (e) DeepSeek's single continuation-image owner and its RAM tier;
+   (f) its SSD tier; (g) Engine tests and the gate's (c)/(d) variants. Previous design notes:
+   generalize, not copy, the shared tiers: `plan_match`/`prefix_hash_chain` over a
+   token span, target-neutral opaque continuation images (rename `flash_next_state`), a disk
+   fingerprint over an opaque target-state descriptor (layout version, slot bytes, DSpark,
+   prefill mode, artifact identity), and a neutral owner outside `qwen3_6::detail`. One
+   continuation image with one owner (calibration and ledger now in EngineProgram, Engram history
+   in the Program). RAM tier opt-in, recommended 8 GiB (about 85 retained 100K conversations at
+   about 95–101 MB each), never above 16 GiB beside the 41 GB pinned host tail; idle timeout 0
+   (capture at eviction). SSD mainly survives production restarts. A RAM tier with chunked
+   execution off is an executor combination never run before and needs Engine tests.
+4. §4.6 exact truncation reuse stays post-v1; its cost is about 104K token-layer-forwards
+   (127 × 820), not 2,600, and the recompute must not rewrite compressed rows or pending state.
+
+*GPU gates (`out/tmp-s21/runbook.txt`, all via `gpu-step.sh`).* Engine suite with the helper
+(retention: aligned continuation bitwise against the cold whole prompt, fork bitwise against its
+consumed source, cancelled-frontier and agent-turn reuse; ~12–16 min) and without it (~15 min);
+served multi-turn TTFT at 8K/32K/100K × 4 turns, cached against `--no-prefix-reuse` (public
+CPython stdlib prompts; ~15–20 min); multi-turn tool-call gate, cold against retained, OpenAI and
+Anthropic, p-less 1.5 C4 and greedy sequential (~50–65 min). Greedy turns after the first are
+reported, not required identical to the cold leg: the retained turn's earlier output was appended
+by decode rounds, the cold one re-prefills it. RAM and SSD variants wait for phases 2–3.
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 **S18c, fused grouped I8G32 quantizer at T = 9–16 (2026-12-05; merged 2026-12-06).**

@@ -196,8 +196,10 @@ void kv_compress(const Tensor& kv, const Tensor& score, const Tensor& pending,
  *
  * For every entry c = columns[j] >= 0 (device I32 [N], c < T) whose column has an even position
  * and a valid lane: pending[:, 0, lanes[c]] = kv[:, c] and pending[:, 1, lanes[c]] = score[:, c],
- * byte-exact. kv and score FP32 [512, T]; pending FP32 [512, 2, R]. The caller lists at most one
- * column per lane (the committed frontier's last position). Asynchronous, graph-capturable.
+ * byte-exact. kv and score FP32 [512, T]; pending FP32 [512, 2, R]. kv, score, positions, lanes
+ * and pending must be contiguous and 16-byte aligned; columns needs only 4-byte alignment, so it
+ * may be a view starting at any entry of a larger list. The caller lists at most one column per
+ * lane (the committed frontier's last position). Asynchronous, graph-capturable.
  */
 void kv_compress_commit(const Tensor& kv, const Tensor& score, const Tensor& positions,
                         const Tensor& lanes, const Tensor& columns, Tensor& pending,

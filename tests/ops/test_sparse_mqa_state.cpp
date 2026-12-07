@@ -416,10 +416,12 @@ int run_compress(int ratio, std::uint32_t seed) {
 }
 
 int run_compress_commit(std::uint32_t seed) {
-    constexpr int kLanes           = 3;
-    const std::vector<int> lanes   = {0, 1, 2, 2, 9};
-    const std::vector<int> pos     = {4, 7, 10, 11, 2};
-    const std::vector<int> columns = {0, 1, 2, -1, 4};
+    constexpr int kLanes         = 3;
+    const std::vector<int> lanes = {0, 1, 2, 2, 9, 1};
+    const std::vector<int> pos   = {4, 7, 10, 11, 2, 12};
+    // The Op reads the list from entry 1, a 4-byte offset that is not 16-byte aligned. Entry 0,
+    // column 5 (lane 1, even), would commit if it were read.
+    const std::vector<int> columns = {5, 0, 1, 2, -1, 4};
     const int t                    = static_cast<int>(lanes.size());
     const std::vector<float> kv    = random_rows(static_cast<std::size_t>(t) * 512, seed, 2.0F);
     const std::vector<float> score = random_rows(static_cast<std::size_t>(t) * 512, seed + 1, 2.0F);
@@ -428,14 +430,16 @@ int run_compress_commit(std::uint32_t seed) {
                  d_pos = to_device_i32(pos), d_lanes = to_device_i32(lanes),
                  d_columns = to_device_i32(columns);
     Tensor pending_t(d_pending.p, DType::FP32, {512, 2, kLanes});
-    ops::kv_compress_commit(
-        Tensor(d_kv.p, DType::FP32, {512, t}), Tensor(d_score.p, DType::FP32, {512, t}),
-        Tensor(d_pos.p, DType::I32, {t}), Tensor(d_lanes.p, DType::I32, {t}),
-        Tensor(d_columns.p, DType::I32, {static_cast<int>(columns.size())}), pending_t, nullptr);
+    ops::kv_compress_commit(Tensor(d_kv.p, DType::FP32, {512, t}),
+                            Tensor(d_score.p, DType::FP32, {512, t}),
+                            Tensor(d_pos.p, DType::I32, {t}), Tensor(d_lanes.p, DType::I32, {t}),
+                            Tensor(static_cast<std::int32_t*>(d_columns.p) + 1, DType::I32,
+                                   {static_cast<int>(columns.size()) - 1}),
+                            pending_t, nullptr);
     cuda_synchronize();
     std::vector<float> want = pending;
-    // Column 0 (lane 0, even) and column 2 (lane 2, even) commit; column 1 is odd, column 3 is not
-    // listed, column 4 has an invalid lane.
+    // Column 0 (lane 0, even) and column 2 (lane 2, even) commit; column 1 is odd, columns 3 and 5
+    // are not listed, column 4 has an invalid lane.
     for (const int c : {0, 2}) {
         std::copy_n(kv.begin() + static_cast<std::ptrdiff_t>(c) * 512, 512,
                     want.begin() + static_cast<std::ptrdiff_t>(lanes[c]) * 1024);

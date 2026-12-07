@@ -370,6 +370,12 @@ explicit pool from `--max-context` through 3,000,000, or lower concurrency or co
 pool is rounded up once to 64-token pages. DeepSeek admits requests only when it can reserve their
 output through completion. Adaptive DSpark runs
 K0 at unmeasured batch sizes 13–16; an explicit fixed K1–5 is not limited by the adaptive table.
+A request that allows prefix reuse leaves its lane retained at the exact state of its prompt and
+output; a later prompt that extends exactly those tokens by at least one token prefills only the
+extension. The lane also keeps a turn checkpoint one token before its prompt's end, so a prompt
+that diverges at the previous prompt's last token (a re-rendered reply, dropped reasoning, a
+regenerated reply) prefills from there; one that diverges earlier runs cold.
+`--kv-ram-capacity`, `--kv-disk-capacity`, `--kv-idle-timeout` and their companions are rejected.
 
 **qwen3.8-27b.** `--kv-capacity N` controls the shared physical Main Text KV pool independently
 and is rounded up to the 64-token page size. `--kv-capacity auto` loads the selected weights,
