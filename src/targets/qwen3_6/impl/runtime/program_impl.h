@@ -5613,16 +5613,19 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         bind_tool_mask_batch(lanes, dflash_host_ingress->sampling);
         mark_workspace_usage(owner != nullptr ? workspace_plan.dflash_mixed
                                               : workspace_plan.dflash_round);
-        const auto started = Clock::now();
+        // A round may wait on, or share PCIe bandwidth with, KV RAM/disk copies in flight.
+        const bool transfers_idle = kv_copies_ready();
+        const auto started        = Clock::now();
         schedule::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                       batch_k, live_w, envelopes, target_envelope,
                                       !use_cuda_graph || owner != nullptr, executable,
                                       owner != nullptr ? &owner->chunk : nullptr);
         const double seconds = synchronize_round_seconds(device, started);
         token_masks->rethrow_error();
-        // Fallback (extent 0) is not a k-draft round, and a mixed round's time includes its
-        // owner's chunk; neither fits T(batch_k).
-        if (adaptive_draft && realized_extent > 0 && owner == nullptr) {
+        // Fallback (extent 0) is not a k-draft round, a mixed round's time includes its owner's
+        // chunk, and a round that overlapped KV transfers can be several times slower; none
+        // fits T(batch_k).
+        if (adaptive_draft && realized_extent > 0 && owner == nullptr && transfers_idle) {
             qwen3_6::adaptive_observe_round_time(adaptive_t_by_batch[batch_idx], batch_arm,
                                                  static_cast<float>(seconds), maximum_frontier);
         }
