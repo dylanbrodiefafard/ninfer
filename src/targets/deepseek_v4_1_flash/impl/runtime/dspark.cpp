@@ -29,6 +29,13 @@ constexpr std::int32_t kBlockInput = 4; // token, position, lane, window end
 constexpr std::size_t kRingBytes   = static_cast<std::size_t>(kWindowRow) * ops::kSwaRingSlots;
 constexpr ops::TailRope kRope      = ops::TailRope::Theta10000;
 
+// Words per row of the I32 input blocks: `words` rounded up to whole 16-byte units, so every
+// row view starts 16-byte aligned, as the Ops reading them (swa_kv_append,
+// sparse_mqa_block_attention, dspark_draft_sample) require at any lane count.
+constexpr std::int32_t aligned_row_words(std::int32_t words) noexcept {
+    return (words + 3) / 4 * 4;
+}
+
 std::int32_t checked_lanes(std::int32_t lanes) {
     if (lanes < 1 || lanes > ops::kDsparkMaxBatch) {
         throw std::invalid_argument("DSpark: lanes must be in [1," +
@@ -57,8 +64,8 @@ Dspark::Work Dspark::layout(Allocator& a, std::int32_t lanes, DsparkBuffers& buf
     const std::int32_t t = kDsparkBlock * lanes;
     const std::int32_t k = kDsparkBlock;
     const std::int32_t c = ops::kDsparkCandidates;
-    buffers.inputs       = a.alloc(DType::I32, {t, kBlockInput});
-    buffers.row_inputs   = a.alloc(DType::I32, {lanes, 2});
+    buffers.inputs       = a.alloc(DType::I32, {aligned_row_words(t), kBlockInput});
+    buffers.row_inputs   = a.alloc(DType::I32, {aligned_row_words(lanes), 2});
     buffers.drafts       = a.alloc(DType::I32, {k, lanes});
     buffers.selector_ids = a.alloc(DType::I32, {c, k, lanes});
     buffers.selector_q   = a.alloc(DType::FP32, {c, k, lanes});
@@ -142,14 +149,15 @@ Dspark::Dspark(const ModelView& model, const ExpertPlacement& experts, std::int3
     work_              = layout(arena_, lanes, buffers_);
     DsparkBuffers& b   = buffers_;
     const auto t       = static_cast<std::ptrdiff_t>(kDsparkBlock) * lanes;
+    const auto pitch   = static_cast<std::ptrdiff_t>(b.inputs.ne[0]);
     auto* words        = static_cast<std::int32_t*>(b.inputs.data);
     b.token_ids        = Tensor(words, DType::I32, {static_cast<std::int32_t>(t)});
-    b.positions        = Tensor(words + t, DType::I32, {static_cast<std::int32_t>(t)});
-    b.lanes            = Tensor(words + 2 * t, DType::I32, {static_cast<std::int32_t>(t)});
-    b.window_ends      = Tensor(words + 3 * t, DType::I32, {static_cast<std::int32_t>(t)});
+    b.positions        = Tensor(words + pitch, DType::I32, {static_cast<std::int32_t>(t)});
+    b.lanes            = Tensor(words + 2 * pitch, DType::I32, {static_cast<std::int32_t>(t)});
+    b.window_ends      = Tensor(words + 3 * pitch, DType::I32, {static_cast<std::int32_t>(t)});
     auto* rows         = static_cast<std::int32_t*>(b.row_inputs.data);
     b.anchors          = Tensor(rows, DType::I32, {lanes});
-    b.anchor_positions = Tensor(rows + lanes, DType::I32, {lanes});
+    b.anchor_positions = Tensor(rows + b.row_inputs.ne[0], DType::I32, {lanes});
     // Stage 0 reads copy 0 of the four identical embedding copies (the identity pre mix).
     std::vector<float> first(static_cast<std::size_t>(kCopies) * static_cast<std::size_t>(t), 0.0F);
     for (std::ptrdiff_t c = 0; c < t; ++c) { first[static_cast<std::size_t>(kCopies * c)] = 1.0F; }
