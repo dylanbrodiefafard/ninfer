@@ -1,0 +1,469 @@
+// deepseek-v4.1-flash/gsq-rco-coder with its R9700 expert helper on the real artifact and Engram
+// tier: injected helper faults, which must poison execution without fallback, and adaptive
+// residency under a stress schedule. A HIP-enabled build only. Each mode is one process: the
+// residency fault retains the helper's memory until exit, and no mode inherits another's state:
+//
+//   --engine-fault        Engine level (the executor over the registered target instance): a
+//                         runtime join fault in the first prefill round. Both submitted requests
+//                         fail with the helper's HipError, the Engine reports itself unavailable
+//                         (the server's /health answers 503 from that), a later submit is
+//                         rejected as Unavailable, and teardown completes.
+//   --program-fault       Program level, static residency: after a good decode round, a runtime
+//                         join fault in the next one throws HipError and commits nothing; the
+//                         poisoned helper then refuses the next decode round and a prefill on
+//                         another lane, and teardown completes.
+//   --residency-fault     Program level, adaptive residency: with the H->RAM copy of a scripted
+//                         helper <-> RAM exchange held in flight on the x4 stream, an injected
+//                         deadline expiry fails the next boundary with HipError and commits
+//                         nothing; the next decode round is refused, and teardown keeps the RAM
+//                         pool, the helper set and the placement's pinned memory (a held DMA may
+//                         still write them), which the test reads from the lines teardown prints
+//                         to stderr.
+//   --residency-schedule  Program level: adaptive residency under aggressive policy parameters
+//                         with freed slots poisoned (0xFF bytes, a non-finite scale in every
+//                         codec), across DSpark K3 rounds of up to eight lanes and a 40,000-token
+//                         prefill whose super-chunk boundaries service movement between rounds.
+//                         Every verified column's logits must stay finite; both exchange kinds
+//                         must complete and a super-chunk must run with exchanges in flight, so
+//                         its boundary services them; at the end the device
+//                         tables and every record's bytes at its location are verified.
+//
+// Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS, NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM and
+// NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI.
+
+#include "captured_stderr.h"
+#include "artifact/reader.h"
+#include "core/device.h"
+#include "core/expert_helper_pci.h"
+#include "core/hip_device.h"
+#include "runtime/engine/concurrent_executor.h"
+#include "runtime/expert_offload/expert_directory.h"
+#include "runtime/expert_offload/expert_helper.h"
+#include "runtime/expert_offload/expert_helper_set.h"
+#include "runtime/expert_offload/expert_movement.h"
+#include "targets/deepseek_v4_1_flash/impl/load/model.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
+#include "targets/registry.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace {
+
+namespace ds = ninfer::targets::deepseek_v4_1_flash;
+namespace eo = ninfer::runtime::expert_offload;
+
+using Tokens = std::vector<std::int32_t>;
+
+struct Inputs {
+    const char* artifact = nullptr;
+    const char* engram   = nullptr;
+    std::string pci; // normalized
+};
+
+void require(bool condition, const std::string& message) {
+    if (!condition) { throw std::runtime_error(message); }
+}
+
+// Deterministic in-vocabulary tokens after BOS; the content only needs to differ between prompts.
+Tokens prompt_tokens(std::uint32_t count, std::uint32_t seed) {
+    Tokens tokens(count);
+    std::uint32_t state = seed;
+    tokens[0]           = 0;
+    for (std::size_t i = 1; i < tokens.size(); ++i) {
+        state     = state * 1664525U + 1013904223U;
+        tokens[i] = static_cast<std::int32_t>(1000U + (state >> 8) % 100000U);
+    }
+    return tokens;
+}
+
+using ninfer::test::captured_stderr;
+
+// Whether `call` throws ninfer::HipError; the message goes to stdout.
+template <class Call>
+bool throws_hip_error(const char* what, Call&& call) {
+    try {
+        std::forward<Call>(call)();
+    } catch (const ninfer::HipError& error) {
+        std::cout << what << ": HipError: " << error.what() << '\n';
+        return true;
+    }
+    return false;
+}
+
+ds::ProgramOptions program_options(const Inputs& inputs, std::int32_t lanes,
+                                   std::int32_t max_context) {
+    ds::ProgramOptions options;
+    options.engram_tier = inputs.engram;
+    options.lanes       = lanes;
+    options.kv_capacity_pages =
+        lanes * static_cast<std::int32_t>(ds::pages_for(static_cast<std::uint64_t>(max_context)));
+    options.max_context       = max_context;
+    options.expert_helper_pci = inputs.pci;
+    return options;
+}
+
+// One greedy decode round of `lane` from `token`; returns the sampled token.
+std::int32_t decode_one(ds::Program& program, ds::Lane lane, std::int32_t token) {
+    const std::array<ds::Lane, 1> lanes{lane};
+    const std::array<std::int32_t, 1> tokens{token};
+    std::array<ds::SampledToken, 1> next{};
+    program.decode(lanes, tokens, next);
+    return next[0].token;
+}
+
+// ---- --engine-fault
+// ------------------------------------------------------------------------------
+
+using Instance = ninfer::targets::DeepSeekV4_1FlashInstance;
+using Executor = ninfer::runtime::ConcurrentExecutor<Instance>;
+
+Executor::Submission submit(Executor& executor, const Instance& instance, std::uint32_t prompt,
+                            std::uint32_t seed) {
+    auto prepared = instance.loaded->frontend.prepare_tokens(prompt_tokens(prompt, seed));
+    const ninfer::PromptSummary summary = prepared.summary();
+    ninfer::runtime::ResolvedRequestOptions options;
+    options.execution.requested_output_tokens = 16;
+    options.execution.allow_prefix_reuse      = false;
+    options.stop.include_model_defaults       = false;
+    return executor.submit(std::move(prepared), summary, 0.0, std::move(options),
+                           ninfer::OutputDelivery::TerminalOnly);
+}
+
+// The registered instance and executor the Engine builds, so the fault can be armed on the
+// Program before the executor's worker runs its first round; a fault armed from this thread
+// while the worker runs would race the helper set's round calls.
+void engine_fault(const Inputs& inputs) {
+    ninfer::EngineOptions options;
+    options.artifact_path      = inputs.artifact;
+    options.ngram_table_path   = inputs.engram;
+    options.max_concurrency    = 2;
+    options.max_context        = 4096;
+    options.kv_capacity        = ninfer::KvCapacityPolicy::explicit_capacity(2 * 4096);
+    options.mixed_forward      = 0;
+    options.expert_helper_pcis = {inputs.pci};
+    ninfer::DeviceContext device(options.device);
+    ninfer::targets::ConstructedTarget constructed =
+        ninfer::targets::construct_target(options, device);
+    auto* const owned = std::get_if<std::unique_ptr<Instance>>(&constructed.active);
+    require(owned != nullptr && *owned != nullptr, "the artifact did not construct DeepSeek");
+    Instance& instance           = **owned;
+    eo::ExpertHelperSet* helpers = instance.program->program().expert_helpers();
+    require(helpers != nullptr, "the Engine started without its expert helper");
+    // The first finish_round is the first prompt's first prefill round.
+    helpers->inject_round_fault(eo::ExpertHelperRole::Hot, eo::ExpertHelperSet::RoundFault::Join);
+    {
+        Executor executor(instance, options);
+        require(executor.available(), "a fresh Engine reports itself unavailable");
+        std::vector<Executor::Submission> submissions;
+        submissions.push_back(submit(executor, instance, 600, 31));
+        submissions.push_back(submit(executor, instance, 700, 32));
+        for (std::size_t i = 0; i < submissions.size(); ++i) {
+            const std::string label = "request " + std::to_string(i);
+            require(throws_hip_error(label.c_str(),
+                                     [&] {
+                                         static_cast<void>(submissions[i].wait(
+                                             nullptr, ninfer::CancellationView{}));
+                                     }),
+                    label + " did not fail with the helper's HipError");
+        }
+        require(!executor.available(), "the Engine stayed available after a helper fault");
+        bool rejected = false;
+        try {
+            static_cast<void>(submit(executor, instance, 600, 33));
+        } catch (const ninfer::RequestError& error) {
+            rejected = error.kind() == ninfer::RequestErrorKind::Unavailable;
+        }
+        require(rejected, "a poisoned Engine accepted a request");
+    }
+    // As Engine teardown: the executor first, then a drain, then the instance.
+    device.synchronize_all();
+    owned->reset();
+    std::cout << "engine fault: both requests failed with HipError, the Engine is unavailable, "
+                 "a later submit was rejected, teardown completed\n";
+}
+
+// ---- --program-fault
+// -----------------------------------------------------------------------------
+
+void program_fault(const Inputs& inputs) {
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const ds::LoadedModel model(reader, device);
+    std::optional<ds::Program> owner;
+    ds::Program& program         = owner.emplace(model, program_options(inputs, 2, 4096), device);
+    eo::ExpertHelperSet* helpers = program.expert_helpers();
+    require(helpers != nullptr, "the Program started without its expert helper");
+    const ds::Lane lane = program.open_lane(1024, ds::LaneSampling{}).value();
+    const auto prefilled =
+        program.prefill_step(lane, prompt_tokens(300, 11), ds::TurnCheckpoint::Skip);
+    require(prefilled.complete, "the prompt did not complete in one step");
+    const std::int32_t token    = decode_one(program, lane, prefilled.next.token);
+    const std::int64_t position = program.position(lane);
+    helpers->inject_round_fault(eo::ExpertHelperRole::Hot, eo::ExpertHelperSet::RoundFault::Join);
+    require(throws_hip_error("faulted decode", [&] { decode_one(program, lane, token); }),
+            "a decode round with a join fault did not throw HipError");
+    require(program.position(lane) == position, "a failed decode round committed its token");
+    require(throws_hip_error("next decode", [&] { decode_one(program, lane, token); }),
+            "a decode round ran on a poisoned helper");
+    const ds::Lane other = program.open_lane(1024, ds::LaneSampling{}).value();
+    require(throws_hip_error("prefill",
+                             [&] {
+                                 static_cast<void>(program.prefill_step(
+                                     other, prompt_tokens(300, 12), ds::TurnCheckpoint::Skip));
+                             }),
+            "a prefill round ran on a poisoned helper");
+    require(program.position(other) == 0, "a refused prefill appended its prompt");
+    owner.reset();
+    std::cout << "program fault: the faulted round committed nothing, the poisoned helper "
+                 "refused decode and prefill, teardown completed\n";
+}
+
+// ---- --residency-fault
+// ---------------------------------------------------------------------------
+
+void residency_fault(const Inputs& inputs) {
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const ds::LoadedModel model(reader, device);
+    ds::ProgramOptions options = program_options(inputs, 2, 4096);
+    options.expert_residency   = eo::ExpertResidencyMode::Adaptive;
+    // No epoch ever ends, so only the requested exchange runs.
+    options.expert_movement.epoch_rounds    = 1 << 30;
+    options.expert_movement.epoch_exchanges = 0;
+    {
+        std::optional<ds::Program> owner;
+        ds::Program& program          = owner.emplace(model, options, device);
+        eo::ExpertMovement& movement  = *program.expert_movement();
+        eo::ExpertHelper& hot         = program.expert_helpers()->hot();
+        const eo::ExpertDirectory& at = *program.experts().directory();
+        const ds::Lane lane           = program.open_lane(1024, ds::LaneSampling{}).value();
+        const auto prefilled =
+            program.prefill_step(lane, prompt_tokens(200, 77), ds::TurnCheckpoint::Skip);
+        require(prefilled.complete, "the prompt did not complete in one step");
+        // A RAM record and a bank record of one class.
+        std::optional<eo::ExpertExchange> exchange;
+        for (std::size_t c = 0; c < at.classes() && !exchange; ++c) {
+            std::int32_t up = -1, down = -1;
+            for (std::int32_t code = 0; code < at.records() && (up < 0 || down < 0); ++code) {
+                if (eo::index_of(at.record_class(code)) != c) { continue; }
+                if (up < 0 && at.location(code) == eo::ExpertLocation::Ram) { up = code; }
+                if (down < 0 && at.location(code) == eo::ExpertLocation::Helper) { down = code; }
+            }
+            if (up >= 0 && down >= 0) {
+                exchange = eo::ExpertExchange{
+                    .kind = eo::ExpertExchangeKind::HelperRam, .up = up, .down = down};
+            }
+        }
+        require(exchange.has_value(), "no class has both a RAM and a bank record");
+        // The hold keeps the copy unfinished, which an expiry needs to fire at all, and must
+        // outlast the teardown below, whose retention depends on the copy still being queued.
+        hot.inject_bulk_copy_fault(eo::ExpertHelper::BulkCopyFault::Hold, std::chrono::seconds(30));
+        movement.request(*exchange);
+        // Boundaries start the exchange, then queue its first copy: the bank record into RAM.
+        constexpr auto kHelperToRam = static_cast<std::size_t>(eo::ExpertMoveEdge::HelperToRam);
+        for (int poll = 0; poll < 8 && movement.stats().copies[kHelperToRam] == 0; ++poll) {
+            static_cast<void>(program.poll_idle_expert_movement());
+        }
+        require(movement.stats().copies[kHelperToRam] == 1 && hot.bulk_copies_in_flight() == 1,
+                "the fault case has no x4 copy in flight");
+        hot.inject_bulk_copy_fault(eo::ExpertHelper::BulkCopyFault::Expiry);
+        require(throws_hip_error("expired boundary",
+                                 [&] { static_cast<void>(program.poll_idle_expert_movement()); }),
+                "the expiry did not fail the boundary with HipError");
+        require(movement.stats().commits == 0, "a faulted exchange committed");
+        require(throws_hip_error("next decode",
+                                 [&] { decode_one(program, lane, prefilled.next.token); }),
+                "a decode round ran on a helper poisoned by the expiry");
+        const std::string teardown = captured_stderr([&] { owner.reset(); });
+        std::cerr << teardown;
+        for (const char* retained : {"expert movement retaining the RAM pool",
+                                     "expert helper set retaining", "expert placement retaining"}) {
+            require(teardown.find(retained) != std::string::npos,
+                    std::string("the expiry teardown did not report: ") + retained);
+        }
+    }
+    std::cout << "residency fault: the boundary failed, nothing committed, the helper refused "
+                 "decode, teardown kept the RAM pool, the helper set and the placement\n";
+}
+
+// ---- --residency-schedule
+// ------------------------------------------------------------------------
+
+void residency_schedule(const Inputs& inputs) {
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const ds::LoadedModel model(reader, device);
+    require(model.view().dspark.has_value(), "the schedule needs the DSpark companion");
+    constexpr std::int32_t kLanes   = 8;
+    constexpr std::int32_t kShort   = 4096;
+    constexpr std::int32_t kContext = 49152;
+    constexpr std::int32_t kDrafts  = 3;
+    ds::ProgramOptions options      = program_options(inputs, kLanes, kContext);
+    // Seven short lanes and the long one.
+    options.kv_capacity_pages =
+        static_cast<std::int32_t>((kLanes - 1) * ds::pages_for(kShort) + ds::pages_for(kContext));
+    options.dspark                   = true;
+    options.expert_residency         = eo::ExpertResidencyMode::Adaptive;
+    eo::ExpertMovementParams& params = options.expert_movement;
+    params.poison_freed              = true;
+    params.epoch_rounds              = 2;
+    params.half_life_lookups         = 1 << 16;
+    params.guard_lookups             = 1 << 10;
+    params.hysteresis                = 1.0;
+    params.margin_lookups            = 1.0;
+    params.gen5_starts               = 4;
+    params.gen5_in_flight            = 4;
+    params.x4_starts                 = 2;
+    params.x4_in_flight              = 2;
+    ds::Program program(model, options, device);
+    eo::ExpertMovement& movement = *program.expert_movement();
+
+    std::vector<float> logits;
+    const auto require_finite = [&](std::int32_t columns, std::span<const std::int32_t> checked,
+                                    const char* where) {
+        logits.resize(static_cast<std::size_t>(ds::kVocab) * static_cast<std::size_t>(columns));
+        program.copy_logits(columns, logits);
+        for (const std::int32_t column : checked) {
+            const auto row = std::span<const float>(logits).subspan(
+                static_cast<std::size_t>(column) * ds::kVocab, ds::kVocab);
+            require(std::ranges::all_of(row, [](float v) { return std::isfinite(v); }),
+                    std::string("non-finite logits after ") + where);
+        }
+    };
+
+    std::vector<ds::Lane> lanes;
+    std::vector<std::int32_t> anchors;
+    for (std::int32_t row = 0; row < kLanes - 1; ++row) {
+        lanes.push_back(program.open_lane(kShort, ds::LaneSampling{}).value());
+        const auto step = program.prefill_step(lanes.back(),
+                                               prompt_tokens(200 + static_cast<std::uint32_t>(row),
+                                                             900 + static_cast<std::uint32_t>(row)),
+                                               ds::TurnCheckpoint::Skip);
+        require(step.complete, "a short schedule prefill did not complete");
+        anchors.push_back(step.next.token);
+    }
+    std::int64_t rounds = 0;
+    std::vector<std::int32_t> checked, counts, tokens;
+    const auto speculative_round = [&] {
+        const std::vector<std::int32_t> extents(lanes.size(), kDrafts);
+        const std::vector<float> temperatures(lanes.size(), 0.0F);
+        const ds::SpeculativeRound round = program.speculate(lanes, anchors, extents, temperatures);
+        // The round's spans are valid until the next Program call.
+        const std::int32_t width = round.width;
+        counts.assign(round.counts.begin(), round.counts.end());
+        tokens.assign(round.tokens.begin(), round.tokens.end());
+        checked.clear();
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            for (std::int32_t j = 0; j <= round.extents[row]; ++j) {
+                checked.push_back(static_cast<std::int32_t>(row) * width + j);
+            }
+        }
+        require_finite(static_cast<std::int32_t>(lanes.size()) * width, checked,
+                       "a verification round");
+        program.resolve_speculation(counts);
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            anchors[row] = tokens[row * static_cast<std::size_t>(width) +
+                                  static_cast<std::size_t>(counts[row]) - 1];
+        }
+        ++rounds;
+    };
+    for (int round = 0; round < 96; ++round) { speculative_round(); }
+
+    // A 40,000-token prompt: three super-chunks, each ending at a movement boundary, with
+    // verification rounds of the other lanes between them, as the Engine interleaves them.
+    const Tokens long_prompt       = prompt_tokens(40000, 4242);
+    const ds::Lane long_lane       = program.open_lane(kContext, ds::LaneSampling{}).value();
+    std::size_t consumed           = 0;
+    std::int64_t prefill_in_flight = 0, prefill_commits = 0;
+    for (;;) {
+        // A super-chunk that starts with exchanges in flight ends at a boundary that services
+        // them; whether a copy has completed by then follows the DMA timing, so commits there
+        // are reported, not required.
+        if (!movement.idle()) { ++prefill_in_flight; }
+        const std::int64_t commits = movement.stats().commits;
+        const auto step = program.prefill_step(long_lane, std::span(long_prompt).subspan(consumed),
+                                               ds::TurnCheckpoint::Skip);
+        consumed += static_cast<std::size_t>(step.consumed);
+        if (movement.stats().commits > commits) { ++prefill_commits; }
+        if (step.complete) {
+            const std::array<std::int32_t, 1> last{0};
+            require_finite(1, last, "the long prefill");
+            lanes.push_back(long_lane);
+            anchors.push_back(step.next.token);
+            break;
+        }
+        for (int round = 0; round < 4; ++round) { speculative_round(); }
+    }
+    for (int round = 0; round < 96; ++round) { speculative_round(); }
+    program.settle_expert_movement();
+    const eo::ExpertMovementStats& stats = movement.stats();
+    require(stats.epochs > 0 && stats.completed[0] > 0 && stats.completed[1] > 0,
+            "the schedule did not complete both exchange kinds (P-RAM " +
+                std::to_string(stats.completed[0]) + ", H-RAM " +
+                std::to_string(stats.completed[1]) + ")");
+    require(prefill_in_flight > 0,
+            "no super-chunk of the long prefill ran with exchanges in flight");
+    const std::int32_t swept = program.verify_expert_residency();
+    for (const ds::Lane lane : lanes) { program.close_lane(lane); }
+    std::cout << "residency schedule: " << rounds << " K" << kDrafts << " rounds of up to "
+              << kLanes << " lanes, " << stats.epochs << " epochs, exchanges P-RAM "
+              << stats.completed[0] << " H-RAM " << stats.completed[1] << ", " << stats.commits
+              << " commits; " << prefill_in_flight
+              << " super-chunks began with exchanges in flight, " << prefill_commits
+              << " ended with commits; " << swept << " records verified\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+    if (mode != "--engine-fault" && mode != "--program-fault" && mode != "--residency-fault" &&
+        mode != "--residency-schedule") {
+        std::cerr << "usage: " << argv[0]
+                  << " --engine-fault|--program-fault|--residency-fault|--residency-schedule\n";
+        return 2;
+    }
+    const char* artifact = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
+    const char* engram   = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM");
+    const char* pci      = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI");
+    if (artifact == nullptr || *artifact == '\0' || engram == nullptr || *engram == '\0' ||
+        pci == nullptr || *pci == '\0') {
+        std::cout << "skip: NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS, NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM "
+                     "and NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI are required\n";
+        return 77;
+    }
+    try {
+        const Inputs inputs{
+            .artifact = artifact, .engram = engram, .pci = ninfer::normalize_helper_pci(pci)};
+        if (mode == "--engine-fault") {
+            engine_fault(inputs);
+        } else if (mode == "--program-fault") {
+            program_fault(inputs);
+        } else if (mode == "--residency-fault") {
+            residency_fault(inputs);
+        } else {
+            residency_schedule(inputs);
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+    std::cout << "PASS\n";
+    return 0;
+}

@@ -717,6 +717,7 @@ ninfer_add_op_test(ninfer_iq_clamped_experts_test
   SOURCES ops/test_iq_clamped_experts.cpp
   LIBRARIES ninfer_ops ninfer_artifact)
 set_property(TEST ninfer_iq_clamped_experts_test APPEND PROPERTY LABELS slow)
+ninfer_add_sanitizer_cases(ninfer_iq_clamped_experts_test)
 add_test(NAME ninfer_iq_clamped_experts_real_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_clamped_experts_test> --real)
 set_tests_properties(ninfer_iq_clamped_experts_real_test PROPERTIES
@@ -725,6 +726,10 @@ ninfer_add_op_test(ninfer_iq_lane_decode_test SOURCES ops/test_iq_lane_decode.cu
 ninfer_add_op_test(ninfer_iq_expert_partition_test
   SOURCES ops/test_iq_expert_partition.cpp
   LIBRARIES ninfer_ops)
+# About sixty small launches of every partition, prefill-route and route-count kernel: the sweep
+# joins the sanitizer and racecheck sets unchanged. The lane decode test's kernel is a test harness
+# around device functions that iq_clamped_experts' sanitizer cases run in production kernels.
+set_property(TEST ninfer_iq_expert_partition_test APPEND PROPERTY LABELS sanitizer racecheck)
 ninfer_add_op_test(ninfer_i8g32_quantize_test
   SOURCES ops/test_i8g32_quantize.cpp
   LIBRARIES ninfer_ops)
@@ -833,9 +838,11 @@ foreach(test_target IN LISTS ninfer_qwen3_6_27b_internal_tests)
 endforeach()
 
 # Sanitizer set: the tests the compute-sanitizer gates run. It covers the Ops the qwen3.8-27b
-# NVFP4 DFlash2 flow dispatches, text-only with NVFP4 KV. A test whose full sweep is too slow or
-# too large under compute-sanitizer contributes its `--sanitizer` cases instead; the rest run
-# unchanged. An Op added to that flow adds its test here.
+# NVFP4 DFlash2 flow dispatches, text-only with NVFP4 KV, and, labelled where their tests are
+# defined above, RTX 5090 Ops of the other targets (Flash-Next's routed-expert Ops; DeepSeek-
+# V4.1-Flash's attention, mHC, Engram, routing, DSpark and IQ routed-expert Ops). A test whose full
+# sweep is too slow or too large under compute-sanitizer contributes its `--sanitizer` cases
+# instead; the rest run unchanged. An Op added to the 27B flow adds its test here.
 #
 # `sanitizer` (memcheck and initcheck) is the whole set. `racecheck` is the part that is also
 # quick under racecheck, which tracks every shared-memory access; the GEMM-heavy linear and
@@ -950,6 +957,30 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
       $<TARGET_FILE:ninfer_qwen3_8_flash_next_engine_real_test> --helper-smoke)
   set_tests_properties(ninfer_qwen3_8_flash_next_helper_real_test PROPERTIES
     SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 480)
+
+  # deepseek-v4.1-flash with its R9700 expert helper (NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI) on the
+  # real artifact and Engram tier: injected helper faults at Engine and Program level, and adaptive
+  # residency under a stress schedule. One process per mode: the residency fault retains the
+  # helper's memory until exit, and a failed mode cannot leave state behind for the next.
+  add_executable(ninfer_deepseek_v4_1_flash_helper_real_test
+    targets/deepseek_v4_1_flash/test_helper_real.cpp)
+  ninfer_internal_includes(ninfer_deepseek_v4_1_flash_helper_real_test)
+  target_include_directories(ninfer_deepseek_v4_1_flash_helper_real_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/src/targets/deepseek_v4_1_flash/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_27b/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/export)
+  target_link_libraries(ninfer_deepseek_v4_1_flash_helper_real_test PRIVATE
+    ninfer_engine ninfer_deepseek_v4_1_flash)
+  foreach(mode IN ITEMS engine-fault program-fault residency-fault residency-schedule)
+    string(REPLACE "-" "_" test_mode "${mode}")
+    add_test(NAME ninfer_deepseek_v4_1_flash_helper_${test_mode}_real_test
+      COMMAND ${NINFER_TEST_LAUNCHER}
+        $<TARGET_FILE:ninfer_deepseek_v4_1_flash_helper_real_test> --${mode})
+    set_tests_properties(ninfer_deepseek_v4_1_flash_helper_${test_mode}_real_test PROPERTIES
+      SKIP_RETURN_CODE 77 LABELS "cuda;hip" TIMEOUT 1200)
+  endforeach()
 
   add_library(ninfer_expert_mailbox_test_hip OBJECT test_expert_mailbox_hip.hip)
   ninfer_hip_target(ninfer_expert_mailbox_test_hip)

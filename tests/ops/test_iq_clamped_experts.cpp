@@ -39,7 +39,9 @@
 // artifact holds the drafter, unpacked by inverting the test packer; each must repack to its
 // stored bytes exactly, which binds the Op's record layout to the artifact's. The oracle then
 // evaluates the unpacked segments under the same criteria.
-// With --sanitizer, one call per kernel route and codec in each projection, with a short check.
+// With --sanitizer, one call per kernel route and codec in each projection, with a short check,
+// local-expert bitset calls on the decode and wide routes, one call on mapped host records and a
+// hot expert split over several wide jobs.
 
 #include "artifact/reader.h"
 #include "ninfer/ops/i8g32_activation.h"
@@ -682,8 +684,13 @@ void run_pair(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t see
 
 // The cases every pair does not need: local-expert bitsets, mapped host records, and a prefill
 // sub-chunk with a hot expert.
+// The full suite's extents, or the --sanitizer subset: one bitset call per route, one mapped-host
+// call and a hot expert split over several wide jobs, at small T.
+enum class SpecialScope : std::uint8_t { Full, Sanitizer };
+
 void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t seed,
-                 Totals& totals) {
+                 Totals& totals, SpecialScope scope = SpecialScope::Full) {
+    const bool full = scope == SpecialScope::Full;
     const std::string pair_name =
         std::string(codec_name(pair.gate_up)) + "/" + codec_name(pair.down);
     std::printf("%s special cases\n", pair_name.c_str());
@@ -696,7 +703,7 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
     for (int e = 0; e < expert_count; ++e) {
         if (std::uniform_int_distribution<int>(0, 9)(rng) < 4) { local[e / 32] |= 1U << (e % 32); }
     }
-    for (const int n : {1, 6, 48, 300}) {
+    for (const int n : full ? std::vector<int>{1, 6, 48, 300} : std::vector<int>{6, 300}) {
         Call call;
         call.tokens = n;
         call.routes = route_count;
@@ -718,7 +725,7 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
         }
         routed_case(totals, bank, call, "local bitset T=" + std::to_string(n), 16, n <= 48);
     }
-    for (const int n : {1, 8, 200}) {
+    for (const int n : full ? std::vector<int>{1, 8, 200} : std::vector<int>{8}) {
         Call call;
         call.tokens = n;
         call.routes = route_count;
@@ -728,9 +735,10 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
         routed_case(totals, bank, call, "mapped host records T=" + std::to_string(n), 12, false);
     }
     {
-        // 4096 columns, half of them also routing to one hot expert (a 2048-column expert).
+        // 4096 columns (200 for --sanitizer), half of them also routing to one hot expert, which
+        // the wide route splits over several 64-column jobs.
         Call call;
-        call.tokens = ops::kIqExpertsMaxTokens;
+        call.tokens = full ? ops::kIqExpertsMaxTokens : 200;
         call.routes = route_count;
         fill_activations(call, rng);
         fill_random_routes(call, expert_count, rng);
@@ -742,7 +750,8 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
             }
             if (!present) { call.experts[static_cast<std::size_t>(t) * route_count + 2] = hot; }
         }
-        routed_case(totals, bank, call, "prefill T=4096 (hot expert)", 16, false);
+        routed_case(totals, bank, call,
+                    "prefill T=" + std::to_string(call.tokens) + " (hot expert)", 16, false);
     }
 }
 
@@ -909,6 +918,10 @@ int main(int argc, char** argv) {
                            v);
                 }
             }
+            // The local-expert bitset of helper-split rounds, records in mapped host memory and
+            // an expert split over several jobs.
+            run_special({IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M}, IqExpertRouting::Target, seed,
+                        totals, SpecialScope::Sanitizer);
         } else {
             const std::vector<int> full     = {1,  2,  3,  4,  5,   6,   8,   12,  16,   24,  36,
                                                48, 49, 64, 96, 128, 129, 200, 512, 1000, 4096};

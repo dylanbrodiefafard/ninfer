@@ -5634,6 +5634,61 @@ B8, the only gated P5 width, gains beyond drift on both panels (+0.30% code, +0.
 ungated width stays within drift. The pass rule holds, so S18a is merged into
 `deepseek-v4.1-flash`.
 
+**S27, helper fault and residency tests, IQ sanitizer cases, gate 5 (2026-12-06, CPU only; GPU
+steps pending).** Closes parity-audit items 24 and 25 except the prefill-interruption case, which
+belongs with S24/S25. Branch `deepseek-s27` from `44bb5d93d`.
+- The DeepSeek helper path already poisons correctly; no product bug was found. A round failure
+  (`run_round`, `run_prefill_round`) cancels and drains the helper set and propagates `HipError`
+  before any lane advances. The poisoned set then refuses every later round
+  (`ExpertHelperSet::check_failure`). `EngineProgram` reclassifies only `RequestError`, so the
+  executor fails itself (`fail_executor`, `fail_all`), `available()` turns false, and the server's
+  `/health` answers 503 from it.
+- `ninfer_deepseek_v4_1_flash_helper_real_test` (HIP builds; four ctests, one process each)
+  protects that contract on the real artifact:
+  - `engine_fault`: the registered instance and executor, with a join fault armed for the first
+    prefill round. Both requests fail with `HipError`, the executor is unavailable, a later submit
+    is rejected as Unavailable, and teardown completes.
+  - `program_fault`: a faulted decode round commits nothing, and the poisoned helper refuses the
+    next decode and prefill.
+  - `residency_fault`: an expired x4 copy of a scripted H <-> RAM exchange fails its boundary and
+    commits nothing. Teardown retains the RAM pool, the helper set and the placement's pinned
+    memory, which a held DMA could still write.
+  - `residency_schedule`: adaptive residency with poisoned freed slots across DSpark K3 rounds of
+    up to eight lanes and a 40,000-token prefill. It requires finite logits, both exchange kinds,
+    exchanges in flight across super-chunk boundaries, and `verify_expert_residency`. This is the
+    concurrency stress the P5 `--exchange-test` (bit-exact single exchanges) does not give.
+  - `Program::expert_helpers` and `EngineProgram::program` are the qualification accessors the
+    cases arm faults through. `captured_stderr` moved to `tests/captured_stderr.h`, shared with
+    Flash-Next's test.
+- Sanitizer set: `ninfer_iq_clamped_experts_test_sanitizer` covers each route and codec at
+  T = 1, 8, 49. It adds local-bitset calls at T = 6 and 300, a mapped-host-record call at T = 8,
+  and a hot expert split over several wide jobs at T = 200. `ninfer_iq_expert_partition_test`
+  joins `sanitizer` and `racecheck` unchanged. `ninfer_iq_lane_decode_test` stays out, because its
+  kernel is a test harness around device functions the clamped-experts cases already run. The
+  set's definition now includes other identities' registered Ops.
+- Merge gate 5 names every identity's files and variables, and the HIP-tree helper command.
+  `run-unit-tests.sh` now prefers `deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer`, which the
+  Engine test's DSpark Engine needs.
+- Checks:
+  - `-Werror` HIP build of `/build/deepseek-s27`.
+  - clang-tidy 22.1.8 on the changed TUs: 0 diagnostics.
+  - Commit hook: format and lint pass.
+  - `ctest -L cpu`: 18 of 18 pass.
+  - The new test's usage path (exit 2) and skip path (exit 77) were checked without devices.
+- Reviews: two read-only Opus reviews.
+  - Correctness: no high or medium findings. Fixed from the low ones: the copy-edge index now
+    comes from the enum, a leaked fd on a failed `dup2`, the hold lengthened to 30 s, the gate's
+    ctest selection, and the script text.
+  - Design: widened the clamped-experts sanitizer cases, corrected the stated reason for one
+    process per mode, gave gate 5 a runnable command, dropped the lane-decode label, deduplicated
+    `captured_stderr`, and weakened the prefill-boundary commit requirement to exchanges in
+    flight.
+- Conflicts: S21 (and S24/S25 through S21b) edits `package.h`, where S27 adds one accessor at the
+  end of `EngineProgram`. S20 and pair edit `tests/CMakeLists.txt` in other blocks.
+  `tests/targets/deepseek_v4_1_flash/test_engine_real.cpp` is untouched.
+- GPU steps: `out/tmp-s27/runbook.txt`, about 34 min locked. The sanitizer runs come first
+  (`cuda` mode, 5090 only), then the four helper modes.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
