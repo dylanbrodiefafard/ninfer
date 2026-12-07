@@ -5397,6 +5397,33 @@ including a prompt past one super-chunk (`--kv-tiers`); logprobs with DSpark aga
 analyzer, `route_counts.py --profile`); the DeepSeek default suite; the Flash-Next adaptive
 residency route profile after the move; the start-script dry run with production stopped.
 
+**Merge candidate `deepseek-merge-1207` (2026-12-07, CPU-checked; merged-branch GPU regression
+pending).** `deepseek-v4.1-flash` (44bb5d93d) with S21, S21b, S24, S25 and S27 merged in that
+order (normal merges). S21b, S24 and S25 fork from S21's `7211a41d5` and S21b's `4a2c4c884`; the
+kv_compress_commit column, DSpark row-padding and tiers-test fixes were cherry-picked onto each
+with identical patches and merge as one version.
+- TurnCheckpoint: one enum `{Capture, KeepExisting, Skip}` (S24's values) with S21's explicit
+  form: `Program::prefill_step(lane, remaining, turn_checkpoint, masks, limit)` takes the value as
+  a required argument, so no caller captures by default; `append`, the parity tools and S27's
+  helper tests pass Skip. S25 re-added S21's two-value enum without a conflict (its own copy of
+  the disposable-turn fix); the review caught it and it is removed.
+- S24 x S25: the EngineProgram prefill step ends at the system-prefix frontier (S25) and passes
+  the entry's Capture, KeepExisting or Skip (S24); recovery retries' service quanta count the
+  system-frontier step; RAM restores record both the next input and the system-entry hit. A
+  recovery splice carries no system frontier, so a cold spliced retry neither splits nor stores
+  the prefix (a missed optimization only; serving.md says so).
+- Checks: -Werror HIP build; CPU tests (cpu label and the device-free runtime, frontend, policy,
+  schema, option and output-session tests); pre-commit over the merge range; clang-tidy 22.1.8 on
+  the changed lines, 0 diagnostics in 108 TUs (the nine that include the generated xgrammar header
+  cannot be analyzed in the tidy container, as in S21b-S25). Opus read-only review of the resolutions: one blocker (the duplicate enum),
+  fixed; the S24 x S25 interactions (revert after a system capture, KeepExisting with host
+  restores, interruption at the frontier step) found correct.
+- GPU regression: `out/tmp-merge-1207/runbook.txt` (core ~57-76 min). On a pass,
+  `deepseek-v4.1-flash` fast-forwards to the candidate.
+- Not in the candidate: S20 (its merge must clear `replay_pending` in `retain_at_checkpoint`) and
+  FX1 (`fdfe442b2`): no DeepSeek branch carries it; its port to `src/runtime/grammar`,
+  `src/runtime/kv_tiers` and the shared executor is a separate stage.
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 **S18c, fused grouped I8G32 quantizer at T = 9–16 (2026-12-05; merged 2026-12-06).**
