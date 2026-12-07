@@ -612,10 +612,13 @@ struct TierPrompts {
     Tokens checkpoint_prompt;
 };
 
-// A retained request too long to share the pool: its admission evicts every retained lane.
+// A retained request that reserves the whole pool (a one-context prompt with one output token,
+// which appends nothing): its admission evicts every retained lane, however short. Admission
+// releases only as many retained lanes as it needs, disposable ones first, so a shorter request
+// can leave a small ordinary lane resident in VRAM.
 void evict_all(ninfer::Engine& engine, std::uint32_t seed) {
     const std::uint64_t captures = engine.runtime_stats().kv_ram_captures;
-    (void)run(engine, prompt_tokens(kLongPrompt, seed), greedy(1), "evicting request");
+    (void)run(engine, prompt_tokens(kContext, seed), greedy(1), "evicting request");
     require(engine.runtime_stats().kv_ram_captures > captures,
             "the evicting request stored no retained lane in RAM");
 }
