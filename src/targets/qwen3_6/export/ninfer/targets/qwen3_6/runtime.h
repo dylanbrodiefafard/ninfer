@@ -167,6 +167,16 @@ public:
     [[nodiscard]] bool
     can_admit_lane_after_releasing(std::uint32_t lane, const RequestPlan<Variant>& plan,
                                    std::span<const std::uint32_t> release_lanes) const noexcept;
+    // Whether `resources` fit on `lane` (counting the lane's own reservation) once the retained
+    // `release_lanes` are released. Unlike admission it accepts an occupied lane (window growth).
+    [[nodiscard]] bool
+    kv_fits_after_releasing(std::uint32_t lane, const runtime::AdmissionResources& resources,
+                            std::span<const std::uint32_t> release_lanes) const noexcept;
+    // Whether `plan`, planned for retained `lane`, reuses that lane's VRAM state through its
+    // last prompt (up to its turn-closure checkpoint), so running it in place loses no other
+    // conversation's turn. A cold or reset plan never extends the lane.
+    [[nodiscard]] bool retained_lane_extended_by(std::uint32_t lane,
+                                                 const RequestPlan<Variant>& plan) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
     // RAM-on windows retain lifetime output limits. Plans carry exact rounded pool vectors
     // and contiguous live-image budgets; grants/shrinks run only at settled boundaries.

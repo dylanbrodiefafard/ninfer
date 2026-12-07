@@ -155,6 +155,18 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool kv_fits_after_releasing(std::uint32_t, const rt::AdmissionResources&,
+                                               std::span<const std::uint32_t>) const noexcept {
+        return true;
+    }
+
+    // As in the EngineProgram: every VRAM reuse of the retained lane extends its last prompt.
+    [[nodiscard]] bool retained_lane_extended_by(std::uint32_t,
+                                                 const ScriptPlan& plan) const noexcept {
+        return retained_ && plan.fields.reuse_source == ninfer::PrefixReuseSource::VramResident &&
+               plan.fields.reusable_prompt_tokens != 0;
+    }
+
     [[nodiscard]] rt::AdmissionResources completion_resources(const ScriptPlan&,
                                                               std::uint32_t) const {
         absent("completion resources");

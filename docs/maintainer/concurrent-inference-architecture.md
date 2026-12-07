@@ -166,7 +166,10 @@ lists the mapping) with completion reservation and chunked execution off:
   turn's prefill, forked or cold, takes no turn checkpoint (`TurnCheckpoint::Skip`: disposable
   turns suppress future-reuse captures). Where no fork can ever fit (one lane, or a pool smaller than the
   source plus the fork) it plans cold. Admission evicts retained lanes, disposable first, then
-  least recently used; `preserve_retained_lane` is unreachable.
+  least recently used; `preserve_retained_lane` is unreachable. Both VRAM reuse frontiers cover
+  the lane's last prompt through its turn checkpoint, so `retained_lane_extended_by` holds for
+  every VRAM plan of the lane's own state and admission captures a retained lane it overwrites
+  only for a cold, host-tier or fork plan.
 - **Cancelled prefill revert.** A cache-writing request that continues a retained lane or a host
   tier entry first makes the resumed state its lane's turn checkpoint
   (`Program::checkpoint_position`, the slot and DSpark-ring copies; a checkpoint rewind is already
@@ -1021,19 +1024,25 @@ a completion claim. The sum of completion members' immutable target-produced lif
 fits every GPU pool and lane axis, including enabled native recovery suffix growth. These claims
 prove future progress and do not allocate lifetime KV. Backed peers can evacuate so the cohort
 finishes without another RAM allocation. A cohort member can become a victim only after funding
-its image and exchanging its claim with a feasible progressing successor. Restore holds its
-completion claim before transfer and keeps image backing until all readers finish. Queued
-replacement claims remain held through capture and admission.
+its image. Restore holds its completion claim before transfer and keeps image backing until all
+readers finish.
 
-A single blocked lane waits while peers advance unless a funded queued replacement can use its
-release. Two blocked lanes, no executable work, or the finite bypass limit opens sticky drain.
-Pressure plans prove the complete post-transition resource vectors and select the minimum useful
-victim set, favoring blocked lanes and lower transfer cost. Unblocked lanes are not suspended merely
-because ingress waits. The first blocked or suspended identity freezes an incumbent epoch with at
-most `C-1` fresh admissions, without refunds; only the oldest incumbent's completion or cancellation
-resets it. Oldest suspended work precedes fresh ingress. A resumed victim must advance a useful
-chunk before resuspension unless no executable work remains. Suspended and transfer-held identities
-still count against `C + max_pending_requests` and are exempt from pre-admission queue timeout.
+One growth-blocked lane beside at least one other resident opens KV pressure at once, as does no
+executable work. The recipient is a blocked completion member, else the oldest blocked resident;
+a lane whose grant only waits for retained lanes' saves to land is not a recipient. Unused windows
+of peers shrink only when every donor at its floor proves the whole transaction. Otherwise the plan
+suspends the shortest latest-admitted-first prefix of eligible residents whose release proves the
+complete post-transition resource vectors, preferring a smaller useful grant to another capture. An
+ordinary recipient displaces only residents admitted after it; with no newer eligible victim it
+waits for peers to complete or block. A completion member may displace any eligible resident.
+Captures run one at a time, and the released capacity stays with the recipient until the last one
+completes; a cancelled recipient or a peer completion that already fits drops the rest. Queued
+requests never suspend residents. Fresh ingress waits while any request is suspended or
+growth-blocked; the oldest suspended request resumes first. A resume beside peers that can still
+run must also fit its next 8192-token grant, capped at its lifetime output. A resumed victim must
+advance a useful chunk before resuspension unless no executable work remains. Suspended and
+transfer-held identities still count against `C + max_pending_requests` and are exempt from
+pre-admission queue timeout.
 
 Capture occurs only after output/state commit and GDN history materialization. It preserves exact
 KV pages/publications, GDN, hidden/rewrite/checkpoint state, DFlash cyclic state and pending features,
@@ -1231,13 +1240,20 @@ limit, and output state are always created by the new request.
 
 Retained state occupies actual state-pool memory but not an active control slot, and does not keep future
 growth reservation. Active admission has priority; before cache occupancy blocks an otherwise feasible
-request, the retained entries on free lanes are evicted first. Every eviction outside admission (an
-active request's output-window growth, KV-pressure planning, a live resume onto a dirty lane)
-first captures the lane to the host tiers (blocking on a disk write only when no other request is
-admitted), waits for the RAM tier's pending copies (normally just that capture's page D2H), and
-keeps a lane whose capture is still in flight for a later boundary; window growth releases lanes
-one at a time in victim order, skipping such lanes, until its grant fits, and KV-pressure
-planning waits for them instead of suspending an active request. VRAM retained physical state stays on its
+request, the retained entries on free lanes are evicted first. Outside admission, an active request's
+window growth, a generation-recovery retry, a live resume and a parked admission's final re-fit
+release only as many free retained lanes as their reservation needs, in victim order. A parked
+admission's fork source and not yet released victims are never taken. Each released lane is first
+saved to the host tiers, at most once per retained continuation; a save that would wait for a disk
+write is passed over for the next lane. Unless no lane can decode or prefill, nothing waits on the
+host: until the saves' RAM copies land the lanes stay retained, a growing lane sits out rounds
+holding its claim (and KV-pressure planning does not take it as a recipient), a resume or recovery
+retry waits, and a parked admission stays parked. Releasing every eligible retained lane is proven
+sufficient before anything is saved. A grant the accounting admits but retained lanes cannot fund
+waits for a parked admission that still holds its victims; otherwise a smaller grant is tried,
+and failing all, the lane stays an ordinary growth-blocked lane that KV-pressure planning may fund.
+KV-pressure planning releases no retained lane, and secures the recipient's larger RAM credit only
+when donors or its eligible victims could fund at least its smallest grant. VRAM retained physical state stays on its
 original lane, and the Planner selects the largest legal reuse among the free lanes. Ordinary consuming hits do not copy or migrate GPU page mappings; disposable forks
 copy payloads into independently owned mappings. Equal reuse prefers a free lane with no retained
 bundle; among equal-reuse dirty free lanes disposable state precedes ordinary state, then it covers the least-recently-admitted retained chat
@@ -1373,15 +1389,21 @@ The executor captures at each admission site that is about to destroy a retained
 `clear_lane` / `evict_retained_lane` / abort / destructor:
 
 1. other free-lane retained entries the eviction loop is about to release;
-2. a selected VRAM `FullReset` plan whose target lane is still retained (the usual
-   `max_concurrency=1` load path);
+2. a selected VRAM plan whose target lane is still retained and whose prompt does not extend
+   that lane's last prompt (through its turn-closure checkpoint): a `FullReset` plan (the usual
+   `max_concurrency=1` load path) or a partial reuse in place, which keeps the lane;
 3. a RAM restore that is about to cover a still-dirty target lane.
 
 Capture queues D2H on `copy_stream` and **holds the source pages mapped** until `copies_ready`.
 Admit is two-phase: bind records the request in its lane and the retained victims awaiting release
 as copy-hold (including victims whose optional capture was dropped); other decode-ready lanes may
 run a DecodeRound while that D2H (and later restore H2D) is in flight. Admit-complete waits with `cudaEventQuery` (and `EventSynchronize` on copy
-only when membership is empty), then `evict_retained_lane` / `kv.reset()`, optional restore H2D
+only when membership is empty), then `evict_retained_lane` / `kv.reset()`. Before anything
+reserves, admit-complete re-fits the admission: peers' window grants may have spent pages it
+counted on while it was parked, so free retained lanes fund it as above, and a reservation they
+cannot fund requeues the request as a stale plan rather than failing the Program reservation.
+A requeued in-place admission that has not restored or started anything keeps its lane's
+retained conversation. Then optional restore H2D
 (a RAM restore starts only once its entry's own capture copies are ready, polled while others
 decode),
 `wait_kv_ram_copies_on_compute` immediately before this lane's `start_prefill_lane`, and harvest.
