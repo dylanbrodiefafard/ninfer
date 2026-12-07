@@ -212,7 +212,7 @@ ds::Lane open_and_prefill(ds::Program& program, const Stream& stream, std::int32
     if (!lane) { throw std::runtime_error("no lane free"); }
     std::span<const std::int32_t> rest = stream.prompt;
     while (!rest.empty()) {
-        const ds::PrefillStep step = program.prefill_step(*lane, rest);
+        const ds::PrefillStep step = program.prefill_step(*lane, rest, ds::TurnCheckpoint::Skip);
         rest                       = rest.subspan(static_cast<std::size_t>(step.consumed));
     }
     return *lane;
@@ -388,7 +388,7 @@ double speed(ds::Program& program, const std::vector<Stream>& streams, std::int3
         std::span<const std::int32_t> rest = stream.prompt;
         ds::PrefillStep step;
         while (!rest.empty()) {
-            step = program.prefill_step(*lane, rest);
+            step = program.prefill_step(*lane, rest, ds::TurnCheckpoint::Skip);
             rest = rest.subspan(static_cast<std::size_t>(step.consumed));
         }
         lanes.push_back(*lane);
