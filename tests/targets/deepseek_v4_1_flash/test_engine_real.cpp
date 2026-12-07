@@ -91,6 +91,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1123,7 +1124,8 @@ void telemetry(const char* artifact, const char* engram, const std::filesystem::
             "the speculation log does not open with its session");
     std::uint64_t request_records = 0, round_records = 0, timing_records = 0, drafted = 0;
     std::size_t widest = 0;
-    for (const nlohmann::json& row : rows) {
+    // One Engine opens one session, so every record after the first belongs to its batches.
+    for (const nlohmann::json& row : std::span(rows).subspan(1)) {
         const std::string type = row.at("type");
         if (type == "request") {
             require(row.at("outcome") == 0 && row.at("output_tokens") == 64,
