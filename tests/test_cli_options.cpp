@@ -239,6 +239,16 @@ int main() {
             {"ninfer", "model.ninfer", "--prompt", "hi", "--expert-prefill-activation", "A8"});
     } catch (const std::invalid_argument&) { bad_activation = true; }
     failures += check(bad_activation, "an unsupported --expert-prefill-activation was accepted");
+    const ninfer::cli::Options replay =
+        parse({"ninfer", "model.ninfer", "--prompt", "hi", "--prefill-mode", "replay"});
+    failures += check(replay.prefill_mode == ninfer::PrefillMode::DecoderReplay &&
+                          !on.prefill_mode.has_value(),
+                      "--prefill-mode replay was not parsed or an omitted mode was set");
+    bool bad_prefill_mode = false;
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--prefill-mode", "Replay"});
+    } catch (const std::invalid_argument&) { bad_prefill_mode = true; }
+    failures += check(bad_prefill_mode, "an unsupported --prefill-mode was accepted");
     failures += check(ninfer::cli::usage_text("ninfer").find("activations: a8, the default") !=
                           std::string::npos,
                       "CLI help omits the Flash-Next A8 routed-expert prefill default");

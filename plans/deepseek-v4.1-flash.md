@@ -732,6 +732,27 @@ rewrite or occupy checkpoints. A post-v1 alternative to checkpoints is in §4.6.
 v1 ships the full forward. Bounded replay is a later `--prefill-mode` (post-v1, §8.2). If its
 qualification holds, it may become the default; that is a contract change at that time.
 
+**Implemented as opt-in `--prefill-mode replay` (S20, §8.4).** Decoder SWA bounded replay ([TR]
+§2.2 and §3.2.2): every prompt append longer than one window runs the encoder (layers 0–19) and
+layer 20's compressed rows and index keys over every token, and layers 20–39 over the append's last
+128 tokens only, every decoder window truncated at the first of them. Layer 20's global KV depends
+only on the residual entering layer 20 and layer 19's FFN pre mix, which the encoder forwards keep
+for the tail in a 128-column buffer; both Engram layers and every pending compressor lie in the
+encoder, and mHC carries no state across tokens, so the encoder state and global KV equal the full
+forward's. The decoder rings, the DSpark rings (filled from the tail's layer 37–39 features) and
+the first sampled distribution are the approximation. A prompt whose last super-chunk would hold
+fewer than 128 tokens ends the previous one early. A lane mid-replay (encoded past its decoder
+state) refuses every forward but the prompt's next step. An append of at least 128 tokens to a
+lane that holds positions replays its own last 128 tokens and reads no older decoder state, so it
+equals a replay of the whole sequence; a shorter append to a held lane runs the full forward as
+an ordinary continuation: the held lane's decoder rings (from decode or from its last prefill's
+tail) are valid for it, whereas replaying it would need the encoder output of held positions, which
+the lane does not keep. Prompts of at most 128
+tokens, decode, verification, `score` and tooling appends run the full forward. Expected gain (to be
+measured, S20 gate): the 128-column tail still reads almost every decoder expert once, and the
+host-side Engram gather per sub-chunk is not halved, so about ×1.2–1.4 at 4K and ×1.6–1.9 at
+32K–100K rather than 2× (vLLM measured a 30–40% prefill compute cut with CUDA graphs).
+
 Estimated full-forward prefill (model, unmeasured):
 - **Final layout:** 4–7K tok/s at 4K–32K. The bounds are the 5090 compute of 0.3–0.5 s per 4,096
   sub-chunk and the x4 helper link: 23.6 MB of A8 activations up and 42 MB of BF16 partials down
@@ -850,7 +871,7 @@ independent of context (about 60 MB for selection at any context, §5.1).
 | Flash-Next feature | v1 | Reason |
 |---|---|---|
 | C1–C16 Engine scheduling, FIFO ingress, compact batches, prefill interruption at super-chunk boundaries, spare-lane short prefill | yes | the Engine is shared; Qwen remains at C1–C12 |
-| Retained idle lanes, exact-prefix reuse at the current frontier | yes | 890 B/token: a 64K conversation is 58 MB |
+| Retained idle lanes, exact-prefix reuse at the current frontier | planned, not in the Engine yet (the adapter retains no lane; AGENTS.md) | 890 B/token: a 64K conversation is 58 MB |
 | Disposable turns (`cache_write: false`) | yes | fork is 5.6 MB plus page copies |
 | Reasoning-token budgets | yes | the close id 128822 |
 | Cycle escape, framing repair | absent | Qwen-template-specific recovery; the contract says so |
@@ -5424,6 +5445,45 @@ with identical patches and merge as one version.
   FX1 (`fdfe442b2`): no DeepSeek branch carries it; its port to `src/runtime/grammar`,
   `src/runtime/kv_tiers` and the shared executor is a separate stage.
 
+**Merge candidate `deepseek-s20m` (2026-12-07, CPU-checked; GPU runbook pending).**
+`deepseek-merge-1207` (`830793299`) with S20 (`7e5336986`) merged normally; the integration is in
+the merge commit.
+- System-prefix boundary: S25's `prefill_step(..., limit)` became an optional state `boundary`
+  (the tokens before the system-prefix frontier F). A step ends at most one super-chunk later or
+  at F; under replay the append the step belongs to ends at F, so the step that reaches it runs
+  the prefix's decoder tail without sampling. `capture_system_prefix` therefore stores a complete
+  replayed state (a Live image of a lane mid-replay would carry lagging decoder rings), and a
+  system hit stays bitwise equal to its cold prefill, which completes the same replay at F. The
+  tail-shortening rule and the replay predicate apply to the append's end, so step counts are
+  unchanged. Full mode is the merge's behavior.
+- `replay_pending`: cleared by `retain_at_checkpoint`, a Checkpoint `reopen_lane` and
+  `load_lane_image` (each replaces the live state with a complete one) and by `close_lane`;
+  `retain_lane`, `checkpoint_position` and Live `reopen_lane`/`can_reopen`/`fork_lane`/
+  `save_lane_image` refuse a lane mid-replay through the same check as the forwards. The Engine
+  never reaches those refusals (it retains, forks and saves only lanes whose prompt completed); a
+  cancelled continuation mid-replay reverts through `retain_at_checkpoint`.
+- Turn checkpoint under replay: the completing step's last encoder sub-chunk copies the pending
+  pairs and commits column t - 2 into the checkpoint image right after its forward (every ratio-2
+  compressor lies in the encoder); the rings and DSpark rings follow the decoder tail, which
+  writes exactly rows [P - 128, P - 1]. Full and replay paths share `stage_inputs` and the three
+  capture helpers; the capture drops the old checkpoint before overwriting its image.
+- A regenerated reply (one token at P - 1) resumes through a one-column forward, whereas the cold
+  replay computes that position in the 128-column decoder tail: equal in exact arithmetic, not
+  bitwise. The Engine replay suite reports it; continuations of at least 128 tokens are required
+  bitwise.
+- Tests: the Program replay test adds the Live refusals, a boundary case (rest equal to an append
+  to the completed prefix and to its restored image), the replay checkpoint (a 201-token
+  continuation equal to the cold replay; regeneration KL <= 0.05 nats) and rewinds from
+  mid-replay. The Engine `--prefill-mode replay` mode adds the turn-checkpoint and retention cases,
+  the cancelled mid-replay revert and reuse (one-lane DSpark Engine) and the system-prompt entries
+  under replay (three Engine starts). S20's tool-call gate max_tokens is 2048.
+- Checks: -Werror HIP build; CPU tests (34); clang-tidy 22.1.8 on the changed lines, 0 diagnostics
+  in 166 TUs (the ten that include the generated xgrammar header cannot be analyzed there); pre-commit;
+  an Opus read-only review (one compile defect in the test-file resolution, fixed; two hardening
+  nits taken).
+- GPU: `out/tmp-s20m/runbook.txt` (core ~71-94 min: Program replay test, Engine replay suite, the
+  merge's suite/tiers/prefill legs, tool-call cold full/replay and RAM replay with DSpark on).
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 **S18c, fused grouped I8G32 quantizer at T = 9–16 (2026-12-05; merged 2026-12-06).**
@@ -5715,6 +5775,95 @@ belongs with S24/S25. Branch `deepseek-s27` from `44bb5d93d`.
   `tests/targets/deepseek_v4_1_flash/test_engine_real.cpp` is untouched.
 - GPU steps: `out/tmp-s27/runbook.txt`, about 34 min locked. The sanitizer runs come first
   (`cuda` mode, 5090 only), then the four helper modes.
+
+**S20, decoder bounded-replay prefill (2026-12-05, CPU stage; GPU gates pending).** Branch
+`deepseek-s20` from `f3a5c13ae`, commit `44358570a`. Opt-in `--prefill-mode full|replay` (CLI, serve, Engine; other
+targets reject it; default `full`). Design in §4.3 ("Implemented as opt-in").
+
+*Sources and resolved facts.* [TR] (the V4.1 technical report, §2.2 CED, §2.3.1, §3.2.1–3.2.2,
+pp. 9, 11, 19–20; arXiv 2609.19969), AMD ATOM's DeepSeek-V4.1 runtime notes ("Decoder/Encoder SWA
+bounded replay") and the vLLM DeepSeek-V4.1 blog post ("SWA bounded replay"); [REF] does not
+implement replay.
+- Split: layers 0–19 are the causal encoder, 20–39 the decoder ([TR] Fig. 3, §2.1). Decoder
+  global KV is projected from the encoder's output ([TR] eq. 1); in [REF]'s math that is layer 20's
+  attention input, the residual entering layer 20 read with layer 19's FFN pre mix, so layer 20's
+  compressed rows and index keys run on every token (AMD: compression and index keys only; vLLM runs
+  all of layer 20 on every token, equally exact and dearer). Reindex/Reuse layers 24–39 read only
+  layer 20's KV and pool, so unreplayed positions are visible to the decoder exactly as in a full
+  forward.
+- Tail and truncation: the last n_win = 128 prompt tokens; a tail row i reads decoder SWA keys
+  [max(s, i−127), i] ([TR] p. 20). Decoder SWA KV from replay is "only for decoding, not for prefix
+  caching". Post-training "simulate[s] the same replay"; no quality numbers are published beyond
+  "negligible impact" (ambiguous whether encoder, decoder or both are simulated; flagged).
+- Engram (layers 1 and 14) and every pending ratio-2 compressor (sources 2, 8, 14) lie in the
+  encoder, so both are exact; mHC has no cross-token state (derived from the model math; neither
+  runtime documents it; flagged). DSpark's rings come from layers 37–39 features of the tail, which
+  fill the drafter's 128-row window (AMD: DSpark follows the decoder).
+- Retention: the DeepSeek Engine retains no lane, so no Engine path reuses replayed state. Program
+  rules: a lane mid-replay refuses decode, verify, speculate and appends; a replayed append to a
+  held lane reads no decoder state older than its own tail, so it equals a cold replay of the whole
+  sequence (tested bitwise against replay-, full- and cold-history lanes); an append shorter than
+  128 to a held lane runs the full forward as an ordinary continuation over the lane's decoder
+  rings, which decode or the last prefill's tail wrote and which are valid for it (tested bitwise
+  against a full-forward append of the same suffix to the same history). This departs from [TR]'s
+  rule, which replays the last 128 prompt tokens including cached rows (AMD recomputes their
+  encoder rows); the lane keeps no encoder output of held positions, and the continuation is the
+  exact full forward over a replayed history, so it adds no approximation beyond that history's
+  own. S21 (branch deepseek-s21) keeps `minimum_held_append()` at 1 in both modes accordingly.
+  Not adopted: a per-lane ring of layer-20 inputs in the decode graphs (10–21 MB per lane and a
+  decode-path node), encoder replay for frontier hits.
+
+*Implementation.* `SwaStaging::history` (`SwaHistory::Truncated`) gives `sparse_mqa_attention` a
+window floor at the staging start (one comparison in `window_row`). `Forward` runs an encoder span
+(layers 0–19, then layer 20's compression; keeps the tail's residual and pre mix, 10.5 MB, only in
+replay Programs) and a decoder span (layers 20–39 over the 128-column tail, truncated windows,
+ring commit, DSpark features, head input). Helper prefill rounds carry 20 requests per pass,
+indexed from 0. `prefill_step` shortens the penultimate super-chunk so the completing step holds
+the tail (step counts unchanged). Reference `forward.py --replay-prompt P` is the independent
+replay oracle; the parity driver's `--prefill-mode/--tail/--continuation` step mode writes logits,
+positions and greedy tokens for the gates.
+
+*Checks (CPU).* -Werror build of the changed targets (dual container, HIP on); pinned clang-tidy
+22.1.8 on the lines changed since `f3a5c13ae`, 0 diagnostics after one fix (an optional access in
+the new test); pre-commit format and lint; CLI and serve option tests pass. Not run
+(GPU-only, production live): the Op test's truncated-window case and sanitizer cases, the
+Program-level replay test, the Engine replay suite, the gates.
+
+*Reviews.* Correctness (Opus): no product-path defect; fixed the reference's `layer_rms` stack for
+replay (would have crashed after the run), made cross-Program bitwise checks helper-off (a budget
+shift can move a record to the helper), a comment on layer 20's inputs, a helper name and a tool
+comment. Design alternatives (Opus): added the AGENTS.md contract sentence, a split-tail bitwise
+case (4,096 + 50 tokens against 2,000-column sub-chunks), made the reference-replay comparison a
+required gate on a prompt whose tail straddles two sub-chunks, stated the keep buffer's single-step
+lifetime, widened the KL window to 160 positions with first-position reporting, fixed §4.6's
+retention row and the speed claim. The short-append rule first refused such appends; on the
+coordinator's decision once S21 (branch deepseek-s21) added retention, it runs them as a
+full-forward continuation (the reviewer's preference; see above). An Opus review of that change
+found the predicate and the continuation's state sound and the new test's logits comparison
+vacuous (the sink-less append runs no head); fixed with a logits sink and an argmax check against
+the sampled token. A re-review of the fixes found two low items (a NaN-padded log
+line in the reference, a stale test comment), both fixed.
+
+*GPU gates (prepared in `out/worktrees/deepseek-s20/out/tmp-s20`, runbook.txt; about 65–85 min of
+GPU plus 30–60 min CPU).* Op test + sanitizers; Program replay test (helper-off); Engine replay
+suite; quality legs full/replay/replay-greedy/ref on public CPython 3.12 stdlib coding prompts at
+2K/4K/8K/32K/100K and six smoke prompts (gate proposal: per length mean KL ≤ 0.025 nats and top-1 ≥
+0.95 over the first 160 generated positions, first position reported separately); the reference
+replay oracle (P3 envelope rule); a serve tool-call gate (24 multi-turn conversations, DSpark,
+C4; vLLM issue #64584 saw broken tool arguments after prefix hits with replay on, through encoder
+replay we do not use); prefill speed ABBA at 4K/32K/100K. Stays opt-in until they pass.
+
+*Expected gain.* About ×1.2–1.4 at 4K and ×1.6–1.9 at 32K–100K (the tail still reads nearly all
+decoder experts once; the host Engram gather per sub-chunk is not halved); vLLM measured a 30–40%
+prefill compute cut with CUDA graphs and up to 12% slower without them (NInfer's prefill is
+weight/compute-bound, not launch-bound; the eager tail is ~20 layers × 30–50 launches).
+
+*Follow-ups.* Layer-39 trim to the head row in both modes (AMD; ~5% of the tail, ~2.5% of full
+prefill); overlap the next sub-chunk's Engram gather; if short held appends show a quality gap,
+[TR]-style recompute of the encoder rows over [L−128, held) without rewriting global KV (AMD's
+path); §4.6
+exact truncation reuse, which replay makes cheaper (only the 20 encoder layers' rings plus layer
+20's compression need rebuilding, about 127 × 20 rows, then a 128-row decoder tail).
 
 ## 9. Risks, open questions and user decisions
 

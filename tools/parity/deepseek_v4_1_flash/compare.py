@@ -12,7 +12,9 @@ sizes): KL(A || B) mean, p99 and max, top-1 agreement, the largest absolute logi
 number of bit-identical positions.
 
 Logits are compared at the positions both files hold (the reference keeps `logit_positions`; the
-driver keeps every `--stride`-th position). Run from the repository root:
+driver keeps every `--stride`-th position, or, for its `--prefill-mode` runs, the positions listed
+in `STEM.TAG.positions.npy`). A bounded-replay run (`step-replay`) gates against a reference
+evaluated with `forward.py --replay-prompt`. Run from the repository root:
 
     python3 -m tools.parity.deepseek_v4_1_flash.compare gate --ref-dir REF --engine-dir OUT \
         --tag prefill4096 p3_0 p3_1 ...
@@ -60,11 +62,17 @@ def nll(logits: np.ndarray, positions: np.ndarray, tokens: np.ndarray) -> np.nda
 
 
 def engine_logits(path: Path, stride: int, n_tokens: int) -> tuple[np.ndarray, np.ndarray]:
-    """The driver's rows are positions 0, stride, ...; a run over a prefix of the reference
-    tokens holds fewer rows, which compare against the same reference positions (the forward is
-    causal)."""
+    """The driver's rows are positions 0, stride, ..., or those of its positions file; a run over
+    a prefix of the reference tokens holds fewer rows, which compare against the same reference
+    positions (the forward is causal)."""
     logits = np.load(path, mmap_mode="r")
-    positions = np.arange(logits.shape[0]) * stride
+    listed = path.with_name(path.name.removesuffix(".logits.npy") + ".positions.npy")
+    if listed.exists():
+        positions = np.load(listed)
+        if positions.shape != (logits.shape[0],):
+            raise SystemExit(f"{listed}: {positions.size} positions for {logits.shape[0]} rows")
+    else:
+        positions = np.arange(logits.shape[0]) * stride
     if positions.size == 0:
         raise SystemExit(f"{path}: no logits")
     if positions[-1] >= n_tokens:

@@ -979,6 +979,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--speculation-log PATH` | Flash-Next DFlash2 or DeepSeek-V4.1-Flash DSpark: append numeric lane-round, batch-timing and request statistics as JSONL ([telemetry](#speculation-and-route-telemetry)) | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
+| `--prefill-mode full\|replay` | deepseek-v4.1-flash only (other targets reject it): `full` runs all 40 layers over every prompt token; `replay` is decoder SWA bounded replay, experimental and approximate: for a prompt longer than 128 tokens, the encoder (layers 0–19) and layer 20's compressed KV and index keys run over every token and the decoder (layers 20–39) only over the last 128, whose sliding windows are truncated at the first of them. The model was post-trained on this truncation; its quality on this pruned build is under qualification. Prompts of at most 128 tokens, decode, verification and `score` are unchanged ([semantics](cli.md#deepseek-v41-flash-bounded-replay-prefill)) | `full` |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--default-thinking-token-budget N\|off` | cap inherited by thinking requests that omit their reasoning budget | `off` |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
@@ -1472,6 +1473,17 @@ retention at the state it resumed (its frontier, or its turn checkpoint), so the
 it. A continuation at the frontier makes that state the lane's turn checkpoint when it starts, so
 after a revert, until the lane's next completed prompt, a request that shares only the tokens
 before the previous prompt's last position (a regenerated reply) cannot resume on that lane.
+
+With `--prefill-mode replay`, a prompt append longer than 128 tokens runs its decoder layers only
+over its last 128 tokens (decoder bounded replay,
+[CLI](cli.md#deepseek-v41-flash-bounded-replay-prefill)); its prefill steps, interruption points and
+admission are unchanged, except that an append whose last super-chunk would hold fewer than 128
+tokens ends its previous super-chunk early. The system-prefix frontier ends one append: the prefix
+completes its own replay there, so a stored system entry holds the same state as the cold prefill
+that later continues past it. Retained lanes, turn checkpoints and RAM/SSD entries hold the replayed
+state, and a continuation of at least 128 tokens replays its own tail while a shorter one runs the
+full forward over the held decoder state; a cancelled continuation returns its lane to the state it
+resumed, as in full mode.
 
 qwen3.8-flash-next runs the same scheduler with its own Program: an ordinary decode round replays
 one graph; DFlash2 uses two graphs around the host n-gram gather, over all decode-ready lanes

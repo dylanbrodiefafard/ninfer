@@ -46,6 +46,15 @@ enum class WindowWrite : std::uint8_t { Append, Stage };
 // entering layers 37..39) of its last columns.
 enum class FeatureCapture : std::uint8_t { None, Dspark };
 
+// The decoder tail of a bounded-replay prompt (decoder_layers): the residual entering layer 20 and
+// layer 19's FFN pre mix of `count` forward columns from `column`, which encoder_layers keeps in
+// tail slots [slot, slot + count) of ForwardBuffers::replay_residual and replay_pre.
+struct ReplayKeep {
+    std::int32_t column = 0;
+    std::int32_t slot   = 0;
+    std::int32_t count  = 0;
+};
+
 // Feature columns a capturing forward keeps: at least its last min(T, 128) columns (the ring
 // window), from a column that is a multiple of 4 so the column views the ring projection takes
 // stay 16-byte aligned (at most 131 columns).
@@ -99,6 +108,13 @@ struct ForwardBuffers {
     // Route ids of every layer: layer L's I32 [6, T] (each column's six ids contiguous) at
     // element L * Forward::route_stride().
     Tensor route_ids;
+    // PrefillMode::DecoderReplay: the decoder tail's inputs, FP32 [5120, 4, 128] (the residual
+    // entering layer 20) and FP32 [4, 128] (layer 19's FFN pre mix, which the layer-20 attention
+    // read applies), tail slot i the position (prompt end - 128 + i). encoder_layers writes them,
+    // decoder_layers reads them. Every lane shares them, so a prompt's keeps and its decoder
+    // forward must run within one Program::prefill_step, with no other forward between them.
+    Tensor replay_residual;
+    Tensor replay_pre;
     // FeatureCapture::Dspark: FP32 [15360, 132], column j the features of forward column
     // Forward::feature_first(T) + j (rows 5120 (L - 37) .. of layer L's input mean); they persist
     // until the next layers() call.
@@ -179,7 +195,8 @@ struct SampledLayout {
  * Append forwards (decode and verify) exchange through the helper's decode mailbox: the partition
  * packs the columns with a helper route, and the round's columns must fit the helper's round
  * capacity. Stage forwards (prefill) send every column through its prefill DMA ring, one request
- * per layer (request index = layer), at most the helper's prefill tokens. The caller brackets
+ * per layer the forward runs (request index = layer minus the forward's first layer), at most the
+ * helper's prefill tokens. The caller brackets
  * each forward in the helper's round (ExpertHelperSet::begin_round or begin_prefill_round, then
  * seal and finish_round); a Stage forward with a helper makes host calls per layer and is not
  * graph-capturable.
@@ -193,7 +210,8 @@ class Forward {
 public:
     Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
             std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
-            runtime::expert_offload::ExpertHelper* helper, Tensor route_counts);
+            PrefillMode prefill_mode, runtime::expert_offload::ExpertHelper* helper,
+            Tensor route_counts);
 
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -214,7 +232,8 @@ public:
     // The second form sizes the attention Ops' workspace for `state`'s capacity.
     [[nodiscard]] static std::size_t workspace_bytes(State& state, std::int32_t max_tokens,
                                                      std::int32_t head_columns,
-                                                     FeatureCapture capture);
+                                                     FeatureCapture capture,
+                                                     PrefillMode prefill_mode);
 
     // The first forward column whose features a capturing layers() call of `tokens` keeps.
     [[nodiscard]] static constexpr std::int32_t feature_first(std::int32_t tokens) noexcept {
@@ -244,6 +263,33 @@ public:
     void layers(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
                 cudaStream_t stream,
                 const std::array<cudaEvent_t, kEngramLayerIds.size()>& rows_ready);
+
+    /**
+     * Decoder bounded replay (PrefillMode::DecoderReplay construction): the encoder half of a
+     * Stage forward. Enqueues layers 0..19 for columns 0..tokens-1 of lane `lane` at positions
+     * start..start + tokens - 1 (inputs and Engram rows uploaded as for layers()), then layer
+     * 20's compressed rows and index keys of every column, and keeps `keep` (count 0: none; its
+     * columns and slots must lie in [0, tokens) and [0, 128)) for decoder_layers. Layers 20..39
+     * write no window row, the head input, features and layer 20..39 route ids are not written,
+     * and the compressor projections of the three ratio-2 sources are left for commit(). With a
+     * helper, the caller's prefill round carries kDecoderFirstLayer requests (request = layer).
+     */
+    void encoder_layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
+                        const ReplayKeep& keep, cudaStream_t stream);
+
+    /**
+     * Decoder bounded replay: layers 20..39 over the decoder tail, columns 0..tokens-1 (tokens <=
+     * 128) of lane `lane` at positions start..start + tokens - 1 (the position and lane inputs
+     * must hold them; token ids and Engram rows are not read), from the tail slots 0..tokens-1
+     * that encoder_layers kept. Every column's window is truncated at `start` (SwaHistory::
+     * Truncated); layer 20's compressed rows of every visible position must already be written.
+     * The window rows of the tail are committed to the decoder layers' rings. Afterwards the head
+     * input, the features (FeatureCapture::Dspark, from column feature_first(tokens)) and layers
+     * 20..39's route ids of the columns are in buffers(). With a helper, the caller's prefill
+     * round carries kLayers - kDecoderFirstLayer requests (request = layer - 20).
+     */
+    void decoder_layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
+                        cudaStream_t stream);
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Installs optional caller-owned device stamps before any decode/verify capture. The
@@ -281,15 +327,25 @@ public:
     void logprobs(std::int32_t count, cudaStream_t stream);
 
 private:
+    // Which layers a forward runs: all 40, the encoder half of a bounded-replay prefill
+    // (layers 0..19 and layer 20's compression), or its decoder tail (layers 20..39).
+    enum class LayerSpan : std::uint8_t { All, Encoder, Decoder };
+
+    // The body of layers(), encoder_layers() and decoder_layers().
+    void run(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
+             LayerSpan span, const ReplayKeep& keep, cudaStream_t stream,
+             const std::array<cudaEvent_t, kEngramLayerIds.size()>& rows_ready);
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // The helper's half of layer `layer`'s routed experts, before the 5090's local share: an
     // Append forward partitions and publishes the helper columns, a Stage forward sends every
-    // column. helper_receive orders the transfer of the helper partial and supplies its views
-    // for the residual write.
-    void helper_send(std::int32_t layer, std::int32_t t, WindowWrite window, const Tensor& ids,
-                     const Tensor& weights, const ops::I8G32Activation& x, cudaStream_t stream);
-    void helper_receive(std::int32_t layer, std::int32_t t, WindowWrite window,
-                        ops::MhcWritePartials& partials, cudaStream_t stream);
+    // column as prefill request `request` of the caller's round. helper_receive orders the
+    // transfer of the helper partial and supplies its views for the residual write.
+    void helper_send(std::int32_t layer, std::int32_t request, std::int32_t t, WindowWrite window,
+                     const Tensor& ids, const Tensor& weights, const ops::I8G32Activation& x,
+                     cudaStream_t stream);
+    void helper_receive(std::int32_t layer, std::int32_t request, std::int32_t t,
+                        WindowWrite window, ops::MhcWritePartials& partials, cudaStream_t stream);
 #endif
 
     const ModelView& model_;
@@ -303,6 +359,7 @@ private:
     std::int32_t max_tokens_;
     std::int32_t head_columns_;
     FeatureCapture capture_;
+    PrefillMode prefill_mode_;
     DeviceArena arena_;
     ForwardBuffers buffers_;
     SampledLayout sampled_layout_;

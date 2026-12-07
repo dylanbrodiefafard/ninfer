@@ -442,6 +442,7 @@ void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions,
         args.staging_stride = staging->rows.nb[1];
         args.staging_start  = staging->start;
         args.staging_rows   = staging->rows.ne[1];
+        if (staging->history == SwaHistory::Truncated) { args.window_floor = staging->start; }
     }
     args.ratio = 1;
     if (selection != nullptr) {

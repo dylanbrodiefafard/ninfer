@@ -196,6 +196,23 @@ parse_expert_prefill_activation_flag(std::string_view raw) {
     throw std::invalid_argument("--expert-prefill-activation must be a8 or a16");
 }
 
+// deepseek-v4.1-flash: how prefill runs a prompt. Full runs all 40 layers over every prompt token
+// (the reference model's forward). DecoderReplay is decoder SWA bounded replay: layers 0..19 and
+// layer 20's compressed KV and index keys run over every prompt token, layers 20..39 only over the
+// last 128, whose sliding windows are truncated at the first of them (an approximation the model
+// was post-trained on; about half the prefill work of a long prompt).
+enum class PrefillMode : std::uint8_t {
+    Full,
+    DecoderReplay,
+};
+
+// Parses `--prefill-mode`: full or replay.
+[[nodiscard]] inline PrefillMode parse_prefill_mode_flag(std::string_view raw) {
+    if (raw == "full") { return PrefillMode::Full; }
+    if (raw == "replay") { return PrefillMode::DecoderReplay; }
+    throw std::invalid_argument("--prefill-mode must be full or replay");
+}
+
 // qwen3.8-flash-next with two expert helpers only: how startup picks the hot helper, the one that
 // holds the hottest records outside the RTX 5090. Auto ranks each helper's PCIe path to its root
 // port by its slowest link (maximum speed times trained width) and takes the first address on a
@@ -365,6 +382,8 @@ struct EngineOptions {
     std::optional<QsaSelectBudget> qsa_select_budget;
     // qwen3.8-flash-next only; unset uses the Program default. Other targets reject a value.
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
+    // deepseek-v4.1-flash only; unset selects PrefillMode::Full. Other targets reject a value.
+    std::optional<PrefillMode> prefill_mode;
     // Diagnostic baseline: disable repetition exclusions and internal regeneration,
     // without disabling tool grammar or changing the requested sampling law.
     bool generation_recovery = true;

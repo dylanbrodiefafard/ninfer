@@ -330,6 +330,17 @@ int main() {
         ninfer::serve::serve_usage_text("ninfer-serve").find("activations: a8, the default") !=
             std::string::npos,
         "serve help omits the Flash-Next A8 routed-expert prefill default");
+    const ServeOptions replay = parse({"ninfer-serve", "model.ninfer", "--prefill-mode", "replay"});
+    const ServeOptions full   = parse({"ninfer-serve", "model.ninfer", "--prefill-mode", "full"});
+    failures += check(replay.prefill_mode == ninfer::PrefillMode::DecoderReplay &&
+                          full.prefill_mode == ninfer::PrefillMode::Full &&
+                          !configured.prefill_mode.has_value(),
+                      "--prefill-mode parsing or unset forwarding failed");
+    bool bad_prefill_mode = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--prefill-mode", "bounded"});
+    } catch (const std::invalid_argument&) { bad_prefill_mode = true; }
+    failures += check(bad_prefill_mode, "an unsupported --prefill-mode was accepted");
     failures += check(flash_next.expert_route_profile_path == "routes.json" &&
                           configured.expert_route_profile_path.empty(),
                       "--expert-route-profile parsing/default failed");

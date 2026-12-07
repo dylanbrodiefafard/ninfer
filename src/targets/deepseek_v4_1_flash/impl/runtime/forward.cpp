@@ -60,10 +60,14 @@ std::size_t attention_op_workspace_bytes(State& state, std::int32_t t) {
 // shared by the phase buffers (each phase's scope restores the cursor).
 template <class Allocator>
 ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t attention_ops,
-                      FeatureCapture capture) {
+                      FeatureCapture capture, PrefillMode prefill_mode) {
     ForwardBuffers b;
     if (capture == FeatureCapture::Dspark) {
         b.features = a.alloc(DType::FP32, {kDsparkFeatureWidth, kFeatureColumns});
+    }
+    if (prefill_mode == PrefillMode::DecoderReplay) {
+        b.replay_residual = a.alloc(DType::FP32, {kHidden, kCopies, kReplayTokens});
+        b.replay_pre      = a.alloc(DType::FP32, {kCopies, kReplayTokens});
     }
     b.inputs         = a.alloc(DType::I32, {t, 3});
     b.engram_block   = a.alloc(DType::U8, {kEngramColumnBytes, t, kEngramBlocks});
@@ -146,9 +150,9 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
 }
 
 std::size_t layout_bytes(std::int32_t t, std::int32_t h, std::size_t attention_ops,
-                         FeatureCapture capture) {
+                         FeatureCapture capture, PrefillMode prefill_mode) {
     WorkspaceLayoutBuilder builder;
-    static_cast<void>(layout(builder, t, h, attention_ops, capture));
+    static_cast<void>(layout(builder, t, h, attention_ops, capture, prefill_mode));
     return builder.peak_bytes();
 }
 
@@ -225,13 +229,18 @@ private:
 
 Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
                  std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
-                 runtime::expert_offload::ExpertHelper* helper, Tensor route_counts)
+                 PrefillMode prefill_mode, runtime::expert_offload::ExpertHelper* helper,
+                 Tensor route_counts)
     : model_(model), experts_(experts), state_(state), helper_(helper), route_counts_(route_counts),
       max_tokens_(max_tokens), head_columns_(head_columns), capture_(capture),
-      arena_(workspace_bytes(state, max_tokens, head_columns, capture)) {
+      prefill_mode_(prefill_mode),
+      arena_(workspace_bytes(state, max_tokens, head_columns, capture, prefill_mode)) {
     if (max_tokens < 1 || max_tokens > kMaxForwardTokens || head_columns < 1 ||
         head_columns > max_tokens) {
         throw std::invalid_argument("DeepSeek forward: invalid token or head column bound");
+    }
+    if (prefill_mode == PrefillMode::DecoderReplay && max_tokens < kReplayTokens) {
+        throw std::invalid_argument("DeepSeek forward: bounded replay needs 128-column forwards");
     }
     if (route_counts_.data != nullptr &&
         (route_counts_.dtype != DType::I64 || route_counts_.ne[0] != kExperts ||
@@ -241,8 +250,8 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_ != nullptr) { helper_view_ = helper_->cuda_view(); }
 #endif
-    buffers_          = layout(arena_, max_tokens, head_columns,
-                               attention_op_workspace_bytes(state, max_tokens), capture);
+    buffers_ = layout(arena_, max_tokens, head_columns,
+                      attention_op_workspace_bytes(state, max_tokens), capture, prefill_mode);
     ForwardBuffers& b = buffers_;
     // The input rows and the Engram layers' row blocks are views of their upload blocks.
     auto* words = static_cast<std::int32_t*>(b.inputs.data);
@@ -280,9 +289,10 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
 }
 
 std::size_t Forward::workspace_bytes(State& state, std::int32_t max_tokens,
-                                     std::int32_t head_columns, FeatureCapture capture) {
+                                     std::int32_t head_columns, FeatureCapture capture,
+                                     PrefillMode prefill_mode) {
     return layout_bytes(max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens),
-                        capture);
+                        capture, prefill_mode);
 }
 
 std::int64_t Forward::route_stride() const noexcept { return route_elements(max_tokens_); }
@@ -290,10 +300,37 @@ std::int64_t Forward::route_stride() const noexcept { return route_elements(max_
 void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
                      cudaStream_t stream,
                      const std::array<cudaEvent_t, kEngramLayerIds.size()>& rows_ready) {
+    run(tokens, lane, start, window, LayerSpan::All, ReplayKeep{}, stream, rows_ready);
+}
+
+void Forward::encoder_layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
+                             const ReplayKeep& keep, cudaStream_t stream) {
+    if (prefill_mode_ != PrefillMode::DecoderReplay || keep.count < 0 || keep.column < 0 ||
+        keep.slot < 0 || keep.column > tokens - keep.count ||
+        keep.slot > kReplayTokens - keep.count) {
+        throw std::invalid_argument("DeepSeek forward: invalid bounded-replay encoder forward");
+    }
+    run(tokens, lane, start, WindowWrite::Stage, LayerSpan::Encoder, keep, stream, {});
+}
+
+void Forward::decoder_layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
+                             cudaStream_t stream) {
+    if (prefill_mode_ != PrefillMode::DecoderReplay || tokens > kReplayTokens) {
+        throw std::invalid_argument("DeepSeek forward: invalid bounded-replay decoder forward");
+    }
+    run(tokens, lane, start, WindowWrite::Stage, LayerSpan::Decoder, ReplayKeep{}, stream, {});
+}
+
+void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
+                  LayerSpan span, const ReplayKeep& keep, cudaStream_t stream,
+                  const std::array<cudaEvent_t, kEngramLayerIds.size()>& rows_ready) {
     const std::int32_t t = tokens;
     if (t < 1 || t > max_tokens_) {
         throw std::invalid_argument("DeepSeek forward: column count outside the workspace");
     }
+    // The decoder tail starts at layer 20 from the kept residual; the encoder half stops after
+    // layer 20's compression.
+    const std::int32_t first_layer          = span == LayerSpan::Decoder ? kDecoderFirstLayer : 0;
     ForwardBuffers& b                       = buffers_;
     const Tensor positions                  = columns(b.positions, 0, t);
     const Tensor lanes                      = columns(b.lanes, 0, t);
@@ -309,7 +346,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
            f_comb = columns(b.ffn_comb, 1, t);
     Tensor topk   = columns(b.topk, 1, t);
     Tensor pool   = columns(b.pool, 1, t);
-    ops::SwaStaging staging{columns(b.window_staging, 1, t), start};
+    ops::SwaStaging staging{columns(b.window_staging, 1, t), start,
+                            span == LayerSpan::Decoder ? ops::SwaHistory::Truncated
+                                                       : ops::SwaHistory::Ring};
 
     // Only a captured Append forward forks: the events become graph edges, while an eager
     // fork could leave work on the side stream if a later enqueue threw.
@@ -364,8 +403,19 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         }
     }
 
-    // Embedding, replicated into the four copies, and the first attention read.
-    {
+    if (span == LayerSpan::Decoder) {
+        // The kept residual entering layer 20 (tail slots 0..t-1 are the first t columns of the
+        // FP32 [5120, 4, 128] block, contiguous as x's), then layer 20's attention read with
+        // layer 19's FFN pre mix, as the FFN write of layer 19 fuses it in a full forward.
+        CUDA_CHECK(cudaMemcpyAsync(x.data, b.replay_residual.data, x.bytes(),
+                                   cudaMemcpyDeviceToDevice, stream));
+        const ops::MhcRead read{
+            columns(b.replay_pre, 1, t),
+            model_.layers.at(static_cast<std::size_t>(kDecoderFirstLayer)).attention_norm,
+            &attention_input, &attention_input_i8};
+        ops::mhc_read(x, read, stream);
+    } else {
+        // Embedding, replicated into the four copies, and the first attention read.
         Tensor embedding = columns(b.embedding, 1, t);
         ops::embedding(columns(b.token_ids, 0, t), model_.embedding, embedding, stream);
         constexpr std::size_t kRowBytes = static_cast<std::size_t>(kHidden) * sizeof(float);
@@ -380,10 +430,39 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         ops::mhc_read(x, read, stream);
     }
 
-    for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+    for (std::int32_t layer = first_layer; layer < kLayers; ++layer) {
         const LayerWeights& w    = model_.layers.at(static_cast<std::size_t>(layer));
         const ops::TailRope rope = tail_rope(layer);
         const std::int32_t ratio = compress_ratio(layer);
+
+        if (span == LayerSpan::Encoder && layer == kDecoderFirstLayer) {
+            // The decoder's global KV: layer 20's compressed row and index key of every column
+            // (ratio 1, so every column completes its group), from the attention input that
+            // layer 19's FFN write read. Then keep the tail's layer-20 inputs.
+            const std::int32_t source = kv_source_index(layer);
+            Tensor ckv = columns(b.compressor_kv.at(static_cast<std::size_t>(source)), 1, t);
+            ops::bf16_projection(attention_input, w.compressor.kv, ckv, stream);
+            ops::kv_compress(ckv, Tensor(), Tensor(), w.compressor.norm, w.compressor.index_key,
+                             w.compressor.index_key_norm, positions, lanes, rope,
+                             state_.compressed(source), stream);
+            if (keep.count > 0) {
+                const std::size_t column_bytes = static_cast<std::size_t>(x.nb[2]);
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(b.replay_residual.data) +
+                                               static_cast<std::size_t>(keep.slot) * column_bytes,
+                                           static_cast<const std::byte*>(x.data) +
+                                               static_cast<std::size_t>(keep.column) * column_bytes,
+                                           static_cast<std::size_t>(keep.count) * column_bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
+                const std::size_t pre_bytes = static_cast<std::size_t>(f_pre.nb[1]);
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(b.replay_pre.data) +
+                                               static_cast<std::size_t>(keep.slot) * pre_bytes,
+                                           static_cast<const std::byte*>(f_pre.data) +
+                                               static_cast<std::size_t>(keep.column) * pre_bytes,
+                                           static_cast<std::size_t>(keep.count) * pre_bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+            break;
+        }
 
         // The drafter's features: the mean of the four copies entering layers 37..39, for the
         // columns from feature_first(T).
@@ -445,7 +524,8 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         if (ratio != 0) {
             const std::int32_t source          = kv_source_index(layer);
             ops::CompressedKvState& compressed = state_.compressed(source);
-            if (is_kv_source(layer)) {
+            // The decoder tail's layer-20 rows were compressed by the encoder forwards.
+            if (is_kv_source(layer) && span != LayerSpan::Decoder) {
                 Tensor ckv = columns(b.compressor_kv.at(static_cast<std::size_t>(source)), 1, t);
                 ops::bf16_projection(attention_input, w.compressor.kv, ckv, index_stream);
                 if (ratio == 2) {
@@ -509,7 +589,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_ != nullptr) {
             // Send first so the helper works while the primary computes both its partials.
-            helper_send(layer, t, window, ids, weights, ffn_input_i8, stream);
+            helper_send(layer, layer - first_layer, t, window, ids, weights, ffn_input_i8, stream);
             local = experts_.local_experts(layer);
         }
 #endif
@@ -524,7 +604,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                                 stream);
         ops::MhcWritePartials partials{.shared = shared, .remote = {}, .remote_map = {}};
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_ != nullptr) { helper_receive(layer, t, window, partials, stream); }
+        if (helper_ != nullptr) {
+            helper_receive(layer, layer - first_layer, t, window, partials, stream);
+        }
 #endif
 
         // The FFN write, fused with the next read: the next layer's attention input, or the head
@@ -557,9 +639,9 @@ constexpr std::int32_t kGroups = kHidden / 32;
 
 } // namespace
 
-void Forward::helper_send(std::int32_t layer, std::int32_t t, WindowWrite window, const Tensor& ids,
-                          const Tensor& weights, const ops::I8G32Activation& x,
-                          cudaStream_t stream) {
+void Forward::helper_send(std::int32_t layer, std::int32_t request, std::int32_t t,
+                          WindowWrite window, const Tensor& ids, const Tensor& weights,
+                          const ops::I8G32Activation& x, cudaStream_t stream) {
     const Tensor local = experts_.local_experts(layer);
     if (window == WindowWrite::Append) {
         const runtime::expert_offload::ExpertRoundPanels& p = helper_view_.rounds[0];
@@ -592,15 +674,16 @@ void Forward::helper_send(std::int32_t layer, std::int32_t t, WindowWrite window
     Tensor scales(v.prefill_scales, DType::FP32, {kGroups, t});
     ops::iq_expert_prefill_routes(ids, weights, local, helper_ids, helper_weights, stream);
     ops::iq_expert_prefill_activation(x, codes, scales, stream);
-    helper_->submit_prefill(ExpertPrefillShape{.request = static_cast<std::uint32_t>(layer),
+    helper_->submit_prefill(ExpertPrefillShape{.request = static_cast<std::uint32_t>(request),
                                                .layer   = static_cast<std::uint32_t>(layer),
                                                .tokens  = static_cast<std::uint32_t>(t),
                                                .form    = v.rounds[0].mailbox.geometry.prefill_a8},
                             v.prefill_codes, v.prefill_scales, v.prefill_ids, v.prefill_weights);
 }
 
-void Forward::helper_receive(std::int32_t layer, std::int32_t t, WindowWrite window,
-                             ops::MhcWritePartials& partials, cudaStream_t stream) {
+void Forward::helper_receive(std::int32_t layer, std::int32_t request, std::int32_t t,
+                             WindowWrite window, ops::MhcWritePartials& partials,
+                             cudaStream_t stream) {
     if (window == WindowWrite::Append) {
         const runtime::expert_offload::ExpertRoundPanels& p = helper_view_.rounds[0];
         const auto capacity = static_cast<std::int32_t>(p.mailbox.capacity);
@@ -611,7 +694,7 @@ void Forward::helper_receive(std::int32_t layer, std::int32_t t, WindowWrite win
         return;
     }
     const runtime::expert_offload::ExpertHelperCudaView& v = helper_view_;
-    helper_->collect_prefill(ExpertPrefillShape{.request = static_cast<std::uint32_t>(layer),
+    helper_->collect_prefill(ExpertPrefillShape{.request = static_cast<std::uint32_t>(request),
                                                 .layer   = static_cast<std::uint32_t>(layer),
                                                 .tokens  = static_cast<std::uint32_t>(t),
                                                 .form    = v.rounds[0].mailbox.geometry.prefill_a8},

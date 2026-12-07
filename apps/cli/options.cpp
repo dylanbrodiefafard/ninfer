@@ -156,7 +156,7 @@ std::string usage_text(const char* argv0) {
            "       [--context-checkpoints off|on|a,b,c]\n"
            "       [--ngram-table PATH] [--ngram-ram-capacity off|N]\n"
            "       [--qsa-select-budget 512|1024|2048]\n"
-           "       [--expert-prefill-activation a8|a16]\n"
+           "       [--expert-prefill-activation a8|a16] [--prefill-mode full|replay]\n"
            "       [--expert-route-profile PATH] [--speculation-log PATH]\n"
            "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]...\n"
            "       [--expert-helper-roles auto|ordered]\n"
@@ -209,6 +209,10 @@ std::string usage_text(const char* argv0) {
            "statistics as JSONL.\n"
            "deepseek-v4.1-flash/gsq-rco-coder requires --ngram-table (its Engram tier file) and\n"
            "accepts --ngram-ram-capacity off|N (the tier's hot rows; default 4096 MiB).\n"
+           "--prefill-mode replay (DeepSeek only; default full) runs prompts longer than 128\n"
+           "tokens as decoder bounded replay: layers 20..39 run only over the last 128 prompt\n"
+           "tokens, with sliding windows truncated at the first of them; experimental,\n"
+           "approximate and about half the prefill work of a long prompt.\n"
            "DeepSeek --max-context is at most 1048576 and --kv-capacity is at most 3000000\n"
            "tokens. Auto reserves one max context rounded up to 64-token pages.\n"
            "qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and accepts\n"
@@ -349,6 +353,8 @@ Options parse_options(int argc, char** argv) {
             options.qsa_select_budget = parse_qsa_select_budget_flag(value(arg));
         } else if (arg == "--expert-prefill-activation") {
             options.expert_prefill_activation = parse_expert_prefill_activation_flag(value(arg));
+        } else if (arg == "--prefill-mode") {
+            options.prefill_mode = parse_prefill_mode_flag(value(arg));
         } else if (arg == "--stop-token-id") {
             const std::uint32_t token = parse_u32(value(arg), "stop-token-id", true);
             if (token > static_cast<std::uint32_t>(std::numeric_limits<TokenId>::max())) {

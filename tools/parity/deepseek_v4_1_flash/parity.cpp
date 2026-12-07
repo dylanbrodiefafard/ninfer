@@ -1,7 +1,9 @@
 // Teacher-forced parity, route-profile and chunking driver for DeepSeek-V4.1-Flash: loads the
 // artifact, the Engram tier and the bring-up Program once, then runs each panel (a JSON list of
 // token ids) through the requested append route and writes its logits and routes as .npy files
-// that tools/parity/deepseek_v4_1_flash/compare.py reads.
+// that tools/parity/deepseek_v4_1_flash/compare.py reads. With --prefill-mode the panel's prompt
+// instead goes through Program::prefill_step, the Engine's prefill schedule, in that mode (the
+// bounded-replay quality and speed gates).
 
 #include "npy.h"
 
@@ -24,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <span>
@@ -57,9 +60,21 @@ constexpr std::string_view kUsage =
   --max-context N         lane context bound (default 65536)
   --expert-helper-pci A   split the routed experts with this R9700 expert helper
   --expert-residency static|adaptive  move experts on decode boundaries (default static)
+  --prefill-mode full|replay
+                          prefill each panel (a whole prompt) with prefill_step in this mode, then
+                          decode: the logits written are those of the prompt's last position and of
+                          the --tail - 1 decode positions after it
+  --tail K                with --prefill-mode: logits positions (default 1); the decode inputs are
+                          the greedy tokens, or the continuation's
+  --continuation DIR      with --prefill-mode: teacher-force DIR/STEM.step-full.tokens.json (a
+                          full-mode run's greedy tokens), so both modes' logits condition on the
+                          same text
 
-Writes, per panel STEM and run tag TAG (prefill<chunk>, decode or gen):
+Writes, per panel STEM and run tag TAG (prefill<chunk>, decode, gen, or step-full / step-replay
+with --prefill-mode):
   STEM.TAG.logits.npy  float32 [P, 129280]: the logits of the kept positions
+  STEM.TAG.positions.npy int64 [P]: their positions (with --prefill-mode)
+  STEM.TAG.tokens.json the greedy tokens at those positions (with --prefill-mode)
   STEM.TAG.routes.npy  int16 [T, 40, 6]: the routed expert ids (with --routes or --generate)
   STEM.gen.tokens.json the sampled token ids (with --generate)
   summary.TAG.json     memory, load time and per-panel throughput
@@ -79,6 +94,9 @@ struct Options {
     double temperature             = 1.5;
     std::uint64_t seed             = 1;
     std::int32_t max_context       = 65536;
+    std::optional<ninfer::PrefillMode> prefill_mode;
+    std::int32_t tail = 1;
+    fs::path continuation;
     std::vector<std::string> helper_pcis;
     ninfer::runtime::expert_offload::ExpertResidencyMode residency =
         ninfer::runtime::expert_offload::ExpertResidencyMode::Static;
@@ -142,6 +160,13 @@ Options parse(int argc, char** argv) {
         } else if (a == "--max-context") {
             o.max_context = static_cast<std::int32_t>(integer_argument(a, next));
             ++i;
+        } else if (a == "--prefill-mode") {
+            o.prefill_mode = ninfer::parse_prefill_mode_flag(take());
+        } else if (a == "--continuation") {
+            o.continuation = take();
+        } else if (a == "--tail") {
+            o.tail = static_cast<std::int32_t>(integer_argument(a, next));
+            ++i;
         } else if (a == "--expert-helper-pci") {
             ninfer::append_helper_pci(o.helper_pcis, take());
         } else if (a == "--expert-residency") {
@@ -164,7 +189,9 @@ Options parse(int argc, char** argv) {
     }
     if (o.weights.empty() || o.tier.empty() || o.out.empty() || o.panels.empty() || o.chunk < 1 ||
         o.chunk > ds::kMaxForwardTokens || o.logit_stride < 1 || o.generate < 0 ||
-        !(o.temperature > 0.0)) {
+        !(o.temperature > 0.0) || o.tail < 1 ||
+        (o.prefill_mode.has_value() && (o.generate > 0 || o.routes || o.logit_stride != 1)) ||
+        (!o.continuation.empty() && !o.prefill_mode.has_value())) {
         throw std::invalid_argument("missing or invalid options\n" + std::string(kUsage));
     }
     return o;
@@ -255,6 +282,67 @@ double seconds_since(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
+// --prefill-mode: prefills the whole panel (P tokens) with prefill_step until it completes, then
+// runs `positions` - 1 decode rounds: greedy (each round's input the previous round's greedy
+// token), or teacher-forced from `continuation` (another run's greedy tokens, so both runs' logits
+// condition on the same text). Writes the logits rows of positions P - 1 .. P + positions - 2,
+// their positions, and each row's greedy token (STEM.TAG.tokens.json, `positions` ids; with a
+// continuation these are this run's argmax tokens, not the tokens fed).
+// Returns the panel's record: prefill time and steps, and the greedy tokens' agreement with the
+// continuation when one is given.
+nlohmann::json step_panel(ds::Program& program, ds::Lane lane, std::span<const std::int32_t> ids,
+                          std::int32_t positions, const std::vector<std::int32_t>* continuation,
+                          const fs::path& prefix) {
+    if (continuation != nullptr && continuation->size() < static_cast<std::size_t>(positions)) {
+        throw std::runtime_error("the continuation is shorter than --tail");
+    }
+    const auto prompt = static_cast<std::int64_t>(ids.size());
+    const std::vector<std::int64_t> shape{positions, ds::kVocab};
+    ninfer::tools::NpyWriter logits(prefix.string() + ".logits.npy", "<f4", shape);
+    {
+        std::vector<std::int64_t> rows(static_cast<std::size_t>(positions));
+        std::iota(rows.begin(), rows.end(), prompt - 1);
+        const std::vector<std::int64_t> count{positions};
+        ninfer::tools::NpyWriter(prefix.string() + ".positions.npy", "<i8", count)
+            .write(std::as_bytes(std::span(rows)));
+    }
+    const auto start   = std::chrono::steady_clock::now();
+    std::size_t done   = 0;
+    std::int32_t steps = 0;
+    ds::PrefillStep step;
+    do {
+        step = program.prefill_step(lane, ids.subspan(done), ds::TurnCheckpoint::Skip);
+        done += static_cast<std::size_t>(step.consumed);
+        ++steps;
+    } while (!step.complete);
+    const double prefill_seconds = seconds_since(start);
+    std::vector<float> row(static_cast<std::size_t>(ds::kVocab));
+    std::vector<std::int32_t> greedy;
+    std::int32_t agree    = 0;
+    ds::SampledToken next = step.next;
+    for (std::int32_t i = 0; i < positions; ++i) {
+        program.copy_logits(1, row);
+        logits.write(std::as_bytes(std::span(row)));
+        greedy.push_back(next.token);
+        const std::int32_t input =
+            continuation != nullptr ? (*continuation)[static_cast<std::size_t>(i)] : next.token;
+        agree += input == next.token ? 1 : 0;
+        if (i + 1 == positions) { break; }
+        const ds::Lane rows[] = {lane};
+        program.decode(rows, std::span(&input, 1), std::span(&next, 1));
+    }
+    std::ofstream(prefix.string() + ".tokens.json") << nlohmann::json(greedy).dump();
+    nlohmann::json record{
+        {"prompt_tokens", prompt},
+        {"prefill_steps", steps},
+        {"prefill_seconds", prefill_seconds},
+        {"prefill_tokens_per_second", static_cast<double>(prompt) / prefill_seconds},
+        {"positions", positions},
+    };
+    if (continuation != nullptr) { record["greedy_agreement"] = agree; }
+    return record;
+}
+
 int run(const Options& o) {
     static_cast<void>(
         ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
@@ -272,7 +360,8 @@ int run(const Options& o) {
             static_cast<std::int32_t>(ds::pages_for(static_cast<std::uint32_t>(o.max_context))),
         .max_context       = o.max_context,
         .prefill_chunk     = o.chunk,
-        .head_columns      = all_logits ? std::min(o.chunk, 256) : 1,
+        .head_columns      = all_logits && !o.prefill_mode ? std::min(o.chunk, 256) : 1,
+        .prefill_mode      = o.prefill_mode.value_or(ninfer::PrefillMode::Full),
         .expert_helper_pci = o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front(),
         .expert_residency  = o.residency,
     };
@@ -298,10 +387,12 @@ int run(const Options& o) {
         {"chunk", o.chunk},
         {"panels", nlohmann::json::array()},
     };
-    const std::string tag = o.generate > 0 ? "gen"
-                            : o.route == ds::Program::AppendRoute::Prefill
-                                ? "prefill" + std::to_string(o.chunk)
-                                : std::string("decode");
+    const std::string tag =
+        o.prefill_mode
+            ? (*o.prefill_mode == ninfer::PrefillMode::DecoderReplay ? "step-replay" : "step-full")
+        : o.generate > 0                               ? "gen"
+        : o.route == ds::Program::AppendRoute::Prefill ? "prefill" + std::to_string(o.chunk)
+                                                       : std::string("decode");
     std::mt19937_64 rng(o.seed);
     for (const fs::path& panel : o.panels) {
         const std::vector<std::int32_t> ids  = read_panel(panel);
@@ -314,6 +405,20 @@ int run(const Options& o) {
         std::string prefix  = stem;
         prefix += '.';
         prefix += tag;
+        if (o.prefill_mode) {
+            std::optional<std::vector<std::int32_t>> continuation;
+            if (!o.continuation.empty()) {
+                continuation = read_panel(o.continuation / (stem + ".step-full.tokens.json"));
+            }
+            const nlohmann::json record =
+                step_panel(program, lane, ids, o.tail, continuation ? &*continuation : nullptr,
+                           o.out / prefix);
+            program.close_lane(lane);
+            std::cerr << stem << ": " << record.dump() << '\n';
+            summary["panels"].push_back(record);
+            summary["panels"].back()["panel"] = stem;
+            continue;
+        }
         std::unique_ptr<ninfer::tools::NpyWriter> logits;
         if (all_logits) {
             const std::vector<std::int64_t> shape{kept, ds::kVocab};

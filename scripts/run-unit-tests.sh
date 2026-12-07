@@ -128,11 +128,12 @@ weight_tests() {
       ;;
     NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS)
       echo "DeepSeek-V4.1-Flash frontend and grammar tests (its vocabulary resource);" \
-        "ninfer_iq_clamped_experts_real_test; ninfer_deepseek_v4_1_flash_engine_real_test" \
-        "(with the Engram tier)"
+        "ninfer_iq_clamped_experts_real_test; ninfer_deepseek_v4_1_flash_engine_real_test," \
+        "engine_replay_real_test and prefill_replay_real_test (with the Engram tier)"
       ;;
     NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM)
-      echo "ninfer_deepseek_v4_1_flash_engine_real_test"
+      echo "ninfer_deepseek_v4_1_flash_engine_real_test, engine_replay_real_test and" \
+        "prefill_replay_real_test"
       ;;
   esac
 }

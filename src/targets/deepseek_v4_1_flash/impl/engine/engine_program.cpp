@@ -76,6 +76,7 @@ ProgramOptions program_options(const EngineOptions& options) {
         .head_columns      = 1,
         .max_verify_width  = 1,
         .execution         = DecodeExecution::Graph,
+        .prefill_mode      = options.prefill_mode.value_or(PrefillMode::Full),
         .dspark            = options.speculative.backend == SpeculativeBackend::DSpark,
         .expert_helper_pci =
             options.expert_helper_pcis.empty() ? std::string() : options.expert_helper_pcis[0],
@@ -891,28 +892,30 @@ public:
     }
 
     // Appends the next super-chunk of the lane's prompt (Program::kSuperChunkTokens), ending it
-    // early at the system-prefix frontier F. Ending the step there, not only splitting it, makes
-    // every later step start at F plus whole super-chunks, as the prefill of a request restored
-    // from the system entry does, so both run the same sub-chunk and super-chunk boundaries and
-    // a system hit is bitwise its cold prefill.
+    // early at the system-prefix frontier F, a prefill boundary. Ending the step there, not only
+    // splitting it, makes every later step start at F plus whole super-chunks, as the prefill of
+    // a request restored from the system entry does, so both run the same sub-chunk and
+    // super-chunk boundaries and a system hit is bitwise its cold prefill; under decoder bounded
+    // replay the prefix also completes its own replay at F, so the stored state is complete.
     [[nodiscard]] runtime::PrefillStepResult run_prefill_step(LaneRecord& entry) {
         if (entry.phase != Phase::Prefill || !entry.lane || entry.appended >= entry.prompt.size()) {
             throw std::logic_error("deepseek-v4.1-flash lane has no prompt left to prefill");
         }
         const auto started      = Clock::now();
         const std::size_t begin = entry.appended;
-        std::size_t end =
-            std::min(entry.prompt.size(), begin + std::size_t{Program::kSuperChunkTokens});
-        if (entry.system_frontier) { end = std::min(end, std::size_t{*entry.system_frontier}); }
+        // F lies past `begin` until the step that reaches it resets it, and within max_context.
+        const std::optional<std::int32_t> boundary =
+            entry.system_frontier ? std::optional<std::int32_t>(
+                                        static_cast<std::int32_t>(*entry.system_frontier - begin))
+                                  : std::nullopt;
         // Only the step that completes the prompt samples, under the session's first mask.
         const std::uint8_t row_masked[] = {static_cast<std::uint8_t>(masked(entry) ? 1 : 0)};
         prefill_rows.at(0)              = entry_lane(entry);
         const RoundMasks masks{.masked = row_masked,
                                .fill   = mask_fill(std::span(prefill_rows).first(1))};
-        const PrefillStep step =
-            program.prefill_step(*entry.lane, std::span<const TokenId>(entry.prompt).subspan(begin),
-                                 entry.turn_checkpoint, row_masked[0] != 0 ? &masks : nullptr,
-                                 static_cast<std::int32_t>(end - begin));
+        const PrefillStep step = program.prefill_step(
+            *entry.lane, std::span<const TokenId>(entry.prompt).subspan(begin),
+            entry.turn_checkpoint, row_masked[0] != 0 ? &masks : nullptr, boundary);
         entry.appended += static_cast<std::size_t>(step.consumed);
         if (entry.system_frontier && entry.appended == *entry.system_frontier) {
             capture_system_prefix(entry);

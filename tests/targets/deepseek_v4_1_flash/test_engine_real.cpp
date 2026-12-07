@@ -83,6 +83,21 @@
 //
 // The disk directory is created under TMPDIR (the disk tier tests run on the NVMe project pool).
 //
+// With --prefill-mode replay, the Engines run decoder bounded-replay prefill (with adaptive DSpark
+// unless NINFER_DEEPSEEK_V4_1_FLASH_REPLAY_DSPARK=0):
+//
+//   - one Engine of four lanes: the DSpark, concurrency, cancellation (a two-step prompt cancelled
+//     mid-replay), chat, score and constrained-output cases; a prompt whose last super-chunk would
+//     hold fewer than 128 tokens, which must complete and reproduce its tokens; the turn-checkpoint
+//     and retention cases, whose continuations equal their cold requests bitwise (an append of at
+//     least 128 tokens replays its own tail, which reads no older decoder state; a one-token
+//     regeneration at the checkpoint reads exactly the tail's decoder rows);
+//   - the cancelled-prefill revert on a one-lane Engine: a continuation cancelled mid-replay
+//     returns the lane to its frontier or turn checkpoint, and the next continuation reuses it
+//     there and equals its reference bitwise;
+//   - the system-prompt entries with the RAM tier: the prefix completes its own replay at the
+//     system-prefix frontier, so a restored entry continues exactly as its cold conversation.
+//
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
 // With NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI (a HIP-enabled build), every Engine splits its routed
 // experts with that R9700 expert helper. NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE=1 enables
@@ -410,7 +425,15 @@ void retention(ninfer::Engine& engine, bool same_placement) {
               << (same_placement ? "; continuation and fork equal to their references\n" : "\n");
 }
 
-void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
+// `regeneration_route` says whether the regenerated reply's one-token continuation at the
+// checkpoint runs the cold prompt's route for that position: under the full forward the cold
+// request's last sub-chunk is that one column; under decoder bounded replay the cold request
+// computes it in the 128-column decoder tail, a different route, so the regenerated reply is
+// reported, not required equal.
+enum class RegenerationRoute : std::uint8_t { Same, Different };
+
+void turn_checkpoint(ninfer::Engine& engine, bool same_placement,
+                     RegenerationRoute regeneration_route = RegenerationRoute::Same) {
     // The prompt ends one token past a sub-chunk boundary, so its checkpoint (position P - 1)
     // resumes exactly where the cold request's second sub-chunk starts. The regenerated reply
     // reserves less than the retained frontier, and other lanes are idle: admission must still
@@ -452,16 +475,30 @@ void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
     const ninfer::GenerationResult consumed =
         run(engine, consume_prompt, greedy(kShortOutputs), "diverged turn");
     require_checkpoint(consumed, "diverged turn");
-    if (same_placement) {
+    if (same_placement && regeneration_route == RegenerationRoute::Same) {
         require_equal(regenerated.generated_token_ids, regenerate_reference,
                       "regenerated reply against the cold prompt");
+    } else {
+        const auto parted =
+            std::ranges::mismatch(regenerated.generated_token_ids, regenerate_reference).in1;
+        std::cout << "turn checkpoint: regenerated reply "
+                  << (parted == regenerated.generated_token_ids.end()
+                          ? std::string("equal to the cold prompt")
+                          : "parts from the cold prompt at " +
+                                std::to_string(parted - regenerated.generated_token_ids.begin()))
+                  << '\n';
+    }
+    if (same_placement) {
         require_equal(forked.generated_token_ids, fork_reference,
                       "diverged fork against the cold prompt");
         require_equal(consumed.generated_token_ids, consume_reference,
                       "diverged turn against the cold prompt");
     }
     std::cout << "turn checkpoint: regenerated, forked and consumed at position " << kBoundary
-              << (same_placement ? "; equal to the cold requests\n" : "\n");
+              << (!same_placement                                 ? "\n"
+                  : regeneration_route == RegenerationRoute::Same ? "; equal to the cold requests\n"
+                                                                  : "; the diverged turns equal to "
+                                                                    "the cold requests\n");
 }
 
 void prefill_interruption(const char* artifact, const char* engram) {
@@ -535,18 +572,22 @@ void cancel_after_first_step(ninfer::Engine& engine, const Tokens& prompt, std::
             label + ": the prefill was not cancelled before its prompt completed");
 }
 
-void cancel_revert(const char* artifact, const char* engram, bool dspark) {
+void cancel_revert(const char* artifact, const char* engram, bool dspark,
+                   ninfer::PrefillMode prefill_mode) {
     ninfer::EngineOptions options = engine_options(artifact, engram, kCancelContext);
     options.max_concurrency       = 1;
     options.max_context           = kCancelContext;
+    options.prefill_mode          = prefill_mode;
     if (dspark) {
         options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
         options.speculative.draft_tokens   = 5;
         options.speculative.adaptive_draft = true;
     }
     ninfer::Engine engine(options);
-    const bool same_placement      = stable_arithmetic(options);
-    const std::string engine_label = dspark ? "DSpark revert" : "revert";
+    const bool same_placement = stable_arithmetic(options);
+    const std::string engine_label =
+        std::string(prefill_mode == ninfer::PrefillMode::DecoderReplay ? "replay " : "") +
+        (dspark ? "DSpark revert" : "revert");
 
     // Frontier: the reference continuation runs from the first turn's retained state; the first
     // turn then runs again (cold: the lane holds the reference turn) to rebuild that same state,
@@ -1347,6 +1388,47 @@ void telemetry(const char* artifact, const char* engram, const std::filesystem::
               << profile.at("rounds") << " rounds\n";
 }
 
+// A prompt of 16,384 + 50 tokens: its first step ends 128 tokens early so that the completing step
+// holds the decoder tail; the request completes and reproduces its tokens.
+void replay_super_chunk_tail(ninfer::Engine& engine, bool same_placement) {
+    const Tokens prompt = prompt_tokens(16384 + 50, 950);
+    const Tokens first  = generate(engine, prompt, kShortOutputs, "replay tail prompt");
+    const Tokens second = generate(engine, prompt, kShortOutputs, "replay tail prompt again");
+    if (same_placement) { require_equal(second, first, "replay tail prompt repeat"); }
+    std::cout << "replay: a 16,434-token prompt completed\n";
+}
+
+void run_replay(const char* artifact, const char* engram) {
+    const char* dspark_env = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_REPLAY_DSPARK");
+    const bool drafts      = dspark_env == nullptr || std::string_view(dspark_env) != "0";
+    {
+        ninfer::EngineOptions options = drafts
+                                            ? dspark_options(artifact, engram)
+                                            : engine_options(artifact, engram, kLanes * kContext);
+        options.prefill_mode          = ninfer::PrefillMode::DecoderReplay;
+        ninfer::Engine engine(options);
+        const bool stable = stable_arithmetic(options);
+        if (drafts) { dspark(engine); }
+        concurrency(engine, stable);
+        cancellation(engine, stable);
+        replay_super_chunk_tail(engine, stable);
+        // Before retention fills the lanes: the checkpoint must win over idle lanes too.
+        turn_checkpoint(engine, stable, RegenerationRoute::Different);
+        retention(engine, stable);
+        chat(engine);
+        score(engine);
+        constrained(engine);
+    }
+    cancel_revert(artifact, engram, drafts, ninfer::PrefillMode::DecoderReplay);
+    {
+        ninfer::EngineOptions options = tier_options(artifact, engram, {});
+        options.kv_ram_system_prompts = 2;
+        options.prefill_mode          = ninfer::PrefillMode::DecoderReplay;
+        ninfer::Engine engine(options);
+        system_prompts(engine, stable_arithmetic(options));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1362,23 +1444,27 @@ int main(int argc, char** argv) {
     const bool prefill_mode     = argc == 2 && mode == "--prefill";
     const bool logprob_mode     = argc == 2 && mode == "--dspark-logprobs";
     const bool telemetry_mode   = argc == 3 && mode == "--telemetry";
-    if (argc > 1 && !tiers && !prefill_mode && !logprob_mode && !telemetry_mode) {
+    const bool replay_mode =
+        argc == 3 && mode == "--prefill-mode" && std::string_view(argv[2]) == "replay";
+    if (argc > 1 && !tiers && !prefill_mode && !logprob_mode && !telemetry_mode && !replay_mode) {
         std::cerr << "usage: " << argv[0]
-                  << " [--kv-tiers | --prefill | --dspark-logprobs | --telemetry DIR]\n";
+                  << " [--kv-tiers | --prefill | --dspark-logprobs | --telemetry DIR |"
+                     " --prefill-mode replay]\n";
         return 2;
     }
     try {
-        if (tiers || logprob_mode || telemetry_mode) {
+        if (tiers || logprob_mode || telemetry_mode || replay_mode) {
             if (tiers) { kv_tiers(artifact, engram); }
             if (logprob_mode) { logprobs(artifact, engram); }
             if (telemetry_mode) { telemetry(artifact, engram, argv[2]); }
+            if (replay_mode) { run_replay(artifact, engram); }
             std::cout << "PASS\n";
             return 0;
         }
         if (prefill_mode) {
             prefill_interruption(artifact, engram);
-            cancel_revert(artifact, engram, false);
-            cancel_revert(artifact, engram, true);
+            cancel_revert(artifact, engram, false, ninfer::PrefillMode::Full);
+            cancel_revert(artifact, engram, true, ninfer::PrefillMode::Full);
             std::cout << "PASS\n";
             return 0;
         }
