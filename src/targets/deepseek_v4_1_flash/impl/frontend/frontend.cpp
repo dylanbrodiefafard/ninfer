@@ -653,7 +653,8 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
         words.size() != tokens.size() * kMaskWords) {
         throw std::invalid_argument("invalid token mask hypothesis shape");
     }
-    const Impl& m = *impl_;
+    // The grammar walk advances and restores the committed matcher (no observable change).
+    Impl& m = *impl_;
     if (m.grammar_state) {
         m.grammar_state->fill_masks(tokens, parents, words);
     } else {

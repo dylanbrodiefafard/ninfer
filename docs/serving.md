@@ -180,7 +180,8 @@ pair escaped in JSON as one scalar. All length bounds use the same precomputed s
 The matcher tracks the count and filters body tokens by the remaining budget, without compiling a
 separate state or mask for each count. Tokens that cross the closing quote still use the enclosing
 grammar. This does not change JSON whitespace limits.
-DFlash builds masks for reachable speculative prefixes without changing the committed matcher.
+DFlash builds masks for reachable speculative prefixes by advancing the committed matcher along
+each draft path and rolling it back, so per-round host work does not grow with the output length.
 The packed masks are built alongside target computation and consumed by target sampling.
 Unconstrained requests retain the mask-free route.
 
