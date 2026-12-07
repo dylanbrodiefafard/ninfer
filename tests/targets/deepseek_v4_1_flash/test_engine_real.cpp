@@ -356,6 +356,8 @@ void retention(ninfer::Engine& engine, bool same_placement) {
     disposable.execution.cache_write      = false;
     const ninfer::GenerationResult forked = run(engine, second, disposable, "disposable turn");
     require_reused(forked, frontier, "disposable fork");
+    // The fork's lane holds every token of `second` but keeps no turn checkpoint (a disposable
+    // turn suppresses future-reuse captures), so turn 2 consumes the source at its frontier.
     const ninfer::GenerationResult consumed = run(engine, second, greedy(kShortOutputs), "turn 2");
     require_reused(consumed, frontier, "consumed source after its fork");
     if (same_placement) {
@@ -397,8 +399,8 @@ void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
     constexpr std::uint32_t kBoundary = 4096;
     const Tokens prompt               = prompt_tokens(kBoundary + 1, 700);
     const Tokens shared(prompt.begin(), prompt.begin() + kBoundary);
-    // Two prompts that diverge at P - 1: one forked, one consumed. Each turn retains its own
-    // checkpoint, so distinct tails keep the consumed turn from resuming the fork's.
+    // Two prompts that diverge at P - 1: one forked, one consumed. The disposable fork takes no
+    // checkpoint of its own, so the consumed turn resumes the source's.
     const Tokens fork_tail            = suffix_tokens(300, 701);
     const Tokens consume_tail         = suffix_tokens(300, 702);
     const Tokens fork_prompt          = concat({&shared, &fork_tail});

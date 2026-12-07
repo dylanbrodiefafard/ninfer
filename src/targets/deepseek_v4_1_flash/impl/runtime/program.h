@@ -70,6 +70,11 @@ class DecodeRoundTiming;
 // issued eagerly (the graph's bit-identity reference).
 enum class DecodeExecution : std::uint8_t { Graph, Eager };
 
+// Whether the prefill_step that completes a prompt takes the lane's turn checkpoint. A disposable
+// turn (cache_write false) suppresses future-reuse captures and skips it; so does a caller that
+// never resumes a lane.
+enum class TurnCheckpoint : std::uint8_t { Capture, Skip };
+
 struct ProgramOptions {
     std::filesystem::path engram_tier;
     // The Engram RAM tier: the tier file's highest-ranked rows, 0 for none.
@@ -351,23 +356,24 @@ public:
     // Opens a free lane holding an independent copy of open lane `source`'s continuation state,
     // at its position (image Live) or at its turn checkpoint (image Checkpoint), with
     // reserve_tokens positions (as reopen_lane) and fresh penalty counts; its own turn checkpoint
-    // comes from its first completed prompt. nullopt when can_admit(reserve_tokens) is false. The
-    // source is unchanged. Returns with the copies complete. Throws std::invalid_argument as
-    // reopen_lane, or for a Checkpoint fork of a lane without one.
+    // comes from its first prompt completed under TurnCheckpoint::Capture. nullopt when
+    // can_admit(reserve_tokens) is false. The source is unchanged. Returns with the copies
+    // complete. Throws std::invalid_argument as reopen_lane, or for a Checkpoint fork of a lane
+    // without one.
     [[nodiscard]] std::optional<Lane> fork_lane(Lane source, SlotImage image,
                                                 std::int64_t reserve_tokens,
                                                 const LaneSampling& sampling);
 
     // ---- Turn checkpoint ------------------------------------------------------------------------
     //
-    // The prefill_step that completes a prompt of P positions also snapshots the lane's fixed slot
-    // and DSpark rings as their state at frontier P - 1 into the lane's checkpoint image (about
-    // 5.8 MB of device copies, 5.4 MB without DSpark), with the Engram history there. The pages
-    // need no copy: the pool is append-only, and rows at positions P - 1 and later stay invisible
-    // until a forward at those positions rewrites them. So a later request whose prompt shares only
-    // the first P - 1 tokens (a re-rendered generation opener, a turn whose reasoning was dropped,
-    // a regenerated reply) resumes there exactly. A prompt of one token takes none. The checkpoint
-    // lasts until the next completed prompt or the lane's close.
+    // The prefill_step that completes a prompt of P positions under TurnCheckpoint::Capture also
+    // snapshots the lane's fixed slot and DSpark rings as their state at frontier P - 1 into the
+    // lane's checkpoint image (about 5.8 MB of device copies, 5.4 MB without DSpark), with the
+    // Engram history there. The pages need no copy: the pool is append-only, and rows at positions
+    // P - 1 and later stay invisible until a forward at those positions rewrites them. So a later
+    // request whose prompt shares only the first P - 1 tokens (a re-rendered generation opener, a
+    // turn whose reasoning was dropped, a regenerated reply) resumes there exactly. A prompt of one
+    // token takes none. The checkpoint lasts until the next captured prompt or the lane's close.
 
     // The lane's turn checkpoint position, if any.
     [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
@@ -420,11 +426,14 @@ public:
      * Appends the first min(remaining.size(), limit) tokens of `remaining` (the prompt tokens not
      * yet appended, non-empty) to the lane in prefill sub-chunks that start at the lane's
      * position; when that completes the prompt, samples the first output token, under `masks`
-     * (one row) when given. A step that stops short of the prompt's end leaves the lane's state
-     * exact at its new position. Throws std::invalid_argument for a closed lane, a limit outside
-     * 1..kSuperChunkTokens, a token outside the vocabulary or an append beyond the reservation.
+     * (one row) when given, and with TurnCheckpoint::Capture takes the lane's turn checkpoint
+     * (Skip leaves the lane's checkpoint unchanged). A step that stops short of the prompt's end
+     * leaves the lane's state exact at its new position. Throws std::invalid_argument for a closed
+     * lane, a limit outside 1..kSuperChunkTokens, a token outside the vocabulary or an append
+     * beyond the reservation.
      */
     [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining,
+                                           TurnCheckpoint turn_checkpoint,
                                            const RoundMasks* masks = nullptr,
                                            std::int32_t limit      = kSuperChunkTokens);
 
@@ -609,9 +618,11 @@ private:
     // `positions` (device I32 over those columns; -1 skips a column). A no-op without DSpark.
     void project_features(std::int32_t tokens, const Tensor& positions);
     // One prefill forward of `tokens` (at most prefill_chunk) of one lane, its routes and
-    // all-position logits to the sinks; samples the next token when `sample` is set.
+    // all-position logits to the sinks; samples the next token when `sample` is set, then also
+    // taking the turn checkpoint under TurnCheckpoint::Capture.
     void prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
-                         bool last_logits, SampledToken* sample, const RoundMasks* masks = nullptr);
+                         bool last_logits, SampledToken* sample, TurnCheckpoint turn_checkpoint,
+                         const RoundMasks* masks = nullptr);
     void advance(LaneControl& control, std::span<const std::int32_t> tokens);
     void emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink);
     void emit_logits(std::int64_t first, std::int32_t count, const LogitsSink& sink);

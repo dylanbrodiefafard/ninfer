@@ -861,8 +861,11 @@ public:
         prefill_rows.at(0)              = entry_lane(entry);
         const RoundMasks masks{.masked = row_masked,
                                .fill   = mask_fill(std::span(prefill_rows).first(1))};
+        // A disposable turn suppresses future-reuse captures: its retained branch has no turn
+        // checkpoint, so no later request resumes it below its frontier.
         const PrefillStep step = program.prefill_step(
             *entry.lane, std::span<const TokenId>(entry.prompt).subspan(begin),
+            entry.cache_write ? TurnCheckpoint::Capture : TurnCheckpoint::Skip,
             row_masked[0] != 0 ? &masks : nullptr, static_cast<std::int32_t>(end - begin));
         entry.appended += static_cast<std::size_t>(step.consumed);
         if (entry.system_frontier && entry.appended == *entry.system_frontier) {

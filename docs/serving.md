@@ -1408,7 +1408,8 @@ prompt's final position minus one, so a prompt that shares only the previous pro
 last token resumes there (`restore_turn_checkpoint`) and prefills the rest: a thinking turn whose
 reasoning the template drops from history, a client that omits `reasoning_content`, a reply
 re-rendered with different tokens, or a regenerated reply. Any other prompt runs cold. `cache_write: false`
-forks the retained lane into another lane and leaves it unchanged; where no fork can ever fit (a
+forks the retained lane into another lane and leaves it unchanged, and the branch keeps no turn
+checkpoint of its own; where no fork can ever fit (a
 one-lane server, or an explicit pool smaller than the source plus the fork), such a turn runs cold
 and may release the retained lane. Admission releases retained lanes, disposable branches first,
 then least recently used, when it needs their lane or pages.
