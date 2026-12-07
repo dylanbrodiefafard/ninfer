@@ -716,7 +716,7 @@ measured +0.16% at C1 K5, +0.19% C4 K5, +0.16% C8 K3 and +0.06% C12 K2 (and +0.0
 +0.28% C12 K2 over the fold-on-read trial head b031570f2), so there is no sampling. The Program sums rounds per shape class (rows, columns per row,
 split) and writes one `round-timing` line per class to stderr at destruction, as per-round means
 in milliseconds; `--speculation-log` adds one `timing` record per settled batch
-([serving](../serving.md#flash-next-traffic-telemetry)); and the parity tool's fixed-work
+([serving](../serving.md#speculation-and-route-telemetry)); and the parity tool's fixed-work
 `--mode lanes-time` writes every round's sides and the steady per-layer means into `timing.json`.
 
 ## 8. Numerical and lifecycle qualification

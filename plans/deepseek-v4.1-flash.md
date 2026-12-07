@@ -135,7 +135,7 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > drafter histories in per-lane slots, and FP4 compressed-KV and index-key rows in its paged pool,
 > sized by `--kv-capacity` (at most 3,000,000 tokens; `auto` reserves
 > `max_concurrency × ceil(max_context / 64)` pages and rejects totals above 46,875 pages);
-> `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
+> `--kv-dtype` accepts only its default `nvfp4`. Prefill runs the full forward of all 40 layers in
 > sub-chunks of at most 4,096 tokens and is interrupted only at 16,384-token super-chunk
 > boundaries. It serves one to sixteen requests under the same Engine scheduling, retains idle
 > lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; an
@@ -227,14 +227,15 @@ Change these rows:
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
 | `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
 | `--reasoning-effort none\|low\|medium\|high\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` to 75, `max` to 100; `xhigh` is rejected with `reasoning_effort_not_supported` |
-| `--speculation-log`, `--expert-route-profile` | telemetry, unchanged |
+| `--speculation-log` (with `--spec dspark`), `--expert-route-profile` | telemetry in the Flash-Next formats (S25): DeepSeek's timing record carries the round's wall time only, its route snapshots are `[40][192]` with one `iq` codec |
+| `--kv-ram-capacity` (at most 16 GiB), `--kv-disk-*`, `--kv-ram-system-prompts` | the opt-in host tiers (S21b) and RAM-only system-prompt entries (S25) |
 
-Rejected with a typed startup error that names the identity: `--kv-dtype`, `--vision`,
-`--context-checkpoints`, `--capture-context-checkpoint`, `--lm-head-draft`,
-`--dflash-p-less-draft-temperature`, `--dflash-verify-width`, `--kv-ram-capacity`,
-`--kv-ram-system-prompts`, `--kv-disk-*`, `--kv-idle-timeout`, `--kv-idle-headroom`, `--sage`,
-`--xattn-tau`, `--keep-frac`, `--qsa-select-budget` and `--expert-prefill-activation`. The
-identity's activation profile is fixed at A8.
+Rejected with a typed startup error that names the identity: `--kv-dtype` other than its default
+`nvfp4` (the model defines its formats), `--vision`, `--context-checkpoints`,
+`--capture-context-checkpoint`, `--lm-head-draft`, `--dflash-p-less-draft-temperature`,
+`--dflash-verify-width`, `--kv-idle-timeout`, `--kv-idle-headroom`, `--sage`, `--xattn-tau`,
+`--keep-frac`, `--qsa-select-budget` and `--expert-prefill-activation`. The identity's activation
+profile is fixed at A8.
 
 Vision is deferred, not designed. The mmproj (0.97 GB BF16) and `bias_vl` are not ingested in v1;
 the router uses `bias` only, and every token is a text token for Engram. Adding Vision later is a
@@ -1782,10 +1783,10 @@ prompts of 1.6k-3.9k tokens, the Engine real test, `tools/bench/run_constrained_
   to the host tail, so DSpark is about neutral there. The request step-down
   (`src/runtime/speculation`, below 0.55 of the table's hop acceptance) does not react to an
   acceptance that is merely too low for the arm's root cost.
-- Open: an Engine `--speculation-log` (the c_i sink is the driver's `--confidence-log`); logprob
-  rows run plain decode; DSpark weights are materialized under `--spec none`, and
+- Open: DSpark weights are materialized under `--spec none`, and
   `Program::memory` omits them; the W8 A8 config retune; R9700 helper tables (S7c/S11); a
-  root-cost-aware step-down (S11).
+  root-cost-aware step-down (S11). The Engine `--speculation-log` and DSpark logprob rows landed
+  in S25.
 
 #### S11b DSpark pricing experiment
 
@@ -5337,6 +5338,64 @@ executor test: duplicate-call, repeated-reasoning and limit retries), `--prefill
 interruption with TTFT and bitwise outputs; cancel revert at frontier and checkpoint, plain and
 DSpark), the S21 suite, `--kv-tiers`, the 27B recovery KV test, and a served re-run of the S22 P8
 smoke (seeds 8800/9800/10800; S22 had codegen 1/4 at 8800, three runs to 12,288 reasoning tokens).
+
+**S25, cache, telemetry and operational parity (2026-12-06, landed CPU-checked; GPU gates
+pending).** Branch `deepseek-s25` off `4a2c4c884` (S21b head); no GPU run (production held both
+GPUs, GPU-STOP set).
+
+*Landed.*
+- `356fabe44` refactor: the speculation log moved to `src/runtime/speculation`
+  (`ninfer_speculation_log`); a timing record may omit the transfer counters a target does not
+  measure (Flash-Next's bytes unchanged). The route-profile writer takes the identity, the
+  `[layers][experts]` shape and per-codec lookups from its caller. The analyzer accepts C16,
+  timing records without transfers and any rectangular route matrix.
+- `fef66a758`, `1c575919c` and the review-fix commit: DeepSeek parity.
+  - System-prompt entries (`--kv-ram-system-prompts N`). The frontend gives the system-prefix
+    frontier F (BOS, the system turn, tools and response format, before the first user token).
+    With the RAM tier and a limit, a prefill that starts before F ends a step at F, so the cold
+    prefill and a request restored at F run the same later sub-chunk and super-chunk boundaries
+    and a hit is bitwise its cold run; the service-work projection counts that step. A cold
+    request that may write the cache and reuse prefixes stores F when no entry holds it: the
+    lane's pages `[0, F)` and one live continuation image (fresh DSpark calibration), no page
+    copy, through the shared `HostTiers` (system entries never spilled to SSD, never consumed;
+    LRU among themselves). A restore reports `system_prompt_cache_hit_tokens`.
+  - DSpark logprobs: `Program::speculate` runs `ops::token_logprobs` on the verify logits of rows
+    that ask (licensed tokens, eager, one small kernel and about 16 KB D2H); the Engine publishes
+    them per token, so logprob lanes keep speculation on for their batch.
+  - Telemetry: `--speculation-log` (requires DSpark) writes round records (top-1 of the DSpark
+    16-candidate law per drafted column), a timing record per batch with the wall time of the
+    Program call as `replay_ms` and no transfer counters, and request records;
+    `--expert-route-profile` writes `[40][192]` snapshots with one `iq` codec. Misses are lookups
+    of host-tail records, exact with static residency and attributed per movement epoch with
+    adaptive residency. `route_counts.py --profile` compiles served snapshots into placement
+    counts (dumps and profiles are not mixed: they count different rounds).
+  - Contract: `--kv-dtype` accepts the default `nvfp4` only (it selects nothing); package header,
+    README, `docs/cli.md`, `docs/serving.md`, AGENTS.md and §1.4 state the delivered contract.
+- Production start script `out/sol/serve/start-deepseek-serve.sh` (main checkout, not in git) and
+  `start-deepseek-serve.md` (cutover and rollback): port 8002, model id `deepseek` until agreed
+  with the user, C16, 262,144 context, 3,000,000-token pool, adaptive helper, adaptive DSpark,
+  4 GiB Engram tier, 8 GiB RAM tier with 16 system-prompt entries, both telemetry files; it fails
+  fast while any `ninfer-serve` runs.
+
+*Checks.* -Werror HIP build; CPU tests (cpu label, frontends, DeepSeek output session, schema,
+serve/CLI options, product startup, the Flash-Next route-profile test) pass; analyzer and
+`route_counts.py` pytest pass; clang-tidy 22.1.8 on changed lines 0 diagnostics (the TUs that
+include the generated xgrammar header cannot be analyzed in the tidy container). Opus correctness
+review: one medium finding (a hit equalled cold only within one super-chunk), fixed by ending the
+step at F and counting it in the service-work projection; capture now requires a cold start;
+stalls of the synchronous store with a disk tier and telemetry I/O failures failing decode (as on
+Flash-Next) accepted. Opus design review: the always-split design, eager logprobs, wall-time timing
+and the shared library confirmed; misses under adaptive residency now attributed per epoch;
+dump/profile mixing forbidden; stale references fixed. Left: the analyzer stays under
+`tools/debug/qwen3_8_flash_next` and its built-in costs are Flash-Next's (`--costs` for DeepSeek);
+the no-consume rule for system entries could move into `KVRamCache`; per-card helper timing
+fields from `DecodeRoundTiming`.
+
+*GPU gates (`out/tmp-s25/RUNBOOK.md`, about 70–90 min).* System-prompt hit bitwise against cold,
+including a prompt past one super-chunk (`--kv-tiers`); logprobs with DSpark against plain decode
+(`--dspark-logprobs`); speculation log and route profile written and parsed (`--telemetry DIR`,
+analyzer, `route_counts.py --profile`); the DeepSeek default suite; the Flash-Next adaptive
+residency route profile after the move; the start-script dry run with production stopped.
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 

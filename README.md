@@ -443,7 +443,9 @@ the end of the previous prompt; one that edits earlier content runs cold. Retain
 used first, to requests that need their lane or pages. With the opt-in RAM tier
 (`--kv-ram-capacity 8192` is the recommended size; at most 16384) a lane that gives way is stored
 in pinned host RAM first, and a later turn restores it exactly; `--kv-disk-capacity` and
-`--kv-disk-location` add an SSD tier behind it that survives restarts.
+`--kv-disk-location` add an SSD tier behind it that survives restarts. `--kv-ram-system-prompts N`
+also keeps up to N system prompts (with their tools) in that RAM, so a new agent session that
+shares only the system prompt and tools prefills only its own turns.
 
 ## Docker
 

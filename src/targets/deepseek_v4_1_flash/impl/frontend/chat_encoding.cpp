@@ -350,6 +350,8 @@ RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
 
     PromptBuilder prompt;
     prompt.framing(kBos);
+    const bool system_prefix = full.size() >= 2 && full[0].role == MessageRole::System &&
+                               full[1].role == MessageRole::User;
     for (std::size_t index = 0; index < full.size(); ++index) {
         const Merged& message = full[index];
         const auto position   = static_cast<std::ptrdiff_t>(index);
@@ -401,7 +403,9 @@ RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
             render_generation_header(prompt, thinking && (!drop_thinking || position >= last_user));
         }
     }
-    return prompt.take();
+    RenderedPrompt rendered = prompt.take();
+    rendered.system_prefix  = system_prefix;
+    return rendered;
 }
 
 RenderedPrompt render_recovery_suffix(bool reasoning_open, std::span<const ToolCall> closing_calls,

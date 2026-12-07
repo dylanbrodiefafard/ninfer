@@ -1,4 +1,4 @@
-#include "runtime/speculation_log.h"
+#include "runtime/speculation/speculation_log.h"
 
 #include <nlohmann/json.hpp>
 
@@ -14,7 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::speculation {
 namespace {
 
 using nlohmann::json;
@@ -51,16 +51,13 @@ json encode(const SpeculationLogRecord& record) {
                         {"sampler", row.sampler},
                         {"top1", std::move(top1)}};
             } else if constexpr (std::is_same_v<std::decay_t<decltype(row)>, LoggedRoundTiming>) {
-                json timing = {{"type", "timing"},
-                               {"batch", row.batch},
-                               {"c", row.concurrency},
-                               {"k", row.k},
-                               {"helper", row.helper},
-                               {"split", row.split},
-                               {"valid", row.valid},
-                               {"replay_ms", row.replay_ms},
-                               {"tail_misses", row.tail_misses},
-                               {"link_5090_mb", row.link_5090_mb}};
+                json timing = {{"type", "timing"},     {"batch", row.batch},
+                               {"c", row.concurrency}, {"k", row.k},
+                               {"helper", row.helper}, {"split", row.split},
+                               {"valid", row.valid},   {"replay_ms", row.replay_ms}};
+                if (!row.transfers) { return timing; }
+                timing["tail_misses"]  = row.tail_misses;
+                timing["link_5090_mb"] = row.link_5090_mb;
                 if (row.helper) {
                     timing["helper_routes"] = row.helper_routes;
                     timing["link_r9700_mb"] = row.link_r9700_mb;
@@ -203,4 +200,4 @@ void SpeculationLog::run(const std::stop_token& stop) noexcept {
     }
 }
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::speculation

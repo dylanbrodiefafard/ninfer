@@ -92,10 +92,6 @@ set_tests_properties(ninfer_flash_next_graph_memory_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_flash_next_expert_route_profile_test
   SOURCES targets/qwen3_8_flash_next/test_expert_route_profile.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
-ninfer_add_test(ninfer_flash_next_speculation_log_test
-  SOURCES targets/qwen3_8_flash_next/test_speculation_log.cpp
-  LIBRARIES ninfer_qwen3_8_flash_next)
-set_tests_properties(ninfer_flash_next_speculation_log_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_flash_next_round_timing_test
   SOURCES targets/qwen3_8_flash_next/test_round_timing.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
@@ -174,7 +170,8 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_engine_real_test
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_deepseek_v4_1_flash_engine_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
-# The host KV tier cases: three Engine starts (RAM and SSD, the SSD reopened, DSpark with RAM).
+# The host KV tier cases: four Engine starts (RAM and SSD, the SSD reopened, DSpark with RAM,
+# system-prompt entries).
 add_test(NAME ninfer_deepseek_v4_1_flash_kv_tiers_real_test
   COMMAND ${NINFER_TEST_LAUNCHER}
     $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --kv-tiers)
@@ -186,6 +183,12 @@ add_test(NAME ninfer_deepseek_v4_1_flash_prefill_real_test
   COMMAND ${NINFER_TEST_LAUNCHER}
     $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --prefill)
 set_tests_properties(ninfer_deepseek_v4_1_flash_prefill_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# Log probabilities under DSpark against plain decode: two Engine starts.
+add_test(NAME ninfer_deepseek_v4_1_flash_dspark_logprobs_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --dspark-logprobs)
+set_tests_properties(ninfer_deepseek_v4_1_flash_dspark_logprobs_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
@@ -246,6 +249,10 @@ set_tests_properties(ninfer_p_less_calibration_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES test_kv_cache.cpp
   LIBRARIES ninfer_core)
+ninfer_add_test(ninfer_speculation_log_test
+  SOURCES test_speculation_log.cpp
+  LIBRARIES ninfer_speculation_log)
+set_tests_properties(ninfer_speculation_log_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_kv_ram_cache_test
   SOURCES test_kv_ram_cache.cpp
   LIBRARIES ninfer_engine ninfer_core)

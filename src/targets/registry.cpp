@@ -119,13 +119,13 @@ void reject_flash_next_options(const EngineOptions& options, std::string_view ta
     (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
                                    options.kv_ram_capacity_bytes, target_key);
     if (!options.expert_route_profile_path.empty()) {
-        throw std::invalid_argument("--expert-route-profile applies only to qwen3.8-flash-next, "
-                                    "not to target '" +
+        throw std::invalid_argument("--expert-route-profile applies only to qwen3.8-flash-next "
+                                    "and deepseek-v4.1-flash, not to target '" +
                                     std::string(target_key) + "'");
     }
     if (!options.speculation_log_path.empty()) {
         throw std::invalid_argument("--speculation-log applies only to qwen3.8-flash-next "
-                                    "DFlash2, not to target '" +
+                                    "DFlash2 and deepseek-v4.1-flash DSpark, not to target '" +
                                     std::string(target_key) + "'");
     }
     if (options.expert_residency.mode != ExpertResidency::Static ||

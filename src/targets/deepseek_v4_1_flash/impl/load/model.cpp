@@ -1,5 +1,7 @@
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 
+#include "targets/deepseek_v4_1_flash/impl/config.h"
+
 #include "artifact/binder.h"
 #include "artifact/typed_binding.h"
 
@@ -22,9 +24,6 @@ using artifact::NumericFormat;
 using artifact::ObjectHandle;
 
 namespace {
-
-constexpr std::string_view kModelId   = "deepseek-v4.1-flash";
-constexpr std::string_view kWeightsId = "gsq-rco-coder";
 
 constexpr std::string_view kVocabulary   = "frontend/bpe_vocabulary.json";
 constexpr std::string_view kTokenMap     = "text/engram/token_map";

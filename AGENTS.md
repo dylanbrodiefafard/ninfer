@@ -161,8 +161,10 @@ partial rounded to BF16, which the primary adds in FP32 to its unrounded sum of 
 and shared experts. Request state has
 model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (at most
 3,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
-rejects totals above 46,875 pages); `--kv-dtype` is rejected. Prefill runs the full forward in
-sub-chunks of at most 4,096 tokens, interrupted only at 16,384-token super-chunk boundaries. It
+rejects totals above 46,875 pages); `--kv-dtype` accepts only its default `nvfp4`, which selects
+nothing for it. Prefill runs the full forward in
+sub-chunks of at most 4,096 tokens, interrupted only at prefill step boundaries (16,384-token
+super-chunks, and the system-prefix frontier with system-prompt entries). It
 serves one to sixteen requests under the same Engine scheduling and reserves output KV to
 completion. A request that allows prefix reuse leaves its lane retained at the exact state of the
 tokens it appended (sliding-window rings, compressor pending pairs, its compressed-KV pages,
@@ -177,15 +179,20 @@ identity: its pages, its tokens and opaque continuation images (slot, DSpark rin
 and calibration) of its frontier and turn checkpoint; a later prompt extending either restores it
 into an empty lane bitwise. The SSD tier behind it (`--kv-disk-*`) is keyed by the artifact's
 tensor content, the page geometry, the continuation layout and the Engram tier's content identity,
-written behind while idle or when RAM needs room and completed at shutdown. A cancelled prefill
+written behind while idle or when RAM needs room and completed at shutdown. With
+`--kv-ram-system-prompts N` it keeps up to N RAM-only system-prompt entries: a chat's prefill
+splits at its system prefix (BOS through the system turn, tools and response format, before the
+first user token), and a missing prefix is stored there (pages and one image, no page copy), so a
+later conversation of that system turn restores it exactly. A cancelled prefill
 that continued a retained lane or tier entry returns the lane to retention at the state it resumed,
 which the continuation made its turn checkpoint. Generation recovery (cycle exit and the
 repeated-reasoning, duplicate-tool and reasoning-limit retries) runs in the native format: the
 failed turn closes empty or with the rejected DSML batch, feedback follows as `<tool_result>` or
 system turns, and a retry resumed at its lane's turn checkpoint keeps it. Chunked execution stays
-off; it has no idle eviction, suspension, system-prompt entries or context-checkpoint ladder. Its DSpark
+off; it has no idle eviction, suspension or context-checkpoint ladder. Its DSpark
 companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–16 run adaptive
-K0. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
+K0, and DSpark rounds report published tokens' log probabilities from their verify columns.
+`--speculation-log` (DSpark) and `--expert-route-profile` write the Flash-Next formats. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse
 or Sage attention.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model

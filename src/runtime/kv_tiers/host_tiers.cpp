@@ -8,8 +8,9 @@
 
 namespace ninfer::runtime::kv_tiers {
 
-HostTiers::HostTiers(std::size_t ram_bytes, std::optional<DiskOpenConfig> disk)
-    : ram_(std::make_unique<KVRamCache>(ram_bytes)) {
+HostTiers::HostTiers(std::size_t ram_bytes, std::uint32_t system_prompt_limit,
+                     std::optional<DiskOpenConfig> disk)
+    : ram_(std::make_unique<KVRamCache>(ram_bytes, system_prompt_limit)) {
     if (disk) {
         disk->ram = ram_.get();
         disk_     = std::make_unique<KVDiskCache>(std::move(*disk));
@@ -24,7 +25,7 @@ HostTiers::~HostTiers() {
 RamStoreResult HostTiers::store(const RamCaptureSource& source, bool may_block,
                                 std::span<const std::uint64_t> keep) {
     const RamStoreResult stored = store_in_ram(*ram_, disk_.get(), source, may_block, keep);
-    if (stored.outcome == RamStoreOutcome::Captured && disk_) {
+    if (stored.outcome == RamStoreOutcome::Captured && disk_ && !source.system_prompt) {
         disk_->note_ram_resident(stored.entry_id, source.disk_entry_id);
         if (!shutdown_) { disk_->request_idle_spill(); }
     }
@@ -53,7 +54,7 @@ void HostTiers::claim_ram(std::uint64_t entry_id) { ram_->claim(entry_id); }
 void HostTiers::release_ram(std::uint64_t entry_id) { ram_->release(entry_id); }
 
 void HostTiers::finish_ram_restore(std::uint64_t entry_id, bool consume) {
-    if (consume) {
+    if (consume && !ram_->is_system_prompt(entry_id)) {
         ram_->consume(entry_id);
         if (disk_) { disk_->forget_ram_resident(entry_id); }
     } else {

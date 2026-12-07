@@ -713,7 +713,8 @@ enter HTTP model-output chunks. Tool grammar is continuously enforced rather tha
 recovery trigger; its normal operation does not emit recovery events.
 
 With `--kv-ram-system-prompts N`, the RAM cache can retain N distinct rendered system prefixes even
-when the first user message differs. The feature defaults to zero/off and shares
+when the first user message differs (DeepSeek-V4.1-Flash: see
+[execution behavior](#execution-behavior)). The feature defaults to zero/off and shares
 `--kv-ram-capacity`; it does not enable disk caching. `/metrics.json` exposes
 `kv_ram.system_prompts` with `limit`, `entries`, `used_bytes`, `restores`, and `evictions`.
 Prometheus exposes the corresponding `ninfer_kv_ram_system_prompt_limit`, `_entries`, `_used_bytes`,
@@ -974,8 +975,8 @@ curl http://127.0.0.1:8080/v1/models \
 | `--ngram-ram-capacity off\|N` | qwen3.8-flash-next: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. deepseek-v4.1-flash: N MiB of unlocked host RAM holding the Engram table's highest-ranked rows (`off` holds none). qwen3.8-27b rejects it | `off`; deepseek-v4.1-flash 4096 |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`. Repeatable once with a distinct address; two addresses resolve roles but two-helper execution is refused ([CLI](cli.md#experimental-flash-next-expert-helper)) | unset |
 | `--expert-helper-roles auto\|ordered` | With two `--expert-helper-pci` addresses only (rejected otherwise): the hot-helper rule ([CLI](cli.md#experimental-flash-next-expert-helper)) | `auto` with two addresses |
-| `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
-| `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
+| `--expert-route-profile PATH` | Flash-Next and DeepSeek-V4.1-Flash: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` ([telemetry](#speculation-and-route-telemetry)) | unset |
+| `--speculation-log PATH` | Flash-Next DFlash2 or DeepSeek-V4.1-Flash DSpark: append numeric lane-round, batch-timing and request statistics as JSONL ([telemetry](#speculation-and-route-telemetry)) | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
 | `--no-thinking` | disable thinking by default | thinking on |
@@ -993,13 +994,19 @@ curl http://127.0.0.1:8080/v1/models \
 | `--greedy` | force exact argmax for all requests | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
 
-### Flash-Next traffic telemetry
+### Speculation and route telemetry
 
 `--expert-route-profile PATH` records unique `(layer, expert)` jobs per packed decode or
 verification round, not token assignments; prefill is excluded and rejected proposals count.
 Its version-1 JSON contains `identity: {model_id, weights_id}`, `uptime_s`, `rounds`,
-`codecs: {nvfp4: {decode_lookups, decode_misses}, f3g32: {decode_lookups, decode_misses}}`,
-`hit_rate`, `miss_bytes`, and integer `decode_lookups[48][512]` in layer-major order.
+`codecs` (per record codec class: `{decode_lookups, decode_misses}`), `hit_rate`, `miss_bytes`, and
+integer `decode_lookups[layers][experts]` in layer-major order. The identity fixes the shape and
+codecs: Flash-Next writes `codecs: {nvfp4, f3g32}` and `decode_lookups[48][512]`;
+DeepSeek-V4.1-Flash writes `codecs: {iq}` (all IQ records, whatever each layer's codecs) and
+`decode_lookups[40][192]` over its kept experts. Its misses are lookups of records in the pinned
+host tail: exact with static residency; with adaptive residency each movement epoch's lookups are
+attributed by the record's location when the epoch is serviced, so only the lookups around a move
+are attributed approximately. The rest of this paragraph describes Flash-Next.
 `hit_rate` is the **global routed-set residency rate**: `(lookups - misses) / lookups` (zero
 before any lookup). With the expert helper enabled, lookups include every distinct helper-owned
 expert routed in that layer/round, and records resident on the helper count as hits.
@@ -1031,9 +1038,13 @@ With `--expert-residency adaptive` each file also holds a `movement` object: `mo
 helper, 2 = host RAM). `tools/parity/qwen3_8_flash_next/movement_replay.py --snapshots` replays the
 policy over such a series and sets the measured serving shares beside the static placement's on
 the same counts; its `--startup-flex-slots` is the `flex-slots-F3=` field of the server's
-`expert-helper tiers` line, which the startup placement's bank order depends on.
+`expert-helper tiers` line, which the startup placement's bank order depends on. DeepSeek's
+snapshots carry no `movement` object (its adaptive residency logs each epoch to stderr), and
+`tools/convert/deepseek_v4_1_flash/route_counts.py --profile` turns them into its compiled
+placement counts.
 
-`--speculation-log PATH` requires DFlash2 (including its K0 rounds). It records no tokens,
+`--speculation-log PATH` requires DFlash2 or, for DeepSeek-V4.1-Flash, DSpark (including its
+K0 rounds). It records no tokens,
 text, client IDs, seeds, or addresses. The Engine's opaque numeric request IDs and batch
 counters are scoped by a JSONL `session` record (`version: 1`) at every open. Each settled
 lane-round records:
@@ -1045,7 +1056,8 @@ lane-round records:
   not be interpreted as rejection.
 - `sampler` (0 greedy, 1 p-less, 2 filtered) and `top1`, one maximum probability from the
   16-way Markov selector's actual proposal law per executed draft column, including columns
-  clipped by extent. Greedy proposal laws are one-hot; K0 has no confidence values.
+  clipped by extent (DeepSeek: the DSpark drafter's 16-candidate law). Greedy proposal laws are
+  one-hot; K0 has no confidence values.
 
 Each settled batch also records one `type: "timing"` record with its `batch`, `c`, executed `k`,
 `helper` placement flag, `split` (the round's helper exchange ran as two pipelined halves),
@@ -1056,7 +1068,10 @@ adds `helper_routes`, `link_r9700_mb` and the per-card fields of
 the [round timing](maintainer/qwen3.8-flash-next-expert-helper.md#round-timing), each measured on
 one card's own clock: `wait_5090_ms` (the 5090 waiting for R9700 partials), `busy_r9700_ms`,
 `wait_r9700_ms` (the R9700 waiting for 5090 requests) and `lead_r9700_ms` (its wait for the
-round's first request).
+round's first request). DeepSeek measures no transfer counters: its timing record holds `batch`,
+`c`, `k`, `helper`, `split: false`, `valid: true` and `replay_ms`, the wall time of the round's
+Program call (drafting, the verify forward, acceptance and their read-back), which is the round
+cost its adaptive table prices; `c` reaches 16.
 
 A `request` record reports `id`, `prompt_tokens`, `output_tokens`, initial `sampler` and
 `temperature`, and `outcome` (0 completed, 1 cancelled, 2 failed). Per-round sampler can differ
@@ -1092,7 +1107,8 @@ proxies rather than ranking yields from different adaptive cohorts. Those proxie
 hold recorded draft paths fixed; changing K can alter both the proposal and the p-less block
 verifier's earlier decisions. They screen tuning candidates, not correctness or speed claims.
 Each cell's `round_timing_ms` gives the mean `timing` fields per executed K (`-split` for
-pipelined rounds).
+pipelined rounds). Its built-in round costs are Flash-Next's measurements; for a DeepSeek log the
+acceptance statistics stand alone, and the cost simulations need its own costs (`--costs`).
 Both diagnostics are available with the same flags in the CLI.
 
 ### Scheduling and cache options
@@ -1393,7 +1409,10 @@ DeepSeek reserves prompt and output KV to completion from a shared pool of up to
 positions, with up to 1,048,576 tokens per request. `--kv-capacity auto` reserves one max context
 rounded up to 64-token pages for each lane and rejects totals above 46,875 pages. With a smaller
 explicit pool, requests that cannot be funded together wait in the FIFO. Adaptive DSpark uses ordinary decode for active
-batches of 13–16; fixed K1–5 still uses block verification.
+batches of 13–16; fixed K1–5 still uses block verification. A DSpark round reports the log
+probabilities of the tokens it publishes from their verify columns (the model's unmodified
+distribution, as in ordinary decode), so a request that asks for `logprobs` keeps speculation on
+for its whole batch.
 A completed or cancelled DeepSeek request that allows prefix reuse leaves its lane retained at the
 exact state of the tokens it appended: its prompt and every published token but the last, or
 every published token when a cancellation lands after a round appended the last one. A request
@@ -1423,7 +1442,24 @@ tier, which reads the whole artifact), the page geometry, the continuation layou
 tier's content identity; entries are written behind while the Engine is idle or RAM needs room,
 and the rest at shutdown, so the tier survives restarts. Execution windows stay off.
 Disposable lanes are not stored. DeepSeek has no idle eviction (`--kv-idle-timeout` is rejected),
-system-prompt entries, live suspension or context-checkpoint ladder.
+live suspension or context-checkpoint ladder.
+
+With `--kv-ram-system-prompts N` beside the RAM tier, DeepSeek also keeps up to N RAM-only
+system-prompt entries. A chat that opens with a system turn and a user turn has a system prefix:
+BOS, the system turn with its reasoning effort line, declared tools and response format, up to
+the first user token. Its prefill step always ends there (an extra step boundary, so the steps
+after it are those of a restored request; a generation-recovery retry's spliced prompt carries no
+system prefix and does not split), and when no entry holds that prefix the
+request stores the lane's state at the split (its pages and one continuation image of 5.8 MB, no
+page copy on the GPU) unless it is disposable, disables prefix reuse or resumed a shorter reused
+prefix. A later conversation
+that shares only the system turn and tools (a new agent or subagent session) restores the entry
+into an empty lane (`reuse_source` `host_ram`, `system_prompt_cache_hit_tokens` the prefix
+length) and prefills only its own turns, exactly as its cold prefill would. Entries are
+restored without being consumed, are never written to the SSD tier and are evicted
+least-recently restored first, only by another system prefix or past N; ordinary entries never
+evict them. A longer retained lane or RAM entry of the same conversation wins over the system
+entry.
 
 A DeepSeek prompt advances one 16,384-token super-chunk per prefill step. With shared pacing
 (`--mixed-forward`, on by default), decode-ready requests run `--mixed-forward-rounds` rounds

@@ -15,8 +15,13 @@
 
 #include <array>
 #include <cstdint>
+#include <string_view>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
+
+// The registered checkpoint identity (the artifact's model and weights ids).
+inline constexpr std::string_view kModelId   = "deepseek-v4.1-flash";
+inline constexpr std::string_view kWeightsId = "gsq-rco-coder";
 
 inline constexpr std::int32_t kHidden = ops::kMhcWidth;
 inline constexpr std::int32_t kLayers = 40;

@@ -24,6 +24,7 @@
 #include "runtime/expert_offload/expert_movement_policy.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -103,6 +104,12 @@ struct ProgramOptions {
     runtime::expert_offload::ExpertResidencyMode expert_residency =
         runtime::expert_offload::ExpertResidencyMode::Static;
     runtime::expert_offload::ExpertMovementParams expert_movement = expert_movement_defaults();
+    // Copies each DSpark round's selector laws to host memory (SpeculativeRound::proposal_q), for
+    // the speculation log.
+    bool proposal_telemetry = false;
+    // --expert-route-profile: the stem beside which the Program reserves its per-start snapshot
+    // directory (runtime::expert_offload::reserve_expert_route_profile); empty for none.
+    std::filesystem::path expert_route_profile;
 };
 
 // A lane: one request's slot, in [0, lanes).
@@ -177,6 +184,17 @@ struct SpeculativeRound {
     std::span<const float> calibration;
     // [B][K]: the drafter's confidence logits c_i.
     std::span<const float> confidence;
+    // [B][K][16] with ProgramOptions::proposal_telemetry (empty otherwise): the probabilities of
+    // each drafted hop's 16 selector candidates, the proposal law the drafter sampled from.
+    std::span<const float> proposal_q;
+    // When a row's sampling sets top_logprobs (empty when no row's does): [B][width] the log
+    // probability of each licensed token under its verify column's unmodified distribution
+    // (temperature 1, no truncation or mask), and [B][width][kTopLogprobs] the column's most
+    // probable ids, descending (lower id on ties), and their log probabilities. Only the first
+    // counts[b] slots of a reporting row are written; every other slot is unspecified.
+    std::span<const float> logprobs;
+    std::span<const std::int32_t> top_ids;
+    std::span<const float> top_logprobs;
 };
 
 /**
@@ -426,16 +444,19 @@ public:
     [[nodiscard]] std::int64_t reserved(Lane lane) const;
 
     /**
-     * Appends the first min(remaining.size(), kSuperChunkTokens) tokens of `remaining` (the
-     * prompt tokens not yet appended, non-empty) to the lane in prefill sub-chunks; when that
-     * completes the prompt, samples the first output token, under `masks` (one row) when given,
-     * and takes, keeps or skips the turn checkpoint as `turn_checkpoint` says (KeepExisting
-     * captures when the lane has none). Throws std::invalid_argument for a closed lane, a token
+     * Appends the first min(remaining.size(), limit) tokens of `remaining` (the prompt tokens not
+     * yet appended, non-empty) to the lane in prefill sub-chunks that start at the lane's
+     * position; when that completes the prompt, samples the first output token, under `masks`
+     * (one row) when given, and takes, keeps or skips the turn checkpoint as `turn_checkpoint`
+     * says (KeepExisting captures when the lane has none). A step that stops short of the
+     * prompt's end leaves the lane's state exact at its new position. Throws
+     * std::invalid_argument for a closed lane, a limit outside 1..kSuperChunkTokens, a token
      * outside the vocabulary or an append beyond the reservation.
      */
     [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining,
                                            TurnCheckpoint turn_checkpoint,
-                                           const RoundMasks* masks = nullptr);
+                                           const RoundMasks* masks = nullptr,
+                                           std::int32_t limit      = kSuperChunkTokens);
 
     /**
      * One decode round: lanes[i] (distinct, open, below its reservation) appends tokens[i], and
@@ -631,6 +652,18 @@ private:
     // decode or verification round and services movement unless held, logging each completed
     // epoch to stderr.
     bool service_expert_movement(bool counted_round);
+    // The settled boundary after a decode or committed verification round: counts the round for
+    // the route profile, writes a snapshot when one is due, and services movement.
+    void finish_counted_round();
+    // With a route profile, publishes a cumulative snapshot: always when `force`, otherwise when
+    // five minutes have passed since the last one. Requires a settled boundary.
+    void write_route_profile(bool force);
+    // With a route profile: reads the lifetime lookups and attributes those since the previous
+    // attribution to the misses when their record now sits in the host tail. Called at every
+    // snapshot and, with adaptive residency, at every completed movement epoch, so a record that
+    // moves is attributed by its location when the epoch is serviced, after the commits made by
+    // then; only the lookups around a move are misattributed. Requires a settled boundary.
+    [[nodiscard]] std::vector<std::int64_t> attribute_route_misses();
 
     const LoadedModel& model_;
     ProgramOptions options_;
@@ -649,8 +682,22 @@ private:
     // Owns optional stamps borrowed by Forward and captured by the graphs.
     std::unique_ptr<DecodeRoundTiming> round_timing_;
 #endif
-    // Adaptive residency: the lifetime decode/verification lookups, I64 [192, 40].
+    // Adaptive residency or a route profile: the lifetime decode/verification lookups,
+    // I64 [192, 40].
     DeviceBuffer route_counts_;
+    // The route profile's per-start snapshot directory (empty: off), its next snapshot's
+    // sequence, the decode and verification rounds counted since construction, and the times of
+    // the Program's start and of its last snapshot.
+    std::filesystem::path route_profile_directory_;
+    std::uint64_t route_profile_sequence_ = 0;
+    std::uint64_t route_profile_rounds_   = 0;
+    std::chrono::steady_clock::time_point route_profile_started_;
+    std::chrono::steady_clock::time_point route_profile_written_;
+    // The lookups attributed so far, I64 [192, 40] on the host, and the misses and their record
+    // bytes among them.
+    std::vector<std::int64_t> route_profile_attributed_;
+    std::uint64_t route_profile_misses_     = 0;
+    std::uint64_t route_profile_miss_bytes_ = 0;
     std::unique_ptr<Forward> forward_;
     // Per-lane penalty counts, I32 [129280, lanes].
     DeviceBuffer token_counts_;

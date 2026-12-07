@@ -29,9 +29,9 @@
 #    include "runtime/expert_offload/expert_helper_set.h"
 #endif
 
-#include <cuda_runtime.h> // cudaStream_t
+#include "runtime/speculation/speculation_log.h"
 
-#include "runtime/speculation_log.h"
+#include <cuda_runtime.h> // cudaStream_t
 
 #include <array>
 #include <chrono>
@@ -47,6 +47,17 @@
 #include <vector>
 
 namespace ninfer::targets::qwen3_8_flash_next {
+
+// The shared speculation log's record vocabulary (runtime/speculation/speculation_log.h).
+using runtime::speculation::LoggedOutcome;
+using runtime::speculation::LoggedRoundTiming;
+using runtime::speculation::LoggedSampler;
+using runtime::speculation::LoggedSpeculationRequest;
+using runtime::speculation::LoggedSpeculationRound;
+using runtime::speculation::logged_sampler;
+using runtime::speculation::SpeculationLog;
+using runtime::speculation::SpeculationLogRecord;
+static_assert(static_cast<std::size_t>(kDflashMaxK) <= runtime::speculation::kLoggedMaxDraftTokens);
 
 // What the startup record pass leaves: the pinned host store the 5090 reads through mapped memory
 // and, with a helper, its fixed pools filled with P and the H mirrors filled in the KV pool.

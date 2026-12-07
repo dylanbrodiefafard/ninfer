@@ -50,6 +50,13 @@ public:
     [[nodiscard]] PromptSummary summary() const;
     // The prompt's token ids; empty for an empty prompt. Valid while the prompt is unchanged.
     [[nodiscard]] std::span<const TokenId> token_ids() const noexcept;
+    // For a chat that opens with a system turn followed by a user turn: the positions of its
+    // rendered system prefix (BOS, the system turn with its reasoning effort, tools and response
+    // format), which ends before the first user token. Every conversation that renders the same
+    // system turn, tools, thinking mode and effort shares these tokens, so the Engine may keep
+    // their state for a later conversation (--kv-ram-system-prompts). nullopt otherwise,
+    // including token prompts.
+    [[nodiscard]] std::optional<std::uint32_t> system_prompt_frontier() const noexcept;
     [[nodiscard]] double prepare_seconds() const noexcept;
     // The generation-recovery context of a text-only thinking chat (prepare) or of a splice of
     // one; nullptr otherwise.

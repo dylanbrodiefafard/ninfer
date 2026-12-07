@@ -239,6 +239,10 @@ public:
 
     [[nodiscard]] const ExpertPlacementPlan& plan() const noexcept { return plan_; }
 
+    // Whether record `record` (layer * 192 + expert) lives in the pinned host tail now: its
+    // directory location with adaptive residency, its plan tier otherwise.
+    [[nodiscard]] bool host_resident(std::int32_t record) const;
+
     // The DSpark stage's table (Dspark routing); std::logic_error without the companion.
     [[nodiscard]] const ops::IqExpertTable& dspark_table(std::int32_t stage) const;
 

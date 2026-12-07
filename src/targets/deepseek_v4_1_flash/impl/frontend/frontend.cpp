@@ -10,6 +10,7 @@
 #include <cctype>
 #include <chrono>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,6 +32,8 @@ struct PreparedPromptData {
     std::shared_ptr<const runtime::GenerationRecoveryContext> recovery;
     // The prompt is a generation-recovery splice (splice_recovery_prompt).
     bool recovery_splice = false;
+    // PreparedPrompt::system_prompt_frontier.
+    std::optional<std::uint32_t> system_prompt_frontier;
 };
 
 namespace {
@@ -162,6 +165,15 @@ PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input
     data.starts_in_reasoning =
         !data.token_ids.empty() && data.token_ids.back() == fi::kThinkOpenToken;
     data.tools = std::move(options.tools);
+    if (rendered.system_prefix) {
+        // Client text never encodes as an added token, so the first user token is the user
+        // turn's framing.
+        const auto user = std::find(data.token_ids.begin(), data.token_ids.end(), fi::kUserToken);
+        if (user == data.token_ids.end()) {
+            throw std::logic_error("DeepSeek frontend: a system prefix without its user turn");
+        }
+        data.system_prompt_frontier = static_cast<std::uint32_t>(user - data.token_ids.begin());
+    }
     return data;
 }
 
@@ -230,6 +242,10 @@ PromptSummary PreparedPrompt::summary() const {
 std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
     if (data_ == nullptr) { return {}; }
     return data_->token_ids;
+}
+
+std::optional<std::uint32_t> PreparedPrompt::system_prompt_frontier() const noexcept {
+    return data_ == nullptr ? std::nullopt : data_->system_prompt_frontier;
 }
 
 double PreparedPrompt::prepare_seconds() const noexcept {

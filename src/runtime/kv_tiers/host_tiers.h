@@ -23,10 +23,12 @@ namespace ninfer::runtime::kv_tiers {
 
 class HostTiers {
 public:
-    // Opens a RAM tier of `ram_bytes` and, with `disk`, the SSD tier behind it (its `ram` member
-    // is set here). Propagates the tiers' construction failures, among them a FINGERPRINT
-    // mismatch of the disk directory.
-    HostTiers(std::size_t ram_bytes, std::optional<DiskOpenConfig> disk);
+    // Opens a RAM tier of `ram_bytes` holding at most `system_prompt_limit` system-prompt entries
+    // (KVRamCache) and, with `disk`, the SSD tier behind it (its `ram` member is set here).
+    // Propagates the tiers' construction failures, among them a FINGERPRINT mismatch of the disk
+    // directory.
+    HostTiers(std::size_t ram_bytes, std::uint32_t system_prompt_limit,
+              std::optional<DiskOpenConfig> disk);
     // The disk tier, which reads the RAM tier, stops first.
     ~HostTiers();
 
@@ -40,9 +42,10 @@ public:
     // Null without the SSD tier.
     [[nodiscard]] KVDiskCache* disk() noexcept { return disk_.get(); }
 
-    // store_in_ram, then a captured entry is noted for spilling to the SSD tier (under its
-    // source's disk_entry_id, so the disk tier extends that entry) and, unless the tiers are
-    // shutting down, the idle spill is requested.
+    // store_in_ram, then a captured entry other than a system prompt (system-prompt entries stay
+    // RAM-only) is noted for spilling to the SSD tier (under its source's disk_entry_id, so the
+    // disk tier extends that entry) and, unless the tiers are shutting down, the idle spill is
+    // requested.
     [[nodiscard]] RamStoreResult store(const RamCaptureSource& source, bool may_block,
                                        std::span<const std::uint64_t> keep);
 
@@ -58,6 +61,7 @@ public:
     void claim_ram(std::uint64_t entry_id);
     void release_ram(std::uint64_t entry_id);
     // Consumes the restored entry (the request continues it) or releases it for later restores.
+    // A system-prompt entry is never consumed: every conversation of that system turn restores it.
     void finish_ram_restore(std::uint64_t entry_id, bool consume);
     [[nodiscard]] bool claim_disk(std::uint64_t entry_id, PrefixHash128 hash_f,
                                   std::uint32_t frontier, std::uint32_t reuse_base,
