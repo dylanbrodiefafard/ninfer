@@ -829,7 +829,10 @@ and mapped counts still describe device allocations only.
 
 Live RAM continuations borrow secured contiguous arena credits. They are excluded from prefix
 lookup, optional eviction and disk spill. RAM occupancy includes credits and live images once,
-including transfer-held capacity. Suspension retains GPU pages until capture completion; resume
+including transfer-held capacity. Securing a credit evicts unclaimed ordinary entries first, then
+retained system prefixes, least recently restored first, and only when no retired block still
+waits for its copy fence; a credit that cannot fit even after every evictable entry is gone fails
+without evicting anything, so the shrinking grants that callers probe keep the prefix tier. Suspension retains GPU pages until capture completion; resume
 restores the exact mapped-page floor into independent pages and can select another physical lane.
 Window shrink releases only unused entitlement, preserving mapped pages and speculative headroom.
 
