@@ -204,11 +204,13 @@ struct PrefillStep {
 };
 
 /** Whether the prefill_step that completes a prompt takes the lane's turn checkpoint at the
- *  prompt's last position minus one (Capture) or leaves the lane's existing checkpoint in place
- *  (KeepExisting; a lane without one captures). A generation-recovery splice that rewinds its
- *  lane to the turn checkpoint of the prompt it retries keeps it, since the client's next turn
- *  extends it and no later turn shares the splice's own last position. */
-enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting };
+ *  prompt's last position minus one (Capture), leaves the lane's existing checkpoint in place
+ *  (KeepExisting; a lane without one captures), or takes none and leaves the lane's checkpoint
+ *  unchanged (Skip). A generation-recovery splice that rewinds its lane to the turn checkpoint of
+ *  the prompt it retries keeps it, since the client's next turn extends it and no later turn
+ *  shares the splice's own last position. A disposable turn (cache_write false) suppresses
+ *  future-reuse captures and skips it. */
+enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting, Skip };
 
 /**
  * Owns the request state of `lanes` lanes, the forward workspace and graphs, the Engram feeder and
@@ -355,9 +357,10 @@ public:
     // need no copy: the pool is append-only, and rows at positions P - 1 and later stay invisible
     // until a forward at those positions rewrites them. So a later request whose prompt shares only
     // the first P - 1 tokens (a re-rendered generation opener, a turn whose reasoning was dropped,
-    // a regenerated reply) resumes there exactly. A prompt of one token takes none, and a step
-    // given TurnCheckpoint::KeepExisting keeps an existing one. The checkpoint lasts until the next
-    // completed prompt that captures, checkpoint_position or the lane's close.
+    // a regenerated reply) resumes there exactly. A prompt of one token takes none, a step given
+    // TurnCheckpoint::KeepExisting keeps an existing one, and one given Skip takes none. The
+    // checkpoint lasts until the next completed prompt that captures, checkpoint_position or the
+    // lane's close.
 
     // The lane's turn checkpoint position, if any.
     [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
@@ -425,7 +428,7 @@ public:
      * Appends the first min(remaining.size(), kSuperChunkTokens) tokens of `remaining` (the
      * prompt tokens not yet appended, non-empty) to the lane in prefill sub-chunks; when that
      * completes the prompt, samples the first output token, under `masks` (one row) when given,
-     * and takes or keeps the turn checkpoint as `turn_checkpoint` says. Throws
+     * and takes, keeps or skips the turn checkpoint as `turn_checkpoint` says. Throws
      * std::invalid_argument for a closed lane, a token outside the vocabulary or an append beyond
      * the reservation.
      */

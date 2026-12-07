@@ -169,7 +169,8 @@ tokens it appended (sliding-window rings, compressor pending pairs, its compress
 Engram history, DSpark rings and calibration, committed tokens) for exact-prefix reuse at that
 frontier, or at a turn checkpoint (a slot and DSpark-ring snapshot at its last prompt's final
 position minus one; the append-only pool needs no page copy); disposable turns fork it into
-another lane, and admission releases retained lanes, disposable first, then least recently used.
+another lane and take no turn checkpoint of their own, and admission releases retained lanes,
+disposable first, then least recently used.
 Its opt-in RAM tier (`--kv-ram-capacity`, recommended 8 GiB, at most 16 GiB) stores a cache-writing
 lane before admission releases it, in the shared tiers of `src/runtime/kv_tiers` with a token-only
 identity: its pages, its tokens and opaque continuation images (slot, DSpark rings, Engram history

@@ -1004,7 +1004,9 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         throw std::invalid_argument("DeepSeek program: the prompt exceeds the lane's reservation");
     }
     validate_tokens(remaining.first(n));
-    const TurnCheckpoint completing = l.checkpoint ? turn_checkpoint : TurnCheckpoint::Capture;
+    const TurnCheckpoint completing =
+        turn_checkpoint == TurnCheckpoint::KeepExisting && !l.checkpoint ? TurnCheckpoint::Capture
+                                                                         : turn_checkpoint;
     PrefillStep step;
     step.consumed    = static_cast<std::int32_t>(n);
     step.complete    = n == remaining.size();

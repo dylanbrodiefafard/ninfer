@@ -1153,10 +1153,13 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     entry.appended       = reuse;
     entry.output         = output;
     entry.reserve_tokens = base.reserve_tokens_;
-    // A splice that rewinds its own retained lane to the turn checkpoint keeps it: that checkpoint
-    // predates the request (the retried prompt's), and the client's next turn extends it. A splice
-    // resumed anywhere else takes its own, as any prompt does.
-    entry.turn_checkpoint = base.recovery_splice_ && at_checkpoint &&
+    // A disposable turn suppresses future-reuse captures: its retained branch has no turn
+    // checkpoint, so no later request resumes it below its frontier. A splice that rewinds its own
+    // retained lane to the turn checkpoint keeps it: that checkpoint predates the request (the
+    // retried prompt's), and the client's next turn extends it. A splice resumed anywhere else
+    // takes its own, as any prompt does.
+    entry.turn_checkpoint = !base.cache_write_ ? TurnCheckpoint::Skip
+                            : base.recovery_splice_ && at_checkpoint &&
                                     owned.summary().reuse_source == PrefixReuseSource::VramResident
                                 ? TurnCheckpoint::KeepExisting
                                 : TurnCheckpoint::Capture;
