@@ -28,11 +28,13 @@ namespace ninfer::targets::deepseek_v4_1_flash {
 inline constexpr std::int32_t kDsparkProjectColumns = 132;
 
 /**
- * The drafter's device buffers for up to `lanes` rows of one draft block (T = 5 B columns).
- * `inputs` I32 [T, 4] holds the block's token ids, positions, lanes and window ends (views of its
- * rows, each 5 lanes apart), and `row_inputs` I32 [B, 2] the anchors and anchor positions; one
- * copy uploads each. The outputs (drafts I32 [K, B], selectors [16, K, B] and confidence logits
- * FP32 [K, B]) are laid out with K = the call's hops, from the same base addresses.
+ * The drafter's device buffers for up to B = `lanes` rows of one draft block (T = 5 B columns).
+ * `inputs` I32 [T', 4] holds the block's token ids, positions, lanes and window ends, and
+ * `row_inputs` I32 [B', 2] the anchors and anchor positions, each the first T (or B) words of
+ * one row. T' and B' round T and B up to a multiple of four words, so every view is 16-byte
+ * aligned; one pitched copy uploads each block. The outputs (drafts I32 [K, B], selectors
+ * [16, K, B] and confidence logits FP32 [K, B]) are laid out with K = the call's hops, from the
+ * same base addresses.
  */
 struct DsparkBuffers {
     Tensor inputs;
