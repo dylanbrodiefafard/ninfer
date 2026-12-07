@@ -162,7 +162,9 @@ lists the mapping) with completion reservation and chunked execution off:
   The only earlier frontier is the turn checkpoint (`RestoreTurnCheckpoint`): the prefill step
   that completes a prompt of P positions snapshots the fixed slot and DSpark rings as their state
   at P - 1, and the append-only pool needs no page copy to rewind there. `cache_write: false` forks the lane
-  (`Program::fork_lane`: slot, DSpark rings and page copies) into another free lane; where no fork can ever fit (one lane, or a pool smaller than the
+  (`Program::fork_lane`: slot, DSpark rings and page copies) into another free lane. A disposable
+  turn's prefill, forked or cold, takes no turn checkpoint (`TurnCheckpoint::Skip`: disposable
+  turns suppress future-reuse captures). Where no fork can ever fit (one lane, or a pool smaller than the
   source plus the fork) it plans cold. A cancelled prefill closes its lane. Without host tiers a retained lane's capture
   stores nothing, `preserve_retained_lane` is unreachable, and admission evicts retained lanes,
   disposable first, then least recently used.

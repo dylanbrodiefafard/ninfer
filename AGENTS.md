@@ -169,7 +169,8 @@ tokens it appended (sliding-window rings, compressor pending pairs, its compress
 Engram history, DSpark rings and calibration, committed tokens) for exact-prefix reuse at that
 frontier, or at a turn checkpoint (a slot and DSpark-ring snapshot at its last prompt's final
 position minus one; the append-only pool needs no page copy); disposable turns fork it into
-another lane, and admission releases retained lanes, disposable first, then least recently used.
+another lane and take no turn checkpoint of their own, and admission releases retained lanes,
+disposable first, then least recently used.
 It has no RAM or SSD tiers, idle eviction, suspension or context-checkpoint ladder. Its DSpark
 companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–16 run adaptive
 K0. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
