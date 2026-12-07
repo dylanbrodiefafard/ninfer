@@ -1273,10 +1273,9 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
         draft_rows[i]     = anchors[static_cast<std::size_t>(i)];
         draft_rows[b + i] = p;
     }
-    DsparkBuffers& db = dspark_->buffers();
-    const std::size_t block_pitch =
-        static_cast<std::size_t>(db.token_ids.ne[0]) * sizeof(std::int32_t);
-    const std::size_t row_pitch = static_cast<std::size_t>(db.anchors.ne[0]) * sizeof(std::int32_t);
+    DsparkBuffers& db      = dspark_->buffers();
+    const auto block_pitch = static_cast<std::size_t>(db.inputs.nb[1]);
+    const auto row_pitch   = static_cast<std::size_t>(db.row_inputs.nb[1]);
     CUDA_CHECK(cudaMemcpy2DAsync(db.inputs.data, block_pitch, draft_inputs,
                                  static_cast<std::size_t>(block) * sizeof(std::int32_t),
                                  static_cast<std::size_t>(block) * sizeof(std::int32_t), 4,
