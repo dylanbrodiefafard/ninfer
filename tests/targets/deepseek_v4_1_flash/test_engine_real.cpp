@@ -50,6 +50,18 @@
 //
 // Every tier Engine reports no execution window: chunked execution stays off with RAM on.
 //
+// With --prefill it runs the prefill-boundary cases instead:
+//
+//   - prefill interruption: on an Engine of two lanes with shared prefill pacing, a 600-token
+//     request submitted once a 100,000-token prefill has completed its first super-chunk runs on
+//     the spare lane between two of its steps and finishes before that prefill does; both equal
+//     their solo runs bitwise, and the short request's time to first token is reported;
+//   - cancelled-prefill revert: on one-lane Engines (one plain, one with adaptive DSpark), a
+//     request that continues a retained lane at its frontier, or at its turn checkpoint, and is
+//     cancelled after its first super-chunk returns the lane to that state; the next continuation
+//     reuses it there and equals, bitwise, the same continuation computed before the cancellation
+//     from an identical state.
+//
 // The disk directory is created under TMPDIR (the disk tier tests run on the NVMe project pool).
 //
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
@@ -84,11 +96,16 @@ namespace {
 
 using Tokens = std::vector<ninfer::TokenId>;
 
-constexpr std::uint32_t kLanes           = 4;
-constexpr std::uint32_t kContext         = 20480;
-constexpr std::uint32_t kShortPrompt     = 600;
-constexpr std::uint32_t kShortOutputs    = 32;
-constexpr std::uint32_t kLongPrompt      = 18000; // two prefill steps
+constexpr std::uint32_t kLanes        = 4;
+constexpr std::uint32_t kContext      = 20480;
+constexpr std::uint32_t kShortPrompt  = 600;
+constexpr std::uint32_t kShortOutputs = 32;
+constexpr std::uint32_t kLongPrompt   = 18000; // two prefill steps
+// The Engine's prefill step (super-chunk), and the suffix of a cancelled prefill: past two steps,
+// so the step during which the cancellation lands does not complete the prompt.
+constexpr std::uint32_t kPrefillStep     = 16384;
+constexpr std::uint32_t kCancelSuffix    = 2 * kPrefillStep + 300;
+constexpr std::uint32_t kCancelContext   = 36864;
 constexpr std::uint32_t kWaitPrompt      = 12000;
 constexpr std::uint32_t kWaitOutputs     = 16;
 constexpr std::uint32_t kReasoningBudget = 8;
@@ -424,6 +441,147 @@ void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
     }
     std::cout << "turn checkpoint: regenerated, forked and consumed at position " << kBoundary
               << (same_placement ? "; equal to the cold requests\n" : "\n");
+}
+
+void prefill_interruption(const char* artifact, const char* engram) {
+    constexpr std::uint32_t kOwnerPrompt  = 100000;
+    constexpr std::uint32_t kOwnerOutputs = 16;
+    constexpr std::uint32_t kInterContext = 102400;
+    ninfer::EngineOptions options         = engine_options(artifact, engram, 2 * kInterContext);
+    options.max_concurrency               = 2;
+    options.max_context                   = kInterContext;
+    // Shared pacing: decode rounds and short prefills run between the owner's super-chunks.
+    options.mixed_forward = ninfer::EngineOptions{}.mixed_forward;
+    ninfer::Engine engine(options);
+    const bool same_placement = stable_arithmetic(options);
+
+    const Tokens owner_prompt = prompt_tokens(kOwnerPrompt, 900);
+    const Tokens short_prompt = prompt_tokens(kShortPrompt, 901);
+    const ninfer::GenerationResult owner_solo =
+        run(engine, owner_prompt, cold_greedy(kOwnerOutputs), "solo 100,000-token request");
+    const ninfer::GenerationResult short_solo =
+        run(engine, short_prompt, cold_greedy(kShortOutputs), "solo short request");
+
+    const std::uint64_t base = engine.runtime_stats().computed_prefill_tokens;
+    ninfer::GenerationHandle owner =
+        engine.submit(engine.prepare_tokens(owner_prompt, false), cold_greedy(kOwnerOutputs));
+    while (engine.runtime_stats().computed_prefill_tokens < base + 16384) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const ninfer::GenerationResult interrupting =
+        run(engine, short_prompt, cold_greedy(kShortOutputs), "interrupting request");
+    const std::uint64_t computed         = engine.runtime_stats().computed_prefill_tokens - base;
+    const ninfer::GenerationResult owned = owner.wait();
+    require(owned.finish_reason == ninfer::FinishReason::OutputLimit &&
+                owned.generated_token_ids.size() == kOwnerOutputs,
+            "interrupted owner: output limit");
+    require(computed < kOwnerPrompt + kShortPrompt,
+            "the short request did not finish before the long prefill completed");
+    if (same_placement) {
+        require_equal(owned.generated_token_ids, owner_solo.generated_token_ids,
+                      "interrupted owner against its solo run");
+        require_equal(interrupting.generated_token_ids, short_solo.generated_token_ids,
+                      "interrupting request against its solo run");
+    }
+    std::cout << "prefill interruption: short request finished after " << computed
+              << " prefill tokens; its time to first token "
+              << interrupting.timings.first_token_seconds << " s (solo "
+              << short_solo.timings.first_token_seconds << " s); owner first token "
+              << owned.timings.first_token_seconds << " s (solo "
+              << owner_solo.timings.first_token_seconds << " s)"
+              << (same_placement ? "; both equal to their solo runs\n" : "\n");
+}
+
+// Submits `prompt` and cancels it once its first prefill step has run; the step continues a
+// retained lane, so the cancelled request publishes nothing and the lane must return to the state
+// that step resumed. Engine::generate polls the cancellation view every 10 ms while the worker
+// starts the next step at once, so the cancellation usually lands during the second step and takes
+// effect at its boundary: the suffix after `reused` must outlast two steps, or that boundary
+// completes the prompt.
+void cancel_after_first_step(ninfer::Engine& engine, const Tokens& prompt, std::size_t reused,
+                             const std::string& label) {
+    if (prompt.size() - reused <= std::size_t{2} * kPrefillStep) {
+        throw std::logic_error(label + ": the cancelled suffix does not outlast two prefill steps");
+    }
+    const std::uint64_t prefilled = engine.runtime_stats().computed_prefill_tokens;
+    const ninfer::CancellationView cancel(
+        [&] { return engine.runtime_stats().computed_prefill_tokens > prefilled; });
+    const ninfer::GenerationResult cancelled =
+        engine.generate(engine.prepare_tokens(prompt, false), greedy(16), nullptr, cancel);
+    const std::uint64_t computed = engine.runtime_stats().computed_prefill_tokens - prefilled;
+    require(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
+                cancelled.generated_token_ids.empty() && computed < prompt.size() - reused,
+            label + ": the prefill was not cancelled before its prompt completed");
+}
+
+void cancel_revert(const char* artifact, const char* engram, bool dspark) {
+    ninfer::EngineOptions options = engine_options(artifact, engram, kCancelContext);
+    options.max_concurrency       = 1;
+    options.max_context           = kCancelContext;
+    if (dspark) {
+        options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
+        options.speculative.draft_tokens   = 5;
+        options.speculative.adaptive_draft = true;
+    }
+    ninfer::Engine engine(options);
+    const bool same_placement      = stable_arithmetic(options);
+    const std::string engine_label = dspark ? "DSpark revert" : "revert";
+
+    // Frontier: the reference continuation runs from the first turn's retained state; the first
+    // turn then runs again (cold: the lane holds the reference turn) to rebuild that same state,
+    // which the cancelled request continues.
+    const Tokens head = prompt_tokens(kShortPrompt, 800);
+    const Tokens reply =
+        run(engine, head, greedy(kShortOutputs), engine_label + " first turn").generated_token_ids;
+    const std::size_t frontier = head.size() + reply.size() - 1;
+    const Tokens next_tail     = suffix_tokens(300, 801);
+    const Tokens next          = concat({&head, &reply, &next_tail});
+    const ninfer::GenerationResult reference =
+        run(engine, next, greedy(kShortOutputs), engine_label + " reference continuation");
+    require_reused(reference, frontier, engine_label + " reference continuation");
+    const ninfer::GenerationResult rebuilt =
+        run(engine, head, greedy(kShortOutputs), engine_label + " rebuilt first turn");
+    require(rebuilt.reused_prompt_tokens == 0,
+            engine_label + ": the first turn did not rerun cold");
+    if (same_placement) {
+        require_equal(rebuilt.generated_token_ids, reply, engine_label + " rebuilt first turn");
+    }
+    const Tokens long_tail = suffix_tokens(kCancelSuffix, 802);
+    cancel_after_first_step(engine, concat({&head, &reply, &long_tail}), frontier,
+                            engine_label + " frontier");
+    const ninfer::GenerationResult resumed =
+        run(engine, next, greedy(kShortOutputs), engine_label + " continuation after revert");
+    require_reused(resumed, frontier, engine_label + " continuation after the cancelled prefill");
+    if (same_placement) {
+        require_equal(resumed.generated_token_ids, reference.generated_token_ids,
+                      engine_label + " continuation after the cancelled prefill");
+    }
+
+    // Turn checkpoint: a 300-token reply wraps the rings past the prompt end; the regenerated
+    // prompt resumes at the checkpoint, and so does a diverged prompt that is cancelled. The lane
+    // returns to the checkpoint, from which the regenerated prompt resumes again.
+    constexpr std::uint32_t kShared = 1000;
+    const Tokens prompt             = prompt_tokens(kShared + 1, 810);
+    const Tokens shared(prompt.begin(), prompt.begin() + kShared);
+    (void)run(engine, prompt, greedy(300), engine_label + " long reply");
+    const ninfer::GenerationResult regenerated =
+        run(engine, prompt, greedy(kShortOutputs), engine_label + " regenerated reply");
+    require(regenerated.prefix_reuse_path == ninfer::PrefixReusePath::RestoreTurnCheckpoint,
+            engine_label + ": the regenerated reply did not resume at the turn checkpoint");
+    require_reused(regenerated, kShared, engine_label + " regenerated reply");
+    const Tokens diverged_tail = suffix_tokens(kCancelSuffix, 811);
+    cancel_after_first_step(engine, concat({&shared, &diverged_tail}), kShared,
+                            engine_label + " turn checkpoint");
+    const ninfer::GenerationResult again =
+        run(engine, prompt, greedy(kShortOutputs), engine_label + " regenerated after revert");
+    require_reused(again, kShared, engine_label + " regenerated after the cancelled prefill");
+    if (same_placement) {
+        require_equal(again.generated_token_ids, regenerated.generated_token_ids,
+                      engine_label + " regenerated after the cancelled prefill");
+    }
+    std::cout << engine_label << ": cancelled prefills returned the lane to its frontier ("
+              << frontier << ") and turn checkpoint (" << kShared << ")"
+              << (same_placement ? "; continuations equal to their references\n" : "\n");
 }
 
 void chat(ninfer::Engine& engine) {
@@ -833,14 +991,21 @@ int main(int argc, char** argv) {
                      "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM are required\n";
         return 77;
     }
-    const bool tiers = argc == 2 && std::string_view(argv[1]) == "--kv-tiers";
-    if (argc > 1 && !tiers) {
-        std::cerr << "usage: " << argv[0] << " [--kv-tiers]\n";
+    const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view();
+    if (argc > 2 || (argc == 2 && mode != "--kv-tiers" && mode != "--prefill")) {
+        std::cerr << "usage: " << argv[0] << " [--kv-tiers | --prefill]\n";
         return 2;
     }
     try {
-        if (tiers) {
+        if (mode == "--kv-tiers") {
             kv_tiers(artifact, engram);
+            std::cout << "PASS\n";
+            return 0;
+        }
+        if (mode == "--prefill") {
+            prefill_interruption(artifact, engram);
+            cancel_revert(artifact, engram, false);
+            cancel_revert(artifact, engram, true);
             std::cout << "PASS\n";
             return 0;
         }

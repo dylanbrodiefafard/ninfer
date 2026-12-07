@@ -3501,7 +3501,7 @@ int test_recovery_prompt_splice(const Frontend& frontend) {
     user.parts.push_back(
         ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "x", .media = {}});
     source.messages.push_back(std::move(user));
-    const auto recovery = ninfer::targets::qwen3_6::GenerationRecoveryContext::analyze(source);
+    const auto recovery = ninfer::runtime::GenerationRecoveryContext::analyze(source);
     ninfer::ChatMessage notice;
     notice.role = ninfer::ChatRole::System;
     notice.parts.push_back(
@@ -3652,7 +3652,7 @@ int test_official_recovery_splice() {
         ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "answer", .media = {}});
     input.messages.push_back(std::move(user));
     input.messages.push_back(std::move(assistant));
-    const auto recovery       = ninfer::targets::qwen3_6::GenerationRecoveryContext::analyze(input);
+    const auto recovery       = ninfer::runtime::GenerationRecoveryContext::analyze(input);
     const auto prepared       = frontend.prepare(recovery->input());
     const auto& prepared_data = FrontendFactory::inspect(prepared);
     const auto prologue_ids = tokenizer.encode(ninfer::targets::qwen3_6::kRecoveryThinkingPrologue);
@@ -3694,8 +3694,7 @@ int test_official_recovery_splice() {
     const auto bound = frontend.recovery_prompt_token_bound(prepared, *recovery);
     auto prefix      = prepared_data.token_ids;
     for (std::uint32_t attempt = 1;
-         attempt <= ninfer::targets::qwen3_6::GenerationRecoveryContext::maximum_attempts;
-         ++attempt) {
+         attempt <= ninfer::runtime::GenerationRecoveryContext::maximum_attempts; ++attempt) {
         const auto insert = recovery->recovery_insert({}, attempt);
         const auto spliced =
             frontend.splice_recovery_prompt(prefix, recovery->input(), insert, recovery, true);

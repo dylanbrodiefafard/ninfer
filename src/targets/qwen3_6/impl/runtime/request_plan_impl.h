@@ -228,7 +228,7 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
         (base->summary.effective_output_tokens ? base->summary.effective_output_tokens - 1U : 0U);
     if (prompt.generation_recovery && base->sampling.p_less) {
         base->summary.service_work_quanta +=
-            qwen3_6::GenerationRecoveryContext::maximum_attempts *
+            runtime::GenerationRecoveryContext::maximum_attempts *
             (schedule::prefill_chunk_count(reserved_context_tokens,
                                            prefill_step_tokens(runtime::PrefillPace::Shared)) +
              2ULL);
@@ -377,7 +377,7 @@ void ProgramImplCore::finish_request_plan(RequestPlanImpl& plan, const ResidentS
         plan.rewrite_checkpoint_capture, plan.capture_system_prompt);
     if (prompt.generation_recovery && plan.sampling.p_less) {
         plan.summary.service_work_quanta +=
-            qwen3_6::GenerationRecoveryContext::maximum_attempts *
+            runtime::GenerationRecoveryContext::maximum_attempts *
             (schedule::prefill_chunk_count(plan.summary.prompt_tokens +
                                                (plan.summary.effective_output_tokens == 0
                                                     ? 0U

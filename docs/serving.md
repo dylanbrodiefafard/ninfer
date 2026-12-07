@@ -658,6 +658,21 @@ completion usage. Both recovery causes share the same maximum of two retries. Re
 with media, raw output, disabled thinking, or non-p-less sampling do not use reasoning retries.
 Temperature-zero generation does not trigger the reasoning detector.
 
+`deepseek-v4.1-flash/gsq-rco-coder` runs the same recovery in its native chat format. A retry
+closes the open turn as an assistant turn with empty reasoning and content (`</think>` and the
+end-of-sentence token); a duplicate-tool retry closes it with the rejected DSML call batch, each
+call answered by a `<tool_result>` feedback block in the following user turn, and a reasoning
+retry appends the engine notice as a mid-conversation system turn. The generation header
+follows. Each splice equals the native render of the conversation with those turns added: without
+tools or preserved reasoning, the failed turn's header becomes the closed
+`<｜Assistant｜></think>` the encoder gives an assistant turn before the notice (a conversation
+that ends with tool results keeps the reasoning-kept splice instead). The retry resumes the
+retained lane at its turn checkpoint (the prompt's last position minus one), so it prefills only
+the closing turn, the feedback and the header, and keeps that checkpoint, so the client's next
+turn, which re-renders the original conversation, reuses it. The cycle
+exit never excludes the dedicated `</think>` token or a stop token. DeepSeek has no reasoning
+replay, so framing repair never triggers.
+
 Explicit caller string/token stops and cancellation terminate without a recovery retry.
 A natural model end-of-turn can still expose a confirmed duplicate call and trigger recovery.
 
@@ -1409,6 +1424,18 @@ tier's content identity; entries are written behind while the Engine is idle or 
 and the rest at shutdown, so the tier survives restarts. Execution windows stay off.
 Disposable lanes are not stored. DeepSeek has no idle eviction (`--kv-idle-timeout` is rejected),
 system-prompt entries, live suspension or context-checkpoint ladder.
+
+A DeepSeek prompt advances one 16,384-token super-chunk per prefill step. With shared pacing
+(`--mixed-forward`, on by default), decode-ready requests run `--mixed-forward-rounds` rounds
+between the steps of a prompt whose remainder is at least `--mixed-forward-min-tokens`, and a
+short text prompt (below that threshold, no media) may start on a spare lane whose pages fit
+without releasing a retained lane, between two steps of a long one; the long prompt keeps its
+lane and state and must advance a step before the next interruption. A request that continued a
+retained lane or a RAM/SSD entry and is cancelled during its prefill returns that lane to
+retention at the state it resumed (its frontier, or its turn checkpoint), so the next turn reuses
+it. A continuation at the frontier makes that state the lane's turn checkpoint when it starts, so
+after a revert, until the lane's next completed prompt, a request that shares only the tokens
+before the previous prompt's last position (a regenerated reply) cannot resume on that lane.
 
 qwen3.8-flash-next runs the same scheduler with its own Program: an ordinary decode round replays
 one graph; DFlash2 uses two graphs around the host n-gram gather, over all decode-ready lanes

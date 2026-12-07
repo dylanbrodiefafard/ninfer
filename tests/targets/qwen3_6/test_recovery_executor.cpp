@@ -105,10 +105,9 @@ std::string byte_level_symbol(std::uint8_t target) {
 constexpr std::string_view kFragmentOpen  = "<|im_start|>system\n";
 constexpr std::string_view kFragmentClose = "<|im_end|>\n";
 
-std::string
-recovery_notice(std::uint32_t attempt = 1,
-                ninfer::targets::qwen3_6::GenerationRecoveryNotice reason =
-                    ninfer::targets::qwen3_6::GenerationRecoveryNotice::RepeatedReasoning) {
+std::string recovery_notice(std::uint32_t attempt = 1,
+                            ninfer::runtime::GenerationRecoveryNotice reason =
+                                ninfer::runtime::GenerationRecoveryNotice::RepeatedReasoning) {
     ninfer::PromptInput input;
     input.options.enable_thinking       = true;
     input.options.add_generation_prompt = true;
@@ -117,7 +116,7 @@ recovery_notice(std::uint32_t attempt = 1,
     user.parts.push_back(
         ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "x", .media = {}});
     input.messages.push_back(std::move(user));
-    const auto recovery = ninfer::targets::qwen3_6::GenerationRecoveryContext::analyze(input);
+    const auto recovery = ninfer::runtime::GenerationRecoveryContext::analyze(input);
     if (!recovery) { throw std::runtime_error("probe input is not eligible for recovery"); }
     const auto insert = recovery->recovery_insert({}, attempt, reason);
     if (insert.size() != 1 || insert[0].parts.size() != 1 ||

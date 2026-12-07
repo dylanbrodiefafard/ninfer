@@ -88,7 +88,7 @@ struct PreparedPromptData {
     bool starts_in_reasoning = false;
     bool tool_output_enabled = false;
     std::shared_ptr<const TokenGrammarData> token_grammar;
-    std::shared_ptr<const GenerationRecoveryContext> generation_recovery;
+    std::shared_ptr<const runtime::GenerationRecoveryContext> generation_recovery;
     PrepareStats prepare;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;

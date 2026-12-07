@@ -102,6 +102,20 @@ struct RenderedPrompt {
 [[nodiscard]] RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
                                                 const ChatEncodingOptions& options);
 
+// The text a generation-recovery retry appends to a rendered prompt whose generation header is
+// still open (`reasoning_open`: the header opened reasoning, else it closed it): the failed turn,
+// closed as an assistant turn with empty reasoning and content and with `closing_calls` (a
+// rejected call batch, possibly empty); then `following`, the system, user and tool turns of the
+// feedback, merged as render_chat_prompt merges them; then the generation header, which opens
+// reasoning in Thinking mode. After a prompt render_chat_prompt rendered with drop_thinking false,
+// it is exactly the text render_chat_prompt renders for the conversation that adds those turns.
+// Tool results keep their order. Throws std::invalid_argument for an empty `following` and for an
+// assistant or latest-reminder turn in it.
+[[nodiscard]] RenderedPrompt render_recovery_suffix(bool reasoning_open,
+                                                    std::span<const ToolCall> closing_calls,
+                                                    std::span<const EncoderMessage> following,
+                                                    ThinkingMode thinking);
+
 // The name a tool declaration is rendered and called under: its function name, qualified as
 // "namespace::name" by the declaration's namespace. Throws std::invalid_argument like
 // render_chat_prompt.

@@ -180,6 +180,13 @@ add_test(NAME ninfer_deepseek_v4_1_flash_kv_tiers_real_test
     $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --kv-tiers)
 set_tests_properties(ninfer_deepseek_v4_1_flash_kv_tiers_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# The prefill-boundary cases: a short request interrupting a 100,000-token prefill, and cancelled
+# prefills of continued lanes returning them to retention (three Engine starts).
+add_test(NAME ninfer_deepseek_v4_1_flash_prefill_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --prefill)
+set_tests_properties(ninfer_deepseek_v4_1_flash_prefill_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)
@@ -337,6 +344,14 @@ set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4
   ninfer_deepseek_v4_1_flash_output_session_test
   PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)
 set_property(TEST ninfer_deepseek_v4_1_flash_grammar_test APPEND PROPERTY LABELS slow)
+# Generation recovery through the ConcurrentExecutor with the real DeepSeek frontend and a scripted
+# Program (forced token sequences): duplicate DSML call, repeated reasoning and reasoning-limit
+# retries. The executor's worker binds a CUDA device; skips without the vocabulary's artifact.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_recovery_executor_test
+  SOURCES targets/deepseek_v4_1_flash/test_recovery_executor.cpp
+  LIBRARIES ninfer_engine ninfer_deepseek_v4_1_flash_frontend ninfer_artifact CUDA::cudart)
+set_tests_properties(ninfer_deepseek_v4_1_flash_recovery_executor_test PROPERTIES
+  SKIP_RETURN_CODE 77)
 # The decode-round mask exchange on the GPU (no artifact): eager and graph rounds, row errors and
 # overlap with a stand-in forward.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_mask_exchange_test

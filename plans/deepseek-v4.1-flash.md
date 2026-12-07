@@ -5267,6 +5267,77 @@ design reviews (below). GPU gates (`out/tmp-s21b/runbook.txt`): the regression s
 FINGERPRINT check of a directory the base build writes in the step), the DeepSeek tier and suite
 Engine tests, and the tool-call gate's RAM (c) and SSD (d) legs.
 
+**S24, agent robustness: generation recovery, prefill interruption, cancel revert (2026-12-06,
+CPU-checked; GPU gates pending).** Branch `deepseek-s24` off `4a2c4c884` (S21b); no GPU run
+(production held both GPUs).
+
+*Landed.*
+- `b611cc9f1` refactor: `GenerationRecoveryContext`/`GenerationRecoveryNotice` (the repeated-tool
+  cycle proof and the feedback messages) moved from the Qwen3.6 frontend to
+  `src/runtime/contract/generation_recovery.{h,cpp}`; Qwen keeps its prologues, suffix check and
+  replay sampling. Behaviour unchanged for Flash-Next and the 27B.
+- `a2cb131e4` generation recovery: the DeepSeek frontend attaches the context to text-only
+  thinking chats and splices retries natively (the failed turn closed as an assistant turn with
+  empty reasoning and content, the rejected DSML batch answered by `<tool_result>` feedback, or a
+  system-turn notice, then the generation header); each splice equals the encoder's render of the
+  conversation with those turns added (reasoning preserved). Output sessions report cycle-exit
+  eligibility (never `</think>` 128822, EOS or a stop), support `ReasoningLimitAction::Retry` and
+  carry the budget ledger into the retry. The EngineProgram arms the cycle exit for reasoning
+  p-less rows (plain and DSpark rounds report `cycle_exclusions`), returns the retained prompt
+  (`copy_reusable_prompt`) so a retry resumes at the turn checkpoint P-1 and prefills only the
+  splice suffix, and funds the retries' service quanta.
+- `be72fd90f` prefill interruption: `prefill_suspendable` is true while prefilling. Every prompt
+  state is per lane and each 16,384-token step completes its device work (helper prefill round,
+  mask exchange) before returning, so the executor's spare-lane rule applies unchanged.
+- `3a08711e1` cancel revert: a cache-writing continuation (VRAM frontier or checkpoint, RAM/SSD
+  restore) first copies its resumed state into the lane's turn-checkpoint image
+  (`Program::checkpoint_position`, about 5.6 MB D2D); `revert_cancelled_prefill_lane` rewinds to it
+  (`Program::retain_at_checkpoint`), trims the pages past it and retains the lane with the resumed
+  tokens and next input (restores record the entry's next input). Trade-off: until the prompt
+  completes, and after a revert, the lane's turn checkpoint is the resumed state, not the previous
+  prompt's P-1, so a reverted frontier continuation loses the regenerate-reply reuse until the
+  lane's next completed prompt (alternatives: a third slot image, +5.8 MB VRAM per lane, or a
+  per-lane pinned host spill of the old checkpoint, exact at ~0.2 ms; kept as is because only a
+  regenerate after a cancelled frontier continuation needs it).
+- `2ef8820bf` docs: serving.md, concurrent-inference-architecture.md, AGENTS.md.
+- Review fixes (`e74b9d027` and a re-review follow-up): a splice that rewinds its own VRAM lane to
+  the turn checkpoint keeps it in its completing step
+  (`Program::TurnCheckpoint::KeepExisting`, from `PreparedPrompt::recovery_splice`), so the
+  client's next turn, which re-renders the original conversation, still resumes at P-1 instead of
+  re-prefilling the whole context; without tools or preserved reasoning the splice rewrites the
+  prefix's header token to the closed one, so it equals the encoder's drop-thinking render
+  (tested for two attempts; a conversation ending with tool results keeps the reasoning-kept
+  splice, since its native render would change the resident prefix); a retry resumed at a
+  frontier, host entry or cold captures its own checkpoint; failed rows report no cycle
+  exclusion; docs corrected.
+- Known limit (shared executor, as Flash-Next RAM-off): outside chunked execution a retry must fit
+  the pages the original request admitted, so a `ReasoningLimitAction::Retry` with a budget below
+  the notice suffix (~170 tokens beyond the page slack) exhausts instead of retrying. The Engine
+  uses Close, so production is unaffected; the scripted executor test does not model pages.
+- S20 replay (not merged here): interruption stays valid (replay buffers live inside the
+  completing step; `replay_pending` is per lane); the merge must clear `replay_pending` in
+  `retain_at_checkpoint`.
+- FX1 (`fdfe442b2`): a trial `git merge-tree` of the stage head with FX1 yields the same five
+  conflicts as the base alone (Flash-Next `engine_program.cpp`, Qwen `token_grammar.{h,cpp}`, the
+  RAM/disk tier tests); S24 adds none, and its executor-facing hooks need no executor change.
+
+*Checks.* -Werror HIP build of everything; cpu-labelled CTest and the DeepSeek
+frontend/grammar/output-session and Qwen recovery-context tests pass; clang-tidy 22.1.8 on the
+changed lines 0 diagnostics (the four xgrammar-header TUs cannot be analyzed in the tidy
+container, as in S21b); format via the commit hook. Reviews (Opus, read-only): correctness found
+no high-severity issue (no state/token divergence; four medium/low: checkpoint loss on revert,
+drop-thinking splice, the Retry page limit, failed-row exclusions; all fixed or documented above);
+design kept the ownership move, splice shape, revert design and unconditional suspension, and
+asked for the kept retry checkpoint and the exact drop-thinking header (both done); the
+re-review of the fix found no correctness bug and narrowed both (keep only on a VRAM checkpoint
+rewind; no rewrite after tool results), done. GPU gates
+(`out/tmp-s24/runbook.txt`, ~56-78 min; Engine tests use the `-dspark` artifact, since the base
+artifact has no DSpark companion and the suites open DSpark Engines): device unit tests (the scripted-Program DeepSeek recovery
+executor test: duplicate-call, repeated-reasoning and limit retries), `--prefill` (100K
+interruption with TTFT and bitwise outputs; cancel revert at frontier and checkpoint, plain and
+DSpark), the S21 suite, `--kv-tiers`, the 27B recovery KV test, and a served re-run of the S22 P8
+smoke (seeds 8800/9800/10800; S22 had codegen 1/4 at 8800, three runs to 12,288 reasoning tokens).
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 **S18c, fused grouped I8G32 quantizer at T = 9–16 (2026-12-05; merged 2026-12-06).**

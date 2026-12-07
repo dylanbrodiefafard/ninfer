@@ -117,6 +117,216 @@ std::string decode(const fi::Tokenizer& tokenizer, std::span<const ninfer::Token
     return text;
 }
 
+ninfer::ChatMessage text_message(ninfer::ChatRole role, std::string text) {
+    ninfer::ChatMessage message;
+    message.role = role;
+    message.parts.push_back(
+        ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = std::move(text)});
+    return message;
+}
+
+Tokens prepared_tokens(const ds::Frontend& frontend, ninfer::PromptInput input) {
+    const ds::PreparedPrompt prompt = frontend.prepare(std::move(input));
+    return Tokens(prompt.token_ids().begin(), prompt.token_ids().end());
+}
+
+// Generation recovery in the native format: the repeated-tool-cycle proof over DSML-decoded calls;
+// splices that close the failed turn and append the feedback, exactly the tokens Frontend::prepare
+// gives the conversation with those turns added (reasoning preserved, as the resident prompt keeps
+// it); the cycle-exit eligibility; and the reasoning-limit retry.
+void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer,
+                         const std::string& read_file) {
+    std::string thought;
+    for (int word = 0; word < 70; ++word) { thought += "step" + std::to_string(word) + " "; }
+    thought += "so read the file again.";
+    const std::string arguments = R"({"limit": 40, "path": "src/main.cpp"})";
+    ninfer::PromptInput input;
+    input.messages.push_back(text_message(ninfer::ChatRole::User, "Fix the build."));
+    for (const char* id : {"c1", "c2"}) {
+        ninfer::ChatMessage turn;
+        turn.role              = ninfer::ChatRole::Assistant;
+        turn.reasoning_content = thought;
+        turn.tool_calls.push_back(
+            ninfer::ToolCall{.id = id, .name = "read_file", .arguments_json = arguments});
+        input.messages.push_back(std::move(turn));
+        ninfer::ChatMessage result = text_message(ninfer::ChatRole::Tool, "int main() {}");
+        result.tool_call_id        = id;
+        input.messages.push_back(std::move(result));
+    }
+    input.options.tool_jsons        = {read_file};
+    input.options.preserve_thinking = true;
+
+    const ds::PreparedPrompt prompt = frontend.prepare(input);
+    const Tokens prompt_ids(prompt.token_ids().begin(), prompt.token_ids().end());
+    auto session       = frontend.make_output_session(prompt, {}, {}, true);
+    const auto context = session.generation_recovery_context();
+    check(context != nullptr && context->has_repeated_tool_history(),
+          "two identical DSML rounds prove a repeated tool cycle");
+
+    // The model repeats the call: the decoded DSML call and its reasoning repeat the proof.
+    const std::string call =
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n"
+        "<｜DSML｜ parameter name=\"limit\" string=\"false\">40</｜DSML｜ parameter>\n"
+        "<｜DSML｜ parameter name=\"path\" string=\"true\">src/main.cpp</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    const Published repeated =
+        run_masked(session, concat({tokenizer.encode_trusted(thought), Tokens{fi::kThinkCloseToken},
+                                    tokenizer.encode_trusted(call), Tokens{fi::kEosToken}}));
+    check(repeated.finish == ninfer::FinishReason::StopToken && context != nullptr &&
+              context->repeats(session.tool_calls(), repeated.reasoning),
+          "a DSML-decoded repeat of the call and reasoning matches the proof");
+
+    // A rejected-call splice equals the conversation that adds the closed turn with the batch and
+    // its feedback results.
+    const std::vector<ninfer::ChatMessage> rejected =
+        context->recovery_insert(session.tool_calls(), 1);
+    const std::optional<ds::PreparedPrompt> spliced =
+        frontend.splice_recovery_prompt(prompt_ids, input, rejected, context, true);
+    ninfer::PromptInput with_rejected = input;
+    with_rejected.messages.insert(with_rejected.messages.end(), rejected.begin(), rejected.end());
+    check(spliced && Tokens(spliced->token_ids().begin(), spliced->token_ids().end()) ==
+                         prepared_tokens(frontend, with_rejected),
+          "a rejected-call splice is the native conversation with the batch and its feedback");
+    check(spliced && std::equal(prompt_ids.begin(), prompt_ids.end(), spliced->token_ids().begin()),
+          "a splice keeps the resident prompt as its prefix");
+
+    // A notice splice closes an empty turn; a second attempt splices onto the first.
+    const std::vector<ninfer::ChatMessage> notice = context->recovery_insert(
+        {}, 1, ninfer::runtime::GenerationRecoveryNotice::RepeatedReasoning);
+    const std::optional<ds::PreparedPrompt> first =
+        frontend.splice_recovery_prompt(prompt_ids, input, notice, context, true);
+    ninfer::PromptInput with_notice = input;
+    with_notice.messages.push_back(ninfer::ChatMessage{.role = ninfer::ChatRole::Assistant});
+    with_notice.messages.insert(with_notice.messages.end(), notice.begin(), notice.end());
+    check(first && Tokens(first->token_ids().begin(), first->token_ids().end()) ==
+                       prepared_tokens(frontend, with_notice),
+          "a notice splice is the native conversation with an empty turn and the notice");
+    const std::vector<ninfer::ChatMessage> second_notice = context->recovery_insert(
+        {}, 2, ninfer::runtime::GenerationRecoveryNotice::RepeatedReasoning);
+    const std::optional<ds::PreparedPrompt> second =
+        first ? frontend.splice_recovery_prompt(
+                    Tokens(first->token_ids().begin(), first->token_ids().end()), input,
+                    second_notice, context, true)
+              : std::nullopt;
+    ninfer::PromptInput with_two = with_notice;
+    with_two.messages.push_back(ninfer::ChatMessage{.role = ninfer::ChatRole::Assistant});
+    with_two.messages.insert(with_two.messages.end(), second_notice.begin(), second_notice.end());
+    check(second && Tokens(second->token_ids().begin(), second->token_ids().end()) ==
+                        prepared_tokens(frontend, with_two),
+          "a second splice appends after the first");
+    const std::uint32_t bound = frontend.recovery_prompt_token_bound(prompt, *context);
+    check(second && bound >= second->token_ids().size() && bound > prompt_ids.size(),
+          "the recovery envelope bounds two splices");
+
+    // A non-thinking splice ends with the closed generation header; its session reasons no more.
+    const std::optional<ds::PreparedPrompt> plain =
+        frontend.splice_recovery_prompt(prompt_ids, input, notice, context, false);
+    check(plain && first && plain->token_ids().back() == fi::kThinkCloseToken &&
+              std::equal(first->token_ids().begin(), first->token_ids().end() - 1,
+                         plain->token_ids().begin(), plain->token_ids().end() - 1),
+          "a non-thinking splice differs only in its header");
+    // Without tools or preserved reasoning the encoder drops the failed turn's reasoning: both
+    // attempts' splices equal the dropped renders, and differ from the prefix only in its header.
+    {
+        ninfer::PromptInput chat;
+        chat.messages.push_back(text_message(ninfer::ChatRole::User, "Explain the build."));
+        const Tokens chat_ids = prepared_tokens(frontend, chat);
+        const std::optional<ds::PreparedPrompt> dropped =
+            frontend.splice_recovery_prompt(chat_ids, chat, notice, context, true);
+        ninfer::PromptInput chat_notice = chat;
+        chat_notice.messages.push_back(ninfer::ChatMessage{.role = ninfer::ChatRole::Assistant});
+        chat_notice.messages.insert(chat_notice.messages.end(), notice.begin(), notice.end());
+        check(dropped && dropped->recovery_splice() &&
+                  Tokens(dropped->token_ids().begin(), dropped->token_ids().end()) ==
+                      prepared_tokens(frontend, chat_notice),
+              "a dropped-reasoning notice splice is the native conversation");
+        check(dropped &&
+                  std::equal(chat_ids.begin(), chat_ids.end() - 1, dropped->token_ids().begin()) &&
+                  dropped->token_ids()[chat_ids.size() - 1] == fi::kThinkCloseToken,
+              "a dropped-reasoning splice rewrites only the prefix's header token");
+        const std::optional<ds::PreparedPrompt> dropped_two =
+            dropped ? frontend.splice_recovery_prompt(
+                          Tokens(dropped->token_ids().begin(), dropped->token_ids().end()), chat,
+                          second_notice, context, true)
+                    : std::nullopt;
+        ninfer::PromptInput chat_two = chat_notice;
+        chat_two.messages.push_back(ninfer::ChatMessage{.role = ninfer::ChatRole::Assistant});
+        chat_two.messages.insert(chat_two.messages.end(), second_notice.begin(),
+                                 second_notice.end());
+        check(dropped_two &&
+                  Tokens(dropped_two->token_ids().begin(), dropped_two->token_ids().end()) ==
+                      prepared_tokens(frontend, chat_two),
+              "a second dropped-reasoning splice is the native conversation");
+        check(!prompt.recovery_splice(), "a prepared prompt is not a splice");
+
+        // Ending with tool results, the native render would also drop reasoning in the resident
+        // prefix: the splice keeps the prefix whole and closes the open reasoning after it.
+        ninfer::PromptInput tool_tail = input;
+        tool_tail.options.tool_jsons.clear();
+        tool_tail.options.preserve_thinking = false;
+        const Tokens tail_ids               = prepared_tokens(frontend, tool_tail);
+        const std::optional<ds::PreparedPrompt> kept =
+            frontend.splice_recovery_prompt(tail_ids, tool_tail, notice, context, true);
+        check(kept && std::equal(tail_ids.begin(), tail_ids.end(), kept->token_ids().begin()) &&
+                  kept->token_ids()[tail_ids.size()] == fi::kThinkCloseToken,
+              "a splice after tool results keeps its prefix and closes the reasoning");
+    }
+    check(!frontend.splice_recovery_prompt(Tokens(prompt_ids.begin(), prompt_ids.end() - 1), input,
+                                           notice, context, true) &&
+              !frontend.splice_recovery_prompt(prompt_ids, input, {}, context, true),
+          "a splice needs an open generation header and feedback");
+
+    // The cycle exit never excludes the close or a stop token.
+    {
+        auto reasoning                 = frontend.make_output_session(prompt, {}, {}, true);
+        const ninfer::TokenId ordinary = tokenizer.encode_trusted("step")[0];
+        check(reasoning.reasoning_cycle_exclusion_allowed(ordinary) &&
+                  !reasoning.reasoning_cycle_exclusion_allowed(fi::kThinkCloseToken) &&
+                  !reasoning.reasoning_cycle_exclusion_allowed(fi::kEosToken),
+              "the cycle exit may exclude a reasoning token but not the close or EOS");
+        static_cast<void>(run(reasoning, Tokens{fi::kThinkCloseToken}));
+        check(!reasoning.reasoning_cycle_exclusion_allowed(ordinary),
+              "the cycle exit applies to reasoning only");
+    }
+
+    // Retry: the token that uses up the budget ends its round and requests one clean retry, whose
+    // session continues the ledger without reasoning.
+    {
+        ninfer::OutputOptions budget;
+        budget.thinking_token_budget = 3;
+        auto capped = frontend.make_output_session(prompt, {}, budget, true, nullptr,
+                                                   ninfer::runtime::ReasoningLimitAction::Retry);
+        const Tokens words = tokenizer.encode_trusted("step0 step1 step2 step3");
+        check(words.size() > 3, "the reasoning text spans more than the budget");
+        const ninfer::runtime::OutputDecision decision =
+            capped.preview(words, 1000, ninfer::FinishReason::OutputLimit);
+        static_cast<void>(capped.commit_preview());
+        check(decision.accepted_tokens == 3 && !decision.finished() &&
+                  capped.reasoning_limit_retry_required() &&
+                  !capped.reasoning_limit_forced_close_token(),
+              "a Retry budget ends the round at its last token and requests a retry");
+        const std::optional<ds::PreparedPrompt> retry = frontend.splice_recovery_prompt(
+            prompt_ids, input,
+            context->recovery_insert({}, 1,
+                                     ninfer::runtime::GenerationRecoveryNotice::ReasoningLimit),
+            context, false);
+        bool continued = false;
+        if (retry) {
+            auto replacement = frontend.make_output_session(
+                *retry, {}, budget, true, &capped, ninfer::runtime::ReasoningLimitAction::Retry);
+            const ninfer::ReasoningLimitStats stats = replacement.reasoning_limit_stats();
+            continued = !replacement.in_reasoning() && stats.retries == 1 &&
+                        stats.used_tokens == 3 && !replacement.reasoning_limit_retry_required();
+        }
+        check(continued, "the retry's session continues the ledger without reasoning");
+        auto closing = frontend.make_output_session(prompt, {}, budget, true);
+        static_cast<void>(run(closing, Tokens(words.begin(), words.begin() + 3)));
+        check(closing.reasoning_limit_forced_close_token() == fi::kThinkCloseToken &&
+                  !closing.reasoning_limit_retry_required(),
+              "a Close budget forces the close instead");
+    }
+}
+
 // Constrained output through Frontend::prepare: response formats, the grammar's reasoning and
 // document, DSML calls decoded against their schemas, and the requests the frontend rejects.
 void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
@@ -409,6 +619,9 @@ int main() {
               "a disabled EOS inside one round continues the turn: '" + text + "'");
     }
     constrained_output(frontend, *tokenizer);
+    generation_recovery(
+        frontend, *tokenizer,
+        R"({"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["path"]}}})");
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
 }

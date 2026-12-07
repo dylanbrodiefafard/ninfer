@@ -266,7 +266,7 @@ void exercise_decoded_retries(execution::ProgramImplCore& program, family::Front
                               ninfer::runtime::ResolvedExecutionOptions options) {
     options.requested_output_tokens = 32;
     auto prompt                     = family::PreparedPromptAccess::take(frontend.prepare(input));
-    const auto recovery             = family::GenerationRecoveryContext::analyze(input);
+    const auto recovery             = ninfer::runtime::GenerationRecoveryContext::analyze(input);
     for (std::uint32_t attempt = 1; attempt <= 2; ++attempt) {
         const auto prompt_tokens = static_cast<std::uint32_t>(prompt.token_ids.size());
         const auto insert        = recovery->recovery_insert({}, attempt);
@@ -674,7 +674,7 @@ void exercise(const char* artifact, ninfer::SpeculativeBackend backend, bool for
     require(copied_frontier == program.sequences[0].rewrite_checkpoint.frontier,
             "copied rewrite frontier does not match the resident checkpoint");
 
-    const auto recovery = family::GenerationRecoveryContext::analyze(input);
+    const auto recovery = ninfer::runtime::GenerationRecoveryContext::analyze(input);
     const auto insert   = recovery->recovery_insert({}, 1);
     auto spliced_prompt =
         frontend.splice_recovery_prompt(prompt_ids, input, insert, recovery, true);

@@ -18,7 +18,7 @@
 #include <openssl/evp.h>
 #include "runtime/contract/typical_cycle.h"
 #include "targets/qwen3_6/impl/runtime/score_index.h"
-#include <ninfer/targets/qwen3_6/generation_recovery.h>
+#include "runtime/contract/generation_recovery.h"
 
 #include <algorithm>
 #include <array>
@@ -1039,7 +1039,7 @@ RequestBasePlan EngineProgram::plan_request_base(const PreparedPrompt& prompt,
         summary.effective_output_tokens == 0 ? 0U : summary.effective_output_tokens - 1U;
     summary.service_work_quanta = impl_->prefill_steps(summary.prompt_tokens) + decode_units;
     if (data.generation_recovery) {
-        summary.service_work_quanta += qwen3_6::GenerationRecoveryContext::maximum_attempts *
+        summary.service_work_quanta += runtime::GenerationRecoveryContext::maximum_attempts *
                                        (impl_->prefill_steps(lifetime_tokens) + 2U);
     }
 

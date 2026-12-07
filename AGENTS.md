@@ -177,8 +177,13 @@ identity: its pages, its tokens and opaque continuation images (slot, DSpark rin
 and calibration) of its frontier and turn checkpoint; a later prompt extending either restores it
 into an empty lane bitwise. The SSD tier behind it (`--kv-disk-*`) is keyed by the artifact's
 tensor content, the page geometry, the continuation layout and the Engram tier's content identity,
-written behind while idle or when RAM needs room and completed at shutdown. Chunked execution stays off; it has no idle eviction, suspension, system-prompt entries
-or context-checkpoint ladder. Its DSpark
+written behind while idle or when RAM needs room and completed at shutdown. A cancelled prefill
+that continued a retained lane or tier entry returns the lane to retention at the state it resumed,
+which the continuation made its turn checkpoint. Generation recovery (cycle exit and the
+repeated-reasoning, duplicate-tool and reasoning-limit retries) runs in the native format: the
+failed turn closes empty or with the rejected DSML batch, feedback follows as `<tool_result>` or
+system turns, and a retry resumed at its lane's turn checkpoint keeps it. Chunked execution stays
+off; it has no idle eviction, suspension, system-prompt entries or context-checkpoint ladder. Its DSpark
 companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–16 run adaptive
 K0. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse

@@ -165,9 +165,27 @@ lists the mapping) with completion reservation and chunked execution off:
   (`Program::fork_lane`: slot, DSpark rings and page copies) into another free lane. A disposable
   turn's prefill, forked or cold, takes no turn checkpoint (`TurnCheckpoint::Skip`: disposable
   turns suppress future-reuse captures). Where no fork can ever fit (one lane, or a pool smaller than the
-  source plus the fork) it plans cold. A cancelled prefill closes its lane. Admission evicts
-  retained lanes, disposable first, then least recently used; `preserve_retained_lane` is
-  unreachable.
+  source plus the fork) it plans cold. Admission evicts retained lanes, disposable first, then
+  least recently used; `preserve_retained_lane` is unreachable.
+- **Cancelled prefill revert.** A cache-writing request that continues a retained lane or a host
+  tier entry first makes the resumed state its lane's turn checkpoint
+  (`Program::checkpoint_position`, the slot and DSpark-ring copies; a checkpoint rewind is already
+  there), which only the prompt's completing step replaces; after a revert it stays the lane's
+  checkpoint until the next completed prompt. `revert_cancelled_prefill_lane`
+  rewinds to it (`Program::retain_at_checkpoint`), returns the pages past it and retains the lane
+  with the resumed tokens and next input; cold and disposable prefills close their lanes.
+- **Prefill interruption.** `prefill_suspendable` is true while a lane prefills: each prefill step
+  completes its device work (helper prefill rounds and the mask exchange included) and every
+  prompt state is per lane, so the §7.3 spare-lane interruption applies and resuming restages
+  nothing.
+- **Generation recovery.** The DeepSeek frontend supplies `runtime::GenerationRecoveryContext`
+  and a native-format splice (the failed turn closed with empty reasoning and content, the
+  rejected DSML batch or a system notice, the generation header). A retry retains its lane and
+  `copy_reusable_prompt` returns the prompt, so the spliced plan resumes at the turn checkpoint;
+  a splice that rewound its lane there keeps that checkpoint in its completing step
+  (`TurnCheckpoint::KeepExisting`), since the client's next turn extends it.
+  `decode_batch` arms the cycle exit of reasoning p-less rows and reports it in
+  `cycle_exclusions`.
 - **Host tiers.** With the opt-in RAM tier (owned by `runtime::kv_tiers::HostTiers`, to which the
   EngineProgram forwards the executor's tier surface), `capture_retained_lane` stores a
   cache-writing retained lane through `HostTiers::store` before the executor evicts it: its pages,
@@ -189,15 +207,18 @@ lists the mapping) with completion reservation and chunked execution off:
 `ConcurrentExecutor<Instance>` takes its prompt, output-session and generation-recovery vocabulary
 from `Instance::Package::Frontend`: the frontend's `PreparedPrompt`, `OutputSession`,
 `RecoveryContext` and `RecoveryNotice` member types and its static recovery-sampling and
-undeclared-tool diagnostics. What the executor itself decides stays target-neutral in
-`src/runtime`: the published-output record (`runtime/contract/published_output.h`) and the
-recovery prefill routing (`runtime/engine/recovery_prefill.h`). `Engine::Impl` derives closed
+undeclared-tool diagnostics. Both frontends name the target-neutral recovery context
+(`runtime/contract/generation_recovery.h`: the repeated-tool-cycle proof and the feedback
+messages) and render its feedback in their own chat format. What the executor itself decides
+stays target-neutral in `src/runtime`: the published-output record
+(`runtime/contract/published_output.h`) and the recovery prefill routing
+(`runtime/engine/recovery_prefill.h`). `Engine::Impl` derives closed
 `std::variant`s from the registered Instances: one over pointers to their distinct concrete
 frontends, through which it refers to the active frontend, and one over those frontends'
 `PreparedPrompt` types, which holds each prepared prompt. Dispatches that name a concrete
 frontend (chat preparation through the Qwen3.6 encoded-history cache) handle every alternative
-explicitly. There is no virtual frontend interface. Both registered targets use the Qwen3.6
-frontend, so each variant has one alternative.
+explicitly. There is no virtual frontend interface. The two Qwen targets share the Qwen3.6
+frontend; DeepSeek-V4.1-Flash has its own.
 
 ---
 
