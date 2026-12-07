@@ -531,6 +531,10 @@ are NInfer's, chosen to fit the existing accept Op exactly.
   the input type of `sample`, `token_logprobs` and the accept Op.
 - **Width policy.** v1 uses the measured per-batch K table with request-local step-down over arms
   K1–K5, from the shared `src/runtime/speculation` owner (§5.4), measured for each placement.
+  A request's arm only votes for the round's width: the round drafts the widest extent any row's
+  own arm and limits allow, and every row drafts that width up to its own output limit and reservation (S28), because
+  the drafter, routed experts, projections and head run on all b × width columns and a padding
+  column saves only its attention, index selection and state writes.
 - **Confidence scheduler.** DSpark's scheduler ([MODEL] §8 item 43) is a planned experiment, not a
   late candidate: a verify column costs about 15% of a K0 round here against 8% for Flash-Next, so
   stopping early at low confidence is worth more than it was for DFlash2. S9 logs c_i with every

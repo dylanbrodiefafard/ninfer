@@ -14,7 +14,10 @@
 
 #include "runtime/speculation/batch_policy.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
+#include <span>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
@@ -122,6 +125,48 @@ inline constexpr std::array<DsparkBatchPolicy, kMaxLanes> kDsparkBatchPolicy = {
     {}, // C15
     {}, // C16
 }};
+
+/**
+ * One row's inputs to a DSpark round's width: its own arm (the adaptive table's default under the
+ * request's ceiling, or the fixed width; 0 drafts nothing) and its limit, the drafts its output
+ * budget and reservation leave room for (0..kDsparkBlock).
+ *
+ * A round drafts `hops` hops, the widest extent any row's own arm and limit allow, and every row
+ * then drafts min(hops, limit), past its own arm when the round is wider. The round's cost is set
+ * by its b x (hops + 1) verify columns, not by the rows' extents: the drafter proposes every hop
+ * for every row, and the verify forward routes every column to its experts and runs every
+ * projection and the head on it; a padding column (past its row's extent) skips only its
+ * attention, index selection and state writes. A narrower arm, such as a request ceiling stepped
+ * down to K0, therefore only votes for the round's width. The drafter always runs its full
+ * five-position block and samples hops in order, so a hop's proposal does not depend on the
+ * round's width; unlike Flash-Next's symmetric DFlash2, the round need not keep an unclipped arm's
+ * width, and is never wider than the widest extent a row can use. Only a row whose extent is its
+ * own arm observes the table: p-less block verification can accept a prefix of a longer chain
+ * where the shorter chain would reject it, so a wider walk truncated to the row's arm is not an
+ * observation of that arm, and observing at the round's width would reset the row's windows
+ * whenever the batch changes.
+ */
+struct DsparkRowWidth {
+    std::int32_t arm   = 0;
+    std::int32_t limit = 0;
+};
+
+// The round's hops (0: no row drafts, and the round is a plain decode).
+[[nodiscard]] constexpr std::int32_t dspark_round_hops(std::span<const DsparkRowWidth> rows) {
+    std::int32_t hops = 0;
+    for (const DsparkRowWidth& row : rows) { hops = std::max(hops, std::min(row.arm, row.limit)); }
+    return hops;
+}
+
+// The row's extent in a round of `hops` hops.
+[[nodiscard]] constexpr std::int32_t dspark_row_extent(DsparkRowWidth row, std::int32_t hops) {
+    return std::min(hops, row.limit);
+}
+
+// The table arm the row's round observes at extent `extent`, or 0 when it observes none.
+[[nodiscard]] constexpr std::int32_t dspark_observed_arm(DsparkRowWidth row, std::int32_t extent) {
+    return row.arm > 0 && extent == row.arm ? row.arm : 0;
+}
 
 static_assert(runtime::speculation::speculative_rows_valid<kDsparkBlock>(kDsparkBatchPolicy));
 static_assert(runtime::speculation::widest_default<kDsparkBlock>(kDsparkBatchPolicy) ==
