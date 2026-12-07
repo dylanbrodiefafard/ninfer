@@ -59,8 +59,9 @@
 // With --dspark-logprobs it checks log probabilities under DSpark: a plain Engine's greedy run
 // with five alternatives per token is the reference; on an adaptive DSpark Engine the same request
 // drafts and accepts, publishes the same tokens with and without logprobs, every record names its
-// token as the verify column's argmax, and the log probabilities match the plain decode's within
-// the route tolerance; a logprob request batched with a plain one leaves both speculating.
+// token as the verify column's argmax, and while the two runs share a context their records match
+// the plain decode's distribution within the route tolerance; a logprob request batched with a
+// plain one leaves both speculating.
 //
 // With --telemetry DIR an adaptive DSpark Engine writes DIR/speculation.jsonl and route profile
 // snapshots beside DIR/routes.json while it serves a solo and a three-request batch; once it is
@@ -619,14 +620,19 @@ void require_greedy_records(const ninfer::GenerationResult& result, const std::s
 }
 
 // Log probabilities under DSpark against `reference`, a plain Engine's observed(kLogprobOutputs)
-// run of the same prompt. A record from the wrong verify column or row would miss by nats; the
-// verify route's arithmetic differs from decode's by the route floor.
+// run of the same prompt. The two Engines never share an expert placement (DSpark's workspace and
+// verify width change the device budget and the helper's reserve), so where the random prompt
+// leaves a near tie their tokens may part even at the first, prefill-sampled one; later tokens
+// also see the verify route's arithmetic, which differs from decode's. Every record up to and
+// including the first parted token has the same context in both runs, so its token must be among
+// the reference's five alternatives within the route floor; a record from the wrong verify column
+// or row would miss by nats. The mean bound needs a sample: a single compared record is the
+// parted near tie itself, which only the per-record bound covers.
 constexpr std::uint32_t kLogprobOutputs = 96;
 
 Tokens logprob_prompt() { return prompt_tokens(kShortPrompt, 950); }
 
-void dspark_logprobs(ninfer::Engine& engine, const ninfer::GenerationResult& reference,
-                     bool same_placement) {
+void dspark_logprobs(ninfer::Engine& engine, const ninfer::GenerationResult& reference) {
     const ninfer::GenerationResult plain =
         run(engine, logprob_prompt(), greedy(kLogprobOutputs), "DSpark without logprobs");
     const ninfer::GenerationResult reported =
@@ -644,23 +650,30 @@ void dspark_logprobs(ninfer::Engine& engine, const ninfer::GenerationResult& ref
     const auto agree = static_cast<std::size_t>(
         std::ranges::mismatch(reported.generated_token_ids, reference.generated_token_ids).in1 -
         reported.generated_token_ids.begin());
-    require(!same_placement || agree > 0, "DSpark's first token differs from plain decode's");
-    double total = 0.0;
-    double worst = 0.0;
-    for (std::size_t i = 0; i < agree; ++i) {
+    const std::size_t compared = std::min(agree + 1, reported.content_logprobs.size());
+    double total               = 0.0;
+    double worst               = 0.0;
+    for (std::size_t i = 0; i < compared; ++i) {
+        const ninfer::TokenLogprob& record = reported.content_logprobs[i];
+        const auto alternatives            = reference.content_logprobs[i].alternatives();
+        const auto match =
+            std::ranges::find(alternatives, record.token, &ninfer::TokenAlternative::token);
+        require(match != alternatives.end(),
+                "DSpark token " + std::to_string(i) + " is not among plain decode's alternatives");
         const double difference =
-            std::abs(static_cast<double>(reported.content_logprobs[i].logprob) -
-                     static_cast<double>(reference.content_logprobs[i].logprob));
+            std::abs(static_cast<double>(record.logprob) - static_cast<double>(match->logprob));
         total += difference;
         worst = std::max(worst, difference);
     }
-    const double mean = agree == 0 ? 0.0 : total / static_cast<double>(agree);
-    require(worst <= 0.5 && mean <= 0.05,
+    const double mean                 = total / static_cast<double>(compared);
+    constexpr std::size_t kMeanSample = 8;
+    require(worst <= 0.5 && (compared < kMeanSample || mean <= 0.05),
             "DSpark logprobs differ from plain decode's: mean " + std::to_string(mean) + ", max " +
-                std::to_string(worst) + " over " + std::to_string(agree) + " tokens");
+                std::to_string(worst) + " over " + std::to_string(compared) + " records");
     std::cout << "DSpark logprobs: " << reported.speculative.rounds << " rounds, "
               << reported.speculative.accepted_tokens << " accepted drafts; against plain decode "
-              << agree << " equal tokens, mean |dlogprob| " << mean << ", max " << worst << '\n';
+              << agree << " equal tokens, " << compared << " records compared, mean |dlogprob| "
+              << mean << ", max " << worst << '\n';
 
     // A logprob request no longer turns speculation off for its batch.
     ninfer::GenerationHandle with =
@@ -1062,7 +1075,7 @@ void logprobs(const char* artifact, const char* engram) {
     }
     const ninfer::EngineOptions options = dspark_options(artifact, engram);
     ninfer::Engine engine(options);
-    dspark_logprobs(engine, reference, stable_arithmetic(options));
+    dspark_logprobs(engine, reference);
 }
 
 // The JSONL records of `path`, which must all parse.
@@ -1089,9 +1102,12 @@ void telemetry(const char* artifact, const char* engram, const std::filesystem::
         ninfer::Engine engine(options);
         (void)run(engine, prompt_tokens(kShortPrompt, 960), greedy(64), "logged solo request");
         ++requests;
+        // Without model stops, so the sampled request cannot end at EOS before its 64 tokens.
+        ninfer::RequestOptions sampled      = p_less(64, 31);
+        sampled.stop.include_model_defaults = false;
         std::vector<ninfer::GenerationHandle> handles;
         handles.push_back(engine.submit(
-            engine.prepare_tokens(prompt_tokens(kShortPrompt, 961), false), p_less(64, 31)));
+            engine.prepare_tokens(prompt_tokens(kShortPrompt, 961), false), std::move(sampled)));
         handles.push_back(engine.submit(
             engine.prepare_tokens(prompt_tokens(kShortPrompt, 962), false), observed(64)));
         handles.push_back(engine.submit(
