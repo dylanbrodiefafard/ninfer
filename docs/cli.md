@@ -370,7 +370,13 @@ context rounded up to 64-token pages for each lane (one lane in the CLI). In
 Qwen remains at `1..12`. If the total exceeds 46,875 pages (3,000,000 tokens), choose an
 explicit pool from `--max-context` through 3,000,000, or lower concurrency or context. An explicit
 pool is rounded up once to 64-token pages. DeepSeek admits requests only when it can reserve their
-output through completion. Adaptive DSpark runs
+output through completion. Adaptive DSpark gives each request the widest measured arm of the
+running batch size's table under its own ceiling, with the request-local acceptance step-down
+described for Flash-Next below. A round drafts the widest extent any row's own arm, output limit and
+reservation allow, and every row drafts that width as far as its own limit allows: the round's drafter,
+routed experts, projections and head already cover every row's columns, and a row's unverified
+columns would save only their attention, index selection and state writes. Only a row that ran
+its own unclipped arm observes the table. Adaptive DSpark runs
 K0 at unmeasured batch sizes 13–16; an explicit fixed K1–5 is not limited by the adaptive table.
 A request that allows prefix reuse leaves its lane retained at the exact state of its prompt and
 output; a later prompt that extends exactly those tokens by at least one token prefills only the

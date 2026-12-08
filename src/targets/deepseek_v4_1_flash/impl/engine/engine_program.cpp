@@ -500,24 +500,22 @@ public:
         }
     }
 
-    // The row's DSpark extent this round: its arm (the adaptive table's default under the
-    // request's ceiling, or the fixed width), clamped to the tokens it may still produce
-    // (budget) and append (reservation); sets the record's round_arm.
-    [[nodiscard]] std::int32_t
-    dspark_extent(LaneRecord& entry, std::uint32_t budget,
-                  const runtime::speculation::SpeculativeBatchPolicy<kDsparkBlock>& reference) {
-        std::int32_t arm = ceiling;
-        if (adaptive) {
-            arm = reference.measured_arm_at_most(
-                std::min({entry.policy.ceiling, reference.k, ceiling}));
-        }
+    // The row's own DSpark arm and draft limit this round (DsparkRowWidth): the arm is the
+    // adaptive table's default under the request's ceiling, or the fixed width; every verified
+    // draft is a token the row may still produce (budget, which also counts the root) and append
+    // (its reservation, which also holds the appended input).
+    [[nodiscard]] DsparkRowWidth dspark_width(
+        const LaneRecord& entry, std::uint32_t budget,
+        const runtime::speculation::SpeculativeBatchPolicy<kDsparkBlock>& reference) const {
+        const std::int32_t arm   = adaptive ? reference.measured_arm_at_most(std::min(
+                                                  {entry.policy.ceiling, reference.k, ceiling}))
+                                            : ceiling;
         const Lane lane          = entry.lane.value();
         const std::int64_t room  = program.reserved(lane) - program.position(lane) - 1;
         const std::int64_t limit = std::min<std::int64_t>(std::int64_t{budget} - 1, room);
-        const auto extent        = static_cast<std::int32_t>(
-            std::max<std::int64_t>(0, std::min<std::int64_t>(arm, limit)));
-        entry.round_arm = adaptive && arm > 0 && extent == arm ? arm : 0;
-        return extent;
+        return {.arm   = arm,
+                .limit = static_cast<std::int32_t>(
+                    std::clamp<std::int64_t>(limit, 0, std::int64_t{kDsparkBlock}))};
     }
 
     [[nodiscard]] LaneRecord& record(std::uint32_t lane) {
@@ -671,23 +669,26 @@ public:
         const auto& reference   = kDsparkBatchPolicy.at(spec_reference);
         runtime::BatchedGeneratedRound round;
         // Settle each constrained row's root domain first; the failures close only once the
-        // round is known to draft, since a plain round re-derives them from its own masks.
-        bool drafts = false;
+        // round is known to draft, since a plain round re-derives them from its own masks. A
+        // failed row neither drafts nor sets the round's width (DsparkRowWidth{}).
         for (std::size_t row = 0; row < batch; ++row) {
-            LaneRecord& entry = records.at(lanes[row]);
-            spec_extents.at(row) =
-                dspark_extent(entry, budgets[row].generated_tokens_remaining, reference);
+            const LaneRecord& entry = records.at(lanes[row]);
+            spec_widths.at(row) =
+                dspark_width(entry, budgets[row].generated_tokens_remaining, reference);
             if (masked(entry)) {
                 try {
                     fill_root_mask(*entry.output, entry.sampling.suppressed_tokens, root_words);
                 } catch (const RequestError&) {
                     round.row_errors.at(row) = std::current_exception();
-                    continue;
+                    spec_widths.at(row)      = {};
                 }
             }
-            drafts = drafts || spec_extents.at(row) > 0;
         }
-        if (!drafts) { return std::nullopt; }
+        // Every row drafts the round's hops as far as its limit allows, even past its own arm
+        // (DsparkRowWidth): its columns are verified whether it drafts them or not.
+        const std::int32_t hops =
+            dspark_round_hops(std::span<const DsparkRowWidth>(spec_widths).first(batch));
+        if (hops == 0) { return std::nullopt; }
         std::size_t live = 0;
         for (std::size_t row = 0; row < batch; ++row) {
             LaneRecord& entry = records.at(lanes[row]);
@@ -695,11 +696,14 @@ public:
                 close(entry);
                 continue;
             }
-            spec_members.at(live)  = lanes[row];
-            decode_lanes.at(live)  = entry.lane.value();
-            decode_inputs.at(live) = entry.sampled.token;
-            spec_extents.at(live)  = spec_extents.at(row);
-            spec_masked.at(live)   = masked(entry) ? 1U : 0U;
+            const DsparkRowWidth row_width = spec_widths.at(row);
+            const std::int32_t extent      = dspark_row_extent(row_width, hops);
+            entry.round_arm                = adaptive ? dspark_observed_arm(row_width, extent) : 0;
+            spec_members.at(live)          = lanes[row];
+            decode_lanes.at(live)          = entry.lane.value();
+            decode_inputs.at(live)         = entry.sampled.token;
+            spec_extents.at(live)          = extent;
+            spec_masked.at(live)           = masked(entry) ? 1U : 0U;
             entry.round_draft_temperature =
                 entry.sampling.p_less ? entry.calibration.draft_temperature : 0.0F;
             spec_temperatures.at(live) = entry.round_draft_temperature;
@@ -1041,6 +1045,7 @@ public:
         spec_top_ids{};
     std::array<float, std::size_t{kMaxLanes} * (kDsparkBlock + 1) * kMaximumTopLogprobs>
         spec_top_logprobs{};
+    std::array<DsparkRowWidth, kMaxLanes> spec_widths{};
     std::array<std::int32_t, kMaxLanes> spec_extents{};
     std::array<float, kMaxLanes> spec_temperatures{};
     std::array<std::uint8_t, kMaxLanes> spec_masked{};

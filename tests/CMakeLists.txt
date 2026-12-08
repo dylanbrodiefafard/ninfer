@@ -356,6 +356,11 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_expert_placement_test
   SOURCES targets/deepseek_v4_1_flash/test_expert_placement.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact)
 set_tests_properties(ninfer_deepseek_v4_1_flash_expert_placement_test PROPERTIES LABELS cpu)
+# The DSpark round width: per-row extents under the shared verify width. Host only.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_dspark_policy_test
+  SOURCES targets/deepseek_v4_1_flash/test_dspark_policy.cpp
+  LIBRARIES ninfer_deepseek_v4_1_flash)
+set_tests_properties(ninfer_deepseek_v4_1_flash_dspark_policy_test PROPERTIES LABELS cpu)
 # The DeepSeek-V4.1-Flash Engram hash exact against the S0 engram.py fixture.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
   SOURCES targets/deepseek_v4_1_flash/test_engram_hash.cpp
