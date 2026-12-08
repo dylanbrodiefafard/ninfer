@@ -105,8 +105,8 @@ struct HelperPlacementModel {
 
 /**
  * One-helper placement. A record's lookup probability per column is q = 6 count / (the layer's
- * total count), and a round of C columns reads it with probability h(C) = 1 - (1 - q)^C (distinct
- * hits: a record is read once per round however many columns route to it). Every tier's busy time
+ * total count), and a round of C columns routes to it with probability h(C) = 1 - (1 - q)^C.
+ * The model charges one record per hit, regardless of assignments or jobs. Every tier's busy time
  * per round is the bytes it reads, sum h(C) bytes, over its rate; the 5090's also counts the host
  * tail and the shared expert, the helper's the exchange of 40 layers and the link time of C
  * columns of 5,808 bytes up (the 5,760-byte A8 activation and 48 bytes of routes) and

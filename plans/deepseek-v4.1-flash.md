@@ -5939,13 +5939,27 @@ not break down that placement effect. The padded-minus-absent deltas also includ
 anchor, drafting and commit, and more dense work, so they are not a speedup estimate.
 
 The target router emits inactive slots for negative positions. IQ grouping schedules no job
-for them, merge adds no contribution, helper partition packs no row, and counts and round
-telemetry ignore them. DeepSeek has no mirrors. Flash-Next reads the last valid column's
-logits for its padding instead; it does not disable its routes. S29 leaves `(B, width)` graph
-keys and addresses unchanged. Compacting the dense forward would vary `T` and can cross a
-numerical profile boundary (e.g. IQ FP32 vs BF16 stored contributions at 48/49). Acceptance,
-logprobs and commit use only the row's live prefix. Per-Op regressions check bitwise live
-outputs and exact exclusion from helper payloads and residency counts. GPU steps are in
+for them, merge adds no contribution, and helper partition packs no compact row for them.
+DeepSeek has no mirrors. Flash-Next reads the last valid column's logits for its padding
+instead; it does not disable its routes. S29 leaves `(B, width)` graph keys and addresses
+unchanged. Compacting the dense forward would vary `T` and can cross a numerical profile
+boundary (e.g. IQ FP32 vs BF16 stored contributions at 48/49). Acceptance, logprobs and commit
+use only the row's live prefix.
+
+The compact count `N` describes the rows published by CUDA and processed by HIP. The mapped
+request path imports `N` rows; at physical `T >= 48`, HIP issues fixed request DMA for `T` rows
+of activations, scales, IDs and weights, even on a skip (`N = 0`). Only `N` result rows return.
+The round ledger accounts for this request/response payload, not protocol overhead or actual
+bus transactions. Adaptive residency, route profiles and the timing tail ledger instead
+count distinct routed records per layer, excluding inactive slots. Multiplying mapped demand
+by record size gives logical demand bytes, not physical traffic: e.g. a hot expert dropping
+from nine assignments to eight at a decode tile size of eight removes a job but leaves its
+one lookup unchanged.
+
+Per-Op regressions check live bits, compact rows and distinct lookups, and memcheck gates
+primary execution with expert 0's record unavailable and no live route naming it. The dual-GPU
+gate compares padded live logit bits to the baseline at identical placement with the same
+B10/K4 graph replayed across three padding patterns (`T = 50`, 46 live). GPU steps are in
 `out/tmp-s29/runbook.txt`.
 
 ## 9. Risks, open questions and user decisions

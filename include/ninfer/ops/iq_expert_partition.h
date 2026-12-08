@@ -109,9 +109,10 @@ void iq_expert_prefill_activation(const I8G32Activation& x, Tensor& codes, Tenso
 /**
  * Op: iq_expert_route_counts
  *
- * The routed-set lookups of one decode or verification forward, the signal of adaptive expert
- * residency (plans/deepseek-v4.1-flash.md Section 4.5): a record read once per layer call however
- * many columns route to it. For each layer l in [0, L) and expert e in [0, 192):
+ * The routed-set demand of one decode or verification forward, the signal of adaptive expert
+ * residency (plans/deepseek-v4.1-flash.md Section 4.5). Counts one lookup per distinct routed
+ * record, irrespective of assignment count or physical reads. For each layer l in [0, L) and
+ * expert e in [0, 192):
  *
  *   counts[e,l] += 1    when some j in [0,6) and t in [0,T) have expert_ids[j,t,l] == e
  *

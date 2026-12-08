@@ -202,7 +202,7 @@ struct SampledLayout {
  * graph-capturable.
  *
  * With `route_counts` (device I64 [192, 40], borrowed; adaptive residency's lifetime lookup
- * table) every Append forward adds its executed routed-set lookups (ops::iq_expert_route_counts),
+ * table) every Append forward adds its distinct routed-record demand (ops::iq_expert_route_counts),
  * including verification columns later masked out or rejected:
  * decode and verification count, prefill does not.
  */

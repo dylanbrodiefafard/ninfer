@@ -99,7 +99,8 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelper& hel
     ++round_;
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         const auto l = static_cast<std::size_t>(layer);
-        // IQ grouping in this shape reads a distinct record once, even if several rows route it.
+        // Count one demand lookup per distinct routed record, regardless of the number of IQ
+        // jobs that read it. record_bytes below prices that logical demand, not PCIe traffic.
         std::bitset<kExperts> seen;
         for (std::size_t i = 0; i < routes_per_layer; ++i) {
             const std::int32_t id = routes[l * routes_per_layer + i];
