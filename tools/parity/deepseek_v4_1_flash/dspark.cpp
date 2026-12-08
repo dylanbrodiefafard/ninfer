@@ -20,6 +20,10 @@
 //              anchor column, drafter row, sampling and commit); uniform - padded is the cost of
 //              making the padding columns live.
 //              Replaces the other modes.
+//   - padding parity: --padding-parity FILE writes live verify logits (FP32 widened from BF16)
+//              at B10/K4, T=50 with 46 live columns. Replays the same graph shape with moving
+//              padding and records the placement and verify inputs in the JSON summary for an
+//              exact cross-build comparison. Requires one helper and ten P5 prompts.
 //
 // Writes a JSON summary; exits 2 when the greedy gate fails.
 
@@ -57,14 +61,15 @@ constexpr std::string_view kUsage =
          [--confidence-log FILE.jsonl] [--greedy-steps S] [--accept-rounds R]
          [--speed-rounds R] [--draft-temperature T] [--skip-greedy] [--skip-speed]
          [--skip-accept] [--no-dspark] [--padding-probe B [--probe-k K]
-         [--probe-cycles N]] [--expert-helper-pci ADDRESS] PROMPT.json...)";
+         [--probe-cycles N]] [--padding-parity LOGITS.bin] [--expert-helper-pci ADDRESS]
+         PROMPT.json...)";
 
 // Top-2 logit margins below this are near-ties at which batched or verify columns may legitimately
 // pick the other token (the route floor: verify against decode KL ~5e-4, BF16 logits).
 constexpr float kTieMargin = 0.25F;
 
 struct Options {
-    fs::path weights, tier, out, confidence_log;
+    fs::path weights, tier, out, confidence_log, padding_logits;
     std::vector<fs::path> prompts;
     std::int32_t greedy_steps  = 128;
     std::int32_t accept_rounds = 96;
@@ -110,6 +115,8 @@ Options parse(int argc, char** argv) {
             o.speed = false;
         } else if (a == "--skip-accept") {
             o.accept = false;
+        } else if (a == "--padding-parity") {
+            o.padding_logits = value();
         } else if (a == "--padding-probe") {
             o.probe_rows = std::stoi(value());
         } else if (a == "--probe-k") {
@@ -136,6 +143,15 @@ Options parse(int argc, char** argv) {
     }
     if (o.probe_rows == 0 && (probe_k_set || probe_cycles_set)) {
         throw std::invalid_argument("--probe-k and --probe-cycles need --padding-probe");
+    }
+    if (!o.padding_logits.empty()) {
+        if (o.probe_rows != 0 || !o.dspark || o.helper_pcis.size() != 1 || o.prompts.size() != 10 ||
+            o.padding_logits == o.out) {
+            throw std::invalid_argument(std::string(kUsage));
+        }
+        o.greedy = false;
+        o.accept = false;
+        o.speed  = false;
     }
     if (o.probe_rows != 0) {
         // Row 0 and at least one other row; the arm within speculate()'s 1 <= K <= 5.
@@ -500,6 +516,62 @@ nlohmann::json padding_probe(ds::Program& program, const ninfer::DeviceContext& 
     return out;
 }
 
+// B10/K4: removing four columns crosses both the primary contribution and the helper
+// request-DMA thresholds. The three patterns share one Program/graph and move the holes;
+// only the anchor is committed so sampling decisions cannot change the next round's inputs.
+nlohmann::json padding_parity(ds::Program& program,
+                              const std::vector<std::vector<std::int32_t>>& prompts,
+                              const fs::path& path, float draft_temperature) {
+    constexpr std::int32_t kBatch = 10, kWidth = 5, kColumns = kBatch * kWidth;
+    constexpr std::array<std::array<std::int32_t, kBatch>, 3> kExtents{{
+        {0, 4, 4, 4, 4, 4, 4, 4, 4, 4},
+        {4, 4, 4, 4, 4, 4, 4, 4, 4, 0},
+        {4, 4, 2, 4, 4, 4, 4, 2, 4, 4},
+    }};
+    const Rows rows = open_rows(program, prompts, kBatch, kWidth + kExtents.size(), p_less());
+    std::array<float, kBatch> temperatures{};
+    temperatures.fill(draft_temperature);
+    std::vector<float> logits(std::size_t{kColumns} * ds::kVocab);
+    std::ofstream file;
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    file.open(path, std::ios::binary);
+    nlohmann::json rounds = nlohmann::json::array();
+    for (const auto& extents : kExtents) {
+        std::array<std::array<std::int32_t, kWidth>, kBatch> chains{};
+        std::array<std::uint8_t, kBatch> capture{};
+        capture.fill(1);
+        // An all-eligible chain mask exposes the actual verify IDs without altering eligibility.
+        const ds::ChainMasks masks{
+            .masked = capture,
+            .fill =
+                [&](std::size_t row, std::span<const std::int32_t> chain,
+                    std::span<std::uint32_t> words) {
+                    std::ranges::copy(chain, chains.at(row).begin());
+                    std::ranges::fill(words, ~std::uint32_t{0});
+                    return kWidth;
+                },
+        };
+        const auto round =
+            program.speculate(rows.lanes, rows.anchors, extents, temperatures, &masks);
+        if (round.width != kWidth || !std::ranges::equal(round.extents, extents)) {
+            throw std::logic_error("padding parity: verify extent changed");
+        }
+        program.copy_logits(kColumns, logits);
+        for (std::size_t row = 0; row < extents.size(); ++row) {
+            const auto begin = row * kWidth * ds::kVocab;
+            const auto elems = static_cast<std::size_t>(extents[row] + 1) * ds::kVocab;
+            file.write(reinterpret_cast<const char*>(logits.data() + begin),
+                       static_cast<std::streamsize>(elems * sizeof(float)));
+        }
+        constexpr std::array<std::int32_t, kBatch> kPublished{};
+        program.resolve_speculation(kPublished);
+        rounds.push_back({{"extents", extents}, {"verify_ids", chains}});
+    }
+    file.close();
+    close_rows(program, rows);
+    return {{"tiers", program.experts().plan().tiers}, {"rounds", rounds}, {"vocab", ds::kVocab}};
+}
+
 int run(const Options& o) {
     static_cast<void>(
         ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
@@ -530,12 +602,20 @@ int run(const Options& o) {
         summary["padding_probe"] = padding_probe(program, device, prompts, o.probe_rows, o.probe_k,
                                                  o.probe_cycles, o.draft_temperature, kMaxContext);
     }
+    if (!o.padding_logits.empty()) {
+        summary["padding_parity"] =
+            padding_parity(program, prompts, o.padding_logits, o.draft_temperature);
+    }
     if (o.speed) {
         summary["speed"] =
             speed_table(program, prompts, o.speed_rounds, o.draft_temperature, o.dspark ? 5 : 0);
     }
     summary["ok"] = ok;
-    std::ofstream(o.out) << summary.dump(1) << '\n';
+    std::ofstream output;
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    output.open(o.out);
+    output << summary.dump(1) << '\n';
+    output.close();
     std::cout << summary.dump(1) << '\n';
     return ok ? 0 : 2;
 }

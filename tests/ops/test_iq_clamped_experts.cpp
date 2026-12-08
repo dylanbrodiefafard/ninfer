@@ -40,8 +40,8 @@
 // stored bytes exactly, which binds the Op's record layout to the artifact's. The oracle then
 // evaluates the unpacked segments under the same criteria.
 // With --sanitizer, one call per kernel route and codec in each projection, with a short check,
-// local-expert bitset calls on the decode and wide routes, one call on mapped host records and a
-// hot expert split over several wide jobs.
+// local-expert bitset calls on the decode and wide routes, padded calls with expert 0's record
+// unavailable, one call on mapped host records and a hot expert split over several wide jobs.
 
 #include "artifact/reader.h"
 #include "ninfer/ops/i8g32_activation.h"
@@ -324,8 +324,8 @@ Call reversed(const Call& call) {
 }
 
 // Runs `call` through the public Op; returns y [N][5120]. Every element starts as a NaN sentinel,
-// so an unwritten element fails the numeric check.
-std::vector<float> run(const Bank& bank, const Call& call) {
+// so an unwritten element fails the numeric check. A supplied record table can omit unread records.
+std::vector<float> run(const Bank& bank, const Call& call, const DeviceBuffer* records = nullptr) {
     const int n            = call.tokens;
     const int route_count  = call.routes;
     const int expert_count = bank.experts;
@@ -376,9 +376,11 @@ std::vector<float> run(const Bank& bank, const Call& call) {
                               cudaMemcpyHostToDevice),
                    "local");
     }
-    const ops::IqExpertTable table{
-        Tensor(call.host_records ? bank.host_table->p : bank.table->p, DType::I64, {expert_count}),
-        bank.pair, bank.routing};
+    if (records == nullptr) {
+        records = call.host_records ? bank.host_table.get() : bank.table.get();
+    }
+    const ops::IqExpertTable table{Tensor(records->p, DType::I64, {expert_count}), bank.pair,
+                                   bank.routing};
     WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(bank.routing, n));
     ops::iq_clamped_experts(x, ids, weights, table, call.local.empty() ? nullptr : &local, y,
                             workspace, nullptr);
@@ -683,8 +685,9 @@ void run_pair(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t see
     }
 }
 
-// At B4/K4 and B12/K4, row 0 has only its anchor. Keep T unchanged and use hot experts so
-// that dropping four columns moves the remaining contributions to different lanes and jobs.
+// At B4/K4 and B10/K4, row 0 has only its anchor. The latter has T=50 and 46 live columns,
+// straddling the FP32/BF16 contribution boundary. Hot experts put live entries in different
+// lanes and jobs after dropping the padding.
 void check_padding(Totals& totals, const Bank& bank, std::mt19937_64& rng, int tokens,
                    const std::vector<std::uint32_t>& local) {
     Call call;
@@ -692,12 +695,18 @@ void check_padding(Totals& totals, const Bank& bank, std::mt19937_64& rng, int t
     call.routes = ops::kIqExpertRoutesPerToken;
     call.local  = local;
     fill_activations(call, rng);
-    fill_uniform_routes(call, rng, {0, 1, 2, 3, 4, 5});
+    fill_uniform_routes(call, rng, {1, 2, 3, 4, 5, 6});
+    for (std::size_t t = 1; t <= 4; ++t) { call.experts[t * call.routes] = 0; }
     const auto dense = run(bank, call);
     std::fill_n(call.experts.begin() + call.routes, 4 * call.routes, ops::kInactiveExpertRoute);
-    // Leave nonzero route weights in the inactive slots: the assignment, not its weight, must
-    // control execution. Check the empty sum exactly and the live columns against both profiles.
-    const auto padded = run(bank, call);
+    // Expert 0 is local but unreadable. Memcheck catches grouping that clamps -1 to 0 and
+    // schedules a record read even if merge discards the contribution. The nonzero weights
+    // likewise ensure it is the inactive id, not its weight, that disables execution.
+    DeviceBuffer records(bank.table->bytes);
+    cuda_check(cudaMemcpy(records.p, bank.table->p, records.bytes, cudaMemcpyDeviceToDevice),
+               "copy record table");
+    cuda_check(cudaMemset(records.p, 0, sizeof(std::uint64_t)), "remove expert 0 record");
+    const auto padded = run(bank, call, &records);
     Verdict v;
     check_numeric(bank, call, padded, {0, 1, 2, 3, 4, 5, tokens - 1}, v);
     for (int t = 0; t < tokens; ++t) {
@@ -740,8 +749,8 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
     if (routing == IqExpertRouting::Target) {
         check_padding(totals, bank, rng, 20, {});
         std::vector<std::uint32_t> split(static_cast<std::size_t>(ops::kIqExpertMaskWords), 0);
-        split[0] = 0b010101;
-        check_padding(totals, bank, rng, 60, split);
+        split[0] = 0b01010101;
+        check_padding(totals, bank, rng, 50, split);
     }
     for (const int n : full ? std::vector<int>{1, 6, 48, 300} : std::vector<int>{6, 300}) {
         Call call;
