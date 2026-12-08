@@ -25,7 +25,7 @@ bool overlap(const Tensor& a, const Tensor& b) {
 } // namespace
 
 void sqrt_softplus_route(const Tensor& logits, const Tensor& bias, float route_scale, Tensor& ids,
-                         Tensor& weights, cudaStream_t stream) {
+                         Tensor& weights, cudaStream_t stream, const Tensor& positions) {
     const std::int32_t experts = logits.ne[0];
     const std::int32_t columns = logits.ne[1];
     const std::int32_t top_k   = ids.ne[0];
@@ -38,14 +38,19 @@ void sqrt_softplus_route(const Tensor& logits, const Tensor& bias, float route_s
         throw std::invalid_argument(
             "sqrt_softplus_route: tensors must be contiguous, 16-byte aligned and shaped");
     }
+    if (positions.data != nullptr && !dense(positions, DType::I32, columns, 1)) {
+        throw std::invalid_argument(
+            "sqrt_softplus_route: positions must be contiguous 16-byte aligned I32 [T]");
+    }
     if (!std::isfinite(route_scale)) {
         throw std::invalid_argument("sqrt_softplus_route: route_scale must be finite");
     }
     if (overlap(ids, logits) || overlap(weights, logits) || overlap(ids, weights) ||
-        overlap(ids, bias) || overlap(weights, bias)) {
+        overlap(ids, bias) || overlap(weights, bias) ||
+        (positions.data != nullptr && (overlap(ids, positions) || overlap(weights, positions)))) {
         throw std::invalid_argument("sqrt_softplus_route: outputs must be disjoint");
     }
-    detail::sqrt_softplus_route_launch(logits, bias, route_scale, ids, weights, stream);
+    detail::sqrt_softplus_route_launch(logits, bias, route_scale, ids, weights, positions, stream);
 }
 
 } // namespace ninfer::ops

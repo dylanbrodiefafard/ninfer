@@ -581,7 +581,8 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
                        static_cast<std::ptrdiff_t>(layer) * route_stride(),
                    DType::I32, {kRoutes, t});
         ops::bf16_projection(ffn_input, w.router_gate, logits, stream);
-        ops::sqrt_softplus_route(logits, w.router_bias, kRouteScale, ids, weights, stream);
+        ops::sqrt_softplus_route(logits, w.router_bias, kRouteScale, ids, weights, stream,
+                                 positions);
         ops::I8G32Activation hidden = columns(b.shared_hidden_i8, t);
         Tensor shared               = columns(b.shared_output, 1, t);
         Tensor routed               = columns(b.routed_output, 1, t);

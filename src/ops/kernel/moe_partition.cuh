@@ -7,6 +7,7 @@
 // Each Op owns its contract and validation; only the computation is shared.
 
 #include "ops/common/warp.cuh"
+#include "ops/kernel/moe_route_id.cuh"
 
 #include <cstdint>
 
@@ -15,32 +16,24 @@ namespace ninfer::ops::detail {
 /**
  * Geometry of one helper split: Experts routed experts (a multiple of 32; their bitset is
  * Experts / 32 U32 words), Routes route entries per token, and rounds of at most MaxTokens
- * columns (at most 256) on a CTA of kThreads threads.
+ * columns (at most 256) on a CTA of kThreads threads. AllowInactive enables empty route slots.
  */
-template <int Experts, int Routes, int MaxTokens>
+template <int Experts, int Routes, int MaxTokens, bool AllowInactive = false>
 struct MoePartitionGeometry {
     static_assert(Experts % kWarpSize == 0 && MaxTokens >= 1 && MaxTokens <= 256);
-    static constexpr int kExperts     = Experts;
-    static constexpr int kRoutes      = Routes;
-    static constexpr int kMaxTokens   = MaxTokens;
-    static constexpr int kMaskWords   = Experts / 32;
-    static constexpr int kThreads     = 256;
-    static constexpr int kWarps       = kThreads / kWarpSize;
-    static constexpr int kBallotWarps = (MaxTokens + kWarpSize - 1) / kWarpSize;
+    static constexpr int kExperts        = Experts;
+    static constexpr int kRoutes         = Routes;
+    static constexpr int kMaxTokens      = MaxTokens;
+    static constexpr bool kAllowInactive = AllowInactive;
+    static constexpr int kMaskWords      = Experts / 32;
+    static constexpr int kThreads        = 256;
+    static constexpr int kWarps          = kThreads / kWarpSize;
+    static constexpr int kBallotWarps    = (MaxTokens + kWarpSize - 1) / kWarpSize;
 };
-
-// An id the router promises in [0, E), clamped so a violation still indexes the bitset.
-template <int Experts>
-__device__ __forceinline__ int moe_clamped_expert(int id) {
-    return min(max(id, 0), Experts - 1);
-}
 
 __device__ __forceinline__ bool moe_bit_set(const std::uint32_t* bits, int expert) {
     return ((bits[expert / 32] >> (expert % 32)) & 1U) != 0;
 }
-
-// Expert id of a compact route entry the helper does not own (both targets' helper contracts).
-inline constexpr std::int32_t kMoePartitionInactiveExpert = -1;
 
 // Grid 1, block G::kThreads. Thread t < T first loads its token's route ids into registers, so
 // their latency overlaps phase 0. Phase 0: thread i decides locality of experts i, i + 256, ...
@@ -49,11 +42,12 @@ inline constexpr std::int32_t kMoePartitionInactiveExpert = -1;
 // mirror slot the tables are not read); the ballot of each warp over 32 consecutive experts is one
 // word of the layer's local set, which lane 0 stores in shared memory and in routed_local. Phase
 // 1, after a block barrier: thread t < T decides whether token t participates (one of its entries
-// names a non-local expert); the warp ballots of warps 0 .. kBallotWarps - 1, published in shared
-// memory, give t its compact row (participants of lower t: its own warp's lower lanes plus every
-// lower warp). It writes compact_map[t] and the inverse source[row] = t; thread 0 writes the
-// count. Phase 2, after a block barrier: Payload::copy copies the N compact rows' activations
-// (each Payload documents its mapping), and the block strides over their route entries.
+// names a non-local expert; inactive routes name none); the warp ballots of warps 0 .. kBallotWarps
+// - 1, published in shared memory, give t its compact row (participants of lower t: its own warp's
+// lower lanes plus every lower warp). It writes compact_map[t] and the inverse source[row] = t;
+// thread 0 writes the count. Phase 2, after a block barrier: Payload::copy copies the N compact
+// rows' activations (each Payload documents its mapping), and the block strides over their route
+// entries.
 template <class G, class Payload>
 __global__ void __launch_bounds__(G::kThreads) moe_partition_kernel(
     const typename Payload::Args payload, const std::int32_t* __restrict__ expert_ids,
@@ -73,9 +67,9 @@ __global__ void __launch_bounds__(G::kThreads) moe_partition_kernel(
     int routes[G::kRoutes];
 #pragma unroll
     for (int j = 0; j < G::kRoutes; ++j) {
-        routes[j] = thread < tokens
-                        ? moe_clamped_expert<G::kExperts>(expert_ids[thread * G::kRoutes + j])
-                        : 0;
+        routes[j] = thread < tokens ? moe_clamped_expert<G::kExperts, G::kAllowInactive>(
+                                          expert_ids[thread * G::kRoutes + j])
+                                    : 0;
     }
     // Uniform across the block: residency can add an expert only while the round's mirrored
     // routes run on the primary and a slot holds a mirror.
@@ -98,7 +92,9 @@ __global__ void __launch_bounds__(G::kThreads) moe_partition_kernel(
     bool participates = false;
     if (thread < tokens) {
 #pragma unroll
-        for (int j = 0; j < G::kRoutes; ++j) { participates |= !moe_bit_set(local, routes[j]); }
+        for (int j = 0; j < G::kRoutes; ++j) {
+            participates |= routes[j] >= 0 && !moe_bit_set(local, routes[j]);
+        }
     }
     if (warp < G::kBallotWarps) {
         const unsigned ballot = __ballot_sync(kFullWarpMask, participates);
@@ -120,11 +116,11 @@ __global__ void __launch_bounds__(G::kThreads) moe_partition_kernel(
 
     Payload::copy(payload, source, count, thread, G::kThreads);
     for (int entry = thread; entry < count * G::kRoutes; entry += G::kThreads) {
-        const int row          = entry / G::kRoutes;
-        const int from         = source[row] * G::kRoutes + entry % G::kRoutes;
-        const int expert       = moe_clamped_expert<G::kExperts>(expert_ids[from]);
-        const bool helper      = !moe_bit_set(local, expert);
-        compact_ids[entry]     = helper ? expert : kMoePartitionInactiveExpert;
+        const int row      = entry / G::kRoutes;
+        const int from     = source[row] * G::kRoutes + entry % G::kRoutes;
+        const int expert   = moe_clamped_expert<G::kExperts, G::kAllowInactive>(expert_ids[from]);
+        const bool helper  = expert >= 0 && !moe_bit_set(local, expert);
+        compact_ids[entry] = helper ? expert : kInactiveExpertRoute;
         compact_weights[entry] = helper ? route_weights[from] : 0.0F;
     }
 }
@@ -132,8 +128,8 @@ __global__ void __launch_bounds__(G::kThreads) moe_partition_kernel(
 inline constexpr int kMoePrefillRoutesThreads = 256;
 
 // Grid ceil(entries / 256), block 256: thread i owns entry i of the [Routes, T] route planes; an
-// entry of a non-local expert keeps its id and weight, a local one becomes (inactive, +0).
-template <int Experts>
+// entry of a non-local expert keeps its id and weight; other entries become (inactive, +0).
+template <int Experts, bool AllowInactive = false>
 __global__ void __launch_bounds__(kMoePrefillRoutesThreads)
     moe_prefill_routes_kernel(const std::int32_t* __restrict__ expert_ids,
                               const float* __restrict__ route_weights,
@@ -143,9 +139,9 @@ __global__ void __launch_bounds__(kMoePrefillRoutesThreads)
     const int i =
         static_cast<int>(blockIdx.x) * kMoePrefillRoutesThreads + static_cast<int>(threadIdx.x);
     if (i >= entries) { return; }
-    const int expert  = moe_clamped_expert<Experts>(expert_ids[i]);
-    const bool helper = !moe_bit_set(local_experts, expert);
-    helper_ids[i]     = helper ? expert : kMoePartitionInactiveExpert;
+    const int expert  = moe_clamped_expert<Experts, AllowInactive>(expert_ids[i]);
+    const bool helper = expert >= 0 && !moe_bit_set(local_experts, expert);
+    helper_ids[i]     = helper ? expert : kInactiveExpertRoute;
     helper_weights[i] = helper ? route_weights[i] : 0.0F;
 }
 

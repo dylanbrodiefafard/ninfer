@@ -2,6 +2,7 @@
 
 #include "core/expert_mailbox_protocol.h"
 #include "core/tensor.h"
+#include "ninfer/ops/expert_route.h"
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/iq_expert_record.h"
 
@@ -23,10 +24,6 @@ namespace ninfer::ops {
 // The compact operands of a decode or verification round fit one mailbox packet.
 inline constexpr auto kIqPartitionMaxTokens = static_cast<std::int32_t>(kExpertMailboxMaxTokens);
 
-// Expert id of a compact route entry the helper does not own (iq_clamped_experts_helper's
-// inactive id).
-inline constexpr std::int32_t kIqPartitionInactiveExpert = -1;
-
 /**
  * Op: iq_expert_partition
  *
@@ -39,7 +36,7 @@ inline constexpr std::int32_t kIqPartitionInactiveExpert = -1;
  *   compact_count[0]        = N
  *   compact_codes[k,r]      = x codes[k,t]                       (r = compact_map[t] >= 0)
  *   compact_scales[g,r]     = x scale[g,t]                       (g = k / 32 in [0,160))
- *   compact_ids[j,r]        = expert_ids[j,t] when it is in H, else kIqPartitionInactiveExpert
+ *   compact_ids[j,r]        = expert_ids[j,t] when it is in H, else kInactiveExpertRoute
  *   compact_weights[j,r]    = route_weights[j,t] when expert_ids[j,t] is in H, else +0
  *
  * so compact_codes and compact_scales are the helper's row-major A8 planes (5120 codes and 160
@@ -48,8 +45,8 @@ inline constexpr std::int32_t kIqPartitionInactiveExpert = -1;
  * semantics; its oracle is exact.
  *
  * Shapes: x an I8G32 activation [5120,T] (ninfer/ops/i8g32_activation.h); expert_ids I32 [6,T]
- * with ids in [0,192) (an id outside is clamped into it, so the Op reads only documented
- * buffers); route_weights FP32 [6,T]; local_experts and routed_local I32 [6]; compact_map I32
+ * with ids in [0,192) or kInactiveExpertRoute (names no expert; other ids are clamped into
+ * [0,192)); route_weights FP32 [6,T]; local_experts and routed_local I32 [6]; compact_map I32
  * [T]; compact_count I32 [1] (a U32 count consumers may read as such); compact_codes I8 [5120,C],
  * compact_scales FP32 [160,C], compact_ids I32 [6,C] and compact_weights FP32 [6,C] for a
  * capacity C >= T; 1 <= T <= kIqPartitionMaxTokens. The plain tensors are contiguous and 16-byte
@@ -74,11 +71,11 @@ void iq_expert_partition(const I8G32Activation& x, const Tensor& expert_ids,
  *
  *   (helper_ids[j,t], helper_weights[j,t]) = (expert_ids[j,t], route_weights[j,t])  when
  *                                            expert_ids[j,t] is in H
- *   (helper_ids[j,t], helper_weights[j,t]) = (kIqPartitionInactiveExpert, +0)       otherwise
+ *   (helper_ids[j,t], helper_weights[j,t]) = (kInactiveExpertRoute, +0)       otherwise
  *
  * Slot order and weight bits are unchanged; the copy is exact and its oracle is exact.
  *
- * Shapes: expert_ids I32 [6,T] with ids in [0,192) (an id outside is clamped); route_weights
+ * Shapes: expert_ids I32 [6,T], with the same id rules as iq_expert_partition; route_weights
  * FP32 [6,T]; local_experts I32 [6]; helper_ids I32 [6,T]; helper_weights FP32 [6,T]; 1 <= T <=
  * 4096. All are contiguous and 16-byte aligned; each output is disjoint from every input and from
  * the other output. Asynchronous on `stream`, one thread per entry, graph-capturable, no
@@ -118,8 +115,8 @@ void iq_expert_prefill_activation(const I8G32Activation& x, Tensor& codes, Tenso
  *
  *   counts[e,l] += 1    when some j in [0,6) and t in [0,T) have expert_ids[j,t,l] == e
  *
- * and counts[e,l] is unchanged otherwise (an id outside [0,192) is clamped into it, so the Op
- * reads and writes only its documented buffers). The update is integer and its oracle is exact.
+ * and counts[e,l] is unchanged otherwise. Inactive slots do not count; other out-of-range ids
+ * are clamped as in iq_expert_partition. The update is integer and its oracle is exact.
  *
  * Shapes: expert_ids I32 [6,T,L]: each layer's route ids [6,T] contiguous (nb[0] = 4, nb[1] = 24)
  * at a layer stride nb[2] of at least 24 T bytes and a multiple of 4; counts I64 [192,L],

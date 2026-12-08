@@ -11,7 +11,8 @@
 namespace ninfer::ops::detail {
 namespace {
 
-using TargetGrouping = MoeGroupingGeometry<kIqExpertsPerLayer, kIqExpertRoutesPerToken, false>;
+using TargetGrouping =
+    MoeGroupingGeometry<kIqExpertsPerLayer, kIqExpertRoutesPerToken, false, true>;
 using DsparkGrouping =
     MoeGroupingGeometry<kDsparkExpertsPerStage, kDsparkExpertRoutesPerToken, false>;
 static_assert(TargetGrouping::kSlots == iq_slots(IqExpertRouting::Target) &&

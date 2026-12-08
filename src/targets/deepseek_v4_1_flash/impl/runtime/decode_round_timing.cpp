@@ -2,6 +2,8 @@
 
 #include "targets/deepseek_v4_1_flash/impl/runtime/forward.h"
 
+#include "ninfer/ops/expert_route.h"
+
 #include "runtime/expert_offload/expert_helper.h"
 
 #include <algorithm>
@@ -81,7 +83,9 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelper& hel
         static_cast<std::size_t>(shape.rows) * shape.width * kRoutes;
     const std::span<const std::int32_t> routes(static_cast<const std::int32_t*>(routes_.data()),
                                                kLayers * routes_per_layer);
-    if (!std::ranges::all_of(routes, [](std::int32_t id) { return id >= 0 && id < kExperts; })) {
+    if (!std::ranges::all_of(routes, [](std::int32_t id) {
+            return id == ops::kInactiveExpertRoute || (id >= 0 && id < kExperts);
+        })) {
         ledger_.add(eo::RoundSides{.shape = shape, .helper = true, .valid = false});
         // The unknown lookups make the reuse windows crossing this round incomplete.
         last_tail_round_.fill(0);
@@ -99,7 +103,8 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelper& hel
         std::bitset<kExperts> seen;
         for (std::size_t i = 0; i < routes_per_layer; ++i) {
             const std::int32_t id = routes[l * routes_per_layer + i];
-            const auto expert     = static_cast<std::size_t>(id);
+            if (id == ops::kInactiveExpertRoute) { continue; }
+            const auto expert = static_cast<std::size_t>(id);
             if (seen.test(expert)) { continue; }
             seen.set(expert);
             const std::int32_t code = layer * kExperts + id;

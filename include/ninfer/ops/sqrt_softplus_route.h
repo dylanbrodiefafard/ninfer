@@ -4,6 +4,7 @@
 // expert biases (DeepSeek-V4.1-Flash).
 
 #include "core/tensor.h"
+#include "ninfer/ops/expert_route.h"
 
 #include <cuda_runtime.h>
 
@@ -29,6 +30,10 @@ inline constexpr std::int32_t kSqrtSoftplusMaxTopK    = 8;
  * 16-byte aligned, outputs disjoint from the inputs. (DeepSeek-V4.1-Flash: E = 192, K = 6,
  * route_scale = 1.5.)
  *
+ * `positions` is empty (all columns live) or device I32 [T], contiguous and 16-byte aligned.
+ * For a negative position, the column's logits are not read and all K entries are
+ * (kInactiveExpertRoute, +0). Positions must be disjoint from both outputs.
+ *
  * Numeric: FP32 softplus (max(x, 0) + log1p(exp(-|x|))), square root and normalization; the
  * selection is exact on the FP32 biased scores. The oracle is the FP64 formula; ids compare
  * exactly except where the oracle's K-th and (K+1)-th biased scores are within the FP32 profile,
@@ -36,6 +41,6 @@ inline constexpr std::int32_t kSqrtSoftplusMaxTopK    = 8;
  * invalid arguments throw std::invalid_argument before any work is queued.
  */
 void sqrt_softplus_route(const Tensor& logits, const Tensor& bias, float route_scale, Tensor& ids,
-                         Tensor& weights, cudaStream_t stream);
+                         Tensor& weights, cudaStream_t stream, const Tensor& positions = {});
 
 } // namespace ninfer::ops

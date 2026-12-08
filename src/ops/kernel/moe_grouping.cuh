@@ -19,6 +19,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/moe_jobs.h"
+#include "ops/kernel/moe_route_id.cuh"
 
 #include <cuda_bf16.h>
 
@@ -29,20 +30,21 @@ namespace ninfer::ops::detail {
 /**
  * Routing geometry of one routed-expert Op: Experts routed experts (a multiple of 32, at most
  * 1024: one grouping thread per expert), TopK route entries per token, and an optional shared
- * expert computed for every token as slot TopK.
+ * expert computed for every token as slot TopK. AllowInactive enables empty routed slots.
  */
-template <int Experts, int TopK, bool SharedExpert>
+template <int Experts, int TopK, bool SharedExpert, bool AllowInactive = false>
 struct MoeGroupingGeometry {
     static_assert(Experts % kWarpSize == 0 && Experts >= kWarpSize && Experts <= 1024);
     static_assert(TopK >= 1 && TopK <= Experts);
-    static constexpr int kExperts       = Experts;
-    static constexpr int kTopK          = TopK;
-    static constexpr bool kSharedExpert = SharedExpert;
-    static constexpr int kSlots         = TopK + (SharedExpert ? 1 : 0);
-    static constexpr int kSharedId      = Experts; // MoeJob::expert of a shared-expert job
-    static constexpr int kMaskWords     = Experts / 32;
-    static constexpr int kThreads       = Experts; // thread e owns routed expert e
-    static constexpr int kWarps         = Experts / kWarpSize;
+    static constexpr int kExperts        = Experts;
+    static constexpr int kTopK           = TopK;
+    static constexpr bool kSharedExpert  = SharedExpert;
+    static constexpr bool kAllowInactive = AllowInactive;
+    static constexpr int kSlots          = TopK + (SharedExpert ? 1 : 0);
+    static constexpr int kSharedId       = Experts; // MoeJob::expert of a shared-expert job
+    static constexpr int kMaskWords      = Experts / 32;
+    static constexpr int kThreads        = Experts; // thread e owns routed expert e
+    static constexpr int kWarps          = Experts / kWarpSize;
 };
 
 // Expert e is local (or every expert is, with no bitset); bit e % 32 of word e / 32.
@@ -96,9 +98,8 @@ __device__ int moe_block_exclusive_sum(int value, int* scratch, int& total) {
 // ceil(n_e / C) in ascending expert order, those of deferred experts (deferred non-null and
 // deferred[e] != 0) after all others; job_count[0] counts the jobs before the deferred ones and
 // job_count[1] all jobs. The next_item counters are zeroed. With a local-expert bitset, entries of
-// non-local experts are not walked: they get no sorted position, job or contribution. An id
-// outside [0, E) is clamped into it (ids are promised in range; the clamp keeps a violation
-// inside the tables).
+// non-local experts are not scheduled. Inactive entries, when supported by G, are also omitted.
+// Other ids outside [0, E) are clamped into it to keep violations inside the tables.
 template <class G>
 __global__ void __launch_bounds__(G::kThreads)
     moe_group_kernel(const std::int32_t* __restrict__ expert_ids,
@@ -128,8 +129,9 @@ __global__ void __launch_bounds__(G::kThreads)
     const unsigned lower       = (1U << lane) - 1U;
     const auto walk            = [&](bool scatter) {
         for (int base = first; base < last; base += kWarpSize) {
-            const int r          = base + lane;
-            const int id         = r < last ? min(max(expert_ids[r], 0), kExperts - 1) : -1;
+            const int r  = base + lane;
+            const int id = r < last ? moe_clamped_expert<kExperts, G::kAllowInactive>(expert_ids[r])
+                                    : kInactiveExpertRoute;
             const bool valid     = id >= 0 && moe_expert_is_local(local_experts, id);
             const int expert     = valid ? id : -1;
             const unsigned peers = __match_any_sync(kFullWarpMask, expert);
@@ -208,9 +210,9 @@ __device__ __forceinline__ float4 moe_load_contribution_rows(const std::uint16_t
 // Grid: (H / 512, T); block 128. Thread i of block (b, t) sums rows 512 b + 4 i .. +3 of the
 // contributions [S T][H] of token t (Contribution float or BF16 bits, the call's store) in FP32 in
 // slot order: every routed slot, or with a local-expert bitset only the slots of local experts
-// (the grouping's clamp decides, so a slot is added exactly when it was computed), then the shared
-// slot. A token with no added slot sums to +0. With `partial` non-null each sum is stored as FP32
-// [T][H]; otherwise it is rounded once to BF16 into y [T][H].
+// (the grouping's same id rules exclude any inactive slot), then the shared slot. A token with no
+// added slot sums to +0. With `partial` non-null each sum is stored as FP32 [T][H]; otherwise it is
+// rounded once to BF16 into y [T][H].
 template <class G, int Hidden, class Contribution>
 __global__ void __launch_bounds__(kMoeMergeThreads)
     moe_merge_kernel(const Contribution* __restrict__ contributions,
@@ -243,12 +245,15 @@ __global__ void __launch_bounds__(kMoeMergeThreads)
     };
 #pragma unroll
     for (int slot = 0; slot < G::kTopK; ++slot) {
-        if (local_experts == nullptr) {
-            add(slot);
-        } else {
-            const int id = min(max(expert_ids[token * G::kTopK + slot], 0), G::kExperts - 1);
-            if (moe_expert_is_local(local_experts, id)) { add(slot); }
+        if constexpr (!G::kAllowInactive) {
+            if (local_experts == nullptr) {
+                add(slot);
+                continue;
+            }
         }
+        const int id =
+            moe_clamped_expert<G::kExperts, G::kAllowInactive>(expert_ids[token * G::kTopK + slot]);
+        if (id >= 0 && moe_expert_is_local(local_experts, id)) { add(slot); }
     }
     if constexpr (G::kSharedExpert) { add(G::kTopK); }
     if (partial != nullptr) {

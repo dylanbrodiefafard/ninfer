@@ -4,7 +4,7 @@
 // with the Forward's padded layer stride, repeated ids and out-of-range ids).
 // Every output byte is compared with the oracle's; compact columns past the participant count
 // must keep their sentinel bytes. Local sets cover all-local (no participant), none-local and
-// random masks, with out-of-range ids (clamped by contract) in some calls.
+// random masks, with inactive slots and out-of-range ids (clamped by contract) in some calls.
 
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/iq_clamped_experts.h"
@@ -74,7 +74,13 @@ Inputs make_inputs(int tokens, int local_mode, bool wild, std::mt19937_64& rng) 
     std::uniform_real_distribution<float> weight(0.05F, 1.0F);
     for (int i = 0; i < tokens * kRoutes; ++i) {
         int id = expert(rng);
-        if (wild && i % 17 == 3) { id = i % 2 == 0 ? -5 : 1000; }
+        if (wild) {
+            if (i / kRoutes % 5 == 1 || i % 13 == 0) {
+                id = ops::kInactiveExpertRoute;
+            } else if (i % 17 == 3) {
+                id = i % 2 == 0 ? -5 : 1000;
+            }
+        }
         in.ids.push_back(id);
         in.weights.push_back(weight(rng));
     }
@@ -125,7 +131,8 @@ int check_partition(int tokens, int capacity, int local_mode, bool wild, std::mt
     for (int t = 0; t < tokens; ++t) {
         bool participates = false;
         for (int j = 0; j < kRoutes; ++j) {
-            participates |= !local_bit(in.local, in.ids[static_cast<std::size_t>(t) * kRoutes + j]);
+            const auto id = in.ids[static_cast<std::size_t>(t) * kRoutes + j];
+            participates |= id != ops::kInactiveExpertRoute && !local_bit(in.local, id);
         }
         if (participates) {
             map[static_cast<std::size_t>(t)] = static_cast<int>(source.size());
@@ -156,9 +163,9 @@ int check_partition(int tokens, int capacity, int local_mode, bool wild, std::mt
         }
         for (int j = 0; j < kRoutes; ++j) {
             const std::int32_t id = in.ids[t * kRoutes + j];
-            const bool helper     = !local_bit(in.local, id);
+            const bool helper     = id != ops::kInactiveExpertRoute && !local_bit(in.local, id);
             want_ids[rr * kRoutes + j] =
-                helper ? std::clamp(id, 0, kExperts - 1) : ops::kIqPartitionInactiveExpert;
+                helper ? std::clamp(id, 0, kExperts - 1) : ops::kInactiveExpertRoute;
             want_wts[rr * kRoutes + j] = helper ? in.weights[t * kRoutes + j] : 0.0F;
         }
     }
@@ -205,10 +212,10 @@ int check_prefill_routes(int tokens, bool wild, std::mt19937_64& rng) {
     std::vector<std::int32_t> want_ids(in.ids.size());
     std::vector<float> want_wts(in.ids.size());
     for (std::size_t i = 0; i < in.ids.size(); ++i) {
-        const bool helper = !local_bit(in.local, in.ids[i]);
-        want_ids[i] =
-            helper ? std::clamp(in.ids[i], 0, kExperts - 1) : ops::kIqPartitionInactiveExpert;
-        want_wts[i] = helper ? in.weights[i] : 0.0F;
+        const auto id     = in.ids[i];
+        const bool helper = id != ops::kInactiveExpertRoute && !local_bit(in.local, id);
+        want_ids[i]       = helper ? std::clamp(id, 0, kExperts - 1) : ops::kInactiveExpertRoute;
+        want_wts[i]       = helper ? in.weights[i] : 0.0F;
     }
     const std::vector<float> got_wts = download<float>(helper_wts, want_wts.size());
     const bool ok = download<std::int32_t>(helper_ids, want_ids.size()) == want_ids &&
@@ -249,7 +256,9 @@ int check_prefill_activation(int tokens, std::mt19937_64& rng) {
 
 // Route counts of `layers` layers of `tokens` columns, the ids of layer l at element l * stride,
 // counts starting from random values; ids repeat within a layer (a narrow `spread` of experts)
-// and some are out of range (clamped by contract). Words between layers must stay untouched.
+// and some are out of range (clamped by contract). Layer 0 has one live anchor routing to
+// nonzero experts and an inactive tail, so routing any inactive slot to expert 0 fails the count
+// check. Words between layers must stay untouched.
 int check_route_counts(int tokens, int layers, int spread, std::mt19937_64& rng) {
     const std::int64_t stride = (std::int64_t{kRoutes} * tokens + 3) / 4 * 4 + 4;
     std::vector<std::int32_t> ids(static_cast<std::size_t>(stride * layers), -7);
@@ -257,11 +266,13 @@ int check_route_counts(int tokens, int layers, int spread, std::mt19937_64& rng)
     std::uniform_int_distribution<int> wild(0, 99);
     for (int l = 0; l < layers; ++l) {
         for (int i = 0; i < kRoutes * tokens; ++i) {
-            const int roll                                = wild(rng);
-            ids[static_cast<std::size_t>(l * stride + i)] = roll == 0 ? -3
-                                                            : roll == 1
-                                                                ? kExperts + 5
-                                                                : (pick(rng) * 7 + l) % kExperts;
+            const int roll = wild(rng);
+            auto& id       = ids[static_cast<std::size_t>(l * stride + i)];
+            if (l == 0) {
+                id = i < kRoutes ? 1 + i : ops::kInactiveExpertRoute;
+            } else {
+                id = roll == 0 ? -3 : roll == 1 ? kExperts + 5 : (pick(rng) * 7 + l) % kExperts;
+            }
         }
     }
     std::vector<std::int64_t> counts(static_cast<std::size_t>(kExperts) * layers);
@@ -271,8 +282,10 @@ int check_route_counts(int tokens, int layers, int spread, std::mt19937_64& rng)
     for (int l = 0; l < layers; ++l) {
         std::vector<bool> routed(kExperts, false);
         for (int i = 0; i < kRoutes * tokens; ++i) {
-            routed[static_cast<std::size_t>(
-                std::clamp(ids[static_cast<std::size_t>(l * stride + i)], 0, kExperts - 1))] = true;
+            const auto id = ids[static_cast<std::size_t>(l * stride + i)];
+            if (id != ops::kInactiveExpertRoute) {
+                routed[static_cast<std::size_t>(std::clamp(id, 0, kExperts - 1))] = true;
+            }
         }
         for (int e = 0; e < kExperts; ++e) {
             if (routed[static_cast<std::size_t>(e)]) {

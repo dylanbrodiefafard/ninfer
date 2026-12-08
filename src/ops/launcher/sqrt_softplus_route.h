@@ -8,6 +8,7 @@
 namespace ninfer::ops::detail {
 
 void sqrt_softplus_route_launch(const Tensor& logits, const Tensor& bias, float route_scale,
-                                Tensor& ids, Tensor& weights, cudaStream_t stream);
+                                Tensor& ids, Tensor& weights, const Tensor& positions,
+                                cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

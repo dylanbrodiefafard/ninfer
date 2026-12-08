@@ -3,7 +3,8 @@
 // ninfer::ops - sqrt_softplus_route (include/ninfer/ops/sqrt_softplus_route.h).
 //
 // Mapping: one warp per column, eight columns per CTA; lane l holds experts l + 32 i (i < 8).
-// Each of the K selection rounds is a warp argmax over (biased score, lower expert) with xor
+// A masked warp skips a negative position uniformly before reading its logits. For a live column,
+// each of the K selection rounds is a warp argmax over (biased score, lower expert) with xor
 // shuffles; the winner's lane retires it. No shared memory.
 
 #include "ninfer/ops/sqrt_softplus_route.h"
@@ -17,15 +18,26 @@ namespace ninfer::ops {
 inline constexpr int kRouteWarpsPerCta = 8;
 inline constexpr int kRouteSlots       = kSqrtSoftplusMaxExperts / kWarpSize;
 
-__global__ void sqrt_softplus_route_kernel(const float* __restrict__ logits,
-                                           const float* __restrict__ bias, std::int32_t experts,
-                                           std::int32_t top_k, float route_scale,
-                                           std::int32_t columns, std::int32_t* __restrict__ ids,
-                                           float* __restrict__ weights) {
+template <bool MaskPositions>
+__global__ void
+sqrt_softplus_route_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                           std::int32_t experts, std::int32_t top_k, float route_scale,
+                           std::int32_t columns, const std::int32_t* __restrict__ positions,
+                           std::int32_t* __restrict__ ids, float* __restrict__ weights) {
     const int lane   = static_cast<int>(threadIdx.x) % kWarpSize;
     const int column = static_cast<int>(blockIdx.x) * kRouteWarpsPerCta +
                        static_cast<int>(threadIdx.x) / kWarpSize;
     if (column >= columns) { return; }
+    if constexpr (MaskPositions) {
+        if (positions[column] < 0) {
+            if (lane < top_k) {
+                const std::int64_t out = static_cast<std::int64_t>(column) * top_k + lane;
+                ids[out]               = kInactiveExpertRoute;
+                weights[out]           = 0.0F;
+            }
+            return;
+        }
+    }
     float score[kRouteSlots];
     float biased[kRouteSlots];
 #pragma unroll

@@ -235,7 +235,8 @@ struct Call {
     bool host_records = false;         // read the records from mapped host memory
 
     [[nodiscard]] bool computed(int expert) const {
-        return local.empty() || ((local[expert / 32] >> (expert % 32)) & 1U) != 0;
+        return expert != ops::kInactiveExpertRoute &&
+               (local.empty() || ((local[expert / 32] >> (expert % 32)) & 1U) != 0);
     }
 };
 
@@ -682,6 +683,35 @@ void run_pair(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t see
     }
 }
 
+// At B4/K4 and B12/K4, row 0 has only its anchor. Keep T unchanged and use hot experts so
+// that dropping four columns moves the remaining contributions to different lanes and jobs.
+void check_padding(Totals& totals, const Bank& bank, std::mt19937_64& rng, int tokens,
+                   const std::vector<std::uint32_t>& local) {
+    Call call;
+    call.tokens = tokens;
+    call.routes = ops::kIqExpertRoutesPerToken;
+    call.local  = local;
+    fill_activations(call, rng);
+    fill_uniform_routes(call, rng, {0, 1, 2, 3, 4, 5});
+    const auto dense = run(bank, call);
+    std::fill_n(call.experts.begin() + call.routes, 4 * call.routes, ops::kInactiveExpertRoute);
+    // Leave nonzero route weights in the inactive slots: the assignment, not its weight, must
+    // control execution. Check the empty sum exactly and the live columns against both profiles.
+    const auto padded = run(bank, call);
+    Verdict v;
+    check_numeric(bank, call, padded, {0, 1, 2, 3, 4, 5, tokens - 1}, v);
+    for (int t = 0; t < tokens; ++t) {
+        if (t >= 1 && t <= 4) { continue; }
+        const auto offset = std::size_t{static_cast<unsigned>(t)} * kHidden;
+        if (std::memcmp(dense.data() + offset, padded.data() + offset, kHidden * sizeof(float)) !=
+            0) {
+            fail(v, "live token " + std::to_string(t) + " changed under padding");
+            break;
+        }
+    }
+    report(totals, "padded row T=" + std::to_string(tokens), v);
+}
+
 // The cases every pair does not need: local-expert bitsets, mapped host records, and a prefill
 // sub-chunk with a hot expert.
 // The full suite's extents, or the --sanitizer subset: one bitset call per route, one mapped-host
@@ -702,6 +732,12 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
                                      0);
     for (int e = 0; e < expert_count; ++e) {
         if (std::uniform_int_distribution<int>(0, 9)(rng) < 4) { local[e / 32] |= 1U << (e % 32); }
+    }
+    if (routing == IqExpertRouting::Target) {
+        check_padding(totals, bank, rng, 20, {});
+        std::vector<std::uint32_t> split(static_cast<std::size_t>(ops::kIqExpertMaskWords), 0);
+        split[0] = 0b010101;
+        check_padding(totals, bank, rng, 60, split);
     }
     for (const int n : full ? std::vector<int>{1, 6, 48, 300} : std::vector<int>{6, 300}) {
         Call call;

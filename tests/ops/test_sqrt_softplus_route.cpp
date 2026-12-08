@@ -8,6 +8,7 @@
 #include "ops/sanitizer_scope.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -110,6 +111,31 @@ int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties) {
         ++failures;
     }
     failures += verify_pointwise(label, got_w, ref_w, kWeightCriterion);
+    if (experts == 192 && t == 20) {
+        // B4/K4 with row 0 at extent 0. Compare every live route bit, including near ties.
+        std::vector<std::int32_t> positions(static_cast<std::size_t>(t), 0);
+        std::fill_n(positions.begin() + 1, 4, -1);
+        const DeviceBuffer d_positions = to_device(positions);
+        ops::sqrt_softplus_route(Tensor(d_logits.p, DType::FP32, {experts, t}),
+                                 Tensor(d_bias.p, DType::FP32, {experts}), 1.5F, ids_t, w_t,
+                                 nullptr, Tensor(d_positions.p, DType::I32, {t}));
+        cuda_synchronize();
+        std::vector<int> masked_ids(got_ids.size());
+        std::vector<float> masked_weights(got_w32.size());
+        ids.copy_to_host(masked_ids.data(), ids_t.bytes());
+        w.copy_to_host(masked_weights.data(), w_t.bytes());
+        for (std::size_t i = 0; i < masked_ids.size(); ++i) {
+            const bool padding          = positions[i / top_k] < 0;
+            const int expected_id       = padding ? ops::kInactiveExpertRoute : got_ids[i];
+            const float expected_weight = padding ? 0.0F : got_w32[i];
+            if (masked_ids[i] != expected_id || std::bit_cast<std::uint32_t>(masked_weights[i]) !=
+                                                    std::bit_cast<std::uint32_t>(expected_weight)) {
+                std::cerr << label << ": unexpected masked route at slot " << i << '\n';
+                ++failures;
+                break;
+            }
+        }
+    }
     return failures + ids.verify_guards(label) + w.verify_guards(label);
 }
 
@@ -119,7 +145,7 @@ int main(int argc, char** argv) {
     if (const int status = require_cuda(); status != 0) { return status; }
     int failures = 0;
     try {
-        failures += run(192, 6, 9, 81U, true);
+        failures += run(192, 6, 20, 81U, true);
         if (!sanitizer_scope(argc, argv)) {
             failures += run(192, 6, 1, 82U, false);
             failures += run(192, 6, 4096, 83U, false);

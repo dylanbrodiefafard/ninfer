@@ -11,8 +11,7 @@ namespace ninfer::ops::detail {
 namespace {
 
 using IqPartition =
-    MoePartitionGeometry<kIqExpertsPerLayer, kIqExpertRoutesPerToken, kIqPartitionMaxTokens>;
-static_assert(kMoePartitionInactiveExpert == kIqPartitionInactiveExpert);
+    MoePartitionGeometry<kIqExpertsPerLayer, kIqExpertRoutesPerToken, kIqPartitionMaxTokens, true>;
 
 constexpr int kGroups = kIqExpertHidden / 32;
 
@@ -112,7 +111,7 @@ void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float
                                      float* helper_weights, std::int32_t tokens,
                                      cudaStream_t stream) {
     const int entries = tokens * kIqExpertRoutesPerToken;
-    moe_prefill_routes_kernel<kIqExpertsPerLayer>
+    moe_prefill_routes_kernel<kIqExpertsPerLayer, true>
         <<<(entries + kMoePrefillRoutesThreads - 1) / kMoePrefillRoutesThreads,
            kMoePrefillRoutesThreads, 0, stream>>>(expert_ids, route_weights, local_experts,
                                                   helper_ids, helper_weights, entries);
@@ -147,8 +146,8 @@ __global__ void __launch_bounds__(kRouteCountThreads)
     __syncthreads();
     const std::int32_t* ids = expert_ids + layer * layer_stride;
     for (int i = static_cast<int>(threadIdx.x); i < entries; i += kRouteCountThreads) {
-        const int expert = min(max(__ldg(ids + i), 0), kIqExpertsPerLayer - 1);
-        atomicOr(&routed[expert / 32], 1U << (expert % 32));
+        const int expert = moe_clamped_expert<kIqExpertsPerLayer, true>(__ldg(ids + i));
+        if (expert >= 0) { atomicOr(&routed[expert / 32], 1U << (expert % 32)); }
     }
     __syncthreads();
     const int expert = static_cast<int>(threadIdx.x);
