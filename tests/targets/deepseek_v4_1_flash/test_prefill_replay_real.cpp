@@ -13,7 +13,7 @@
 //     the completing step then makes the lane decodable;
 //   - boundary: a prompt whose first step ends at a prefill boundary completes its replay there,
 //     so the rest equals the same tokens appended to a lane that completed the prefix as a prompt
-//     and to a lane loaded with the boundary's live image;
+//     and to a lane restored from both the live image and the compressed-KV pages at the boundary;
 //   - turn checkpoint: a replayed prompt's checkpoint at P - 1 resumes a replayed continuation
 //     that equals the cold replay of the whole sequence bit for bit, and a one-token regeneration
 //     whose logits stay within route tolerance of the prompt's (a one-column forward against the
@@ -42,6 +42,7 @@
 
 #include "artifact/reader.h"
 #include "core/device.h"
+#include "core/paged_kv_cache.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
 
@@ -344,8 +345,7 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
 
     // A prefill boundary: the first step ends at it and completes the prefix's replay there (the
     // lane is not left mid-replay), so the rest equals the same tokens appended to a lane whose
-    // prompt was the prefix, and to a lane loaded with the boundary's live image (a system-prompt
-    // entry's restore).
+    // prompt was the prefix, and to a lane restored at the boundary as for a system-prompt entry.
     {
         constexpr std::int32_t kPrefix = 600;
         const Tokens prompt            = prompt_tokens(kPrefix + 300, 850U);
@@ -357,6 +357,11 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         std::vector<std::byte> image(program.lane_image_bytes());
         const ds::Program::ImageControl control =
             program.save_lane_image(lanes[0], ds::SlotImage::Live, image.data(), device.stream);
+        // The live image excludes the compressed-KV pages. Copy the prefix pages separately,
+        // before lane 0 appends into the page that straddles the boundary.
+        ninfer::copy_paged_kv_allocation(
+            program.kv_pages(lanes[0]), program.kv_pages(lanes[2]), program.kv_pool(),
+            static_cast<std::uint32_t>(ds::pages_for(kPrefix)), device.stream);
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         const std::span rest = std::span(prompt).subspan(kPrefix);
         const Logits split   = prefill(program, lanes[0], rest).second;
@@ -368,7 +373,7 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         require(bit_equal(split, held),
                 "the rest after a prefill boundary differs from an append to the completed prefix");
         require(bit_equal(split, restored),
-                "the rest after a prefill boundary differs from an append to its restored image");
+                "the rest after a prefill boundary differs after restoring the boundary state");
     }
 
     // Turn checkpoint under replay, and rewinds of a lane mid-replay.

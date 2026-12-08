@@ -5476,9 +5476,9 @@ the merge commit.
   bitwise. The Engine replay suite reports it; continuations of at least 128 tokens are required
   bitwise.
 - Tests: the Program replay test adds the Live refusals, a boundary case (rest equal to an append
-  to the completed prefix and to its restored image), the replay checkpoint (a 201-token
-  continuation equal to the cold replay; regeneration KL <= 0.05 nats) and rewinds from
-  mid-replay. The Engine `--prefill-mode replay` mode adds the turn-checkpoint and retention cases,
+  to the completed prefix and to a restore of its live image and compressed-KV pages), the replay
+  checkpoint (a 201-token continuation equal to the cold replay; regeneration KL <= 0.05 nats)
+  and rewinds from mid-replay. The Engine `--prefill-mode replay` mode adds the turn-checkpoint and retention cases,
   the cancelled mid-replay revert and reuse (one-lane DSpark Engine) and the system-prompt entries
   under replay (three Engine starts). S20's tool-call gate max_tokens is 2048.
 - Checks: -Werror HIP build; CPU tests (34); clang-tidy 22.1.8 on the changed lines, 0 diagnostics
