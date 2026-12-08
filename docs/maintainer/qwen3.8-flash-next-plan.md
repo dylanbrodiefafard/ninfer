@@ -2650,6 +2650,16 @@ at 8192. Perplexity changed by less than 1%. Consequences here:
 
 ## Open decisions
 
+- **Follow-up inherited from FX1 (`fdfe442b2`):** retained-lane reclaim can block despite
+  `may_block=false`. In merge `cddf6e0a1`, `src/runtime/engine/concurrent_executor.h:2143`
+  requests non-blocking reclaim, but `src/targets/qwen4/impl/engine/kv_tiers_impl.h:34`
+  selects `CaptureSnapshot::ComputeStream`. An unpacked retained image reaches
+  `src/targets/qwen4/impl/engine/engine_program_impl.h:556,737`, which synchronizes the
+  compute stream after the snapshot D2H copy. A request that needs pages from a just-retained
+  long conversation can delay another request that is ready to decode. Use a fenced
+  asynchronous snapshot when peers can run and verify that the source stays retained until
+  the copy settles. This integration intentionally leaves the FX1 behavior unchanged.
+
 - Sampling: Flash-Next uses the shared `ops::sample` and speculative-round Ops, so with Engine
   integration it inherits the product default (p-less truncation at temperature 1.5, the
   thinking repetition exit, `--no-p-less-sampling` opt-out, DFlash2 p-less verification and
