@@ -7461,7 +7461,8 @@ void KVDiskCache::try_close_restore_session_locked() {
     const cudaError_t ready = cudaEventQuery(copies_done_);
     if (ready == cudaErrorNotReady) { return; }
     CUDA_CHECK(ready);
-    restore_active_ = false;
+    // The published join includes the immediate-state stream as well as page scatter.
+    state_arena_h2d_pending_ = false;
     close_restore_session_locked();
 }
 
@@ -8082,9 +8083,11 @@ void KVDiskCache::begin_cancel_restore() {
 
 bool KVDiskCache::restore_cancel_settled() const {
     std::lock_guard lock(mutex_);
-    if (window_inflight_ != 0 || restore_state_inflight_ != 0 || !reader_claims_.empty()) {
-        return false;
-    }
+    return window_inflight_ == 0 && restore_state_inflight_ == 0 && reader_claims_.empty() &&
+           restore_copy_fences_ready_locked();
+}
+
+bool KVDiskCache::restore_copy_fences_ready_locked() const {
     if (state_arena_h2d_pending_ && state_h2d_stream_ != nullptr) {
         const cudaError_t ready = cudaStreamQuery(state_h2d_stream_);
         if (ready == cudaErrorNotReady) { return false; }
@@ -8135,9 +8138,10 @@ void KVDiskCache::begin_cancel_restore_locked() {
 
 bool KVDiskCache::copies_ready() const {
     std::lock_guard lock(mutex_);
-    if (restore_failed_) { return false; }
-    if (!restore_active_ && !restore_target_) { return true; }
-    return false;
+    // Cancel clears the producer flags before the copy streams drain. Keep the poll tied to
+    // the same physical fences as cancel settlement, not to the lifetime of the restore target.
+    return !restore_failed_ && !restore_active_ && !restore_target_ &&
+           restore_copy_fences_ready_locked();
 }
 
 bool KVDiskCache::restore_failed() const {

@@ -942,6 +942,13 @@ public:
             seconds > 0.0 ? static_cast<double>(tokens) / seconds : 0.0;
     }
 
+    [[nodiscard]] bool cancel_copy_stream_ready() const {
+        const auto status = cudaEventQuery(copy_cancel.get());
+        if (status == cudaErrorNotReady) { return false; }
+        CUDA_CHECK(status);
+        return true;
+    }
+
     DeviceContext& device;
     const std::uint32_t capacity;
     const KvCacheStorage kv_cache;
@@ -1485,11 +1492,11 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     if (sampled_rows != 0) {
         // Read the fences before submission. They may settle by the time the replay returns,
         // and the disk restore fence does not account for direct device-to-disk spills.
-        const bool overlaps_kv_copy =
-            self.program.adaptive_width() && (self.ram || self.disk) &&
-            (!kv_copies_ready() || (self.disk && self.disk->device_spill_pending()));
-        const auto started = Clock::now();
-        const auto packet  = self.program.decode_round(
+        const bool overlaps_kv_copy = self.program.adaptive_width() && (self.ram || self.disk) &&
+                                      (!kv_copies_ready() || !self.cancel_copy_stream_ready() ||
+                                       (self.disk && self.disk->device_spill_pending()));
+        const auto started          = Clock::now();
+        const auto packet           = self.program.decode_round(
             std::span<const Lane>(self.decode_lanes).first(sampled_rows),
             std::span<const TokenId>(self.decode_inputs).first(sampled_rows),
             std::span<const std::uint32_t>(self.decode_limits).first(sampled_rows),

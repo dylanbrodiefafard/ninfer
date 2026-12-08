@@ -261,10 +261,8 @@ void EngineProgram::begin_copy_hold_cancel() {
 }
 
 bool EngineProgram::copy_hold_cancel_settled() const {
-    const auto status = cudaEventQuery(impl_->copy_cancel.get());
-    if (status == cudaErrorNotReady) { return false; }
-    CUDA_CHECK(status);
-    return !impl_->disk || impl_->disk->restore_cancel_settled();
+    return impl_->cancel_copy_stream_ready() &&
+           (!impl_->disk || impl_->disk->restore_cancel_settled());
 }
 
 void EngineProgram::shutdown_kv_tiers(const LoadProgress& progress) {

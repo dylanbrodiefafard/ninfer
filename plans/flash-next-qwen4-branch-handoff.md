@@ -23,8 +23,8 @@ recorded.
    continuation codec carries a request's hazard evidence for live RAM suspension/resume. A new
    request calibrates afresh even on a VRAM, RAM or SSD prefix hit. The round-time model and
    absolute hazard units (`plans/qwen4-35b-a3b.md` §9.17) apply to Flash-Next too. Observations
-   submitted during KV copies are excluded from the time model, including direct SSD spills.
-   Clean K0 replays are eligible. DFlash images and SSD fingerprints carry a schema tag; move
+   submitted during KV copies are excluded from the time model, including direct SSD spills and
+   cancelled or failed copy holds whose fences have not settled. Clean K0 replays are eligible. DFlash images and SSD fingerprints carry a schema tag; move
    older DFlash SSD caches aside before starting this build. Never measured on Flash-Next.
 3. **DFlash2 feature tap** (`27031ab6d`): now a per-leaf choice (`dflash_feature_tap` in
    `src/targets/<leaf>/impl/geometry.h`). Flash-Next keeps `StreamMean`, its behaviour before the
@@ -58,7 +58,8 @@ real artifacts: 234 tests, every one passed except the 16 that need the Flash-Ne
    `./scripts/run-unit-tests.sh --real`. That covers `ninfer_qwen3_8_flash_next_engine_real_test`,
    `..._program_parity_real_test`, the mode tests (`retained`, `reuse-parity`, `gdn-deferral`,
    `gdn-deferral-engine`, `ram-tiers`, `disk-tiers`, `live-tiers`, `oversize-tiers`,
-   `dflash-masks`, `dflash-mask-program`, `idle-timeout`, `idle-headroom`, `flex-refill`) and
+   `dflash-masks`, `dflash-mask-program`, `--dflash-reuse-calibration`, `idle-timeout`,
+   `idle-headroom`, `flex-refill`) and
    `ninfer_artifact_direct_stream_real_test`, plus the helper tests with the R9700 present. Pass:
    all pass.
 3. **Output against the base.** Build `7f1cb81c0` beside the branch and compare greedy outputs,

@@ -6,6 +6,7 @@
 #include "core/paged_kv_cache.h"
 #include "cuda_stream_gate.h"
 #include "rewrite_state_host_image.h"
+#include "runtime/generation/adaptive_draft.h"
 #include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
 #include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
@@ -5998,8 +5999,56 @@ int test_restore_three_pages_and_prefetch(ninfer::DeviceContext& ctx, ninfer::Pa
     return 0;
 }
 
-int test_restore_completion_waits_for_final_scatter(ninfer::DeviceContext& ctx,
-                                                    ninfer::PagedKVPool& pool) {
+enum class ScatterCheck { Completion, CancelTiming };
+
+int test_cancelled_restore_timing(q36::detail::KVDiskCache& disk, cudaStream_t stream) {
+    // The fixture holds the final page-scatter fence even after the target is detached.
+    struct ScatterGate {
+        q36::detail::KVDiskCache& disk;
+
+        ~ScatterGate() { disk.test_release_scatter_record_barrier(); }
+    } gate{disk};
+
+    if (!wait_pred(
+            [&] {
+                disk.pump_restore(stream);
+                return disk.test_scatter_record_entered();
+            },
+            std::chrono::seconds(2))) {
+        return fail("cancel timing did not reach the gated scatter fence");
+    }
+    disk.begin_cancel_restore();
+    namespace rt = ninfer::runtime;
+    rt::AdaptiveRoundTimeModel model;
+    constexpr std::uint32_t kRows    = 1;
+    constexpr std::uint32_t kArm     = 0;
+    constexpr std::uint32_t kContext = 512;
+    const auto sample_peer           = [&](float seconds) {
+        rt::adaptive_observe_round_time(model, kRows, kArm, seconds, kContext,
+                                        disk.copies_ready()
+                                            ? rt::AdaptiveTimingSample::Clean
+                                            : rt::AdaptiveTimingSample::KvCopyOverlap);
+        return rt::adaptive_round_time(model, kRows, kArm, kContext);
+    };
+    if (disk.restore_cancel_settled() ||
+        sample_peer(0.060F).source != rt::AdaptiveTimeSource::Unknown) {
+        return fail("the peer trained on a cancelled restore with a live copy fence");
+    }
+    disk.test_release_scatter_record_barrier();
+    if (!wait_pred([&] { return disk.restore_cancel_settled(); }, std::chrono::seconds(2))) {
+        return fail("the cancelled restore copy fence did not drain");
+    }
+    // Sample before synchronous cleanup: eligibility comes from the fence, not a later reset.
+    constexpr float kCleanSeconds = 0.010F;
+    const auto clean              = sample_peer(kCleanSeconds);
+    if (clean.source != rt::AdaptiveTimeSource::Provisional || clean.seconds != kCleanSeconds) {
+        return fail("the clean K0 replay did not seed its timing cell after the drain");
+    }
+    return 0;
+}
+
+int test_restore_final_scatter(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool,
+                               ScatterCheck check) {
     TmpDir dir("scatter-join");
     q36::detail::KVRamCache ram(32ULL << 20);
     auto source = pool.reserve(2);
@@ -6029,6 +6078,14 @@ int test_restore_completion_waits_for_final_scatter(ninfer::DeviceContext& ctx,
     target.stream         = ctx.copy_stream;
     disk.test_arm_scatter_record_barrier(0);
     disk.restore_device(match->entry_id, target);
+    if (check == ScatterCheck::CancelTiming) {
+        const int result = test_cancelled_restore_timing(disk, ctx.copy_stream);
+        disk.cancel_restore();
+        disk.release(match->entry_id);
+        dest.release();
+        source.release();
+        return result;
+    }
     std::atomic<bool> waiter_done{false};
     std::exception_ptr wait_error;
     std::thread waiter([&] {
@@ -18531,6 +18588,10 @@ int main(int argc, char** argv) {
     ninfer::PagedKVPool paged_pool({paged_arena.base(), paged_arena.capacity()}, paged_plan.layout);
 
     if (argc == 3 && std::string_view(argv[1]) == "--case" &&
+        std::string_view(argv[2]) == "cancelled-restore-timing") {
+        return test_restore_final_scatter(ctx, paged_pool, ScatterCheck::CancelTiming);
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--case" &&
         std::string_view(argv[2]) == "idle-defrag") {
         return test_idle_defrag(ctx, paged_pool);
     }
@@ -18659,7 +18720,8 @@ int main(int argc, char** argv) {
     failures += test_capture_returns_id(ctx, paged_pool);
     failures += test_wait_copies_idle_does_not_hang(paged_pool);
     failures += test_restore_three_pages_and_prefetch(ctx, paged_pool);
-    failures += test_restore_completion_waits_for_final_scatter(ctx, paged_pool);
+    failures += test_restore_final_scatter(ctx, paged_pool, ScatterCheck::Completion);
+    failures += test_restore_final_scatter(ctx, paged_pool, ScatterCheck::CancelTiming);
     failures += test_extend_preserves_disk_claim(ctx, paged_pool);
     failures += test_claimed_generation_not_extended(ctx, paged_pool);
     failures += test_claimed_parent_branch_clones_partial_page(ctx, paged_pool);

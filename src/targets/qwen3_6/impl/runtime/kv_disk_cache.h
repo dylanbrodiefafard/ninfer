@@ -379,6 +379,7 @@ public:
     void begin_cancel_restore();
     [[nodiscard]] bool restore_cancel_settled() const;
 
+    // No active restore or outstanding restore copy fences, including after cancellation.
     [[nodiscard]] bool copies_ready() const;
     [[nodiscard]] bool restore_failed() const;
     void wait_copies();
@@ -944,6 +945,7 @@ private:
     [[nodiscard]] bool restore_or_prefetch_busy_locked() const noexcept;
     [[nodiscard]] bool restore_cancels_idle_locked() const noexcept;
     void begin_cancel_restore_locked();
+    [[nodiscard]] bool restore_copy_fences_ready_locked() const;
     [[nodiscard]] bool emergency_payload_busy_locked() const noexcept;
     void note_reader_claim_locked(const Job& job);
     void drop_reader_claim(const Job& job) noexcept;
