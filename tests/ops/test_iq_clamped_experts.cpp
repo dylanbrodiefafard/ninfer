@@ -702,9 +702,13 @@ void check_padding(Totals& totals, const Bank& bank, std::mt19937_64& rng, int t
     check_numeric(bank, call, padded, {0, 1, 2, 3, 4, 5, tokens - 1}, v);
     for (int t = 0; t < tokens; ++t) {
         if (t >= 1 && t <= 4) { continue; }
-        const auto offset = std::size_t{static_cast<unsigned>(t)} * kHidden;
-        if (std::memcmp(dense.data() + offset, padded.data() + offset, kHidden * sizeof(float)) !=
-            0) {
+        const auto offset = static_cast<std::ptrdiff_t>(t) * kHidden;
+        const auto first  = dense.begin() + offset;
+        const bool same =
+            std::equal(first, first + kHidden, padded.begin() + offset, [](float a, float b) {
+                return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+            });
+        if (!same) {
             fail(v, "live token " + std::to_string(t) + " changed under padding");
             break;
         }
