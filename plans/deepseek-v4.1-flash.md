@@ -5869,6 +5869,33 @@ path); §4.6
 exact truncation reuse, which replay makes cheaper (only the 20 encoder layers' rings plus layer
 20's compression need rebuilding, about 127 × 20 rows, then a 128-row decoder tail).
 
+**S26, constrained output slower than plain (2026-12-06/07, diagnosis closed; bench-only branch
+`deepseek-s26`, 9676827f0).** S22's served run measured constrained/plain decode tok/s per stream
+of 44.6/62.2 (C1), 25.8/44.7 (C4), 21.2/26.1 (C12) and 28.3/32.5 (C16). S26 made
+`run_constrained_output.py` counterbalance the kinds (a warmup round, then A B B A waves) and ran
+its GPU gate (`out/worktrees/deepseek-s26/out/tmp-s26/RUNBOOK.txt`, results `20261207-043935`)
+under adaptive and static residency at C1/C4/C12/C16. Decomposition scripts:
+`out/worktrees/deepseek-s26/out/tmp-s26/decompose.py` (per-wave split of step time, tokens per
+step, K arms and tail share) and `robust.py` (the comparison after removing the measurement
+artifacts below).
+- *The gap is content routed to the host tail.* Constrained answers cost about 4–7% more seconds
+  per step at every C, in both residency modes. Rows that ran pure K0 in both kinds isolate the
+  forward from drafting: constrained/plain rate 0.944 static and 0.955 adaptive. Under adaptive
+  residency the tail's share of routed lookups is 0.4–0.8 points higher for constrained waves.
+  Schema-conditioned JSON and DSML answers use experts that a placement trained on code and prose
+  keeps in the pinned host tail, and each tail lookup costs about one record's PCIe transfer.
+- *Measurement artifacts inflate the raw ratio.* Requests that ran to the output limit (runaways);
+  plain "tool" prompts, which answer in prose and so are not a matched control; C1, a single
+  request per wave; and less reasoning in constrained answers, which shifts the answer share.
+- *DSpark acceptance is lower on direct JSON.* Grammar and content cannot be separated there: the
+  direct-JSON modes accept less, and the mask cannot be removed without changing the content.
+- *The grammar path is not the cause.* The host mask fill costs at most about 1 point of a round.
+- Actions: S28 (rows whose ceiling stepped down to K0 draft the round's width; done, below). The
+  routing corpus behind the static prior gets schema-JSON and DSML traffic (open). Bench fixes
+  (open): a matched plain control carrying the same schema and tool text without the mask,
+  exclusion of output-limit runaways, several sequential requests per kind at C1, and the tail
+  share per wave in the client report.
+
 **S28, DSpark rows draft the round's width (2026-12-07, CPU-checked; GPU steps pending).** Branch
 `deepseek-s28` from `830793299`. S26's constrained-output diagnosis found a row whose request
 ceiling stepped down to K0 drafting nothing while the other rows kept the round at five hops: at
