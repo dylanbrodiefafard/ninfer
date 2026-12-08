@@ -34,6 +34,8 @@ struct LoggedSpeculationRound {
     std::int32_t published  = 0;
     bool full_walk          = false;
     LoggedSampler sampler   = LoggedSampler::Greedy;
+    // First-hop evidence available when the picker chose this round's arm.
+    float prior_hazard_exposure = 0.0F;
     std::array<float, kDflashMaxK> top1{};
 };
 

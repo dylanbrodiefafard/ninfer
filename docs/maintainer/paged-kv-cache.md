@@ -1119,11 +1119,13 @@ base image is 116,139,008 bytes. DFlash2 extends it to 158,287,104 bytes with fi
 KV, eight pending feature columns (the K7 chain width, whatever the configured ceiling) and a
 256-byte explicitly serialized calibration and request-policy block. Pending features
 must either accompany the image or be appended before retaining its lane; zero publication
-restores any materialized cyclic slots and their pending count. New requests reset calibration;
-live RAM resume preserves it and carries cumulative request statistics in the saved request record.
+restores any materialized cyclic slots and their pending count. A new request resets draft-temperature
+and hazard calibration even on a VRAM, RAM or SSD prefix hit; live RAM resume of the same request
+preserves it and carries cumulative request statistics in the saved request record.
 Image ownership fences protect both host copies and disk decode into caller-owned pinned images.
-The SSD fingerprint additionally binds the complete image byte extent, QSA selection budget and
-a SHA-256 digest of the external n-gram table's numerical contents.
+DFlash images carry a schema tag checked before restore; the SSD snapshot fingerprint also uses
+that tag and refuses older DFlash cache directories. The fingerprint binds the complete image byte
+extent, QSA selection budget and a SHA-256 digest of the external n-gram table's numerical contents.
 
 ### 10.5 Inclusive SSD third tier
 

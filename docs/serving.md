@@ -1010,6 +1010,8 @@ lane-round records:
 - `sampler` (0 greedy, 1 p-less, 2 filtered) and `top1`, one maximum probability from the
   16-way Markov selector's actual proposal law per executed draft column, including columns
   clipped by extent. Greedy proposal laws are one-hot; K0 has no confidence values.
+- `prior_hazard_exposure`, first-hop request evidence at arm selection (zero on a new request
+  even when it reuses a VRAM, RAM or SSD prefix, and zero with adaptive width disabled).
 
 Each settled batch also records one `type: "timing"` record with its `batch`, `c`, executed `k`,
 `helper` placement flag, `split` (the round's helper exchange ran as two pipelined halves),

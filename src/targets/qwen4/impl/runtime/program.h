@@ -354,10 +354,11 @@ public:
 
     // ---- Tooling access (parity driver) ---------------------------------------------------
 
-    [[nodiscard]] SpeculativeRows decode_round(std::span<const Lane> lanes,
-                                               std::span<const std::int32_t> anchors,
-                                               std::span<const std::uint32_t> output_limits,
-                                               RoundLogprobs logprobs);
+    [[nodiscard]] SpeculativeRows decode_round(
+        std::span<const Lane> lanes, std::span<const std::int32_t> anchors,
+        std::span<const std::uint32_t> output_limits, RoundLogprobs logprobs,
+        runtime::AdaptiveTimingSample timing_sample = runtime::AdaptiveTimingSample::Clean);
+    [[nodiscard]] bool adaptive_width() const noexcept;
     void resolve_round(std::span<const std::int32_t> counts,
                        std::span<const std::uint64_t> request_ids = {});
 
@@ -554,12 +555,11 @@ private:
     // The pending round's longest committed context (the round-time model's length), set by
     // decode_round on adaptive rounds; whether its arm was an exploration override, and the
     // source of its arm's round-time estimate when chosen (the speculation log's timing record).
-    std::int32_t pending_length_                     = 0;
-    bool pending_explored_                           = false;
-    runtime::AdaptiveTimeSource pending_time_source_ = runtime::AdaptiveTimeSource::Unknown;
-    // Whether rounds train the adaptive picker: DFlash2 with adaptive width. The picker also
-    // chooses the arm unless force_adaptive_arm holds one.
-    [[nodiscard]] bool adaptive_width() const noexcept;
+    std::array<float, kMaxLanes> prior_hazard_exposure_{};
+    runtime::AdaptiveTimingSample pending_timing_sample_ = runtime::AdaptiveTimingSample::Clean;
+    std::int32_t pending_length_                         = 0;
+    bool pending_explored_                               = false;
+    runtime::AdaptiveTimeSource pending_time_source_     = runtime::AdaptiveTimeSource::Unknown;
     [[nodiscard]] static runtime::AdaptiveDraftLaw
     draft_law(const ops::SamplingConfig& config) noexcept;
     // The adaptive arm of a round over `lanes`, whose rows may draft at most room[row] tokens;

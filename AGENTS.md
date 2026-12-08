@@ -108,8 +108,10 @@ directly from VRAM to SSD before its lane is released, and SSD restores never ne
 Its optional DFlash2 companion enables chain-only K0–7 speculation with the full shared proposal
 head: the shared online picker chooses each round's arm up to the default adaptive ceiling of the
 running placement (K3 on the primary alone, K5 with the expert helper), and other arms run as
-explicit fixed arms. Complete retained, RAM and SSD continuations include its cyclic draft context,
-pending features and calibration; live suspension also preserves request statistics. It rejects
+explicit fixed arms. Complete retained, RAM and SSD continuations include its cyclic draft context
+and pending features. New requests start with fresh draft-temperature and hazard calibration even
+on a prefix hit; live suspension preserves both calibrations and request statistics. The picker
+fits round time only to replays submitted without overlapping KV copies. Flash-Next rejects
 context checkpoints, the optimized proposal head, explicit verify widths, Vision, INT8 KV and
 sparse or Sage attention. Its experimental `--expert-helper-pci` option selects one gfx1201 R9700
 in an opt-in HIP-enabled build for expert ownership in decode, verification and prefill, static or

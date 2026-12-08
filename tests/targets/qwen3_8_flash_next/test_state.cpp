@@ -201,10 +201,41 @@ void deferred_prefixes() {
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
 }
 
+void versioned_dflash_continuation() {
+    ninfer::DeviceContext device(0);
+    fn::State state(1, 64, 64, ninfer::ops::QsaKvFormat::NVFP4G16, fn::DflashExecution::Enabled);
+    const auto lane                    = state.open(64, device.stream).value();
+    auto& dflash                       = state.dflash_lane(lane);
+    dflash.adaptive.hazard_failures[0] = 0.5F;
+    dflash.adaptive.hazard_exposure[0] = 2.5F;
+    ninfer::PinnedHostBuffer image(state.continuation_bytes());
+    state.pack_continuation(lane, image.data(), device.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    dflash = {};
+    state.unpack_continuation(lane, image.data(), device.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    expect(dflash.adaptive.hazard_failures[0] == 0.5F && dflash.adaptive.hazard_exposure[0] == 2.5F,
+           "current continuation transports request hazard evidence");
+
+    // Both legacy layouts zeroed the unused word. Preserve a numerically plausible payload,
+    // which is not sufficient to distinguish old hazard units from the current units.
+    constexpr std::uint32_t kLegacyWord = 0;
+    auto* tag = static_cast<std::byte*>(image.data()) + image.size() - sizeof(kLegacyWord);
+    std::memcpy(tag, &kLegacyWord, sizeof(kLegacyWord));
+    dflash.adaptive.hazard_exposure[0] = 7.0F;
+    bool rejected                      = false;
+    try {
+        state.unpack_continuation(lane, image.data(), device.stream);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    expect(rejected && dflash.adaptive.hazard_exposure[0] == 7.0F,
+           "legacy image is rejected without replacing live hazard evidence");
+}
+
 int main() {
     try {
         run();
         deferred_prefixes();
+        versioned_dflash_continuation();
         if (failures != 0) {
             std::cerr << failures << " failures\n";
             return 1;

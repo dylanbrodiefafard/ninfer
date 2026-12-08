@@ -609,13 +609,16 @@ inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double s
     return estimate;
 }
 
-// Records one round of `arm` at `rows` rows: a Modelled prediction's relative error updates the
-// model's error, an arm-0 round against the batch size's own line updates the drafter pass, and
-// the round joins its cell.
+enum class AdaptiveTimingSample : std::uint8_t { Clean, KvCopyOverlap };
+
+// Only clean replays fit the round-time model. Keep arm 0 eligible: against the batch's own
+// line its replay can also measure the cost of the drafter pass.
 inline void adaptive_observe_round_time(AdaptiveRoundTimeModel& model, std::uint32_t rows,
                                         std::uint32_t arm, float seconds,
-                                        std::uint32_t length_tokens) {
-    if (rows == 0 || rows > kMaximumConcurrency || arm >= kAdaptiveTBins || !(seconds > 0.0f)) {
+                                        std::uint32_t length_tokens,
+                                        AdaptiveTimingSample sample = AdaptiveTimingSample::Clean) {
+    if (sample == AdaptiveTimingSample::KvCopyOverlap || rows == 0 || rows > kMaximumConcurrency ||
+        arm >= kAdaptiveTBins || !(seconds > 0.0f)) {
         return;
     }
     const double measured = static_cast<double>(seconds);

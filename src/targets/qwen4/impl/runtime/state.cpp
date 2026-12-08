@@ -1,5 +1,7 @@
 #include "targets/qwen4/impl/runtime/state.h"
 
+#include "targets/qwen4/impl/runtime/continuation_metadata.h"
+
 #include "core/device.h"
 #include "core/layout.h"
 
@@ -13,17 +15,13 @@
 #include <vector>
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
-namespace {
-
-constexpr std::size_t kAlignment = 256;
 
 // The fixed 256-byte DFlash metadata block that ends a continuation image, independent of host
 // struct padding: the pending feature count (I32), the p-less draft temperature (FP32), the
 // proposal calibration sums (FP64) and counts (U64) per grid temperature, then the adaptive-width
 // evidence's discounted failures and exposure per hop (FP32 [kDflashMaxK] each).
-// Bytes past them are zero.
+// Padding before the schema word is zero.
 namespace dflash_metadata {
-constexpr std::size_t kBytes          = 256;
 constexpr std::size_t kGrid           = ops::kPLessProposalCalibrationTemperatureCount;
 constexpr std::size_t kHops           = kDflashMaxK;
 constexpr std::size_t kPending        = 0;
@@ -32,9 +30,13 @@ constexpr std::size_t kSums           = 8;
 constexpr std::size_t kCounts         = kSums + kGrid * sizeof(double);
 constexpr std::size_t kHazardFailures = kCounts + kGrid * sizeof(std::uint64_t);
 constexpr std::size_t kHazardExposure = kHazardFailures + kHops * sizeof(float);
-static_assert(kHazardExposure + kHops * sizeof(float) <= kBytes);
+static_assert(kHazardExposure + kHops * sizeof(float) <= kVersionOffset);
 static_assert(kHops <= runtime::kAdaptiveMaxHops);
 } // namespace dflash_metadata
+
+namespace {
+
+constexpr std::size_t kAlignment = 256;
 
 // I32 entries per lane id: each id starts its own 16-byte group, the alignment the QSA Ops require
 // of a lanes selector.
@@ -396,7 +398,8 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
                     sizeof(metadata.calibration_sum));
         std::memcpy(bytes + m::kCounts, metadata.calibration_count.data(),
                     sizeof(metadata.calibration_count));
-        // The content factors survive RAM/SSD transport and lane relocation.
+        // The codec transports hazard evidence unchanged; only live resume reuses it.
+        m::write_version(bytes);
         std::memcpy(bytes + m::kHazardFailures, metadata.adaptive.hazard_failures,
                     m::kHops * sizeof(float));
         std::memcpy(bytes + m::kHazardExposure, metadata.adaptive.hazard_exposure,
@@ -411,6 +414,7 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
     if (dflash_cache_) {
         namespace m        = dflash_metadata;
         const auto* header = bytes + continuation_bytes() - m::kBytes;
+        m::require_version(header);
         std::memcpy(&restored.pending, header + m::kPending, sizeof(restored.pending));
         std::memcpy(&restored.draft_temperature, header + m::kTemperature,
                     sizeof(restored.draft_temperature));

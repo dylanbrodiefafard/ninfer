@@ -593,13 +593,18 @@ rows from physical `[128,2048,8,lanes]` storage, never a fictitious contiguous 1
 The complete continuation is 116,139,008 bytes without speculation and 158,287,104 bytes with
 DFlash2: cyclic KV, eight pending feature columns (the K7 chain width, independent of the
 configured ceiling) and 256 bytes of explicit calibration metadata extend the base image. The
-metadata includes the request-local speculation ceiling and seven hops of conditional-acceptance
-hysteresis windows (228 bytes used). RAM and reopened raw/Zstd SSD transport current/rewrite/rollback images
+metadata includes the p-less draft calibration, seven hops of adaptive-width hazard failures
+and absolute exposure, and a schema tag. DFlash SSD fingerprints use the same tag; reopen an
+older DFlash cache only after moving it aside and choosing a fresh directory. RAM and reopened
+raw/Zstd SSD transport current/rewrite/rollback images
 and QSA pages byte-for-byte. Engine tests cover fixed/adaptive streamed logprobs, caller stops,
 cancellation, retained lanes, RAM/SSD reuse and source-preserving disposable turns. Live RAM
 suspension preserves standard and p-less sampled IDs, calibration, counts and cumulative request
-statistics through physical-lane changes and in-place/relocated credit growth. New requests
-reset calibration and statistics; live Decoding restore preserves them. Context checkpoints
+statistics through physical-lane changes and in-place/relocated credit growth. New requests,
+including VRAM/RAM/SSD prefix hits, reset both hazard and draft-temperature calibration and
+statistics; live Decoding restore preserves them. The Engine-wide picker excludes timing
+samples submitted during KV transfers, including direct device-to-SSD spills; clean K0
+replays still train the timing model. Context checkpoints
 remain unsupported even when DFlash2 is active.
 
 The native sampled study-panel check runs all 27 sequences and 31 frontiers each, K3, T=1,

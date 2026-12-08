@@ -56,7 +56,8 @@ void check_log(const std::filesystem::path& path) {
                                                                 .published   = 2,
                                                                 .full_walk   = true,
                                                                 .sampler     = LoggedSampler::PLess,
-                                                                .top1        = {0.75F, 0.625F}};
+                                                                .prior_hazard_exposure = 1.5F,
+                                                                .top1 = {0.75F, 0.625F}};
     const SpeculationLogRecord request = LoggedSpeculationRequest{.request       = opaque_id,
                                                                   .prompt_tokens = 50,
                                                                   .output_tokens = 12,
@@ -112,12 +113,13 @@ void check_log(const std::filesystem::path& path) {
     }
     check(input.eof(), "failed to read the log");
     const json header       = {{"type", "session"}, {"version", 1}};
-    const json want_round   = {{"type", "round"}, {"id", opaque_id},
-                               {"batch", 3},      {"c", 1},
-                               {"helper", true},  {"k", 2},
-                               {"extent", 2},     {"accepted", 1},
-                               {"published", 2},  {"full_walk", true},
-                               {"sampler", 1},    {"top1", {0.75, 0.625}}};
+    const json want_round   = {{"type", "round"},      {"id", opaque_id},
+                               {"batch", 3},           {"c", 1},
+                               {"helper", true},       {"k", 2},
+                               {"extent", 2},          {"accepted", 1},
+                               {"published", 2},       {"full_walk", true},
+                               {"sampler", 1},         {"prior_hazard_exposure", 1.5},
+                               {"top1", {0.75, 0.625}}};
     const json want_request = {{"type", "request"},   {"id", opaque_id}, {"prompt_tokens", 50},
                                {"output_tokens", 12}, {"sampler", 1},    {"temperature", 1.5},
                                {"outcome", 0}};

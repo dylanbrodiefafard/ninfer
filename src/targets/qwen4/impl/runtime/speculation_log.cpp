@@ -62,6 +62,7 @@ json encode(const SpeculationLogRecord& record) {
                         {"accepted", row.accepted},
                         {"published", row.published},
                         {"full_walk", row.full_walk},
+                        {"prior_hazard_exposure", row.prior_hazard_exposure},
                         {"sampler", row.sampler},
                         {"top1", std::move(top1)}};
             } else if constexpr (std::is_same_v<std::decay_t<decltype(row)>, LoggedRoundTiming>) {

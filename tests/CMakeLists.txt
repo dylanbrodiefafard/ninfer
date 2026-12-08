@@ -229,6 +229,11 @@ foreach(mode IN ITEMS retained reuse-parity gdn-deferral gdn-deferral-engine ram
   set_tests_properties(ninfer_qwen3_8_flash_next_${test_mode}_real_test PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 1800)
 endforeach()
+add_test(NAME ninfer_qwen3_8_flash_next_dflash_reuse_calibration_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_qwen3_8_flash_next_engine_real_test> --dflash-reuse-calibration)
+set_tests_properties(ninfer_qwen3_8_flash_next_dflash_reuse_calibration_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)

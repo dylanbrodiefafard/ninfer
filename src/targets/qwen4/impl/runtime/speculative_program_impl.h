@@ -8,6 +8,9 @@ void Program::initialize_speculative(Lane lane, RestorePhase phase) {
         return;
     }
     if (phase == RestorePhase::Prompt) {
+        // A prefix hit starts a different request, which may change sampling law or content.
+        // Keep the pending feature count, not the previous request's calibration. Only a live
+        // decode resume restores calibration for the same request.
         auto& calibration   = state_.dflash_lane(lane);
         const auto pending  = calibration.pending;
         calibration         = {};
@@ -94,7 +97,8 @@ std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const st
 SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
                                       std::span<const std::int32_t> anchors,
                                       std::span<const std::uint32_t> output_limits,
-                                      RoundLogprobs logprobs) {
+                                      RoundLogprobs logprobs,
+                                      runtime::AdaptiveTimingSample timing_sample) {
     if (pending_batch_ || lanes.empty() ||
         lanes.size() > static_cast<std::size_t>(state_.lanes()) || anchors.size() != lanes.size() ||
         output_limits.size() != lanes.size()) {
@@ -134,13 +138,16 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
         any_room            = any_room || draft_room[row] > 0;
         pending_lanes_[row] = lanes[row];
         if (adaptive_width()) {
-            state_.dflash_lane(lanes[row]).adaptive.law = draft_law(config);
+            auto& evidence = state_.dflash_lane(lanes[row]).adaptive;
+            evidence.law   = draft_law(config);
+            if (speculation_log_) { prior_hazard_exposure_[row] = evidence.hazard_exposure[0]; }
             pending_length = std::max(pending_length, state_.committed(lanes[row]));
         }
     }
-    pending_length_      = pending_length;
-    pending_explored_    = false;
-    pending_time_source_ = runtime::AdaptiveTimeSource::Unknown;
+    pending_timing_sample_ = timing_sample;
+    pending_length_        = pending_length;
+    pending_explored_      = false;
+    pending_time_source_   = runtime::AdaptiveTimeSource::Unknown;
     if (adaptive_width() && !forced_adaptive_arm_) {
         // The picker (runtime/generation/adaptive_draft.h) maximizes the batch's expected
         // published tokens per second of estimated round time over arms [0, ceiling].
@@ -218,7 +225,7 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
             runtime::adaptive_observe_round_time(
                 adaptive_time_, static_cast<std::uint32_t>(counts.size()),
                 static_cast<std::uint32_t>(pending_k_), last_round_.replay_ms / 1000.0F,
-                static_cast<std::uint32_t>(pending_length_));
+                static_cast<std::uint32_t>(pending_length_), pending_timing_sample_);
         }
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         if (movement_) { movement_->note_round(last_round_.sides); }
@@ -319,7 +326,8 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
                                     .published = counts[row],
                                     .full_walk = counts[row] == pending_round_.raw_counts[row],
                                     .sampler =
-                                        logged_sampler(config.temperature, config.p_less != 0)};
+                                        logged_sampler(config.temperature, config.p_less != 0),
+                                    .prior_hazard_exposure = prior_hazard_exposure_[row]};
         for (std::size_t hop = 0; hop < k; ++hop) {
             const auto q =
                 pending_round_.proposal_q.subspan((row * k + hop) * candidates, candidates);

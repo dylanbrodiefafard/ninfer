@@ -1457,6 +1457,78 @@ void tier_suite(const Inputs& inputs, bool disk) {
     if (disk) { std::filesystem::remove_all(directory); }
 }
 
+// Continue the exact committed output frontier, so the reused image contains evidence from
+// decode, not the pre-decode prompt checkpoint. Each trial has its own engine and tier.
+void dflash_reuse_calibration(const Inputs& inputs) {
+    const auto directory =
+        std::filesystem::temp_directory_path() /
+        ("ninfer-dflash-calibration-" + std::to_string(Clock::now().time_since_epoch().count()));
+    require(std::filesystem::create_directory(directory), "cannot create calibration directory");
+    try {
+        const std::array tiers{ninfer::PrefixReuseSource::VramResident,
+                               ninfer::PrefixReuseSource::HostRam,
+                               ninfer::PrefixReuseSource::HostDisk};
+        for (const auto tier : tiers) {
+            auto options                       = engine_options(inputs, 1, 4096, 4096);
+            options.speculative.backend        = ninfer::SpeculativeBackend::DFlash;
+            options.speculative.adaptive_draft = true;
+            options.speculative.draft_tokens   = 3;
+            options.kv_idle_timeout            = 0;
+            const auto name                    = std::to_string(static_cast<int>(tier));
+            options.speculation_log_path       = directory / (name + ".jsonl");
+            if (tier == ninfer::PrefixReuseSource::HostRam) {
+                options.kv_ram_capacity_bytes = std::size_t{512} << 20U;
+            } else if (tier == ninfer::PrefixReuseSource::HostDisk) {
+                options.kv_ram_capacity_bytes  = std::size_t{64} << 20U;
+                options.kv_disk_capacity_bytes = std::size_t{4096} << 20U;
+                options.kv_disk_location       = directory / "disk";
+                require(std::filesystem::create_directory(options.kv_disk_location),
+                        "cannot create calibration SSD directory");
+            }
+            {
+                ninfer::Engine engine(options);
+                auto prompt      = prompt_tokens(512, 7401);
+                const auto first = reusable(engine, prompt, 32);
+                require(first.generated_token_ids.size() == 32, "hazard training did not finish");
+                prompt.insert(prompt.end(), first.generated_token_ids.begin(),
+                              first.generated_token_ids.end() - 1);
+                if (tier != ninfer::PrefixReuseSource::VramResident) {
+                    (void)reusable(engine, prompt_tokens(512, 7402));
+                }
+                const auto next = reusable(engine, prompt, 32);
+                require(next.reused_prompt_tokens == prompt.size() &&
+                            next.prefix_reuse_source == tier,
+                        "new-turn calibration test missed its exact retained frontier or tier");
+            }
+            std::ifstream log(options.speculation_log_path);
+            require(static_cast<bool>(log), "cannot read calibration telemetry");
+            std::optional<std::uint64_t> previous;
+            std::size_t requests = 0;
+            bool first_learned   = false;
+            for (std::string line; std::getline(log, line);) {
+                const auto row = nlohmann::json::parse(line);
+                require(row.at("type") != "drops", "calibration telemetry was dropped");
+                if (row.at("type") != "round") { continue; }
+                const auto request  = row.at("id").get<std::uint64_t>();
+                const auto exposure = row.at("prior_hazard_exposure").get<float>();
+                if (previous != request) {
+                    require(exposure == 0.0F,
+                            "new request inherited the preceding request's hazards");
+                    ++requests;
+                    previous = request;
+                }
+                if (requests == 1 && exposure > 0.0F) { first_learned = true; }
+            }
+            require(requests == 2 && first_learned,
+                    "calibration test did not observe a trained request and a fresh reuse request");
+        }
+    } catch (...) {
+        std::filesystem::remove_all(directory);
+        throw;
+    }
+    std::filesystem::remove_all(directory);
+}
+
 // A RAM tier smaller than one continuation image (~116 MB) with an SSD tier: the serving case of
 // 150K-260K-token chats in a 3 GiB arena, where no complete state fits RAM. On one lane, a
 // second chat persists the first straight to disk instead of dropping it, and the first chat's
@@ -2854,6 +2926,8 @@ int main(int argc, char** argv) {
             gdn_deferral_cases(inputs);
         } else if (mode == "--gdn-deferral-engine") {
             gdn_deferral_engine_cases(inputs);
+        } else if (mode == "--dflash-reuse-calibration") {
+            dflash_reuse_calibration(inputs);
         } else if (mode == "--dflash-program") {
             dflash_program_cases(inputs);
         } else if (mode == "--dflash-engine") {
@@ -2898,22 +2972,23 @@ int main(int argc, char** argv) {
         } else if (mode.empty()) {
             engine_suite(inputs);
         } else {
-            std::cerr
-                << "usage: " << argv[0]
-                << " [--with-helper] [--helper-smoke|--helper-mirrors|--program-parity|"
-                   "--reuse-parity|--verify-parity|--gdn-deferral|--gdn-deferral-engine|"
-                   "--dflash-program|--dflash-engine|--dflash-acceptance|--dflash-masks|--dflash-"
-                   "mask-program|"
-                   "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"
-                   "--live-tiers|--oversize-tiers|--dflash-ram-tiers|--dflash-disk-tiers|"
-                   "--dflash-live-tiers|"
-                   "--conversation-bench|--conversation-ram-bench|--mixer-split-diagnostic|"
+            std::cerr << "usage: " << argv[0]
+                      << " [--with-helper] [--helper-smoke|--helper-mirrors|--program-parity|"
+                         "--reuse-parity|--verify-parity|--gdn-deferral|--gdn-deferral-engine|"
+                         "--dflash-program|--dflash-engine|--dflash-acceptance|--dflash-reuse-"
+                         "calibration|"
+                         "--dflash-masks|--dflash-"
+                         "mask-program|"
+                         "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"
+                         "--live-tiers|--oversize-tiers|--dflash-ram-tiers|--dflash-disk-tiers|"
+                         "--dflash-live-tiers|"
+                         "--conversation-bench|--conversation-ram-bench|--mixer-split-diagnostic|"
 #ifdef NINFER_QWEN4_RESIDENT_EXPERTS
-                   "--resident-tail|--automatic-pool|"
+                         "--resident-tail|--automatic-pool|"
 #else
-                   "--flex-refill|"
+                         "--flex-refill|"
 #endif
-                   "--idle-timeout|--idle-headroom]\n";
+                         "--idle-timeout|--idle-headroom]\n";
             return 2;
         }
         return 0;

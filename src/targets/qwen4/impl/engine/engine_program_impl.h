@@ -8,6 +8,7 @@
 
 #include "targets/qwen4/impl/config.h"
 #include NINFER_QWEN4_LEAF_MODEL
+#include "targets/qwen4/impl/runtime/continuation_metadata.h"
 #include "targets/qwen4/impl/runtime/graph_memory.h"
 #include "targets/qwen4/impl/runtime/program.h"
 #include "runtime/engine/idle_lane_policy.h"
@@ -295,6 +296,9 @@ public:
                 reader.identity().model_id, reader.identity().weights_id,
                 reader.tensor_content_identity(tensors), options.kv_cache,
                 options.speculative.backend, program.state().pool(), nullptr, nullptr, nullptr);
+            if (options.speculative.backend == SpeculativeBackend::DFlash) {
+                fingerprint.snapshot_version = dflash_metadata::kVersion;
+            }
             fingerprint.flash_next_state_bytes = image_bytes;
             fingerprint.flash_next_ngram_identity =
                 table_content_identity(options.ngram_table_path);
@@ -1479,12 +1483,19 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     const std::size_t batch = lanes.size();
     std::size_t width       = 1;
     if (sampled_rows != 0) {
+        // Read the fences before submission. They may settle by the time the replay returns,
+        // and the disk restore fence does not account for direct device-to-disk spills.
+        const bool overlaps_kv_copy =
+            self.program.adaptive_width() && (self.ram || self.disk) &&
+            (!kv_copies_ready() || (self.disk && self.disk->device_spill_pending()));
         const auto started = Clock::now();
         const auto packet  = self.program.decode_round(
             std::span<const Lane>(self.decode_lanes).first(sampled_rows),
             std::span<const TokenId>(self.decode_inputs).first(sampled_rows),
             std::span<const std::uint32_t>(self.decode_limits).first(sampled_rows),
-            logprobs ? RoundLogprobs::Report : RoundLogprobs::Skip);
+            logprobs ? RoundLogprobs::Report : RoundLogprobs::Skip,
+            overlaps_kv_copy ? runtime::AdaptiveTimingSample::KvCopyOverlap
+                             : runtime::AdaptiveTimingSample::Clean);
         const double seconds      = seconds_since(started);
         width                     = static_cast<std::size_t>(packet.width);
         const bool deferred       = self.program.pending_speculative();

@@ -2245,6 +2245,11 @@ arms; a first sample's cell is provisional and keeps the smaller of its first tw
 Hazards: a request's evidence is held in absolute units (failures over exposure, the sum of the
 arm's hazard ratio), so a table move changes a prediction only through its prior, and the pooled
 prior counts 16 trials. The speculation log's timing record gains `explored` and `time_source`.
+The Engine samples copy readiness before replay submission: overlapping RAM/SSD restores,
+retained saves and direct SSD spills do not train the time model, and clean K0 replays do.
+The Qwen4-family DFlash continuation schema tags the absolute exposure layout. Live resume
+preserves same-request evidence; VRAM, RAM and SSD prefix reuse by a new request resets it
+because the sampling law and the continuation's content can change.
 
 **Validation** (adaptive only; the fixed arms are unaffected and the earlier runs remain the
 baseline). lanes-bench, p-less 1.5, 4,096-token prompts, 1,024 outputs per row, 600K NVFP4 pool,
