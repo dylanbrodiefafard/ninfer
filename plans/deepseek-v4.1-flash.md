@@ -532,9 +532,10 @@ are NInfer's, chosen to fit the existing accept Op exactly.
 - **Width policy.** v1 uses the measured per-batch K table with request-local step-down over arms
   K1–K5, from the shared `src/runtime/speculation` owner (§5.4), measured for each placement.
   A request's arm only votes for the round's width: the round drafts the widest extent any row's
-  own arm and limits allow, and every row drafts that width up to its own output limit and reservation (S28), because
-  the drafter, routed experts, projections and head run on all b × width columns and a padding
-  column saves only its attention, index selection and state writes.
+  own arm and limits allow, and every row drafts that width up to its own output limit and
+  reservation (S28). Verify retains its rectangular graph, so the drafter, dense projections
+  and head still run on the full shape. Padding (position -1) is excluded from attention,
+  index selection, state writes and routed-expert work (S29).
 - **Confidence scheduler.** DSpark's scheduler ([MODEL] §8 item 43) is a planned experiment, not a
   late candidate: a verify column costs about 15% of a K0 round here against 8% for Flash-Next, so
   stopping early at low confidence is worth more than it was for DFlash2. S9 logs c_i with every
@@ -5915,12 +5916,8 @@ static C4 the constrained json row spent 117 of 213 steps that way, at C12 64.
   arms, C1 and adaptive C13-C16 are unchanged.
 - Expected gain: about +3-7% constrained C4 (a collapsed row at first-hop acceptance about 0.35
   adds about 0.5 tokens to a 13-token K4 round), less at C12; plain cells unchanged.
-- Follow-up candidate (design review): padding columns still route to experts, about 0.09-0.15
-  K0 rounds per column in the C4 table. Skipping routed-expert work for padding columns, as
-  Flash-Next's `valid_columns` routing does, with per-row extents priced against that column cost,
-  could save more for collapsed rows (about 13% of such a C4 round). First measure on the
-  Program: a C4 K4 round with one row at extent 0 against all rows at extent 4. A batch-yield
-  round width (narrowing when most rows collapsed) is the related root-cost-aware policy for
+- Follow-up: S29 measures and removes padding's routed work. A batch-yield round width
+  (narrowing when most rows collapse) remains a separate policy question for
   `src/runtime/speculation`.
 - Checks: `-Werror` HIP build of `/build/deepseek-s28`; `ctest -L cpu` including
   `ninfer_deepseek_v4_1_flash_dspark_policy_test`; commit hook; clang-tidy on the changed lines.
@@ -5930,6 +5927,26 @@ static C4 the constrained json row spent 117 of 213 steps that way, at C12 64.
 - GPU steps: `out/tmp-s28/runbook.txt` (Engine suite and DSpark logprobs on B, then a served
   p-less ABBA against `830793299` at C1/C4/C12/C16 with S26's constrained client), about 55 min
   locked.
+
+**S29, no routed experts for DSpark verify padding (GPU qualification pending).** On the
+qualified stack, one R9700 and static residency, the K4 P5 code probe (200 cycles) measured
+43.0/58.8/35.3 ms at B4 and 102.1/111.9/93.3 ms at B12 (uniform/padded/row absent). A padded
+column carries a real draft ID through embedding and Engram; its position alone is set to -1
+once its extent is known, including any constraint clamp. Skipped attention and state updates
+make those residuals different from live drafts, yet the old router treated them as live.
+Different experts can increase distinct host-tail records and helper traffic; the probe does
+not break down that placement effect. The padded-minus-absent deltas also include the row's
+anchor, drafting and commit, and more dense work, so they are not a speedup estimate.
+
+The target router emits inactive slots for negative positions. IQ grouping schedules no job
+for them, merge adds no contribution, helper partition packs no row, and counts and round
+telemetry ignore them. DeepSeek has no mirrors. Flash-Next reads the last valid column's
+logits for its padding instead; it does not disable its routes. S29 leaves `(B, width)` graph
+keys and addresses unchanged. Compacting the dense forward would vary `T` and can cross a
+numerical profile boundary (e.g. IQ FP32 vs BF16 stored contributions at 48/49). Acceptance,
+logprobs and commit use only the row's live prefix. Per-Op regressions check bitwise live
+outputs and exact exclusion from helper payloads and residency counts. GPU steps are in
+`out/tmp-s29/runbook.txt`.
 
 ## 9. Risks, open questions and user decisions
 
