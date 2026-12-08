@@ -11,7 +11,15 @@
 //              confidence logit, accepted) to --confidence-log;
 //   - speed:   p-less 1.5 aggregate tok/s and round latency at B = 1..12 for K = 0 (plain decode)
 //              and the fixed arms K = 1..5, interleaved round by round on the same lanes;
-//              --no-dspark runs K = 0 on a Program without the drafter (the reference).
+//              --no-dspark runs K = 0 on a Program without the drafter (the reference);
+//   - padding: --padding-probe B prices a round's padding columns (S29): B rows under p-less 1.5
+//              run three fixed-K arms interleaved in balanced cycles (U P A A P U), uniform (every
+//              row drafts K), padded (row 0 at extent 0: its K verify columns are padding) and
+//              absent (row 0 left out, B - 1 rows at K). padded - absent is an upper bound on
+//              what skipping the padding columns' work could save (it also holds row 0's live
+//              anchor column, drafter row, sampling and commit); uniform - padded is the cost of
+//              making the padding columns live.
+//              Replaces the other modes.
 //
 // Writes a JSON summary; exits 2 when the greedy gate fails.
 
@@ -25,6 +33,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -47,7 +56,8 @@ constexpr std::string_view kUsage =
     R"(usage: ninfer_deepseek_v4_1_flash_dspark --weights PATH --engram-tier PATH --out FILE.json
          [--confidence-log FILE.jsonl] [--greedy-steps S] [--accept-rounds R]
          [--speed-rounds R] [--draft-temperature T] [--skip-greedy] [--skip-speed]
-         [--skip-accept] [--no-dspark] [--expert-helper-pci ADDRESS] PROMPT.json...)";
+         [--skip-accept] [--no-dspark] [--padding-probe B [--probe-k K]
+         [--probe-cycles N]] [--expert-helper-pci ADDRESS] PROMPT.json...)";
 
 // Top-2 logit margins below this are near-ties at which batched or verify columns may legitimately
 // pick the other token (the route floor: verify against decode KL ~5e-4, BF16 logits).
@@ -59,7 +69,11 @@ struct Options {
     std::int32_t greedy_steps  = 128;
     std::int32_t accept_rounds = 96;
     std::int32_t speed_rounds  = 24;
-    float draft_temperature    = 0.5F;
+    // --padding-probe: rows (0 = off), fixed arm, and measured cycles of six rounds.
+    std::int32_t probe_rows   = 0;
+    std::int32_t probe_k      = 4;
+    std::int32_t probe_cycles = 48;
+    float draft_temperature   = 0.5F;
     bool greedy = true, speed = true, accept = true, dspark = true;
     // The R9700 expert helper's address, empty for the 5090 alone.
     std::vector<std::string> helper_pcis;
@@ -67,6 +81,7 @@ struct Options {
 
 Options parse(int argc, char** argv) {
     Options o;
+    bool probe_k_set = false, probe_cycles_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
         const auto value         = [&]() -> std::string {
@@ -95,6 +110,14 @@ Options parse(int argc, char** argv) {
             o.speed = false;
         } else if (a == "--skip-accept") {
             o.accept = false;
+        } else if (a == "--padding-probe") {
+            o.probe_rows = std::stoi(value());
+        } else if (a == "--probe-k") {
+            o.probe_k   = std::stoi(value());
+            probe_k_set = true;
+        } else if (a == "--probe-cycles") {
+            o.probe_cycles   = std::stoi(value());
+            probe_cycles_set = true;
         } else if (a == "--expert-helper-pci") {
             ninfer::append_helper_pci(o.helper_pcis, value());
         } else if (a == "--no-dspark") {
@@ -110,6 +133,19 @@ Options parse(int argc, char** argv) {
     }
     if (o.weights.empty() || o.tier.empty() || o.out.empty() || o.prompts.empty()) {
         throw std::invalid_argument(std::string(kUsage));
+    }
+    if (o.probe_rows == 0 && (probe_k_set || probe_cycles_set)) {
+        throw std::invalid_argument("--probe-k and --probe-cycles need --padding-probe");
+    }
+    if (o.probe_rows != 0) {
+        // Row 0 and at least one other row; the arm within speculate()'s 1 <= K <= 5.
+        if (o.probe_rows < 2 || o.probe_rows > 12 || o.probe_k < 1 || o.probe_k > 5 ||
+            o.probe_cycles < 1 || !o.dspark) {
+            throw std::invalid_argument(std::string(kUsage));
+        }
+        o.greedy = false;
+        o.accept = false;
+        o.speed  = false;
     }
     return o;
 }
@@ -394,6 +430,76 @@ nlohmann::json speed_table(ds::Program& program,
     return out;
 }
 
+// One padding-probe round: rows `first`.. of `rows` run a DSpark round of K hops with the given
+// extent for row 0 (ignored when first = 1), published in full. Returns the round's seconds,
+// including its commit: the device is drained so no arm's work spills into the next arm's round.
+double probe_round(ds::Program& program, const ninfer::DeviceContext& device, Rows& rows,
+                   std::size_t first, std::int32_t k, std::int32_t row0_extent,
+                   float draft_temperature) {
+    const std::span<const ds::Lane> lanes       = std::span(rows.lanes).subspan(first);
+    const std::span<const std::int32_t> anchors = std::span(rows.anchors).subspan(first);
+    std::vector<std::int32_t> extents(lanes.size(), k);
+    if (first == 0) { extents.front() = row0_extent; }
+    const std::vector<float> temperatures(lanes.size(), draft_temperature);
+    const auto start                 = std::chrono::steady_clock::now();
+    const ds::SpeculativeRound round = program.speculate(lanes, anchors, extents, temperatures);
+    const std::vector<std::int32_t> counts(round.counts.begin(), round.counts.end());
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        rows.anchors[first + i] = round.tokens[i * static_cast<std::size_t>(round.width) +
+                                               static_cast<std::size_t>(counts[i] - 1)];
+    }
+    program.resolve_speculation(counts);
+    device.synchronize_all();
+    return seconds_since(start);
+}
+
+// The padding probe (header comment): the first cycle warms each arm's graphs and is not counted.
+nlohmann::json padding_probe(ds::Program& program, const ninfer::DeviceContext& device,
+                             const std::vector<std::vector<std::int32_t>>& prompts, std::int32_t b,
+                             std::int32_t k, std::int32_t cycles, float draft_temperature,
+                             std::int64_t max_context) {
+    // Every cycle runs each arm twice; a row appends at most K + 1 tokens per round.
+    const std::int64_t extra = std::int64_t{cycles + 1} * 6 * (std::int64_t{k} + 1) + 8;
+    for (std::int32_t i = 0; i < b; ++i) {
+        const auto& prompt = prompts[static_cast<std::size_t>(i) % prompts.size()];
+        if (static_cast<std::int64_t>(prompt.size()) + extra > max_context) {
+            throw std::invalid_argument("--padding-probe: prompt " + std::to_string(i) + " (" +
+                                        std::to_string(prompt.size()) + " tokens) plus " +
+                                        std::to_string(extra) + " probe tokens exceeds the " +
+                                        std::to_string(max_context) + "-token lane context");
+        }
+    }
+    Rows rows = open_rows(program, prompts, b, extra, p_less());
+
+    enum Arm : std::uint8_t { kUniform, kPadded, kAbsent };
+
+    constexpr std::array<Arm, 6> kOrder{kUniform, kPadded, kAbsent, kAbsent, kPadded, kUniform};
+    constexpr std::array<std::string_view, 3> kNames{"uniform", "padded", "absent"};
+    std::array<std::vector<double>, 3> ms;
+    for (std::int32_t c = 0; c <= cycles; ++c) {
+        for (const Arm arm : kOrder) {
+            const double s = probe_round(program, device, rows, arm == kAbsent ? 1 : 0, k,
+                                         arm == kPadded ? 0 : k, draft_temperature);
+            if (c > 0) { ms.at(arm).push_back(1e3 * s); }
+        }
+    }
+    close_rows(program, rows);
+    nlohmann::json out{{"rows", b}, {"k", k}, {"cycles", cycles}};
+    std::array<double, 3> mean{}, median{};
+    for (std::size_t a = 0; a < 3; ++a) {
+        std::vector<double> v = ms.at(a);
+        for (const double x : v) { mean.at(a) += x / static_cast<double>(v.size()); }
+        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+        median.at(a)                   = v.at(v.size() / 2);
+        out[std::string(kNames.at(a))] = {{"mean_ms", mean.at(a)}, {"median_ms", median.at(a)}};
+    }
+    out["live_minus_padding_ms"]         = median[kUniform] - median[kPadded];
+    out["padding_minus_absent_ms"]       = median[kPadded] - median[kAbsent];
+    out["padding_column_upper_bound_ms"] = (median[kPadded] - median[kAbsent]) / k;
+    std::cerr << "padding probe: " << out.dump() << '\n';
+    return out;
+}
+
 int run(const Options& o) {
     static_cast<void>(
         ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
@@ -419,6 +525,10 @@ int run(const Options& o) {
     if (o.accept) {
         summary["accept"] =
             accept_run(program, prompts, o.accept_rounds, o.draft_temperature, o.confidence_log);
+    }
+    if (o.probe_rows != 0) {
+        summary["padding_probe"] = padding_probe(program, device, prompts, o.probe_rows, o.probe_k,
+                                                 o.probe_cycles, o.draft_temperature, kMaxContext);
     }
     if (o.speed) {
         summary["speed"] =
