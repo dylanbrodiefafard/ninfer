@@ -11,6 +11,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -27,6 +28,15 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions
 
 // Health reflects inference availability; a full request queue remains healthy.
 void handle_health(bool available, httplib::Response& response);
+
+// Workers held beyond the generation capacity. Each generation request holds a worker for its
+// whole lifetime (at most max_concurrency + max_pending_requests of them), and so does every
+// idle keep-alive connection, so control routes and 429 rejections need workers of their own.
+inline constexpr std::size_t kHttpConnectionReserve = 32;
+
+// Installs the server's worker pool: the generation capacity plus kHttpConnectionReserve
+// workers, with at most that many accepted connections waiting for one.
+void configure_worker_pool(httplib::Server& server, const ServeOptions& options);
 
 class HttpServer {
 public:

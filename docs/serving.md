@@ -178,7 +178,8 @@ pair escaped in JSON as one scalar. All length bounds use the same precomputed s
 The matcher tracks the count and filters body tokens by the remaining budget, without compiling a
 separate state or mask for each count. Tokens that cross the closing quote still use the enclosing
 grammar. This does not change JSON whitespace limits.
-DFlash builds masks for reachable speculative prefixes without changing the committed matcher.
+DFlash builds masks for reachable speculative prefixes by advancing the committed matcher along
+each draft path and rolling it back, so per-round host work does not grow with the output length.
 The packed masks are built alongside target computation and consumed by target sampling.
 Unconstrained requests retain the mask-free route.
 
@@ -1380,7 +1381,9 @@ CPU/media preparation and completed model results whose response has not yet bee
 capacity returns HTTP 429 with code `server_overloaded`. The absolute
 `--pending-timeout-ms` deadline starts before preparation, covers media acquisition and Engine FIFO
 waiting, and returns HTTP 503 with code `request_queue_timeout` if admission does not occur in time.
-There is no admission ETA or unbounded overflow queue.
+There is no admission ETA or unbounded overflow queue. The HTTP layer keeps 32 workers beyond
+this capacity, so up to 32 further connections (`/health`, `/metrics`, 429 rejections and idle
+keep-alive connections) stay served while it is full.
 
 Input memory is bounded by the outstanding-request count and the per-request
 `--max-request-mib` limit. Media requests additionally share one preparation permit, so a waiting

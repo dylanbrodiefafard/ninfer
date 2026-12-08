@@ -912,6 +912,10 @@ public:
         std::string pending;
         std::vector<ToolCall> calls;
         bool selected_tool = false;
+        // Every `</tool_call>` that ends before this offset of the pending call was rejected by
+        // decode_call. Its result depends only on the call text up to that close, which is final,
+        // so each candidate close is decoded once rather than again on every publication.
+        std::size_t undecoded_close = 0;
 
         void filter(PublishedOutput& output, const TokenGrammarData& grammar, bool terminal) {
             PublishedOutput visible;
@@ -924,6 +928,7 @@ public:
                 for (;;) {
                     const auto open = pending.find(kToolOpen);
                     if (open == std::string::npos) {
+                        undecoded_close = 0;
                         if (!calls.empty() &&
                             std::all_of(pending.begin(), pending.end(),
                                         [](unsigned char c) { return std::isspace(c) != 0; })) {
@@ -947,9 +952,10 @@ public:
                     if (!separator) {
                         append_delta(visible, OutputChannel::Content, pending.substr(0, open));
                     }
+                    if (open != 0) { undecoded_close = 0; }
                     selected_tool = true;
                     pending.erase(0, open);
-                    auto close     = pending.find(kToolClose);
+                    auto close     = pending.find(kToolClose, undecoded_close);
                     bool completed = false;
                     while (close != std::string::npos) {
                         const auto end = close + kToolClose.size();
@@ -957,10 +963,12 @@ public:
                                 grammar.decode_call(std::string_view(pending).substr(0, end))) {
                             calls.push_back(std::move(*call));
                             pending.erase(0, end);
-                            completed = true;
+                            undecoded_close = 0;
+                            completed       = true;
                             break;
                         }
-                        close = pending.find(kToolClose, end);
+                        undecoded_close = end;
+                        close           = pending.find(kToolClose, end);
                     }
                     if (!completed) { break; }
                 }
@@ -978,6 +986,7 @@ public:
                     append_delta(visible, OutputChannel::Content, std::move(pending));
                 }
                 pending.clear();
+                undecoded_close = 0;
             }
             output = std::move(visible);
         }

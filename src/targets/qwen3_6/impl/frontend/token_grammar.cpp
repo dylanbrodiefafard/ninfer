@@ -298,17 +298,35 @@ TokenGrammarState::TokenGrammarState(std::shared_ptr<const TokenGrammarData> gra
     : grammar_(std::move(grammar)), ignored_model_stops_(std::move(ignored_model_stops)),
       committed_(grammar_->compiled) {}
 
-bool TokenGrammarState::accept(xgrammar::GrammarMatcher& matcher, TokenId token) const {
+bool TokenGrammarState::advance(xgrammar::GrammarMatcher& matcher, TokenId token,
+                                int& history) const {
     if (std::find(ignored_model_stops_.begin(), ignored_model_stops_.end(), token) !=
         ignored_model_stops_.end()) {
         // Preserve the caller's disabled model-stop semantics. Such a token is
         // still forbidden inside an incomplete envelope, but an eligible EOS
         // must not permanently terminate the grammar while generation continues.
-        auto probe = matcher.Fork();
-        return probe.AcceptToken(token);
+        if (!matcher.AcceptToken(token)) { return false; }
+        matcher.Rollback(1);
+        return true;
     }
-    return matcher.AcceptToken(token);
+    if (!matcher.AcceptToken(token)) { return false; }
+    ++history;
+    return true;
 }
+
+namespace {
+
+// Rolls a walked matcher back by the tokens its scope accepted, also on unwinding.
+struct MatcherRollback {
+    xgrammar::GrammarMatcher& matcher;
+    int tokens = 0;
+
+    ~MatcherRollback() {
+        if (tokens != 0) { matcher.Rollback(tokens); }
+    }
+};
+
+} // namespace
 
 void TokenGrammarState::preview(std::span<const TokenId> tokens,
                                 std::span<const std::uint8_t> ignored_framing,
@@ -320,7 +338,10 @@ void TokenGrammarState::preview(std::span<const TokenId> tokens,
     if (!reasoning_closes.empty() && reasoning_closes.size() != tokens.size()) {
         throw std::invalid_argument("token grammar reasoning-close shape mismatch");
     }
-    auto candidate = committed_.Fork();
+    Preview result;
+    // Validation advances committed_; a rejected token rolls it back here, an accepted preview
+    // stays applied until commit keeps it or discard rolls it back.
+    MatcherRollback validated{.matcher = committed_};
     for (std::size_t i = 0; i < tokens.size(); ++i) {
         if (!ignored_framing.empty() && ignored_framing[i]) { continue; }
         if (!reasoning_closes.empty() && reasoning_closes[i]) {
@@ -329,28 +350,38 @@ void TokenGrammarState::preview(std::span<const TokenId> tokens,
             }
             // The already qualified any_text body may end in a byte/marker prefix.
             // Finish that semantic phase with the actual committed close token.
-            candidate = xgrammar::GrammarMatcher(grammar_->compiled);
+            result.replacement.emplace(grammar_->compiled);
         }
-        if (!accept(candidate, tokens[i])) {
+        int history = 0;
+        if (!advance(result.replacement ? *result.replacement : committed_, tokens[i], history)) {
             throw std::logic_error("generated token violates the declared token grammar");
         }
+        if (!result.replacement) { validated.tokens += history; }
     }
-    preview_.emplace(std::move(candidate));
+    preview_.emplace(std::move(result));
+    preview_->applied_steps = validated.tokens;
+    validated.tokens        = 0;
 }
 
 void TokenGrammarState::commit_preview() noexcept {
     if (!preview_) { std::terminate(); }
-    committed_ = std::move(*preview_);
+    if (preview_->replacement) { committed_ = std::move(*preview_->replacement); }
     preview_.reset();
 }
 
-void TokenGrammarState::discard_preview() noexcept { preview_.reset(); }
+void TokenGrammarState::discard_preview() noexcept {
+    if (!preview_) { return; }
+    if (preview_->applied_steps != 0) { committed_.Rollback(preview_->applied_steps); }
+    preview_.reset();
+}
 
 void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
                                    std::span<const std::int32_t> parents,
                                    std::span<std::uint32_t> words, TokenId replay_close,
                                    std::span<const std::uint8_t> replay_close_allowed,
-                                   std::span<const std::uint8_t> reasoning_close_allowed) const {
+                                   std::span<const std::uint8_t> reasoning_close_allowed) {
+    // A pending preview has advanced committed_ past the committed publication.
+    if (preview_) { throw std::logic_error("token grammar masks requested during a preview"); }
     if (tokens.empty() || tokens.size() != parents.size() ||
         words.size() != tokens.size() * mask_words) {
         throw std::invalid_argument("invalid token grammar verification mask shape");
@@ -366,34 +397,22 @@ void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
          !grammar_->starts_in_reasoning)) {
         throw std::invalid_argument("invalid semantic reasoning-close mask shape");
     }
-    std::vector<std::optional<xgrammar::GrammarMatcher>> nodes(tokens.size());
-    nodes[0].emplace(committed_.Fork());
-    for (std::size_t node = 0; node < nodes.size(); ++node) {
-        if (node != 0) {
-            const auto parent = parents[node];
-            if (parent < 0 || static_cast<std::size_t>(parent) >= node) {
-                throw std::invalid_argument("token grammar tree parent must precede child");
-            }
-            const auto& parent_node = nodes[static_cast<std::size_t>(parent)];
-            if (parent_node) {
-                auto child         = parent_node->Fork();
-                const bool framing = !replay_close_allowed.empty() &&
-                                     replay_close_allowed[parent] && tokens[node] == replay_close;
-                if (!reasoning_close_allowed.empty() && reasoning_close_allowed[parent] &&
-                    tokens[node] == replay_close) {
-                    child = xgrammar::GrammarMatcher(grammar_->compiled);
-                }
-                if ((framing || accept(child, tokens[node])) && !child.IsTerminated()) {
-                    nodes[node].emplace(std::move(child));
-                }
-            }
+    std::vector<std::vector<std::size_t>> children(tokens.size());
+    for (std::size_t node = 1; node < tokens.size(); ++node) {
+        const auto parent = parents[node];
+        if (parent < 0 || static_cast<std::size_t>(parent) >= node) {
+            throw std::invalid_argument("token grammar tree parent must precede child");
         }
-        auto output   = words.subspan(node * mask_words, mask_words);
-        auto& matcher = nodes[node];
-        if (!matcher) {
-            std::fill(output.begin(), output.end(), ~std::uint32_t{0});
-            continue;
-        }
+        children[static_cast<std::size_t>(parent)].push_back(node);
+    }
+    std::vector<std::uint8_t> reached(tokens.size());
+    bool close_checked   = false;
+    const auto set_close = [&](std::span<std::uint32_t> output) {
+        output[static_cast<std::size_t>(replay_close) / 32] |=
+            std::uint32_t{1} << (static_cast<unsigned>(replay_close) % 32);
+    };
+    const auto fill = [&](std::size_t node, xgrammar::GrammarMatcher& matcher) {
+        auto output        = words.subspan(node * mask_words, mask_words);
         std::int64_t shape = mask_words;
         DLTensor mask{.data        = output.data(),
                       .device      = {kDLCPU, 0},
@@ -402,18 +421,53 @@ void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
                       .shape       = &shape,
                       .strides     = nullptr,
                       .byte_offset = 0};
-        (void)matcher->FillNextTokenBitmask(&mask);
+        (void)matcher.FillNextTokenBitmask(&mask);
         if (!reasoning_close_allowed.empty() && reasoning_close_allowed[node]) {
-            auto closed = xgrammar::GrammarMatcher(grammar_->compiled);
-            if (!closed.AcceptToken(replay_close)) {
-                throw std::logic_error("initial reasoning grammar rejects its canonical close");
+            if (!close_checked) {
+                auto closed = xgrammar::GrammarMatcher(grammar_->compiled);
+                if (!closed.AcceptToken(replay_close)) {
+                    throw std::logic_error("initial reasoning grammar rejects its canonical close");
+                }
+                close_checked = true;
             }
-            output[static_cast<std::size_t>(replay_close) / 32] |=
-                std::uint32_t{1} << (static_cast<unsigned>(replay_close) % 32);
+            set_close(output);
         }
-        if (!replay_close_allowed.empty() && replay_close_allowed[node]) {
-            output[static_cast<std::size_t>(replay_close) / 32] |=
-                std::uint32_t{1} << (static_cast<unsigned>(replay_close) % 32);
+        if (!replay_close_allowed.empty() && replay_close_allowed[node]) { set_close(output); }
+        reached[node] = 1;
+    };
+    // Depth-first walk: `matcher` is in the state after `node`'s token on entry and on return.
+    // Each child advances it and rolls back, so the walk costs the tree's tokens, not the
+    // committed history a fork would copy.
+    const auto visit = [&](const auto& self, std::size_t node,
+                           xgrammar::GrammarMatcher& matcher) -> void {
+        fill(node, matcher);
+        for (const auto child : children[node]) {
+            const bool framing = !replay_close_allowed.empty() && replay_close_allowed[node] &&
+                                 tokens[child] == replay_close;
+            int history        = 0;
+            if (!reasoning_close_allowed.empty() && reasoning_close_allowed[node] &&
+                tokens[child] == replay_close) {
+                xgrammar::GrammarMatcher restarted(grammar_->compiled);
+                if ((framing || advance(restarted, tokens[child], history)) &&
+                    !restarted.IsTerminated()) {
+                    self(self, child, restarted);
+                }
+                continue;
+            }
+            if (framing) {
+                self(self, child, matcher);
+                continue;
+            }
+            if (!advance(matcher, tokens[child], history)) { continue; }
+            const MatcherRollback rollback{.matcher = matcher, .tokens = history};
+            if (!matcher.IsTerminated()) { self(self, child, matcher); }
+        }
+    };
+    visit(visit, 0, committed_);
+    for (std::size_t node = 0; node < tokens.size(); ++node) {
+        if (!reached[node]) {
+            std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(node * mask_words), mask_words,
+                        ~std::uint32_t{0});
         }
     }
 }

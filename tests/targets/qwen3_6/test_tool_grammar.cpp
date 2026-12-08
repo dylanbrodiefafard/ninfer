@@ -1167,6 +1167,105 @@ int main(int argc, char** argv) {
     const auto embedded_value = embedded_grammar->decode_call(embedded_call);
     check(embedded_value && Json::parse(embedded_value->arguments_json)["filePath"] == literal,
           "literal XML-looking argument was truncated or interpreted as another parameter");
+    {
+        // Draft masks and previews walk the committed matcher and roll it back. Each node's
+        // mask must equal an independent matcher's that accepted the committed tokens and the
+        // node's path, the walk must leave the committed state unchanged, and per-round host
+        // time must not grow with the committed output length.
+        const auto response = compiler.compile(
+            {}, false,
+            ninfer::OutputConstraint{
+                ninfer::OutputConstraintKind::JsonSchema,
+                R"({"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]})"});
+        const auto word   = piece_id("Synthetic");
+        const auto phrase = piece_id(" text for the grammar test.");
+        const auto opening =
+            std::vector<ninfer::TokenId>{piece_id("{\"summary\":"), piece_id(" \"")};
+        const auto committed_text = [&](std::size_t words) {
+            auto tokens = opening;
+            for (std::size_t i = 0; i < words; ++i) { tokens.push_back(i % 2 ? phrase : word); }
+            return tokens;
+        };
+        const std::array tree{
+            ninfer::TokenId{0}, word,   piece_id("\"}"),          ninfer::TokenId{7},
+            piece_id("\"}"),    phrase, piece_id("{\"summary\":")};
+        const std::array<std::int32_t, tree.size()> parents{-1, 0, 1, 2, 0, 0, 5};
+        const auto oracle = [&](const std::vector<ninfer::TokenId>& committed) {
+            std::vector<std::uint32_t> words(tree.size() * fi::TokenGrammarState::mask_words,
+                                             ~std::uint32_t{0});
+            for (std::size_t node = 0; node < tree.size(); ++node) {
+                std::vector<ninfer::TokenId> path;
+                for (auto at = static_cast<std::int32_t>(node); at > 0; at = parents[at]) {
+                    path.insert(path.begin(), tree[static_cast<std::size_t>(at)]);
+                }
+                xgrammar::GrammarMatcher matcher(response->compiled);
+                bool reached = true;
+                for (const auto token : committed) {
+                    reached = reached && matcher.AcceptToken(token);
+                }
+                for (const auto token : path) { reached = reached && matcher.AcceptToken(token); }
+                if (!reached || matcher.IsTerminated()) { continue; }
+                std::int64_t shape = fi::TokenGrammarState::mask_words;
+                DLTensor mask{.data    = words.data() + node * fi::TokenGrammarState::mask_words,
+                              .device  = {kDLCPU, 0},
+                              .ndim    = 1,
+                              .dtype   = {kDLInt, 32, 1},
+                              .shape   = &shape,
+                              .strides = nullptr,
+                              .byte_offset = 0};
+                (void)matcher.FillNextTokenBitmask(&mask);
+            }
+            return words;
+        };
+        const auto committed = committed_text(5);
+        fi::TokenGrammarState state(response);
+        state.preview(committed);
+        state.commit_preview();
+        std::vector<std::uint32_t> walked(tree.size() * fi::TokenGrammarState::mask_words);
+        state.fill_masks(tree, parents, walked);
+        check(walked == oracle(committed), "walked draft masks differ from independent matchers");
+        std::vector<std::uint32_t> again(walked.size());
+        state.fill_masks(tree, parents, again);
+        check(again == walked, "a draft-mask walk changed the committed grammar");
+        state.preview(std::array{word});
+        state.discard_preview();
+        state.preview(std::array{phrase});
+        state.commit_preview();
+        auto extended = committed;
+        extended.push_back(phrase);
+        state.fill_masks(tree, parents, walked);
+        check(walked == oracle(extended), "a discarded preview changed the committed grammar");
+
+        // One ordinary round: root mask, one-token preview, commit.
+        const auto round_seconds = [&](std::size_t words) {
+            fi::TokenGrammarState round_state(response);
+            round_state.preview(committed_text(words));
+            round_state.commit_preview();
+            const std::array root{ninfer::TokenId{0}};
+            const std::array<std::int32_t, 1> root_parent{-1};
+            std::vector<std::uint32_t> mask(fi::TokenGrammarState::mask_words);
+            std::vector<double> samples;
+            for (int round = 0; round < 64; ++round) {
+                const auto started = std::chrono::steady_clock::now();
+                round_state.fill_masks(root, root_parent, mask);
+                round_state.preview(std::array{round % 2 ? phrase : word});
+                round_state.commit_preview();
+                samples.push_back(
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
+                        .count());
+            }
+            std::nth_element(samples.begin(), samples.begin() + samples.size() / 2, samples.end());
+            return samples[samples.size() / 2];
+        };
+        const double short_round = round_seconds(64);
+        const double long_round  = round_seconds(16384);
+        if (long_round > 4 * short_round + 50e-6) {
+            std::cerr << "grammar round short=" << short_round * 1e6
+                      << " us long=" << long_round * 1e6 << " us\n";
+        }
+        check(long_round <= 4 * short_round + 50e-6,
+              "per-round grammar host time grew with the committed output length");
+    }
     std::cout << "tool grammar failures=" << failures << '\n';
     return failures ? 1 : 0;
 }
