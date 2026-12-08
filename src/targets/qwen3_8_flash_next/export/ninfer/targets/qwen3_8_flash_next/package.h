@@ -171,6 +171,15 @@ public:
     [[nodiscard]] bool
     can_admit_lane_after_releasing(std::uint32_t lane, const RequestPlan& plan,
                                    std::span<const std::uint32_t> release_lanes) const noexcept;
+    // Whether `resources` fit on `lane` (counting the pages the lane already reserves) once the
+    // retained `release_lanes` are released. Unlike admission it accepts an occupied lane.
+    [[nodiscard]] bool
+    kv_fits_after_releasing(std::uint32_t lane, const runtime::AdmissionResources& resources,
+                            std::span<const std::uint32_t> release_lanes) const noexcept;
+    // Whether reusing retained `lane` in place for `plan` loses no other conversation's turn:
+    // the plan reuses the lane's last prompt, through its turn-closure checkpoint.
+    [[nodiscard]] bool retained_lane_extended_by(std::uint32_t lane,
+                                                 const RequestPlan& plan) const noexcept;
 
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
 

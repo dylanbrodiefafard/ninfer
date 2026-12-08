@@ -1175,21 +1175,54 @@ bool EngineProgram::can_admit_lane_after_releasing(
         // The executor secures a complete-original RAM image before releasing this source.
         return false;
     }
-    std::int64_t available = impl_->program.kv_free_tokens() / ops::kQsaPageTokens;
-    if (has_retained_lane(lane)) { available += pages_for_tokens(entry.reserve_tokens); }
+    // A disposable fork keeps its source.
+    std::array<std::uint32_t, kMaxLanes> victims{};
+    std::size_t count = 0;
+    for (const auto victim : release_lanes) {
+        if (!(fork && victim == plan.lane_) && count < victims.size()) {
+            victims.at(count++) = victim;
+        }
+    }
+    return kv_fits_after_releasing(
+        lane, {.active_lanes = 1, .main_kv_pages = pages_for_tokens(plan.base_.reserve_tokens_)},
+        std::span(victims).first(count));
+}
+
+bool EngineProgram::kv_fits_after_releasing(
+    std::uint32_t lane, const runtime::AdmissionResources& resources,
+    std::span<const std::uint32_t> release_lanes) const noexcept {
+    const auto lanes = static_cast<std::uint32_t>(impl_->program.lanes());
+    if (lane >= lanes || resources.backend_kv_pages != 0) { return false; }
+    const auto reserved = [this](std::uint32_t at) -> std::int64_t {
+        const auto& record = impl_->records.at(at);
+        return record.lane ? pages_for_tokens(record.reserve_tokens) : 0;
+    };
+    std::int64_t available = impl_->program.kv_free_tokens() / ops::kQsaPageTokens + reserved(lane);
     std::array<bool, kMaxLanes> counted{};
     counted.at(lane) = true;
     for (const auto victim : release_lanes) {
-        if (victim >= static_cast<std::uint32_t>(impl_->program.lanes()) || counted.at(victim) ||
-            (fork && victim == plan.lane_)) {
-            continue;
-        }
+        if (victim >= lanes || counted.at(victim) || !has_retained_lane(victim)) { continue; }
         counted.at(victim) = true;
-        if (has_retained_lane(victim)) {
-            available += pages_for_tokens(impl_->records.at(victim).reserve_tokens);
-        }
+        available += reserved(victim);
     }
-    return pages_for_tokens(plan.base_.reserve_tokens_) <= available;
+    return static_cast<std::int64_t>(resources.main_kv_pages) <= available;
+}
+
+bool EngineProgram::retained_lane_extended_by(std::uint32_t lane,
+                                              const RequestPlan& plan) const noexcept {
+    if (!has_retained_lane(lane) || plan.lane_ != lane ||
+        plan.summary().reuse_source != PrefixReuseSource::VramResident) {
+        return false;
+    }
+    const auto& entry = impl_->records.at(lane);
+    // A preserve-off next turn rewrites the previous reasoning, so it extends the previous
+    // prompt only through its turn-closure checkpoint.
+    auto previous = static_cast<std::uint32_t>(entry.prompt.size());
+    if (entry.rewrite && entry.rewrite->kind == qwen3_6::RewriteCheckpointKind::TurnClosure) {
+        previous = std::min(previous, entry.rewrite->frontier);
+    }
+    // A VRAM plan reuses a prefix of the lane's committed tokens, which begin with its prompt.
+    return previous != 0 && plan.summary().reusable_prompt_tokens >= previous;
 }
 
 bool EngineProgram::can_admit_lane_after_retained_eviction(std::uint32_t lane,

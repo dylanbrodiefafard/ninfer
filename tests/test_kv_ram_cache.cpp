@@ -576,6 +576,79 @@ int test_system_prompt_retention(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     return failures;
 }
 
+// Live-credit probes shrink their grant until one fits. A probe that cannot fit even after
+// every evictable entry is gone must evict nothing, and a probe that fits evicts ordinary
+// images before any retained system prefix.
+int test_live_credit_probe_keeps_prefixes(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
+    namespace q36   = ninfer::targets::qwen3_6;
+    using Cache     = ninfer::runtime::kv_tiers::KVRamCache;
+    using Status    = ninfer::runtime::kv_tiers::RamCaptureStatus;
+    auto allocation = pool.reserve(1);
+    allocation.materialize_pages(1, ctx.stream);
+    fill_logical_pages(pool, allocation, 0x41);
+    const auto system   = text_prompt({4001, 2, 3, 4, 5, 6, 70});
+    const auto ordinary = text_prompt({5001, 2, 3, 4, 5, 6, 70});
+    q36::detail::ResidentPrefixIdentity identity;
+    const auto capture = [&](Cache& cache, const q36::PreparedPromptData& prompt, bool is_system) {
+        identity.assign(prompt);
+        ninfer::runtime::kv_tiers::RamCaptureSource source;
+        source.system_prompt      = is_system;
+        source.execution_frontier = 6;
+        source.ledger_frontier    = 7;
+        source.text_kv_valid      = 6;
+        source.ledger             = prompt.token_ids;
+        source.identity           = &identity;
+        source.hash_f             = q36::detail::prefix_hash_at(prompt.token_ids, identity, 6);
+        source.text               = &allocation;
+        source.text_pool          = &pool;
+        source.stream             = ctx.copy_stream;
+        return cache.capture(source).status == Status::Captured;
+    };
+    // Measure one entry's arena footprint, then fit exactly a system prefix, an ordinary image
+    // and one more ordinary image's worth of free space.
+    std::size_t entry_bytes = 0;
+    {
+        Cache sizing(8ULL << 20, 1);
+        if (!capture(sizing, system, true)) { return fail("credit probe sizing capture failed"); }
+        sizing.wait_pending_copies();
+        entry_bytes = sizing.snapshot().used_bytes;
+    }
+    Cache cache(3 * entry_bytes, 1);
+    if (!capture(cache, system, true) || !capture(cache, ordinary, false)) {
+        return fail("credit probe fixture captures failed");
+    }
+    cache.wait_pending_copies();
+    const auto before = cache.snapshot();
+    if (before.entry_count != 2 || before.system_prompt_entries != 1) {
+        return fail("credit probe fixture did not retain both prefixes");
+    }
+    if (cache.reserve_live_credit(1, 3 * entry_bytes + 1)) {
+        return fail("credit larger than the RAM tier was secured");
+    }
+    const auto refused = cache.snapshot();
+    if (refused.entry_count != 2 || refused.system_prompt_entries != 1 ||
+        refused.evictions != before.evictions) {
+        return fail("a credit that could never fit evicted retained prefixes");
+    }
+    if (!cache.reserve_live_credit(1, 2 * entry_bytes)) {
+        return fail("credit that fits after evicting the ordinary image was refused");
+    }
+    const auto ordinary_first = cache.snapshot();
+    if (ordinary_first.entry_count != 1 || ordinary_first.system_prompt_entries != 1) {
+        return fail("credit evicted a system prefix before an ordinary image");
+    }
+    if (!cache.reserve_live_credit(2, entry_bytes)) {
+        return fail("credit that fits only after evicting the system prefix was refused");
+    }
+    const auto system_last = cache.snapshot();
+    cache.release_live_credit(1);
+    cache.release_live_credit(2);
+    if (system_last.entry_count != 0 || system_last.system_prompt_evictions != 1) {
+        return fail("credit could not reclaim the last system prefix");
+    }
+    return 0;
+}
+
 int test_kv_ram_index(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
     namespace q36 = ninfer::targets::qwen3_6;
     int failures  = 0;
@@ -6226,6 +6299,12 @@ int test_live_credit_invalidates_unclaimed_match(ninfer::DeviceContext& ctx,
                     return fail("live credit reservation retired a claimed source");
                 }
                 cache.release(match->entry_id);
+            } else if (!fits) {
+                // A credit larger than the whole arena can never fit, so it evicts nothing.
+                if (cache.index_version() != version ||
+                    !cache.plan_match(q36::detail::prefix_query(prompt, hashes))) {
+                    return fail("a live credit that could never fit invalidated a retained match");
+                }
             } else if (cache.index_version() == version ||
                        cache.plan_match(q36::detail::prefix_query(prompt, hashes))) {
                 return fail("live credit reservation did not invalidate the evicted match");
@@ -6547,6 +6626,7 @@ int main(int argc, char** argv) {
     }
 
     failures += test_system_prompt_retention(ctx, paged_pool);
+    failures += test_live_credit_probe_keeps_prefixes(ctx, paged_pool);
     failures += test_kv_ram_index(ctx, paged_pool);
     failures += test_unpack_consume_and_drop(ctx, paged_pool);
     failures += test_frontier_beats_checkpoint(ctx, paged_pool);

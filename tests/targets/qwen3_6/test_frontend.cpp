@@ -1990,6 +1990,78 @@ int test_reasoning_token_limit(const Frontend& frontend) {
     return failures;
 }
 
+// A pending tool call whose string argument quotes `</tool_call>` many times is decoded once per
+// candidate close, not again on every publication: per-token publication time must not grow
+// with the number of closes already seen, and the completed call keeps the quoted bytes.
+int test_tool_close_lookalikes() {
+    auto owned     = resources();
+    auto tokenizer = nlohmann::json::parse(owned.tokenizer_json);
+    auto& vocab    = tokenizer["model"]["vocab"];
+    for (int byte = 32; byte < 256; ++byte) {
+        const auto symbol = byte_level_symbol(static_cast<std::uint8_t>(byte));
+        if (!vocab.contains(symbol)) { vocab[symbol] = 1000 + byte; }
+    }
+    owned.tokenizer_json = tokenizer.dump();
+    const auto frontend  = FrontendFactory::create_component(owned);
+    using ninfer::TokenId;
+    ninfer::PromptInput input;
+    ninfer::ChatMessage user;
+    user.role = ninfer::ChatRole::User;
+    user.parts.push_back({.text = "x"});
+    input.messages.push_back(user);
+    input.options.enable_thinking = false;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}}})");
+    const auto prompt = frontend.prepare(input);
+    auto session      = frontend.make_output_session(prompt, {});
+    const fi::Tokenizer encoder(
+        {owned.tokenizer_json, owned.tokenizer_config_json, owned.generation_config_json});
+    int failures    = 0;
+    const auto feed = [&](std::span<const TokenId> tokens) {
+        const auto decision = session.preview(tokens, 1U << 20, ninfer::FinishReason::OutputLimit);
+        failures += check(!decision.finished() && decision.accepted_tokens == tokens.size(),
+                          "tool-close lookalike round was rejected or finished early");
+        (void)session.commit_preview();
+    };
+    feed(encoder.encode("<tool_call>\n<function=f>\n<parameter=value>\n"));
+    // Encoded in two parts, the close lookalike is argument text, not a control token.
+    auto unit         = encoder.encode("a</tool");
+    const auto suffix = encoder.encode("_call>");
+    unit.insert(unit.end(), suffix.begin(), suffix.end());
+    constexpr int kUnits = 1000;
+    std::vector<double> seconds;
+    std::string value;
+    for (int i = 0; i < kUnits; ++i) {
+        const auto started = std::chrono::steady_clock::now();
+        feed(unit);
+        seconds.push_back(
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+        value += "a</tool_call>";
+    }
+    const auto median = [&](std::size_t first) {
+        std::vector<double> window(seconds.begin() + static_cast<std::ptrdiff_t>(first),
+                                   seconds.begin() + static_cast<std::ptrdiff_t>(first) + 50);
+        std::nth_element(window.begin(), window.begin() + 25, window.end());
+        return window[25];
+    };
+    const double early = median(0);
+    const double late  = median(kUnits - 50);
+    // Re-decoding every earlier close costs about a microsecond per close here, so the last
+    // window pays roughly a millisecond more per publication than the first.
+    const bool flat = late <= 1.5 * early + 100e-6;
+    if (!flat) {
+        std::cerr << "tool-close lookalike publication early=" << early * 1e6
+                  << " us late=" << late * 1e6 << " us\n";
+    }
+    failures += check(flat, "tool-close lookalikes were re-decoded on every publication");
+    feed(encoder.encode("\n</parameter>\n</function>\n</tool_call>"));
+    failures +=
+        check(session.tool_calls().size() == 1 &&
+                  nlohmann::json::parse(session.tool_calls()[0].arguments_json)["value"] == value,
+              "a tool call quoting `</tool_call>` lost or truncated its argument");
+    return failures;
+}
+
 int test_reasoning_replay_publication() {
     auto owned     = resources();
     auto tokenizer = nlohmann::json::parse(owned.tokenizer_json);
@@ -3801,6 +3873,7 @@ int main() {
     failures += test_single_reasoning_close(frontend);
     failures += test_reasoning_token_limit(frontend);
     failures += test_reasoning_replay_publication();
+    failures += test_tool_close_lookalikes();
     failures += test_preview_token_channels(frontend);
     failures += test_structured_model_stop_eligibility(frontend);
     failures += test_utf8_and_hidden_eos(frontend);

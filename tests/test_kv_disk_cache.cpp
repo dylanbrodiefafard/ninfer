@@ -857,11 +857,20 @@ int test_lock_and_fingerprint(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& p
                            32ULL << 20, 4096);
     {
         ninfer::runtime::kv_tiers::KVDiskCache first(cfg);
-        bool threw = false;
-        try {
-            ninfer::runtime::kv_tiers::KVDiskCache second(cfg);
-        } catch (const std::runtime_error&) { threw = true; }
-        if (!threw) { return fail("same-process second KVDiskCache did not throw"); }
+        // A rejected duplicate must leave the live instance registered, so every further
+        // duplicate is still refused in-process rather than only by the directory lock.
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool in_process = false;
+            try {
+                ninfer::runtime::kv_tiers::KVDiskCache second(cfg);
+            } catch (const std::runtime_error& e) {
+                in_process =
+                    std::string(e.what()).find("already open in this process") != std::string::npos;
+            }
+            if (!in_process) {
+                return fail("same-process duplicate KVDiskCache was not refused in-process");
+            }
+        }
     }
     cfg.fingerprint.model_id = "other";
     bool threw               = false;

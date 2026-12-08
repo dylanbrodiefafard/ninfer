@@ -1176,7 +1176,17 @@ bool ProgramImplCore::can_admit_lane_after_releasing(
         request.lifecycle == Lifecycle::Pending) {
         return false;
     }
+    return kv_fits_after_releasing(lane,
+                                   {.active_lanes     = 1,
+                                    .main_kv_pages    = plan.impl_->text_kv_page_entitlement,
+                                    .backend_kv_pages = plan.impl_->backend_kv_page_entitlement},
+                                   release_lanes);
+}
 
+bool ProgramImplCore::kv_fits_after_releasing(
+    std::uint32_t lane, const runtime::AdmissionResources& resources,
+    std::span<const std::uint32_t> release_lanes) const noexcept {
+    if (lane >= max_concurrency) { return false; }
     std::uint32_t reclaimable_text    = 0;
     std::uint32_t reclaimable_backend = 0;
     for (const std::uint32_t other : release_lanes) {
@@ -1204,16 +1214,36 @@ bool ProgramImplCore::can_admit_lane_after_releasing(
     const SequenceState& sequence = sequences[lane];
     const std::uint32_t old_text  = sequence.kv ? sequence.kv->text.page_entitlement() : 0;
     if (!can_replace(decoder->text_kv.pool(), old_text, reclaimable_text,
-                     plan.impl_->text_kv_page_entitlement)) {
+                     resources.main_kv_pages)) {
         return false;
     }
 
     const qwen3_6::PagedKVCache* backend = backend_kv_cache();
-    if (backend == nullptr) { return plan.impl_->backend_kv_page_entitlement == 0; }
+    if (backend == nullptr) { return resources.backend_kv_pages == 0; }
     const std::uint32_t old_backend =
         sequence.kv && sequence.kv->backend ? sequence.kv->backend->page_entitlement() : 0;
     return can_replace(backend->pool(), old_backend, reclaimable_backend,
-                       plan.impl_->backend_kv_page_entitlement);
+                       resources.backend_kv_pages);
+}
+
+bool ProgramImplCore::retained_lane_extended_by(std::uint32_t lane,
+                                                const RequestPlan& plan) const noexcept {
+    // Only a VRAM reuse of this lane's own state keeps it; a cold or reset plan (including a
+    // forced cold prefill over an extending prompt) overwrites the retained conversation.
+    if (!has_retained_lane(lane) || plan.impl_ == nullptr ||
+        plan.impl_->reuse_source != PrefixReuseSource::VramResident ||
+        plan.impl_->reuse == ReusePath::FullReset) {
+        return false;
+    }
+    const SequenceState& sequence = sequences[lane];
+    // A preserve-off next turn rewrites the previous reasoning, so it extends the previous
+    // prompt only through its turn-closure checkpoint.
+    const std::uint32_t previous =
+        sequence.closure_frontier != 0
+            ? std::min(requests[lane].prompt_tokens, sequence.closure_frontier)
+            : requests[lane].prompt_tokens;
+    // A VRAM plan reuses a prefix of the lane's ledger, which begins with its prompt.
+    return previous != 0 && plan.impl_->summary.reusable_prompt_tokens >= previous;
 }
 
 runtime::AdmissionResources ProgramImplCore::admission_capacity() const noexcept {
@@ -5583,16 +5613,19 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         bind_tool_mask_batch(lanes, dflash_host_ingress->sampling);
         mark_workspace_usage(owner != nullptr ? workspace_plan.dflash_mixed
                                               : workspace_plan.dflash_round);
-        const auto started = Clock::now();
+        // A round may wait on, or share PCIe bandwidth with, KV RAM/disk copies in flight.
+        const bool transfers_idle = kv_copies_ready();
+        const auto started        = Clock::now();
         schedule::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                       batch_k, live_w, envelopes, target_envelope,
                                       !use_cuda_graph || owner != nullptr, executable,
                                       owner != nullptr ? &owner->chunk : nullptr);
         const double seconds = synchronize_round_seconds(device, started);
         token_masks->rethrow_error();
-        // Fallback (extent 0) is not a k-draft round, and a mixed round's time includes its
-        // owner's chunk; neither fits T(batch_k).
-        if (adaptive_draft && realized_extent > 0 && owner == nullptr) {
+        // Fallback (extent 0) is not a k-draft round, a mixed round's time includes its owner's
+        // chunk, and a round that overlapped KV transfers can be several times slower; none
+        // fits T(batch_k).
+        if (adaptive_draft && realized_extent > 0 && owner == nullptr && transfers_idle) {
             qwen3_6::adaptive_observe_round_time(adaptive_t_by_batch[batch_idx], batch_arm,
                                                  static_cast<float>(seconds), maximum_frontier);
         }

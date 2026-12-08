@@ -1221,18 +1221,52 @@ bool EngineProgram::can_admit_lane_after_releasing(
     if (consumes_retained_lane(lane, plan) && entry.phase != Impl::Phase::Retained) {
         return false;
     }
-    // The lane's own retained pages count either way: a consumed continuation keeps them and
-    // any other admission releases them first.
+    // A fork's source is never released.
+    std::array<std::uint32_t, kMaxLanes> victims{};
+    std::size_t count = 0;
+    for (const std::uint32_t victim : release_lanes) {
+        if (!(fork && victim == plan.lane_) && count < victims.size()) {
+            victims.at(count++) = victim;
+        }
+    }
+    return kv_fits_after_releasing(
+        lane,
+        {.active_lanes     = 1,
+         .main_kv_pages    = static_cast<std::uint32_t>(pages_for(plan.base_.reserve_tokens_)),
+         .backend_kv_pages = 0},
+        std::span(victims).first(count));
+}
+
+bool EngineProgram::kv_fits_after_releasing(
+    std::uint32_t lane, const runtime::AdmissionResources& resources,
+    std::span<const std::uint32_t> release_lanes) const noexcept {
+    const auto lanes = static_cast<std::uint32_t>(impl_->program.lanes());
+    if (lane >= lanes || resources.backend_kv_pages != 0) { return false; }
+    // The lane's own pages count whatever its phase: a consumed or active continuation keeps
+    // them and any other admission releases them first.
+    const Impl::LaneRecord& entry = impl_->records.at(lane);
     std::uint64_t available =
-        static_cast<std::uint64_t>(impl_->program.kv_free_pages()) + impl_->retained_pages(entry);
+        static_cast<std::uint64_t>(impl_->program.kv_free_pages()) +
+        (entry.lane ? pages_for(static_cast<std::uint64_t>(impl_->program.reserved(*entry.lane)))
+                    : 0);
     std::array<bool, kMaxLanes> counted{};
     counted.at(lane) = true;
     for (const std::uint32_t victim : release_lanes) {
-        if (victim >= lanes || counted.at(victim) || (fork && victim == plan.lane_)) { continue; }
+        if (victim >= lanes || counted.at(victim)) { continue; }
         counted.at(victim) = true;
         available += impl_->retained_pages(impl_->records.at(victim));
     }
-    return pages_for(plan.base_.reserve_tokens_) <= available;
+    return resources.main_kv_pages <= available;
+}
+
+bool EngineProgram::retained_lane_extended_by(std::uint32_t lane,
+                                              const RequestPlan& plan) const noexcept {
+    // plan_request_for_lane plans a VRAM reuse only at the lane's retained frontier or its turn
+    // checkpoint (the last prompt's position P - 1), so a nonzero VRAM reuse of this lane always
+    // extends its last prompt through the turn checkpoint.
+    return has_retained_lane(lane) && plan.lane_ == lane &&
+           plan.summary().reuse_source == PrefixReuseSource::VramResident &&
+           plan.summary().reusable_prompt_tokens != 0;
 }
 
 bool EngineProgram::can_admit_lane_after_retained_eviction(std::uint32_t lane,

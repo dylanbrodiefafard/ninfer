@@ -600,6 +600,18 @@ public:
         return can_admit_lane(lane, plan);
     }
 
+    [[nodiscard]] virtual bool
+    kv_fits_after_releasing(std::uint32_t, const AdmissionResources&,
+                            std::span<const std::uint32_t>) const noexcept {
+        return true;
+    }
+
+    // Every in-place reuse extends its lane's turn unless a probe models another conversation.
+    [[nodiscard]] virtual bool retained_lane_extended_by(std::uint32_t,
+                                                         const ProbePlan& plan) const noexcept {
+        return plan.summary().reusable_prompt_tokens != 0;
+    }
+
     [[nodiscard]] ninfer::GenerationTimings generation_timings_lane(std::uint32_t) const noexcept {
         return {};
     }
@@ -741,7 +753,7 @@ public:
         return {.save = 0.5, .load = 1.0, .h2d = 2.0};
     }
 
-    [[nodiscard]] bool kv_ram_copies_ready() const { return true; }
+    [[nodiscard]] virtual bool kv_ram_copies_ready() const { return true; }
 
     [[nodiscard]] bool kv_disk_restore_failed() const { return false; }
 
@@ -890,7 +902,7 @@ public:
         disk_timings_pending_ = true;
     }
 
-    void wait_kv_ram_copies() {}
+    virtual void wait_kv_ram_copies() {}
 
     void wait_kv_disk_copies() {}
 
@@ -3660,7 +3672,7 @@ class ChunkedProgram : public ProbeProgram {
 public:
     enum class HoldPhase { None, Capture, Restore, Parked };
     HoldPhase hold_phase = HoldPhase::None;
-    enum class MetricHold { None, Extension, SingleBlocked };
+    enum class MetricHold { None, Extension, SuspendedPeer };
     MetricHold metric_hold = MetricHold::None;
 
     void release_held_decode() {
@@ -3684,7 +3696,7 @@ public:
                                     [&] { return phase_entered_; });
     }
 
-    [[nodiscard]] bool no_live_image() const { return !saved_; }
+    [[nodiscard]] bool no_live_image() const { return saved_.empty(); }
 
     bool thinking_budget_probe             = false;
     bool c8_admission_probe                = false;
@@ -3700,7 +3712,7 @@ public:
     std::size_t ram_credit_ceiling         = 0;
     std::size_t total_ram_credit_ceiling   = 0;
     std::uint64_t single_token_window_seed = 0;
-    bool replacement_started_beside_peer   = false;
+    bool third_started_beside_peer         = false;
     std::array<std::uint32_t, 32> credit_attempts{};
     std::atomic<bool> peer_submitted{false};
     std::uint32_t starts                   = 0;
@@ -3708,6 +3720,7 @@ public:
     std::uint32_t resumes                  = 0;
     std::uint32_t extensions               = 0;
     std::uint32_t blocked_single_rounds    = 0;
+    std::uint32_t suspended_single_rounds  = 0;
     std::uint32_t paired_rounds            = 0;
     std::uint32_t credit_rejections        = 0;
     std::uint32_t smallest_admitted_window = std::numeric_limits<std::uint32_t>::max();
@@ -3761,8 +3774,8 @@ public:
         ++starts;
         if (starts == 3) {
             for (std::size_t at = 0; at < pages_.size(); ++at)
-                replacement_started_beside_peer = replacement_started_beside_peer ||
-                                                  (at != lane && pages_[at] != 0 && !retained_[at]);
+                third_started_beside_peer =
+                    third_started_beside_peer || (at != lane && pages_[at] != 0 && !retained_[at]);
         }
         smallest_admitted_window =
             std::min(smallest_admitted_window, plan.fields.window_output_tokens);
@@ -3845,7 +3858,7 @@ public:
     }
 
     void release_suspension_credit(std::uint64_t owner) override {
-        if (saved_ && saved_->id == owner) {
+        if (find_saved(owner)) {
             throw std::logic_error(
                 "chunked probe released RAM while its live image still owned it");
         }
@@ -3870,29 +3883,30 @@ public:
     }
 
     [[nodiscard]] bool start_suspend(std::uint32_t lane, std::uint64_t id) override {
-        if (saved_) { throw std::logic_error("chunked probe overwrote a live suspension"); }
+        if (find_saved(id)) { throw std::logic_error("chunked probe overwrote a live suspension"); }
         if (live_credits.at(id) == 0) {
             throw std::logic_error("chunked probe captured without secured RAM");
         }
         credit_releases_at_capture = credit_releases.at(id);
-        saved_ = Saved{id, cursor_[lane], lane, lifetime_[lane], output_[lane], answered_[lane]};
+        saved_.push_back(
+            Saved{id, cursor_[lane], lane, lifetime_[lane], output_[lane], answered_[lane]});
         if (hold_phase == HoldPhase::Capture) { signal_held_phase(); }
         return true;
     }
 
     void finish_suspend(std::uint32_t lane, std::uint64_t id) override {
-        if (!saved_ || saved_->id != id) {
-            throw std::logic_error("chunked probe finished the wrong suspension");
-        }
+        auto* saved = find_saved(id);
+        if (!saved) { throw std::logic_error("chunked probe finished the wrong suspension"); }
         pages_[lane]  = 0;
         cursor_[lane] = 0;
-        saved_->phase = Saved::Phase::Parked;
+        saved->phase  = Saved::Phase::Parked;
         ++suspensions;
     }
 
     [[nodiscard]] bool start_resume(std::uint32_t lane, std::uint64_t id,
                                     const ninfer::runtime::ExecutionWindow& window) override {
-        if (!saved_ || saved_->id != id || pages_[lane] != 0 ||
+        auto* saved = find_saved(id);
+        if (!saved || pages_[lane] != 0 ||
             used_pages() + window.admission.main_kv_pages > physical_pages) {
             return false;
         }
@@ -3903,40 +3917,48 @@ public:
         if (fail_held_transfer && hold_phase == HoldPhase::Parked) {
             throw std::runtime_error("probe shared transfer failure");
         }
-        cursor_[lane]             = saved_->cursor;
-        lifetime_[lane]           = saved_->lifetime;
-        output_[lane]             = saved_->output;
-        answered_[lane]           = saved_->answered;
-        resumed_on_different_lane = resumed_on_different_lane || lane != saved_->lane;
+        cursor_[lane]             = saved->cursor;
+        lifetime_[lane]           = saved->lifetime;
+        output_[lane]             = saved->output;
+        answered_[lane]           = saved->answered;
+        resumed_on_different_lane = resumed_on_different_lane || lane != saved->lane;
         pages_[lane]              = window.admission.main_kv_pages;
-        saved_->phase             = Saved::Phase::Restoring;
-        saved_->restore_lane      = lane;
+        saved->phase              = Saved::Phase::Restoring;
+        saved->restore_lane       = lane;
         if (hold_phase == HoldPhase::Restore) { signal_held_phase(); }
         return true;
     }
 
     void finish_resume(std::uint32_t, std::uint64_t id) override {
-        if (!saved_ || saved_->id != id) {
-            throw std::logic_error("chunked probe resumed the wrong identity");
-        }
-        saved_.reset();
+        if (!find_saved(id)) { throw std::logic_error("chunked probe resumed the wrong identity"); }
+        std::erase_if(saved_, [id](const Saved& saved) { return saved.id == id; });
         ++resumes;
     }
 
     void discard_suspended(std::uint64_t id) override {
-        if (saved_ && saved_->id == id) {
+        if (const auto* saved = find_saved(id)) {
             if (fail_held_transfer) { throw std::runtime_error("probe discard fence failure"); }
-            if (saved_->phase == Saved::Phase::Restoring) {
-                pages_[saved_->restore_lane]  = 0;
-                cursor_[saved_->restore_lane] = 0;
+            if (saved->phase == Saved::Phase::Restoring) {
+                pages_[saved->restore_lane]  = 0;
+                cursor_[saved->restore_lane] = 0;
             }
-            saved_.reset();
+            std::erase_if(saved_, [id](const Saved& image) { return image.id == id; });
             ++discarded_images;
         }
     }
 
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept override {
         return retained_[lane];
+    }
+
+    [[nodiscard]] bool
+    kv_fits_after_releasing(std::uint32_t lane, const AdmissionResources& resources,
+                            std::span<const std::uint32_t> victims) const noexcept override {
+        std::uint32_t released = pages_[lane];
+        for (const auto victim : victims) {
+            if (victim != lane && retained_[victim]) released += pages_[victim];
+        }
+        return used_pages() - released + resources.main_kv_pages <= physical_pages;
     }
 
     void evict_retained_lane(std::uint32_t lane) noexcept override {
@@ -3955,9 +3977,11 @@ public:
     }
 
     void abort_lane(std::uint32_t lane) noexcept override {
-        if (saved_ && ((saved_->phase == Saved::Phase::Restoring && saved_->restore_lane == lane) ||
-                       (saved_->phase == Saved::Phase::Capturing && saved_->lane == lane))) {
-            ++unsafe_aborts;
+        for (const auto& saved : saved_) {
+            if ((saved.phase == Saved::Phase::Restoring && saved.restore_lane == lane) ||
+                (saved.phase == Saved::Phase::Capturing && saved.lane == lane)) {
+                ++unsafe_aborts;
+            }
         }
         pages_[lane]    = 0;
         cursor_[lane]   = 0;
@@ -3994,9 +4018,12 @@ public:
         if (require_peer && starts == 2 && lanes.size() == 1 && suspensions == 0) {
             ++blocked_single_rounds;
         }
+        if (require_peer && starts == 2 && lanes.size() == 1 && suspensions == 1 && resumes == 0) {
+            ++suspended_single_rounds;
+        }
         if (!metric_hold_entered_ &&
             ((metric_hold == MetricHold::Extension && extensions != 0) ||
-             (metric_hold == MetricHold::SingleBlocked && blocked_single_rounds != 0))) {
+             (metric_hold == MetricHold::SuspendedPeer && suspended_single_rounds != 0))) {
             std::unique_lock lock(phase_mutex_);
             metric_hold_entered_ = true;
             phase_entered_       = true;
@@ -4053,6 +4080,12 @@ protected:
         retained_.at(lane) = true;
     }
 
+    [[nodiscard]] std::uint32_t lane_pages(std::uint32_t lane) const { return pages_.at(lane); }
+
+    [[nodiscard]] std::uint32_t used_pages() const noexcept {
+        return std::accumulate(pages_.begin(), pages_.end(), 0U);
+    }
+
 private:
     struct Saved {
         std::uint64_t id;
@@ -4064,6 +4097,18 @@ private:
         enum class Phase { Capturing, Parked, Restoring } phase = Phase::Capturing;
         std::uint32_t restore_lane                              = 0;
     };
+
+    [[nodiscard]] Saved* find_saved(std::uint64_t id) {
+        const auto it = std::find_if(saved_.begin(), saved_.end(),
+                                     [id](const Saved& saved) { return saved.id == id; });
+        return it == saved_.end() ? nullptr : &*it;
+    }
+
+    [[nodiscard]] const Saved* find_saved(std::uint64_t id) const {
+        const auto it = std::find_if(saved_.begin(), saved_.end(),
+                                     [id](const Saved& saved) { return saved.id == id; });
+        return it == saved_.end() ? nullptr : &*it;
+    }
 
     void signal_held_phase() {
         std::lock_guard lock(phase_mutex_);
@@ -4082,10 +4127,6 @@ private:
         return {logprob_values_, top_ids_, top_values_};
     }
 
-    [[nodiscard]] std::uint32_t used_pages() const noexcept {
-        return std::accumulate(pages_.begin(), pages_.end(), 0U);
-    }
-
     static constexpr std::array<TokenId, 6> sequence_{15, 22, 23, 15, 22, 23};
     std::array<std::uint32_t, ninfer::kMaximumConcurrency> pages_{};
     std::array<bool, ninfer::kMaximumConcurrency> retained_{};
@@ -4098,7 +4139,7 @@ private:
         top_ids_{};
     std::array<float, std::size_t{ninfer::kMaximumConcurrency} * ninfer::kMaximumTopLogprobs>
         top_values_{};
-    std::optional<Saved> saved_;
+    std::vector<Saved> saved_;
     std::array<TokenId, ninfer::kMaximumConcurrency> tokens_{};
     std::array<std::int32_t, ninfer::kMaximumConcurrency> counts_{};
 };
@@ -4281,12 +4322,228 @@ int run_growth_deferral(Frontend& frontend, GrowthDeferralProgram::Case test_cas
         failures +=
             check(program.runnable_while_pending == 1 && program.suspensions_while_pending == 0,
                   "growth deferral: pressure suspended a peer instead of waiting for the save");
-        // Full growth tentatively raises one peer's credit from three to seven bytes.
+        // A growth waiting on the save holds only its one-page grant's credit (four bytes), and
+        // every peer returns to its held three-byte window while the save is pending.
         failures +=
-            check(program.peak_credit_while_pending == 10 && program.credit_after_deferral == 6,
-                  "growth deferral: pressure did not return credit to the held windows");
+            check(program.peak_credit_while_pending == 7 && program.credit_after_deferral == 6,
+                  "growth deferral: pending growth did not return credit to the held windows");
     }
     return failures;
+}
+
+// Retained-lane reclaim around a parked admission. Request A (six outputs) decodes on lane 0
+// with a 4-token window (5 pages) and then grows to 7 pages. Once A has decoded a round, request
+// B (five outputs, 3-token window, 4 pages) is admitted onto retained lane 1; the other retained
+// lanes never take a request. B's admission parks until the RAM copies of its first capture
+// land, which happens only after A has grown (Refit, HoldVictim) or at once (PartialReuse).
+// Retained lanes precede by index.
+//   Refit:        12 pages; lanes 1 and 2 hold 2 each. A grows from free pages that B's
+//                 admission counted on; B fits only once lane 2 is also released.
+//   HoldVictim:   13 pages; lanes 1, 2 and 3 hold 2, 2 and 3. B's admission also releases
+//                 lane 2. A's growth must release a retained lane while B's hold still owns
+//                 lane 2: only lane 3 may go, and lane 2 is saved exactly once.
+//   PartialReuse: 12 pages as in Refit. B reuses one token of lane 1 in place without extending
+//                 its turn, so the lane's conversation is saved and the lane is kept.
+// Like a real Program, a lane that cannot reserve its window fails to open, which is
+// Engine-fatal.
+class RetainedReclaimProgram final : public ChunkedProgram {
+public:
+    enum class Case { Refit, HoldVictim, PartialReuse };
+
+    explicit RetainedReclaimProgram(Case test_case) : test_case_(test_case) {
+        physical_concurrency = 4;
+        physical_pages       = test_case == Case::HoldVictim ? 13 : 12;
+        initial_window       = 4;
+        seed_retained_lane(1, 2);
+        seed_retained_lane(2, 2);
+        if (test_case == Case::HoldVictim) { seed_retained_lane(3, 3); }
+        first_round = first_round_.get_future();
+    }
+
+    // Ready once A has decoded its first round; the test then submits B.
+    std::future<void> first_round;
+    std::array<std::uint32_t, 4> captures{};
+    std::array<std::uint32_t, 4> evictions{};
+    bool hold_ram_copies      = false;
+    bool open_refused         = false;
+    bool parked_during_growth = false;
+
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane,
+                                      const ProbePlan& plan) const noexcept override {
+        return lane == own_lane(plan) && ChunkedProgram::can_admit_lane(lane, plan);
+    }
+
+    [[nodiscard]] bool
+    can_admit_lane_after_retained_eviction(std::uint32_t lane,
+                                           const ProbePlan& plan) const noexcept override {
+        const std::array<std::uint32_t, 4> all{0, 1, 2, 3};
+        return can_admit_lane_after_releasing(lane, plan, all);
+    }
+
+    [[nodiscard]] bool
+    can_admit_lane_after_releasing(std::uint32_t lane, const ProbePlan& plan,
+                                   std::span<const std::uint32_t> victims) const noexcept override {
+        return lane == own_lane(plan) && (lane_pages(lane) == 0 || has_retained_lane(lane)) &&
+               kv_fits_after_releasing(lane, plan.fields.admission, victims);
+    }
+
+    [[nodiscard]] ProbePlan plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
+                                                  const ProbePlan& base) override {
+        auto plan = ChunkedProgram::plan_request_for_lane(lane, prompt, base);
+        if (test_case_ == Case::PartialReuse && lane == 1 && has_retained_lane(1)) {
+            plan.fields.reusable_prompt_tokens = 1;
+            plan.fields.reuse_source           = PrefixReuseSource::VramResident;
+        }
+        return plan;
+    }
+
+    [[nodiscard]] bool retained_lane_extended_by(std::uint32_t,
+                                                 const ProbePlan&) const noexcept override {
+        return false;
+    }
+
+    [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* ram_entry_id, bool,
+                                             bool* deferred,
+                                             std::span<const std::uint64_t>) override {
+        if (ram_entry_id != nullptr) { *ram_entry_id = 0; }
+        if (deferred != nullptr) { *deferred = false; }
+        if (!has_retained_lane(lane)) { return false; }
+        // B's captures stay in flight until A has grown beside the parked admission.
+        if (lane != 0 && !b_captured_ && test_case_ != Case::PartialReuse) {
+            b_captured_     = true;
+            hold_ram_copies = true;
+        }
+        ++captures.at(lane);
+        return true;
+    }
+
+    void evict_retained_lane(std::uint32_t lane) noexcept override {
+        if (has_retained_lane(lane)) { ++evictions.at(lane); }
+        ChunkedProgram::evict_retained_lane(lane);
+    }
+
+    [[nodiscard]] bool kv_ram_copies_ready() const override { return !hold_ram_copies; }
+
+    void wait_kv_ram_copies() override { hold_ram_copies = false; }
+
+    [[nodiscard]] bool grant_window(std::uint32_t lane,
+                                    const ninfer::runtime::ExecutionWindow& window) override {
+        if (lane == 0 && extensions == 0) {
+            parked_during_growth = parked_during_growth || (b_captured_ && hold_ram_copies);
+        }
+        return ChunkedProgram::grant_window(lane, window);
+    }
+
+    [[nodiscard]] PrefillStepResult start_prefill_lane(std::uint32_t lane, PreparedPrompt prompt,
+                                                       ProbePlan plan, TransientRegion region,
+                                                       PrefillPace pace,
+                                                       const OutputSession* output) override {
+        if (used_pages() - lane_pages(lane) + plan.fields.admission.main_kv_pages >
+            physical_pages) {
+            open_refused = true;
+            throw std::logic_error("probe admitted a lane it cannot open");
+        }
+        return ChunkedProgram::start_prefill_lane(lane, std::move(prompt), plan, region, pace,
+                                                  output);
+    }
+
+    [[nodiscard]] BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t> lanes,
+                 std::span<const RoundBudget> budgets) override {
+        if (!first_round_sent_) {
+            // Hold A's first round until B is queued, so B is admitted while A still decodes.
+            first_round_sent_ = true;
+            first_round_.set_value();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!peer_submitted.load()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("retained reclaim probe peer was not submitted");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        // B's captures land once A has grown beside the parked admission.
+        if (hold_ram_copies && extensions != 0) { hold_ram_copies = false; }
+        return ChunkedProgram::decode_batch(lanes, budgets);
+    }
+
+private:
+    // A takes lane 0 and B lane 1; the other lanes stay retained conversations.
+    [[nodiscard]] static std::uint32_t own_lane(const ProbePlan& plan) noexcept {
+        return plan.fields.effective_output_tokens == 6 ? 0U : 1U;
+    }
+
+    const Case test_case_;
+    std::promise<void> first_round_;
+    bool first_round_sent_ = false;
+    bool b_captured_       = false;
+};
+
+int run_retained_reclaim(Frontend& frontend, RetainedReclaimProgram::Case test_case) {
+    using Case = RetainedReclaimProgram::Case;
+    RetainedReclaimProgram program(test_case);
+    ProbeLoaded loaded{frontend};
+    ChunkedProbe instance{.program = &program, .loaded = &loaded};
+    auto engine                = engine_options();
+    engine.max_concurrency     = 4;
+    engine.generation_recovery = false;
+    std::vector<TokenId> a_tokens;
+    std::vector<TokenId> b_tokens;
+    bool completed = true;
+    {
+        ninfer::runtime::ConcurrentExecutor<ChunkedProbe> executor(instance, engine);
+        const auto submit = [&](std::uint32_t outputs) {
+            auto input                    = thinking_input();
+            input.options.enable_thinking = false;
+            auto prompt                   = frontend.prepare(std::move(input));
+            const auto summary            = prompt.summary();
+            ninfer::runtime::ResolvedRequestOptions options;
+            options.execution.allow_prefix_reuse        = false;
+            options.execution.requested_output_tokens   = outputs;
+            options.execution.reservation_window_tokens = outputs == 6 ? 4 : 3;
+            options.output.raw                          = true;
+            return executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                                   ninfer::OutputDelivery::Streaming);
+        };
+        auto a = submit(6);
+        if (program.first_round.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            std::cerr << "retained reclaim: the first request never decoded\n";
+            return 1;
+        }
+        auto b = submit(5);
+        program.peer_submitted.store(true);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        ninfer::CancellationView cancellation(
+            [deadline] { return std::chrono::steady_clock::now() >= deadline; });
+        try {
+            a_tokens = a.wait(nullptr, cancellation).generated_token_ids;
+            b_tokens = b.wait(nullptr, cancellation).generated_token_ids;
+        } catch (const std::exception& error) {
+            std::cerr << "retained reclaim case=" << static_cast<int>(test_case)
+                      << " failed: " << error.what() << '\n';
+            completed = false;
+        }
+    }
+    const auto expected = ChunkedProgram::expected();
+    int failures = check(completed && !program.open_refused && a_tokens == expected &&
+                             b_tokens == std::vector<TokenId>(expected.begin(), expected.end() - 1),
+                         "retained reclaim: a parked admission failed the Engine or a request");
+    if (test_case == Case::PartialReuse) {
+        return failures + check(program.captures[1] == 1 && program.evictions[1] == 0,
+                                "retained reclaim: in-place reuse overwrote another turn unsaved");
+    }
+    failures += check(program.parked_during_growth,
+                      "retained reclaim: the admission did not park while its peer grew");
+    if (test_case == Case::Refit) {
+        // B's reservation needs lane 2 released as well as its own lane.
+        return failures + check(program.captures[1] == 1 && program.evictions[2] == 1 &&
+                                    program.captures[2] == 1,
+                                "retained reclaim: the parked admission was not re-fitted");
+    }
+    // A's growth may release only lane 3; B's hold saves and releases its victim lane 2 once.
+    return failures + check(program.captures[2] == 1 && program.evictions[2] == 1 &&
+                                program.captures[3] == 1 && program.evictions[3] == 1,
+                            "retained reclaim: growth took a parked admission's victim");
 }
 
 // Models the shared RAM arena's FIFO eviction during live-credit allocation. The first
@@ -4532,7 +4789,7 @@ int run_chunked_continuation(Frontend& frontend, bool paired, bool initial_ram_p
         const auto b = second->wait(nullptr, cancellation);
         if (b.finish_reason != FinishReason::OutputLimit ||
             b.generated_token_ids != ChunkedProgram::expected() || program.suspensions != 1 ||
-            program.resumes != 1 || program.blocked_single_rounds == 0) {
+            program.resumes != 1 || (!initial_ram_pressure && program.blocked_single_rounds != 0)) {
             std::cerr << "chunked diagnostic ram_pressure=" << initial_ram_pressure
                       << " starts=" << program.starts << " suspended=" << program.suspensions
                       << " resumed=" << program.resumes << " extensions=" << program.extensions
@@ -4546,8 +4803,10 @@ int run_chunked_continuation(Frontend& frontend, bool paired, bool initial_ram_p
                           "chunked: resumed continuation lost or replayed output");
         failures += check(program.suspensions == 1 && program.resumes == 1 && program.starts == 2,
                           "chunked: pressure did not suspend/resume directly without prefill");
-        failures += check(program.blocked_single_rounds != 0,
-                          "chunked: a single blocked lane prevented its peer from advancing");
+        // Without RAM pressure the newer peer's image is funded, so one growth-blocked lane
+        // suspends it at once instead of sitting out rounds until a second lane blocks.
+        failures += check(initial_ram_pressure || program.blocked_single_rounds == 0,
+                          "chunked: a blocked lane waited instead of suspending the newer peer");
         if (initial_ram_pressure) {
             failures +=
                 check(program.credit_rejections != 0 && program.smallest_admitted_window == 1,
@@ -4758,7 +5017,7 @@ int run_chunked_lifecycle(Frontend& frontend) {
     return failures;
 }
 
-int run_chunked_finite_ram_and_replacement(Frontend& frontend) {
+int run_chunked_finite_ram_and_queued(Frontend& frontend) {
     int failures = 0;
     for (const bool no_credit_fits : {false, true}) {
         ChunkedProgram program;
@@ -4785,8 +5044,8 @@ int run_chunked_finite_ram_and_replacement(Frontend& frontend) {
         };
         auto first  = submit(6);
         auto second = submit(6);
-        std::optional<decltype(first)> replacement;
-        if (!no_credit_fits) { replacement.emplace(submit(2)); }
+        std::optional<decltype(first)> queued;
+        if (!no_credit_fits) { queued.emplace(submit(2)); }
         program.peer_submitted.store(true);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         ninfer::CancellationView cancellation(
@@ -4796,12 +5055,12 @@ int run_chunked_finite_ram_and_replacement(Frontend& frontend) {
         failures += check(a.generated_token_ids == ChunkedProgram::expected() &&
                               b.generated_token_ids == ChunkedProgram::expected(),
                           "chunked finite RAM: escape drain lost a request or its continuation");
-        if (replacement) {
-            const auto c = replacement->wait(nullptr, cancellation);
+        if (queued) {
+            const auto c = queued->wait(nullptr, cancellation);
             failures += check(
                 c.generated_token_ids == std::vector<TokenId>({15, 22}) && program.starts == 3 &&
                     program.suspensions == 1 && program.resumes == 1,
-                "chunked replacement: queued short request did not use pressure-released lane");
+                "chunked queued: short request was lost or the suspended peer did not resume");
         } else {
             failures += check(
                 program.starts == 2 && program.credit_rejections != 0 && program.suspensions == 0 &&
@@ -4816,7 +5075,7 @@ int run_chunked_finite_ram_and_replacement(Frontend& frontend) {
     return failures;
 }
 
-int run_cohort_replacement_without_spare_ram(Frontend& frontend) {
+int run_cohort_admission_without_spare_ram(Frontend& frontend) {
     ChunkedProgram program;
     program.wait_for_queue           = true;
     program.physical_pages           = 10;
@@ -4842,25 +5101,26 @@ int run_cohort_replacement_without_spare_ram(Frontend& frontend) {
         return executor.submit(std::move(prompt), summary, 0.0, std::move(options),
                                ninfer::OutputDelivery::Streaming);
     };
-    auto first       = submit(6, 1);
-    auto blocked     = submit(6, 2);
-    auto replacement = submit(2, 3);
+    auto first   = submit(6, 1);
+    auto blocked = submit(6, 2);
+    auto queued  = submit(2, 3);
     program.peer_submitted.store(true);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     ninfer::CancellationView cancellation(
         [deadline] { return std::chrono::steady_clock::now() >= deadline; });
     const auto a = first.wait(nullptr, cancellation);
     const auto b = blocked.wait(nullptr, cancellation);
-    const auto c = replacement.wait(nullptr, cancellation);
+    const auto c = queued.wait(nullptr, cancellation);
     return check(a.generated_token_ids == ChunkedProgram::expected() &&
                      b.generated_token_ids == ChunkedProgram::expected() &&
                      c.generated_token_ids == std::vector<TokenId>({15, 22}) &&
-                     program.replacement_started_beside_peer && program.suspensions == 1 &&
-                     program.resumes == 1 && program.credit_attempts[3] == 0 &&
+                     program.third_started_beside_peer && program.suspensions == 0 &&
+                     program.resumes == 0 && program.credit_attempts[3] == 0 &&
                      program.no_live_image() &&
                      std::all_of(program.live_credits.begin(), program.live_credits.end(),
                                  [](auto bytes) { return bytes == 0; }),
-                 "cohort replacement: spare RAM was required despite reserved completion capacity");
+                 "cohort admission: spare RAM or a suspension was required despite completion "
+                 "capacity");
 }
 
 int run_chunked_active_window_metrics(Frontend& frontend) {
@@ -4868,7 +5128,7 @@ int run_chunked_active_window_metrics(Frontend& frontend) {
     for (const bool paired : {false, true}) {
         ChunkedProgram program;
         program.require_peer = paired;
-        program.metric_hold  = paired ? ChunkedProgram::MetricHold::SingleBlocked
+        program.metric_hold  = paired ? ChunkedProgram::MetricHold::SuspendedPeer
                                       : ChunkedProgram::MetricHold::Extension;
         ProbeLoaded loaded{frontend};
         ChunkedProbe instance{.program = &program, .loaded = &loaded};
@@ -4897,13 +5157,13 @@ int run_chunked_active_window_metrics(Frontend& frontend) {
         const auto active             = executor.runtime_stats();
         const auto granted_extensions = program.extensions;
         program.release_held_decode();
-        failures += check(reached && active.running_requests == (paired ? 2U : 1U),
+        failures += check(reached && active.running_requests == 1U,
                           "chunked metrics: observation did not hold an active continuation");
         if (paired) {
-            failures += check(
-                active.kv_growth_blocked_requests == 1 && active.decode_ready_requests == 1 &&
-                    active.kv_live_suspensions == 0,
-                "chunked metrics: growth-blocked transition was stale while a peer still decoded");
+            failures +=
+                check(active.kv_growth_blocked_requests == 0 && active.decode_ready_requests == 1 &&
+                          active.kv_suspended_requests == 1 && active.kv_live_suspensions == 1,
+                      "chunked metrics: suspension was stale while the older peer decoded alone");
         } else {
             failures += check(
                 active.kv_window_extensions == granted_extensions &&
@@ -5233,6 +5493,9 @@ int main(int argc, char** argv) {
         failures += run_growth_deferral(frontend, GrowthDeferralProgram::Case::WindowGrowth);
         failures += run_growth_deferral(frontend, GrowthDeferralProgram::Case::KvPressure);
         failures += run_growth_deferral(frontend, GrowthDeferralProgram::Case::SuspensionRefused);
+        failures += run_retained_reclaim(frontend, RetainedReclaimProgram::Case::Refit);
+        failures += run_retained_reclaim(frontend, RetainedReclaimProgram::Case::HoldVictim);
+        failures += run_retained_reclaim(frontend, RetainedReclaimProgram::Case::PartialReuse);
         failures += run_admission_credit_eviction(frontend);
         failures += run_reasoning_budget_close(frontend);
         failures += run_limited_recovery_policy(frontend);
@@ -5244,8 +5507,8 @@ int main(int argc, char** argv) {
         failures += run_chunked_reasoning_boundary(frontend);
         failures += run_chunked_lifecycle(frontend);
         failures += run_chunked_transfer_failure(frontend);
-        failures += run_chunked_finite_ram_and_replacement(frontend);
-        failures += run_cohort_replacement_without_spare_ram(frontend);
+        failures += run_chunked_finite_ram_and_queued(frontend);
+        failures += run_cohort_admission_without_spare_ram(frontend);
         failures += run_chunked_active_window_metrics(frontend);
         failures += run_completion_cohort(frontend);
         failures += run_unused_window_reclamation(frontend);
