@@ -958,6 +958,26 @@ void test_provisional_cell_keeps_the_smaller_sample() {
            "the second sample leaves the cell at the smaller value, Measured");
 }
 
+void test_copy_overlap_does_not_fit_round_time() {
+    rt::AdaptiveRoundTimeModel model;
+    constexpr std::uint32_t kRows   = 4;
+    constexpr std::uint32_t kLength = 512;
+    using Sample                    = rt::AdaptiveTimingSample;
+    for (const std::uint32_t arm : {0U, 3U}) {
+        rt::adaptive_observe_round_time(model, kRows, arm, 0.060F, kLength, Sample::KvCopyOverlap);
+        expect(rt::adaptive_round_time(model, kRows, arm, kLength).source ==
+                   rt::AdaptiveTimeSource::Unknown,
+               "a replay submitted during KV copies cannot train even the root-only arm");
+        rt::adaptive_observe_round_time(model, kRows, arm, 0.010F, kLength, Sample::Clean);
+        expect_near(rt::adaptive_round_time(model, kRows, arm, kLength).seconds, 0.010F, 1e-6F,
+                    "the clean replay is the first timing sample");
+        rt::adaptive_observe_round_time(model, kRows, arm, 0.060F, kLength, Sample::KvCopyOverlap);
+        expect(rt::adaptive_round_time(model, kRows, arm, kLength).source ==
+                   rt::AdaptiveTimeSource::Provisional,
+               "overlap cannot confirm the first sample");
+    }
+}
+
 // An arm timed once while the expert cache was cold (Qwen4-35B-A3B K7: 10.36 ms against a warm
 // 6.9 ms) must not keep that time: once its cell expires the arm falls back to the line through
 // the fresh cells without a forced round. A tree arm, which no line models, is still measured.
@@ -1035,6 +1055,7 @@ int main() {
     test_cold_engine_runs_two_bracket_rounds_then_selects();
     test_new_batch_size_transfers_the_nearest_line();
     test_provisional_cell_keeps_the_smaller_sample();
+    test_copy_overlap_does_not_fit_round_time();
     test_expired_cell_falls_back_to_the_model();
     if (failures != 0) {
         std::cerr << failures << " adaptive draft host checks failed\n";
