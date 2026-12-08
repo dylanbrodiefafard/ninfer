@@ -69,10 +69,10 @@
 //     from an identical state.
 //
 // With --dspark-logprobs it checks log probabilities under DSpark: a plain Engine's greedy run
-// with five alternatives per token is the reference; on an adaptive DSpark Engine the same request
-// drafts and accepts, publishes the same tokens with and without logprobs, every record names its
-// token as the verify column's argmax, and while the two runs share a context their records match
-// the plain decode's distribution within the route tolerance; a logprob request batched with a
+// with five alternatives per token is the reference. Two cold requests on an adaptive DSpark
+// Engine draft and accept with and without logprobs; with stable placement their tokens and
+// acceptance match. Each record names the greedy token, and while DSpark and plain decode share
+// a context their records match within the route tolerance. A logprob request batched with a
 // plain one leaves both speculating.
 //
 // With --telemetry DIR an adaptive DSpark Engine writes DIR/speculation.jsonl and route profile
@@ -832,20 +832,33 @@ constexpr std::uint32_t kLogprobOutputs = 96;
 
 Tokens logprob_prompt() { return prompt_tokens(kShortPrompt, 950); }
 
-void dspark_logprobs(ninfer::Engine& engine, const ninfer::GenerationResult& reference) {
+void dspark_logprobs(ninfer::Engine& engine, const ninfer::GenerationResult& reference,
+                     bool same_placement) {
+    // With reuse, the second run would prefill only the last prompt token from the first run's
+    // turn checkpoint. Keep both the prefill route and output mode fixed to isolate reporting.
+    const Tokens prompt                      = logprob_prompt();
+    ninfer::RequestOptions with_scores       = observed(kLogprobOutputs);
+    with_scores.execution.allow_prefix_reuse = false;
+    ninfer::RequestOptions without_scores    = with_scores;
+    without_scores.output.top_logprobs.reset();
     const ninfer::GenerationResult plain =
-        run(engine, logprob_prompt(), greedy(kLogprobOutputs), "DSpark without logprobs");
+        run(engine, prompt, std::move(without_scores), "DSpark without logprobs");
     const ninfer::GenerationResult reported =
-        run(engine, logprob_prompt(), observed(kLogprobOutputs), "DSpark logprobs");
+        run(engine, prompt, std::move(with_scores), "DSpark logprobs");
     for (const ninfer::GenerationResult* result : {&plain, &reported}) {
+        require(result->reused_prompt_tokens == 0, "a DSpark logprob run reused a prefix");
         require(result->speculative.rounds > 0 && result->speculative.drafted_tokens > 0 &&
                     result->speculative.accepted_tokens > 0,
                 "a DSpark request did not draft and accept");
     }
-    require_equal(reported.generated_token_ids, plain.generated_token_ids,
-                  "DSpark with logprobs against without");
-    require(reported.speculative.accepted_per_position == plain.speculative.accepted_per_position,
-            "logprobs changed DSpark acceptance");
+    require(plain.content_logprobs.empty(), "DSpark without logprobs reported scores");
+    if (same_placement) {
+        require_equal(reported.generated_token_ids, plain.generated_token_ids,
+                      "DSpark with logprobs against without");
+        require(reported.speculative.accepted_per_position ==
+                    plain.speculative.accepted_per_position,
+                "logprobs changed DSpark acceptance");
+    }
     require_greedy_records(reported, "DSpark logprobs");
     const auto agree = static_cast<std::size_t>(
         std::ranges::mismatch(reported.generated_token_ids, reference.generated_token_ids).in1 -
@@ -1275,7 +1288,7 @@ void logprobs(const char* artifact, const char* engram) {
     }
     const ninfer::EngineOptions options = dspark_options(artifact, engram);
     ninfer::Engine engine(options);
-    dspark_logprobs(engine, reference);
+    dspark_logprobs(engine, reference, stable_arithmetic(options));
 }
 
 // The JSONL records of `path`, which must all parse.
