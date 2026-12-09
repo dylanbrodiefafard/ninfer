@@ -13,7 +13,7 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS::dflash_metadata {
 // (including the units of hazard exposure); the same tag keys DFlash SSD snapshots.
 inline constexpr std::size_t kBytes         = 256;
 inline constexpr std::size_t kVersionOffset = kBytes - sizeof(std::uint32_t);
-inline constexpr std::uint32_t kVersion     = 0x51440002U;
+inline constexpr std::uint32_t kVersion     = 0x51440003U;
 
 inline void write_version(std::byte* footer) {
     std::memcpy(footer + kVersionOffset, &kVersion, sizeof(kVersion));

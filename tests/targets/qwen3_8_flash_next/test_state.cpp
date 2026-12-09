@@ -227,10 +227,10 @@ void versioned_dflash_continuation() {
     expect(dflash.adaptive.hazard_failures[0] == 0.0F && dflash.adaptive.hazard_exposure[0] == 0.0F,
            "a shared checkpoint transports no hazards even when restored as the frontier");
 
-    // Plausible hazard values cannot distinguish the unversioned footer or the immediately
-    // preceding version (which did not encode the sampling law) from the current schema.
+    // Plausible hazard values cannot distinguish older schemas, including the one that could
+    // serialize hazards into a shared rewrite checkpoint.
     dflash.adaptive.hazard_exposure[0] = 7.0F;
-    for (const std::uint32_t version : {0U, 0x51440001U}) {
+    for (const std::uint32_t version : {0U, 0x51440001U, 0x51440002U}) {
         auto* tag = static_cast<std::byte*>(image.data()) + image.size() - sizeof(version);
         std::memcpy(tag, &version, sizeof(version));
         bool rejected = false;
