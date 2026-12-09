@@ -1493,7 +1493,7 @@ void dflash_reuse_calibration(const Inputs& inputs) {
                 prompt.insert(prompt.end(), first.generated_token_ids.begin(),
                               first.generated_token_ids.end() - 1);
                 if (tier != ninfer::PrefixReuseSource::VramResident) {
-                    (void)reusable(engine, prompt_tokens(512, 7402));
+                    (void)reusable(engine, prompt_tokens(512, 7402), 1);
                 }
                 const auto next = reusable(engine, prompt, 32);
                 require(next.reused_prompt_tokens == prompt.size() &&
@@ -1502,12 +1502,16 @@ void dflash_reuse_calibration(const Inputs& inputs) {
                 require(next.generated_token_ids.size() == 32, "continued turn did not finish");
                 prompt.insert(prompt.end(), next.generated_token_ids.begin(),
                               next.generated_token_ids.end() - 1);
+                if (tier != ninfer::PrefixReuseSource::VramResident) {
+                    (void)reusable(engine, prompt_tokens(512, 7403), 1);
+                }
                 auto changed                           = reuse_options(16);
                 changed.execution.sampling.temperature = 1.0F;
                 changed.execution.sampling.p_less      = true;
                 const auto reset = engine.generate(engine.prepare_tokens(prompt, true), changed);
-                require(reset.reused_prompt_tokens == prompt.size(),
-                        "changed-law calibration test missed the continued frontier");
+                require(reset.reused_prompt_tokens == prompt.size() &&
+                            reset.prefix_reuse_source == tier,
+                        "changed-law calibration test missed its exact retained frontier or tier");
             }
             std::ifstream log(options.speculation_log_path);
             require(static_cast<bool>(log), "cannot read calibration telemetry");

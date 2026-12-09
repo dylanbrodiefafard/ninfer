@@ -217,6 +217,16 @@ void versioned_dflash_continuation() {
     expect(dflash.adaptive.hazard_failures[0] == 0.5F && dflash.adaptive.hazard_exposure[0] == 2.5F,
            "current continuation transports request hazard evidence");
 
+    ninfer::PinnedHostBuffer checkpoint(state.continuation_bytes());
+    state.pack_continuation(lane, checkpoint.data(), device.stream,
+                            fn::State::HazardEvidence::Checkpoint);
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    expect(dflash.adaptive.hazard_exposure[0] == 2.5F, "snapshot does not reset live evidence");
+    state.unpack_continuation(lane, checkpoint.data(), device.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    expect(dflash.adaptive.hazard_failures[0] == 0.0F && dflash.adaptive.hazard_exposure[0] == 0.0F,
+           "a shared checkpoint transports no hazards even when restored as the frontier");
+
     // Plausible hazard values cannot distinguish the unversioned footer or the immediately
     // preceding version (which did not encode the sampling law) from the current schema.
     dflash.adaptive.hazard_exposure[0] = 7.0F;

@@ -368,7 +368,8 @@ Tensor State::tail_logits(std::int32_t lane) const {
     return tail_logits_.slice(1, lane, 1);
 }
 
-void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream) {
+void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream,
+                              HazardEvidence hazards) {
     static_cast<void>(open_lane(lane));
     settle_gdn(std::span<const std::int32_t>(&lane, 1), stream);
     auto* bytes            = static_cast<std::byte*>(destination);
@@ -399,12 +400,15 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
                     sizeof(metadata.calibration_sum));
         std::memcpy(bytes + m::kCounts, metadata.calibration_count.data(),
                     sizeof(metadata.calibration_count));
-        // Live resume needs the full evidence; a turn append discounts it after restore.
         m::write_version(bytes);
-        std::memcpy(bytes + m::kHazardFailures, metadata.adaptive.hazard_failures,
-                    m::kHops * sizeof(float));
-        std::memcpy(bytes + m::kHazardExposure, metadata.adaptive.hazard_exposure,
-                    m::kHops * sizeof(float));
+        // A rewrite image may be indexed as a host execution frontier, but it was never
+        // the completed turn. Strip the evidence at capture, regardless of its future label.
+        if (hazards == HazardEvidence::Preserve) {
+            std::memcpy(bytes + m::kHazardFailures, metadata.adaptive.hazard_failures,
+                        m::kHops * sizeof(float));
+            std::memcpy(bytes + m::kHazardExposure, metadata.adaptive.hazard_exposure,
+                        m::kHops * sizeof(float));
+        }
         bytes[m::kLaw] = static_cast<std::byte>(metadata.adaptive.law);
     }
 }

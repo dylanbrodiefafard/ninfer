@@ -557,9 +557,10 @@ public:
         if (lane) { program.close_lane(*lane); }
     }
 
-    void snapshot(LaneRecord& entry, void* image) {
+    void snapshot(LaneRecord& entry, void* image,
+                  State::HazardEvidence hazards = State::HazardEvidence::Preserve) {
         CUDA_CHECK(cudaEventSynchronize(entry.capture_done));
-        program.state().pack_continuation(entry.lane.value(), image, device.stream);
+        program.state().pack_continuation(entry.lane.value(), image, device.stream, hazards);
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
     }
 
@@ -738,6 +739,8 @@ public:
             // Retained state is immutable, so its packed continuation stays current until the
             // lane leaves retention; a direct disk spill may still be reading it.
             if (!cut && !(entry.phase == Phase::Retained && entry.tier_image_current)) {
+                const auto hazards =
+                    system ? State::HazardEvidence::Checkpoint : State::HazardEvidence::Preserve;
                 if (snapshot_mode == CaptureSnapshot::CopyStream) {
                     // Snapshot and page D2H can share the copy stream without making any
                     // subsequent decode wait on either transfer. A deferred GDN prefix is
@@ -748,10 +751,10 @@ public:
                                                device.stream);
                     device.order_copy_after_compute();
                     program.state().pack_continuation(*entry.lane, entry.tier_image,
-                                                      device.copy_stream);
+                                                      device.copy_stream, hazards);
                     program.extents().record_tier_copy(entry.capture_done);
                 } else {
-                    snapshot(entry, entry.tier_image);
+                    snapshot(entry, entry.tier_image, hazards);
                 }
                 entry.tier_image_current = entry.phase == Phase::Retained;
             }
@@ -890,7 +893,7 @@ public:
                 entry.system_capture.reset();
             }
             if (capture) {
-                snapshot(entry, entry.rewrite_image);
+                snapshot(entry, entry.rewrite_image, State::HazardEvidence::Checkpoint);
                 entry.rewrite = entry.capture_rewrite;
                 entry.capture_rewrite.reset();
             }
@@ -1395,8 +1398,8 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     };
     if (reuse != 0) {
         impl_->program.extents().wait_tier_copy(entry.capture_done);
-        // Reusing the full committed frontier proves this turn continues the cached text.
-        // Rewrites and rollback images may instead be shared prefixes of different turns.
+        // Only append may carry evidence. Shared checkpoint images contain none even if
+        // promoted to the execution frontier of a host entry.
         const auto phase = owned.summary().disk_reuse_path == PrefixReusePath::AppendAtFrontier
                                ? RestorePhase::AppendTurn
                                : RestorePhase::Prompt;
@@ -1424,7 +1427,7 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
         base.rewrite_ && base.rewrite_->frontier > reuse ? base.rewrite_ : std::nullopt;
     entry.rollback_frontier = 0;
     if (reuse != 0 && base.cache_write_ && entry.prompt.size() > reuse) {
-        impl_->snapshot(entry, entry.rollback_image);
+        impl_->snapshot(entry, entry.rollback_image, State::HazardEvidence::Checkpoint);
         entry.rollback_frontier = reuse;
     }
     if (!entry.lane) {

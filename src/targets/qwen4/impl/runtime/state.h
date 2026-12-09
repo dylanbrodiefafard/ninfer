@@ -174,7 +174,9 @@ public:
 
     [[nodiscard]] ImageRange continuation_tail_logits() const noexcept;
     // Settles the lane's pending GDN prefix first, so the image is canonical.
-    void pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream);
+    enum class HazardEvidence : std::uint8_t { Preserve, Checkpoint };
+    void pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream,
+                           HazardEvidence hazards = HazardEvidence::Preserve);
     void unpack_continuation(std::int32_t lane, const void* source, cudaStream_t stream);
     // Copies independent page payloads and the source's current continuation; both lanes must be
     // open and the destination's reservation and mapped extent must cover frontier. When frontier
