@@ -107,13 +107,20 @@ void dflash_program_cases(const Inputs& inputs) {
             program.resolve_round(std::span<const std::int32_t>(counts).first(members.size()));
             return round.width - 1;
         };
-        // A cold engine runs the smallest, then the largest drafting chain arm, whose round times
-        // bracket the line that models every other arm (runtime/generation/adaptive_draft.h).
-        // The first two decisions of the exploration counter never explore.
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+        // Flash-Next starts with measured FX1 priors rather than forcing cold brackets.
+        for (int round = 0; round < 2; ++round) {
+            const auto arm = settle(lanes, anchors, limits);
+            require(arm > 0 && arm <= fn::kDflashMaxK,
+                    "Flash-Next warm start did not select a captured drafting arm");
+        }
+#else
+        // The unseeded resident leaf measures the two ends of the captured chain first.
         for (const std::int32_t arm : {1, fn::kDflashMaxK}) {
             require(settle(lanes, anchors, limits) == arm,
                     "a cold engine did not run its two bracket arms");
         }
+#endif
         const auto chosen = settle(lanes, anchors, limits);
         require(chosen >= 0 && chosen <= fn::kDflashMaxK, "the picker left the captured arms");
         // A round in which a row drafts nothing still ages its hazard evidence by one discount,
