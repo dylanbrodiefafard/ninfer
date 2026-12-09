@@ -1031,18 +1031,35 @@ void test_flash_next_warm_picker() {
            "unused seeded cell expires");
 
     constexpr std::array<std::uint32_t, 6> kArms{0, 1, 2, 3, 4, 5};
-    constexpr std::array laws{rt::AdaptiveDraftLaw::Greedy};
-    constexpr std::array<std::uint32_t, 1> kCaps{5};
+    auto other = rates;
+    std::array<std::uint32_t, kArms.size()> pooled{};
     bool lower = false;
     bool upper = false;
     for (int i = 0; i < 4096; ++i) {
-        const auto arm = rt::adaptive_explore_k(rates, kArms, timing, 5, laws, kCaps, 4096, 3);
-        if (!arm) { continue; }
-        expect(*arm == 2 || *arm == 4, "exploration spends no rounds on non-neighbours");
-        lower = lower || *arm == 2;
-        upper = upper || *arm == 4;
+        const auto probe = rt::adaptive_probe_chain(rates, kArms, 4, 3);
+        const auto low   = rt::adaptive_probe_chain(other, kArms, 4, 1);
+        if (probe && probe->role == rt::AdaptiveRoundRole::PoolProbe) {
+            expect(low && low->role == probe->role && low->arm == probe->arm && probe->arm <= 4,
+                   "pool calibration draw is independent of the incumbent and respects the cap");
+            ++pooled.at(probe->arm);
+        } else if (probe) {
+            expect(probe->arm == 2 || probe->arm == 4, "timing probes are adjacent");
+            lower = lower || probe->arm == 2;
+            upper = upper || probe->arm == 4;
+        }
     }
-    expect(lower && upper, "both incumbent neighbours can be explored");
+    expect(lower && upper && pooled[0] == 0 && pooled[5] == 0 &&
+               std::all_of(pooled.begin() + 1, pooled.end() - 1, [](auto n) { return n > 0; }),
+           "both neighbours and every eligible drafting arm receive their respective probes");
+    rt::AdaptiveDraftState request;
+    const auto initial = rates.pooled_trials[0][0];
+    rt::adaptive_record_round(request, 0, 2, 2, &rates, rt::AdaptiveRoundRole::TimingProbe);
+    expect(rates.pooled_trials[0][0] == initial && rates.trials[0][2][0] == 0.0F &&
+               request.hazard_exposure[0] > 0.0F && request.rounds_at_k == 0,
+           "adjacent probe trains request evidence but not pooled or per-arm global hazards");
+    rt::adaptive_record_round(request, 0, 2, 2, &rates, rt::AdaptiveRoundRole::PoolProbe);
+    expect(rates.trials[0][2][0] == 1.0F && rates.pooled_trials[0][0] != initial,
+           "only the uniform calibration probe trains global chain hazards");
 }
 
 void test_flash_next_tail_and_turn_evidence() {

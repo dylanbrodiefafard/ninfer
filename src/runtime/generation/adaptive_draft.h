@@ -763,17 +763,27 @@ inline void adaptive_observe_hazards(AdaptiveDraftState& state, AdaptiveHopRates
     }
 }
 
+enum class AdaptiveRoundRole : std::uint8_t { Selected, PoolProbe, TimingProbe };
+
 inline void adaptive_record_round(AdaptiveDraftState& state, std::uint32_t accepted,
                                   std::uint32_t drafted, std::uint32_t round_k,
-                                  AdaptiveHopRates* rates, bool explored) {
+                                  AdaptiveHopRates* rates, AdaptiveRoundRole role) {
     if (rates != nullptr) {
-        adaptive_observe_hazards(state, *rates, accepted, drafted, round_k, explored);
+        adaptive_observe_hazards(state, *rates, accepted, drafted, round_k,
+                                 role == AdaptiveRoundRole::PoolProbe);
     } else {
         adaptive_observe_hops(state, accepted, drafted);
     }
     state.observed += 1;
-    if (!explored) { state.rounds_at_k += 1; } // an exploration override is not the live k
+    if (role == AdaptiveRoundRole::Selected) { state.rounds_at_k += 1; }
     if (round_k < 16) { state.rounds_hist[round_k] += 1; }
+}
+
+inline void adaptive_record_round(AdaptiveDraftState& state, std::uint32_t accepted,
+                                  std::uint32_t drafted, std::uint32_t round_k,
+                                  AdaptiveHopRates* rates, bool explored) {
+    adaptive_record_round(state, accepted, drafted, round_k, rates,
+                          explored ? AdaptiveRoundRole::PoolProbe : AdaptiveRoundRole::Selected);
 }
 
 // One round in kAdaptiveExploreEvery draws a uniform captured arm within cap_k and runs it as a
@@ -795,8 +805,7 @@ inline constexpr std::uint32_t kAdaptiveDominatedExploreDivisor = 8;
 adaptive_explore_k(AdaptiveHopRates& rates, std::span<const std::uint32_t> captured_ks,
                    const AdaptiveRoundTimeModel& round_time, std::uint32_t cap_k,
                    std::span<const AdaptiveDraftLaw> row_laws,
-                   std::span<const std::uint32_t> row_cap, std::uint32_t length_tokens,
-                   std::optional<std::uint32_t> adjacent_to = std::nullopt) {
+                   std::span<const std::uint32_t> row_cap, std::uint32_t length_tokens) {
     std::uint32_t candidates[kAdaptiveTBins] = {};
     float rate[kAdaptiveTBins]               = {};
     bool timed[kAdaptiveTBins]               = {};
@@ -824,22 +833,41 @@ adaptive_explore_k(AdaptiveHopRates& rates, std::span<const std::uint32_t> captu
     if (count < 2) { return std::nullopt; }
     const std::uint64_t h = adaptive_explore_hash(rates.decisions++);
     if ((h % kAdaptiveExploreEvery) != 0) { return std::nullopt; }
-    std::uint64_t pick = (h >> 32) % count;
-    if (adjacent_to) {
-        std::array<std::uint32_t, 2> neighbours{};
-        std::uint32_t size = 0;
-        for (std::uint32_t i = 0; i < count; ++i) {
-            const auto arm = candidates[i];
-            if (arm + 1U == *adjacent_to || arm == *adjacent_to + 1U) { neighbours.at(size++) = i; }
-        }
-        if (size == 0) { return std::nullopt; }
-        pick = neighbours.at((h >> 32) % size);
-    }
+    const auto pick = (h >> 32) % count;
     if (timed[pick] && rate[pick] < kAdaptiveExploreBand * best_rate &&
         ((h >> 16) % kAdaptiveDominatedExploreDivisor) != 0) {
         return std::nullopt;
     }
     return candidates[pick];
+}
+
+struct AdaptiveChainProbe {
+    std::uint32_t arm;
+    AdaptiveRoundRole role;
+};
+
+// Split the probe opportunities between uniform calibration and adjacent timing probes. The
+// calibration draw does not use the incumbent, request evidence, or online time estimates.
+// Chain arms are distinct and ordered; if no neighbor fits, skip the timing probe.
+[[nodiscard]] inline std::optional<AdaptiveChainProbe>
+adaptive_probe_chain(AdaptiveHopRates& rates, std::span<const std::uint32_t> arms,
+                     std::uint32_t cap_k, std::uint32_t incumbent) {
+    const auto h = adaptive_explore_hash(rates.decisions++);
+    if (h % kAdaptiveExploreEvery != 0) { return std::nullopt; }
+    const bool train_pool = ((h >> 16) & 1U) == 0;
+    std::array<std::uint32_t, kAdaptiveTBins> candidates{};
+    std::size_t n = 0;
+    for (const auto arm : arms) {
+        if (arm > cap_k ||
+            (train_pool ? arm == 0 : (arm + 1U != incumbent && arm != incumbent + 1U))) {
+            continue;
+        }
+        candidates.at(n++) = arm;
+    }
+    if (n == 0) { return std::nullopt; }
+    return AdaptiveChainProbe{.arm  = candidates.at((h >> 32) % n),
+                              .role = train_pool ? AdaptiveRoundRole::PoolProbe
+                                                 : AdaptiveRoundRole::TimingProbe};
 }
 
 // The arm when its draft window fits cap_k, else the largest captured chain arm that does.
