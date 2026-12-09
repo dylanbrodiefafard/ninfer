@@ -1,4 +1,5 @@
 #include "runtime/generation/adaptive_draft.h"
+#include "targets/qwen3_8_flash_next/impl/picker_prior.h"
 
 #include "ninfer/types.h"
 
@@ -1008,9 +1009,70 @@ void test_expired_cell_falls_back_to_the_model() {
            "an unknown tree arm is measured");
 }
 
+void test_flash_next_warm_picker() {
+    namespace prior = ninfer::targets::qwen3_8_flash_next::picker_prior;
+    rt::AdaptiveRoundTimeModel timing;
+    rt::AdaptiveHopRates rates;
+    prior::seed(timing, rates, 4, 7, true);
+    expect(prior::batch_ceiling(7, 1, true) == 7 && prior::batch_ceiling(7, 2, true) == 7 &&
+               prior::batch_ceiling(7, 3, true) == 5 && prior::batch_ceiling(7, 4, true) == 5 &&
+               prior::batch_ceiling(3, 1, false) == 3,
+           "only helper C1/C2 raise the adaptive default ceiling");
+    expect_near(rt::adaptive_round_time(timing, 1, 7, 4096).seconds, 1.80F / 129.5F, 1e-6F,
+                "FX1 helper K7 prior from its measured root cost");
+    expect(rates.pooled_failures[1][0] > 0 && rates.pooled_trials[1][0] == 32 &&
+               rates.pooled_trials[0][0] == 64,
+           "transfer greedy hazard prior to sampled laws with lower weight");
+    for (int i = 0; i < 210; ++i) { rt::adaptive_observe_round_time(timing, 1, 1, 0.008F, 4096); }
+    expect(rt::adaptive_round_time(timing, 1, 7, 4096).source == rt::AdaptiveTimeSource::Measured,
+           "previously measured cell stays measured while fresh");
+    for (int i = 0; i < 900; ++i) { rt::adaptive_observe_round_time(timing, 1, 1, 0.008F, 4096); }
+    expect(rt::adaptive_round_time(timing, 1, 7, 4096).source != rt::AdaptiveTimeSource::Measured,
+           "unused seeded cell expires");
+
+    constexpr std::array<std::uint32_t, 6> kArms{0, 1, 2, 3, 4, 5};
+    constexpr std::array laws{rt::AdaptiveDraftLaw::Greedy};
+    constexpr std::array<std::uint32_t, 1> kCaps{5};
+    bool lower = false;
+    bool upper = false;
+    for (int i = 0; i < 4096; ++i) {
+        const auto arm = rt::adaptive_explore_k(rates, kArms, timing, 5, laws, kCaps, 4096, 3);
+        if (!arm) { continue; }
+        expect(*arm == 2 || *arm == 4, "exploration spends no rounds on non-neighbours");
+        lower = lower || *arm == 2;
+        upper = upper || *arm == 4;
+    }
+    expect(lower && upper, "both incumbent neighbours can be explored");
+}
+
+void test_flash_next_tail_and_turn_evidence() {
+    rt::AdaptiveTailTiming tail;
+    constexpr float kCost = 30.0e-6F;
+    expect_near(tail.normalize(0.030F, 36, 439, kCost, false), 0.030F, 1e-6F,
+                "a probe cannot anchor the cache profile");
+    expect_near(tail.normalize(0.020F, 24, 240, kCost, true), 0.020F, 1e-6F,
+                "incumbent seeds misses per verification column");
+    expect_near(tail.normalize(0.030F, 36, 460, kCost, false), 0.027F, 1e-6F,
+                "excess probe misses are charged at the incumbent profile");
+    expect_near(tail.normalize(0.030F, 36, 10000, kCost, false), 0.0225F, 1e-6F,
+                "outlier correction is bounded");
+    rt::AdaptiveDraftState old;
+    old.law                = rt::AdaptiveDraftLaw::PLess;
+    old.hazard_failures[0] = 4;
+    old.hazard_exposure[0] = 12;
+    old.observed           = 9;
+    const auto same        = rt::adaptive_turn_prior(old, rt::AdaptiveDraftLaw::PLess);
+    const auto changed     = rt::adaptive_turn_prior(old, rt::AdaptiveDraftLaw::Greedy);
+    expect(same.hazard_exposure[0] == 3 && same.hazard_failures[0] == 1 && same.observed == 0 &&
+               changed.hazard_exposure[0] == 0 && changed.hazard_failures[0] == 0,
+           "a turn keeps only discounted evidence under the same law");
+}
+
 } // namespace
 
 int main() {
+    test_flash_next_warm_picker();
+    test_flash_next_tail_and_turn_evidence();
     test_y_is_one_plus_product_of_r();
     test_r_updates_only_when_prefix_reached();
     test_pcur_zero_skips_update();

@@ -179,11 +179,13 @@ struct AdaptiveDraftState {
 // Exponentially forgetting least-squares statistics per arm: n is the discounted observation
 // weight, Sxx/Sxy the discounted centred sums. Double keeps L^2 at long contexts exact enough.
 struct AdaptiveRoundTimeState {
-    double n[kAdaptiveTBins]      = {};
-    double mean_L[kAdaptiveTBins] = {};
-    double mean_T[kAdaptiveTBins] = {};
-    double Sxx[kAdaptiveTBins]    = {};
-    double Sxy[kAdaptiveTBins]    = {};
+    double n[kAdaptiveTBins]       = {};
+    double mean_L[kAdaptiveTBins]  = {};
+    double mean_T[kAdaptiveTBins]  = {};
+    double Sxx[kAdaptiveTBins]     = {};
+    double Sxy[kAdaptiveTBins]     = {};
+    bool confirmed[kAdaptiveTBins] = {};
+    bool keep_confirmed            = false;
 };
 
 // Round-time evidence of one Program: one table per batch size (index rows - 1), the model's
@@ -504,21 +506,23 @@ inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double s
     }
     const double L = static_cast<double>(length_tokens);
     if (!(st.n[arm] >= kAdaptiveTimeFreshWeight)) {
-        st.n[arm]      = 1.0;
-        st.mean_L[arm] = L;
-        st.mean_T[arm] = seconds;
-        st.Sxx[arm]    = 0.0;
-        st.Sxy[arm]    = 0.0;
+        st.confirmed[arm] = false;
+        st.n[arm]         = 1.0;
+        st.mean_L[arm]    = L;
+        st.mean_T[arm]    = seconds;
+        st.Sxx[arm]       = 0.0;
+        st.Sxy[arm]       = 0.0;
         return;
     }
-    if (st.n[arm] < kAdaptiveTimeMeasuredWeight) {
+    if (!(st.keep_confirmed && st.confirmed[arm]) && st.n[arm] < kAdaptiveTimeMeasuredWeight) {
         if (seconds < cell_seconds(st, arm, length_tokens)) {
             st.mean_L[arm] = L;
             st.mean_T[arm] = seconds;
         }
-        st.n[arm]   = 2.0;
-        st.Sxx[arm] = 0.0;
-        st.Sxy[arm] = 0.0;
+        st.n[arm]         = 2.0;
+        st.confirmed[arm] = true;
+        st.Sxx[arm]       = 0.0;
+        st.Sxy[arm]       = 0.0;
         return;
     }
     // Exponentially weighted Welford update on the discounted weight.
@@ -583,7 +587,8 @@ inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double s
         if (t > 0.0) {
             estimate.seconds            = static_cast<float>(t);
             estimate.optimistic_seconds = estimate.seconds;
-            if (table.n[arm] >= kAdaptiveTimeMeasuredWeight) {
+            if ((table.keep_confirmed && table.confirmed[arm]) ||
+                table.n[arm] >= kAdaptiveTimeMeasuredWeight) {
                 estimate.source = AdaptiveTimeSource::Measured;
                 return estimate;
             }
@@ -607,6 +612,51 @@ inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double s
         t * std::max(1.0 - kAdaptiveTimeOptimismSigmas * sigma, kAdaptiveTimeOptimismFloor));
     estimate.source = AdaptiveTimeSource::Modelled;
     return estimate;
+}
+
+// Keep each batch size on a common cache profile. Only incumbent observations can establish
+// it, so a speculative probe cannot set its own comparison baseline.
+struct AdaptiveTailTiming {
+    std::optional<double> baseline_misses_per_column;
+
+    [[nodiscard]] float normalize(float seconds, std::uint32_t columns, std::uint64_t misses,
+                                  float seconds_per_miss, bool incumbent) noexcept {
+        const auto width = static_cast<double>(columns);
+        const auto count = static_cast<double>(misses);
+        if (columns == 0) { return seconds; }
+        if (!baseline_misses_per_column && incumbent) {
+            baseline_misses_per_column = count / width;
+        }
+        if (!baseline_misses_per_column) { return seconds; }
+        const auto correction = (count - *baseline_misses_per_column * width) * seconds_per_miss;
+        const double bound    = 0.25 * static_cast<double>(seconds);
+        return seconds - static_cast<float>(std::clamp(correction, -bound, bound));
+    }
+};
+
+// A prior is a weak confirmed cell, not a synthetic first probe. The next real sample joins
+// the usual discounted mean and the cell expires when it has no recent evidence.
+inline void adaptive_seed_time(AdaptiveRoundTimeState& table, std::uint32_t arm, double seconds,
+                               std::uint32_t length_tokens) noexcept {
+    table.n[arm]         = 2.0;
+    table.mean_T[arm]    = seconds;
+    table.mean_L[arm]    = static_cast<double>(length_tokens);
+    table.confirmed[arm] = true;
+}
+
+// A new turn keeps only a fraction of the preceding turn's content evidence, not its sampling
+// statistics. A sampler change starts with the law's own pool instead.
+[[nodiscard]] inline AdaptiveDraftState adaptive_turn_prior(const AdaptiveDraftState& previous,
+                                                            AdaptiveDraftLaw law) noexcept {
+    AdaptiveDraftState next;
+    next.law = law;
+    if (previous.law == law) {
+        for (std::uint32_t hop = 0; hop < kAdaptiveMaxHops; ++hop) {
+            next.hazard_failures[hop] = 0.25F * previous.hazard_failures[hop];
+            next.hazard_exposure[hop] = 0.25F * previous.hazard_exposure[hop];
+        }
+    }
+    return next;
 }
 
 enum class AdaptiveTimingSample : std::uint8_t { Clean, KvCopyOverlap };
@@ -745,7 +795,8 @@ inline constexpr std::uint32_t kAdaptiveDominatedExploreDivisor = 8;
 adaptive_explore_k(AdaptiveHopRates& rates, std::span<const std::uint32_t> captured_ks,
                    const AdaptiveRoundTimeModel& round_time, std::uint32_t cap_k,
                    std::span<const AdaptiveDraftLaw> row_laws,
-                   std::span<const std::uint32_t> row_cap, std::uint32_t length_tokens) {
+                   std::span<const std::uint32_t> row_cap, std::uint32_t length_tokens,
+                   std::optional<std::uint32_t> adjacent_to = std::nullopt) {
     std::uint32_t candidates[kAdaptiveTBins] = {};
     float rate[kAdaptiveTBins]               = {};
     bool timed[kAdaptiveTBins]               = {};
@@ -773,7 +824,17 @@ adaptive_explore_k(AdaptiveHopRates& rates, std::span<const std::uint32_t> captu
     if (count < 2) { return std::nullopt; }
     const std::uint64_t h = adaptive_explore_hash(rates.decisions++);
     if ((h % kAdaptiveExploreEvery) != 0) { return std::nullopt; }
-    const std::uint64_t pick = (h >> 32) % count;
+    std::uint64_t pick = (h >> 32) % count;
+    if (adjacent_to) {
+        std::array<std::uint32_t, 2> neighbours{};
+        std::uint32_t size = 0;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto arm = candidates[i];
+            if (arm + 1U == *adjacent_to || arm == *adjacent_to + 1U) { neighbours.at(size++) = i; }
+        }
+        if (size == 0) { return std::nullopt; }
+        pick = neighbours.at((h >> 32) % size);
+    }
     if (timed[pick] && rate[pick] < kAdaptiveExploreBand * best_rate &&
         ((h >> 16) % kAdaptiveDominatedExploreDivisor) != 0) {
         return std::nullopt;
