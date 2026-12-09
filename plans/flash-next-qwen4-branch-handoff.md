@@ -20,8 +20,8 @@ recorded.
 2. **Speculation policy** (`27031ab6d`, `fc735d840`): the shared online draft-width picker
    (`src/runtime/generation/adaptive_draft.h`) replaced Flash-Next's static speculation tables and
    step-down windows. The primary stays at K3; with the helper the ceiling is K7 at compact
-   C1–C2 and K5 at C3–C12. Flash-Next uses FX1 timing and hazard priors, probes adjacent arms,
-   and corrects for expert-tail misses. Live resume preserves all evidence. A new request gets
+   C1–C2 and K5 at C3–C12. Flash-Next uses FX1 timing and hazard priors, uniform drafting-arm
+   probes for pooled hazards, adjacent probes for timing only, and corrects for expert-tail misses. Live resume preserves all evidence. A new request gets
    one quarter of the preceding turn's hazard evidence only when it appends at the committed
    frontier in VRAM/RAM/SSD with the same sampling law; draft temperature resets on every turn. The round-time model and
    absolute hazard units (`plans/qwen4-35b-a3b.md` §9.17) apply to Flash-Next too. Observations

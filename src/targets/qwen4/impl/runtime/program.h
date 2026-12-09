@@ -564,12 +564,11 @@ private:
     std::array<float, kMaxLanes> prior_hazard_exposure_{};
     runtime::AdaptiveTimingSample pending_timing_sample_ = runtime::AdaptiveTimingSample::Clean;
     std::int32_t pending_length_                         = 0;
-    bool pending_explored_                               = false;
+    runtime::AdaptiveRoundRole pending_role_             = runtime::AdaptiveRoundRole::Selected;
     runtime::AdaptiveTimeSource pending_time_source_     = runtime::AdaptiveTimeSource::Unknown;
     [[nodiscard]] static runtime::AdaptiveDraftLaw draft_law(const LaneSampling& sampling) noexcept;
     // The adaptive arm of a round over `lanes`, whose rows may draft at most room[row] tokens;
-    // decode_round has set each row's law and pending_length_. Sets pending_explored_ and
-    // pending_time_source_.
+    // decode_round has set pending_length_. Sets pending_role_ and pending_time_source_.
     [[nodiscard]] std::int32_t choose_arm(std::span<const Lane> lanes,
                                           std::span<const std::int64_t> room);
     [[nodiscard]] bool helper_placement() const noexcept;

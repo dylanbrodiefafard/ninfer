@@ -71,13 +71,17 @@ std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const st
     const auto arms    = std::span<const std::uint32_t>(kAdaptiveArms).first(width);
     std::array<const runtime::AdaptiveDraftState*, kMaxLanes> states{};
     std::array<std::uint32_t, kMaxLanes> caps{};
+#if !NINFER_QWEN4_LEAF_EXPERT_HELPER
     std::array<runtime::AdaptiveDraftLaw, kMaxLanes> laws{};
+#endif
     std::uint32_t cap_k = 0;
     for (std::size_t row = 0; row < batch; ++row) {
         const auto& adaptive = state_.dflash_lane(lanes[row]).adaptive;
         states[row]          = &adaptive;
-        laws[row]            = adaptive.law;
-        caps[row]            = static_cast<std::uint32_t>(
+#if !NINFER_QWEN4_LEAF_EXPERT_HELPER
+        laws[row] = adaptive.law;
+#endif
+        caps[row] = static_cast<std::uint32_t>(
             std::clamp<std::int64_t>(room[row], 0, static_cast<std::int64_t>(ceiling)));
         cap_k = std::max(cap_k, caps[row]);
     }
@@ -88,18 +92,17 @@ std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const st
     const auto incumbent = runtime::adaptive_batch_next(adaptive_batch_[batch - 1], row_states,
                                                         row_caps, arms, &adaptive_time_, length,
                                                         &adaptive_hops_, kAdaptiveSwitchSeconds);
-    std::optional<std::uint32_t> adjacent_to;
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
-    adjacent_to = incumbent;
-#endif
-    const auto explored =
-        runtime::adaptive_explore_k(adaptive_hops_, arms, adaptive_time_, cap_k,
-                                    std::span<const runtime::AdaptiveDraftLaw>(laws).first(batch),
-                                    row_caps, length, adjacent_to);
-    const auto arm    = explored.value_or(incumbent);
-    pending_explored_ = explored.has_value();
-#if NINFER_QWEN4_LEAF_EXPERT_HELPER
-    pending_incumbent_ = !pending_explored_ && !adaptive_batch_[batch - 1].measuring;
+    const auto probe = runtime::adaptive_probe_chain(adaptive_hops_, arms, cap_k, incumbent);
+    const auto arm   = probe ? probe->arm : incumbent;
+    if (probe) { pending_role_ = probe->role; }
+    pending_incumbent_ = !probe && !adaptive_batch_[batch - 1].measuring;
+#else
+    const auto explored = runtime::adaptive_explore_k(
+        adaptive_hops_, arms, adaptive_time_, cap_k,
+        std::span<const runtime::AdaptiveDraftLaw>(laws).first(batch), row_caps, length);
+    const auto arm = explored.value_or(incumbent);
+    if (explored) { pending_role_ = runtime::AdaptiveRoundRole::PoolProbe; }
 #endif
     pending_time_source_ =
         runtime::adaptive_round_time(adaptive_time_, static_cast<std::uint32_t>(batch), arm, length)
@@ -158,7 +161,7 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
     }
     pending_timing_sample_ = timing_sample;
     pending_length_        = pending_length;
-    pending_explored_      = false;
+    pending_role_          = runtime::AdaptiveRoundRole::Selected;
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
     pending_incumbent_ = false;
 #endif
@@ -284,7 +287,7 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
             runtime::adaptive_record_round(
                 state_.dflash_lane(pending_lanes_[row]).adaptive,
                 static_cast<std::uint32_t>(accepted), static_cast<std::uint32_t>(extent),
-                static_cast<std::uint32_t>(pending_k_), &adaptive_hops_, pending_explored_);
+                static_cast<std::uint32_t>(pending_k_), &adaptive_hops_, pending_role_);
         }
         const auto& config = round_sampling_[row];
         if (pending_speculative_ && pending_k_ > 0 && extent > 0 && config.p_less != 0 &&
@@ -372,7 +375,7 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
                           .helper        = sides.helper,
                           .split         = sides.shape.split,
                           .valid         = sides.valid,
-                          .explored      = pending_explored_,
+                          .explored      = pending_role_ != runtime::AdaptiveRoundRole::Selected,
                           .time_source   = pending_time_source_,
                           .replay_ms     = sides.replay_us * 1e-3,
                           .tail_misses   = sides.tail.misses[0] + sides.tail.misses[1],

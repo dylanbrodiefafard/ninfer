@@ -475,8 +475,11 @@ after each target layer's MoE inject (not an HC read).
   shared online picker (`src/runtime/generation/adaptive_draft.h`, timed arm exploration) up to
   K3 on the primary alone, or K7 at compact C1–C2 and K5 at C3–C12 with the R9700 helper.
   The FX1 fixed-arm grid below seeds timing and pooled hazard estimates; missing arms are
-  fitted online. Confirmed cells stay measured until expiry and exploration is adjacent to
-  the current arm. The time model compares replays at the first clean incumbent's miss density
+  fitted online. Confirmed cells stay measured until expiry. About one round in 32 is a probe
+  opportunity. Half draw uniformly among eligible drafting arms and calibrate global hazards on
+  full-extent, fully published walks; the draw does not depend on the incumbent or measured
+  times. The other half probe an eligible adjacent arm for timing, without training global
+  hazards. The time model compares replays at the first clean incumbent's miss density
   for that batch, using a 30 µs/miss correction bounded to ±25% of the measured time.
 
 ### Native DFlash2 qualification status

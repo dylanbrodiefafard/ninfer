@@ -113,8 +113,8 @@ include cyclic draft context and pending features. An append at the exact commit
 frontier retains one quarter of the preceding turn's hazard evidence under the same sampling law;
 other prefix hits reset it. Every new request resets draft-temperature calibration and statistics;
 live suspension preserves both calibrations and request statistics. The picker starts from
-placement-specific priors, explores adjacent arms, and fits clean replay times normalized for
-excess expert-tail misses. Flash-Next rejects
+placement-specific priors, uses uniform drafting-arm probes for pooled hazards and adjacent
+probes for timing only, and fits clean replay times normalized for excess expert-tail misses. Flash-Next rejects
 context checkpoints, the optimized proposal head, explicit verify widths, Vision, INT8 KV and
 sparse or Sage attention. Its experimental `--expert-helper-pci` option selects one gfx1201 R9700
 in an opt-in HIP-enabled build for expert ownership in decode, verification and prefill, static or

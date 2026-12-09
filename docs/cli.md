@@ -415,23 +415,25 @@ with `--expert-helper-pci`, and K7 for Qwen4-35B-A3B. `--spec none` disables it;
 in [0,7] (the drafter's block of eight bounds it), and `--adaptive-draft` turns that value into
 the ceiling. Each round runs one shared arm in [K0, ceiling], chosen by the online picker the
 Qwen3.8-27B also uses: it maximizes the batch's expected published tokens per second, with the
-expected tokens from per-hop rejection hazards learned from exploration rounds (one round in 32
-draws a uniform arm, and a drawn arm predicted below three quarters of the best arm's rate runs
-only one such draw in eight; neither depends on a request's content, so the hazards carry no
-selection bias) adjusted by each request's own
+expected tokens from per-hop rejection hazards adjusted by each request's own
 hazard evidence, and the seconds from each arm's device round time at the current batch size and
 context length. Round-time evidence ages with every round at its batch size. An arm without
 fresh evidence (never run, or not run for about 710 rounds at that batch size) is predicted from
 a line in verify tokens through the fresh arms, taken from the nearest batch size when its own
 has too few, and runs only while the model's tracked error cannot exclude that it is the best;
-its round then replaces the prediction. A cold engine runs K1 and the ceiling first; a new batch
-size runs no measurement rounds, and an arm's first time keeps the smaller of its first two
-rounds, so a time taken while the expert cache was cold does not persist. Rows whose
+its round then replaces the prediction. Flash-Next starts from FX1 timing and hazard priors for
+its placement. About one round in 32 is a probe opportunity: half draw uniformly among eligible
+drafting arms to calibrate global hazards independently of the incumbent; the other half probe
+an eligible adjacent arm for timing and never update global hazards. Qwen4-35B instead starts
+with K1 and the ceiling on a cold engine; its uniform exploration draws are thinned by a factor
+of eight for arms whose content-neutral predicted rate is below three quarters of the best.
+Rows whose
 output limit or reservation allows fewer drafts use only that many hops of the shared arm.
 Verification records, chain graphs and drafter transfer panels are sized for the configured
 ceiling, so a higher ceiling costs more device memory (less expert cache) and startup capture.
-Rejected and partially published walks are not acceptance observations, and a request's hazard
-evidence travels with its retained, RAM and SSD continuation.
+Rejected and partially published walks are not acceptance observations. Flash-Next carries a
+quarter of the preceding turn's hazard evidence on a same-law append at the committed frontier,
+regardless of tier. Shared checkpoints carry no evidence, even if indexed as a tier frontier.
 The shared width is the largest request policy window among rows eligible to draft, and every
 eligible row drafts that full width: a row's unverified columns would save only their
 routed-expert work, so a request's own lower ceiling only votes for the width. Output clipping
