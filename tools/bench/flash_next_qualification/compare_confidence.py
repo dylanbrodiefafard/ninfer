@@ -8,39 +8,36 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean
 
+from compare import (
+    GENRES,
+    MIN_FULL_C_SHARE,
+    MIN_FULL_C_TOKENS,
+    batch_telemetry,
+    panel_requests,
+    rows,
+    valid_batch,
+    wave_exposure,
+)
+
 ARMS = ("A1", "B1", "B2", "A2")
 
 
 def totals(path, concurrency, helper):
-    batches = defaultdict(list)
-    timings = {}
-    requests = {}
-    with path.open(encoding="utf-8") as source:
-        for line in source:
-            row = json.loads(line)
-            match row["type"]:
-                case "drops":
-                    if row["count"] != 0:
-                        raise ValueError("dropped telemetry")
-                case "request":
-                    if row["id"] in requests or row["outcome"] != 0:
-                        raise ValueError("duplicate or unsuccessful request")
-                    requests[row["id"]] = row["output_tokens"]
-                case "round":
-                    batches[row["batch"]].append(row)
-                case "timing":
-                    if row["batch"] in timings:
-                        raise ValueError(f"duplicate timing for batch {row['batch']}")
-                    timings[row["batch"]] = row
+    data = rows(path)
+    batches, timings = batch_telemetry(data, path)
+    requests = [r for r in data if r["type"] == "request"]
+    expected = panel_requests(concurrency)
+    if len(requests) != expected or len({r["id"] for r in requests}) != expected:
+        raise ValueError("wrong request panel size or duplicate request")
+    if any(r["outcome"] != 0 for r in requests):
+        raise ValueError("unsuccessful request")
     if batches.keys() != timings.keys():
         raise ValueError("timing and round batch IDs differ")
-    if len(requests) != (16 if concurrency == 1 else 4 * concurrency):
-        raise ValueError("wrong request panel size")
     published_by_request = Counter()
-    for rows in batches.values():
-        for row in rows:
+    for batch_rows in batches.values():
+        for row in batch_rows:
             published_by_request[row["id"]] += row["published"]
-    if published_by_request != {req: outputs - 1 for req, outputs in requests.items()}:
+    if published_by_request != {r["id"]: r["output_tokens"] - 1 for r in requests}:
         raise ValueError("request output lengths disagree with decode row totals")
     published = wall_ms = replay_ms = 0
     all_published = all_wall_ms = all_replay_ms = 0
@@ -48,27 +45,23 @@ def totals(path, concurrency, helper):
     confidence_cuts = 0
     matched_acceptance = defaultdict(list)
     tail_misses = 0
-    for batch, rows in batches.items():
+    full_rows = []
+    for batch, batch_rows in batches.items():
         timing = timings[batch]
         c, k, draft_k = (timing[f] for f in ("c", "k", "draft_k"))
         if (
             not 1 <= c <= concurrency
-            or len(rows) != c
-            or len({r["id"] for r in rows}) != c
             or timing["helper"] != helper
-            or any(
-                (r["c"], r["k"], r["draft_k"], r["helper"]) != (c, k, draft_k, helper) for r in rows
-            )
+            or any((r["draft_k"], r["helper"]) != (draft_k, helper) for r in batch_rows)
         ):
             raise ValueError(f"inconsistent or incomplete batch {batch}")
-        if timing["valid"] is not True or any(
-            not math.isfinite(timing.get(f, math.nan)) or timing[f] <= 0
-            for f in ("wall_ms", "replay_ms")
+        if not valid_batch(timing, batch_rows) or (
+            not math.isfinite(timing["wall_ms"]) or timing["wall_ms"] <= 0
         ):
             raise ValueError(f"invalid wall or device timing for batch {batch}")
         if not 0 <= k <= draft_k or (draft_k != k and c != 1):
             raise ValueError(f"invalid confidence widths in batch {batch}")
-        tokens = sum(r["published"] for r in rows)
+        tokens = sum(r["published"] for r in batch_rows)
         all_published += tokens
         all_wall_ms += timing["wall_ms"]
         all_replay_ms += timing["replay_ms"]
@@ -77,14 +70,26 @@ def totals(path, concurrency, helper):
             wall_ms += timing["wall_ms"]
             replay_ms += timing["replay_ms"]
             draft_verify[f"{draft_k}->{k}"] += 1
-            confidence_cuts += sum(k < r["draft_extent"] == draft_k for r in rows)
+            full_rows.extend(batch_rows)
+            confidence_cuts += sum(k < r["draft_extent"] == draft_k for r in batch_rows)
             tail_misses += timing["tail_misses"]
             matched_acceptance[k].extend(
-                r["accepted"] for r in rows if r["full_walk"] and r["extent"] == k == draft_k > 0
+                r["accepted"]
+                for r in batch_rows
+                if r["full_walk"] and r["extent"] == k == draft_k > 0
             )
     if not wall_ms or not published:
         raise ValueError("no full-concurrency published decode work")
+    exposure = wave_exposure(requests, full_rows, expected // concurrency)
+    if any(
+        w["requests"] != concurrency
+        or w["min_full_c_tokens"] < MIN_FULL_C_TOKENS
+        or w["min_full_c_share"] < MIN_FULL_C_SHARE
+        for w in exposure
+    ):
+        raise ValueError("insufficient full-concurrency exposure in a planned wave")
     return dict(
+        wave_exposure=exposure,
         full_tokens_per_wall_ms=published / wall_ms,
         all_tokens_per_wall_ms=all_published / all_wall_ms,
         full_tokens_per_replay_ms=published / replay_ms,
@@ -112,7 +117,7 @@ def effect(values):
 
 def compare(root, helper):
     for concurrency in (1, 4) if helper else (1,):
-        for genre in ("prose", "code"):
+        for genre in GENRES:
             cell = f"c{concurrency}-{genre}.spec.jsonl"
             sessions = {}
             try:

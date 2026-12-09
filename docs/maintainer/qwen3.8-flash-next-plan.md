@@ -468,7 +468,8 @@ after each target layer's MoE inject (not an HC read).
   verified hops against the original draft arm, and exploration and cold measurements keep
   the full walk. Continuation layouts and Qwen4-35B execution do not change.
   `--dflash-confidence-widths` holds the committed frontier and teacher-forced IDs fixed across
-  C1 verify widths with the real artifact, NVFP4 KV and the production A16 verification path.
+  all pairs of C1 verify widths 2–8 on both placements, with the real artifact, NVFP4 KV and
+  the production A16 verification path. Fixed K7 sizes both verification and the helper mailbox.
   For each width pair, over their shared columns, require at least 95% target top-1 agreement,
   p95 KL no greater than 0.08 and maximum KL no greater than 1.0, using the larger of the two
   directions of FP64 softmax KL at each column. This empirical drift budget is not a proof of

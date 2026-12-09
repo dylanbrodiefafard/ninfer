@@ -1,0 +1,74 @@
+Flash-Next confidence qualification — authorized idle window only
+=================================================================
+Run after the picker runbook, from deepseek-qwen4c, only after production is
+stopped and the coordinator has opened the GPU window. Export the issued
+NINFER_GPU_COORDINATION_DIR, NINFER_GPU_NO_START and NINFER_GPU_FINISH (the two
+deadlines are ISO-8601 with offsets). Fresh results and SSD scratch only: the
+rebased build uses the picker continuation tag 0x51440003.
+
+CPU preflight (before the GPU window; the local build driver uses the shared
+build lock, -j 8 and the existing HIP builder, only under /build/qwen4c):
+  out/tmp-qwen4m/build-conf.sh
+  out/tmp-qwen4m/build-conf.sh identity-base
+
+The second command builds the Flash-Next parity target from a clean detached
+worktree at d55128618 into /build/qwen4c/identity-base, not either picker build.
+Set these paths from the host worktree root; binary, artifact, corpus and PY
+paths must be visible inside ninfer-builder-dual-gpu:
+
+  R=out/tmp-qwen4m/results/conf-night-01  # must be fresh
+  QUAL=tools/bench/flash_next_qualification
+  GPU=out/tmp-qwen4m/gpu-step.sh         # host-local coordinator, qwen4c workdir
+  PY=/src/out/worktrees/deepseek-qwen4m/out/tmp-qwen4m/python311/bin/python3.11
+  REAL=/build/qwen4c/tests/ninfer_qwen3_8_flash_next_engine_real_test
+  SERVER=/build/qwen4c/apps/ninfer-serve
+  PARITY=src/targets/qwen3_8_flash_next/ninfer_qwen3_8_flash_next_parity
+  FN=/models/qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer
+  FN_NGRAM=/ai/qwen3.8-flash-next-ngram/ngram_table.int8.bin
+  CORPUS=/src/out/flashnext/long_tokens.i32
+  PCI=0000:13:00.0
+  mkdir -p "$(dirname "$R")"
+  mkdir "$R"
+
+Run the tracked driver tests before acquiring any GPU lock:
+  docker exec -w /src/out/worktrees/deepseek-qwen4c -e CUDA_VISIBLE_DEVICES= -e ROCR_VISIBLE_DEVICES= -e HIP_VISIBLE_DEVICES= ninfer-builder-dual-gpu "$PY" -m unittest discover -s "$QUAL" -v
+
+Run one step at a time, fail-fast. Exit 77 is incomplete, not a pass.
+
+1. Default-off identity: primary-only, same parity binary family, fixed K3,
+   byte-compare 256 generated IDs per request at C1 and C4 on matched prompts,
+   artifact and NVFP4 KV. Estimated 2–3 min, cap 210 s.
+"$GPU" cuda 210 "$QUAL/default-off-conf.sh" "$R/default-off" "$PY" "/build/qwen4c/identity-base/$PARITY" "/build/qwen4c/$PARITY" "$FN" "$FN_NGRAM" "$CORPUS" >"$R/default-off.log" 2>&1
+
+2. Real-artifact regressions: filtered and p-less full-room cuts, target-law
+   invariants, and all pairwise shared-prefix widths 2–8 on both placements
+   using the documented drift criterion. Primary also checks narrowed-source
+   retained/RAM/SSD round trips. Estimated 5–7 min off and 4–5 min on; caps
+   480 and 360 s.
+"$GPU" cuda 480 "$QUAL/confidence-real.sh" off "$REAL" "$FN" "$FN_NGRAM" >"$R/real-off.log" 2>&1
+"$GPU" dual 360 "$QUAL/confidence-real.sh" on "$REAL" "$FN" "$FN_NGRAM" "$PCI" >"$R/real-on.log" 2>&1
+
+3. Same-binary ABBA, A ungated and B gated. C1 helper and primary: 16 distinct
+   prompts per genre/session; C4 helper: four distinct four-request waves per
+   genre/session. Default 384-token cap, identical seeds, second pair reverses
+   cell and genre order. NVFP4 KV, 1M-token pool, adaptive helper residency and
+   adaptive ceilings K7 helper / K3 primary. C4 is a control: only drain to
+   compact C1 can gate. Estimated 10–13 min on and 6–8 min off; caps 870 and 540 s.
+"$GPU" timed 870 "$QUAL/serve-confidence.sh" on "$R/speed-on" "$PY" "$SERVER" "$FN" "$FN_NGRAM" "$PCI"
+"$GPU" timed-cuda 540 "$QUAL/serve-confidence.sh" off "$R/speed-off" "$PY" "$SERVER" "$FN" "$FN_NGRAM"
+
+Total estimate 27–36 min. Hard caps 41 min plus five 45 s teardown reserves =
+44 min 45 s, excluding lock waits. Caps are abandonment limits; stop if a
+step fails or does not fit the remaining window.
+
+Missing, duplicate, inconsistent or invalid timing (including compact drain),
+drops or an unrepresentative panel make the cell inconclusive: no effect is
+reported. Each planned wave must have C distinct requests; each must publish
+at least 64 tokens at full C and at least half of its output there. Decide from
+published tokens per common-boundary wall ms (decode-round entry through Forward
+resolution), as full-C and all-batch including drain. Device replay is diagnostic:
+the ungated interval omits helper setup. Review both paired effects, repeat spread,
+full-room cuts, draft/verify-width pairs, tail misses and matched acceptance.
+Require actual C1 narrowing and a repeatable benefit without material regressions
+before considering default enablement. Same-seed gated text is not expected to
+match the ungated output; the default-off fixed-K identity panel is byte-exact.

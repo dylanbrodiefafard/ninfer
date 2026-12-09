@@ -150,6 +150,16 @@ def server(args, output, c):
     fixed_k = 3 if args.mode == "tap" else args.fixed_k
     if fixed_k is not None:
         common += ["--spec", "dflash", "--draft-tokens", str(fixed_k)]
+    if args.confidence is not None:
+        common += [
+            "--spec",
+            "dflash",
+            "--draft-tokens",
+            "7" if args.helper_pci else "3",
+            "--adaptive-draft",
+        ]
+        if args.confidence == "on":
+            common += ["--dflash-confidence-gate"]
     # Refuse another listener rather than accidentally sending requests to it.
     try:
         request("/health", timeout=1)
@@ -276,7 +286,12 @@ def main():
         "--prompts-per-genre", type=int, help="override request count in fixed-arm panels"
     )
     parser.add_argument("--qwen4", action="store_true")
+    parser.add_argument("--confidence", choices=("off", "on"))
     args = parser.parse_args()
+    if args.confidence is not None and (
+        args.mode != "speed" or args.fixed_k is not None or args.qwen4
+    ):
+        parser.error("--confidence requires the adaptive Flash-Next speed panel")
     if args.tokens < 1 or (args.qwen4 and args.helper_pci):
         parser.error("need a positive token limit and no helper for Qwen4")
     args.root.mkdir(parents=True, exist_ok=False)
