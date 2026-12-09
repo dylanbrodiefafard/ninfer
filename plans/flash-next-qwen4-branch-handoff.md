@@ -70,10 +70,11 @@ real artifacts: 234 tests, every one passed except the 16 that need the Flash-Ne
    divergence of each prompt and the Op responsible; an unexplained divergence is a bug.
 4. **Speed against the base**, product defaults (adaptive DFlash2, NVFP4 KV), with the same
    build pair, run alternately in one session (runs across sessions drift by 1–2%). Measure C1,
-   C4, C8 and C12 with the primary alone, and C1 and C4 with the helper, on prose and code. Use
-   the Engine round time and accepted tokens per round from the speculation log, not tok/s alone,
-   because p-less outputs differ. Pass: within run-to-run noise of the static tables or better.
-   If the picker is slower at a C, report its arm choices and round times there.
+   C4, C8 and C12 with the primary alone, and C1, C2 and C4 with the helper, on prose and code.
+   Follow the [picker runbook](../tools/bench/flash_next_qualification/runbook-picker.txt): score
+   published tokens per valid full-batch device time and use same-arm full-walk acceptance as a
+   content control. A consistent loss beyond repeat spread, or an inconclusive cell, blocks
+   qualification. Report arm choices and round times for slow cells.
 5. **Feature tap A/B.** Set Flash-Next's `dflash_feature_tap` to `NextMixerRead`, rebuild, and run
    greedy fixed K3 on chat prompts with thinking on, both taps, paired per prompt, with a check
    that the two output texts are identical. The Qwen4 experiment (§9.7d) is the template. If
