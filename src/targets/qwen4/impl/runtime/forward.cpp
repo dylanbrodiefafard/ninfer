@@ -520,11 +520,14 @@ std::size_t Forward::device_bytes(const ModelView& model, const ForwardOptions& 
 }
 
 std::size_t Forward::graph_count(const ForwardOptions& options, std::int32_t lanes) noexcept {
-    const std::size_t decode      = options.logits == LogitColumns::Last ? 2 : 0;
-    const std::size_t speculative = options.dflash_features == DflashExecution::Enabled
-                                        ? 3 * static_cast<std::size_t>(options.max_verify_width)
-                                        : 0;
-    return static_cast<std::size_t>(lanes) * (decode + speculative);
+    const std::size_t decode = options.logits == LogitColumns::Last ? 2 : 0;
+    std::size_t count        = static_cast<std::size_t>(lanes) * decode;
+    if (options.dflash_features == DflashExecution::Enabled) {
+        for (std::int32_t rows = 1; rows <= lanes; ++rows) {
+            count += 3U * static_cast<std::size_t>(options.verify_width_for(rows));
+        }
+    }
+    return count;
 }
 
 Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder, ExpertStorage& experts,

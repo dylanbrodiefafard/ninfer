@@ -154,7 +154,7 @@ void validate_speculative_options(const SpeculativeOptions& options);
 // A lane: one admitted request's slot, in [0, lanes).
 using Lane = std::int32_t;
 // Prefix reuse resumes prompt execution; a live continuation resumes decode without sampling.
-enum class RestorePhase : std::uint8_t { Prompt, Decoding };
+enum class RestorePhase : std::uint8_t { Prompt, AppendTurn, Decoding };
 
 // Ranked alternatives a sampled token reports when LaneSampling::top_logprobs is set.
 inline constexpr std::int32_t kTopLogprobs = 20;
@@ -292,13 +292,15 @@ public:
     // the current continuation must already describe it. Resets request-local sampling counts
     // and masks, restores raw n-gram history from prefix, and reserves the incoming lifetime.
     void reuse_lane(Lane lane, std::int64_t reserve_tokens, std::span<const std::int32_t> prefix,
-                    const LaneSampling& sampling, const void* image = nullptr);
+                    const LaneSampling& sampling, const void* image = nullptr,
+                    RestorePhase phase = RestorePhase::Prompt);
     // Installs a host-tier image on a freshly opened, empty lane after its QSA transfer is
     // ordered before the compute stream. The pinned complete image must live through stream
     // completion; prefix supplies the exact raw n-gram history. The caller restores sampling
     // counts separately for a live decoding continuation, after this call resets them. Decoding
     // preserves calibration; cumulative_stats, when supplied for that phase, is copied from the
-    // same logical request under this Program's startup options. Prompt resets calibration.
+    // same logical request under this Program's startup options. Prompt resets calibration;
+    // AppendTurn can retain discounted same-law evidence at the current committed frontier.
     void restore_lane(Lane lane, std::span<const std::int32_t> prefix, const LaneSampling& sampling,
                       const void* image, RestorePhase phase = RestorePhase::Prompt,
                       const SpeculativeStats* cumulative_stats = nullptr);
@@ -551,6 +553,10 @@ private:
     static_assert(static_cast<std::uint32_t>(kMaxLanes) <= kMaximumConcurrency,
                   "the round-time model holds one table per batch size up to kMaximumConcurrency");
     runtime::AdaptiveRoundTimeModel adaptive_time_{};
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+    std::array<runtime::AdaptiveTailTiming, kMaxLanes> adaptive_tail_{};
+    bool pending_incumbent_ = false;
+#endif
     std::array<runtime::AdaptiveBatchKState, kMaxLanes> adaptive_batch_{};
     // The pending round's longest committed context (the round-time model's length), set by
     // decode_round on adaptive rounds; whether its arm was an exploration override, and the

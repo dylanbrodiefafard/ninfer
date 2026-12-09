@@ -7,14 +7,19 @@ void Program::initialize_speculative(Lane lane, RestorePhase phase) {
         stats = {};
         return;
     }
-    if (phase == RestorePhase::Prompt) {
-        // A prefix hit starts a different request, which may change sampling law or content.
-        // Keep the pending feature count, not the previous request's calibration. Only a live
-        // decode resume restores calibration for the same request.
-        auto& calibration   = state_.dflash_lane(lane);
-        const auto pending  = calibration.pending;
-        calibration         = {};
-        calibration.pending = pending;
+    if (phase != RestorePhase::Decoding) {
+        auto& calibration  = state_.dflash_lane(lane);
+        const auto pending = calibration.pending;
+        runtime::AdaptiveDraftState prior;
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+        if (phase == RestorePhase::AppendTurn && adaptive_width()) {
+            prior = runtime::adaptive_turn_prior(calibration.adaptive,
+                                                 draft_law(sampling_config(lane)));
+        }
+#endif
+        calibration          = {};
+        calibration.pending  = pending;
+        calibration.adaptive = prior;
     }
     stats = {.backend      = SpeculativeBackend::DFlash,
              .enabled      = true,
@@ -61,9 +66,10 @@ runtime::AdaptiveDraftLaw Program::draft_law(const ops::SamplingConfig& config) 
 
 std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const std::int64_t> room) {
     const auto batch = lanes.size();
-    // Every arm in [0, ceiling] has its graphs captured; a row drafts at most its room.
-    const auto arms = std::span<const std::uint32_t>(kAdaptiveArms)
-                          .first(static_cast<std::size_t>(speculative_options_.draft_tokens) + 1);
+    const auto width = static_cast<std::size_t>(
+        forward_.options().verify_width_for(static_cast<std::int32_t>(batch)));
+    const auto ceiling = width - 1U;
+    const auto arms    = std::span<const std::uint32_t>(kAdaptiveArms).first(width);
     std::array<const runtime::AdaptiveDraftState*, kMaxLanes> states{};
     std::array<std::uint32_t, kMaxLanes> caps{};
     std::array<runtime::AdaptiveDraftLaw, kMaxLanes> laws{};
@@ -72,9 +78,9 @@ std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const st
         const auto& adaptive = state_.dflash_lane(lanes[row]).adaptive;
         states[row]          = &adaptive;
         laws[row]            = adaptive.law;
-        caps[row]            = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-            room[row], 0, static_cast<std::int64_t>(speculative_options_.draft_tokens)));
-        cap_k                = std::max(cap_k, caps[row]);
+        caps[row]            = static_cast<std::uint32_t>(
+            std::clamp<std::int64_t>(room[row], 0, static_cast<std::int64_t>(ceiling)));
+        cap_k = std::max(cap_k, caps[row]);
     }
     const auto length = static_cast<std::uint32_t>(pending_length_);
     const auto row_states =
@@ -83,11 +89,19 @@ std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const st
     const auto incumbent = runtime::adaptive_batch_next(adaptive_batch_[batch - 1], row_states,
                                                         row_caps, arms, &adaptive_time_, length,
                                                         &adaptive_hops_, kAdaptiveSwitchSeconds);
-    const auto explored  = runtime::adaptive_explore_k(
-        adaptive_hops_, arms, adaptive_time_, cap_k,
-        std::span<const runtime::AdaptiveDraftLaw>(laws).first(batch), row_caps, length);
+    std::optional<std::uint32_t> adjacent_to;
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+    adjacent_to = incumbent;
+#endif
+    const auto explored =
+        runtime::adaptive_explore_k(adaptive_hops_, arms, adaptive_time_, cap_k,
+                                    std::span<const runtime::AdaptiveDraftLaw>(laws).first(batch),
+                                    row_caps, length, adjacent_to);
     const auto arm    = explored.value_or(incumbent);
     pending_explored_ = explored.has_value();
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+    pending_incumbent_ = !pending_explored_ && !adaptive_batch_[batch - 1].measuring;
+#endif
     pending_time_source_ =
         runtime::adaptive_round_time(adaptive_time_, static_cast<std::uint32_t>(batch), arm, length)
             .source;
@@ -147,7 +161,10 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
     pending_timing_sample_ = timing_sample;
     pending_length_        = pending_length;
     pending_explored_      = false;
-    pending_time_source_   = runtime::AdaptiveTimeSource::Unknown;
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+    pending_incumbent_ = false;
+#endif
+    pending_time_source_ = runtime::AdaptiveTimeSource::Unknown;
     if (adaptive_width() && !forced_adaptive_arm_) {
         // The picker (runtime/generation/adaptive_draft.h) maximizes the batch's expected
         // published tokens per second of estimated round time over arms [0, ceiling].
@@ -222,10 +239,20 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
         round_timing_.add(last_round_.sides);
         if (adaptive_width()) {
             // Device time of the round's graphs, which is within 1% of its wall time at C1.
-            runtime::adaptive_observe_round_time(
-                adaptive_time_, static_cast<std::uint32_t>(counts.size()),
-                static_cast<std::uint32_t>(pending_k_), last_round_.replay_ms / 1000.0F,
-                static_cast<std::uint32_t>(pending_length_), pending_timing_sample_);
+            const auto rows = static_cast<std::uint32_t>(counts.size());
+            const auto arm  = static_cast<std::uint32_t>(pending_k_);
+            float seconds   = last_round_.replay_ms / 1000.0F;
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+            if (pending_timing_sample_ == runtime::AdaptiveTimingSample::Clean && seconds > 0.0F) {
+                const auto& misses = last_round_.sides.tail.misses;
+                seconds            = adaptive_tail_.at(rows - 1U).normalize(
+                    seconds, rows * (arm + 1U), misses[0] + misses[1],
+                    picker_prior::kSecondsPerTailMiss, pending_incumbent_);
+            }
+#endif
+            runtime::adaptive_observe_round_time(adaptive_time_, rows, arm, seconds,
+                                                 static_cast<std::uint32_t>(pending_length_),
+                                                 pending_timing_sample_);
         }
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         if (movement_) { movement_->note_round(last_round_.sides); }

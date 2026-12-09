@@ -38,6 +38,10 @@
 #include <utility>
 #include <vector>
 
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+#    include "targets/qwen3_8_flash_next/impl/picker_prior.h"
+#endif
+
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 
 void validate_speculative_options(const SpeculativeOptions& options) {
@@ -168,6 +172,17 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
     if (speculative_enabled(options)) {
         forward.max_verify_width = round_width(options);
         forward.dflash_features  = DflashExecution::Enabled;
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+        if (options.speculative.adaptive_draft && options.expert_helper_pci) {
+            for (std::int32_t rows = 1; rows <= options.lanes; ++rows) {
+                forward.verify_width_by_batch.at(static_cast<std::size_t>(rows - 1)) =
+                    static_cast<std::int32_t>(picker_prior::batch_ceiling(
+                        static_cast<std::uint32_t>(options.speculative.draft_tokens),
+                        static_cast<std::uint32_t>(rows), true)) +
+                    1;
+            }
+        }
+#endif
         forward.capture_proposal_confidence =
             !options.speculation_log_path.empty() && forward.max_verify_width > 1;
     }
@@ -920,6 +935,13 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     // Every Program host region exists now, and the caller's were registered before the Program:
     // what is left must still cover the headroom.
     check_host_headroom("the Flash-Next Program's host regions", 0);
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+    if (adaptive_width()) {
+        picker_prior::seed(
+            adaptive_time_, adaptive_hops_, static_cast<std::uint32_t>(state_.lanes()),
+            static_cast<std::uint32_t>(speculative_options_.draft_tokens), helper_placement());
+    }
+#endif
 }
 
 #ifdef NINFER_QWEN4_EXPERT_HELPER
@@ -1312,7 +1334,7 @@ void Program::resize_lane(Lane lane, std::int32_t frontier, std::int64_t reserve
 
 void Program::reuse_lane(Lane lane, std::int64_t reserve_tokens,
                          std::span<const std::int32_t> prefix, const LaneSampling& sampling,
-                         const void* image) {
+                         const void* image, RestorePhase phase) {
     auto& control = open_control(lane);
     validate_sampling(sampling);
     if (prefix.empty() || prefix.size() > static_cast<std::size_t>(state_.committed(lane)) ||
@@ -1324,7 +1346,7 @@ void Program::reuse_lane(Lane lane, std::int64_t reserve_tokens,
     if (image != nullptr) { state_.unpack_continuation(lane, image, stream_); }
     state_.reset_sampling(lane, stream_);
     control = LaneControl{.phase = LanePhase::Prompt, .sampling = sampling, .mask_armed = false};
-    initialize_speculative(lane);
+    initialize_speculative(lane, phase);
 }
 
 void Program::restore_lane(Lane lane, std::span<const std::int32_t> prefix,
@@ -1341,8 +1363,8 @@ void Program::restore_lane(Lane lane, std::span<const std::int32_t> prefix,
     state_.unpack_continuation(lane, image, stream_);
     state_.advance(lane, static_cast<std::int32_t>(prefix.size()));
     state_.reset_sampling(lane, stream_);
-    control = LaneControl{.phase      = phase == RestorePhase::Prompt ? LanePhase::Prompt
-                                                                      : LanePhase::Decoding,
+    control = LaneControl{.phase      = phase == RestorePhase::Decoding ? LanePhase::Decoding
+                                                                        : LanePhase::Prompt,
                           .sampling   = sampling,
                           .mask_armed = false};
     initialize_speculative(lane, phase);

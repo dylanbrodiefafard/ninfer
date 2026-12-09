@@ -157,7 +157,7 @@ int main() {
                      resolved.backend != SpeculativeBackend::None) ||
                     (selection == SpeculativeSelection::ArtifactDefault &&
                      (resolved.backend != SpeculativeBackend::DFlash ||
-                      resolved.draft_tokens != 5 || !resolved.adaptive_draft))) {
+                      resolved.draft_tokens != 7 || !resolved.adaptive_draft))) {
                     // The helper's per-batch table reaches K5, so its startup ceiling does too.
                     throw std::runtime_error("helper preflight changed speculation selection");
                 }

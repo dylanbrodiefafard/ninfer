@@ -30,7 +30,8 @@ constexpr std::size_t kSums           = 8;
 constexpr std::size_t kCounts         = kSums + kGrid * sizeof(double);
 constexpr std::size_t kHazardFailures = kCounts + kGrid * sizeof(std::uint64_t);
 constexpr std::size_t kHazardExposure = kHazardFailures + kHops * sizeof(float);
-static_assert(kHazardExposure + kHops * sizeof(float) <= kVersionOffset);
+constexpr std::size_t kLaw            = kHazardExposure + kHops * sizeof(float);
+static_assert(kLaw + sizeof(std::uint8_t) <= kVersionOffset);
 static_assert(kHops <= runtime::kAdaptiveMaxHops);
 } // namespace dflash_metadata
 
@@ -398,12 +399,13 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
                     sizeof(metadata.calibration_sum));
         std::memcpy(bytes + m::kCounts, metadata.calibration_count.data(),
                     sizeof(metadata.calibration_count));
-        // The codec transports hazard evidence unchanged; only live resume reuses it.
+        // Live resume needs the full evidence; a turn append discounts it after restore.
         m::write_version(bytes);
         std::memcpy(bytes + m::kHazardFailures, metadata.adaptive.hazard_failures,
                     m::kHops * sizeof(float));
         std::memcpy(bytes + m::kHazardExposure, metadata.adaptive.hazard_exposure,
                     m::kHops * sizeof(float));
+        bytes[m::kLaw] = static_cast<std::byte>(metadata.adaptive.law);
     }
 }
 
@@ -415,6 +417,11 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
         namespace m        = dflash_metadata;
         const auto* header = bytes + continuation_bytes() - m::kBytes;
         m::require_version(header);
+        const auto law = std::to_integer<std::uint8_t>(header[m::kLaw]);
+        if (law >= runtime::kAdaptiveDraftLaws) {
+            throw std::invalid_argument("qwen4 continuation has an invalid sampling law");
+        }
+        restored.adaptive.law = static_cast<runtime::AdaptiveDraftLaw>(law);
         std::memcpy(&restored.pending, header + m::kPending, sizeof(restored.pending));
         std::memcpy(&restored.draft_temperature, header + m::kTemperature,
                     sizeof(restored.draft_temperature));

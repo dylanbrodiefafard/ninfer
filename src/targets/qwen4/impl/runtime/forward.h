@@ -78,7 +78,15 @@ struct ForwardOptions {
     // Startup-fixed chain-record capacity; 0 disables recording, otherwise 1..kDflashWidth columns
     // per lane. With DFlash features it is the chain width K + 1 of the draft ceiling, and one
     // speculative graph pair is captured per K in [0, max_verify_width - 1] and batch size.
-    std::int32_t max_verify_width   = 0;
+    std::int32_t max_verify_width = 0;
+    // Nonzero entries narrow the captured graph set for a compact batch, not its storage.
+    std::array<std::int32_t, kMaxLanes> verify_width_by_batch{};
+
+    [[nodiscard]] std::int32_t verify_width_for(std::int32_t rows) const {
+        const auto width = verify_width_by_batch.at(static_cast<std::size_t>(rows - 1));
+        return width == 0 ? max_verify_width : width;
+    }
+
     DflashExecution dflash_features = DflashExecution::Disabled;
     // Diagnostic capture of packed verification routes, for expert-admission policy replay.
     bool trace_verify_routes = false;

@@ -163,8 +163,7 @@ void Forward::enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchang
                                sizeof(SpecEgress), cudaMemcpyDeviceToHost, stream_));
 }
 
-// One graph A and two graph B topologies per K in [0, max_verify_width - 1] and batch size: the
-// configured draft ceiling, never wider chains the Program cannot select.
+// One graph A and two graph B topologies for each arm admitted at each compact batch size.
 void Forward::capture_spec_graphs() {
     const auto size = static_cast<std::size_t>(options_.max_verify_width) *
                       static_cast<std::size_t>(state_.lanes());
@@ -174,6 +173,7 @@ void Forward::capture_spec_graphs() {
     spec_b_graphs_.resize(2 * size);
     for (std::int32_t k = 0; k < options_.max_verify_width; ++k) {
         for (std::int32_t rows = 1; rows <= state_.lanes(); ++rows) {
+            if (k >= options_.verify_width_for(rows)) { continue; }
             const auto index =
                 static_cast<std::size_t>(k) * static_cast<std::size_t>(state_.lanes()) +
                 static_cast<std::size_t>(rows - 1);
@@ -198,6 +198,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
                                    std::span<const qwen3_6::OutputSession* const> outputs) {
     if (drafter_ == nullptr || speculative_pending_ || k < 0 || k >= options_.max_verify_width ||
         lanes.empty() || lanes.size() > static_cast<std::size_t>(state_.lanes()) ||
+        k >= options_.verify_width_for(static_cast<std::int32_t>(lanes.size())) ||
         anchors.size() != lanes.size() || configs.size() != lanes.size() ||
         extents.size() != lanes.size() || outputs.size() != lanes.size()) {
         throw std::invalid_argument("qwen4 speculative round has invalid membership or state");

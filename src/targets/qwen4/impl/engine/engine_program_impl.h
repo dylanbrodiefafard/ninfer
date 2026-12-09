@@ -1395,12 +1395,17 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     };
     if (reuse != 0) {
         impl_->program.extents().wait_tier_copy(entry.capture_done);
+        // Reusing the full committed frontier proves this turn continues the cached text.
+        // Rewrites and rollback images may instead be shared prefixes of different turns.
+        const auto phase = owned.summary().disk_reuse_path == PrefixReusePath::AppendAtFrontier
+                               ? RestorePhase::AppendTurn
+                               : RestorePhase::Prompt;
         if (tier_restored) {
             impl_->program.restore_lane(entry.lane.value(), std::span(entry.prompt).first(reuse),
-                                        sampling, image);
+                                        sampling, image, phase);
         } else {
             impl_->program.reuse_lane(entry.lane.value(), entry.reserve_tokens,
-                                      std::span(entry.prompt).first(reuse), sampling, image);
+                                      std::span(entry.prompt).first(reuse), sampling, image, phase);
         }
         entry.tokens.assign(entry.prompt.begin(), entry.prompt.begin() + reuse);
     } else {

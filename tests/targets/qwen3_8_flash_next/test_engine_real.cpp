@@ -1499,12 +1499,21 @@ void dflash_reuse_calibration(const Inputs& inputs) {
                 require(next.reused_prompt_tokens == prompt.size() &&
                             next.prefix_reuse_source == tier,
                         "new-turn calibration test missed its exact retained frontier or tier");
+                require(next.generated_token_ids.size() == 32, "continued turn did not finish");
+                prompt.insert(prompt.end(), next.generated_token_ids.begin(),
+                              next.generated_token_ids.end() - 1);
+                auto changed                           = reuse_options(16);
+                changed.execution.sampling.temperature = 1.0F;
+                changed.execution.sampling.p_less      = true;
+                const auto reset = engine.generate(engine.prepare_tokens(prompt, true), changed);
+                require(reset.reused_prompt_tokens == prompt.size(),
+                        "changed-law calibration test missed the continued frontier");
             }
             std::ifstream log(options.speculation_log_path);
             require(static_cast<bool>(log), "cannot read calibration telemetry");
             std::optional<std::uint64_t> previous;
             std::size_t requests = 0;
-            bool first_learned   = false;
+            float first_exposure = 0.0F;
             for (std::string line; std::getline(log, line);) {
                 const auto row = nlohmann::json::parse(line);
                 // The log closes with a drops row even when nothing was dropped.
@@ -1517,15 +1526,19 @@ void dflash_reuse_calibration(const Inputs& inputs) {
                 const auto request  = row.at("id").get<std::uint64_t>();
                 const auto exposure = row.at("prior_hazard_exposure").get<float>();
                 if (previous != request) {
-                    require(exposure == 0.0F,
-                            "new request inherited the preceding request's hazards");
                     ++requests;
+                    if (requests == 2) {
+                        require(exposure > 0.0F && exposure < first_exposure,
+                                "same-law continuation lost or failed to discount its hazards");
+                    } else {
+                        require(exposure == 0.0F, "cold or changed-law request inherited hazards");
+                    }
                     previous = request;
                 }
-                if (requests == 1 && exposure > 0.0F) { first_learned = true; }
+                if (requests == 1) { first_exposure = std::max(first_exposure, exposure); }
             }
-            require(requests == 2 && first_learned,
-                    "calibration test did not observe a trained request and a fresh reuse request");
+            require(requests == 3 && first_exposure > 0.0F,
+                    "calibration test did not observe training, same-law carry and law reset");
         }
     } catch (...) {
         std::filesystem::remove_all(directory);
