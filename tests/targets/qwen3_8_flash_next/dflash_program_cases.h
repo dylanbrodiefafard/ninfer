@@ -83,6 +83,10 @@ void dflash_program_cases(const Inputs& inputs) {
         options.speculative.backend        = ninfer::SpeculativeBackend::DFlash;
         options.speculative.draft_tokens   = fn::kDflashMaxK;
         options.speculative.adaptive_draft = true;
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+        options.expert_helper_pci = inputs.expert_helper_pci;
+        if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30U; }
+#endif
         fn::Program program(model, options, device);
         std::array<fn::Lane, 3> lanes{};
         std::array<std::int32_t, 3> anchors{};
@@ -108,12 +112,16 @@ void dflash_program_cases(const Inputs& inputs) {
             return round.width - 1;
         };
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
-        // Flash-Next starts with measured FX1 priors rather than forcing cold brackets.
-        for (int round = 0; round < 2; ++round) {
-            const auto arm = settle(lanes, anchors, limits);
-            require(arm > 0 && arm <= fn::kDflashMaxK,
-                    "Flash-Next warm start did not select a captured drafting arm");
-        }
+        // Test helper warm start at compact C2 (where K7 is captured) and primary at C3.
+        const std::size_t warm_rows = options.expert_helper_pci ? 2 : lanes.size();
+        const auto warm_lanes       = std::span(lanes).first(warm_rows);
+        const auto warm_anchors     = std::span(anchors).first(warm_rows);
+        const auto warm_limits      = std::span(limits).first(warm_rows);
+        const auto first            = settle(warm_lanes, warm_anchors, warm_limits);
+        const auto second           = settle(warm_lanes, warm_anchors, warm_limits);
+        require(first > 0 && second > 0 && first <= fn::kDflashMaxK && second <= fn::kDflashMaxK &&
+                    (first != 1 || second != fn::kDflashMaxK),
+                "Flash-Next warm start ran the cold K1/K7 bracket or did not draft");
 #else
         // The unseeded resident leaf measures the two ends of the captured chain first.
         for (const std::int32_t arm : {1, fn::kDflashMaxK}) {
