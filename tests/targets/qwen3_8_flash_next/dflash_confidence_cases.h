@@ -264,11 +264,13 @@ void dflash_confidence_widths(const Inputs& inputs) {
     const ninfer::artifact::Reader reader(inputs.artifact);
     const fn::LoadedModel model(reader, device);
     fn::ProgramOptions options;
-    options.ngram_table              = inputs.ngram_table;
-    options.context_tokens           = 8192;
-    options.lanes                    = 1;
-    options.kv_capacity_tokens       = 8192;
-    options.forward.max_verify_width = fn::kDflashWidth;
+    options.ngram_table        = inputs.ngram_table;
+    options.context_tokens     = 8192;
+    options.lanes              = 1;
+    options.kv_capacity_tokens = 8192;
+    // The fixed-K7 companion sizes the verifier and the helper mailbox together.
+    options.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
+    options.speculative.draft_tokens = fn::kDflashMaxK;
     options.expert_helper_pci        = inputs.expert_helper_pci;
     if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30U; }
     fn::Program program(model, options, device);
@@ -277,7 +279,7 @@ void dflash_confidence_widths(const Inputs& inputs) {
     constexpr std::uint32_t steps = 64;
     std::array<std::array<VerifyRouteErrors, widest + 1>, widest> errors;
     std::array<std::vector<std::uint16_t>, widest + 1> values;
-    const std::size_t ceiling_width = options.expert_helper_pci ? widest : 4U;
+    constexpr auto ceiling_width = widest;
     for (std::size_t width = 2; width <= ceiling_width; ++width) {
         values[width].resize(width * stride);
     }
