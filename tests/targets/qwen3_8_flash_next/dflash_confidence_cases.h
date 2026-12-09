@@ -324,6 +324,9 @@ void dflash_confidence_widths(const Inputs& inputs) {
                 const auto commit = width == ceiling_width ? static_cast<std::int32_t>(width) : 0;
                 program.forward().commit_verify(std::array{commit});
             }
+            // Eager verify does not append draft context; the next positive commit needs
+            // the widest chain's features in the drafter's ring, not the pending panel.
+            program.flush_context(lanes);
             for (std::size_t lo = 2; lo < ceiling_width; ++lo) {
                 for (std::size_t hi = lo + 1; hi <= ceiling_width; ++hi) {
                     for (std::size_t column = 0; column < lo; ++column) {
