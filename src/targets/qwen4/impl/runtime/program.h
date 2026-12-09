@@ -518,6 +518,8 @@ private:
     std::filesystem::path expert_route_profile_path_; // per-start snapshot directory
     std::uint64_t route_profile_sequence_ = 0;
     std::unique_ptr<SpeculationLog> speculation_log_;
+    std::chrono::steady_clock::time_point logged_round_start_{};
+    double logged_round_wall_ms_                                 = 0.0;
     std::uint64_t logged_batch_                                  = 0;
     const std::chrono::steady_clock::time_point profile_started_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point profile_written_{};

@@ -120,6 +120,7 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
         output_limits.size() != lanes.size()) {
         throw std::invalid_argument("qwen4 decode round has invalid membership or pending state");
     }
+    if (speculation_log_) { logged_round_start_ = std::chrono::steady_clock::now(); }
     // Fixed arms draft the startup width and forced arms their qualification width; the adaptive
     // arm is chosen below, once every row's sampling and room are known.
     auto k = dflash_ == nullptr     ? 0
@@ -241,6 +242,11 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
     }
     if (pending_speculative_) {
         forward_.resolve_speculative(counts);
+        if (speculation_log_) {
+            logged_round_wall_ms_ = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - logged_round_start_)
+                                        .count();
+        }
         // The round's timing settles with its resolution, after the commit is enqueued.
         last_round_ = {.gather_seconds = forward_.last_gather_seconds(),
                        .replay_ms      = forward_.last_replay_ms(),
@@ -354,13 +360,14 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
     constexpr auto candidates = SpeculativeRows::kProposalCandidates;
     for (std::size_t row = 0; row < counts.size(); ++row) {
         const auto& config = round_sampling_[row];
-        LoggedSpeculationRound item{.request     = request_ids[row],
-                                    .batch       = batch,
-                                    .concurrency = counts.size(),
-                                    .helper      = helper_placement(),
-                                    .k           = k,
-                                    .draft_k     = draft_k,
-                                    .extent      = pending_round_.verified_extents[row],
+        LoggedSpeculationRound item{.request      = request_ids[row],
+                                    .batch        = batch,
+                                    .concurrency  = counts.size(),
+                                    .helper       = helper_placement(),
+                                    .k            = k,
+                                    .draft_k      = draft_k,
+                                    .draft_extent = pending_extents_[row],
+                                    .extent       = pending_round_.verified_extents[row],
                                     .accepted = std::min(pending_round_.accepted[row], counts[row]),
                                     .published = counts[row],
                                     .full_walk = counts[row] == pending_round_.raw_counts[row],
@@ -390,6 +397,7 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
                           .explored      = pending_role_ != runtime::AdaptiveRoundRole::Selected,
                           .time_source   = pending_time_source_,
                           .replay_ms     = sides.replay_us * 1e-3,
+                          .wall_ms       = logged_round_wall_ms_,
                           .tail_misses   = sides.tail.misses[0] + sides.tail.misses[1],
                           .link_5090_mb  = sides.link_5090_bytes * 1e-6,
                           .wait_5090_ms  = sides.cuda_wait_us * 1e-3,

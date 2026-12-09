@@ -2954,6 +2954,8 @@ int main(int argc, char** argv) {
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
         } else if (mode == "--dflash-confidence") {
             dflash_confidence_cases(inputs);
+        } else if (mode == "--dflash-confidence-widths") {
+            dflash_confidence_widths(inputs);
 #endif
         } else if (mode == "--dflash-reuse-calibration") {
             dflash_reuse_calibration(inputs);
@@ -3007,7 +3009,7 @@ int main(int argc, char** argv) {
                          "--dflash-program|--dflash-engine|--dflash-acceptance|--dflash-reuse-"
                          "calibration|"
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
-                         "--dflash-confidence|"
+                         "--dflash-confidence|--dflash-confidence-widths|"
 #endif
                          "--dflash-masks|--dflash-"
                          "mask-program|"

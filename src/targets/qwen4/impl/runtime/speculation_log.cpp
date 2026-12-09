@@ -59,6 +59,7 @@ json encode(const SpeculationLogRecord& record) {
                         {"helper", row.helper},
                         {"k", row.k},
                         {"draft_k", row.draft_k},
+                        {"draft_extent", row.draft_extent},
                         {"extent", row.extent},
                         {"accepted", row.accepted},
                         {"published", row.published},
@@ -78,6 +79,7 @@ json encode(const SpeculationLogRecord& record) {
                                {"explored", row.explored},
                                {"time_source", time_source_name(row.time_source)},
                                {"replay_ms", row.replay_ms},
+                               {"wall_ms", row.wall_ms},
                                {"tail_misses", row.tail_misses},
                                {"link_5090_mb", row.link_5090_mb}};
                 if (row.helper) {

@@ -61,6 +61,7 @@ def validate_timing(row):
         and type(row["split"]) is bool
         and type(row["valid"]) is bool
         and all(math.isfinite(row[f]) and row[f] >= 0 for f in fields)
+        and ("wall_ms" not in row or (math.isfinite(row["wall_ms"]) and row["wall_ms"] > 0))
     ):
         raise ValueError("invalid timing record")
 
@@ -77,6 +78,7 @@ def validate_row(row):
         and 0 <= row["sampler"] < len(SAMPLERS)
         and len(row["top1"]) == draft_k
         and 0 <= a <= extent <= k <= draft_k <= 7
+        and extent <= row.get("draft_extent", draft_k) <= draft_k
         and a <= n <= extent + 1
         and all(math.isfinite(q) and 1 / 16 - 1e-6 <= q <= 1.0 for q in row["top1"])
     ):

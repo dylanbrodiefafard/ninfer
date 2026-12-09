@@ -1054,8 +1054,12 @@ python3 -I "$analyzer" merge-routes /path/to/expert-route-profile.json.* > /path
 empty one, from a server stopped before its first write, is skipped with a warning) or one
 snapshot file.
 
-When confidence gating is enabled, `k` is the executed verify arm; `draft_k` and `top1`
-report the proposal arm and all its probabilities. The analyzer reports per-placement, per-batch hop acceptance and measured-cost fixed-arm,
+`k` is the executed verify arm, `draft_k` is the proposal arm, `draft_extent` is the row's
+available proposal prefix before gating, and `top1` contains the proposal's top-1 probabilities.
+For served confidence A/B, use `wall_ms` over the common Program boundary from decode-round
+entry through Forward resolution. `replay_ms` is diagnostic: it can exclude host helper setup on
+one path but include it on another. The analyzer reports per-placement, per-batch hop acceptance
+and measured-cost fixed-arm,
 picker, and confidence-gate simulations for p-less. Cross-arm comparisons use matched-prefix
 proxies rather than ranking yields from different adaptive cohorts. Those proxies
 hold recorded draft paths fixed; changing K can alter both the proposal and the p-less block

@@ -46,17 +46,18 @@ void check_backpressure() {
 
 void check_log(const std::filesystem::path& path) {
     constexpr std::uint64_t opaque_id  = 9007199254740993ULL;
-    const SpeculationLogRecord round   = LoggedSpeculationRound{.request     = opaque_id,
-                                                                .batch       = 3,
-                                                                .concurrency = 1,
-                                                                .helper      = true,
-                                                                .k           = 2,
-                                                                .draft_k     = 3,
-                                                                .extent      = 2,
-                                                                .accepted    = 1,
-                                                                .published   = 2,
-                                                                .full_walk   = true,
-                                                                .sampler     = LoggedSampler::PLess,
+    const SpeculationLogRecord round   = LoggedSpeculationRound{.request      = opaque_id,
+                                                                .batch        = 3,
+                                                                .concurrency  = 1,
+                                                                .helper       = true,
+                                                                .k            = 2,
+                                                                .draft_k      = 3,
+                                                                .draft_extent = 3,
+                                                                .extent       = 2,
+                                                                .accepted     = 1,
+                                                                .published    = 2,
+                                                                .full_walk    = true,
+                                                                .sampler      = LoggedSampler::PLess,
                                                                 .prior_hazard_exposure = 1.5F,
                                                                 .top1 = {0.75F, 0.625F, 0.5F}};
     const SpeculationLogRecord request = LoggedSpeculationRequest{.request       = opaque_id,
@@ -74,6 +75,7 @@ void check_log(const std::filesystem::path& path) {
                           .explored      = true,
                           .time_source   = ninfer::runtime::AdaptiveTimeSource::Modelled,
                           .replay_ms     = 9.5,
+                          .wall_ms       = 10.25,
                           .tail_misses   = 3,
                           .link_5090_mb  = 12.5,
                           .wait_5090_ms  = 1.25,
@@ -87,6 +89,7 @@ void check_log(const std::filesystem::path& path) {
                                                            .k            = 0,
                                                            .helper       = false,
                                                            .replay_ms    = 7.5,
+                                                           .wall_ms      = 8.0,
                                                            .tail_misses  = 2,
                                                            .link_5090_mb = 4.0};
     const std::vector<SpeculationLogRecord> too_many(SpeculationLogQueue::capacity + 1, round);
@@ -115,13 +118,21 @@ void check_log(const std::filesystem::path& path) {
     }
     check(input.eof(), "failed to read the log");
     const json header       = {{"type", "session"}, {"version", 1}};
-    const json want_round   = {{"type", "round"}, {"id", opaque_id},
-                               {"batch", 3},      {"c", 1},
-                               {"helper", true},  {"k", 2},
-                               {"extent", 2},     {"accepted", 1},
-                               {"published", 2},  {"full_walk", true},
-                               {"sampler", 1},    {"prior_hazard_exposure", 1.5},
-                               {"draft_k", 3},    {"top1", {0.75, 0.625, 0.5}}};
+    const json want_round   = {{"type", "round"},
+                               {"id", opaque_id},
+                               {"batch", 3},
+                               {"c", 1},
+                               {"helper", true},
+                               {"k", 2},
+                               {"extent", 2},
+                               {"accepted", 1},
+                               {"published", 2},
+                               {"full_walk", true},
+                               {"sampler", 1},
+                               {"prior_hazard_exposure", 1.5},
+                               {"draft_k", 3},
+                               {"draft_extent", 3},
+                               {"top1", {0.75, 0.625, 0.5}}};
     const json want_request = {{"type", "request"},   {"id", opaque_id}, {"prompt_tokens", 50},
                                {"output_tokens", 12}, {"sampler", 1},    {"temperature", 1.5},
                                {"outcome", 0}};
@@ -136,6 +147,7 @@ void check_log(const std::filesystem::path& path) {
                                {"explored", true},
                                {"time_source", "modelled"},
                                {"replay_ms", 9.5},
+                               {"wall_ms", 10.25},
                                {"tail_misses", 3},
                                {"link_5090_mb", 12.5},
                                {"wait_5090_ms", 1.25},
@@ -156,6 +168,7 @@ void check_log(const std::filesystem::path& path) {
                                {"explored", false},
                                {"time_source", "unknown"},
                                {"replay_ms", 7.5},
+                               {"wall_ms", 8.0},
                                {"tail_misses", 2},
                                {"link_5090_mb", 4.0}};
     check(rows.size() >= 9 && rows[0] == header, "missing shutdown flush or bad session header");

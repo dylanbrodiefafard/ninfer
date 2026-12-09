@@ -221,7 +221,8 @@ add_test(NAME ninfer_qwen3_8_flash_next_program_parity_real_test
 set_tests_properties(ninfer_qwen3_8_flash_next_program_parity_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 foreach(mode IN ITEMS retained reuse-parity gdn-deferral gdn-deferral-engine ram-tiers disk-tiers live-tiers oversize-tiers dflash-masks
-                     dflash-mask-program dflash-confidence idle-timeout idle-headroom flex-refill)
+                     dflash-mask-program dflash-confidence dflash-confidence-widths
+                     idle-timeout idle-headroom flex-refill)
   string(REPLACE "-" "_" test_mode "${mode}")
   add_test(NAME ninfer_qwen3_8_flash_next_${test_mode}_real_test
     COMMAND ${NINFER_TEST_LAUNCHER}

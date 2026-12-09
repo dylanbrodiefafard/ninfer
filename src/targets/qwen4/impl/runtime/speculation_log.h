@@ -24,17 +24,18 @@ enum class LoggedOutcome : std::uint8_t { Completed, Cancelled, Failed };
 }
 
 struct LoggedSpeculationRound {
-    std::uint64_t request   = 0;
-    std::uint64_t batch     = 0;
-    std::size_t concurrency = 0;
-    bool helper             = false;
-    std::size_t k           = 0; // verification arm
-    std::size_t draft_k     = 0;
-    std::int32_t extent     = 0;
-    std::int32_t accepted   = 0;
-    std::int32_t published  = 0;
-    bool full_walk          = false;
-    LoggedSampler sampler   = LoggedSampler::Greedy;
+    std::uint64_t request     = 0;
+    std::uint64_t batch       = 0;
+    std::size_t concurrency   = 0;
+    bool helper               = false;
+    std::size_t k             = 0; // verification arm
+    std::size_t draft_k       = 0;
+    std::int32_t draft_extent = 0; // room before gating
+    std::int32_t extent       = 0;
+    std::int32_t accepted     = 0;
+    std::int32_t published    = 0;
+    bool full_walk            = false;
+    LoggedSampler sampler     = LoggedSampler::Greedy;
     // First-hop evidence available when the picker chose this round's arm.
     float prior_hazard_exposure = 0.0F;
     std::array<float, kDflashMaxK> top1{};
@@ -66,6 +67,7 @@ struct LoggedRoundTiming {
     bool explored                           = false;
     runtime::AdaptiveTimeSource time_source = runtime::AdaptiveTimeSource::Unknown;
     double replay_ms                        = 0.0;
+    double wall_ms                          = 0.0; // decode_round entry through Forward resolution
     std::uint64_t tail_misses               = 0;
     double link_5090_mb                     = 0.0;
     double wait_5090_ms = 0.0, busy_r9700_ms = 0.0, wait_r9700_ms = 0.0, lead_r9700_ms = 0.0;

@@ -460,10 +460,19 @@ after each target layer's MoE inject (not an HC read).
   retained width. Their proposal tensors alias the contiguous prefix of the original C1 output;
   neither the verified draft IDs and their proposal law nor the sampler's RNG keys are rewritten.
   Each decision depends on the proposal law given the prefix, not on the current draw or later
-  hops. In p-less block verification the cutoff is just a leaf of the proposal tree. Round
+  hops. In p-less block verification the cutoff is just a leaf of the proposal tree. Exact
+  sampling assumes width-invariant logits on a shared prefix. Packed BF16 arithmetic and expert
+  routing can differ by verify width, so the gate does not promise bit-identical logits, support
+  membership near a tie, or an identical distribution to the wider binary execution. Round
   time includes the drafter and is bucketed by executed verify width; request hazards observe
   verified hops against the original draft arm, and exploration and cold measurements keep
   the full walk. Continuation layouts and Qwen4-35B execution do not change.
+  `--dflash-confidence-widths` holds the committed frontier and teacher-forced IDs fixed across
+  C1 verify widths with the real artifact, NVFP4 KV and the production A16 verification path.
+  For each width pair, over their shared columns, require at least 95% target top-1 agreement,
+  p95 KL no greater than 0.08 and maximum KL no greater than 1.0, using the larger of the two
+  directions of FP64 softmax KL at each column. This empirical drift budget is not a proof of
+  width invariance or a bound on filtered or p-less support changes.
 - Expert cost: replaying the split-LRU cache simulation with verify windows, expert pairs per
   step grow 1.64x at W=2, 2.69x at W=4, 4.37x at W=8; PCIe per committed token is 1.9-2.8 ms at
   W=4 (3 committed) and 1.6-3.2 ms at W=8 (4 committed) against 2.2 ms for plain decode, because
