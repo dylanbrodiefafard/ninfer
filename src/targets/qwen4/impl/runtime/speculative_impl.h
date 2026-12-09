@@ -42,7 +42,7 @@ void Forward::enqueue_spec_proposal(std::int32_t width, std::int32_t rows, SpecP
         drafter_->propose(width, anchors, frontiers, valid, lanes, configs, drafts, selector_ids,
                           selector_q, draft_head_done_.value().get());
         if (path == SpecPath::Split) {
-            CUDA_CHECK(cudaMemcpyAsync(proposal_q_staging_->data(), selector_q.data,
+            CUDA_CHECK(cudaMemcpyAsync(proposal_q_staging_.value().data(), selector_q.data,
                                        selector_q.bytes(), cudaMemcpyDeviceToHost, stream_));
         } else {
             Tensor ids = verify_batch(width, rows).token_ids.view({width, rows});
@@ -159,7 +159,7 @@ void Forward::enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchang
         if (options_.capture_proposal_confidence) {
             // A wider C1 proposal has the same contiguous prefix. The copy only overwrites
             // that prefix of the pinned packet, leaving the gated-off suffix for telemetry.
-            CUDA_CHECK(cudaMemcpyAsync(proposal_q_staging_->data(), selector_q.data,
+            CUDA_CHECK(cudaMemcpyAsync(proposal_q_staging_.value().data(), selector_q.data,
                                        selector_q.bytes(), cudaMemcpyDeviceToHost, stream_));
         }
     }
@@ -324,7 +324,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             // The fence protects both the draft readback and rewriting the pinned ingress.
             // C1 is a contiguous prefix, so all target graphs read the original proposal q
             // directly, even when the target runs at a different K than the drafter.
-            const auto* q = static_cast<const float*>(proposal_q_staging_->data());
+            const auto* q = static_cast<const float*>(proposal_q_staging_.value().data());
             std::array<float, kDflashMaxK> top1{};
             constexpr auto candidates = SpeculativeRows::kProposalCandidates;
             for (std::size_t hop = 0; hop < static_cast<std::size_t>(extents.front()); ++hop) {
@@ -452,24 +452,24 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
     const auto span = [](const auto& array, std::size_t size) {
         return std::span(array).first(size);
     };
-    return {.width      = width,
-            .tokens     = span(output.tokens, count),
-            .counts     = span(licensed_counts_, lanes.size()),
-            .raw_counts = span(output.counts, lanes.size()),
-            .accepted   = span(licensed_accepted_, lanes.size()),
-            .row_errors = span(mask_row_errors_, lanes.size()),
-            .calibration =
-                span(output.calibration, lanes.size() * static_cast<std::size_t>(k) *
-                                             ops::kPLessProposalCalibrationTemperatureCount),
-            .verified_extents = span(ingress.extents, lanes.size()),
-            .proposal_q   = options_.capture_proposal_confidence && draft_k > 0
-                                ? std::span(static_cast<const float*>(proposal_q_staging_->data()),
-                                            lanes.size() * static_cast<std::size_t>(draft_k) *
-                                                SpeculativeRows::kProposalCandidates)
-                                : std::span<const float>{},
-            .logprobs     = span(output.logprobs, count),
-            .top_ids      = span(output.top_ids, count * kReportedAlternatives),
-            .top_logprobs = span(output.top_logprobs, count * kReportedAlternatives)};
+    return {
+        .width       = width,
+        .tokens      = span(output.tokens, count),
+        .counts      = span(licensed_counts_, lanes.size()),
+        .raw_counts  = span(output.counts, lanes.size()),
+        .accepted    = span(licensed_accepted_, lanes.size()),
+        .row_errors  = span(mask_row_errors_, lanes.size()),
+        .calibration = span(output.calibration, lanes.size() * static_cast<std::size_t>(k) *
+                                                    ops::kPLessProposalCalibrationTemperatureCount),
+        .verified_extents = span(ingress.extents, lanes.size()),
+        .proposal_q = options_.capture_proposal_confidence && draft_k > 0
+                          ? std::span(static_cast<const float*>(proposal_q_staging_.value().data()),
+                                      lanes.size() * static_cast<std::size_t>(draft_k) *
+                                          SpeculativeRows::kProposalCandidates)
+                          : std::span<const float>{},
+        .logprobs   = span(output.logprobs, count),
+        .top_ids    = span(output.top_ids, count * kReportedAlternatives),
+        .top_logprobs = span(output.top_logprobs, count * kReportedAlternatives)};
 }
 
 void Forward::resolve_speculative(std::span<const std::int32_t> counts) {
