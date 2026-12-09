@@ -1507,7 +1507,12 @@ void dflash_reuse_calibration(const Inputs& inputs) {
             bool first_learned   = false;
             for (std::string line; std::getline(log, line);) {
                 const auto row = nlohmann::json::parse(line);
-                require(row.at("type") != "drops", "calibration telemetry was dropped");
+                // The log closes with a drops row even when nothing was dropped.
+                if (row.at("type") == "drops") {
+                    require(row.at("count").get<std::uint64_t>() == 0,
+                            "calibration telemetry was dropped");
+                    continue;
+                }
                 if (row.at("type") != "round") { continue; }
                 const auto request  = row.at("id").get<std::uint64_t>();
                 const auto exposure = row.at("prior_hazard_exposure").get<float>();
