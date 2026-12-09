@@ -1,17 +1,32 @@
 Flash-Next picker qualification — fresh authorized idle window only
 ==================================================================
-Do not run while production is up. From the worktree root set the coordinator's
-NINFER_GPU_COORDINATION_DIR, NINFER_GPU_NO_START and NINFER_GPU_FINISH. Run one
-line at a time, fail-fast; stop on failed tests, invalid telemetry, or a likely
-overrun. Set R to a fresh relative directory, e.g.:
-  export R=out/tmp-qwen4m/results/picker-night-01
-  export PICKER=tools/bench/flash_next_qualification
-Use branch /build/qwen4m and production FX1 /build/qwen4m-base (fdfe442b2).
-No FX1 rebuild. Never point the branch at an FX1 or earlier branch SSD directory:
-its DFlash footer/fingerprint uses a different schema. All fixtures own scratch.
-The host-local gpu-step.sh, picker-real.sh, fn-serve-run.sh, and weights.sh are
-prerequisites under out/tmp-qwen4m/. Have fn-serve-run.sh dispatch the checked-in
-serve.py (the original out/tmp-qwen4m/serve.py can symlink to the checked-in file).
+Do not run GPU stages while production is up. From the worktree root configure:
+  R=out/tmp-qwen4m/results/picker-night-01  # must be fresh
+  PICKER=tools/bench/flash_next_qualification
+  GPU=out/tmp-qwen4m/gpu-step.sh            # host-local coordination only
+  PY=/src/out/worktrees/deepseek-qwen4m/out/tmp-qwen4m/python311/bin/python3.11
+  BASE=/build/qwen4m-base/apps/ninfer-serve  # pinned FX1 (fdfe442b2); no rebuild
+  BRANCH=/build/qwen4m/apps/ninfer-serve
+  REAL=/build/qwen4m/tests/ninfer_qwen3_8_flash_next_engine_real_test
+  STATE=/build/qwen4m/tests/ninfer_flash_next_state_test
+  FN=/models/qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer
+  FN_NGRAM=/ai/qwen3.8-flash-next-ngram/ngram_table.int8.bin
+  Q4=/models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer
+  Q4_NGRAM=/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin
+  PCI=0000:13:00.0
+
+CPU preflight (before acquiring any GPU lock; do not proceed if it fails):
+  docker exec -w /src/out/worktrees/deepseek-qwen4m -e CUDA_VISIBLE_DEVICES= -e ROCR_VISIBLE_DEVICES= -e HIP_VISIBLE_DEVICES= ninfer-builder-dual-gpu "$PY" -m unittest discover -s "$PICKER" -v
+
+PY is the container-visible Python 3.11. On this worktree the selected portable
+interpreter is staged in ignored out/tmp-qwen4m/python311/. Another checkout
+must point PY at its own container-visible Python 3.11. All workloads are tracked
+and receive their binary and artifact paths explicitly, without local wrappers.
+Before GPU stages, export the coordinator-issued NINFER_GPU_COORDINATION_DIR,
+NINFER_GPU_NO_START and NINFER_GPU_FINISH (the deadlines are ISO-8601 with offsets).
+Run one stage at a time, fail-fast. Stop on failed tests, invalid telemetry, or
+likely overrun. Use a fresh SSD directory: DFlash footer/fingerprint 0x51440003
+rejects all earlier images, including 0x51440002. Real fixtures own scratch.
 
 Budget basis (not new GPU measurements): prior served runs in
 fx1-qualification-05/speed-off and fx1-qualification-04/speed-on took roughly
@@ -29,8 +44,8 @@ Off adds the State codec; on adds helper smoke and runs the warm start with the
 helper at compact C2. Budget 11–15 min each (the old off disk fixture alone took
 about 4–5 min; allow for separate model loads and the extra tier checks). Cap
 16 min each.
-out/tmp-qwen4m/gpu-step.sh cuda 960 out/tmp-qwen4m/picker-real.sh off "$R/real-off"
-out/tmp-qwen4m/gpu-step.sh dual 960 out/tmp-qwen4m/picker-real.sh on "$R/real-on"
+"$GPU" cuda 960 "$PICKER/picker-real.sh" off "$R/real-off" "$REAL" "$FN" "$FN_NGRAM" "$STATE"
+"$GPU" dual 960 "$PICKER/picker-real.sh" on "$R/real-on" "$REAL" "$FN" "$FN_NGRAM" "$PCI"
 
 (b) C12 primary forced K1/K2/K3, two waves per genre at 320 outputs, 46,080 tokens
 max across all three arms. Size for at least 280 valid full-walk, full-extent
@@ -41,14 +56,15 @@ wide grid) plus three 45 s starts, generation and startup use ~6.8 min before
 analysis/drain. Keep raw misses per batch and inspect their time series. Frozen-
 prefix replay compares cold/warm and raw/corrected costs only, not exploration,
 regenerated proposals/text, or cache behavior. Estimate 6–8 min, cap 9 min.
-out/tmp-qwen4m/gpu-step.sh timed-cuda 540 "$PICKER/picker-fixed.sh" wide "$R/forced-wide"
+"$GPU" timed-cuda 540 "$PICKER/picker-fixed.sh" wide "$R/forced-wide" "$PY" "$BRANCH" "$FN" "$FN_NGRAM"
 
 (c) Helper C1 and C2 fixed K5 vs K7, eight distinct prompts per genre/cell/arm,
 320 outputs, matched seeds and four fresh servers. Require successful K7 starts
 and verify full-batch telemetry has K7 at both widths; run separate K7 ceiling
-replays at C1 and C2 for both genres. 20,480 tokens max plus four startups;
+replays at C1 and C2 for both genres. Replay uses the configured K only; K0
+fallback remains in the all-batch rate. 20,480 tokens max plus four startups;
 estimate 4–6 min, cap 7 min.
-out/tmp-qwen4m/gpu-step.sh timed 420 "$PICKER/picker-fixed.sh" helper "$R/forced-helper"
+"$GPU" timed 420 "$PICKER/picker-fixed.sh" helper "$R/forced-helper" "$PY" "$BRANCH" "$FN" "$FN_NGRAM" "$PCI"
 
 (d) Served FX1 vs branch ABBA, default picker settings, prose and code, 384
 outputs. Off: C1/C4/C8/C12 (16 server starts); on: C1/C2/C4 (12 starts). C1/C2
@@ -61,23 +77,27 @@ strata. Inspect the arm/time-source histograms, tail misses, both paired effects
 and the larger repeat spread. Duplicate timings invalidate the panel. A timed
 batch needs C distinct request rows with matching width. Missing, invalid or
 incomplete full batches count as exclusions; over 5% excluded in any session
-(or no valid full batch) makes the cell inconclusive and fails the gate.
+makes the cell inconclusive. Each planned wave must contain C distinct requests
+and each request must publish at least 64 tokens at valid full C and at least
+half of its completed output there. Two paired losses beyond repeat spread are
+a regression; repeat spread above 5% or two losses that do not clear the spread
+are inconclusive. Both outcomes fail the gate.
 Estimate 17–23 min off and 11–16 min on by scaling the saved cell times by the
 wave counts and half-length outputs, with startup/drain margin. Caps 27/19 min.
-out/tmp-qwen4m/gpu-step.sh timed-cuda 1620 "$PICKER/serve-ab.sh" off "$R/speed-off"
-out/tmp-qwen4m/gpu-step.sh timed 1140 "$PICKER/serve-ab.sh" on "$R/speed-on"
+"$GPU" timed-cuda 1620 "$PICKER/serve-ab.sh" off "$R/speed-off" "$PY" "$BASE" "$BRANCH" "$FN" "$FN_NGRAM"
+"$GPU" timed 1140 "$PICKER/serve-ab.sh" on "$R/speed-on" "$PY" "$BASE" "$BRANCH" "$FN" "$FN_NGRAM" "$PCI"
 
 (e) Qwen4-35B control. Compare branch adaptive vs fixed K7 at C1/C4, 600K pool;
 confirm resident experts in startup logs. Eight prompts per genre/cell/arm,
 320 outputs, four starts and 20,480 tokens max. Compare with the scope of
 §9.7e/§9.17; FX1 lacks the model, so this is not a historical A/B. Budget 4–7
 min allowing for artifact loading; cap 9 min.
-out/tmp-qwen4m/gpu-step.sh timed-cuda 540 "$PICKER/picker-fixed.sh" qwen4 "$R/qwen4"
+"$GPU" timed-cuda 540 "$PICKER/picker-fixed.sh" qwen4 "$R/qwen4" "$PY" "$BRANCH" "$Q4" "$Q4_NGRAM"
 
 (f) Exploratory primary C1/C2 K3/K4/K5, same eight-prompt, 320-output panel.
 Six starts and 30,720 tokens max: at 130 tok/s plus six 35 s starts, ~7.4 min
 before review. This does not change the default. Estimate 6–8 min, cap 10 min.
-out/tmp-qwen4m/gpu-step.sh timed-cuda 600 "$PICKER/picker-fixed.sh" primary "$R/forced-primary"
+"$GPU" timed-cuda 600 "$PICKER/picker-fixed.sh" primary "$R/forced-primary" "$PY" "$BRANCH" "$FN" "$FN_NGRAM"
 
 Total: 70–98 min estimated before teardown; 113 min of step caps plus 6 min
 (45 s per invocation) for teardown = 119 min capped, excluding lock waits. Drop

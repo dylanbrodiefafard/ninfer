@@ -3,35 +3,39 @@
 set -euo pipefail
 kind=${1:?wide, helper, primary or qwen4}
 results=${2:?fresh results directory}
+python=${3:?container Python 3.11 executable}
+server=${4:?server binary}
+weights=${5:?model weights}
+ngram=${6:?n-gram table}
 dir=$(dirname "$0")
+extra=()
 case $kind in
-    wide) arms=(1 2 3); cells=(12); mode=off; budget=320; prompts=24; extra=() ;;
-    helper) arms=(5 7); cells=(1 2); mode=on; budget=320; prompts=8; extra=() ;;
-    primary) arms=(3 4 5); cells=(1 2); mode=off; budget=320; prompts=8; extra=() ;;
-    qwen4)
-        export NINFER_QWEN4_35B_A3B_WEIGHTS=/models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer
-        export NINFER_QWEN4_35B_A3B_NGRAM_TABLE=/ai/qwen4-35b-a3b-ngram/ngram_table.int8.bin
-        [[ -r $NINFER_QWEN4_35B_A3B_WEIGHTS && -r $NINFER_QWEN4_35B_A3B_NGRAM_TABLE ]] || {
-            echo 'Qwen4-35B: weights or n-gram table not mounted' >&2; exit 1;
-        }
-        arms=(adaptive 7); cells=(1 4); mode=off; budget=320; prompts=8; extra=(--qwen4) ;;
+    wide) arms=(1 2 3); cells=(12); prompts=24 ;;
+    helper) arms=(5 7); cells=(1 2); prompts=8; extra=(--helper-pci "${7:?helper PCI}") ;;
+    primary) arms=(3 4 5); cells=(1 2); prompts=8 ;;
+    qwen4) arms=(adaptive 7); cells=(1 4); prompts=8; extra=(--qwen4) ;;
     *) exit 64 ;;
 esac
+[[ ( $kind == helper && $# == 7 ) || ( $kind != helper && $# == 6 ) ]]
+[[ -x $python && -x $server && -r $weights && -r $ngram ]]
 mkdir -p "$results"
 for k in "${arms[@]}"; do
     fixed=()
     [[ $k == adaptive ]] || fixed=(--fixed-k "$k")
-    out/tmp-qwen4m/fn-serve-run.sh speed /build/qwen4m/apps/ninfer-serve "$mode" "$results/K$k" \
-        --concurrency "${cells[@]}" --tokens "$budget" --prompts-per-genre "$prompts" \
+    "$python" "$dir/serve.py" speed "$server" "$results/K$k" --weights "$weights" \
+        --ngram-table "$ngram" --concurrency "${cells[@]}" --tokens 320 --prompts-per-genre "$prompts" \
         "${fixed[@]}" "${extra[@]}"
 done
 for c in "${cells[@]}"; do
     for genre in prose code; do
         logs=()
+        replay=()
         for k in "${arms[@]}"; do
-            logs+=("$results/K$k/c$c-$genre.spec.jsonl")
+            log="$results/K$k/c$c-$genre.spec.jsonl"
+            logs+=("$log")
+            [[ $kind == qwen4 ]] || replay+=(--arm "$k" "$log")
         done
-        PYTHONPATH="$dir" python3 - "$c" "$genre" "$prompts" "${logs[@]}" <<'PY'
+        PYTHONPATH="$dir" "$python" - "$c" "$genre" "$prompts" "${logs[@]}" <<'PY'
 import json, sys
 from pathlib import Path
 from compare import timing
@@ -44,12 +48,12 @@ for arm, result in stats.items():
     if arm != 'Kadaptive' and set(result['per_arm']) - {0} != {int(arm[1:])}:
         raise SystemExit(f'C{c} {genre} {arm}: expected the fixed draft width in full batches')
 PY
-        [[ $kind == qwen4 ]] || python3 "$dir/replay-picker.py" -c "$c" \
-            "${logs[-1]}" "${logs[@]}" >"$results/c$c-$genre-replay.json"
+        [[ $kind == qwen4 ]] || "$python" "$dir/replay-picker.py" -c "$c" \
+            "${replay[@]}" >"$results/c$c-$genre-replay.json"
     done
 done
 if [[ $kind == wide ]]; then
-    python3 - "$results/c12-prose-replay.json" "$results/c12-code-replay.json" <<'PY'
+    "$python" - "$results/c12-prose-replay.json" "$results/c12-code-replay.json" <<'PY'
 import json, sys
 from collections import Counter
 from pathlib import Path

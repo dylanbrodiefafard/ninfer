@@ -3,14 +3,25 @@
 set -euo pipefail
 mode=${1:?off or on}
 work=${2:?result directory ending in -off or -on}
-[[ $# == 2 && $work == *-"$mode" ]]
+python=${3:?container Python 3.11 executable}
+base=${4:?FX1 server binary}
+branch=${5:?branch server binary}
+weights=${6:?model weights}
+ngram=${7:?n-gram table}
+extra=()
+case $mode in
+    on) [[ $# == 8 ]]; extra=(--helper-pci "${8:?helper PCI}") ;;
+    off) [[ $# == 7 ]] ;;
+    *) exit 64 ;;
+esac
+[[ $work == *-"$mode" && -x $python && -x $base && -x $branch && -r $weights && -r $ngram ]]
 dir=$(dirname "$0")
 mkdir -p "$work"
 for arm in A1 B1 B2 A2; do
-    case $arm in A*) build=qwen4m-base ;; B*) build=qwen4m ;; esac
+    case $arm in A*) server=$base ;; B*) server=$branch ;; esac
     order=()
     [[ $arm != *2 ]] || order+=(--reverse)
-    out/tmp-qwen4m/fn-serve-run.sh speed "/build/$build/apps/ninfer-serve" "$mode" "$work/$arm" \
-        "${order[@]}"
+    "$python" "$dir/serve.py" speed "$server" "$work/$arm" --weights "$weights" \
+        --ngram-table "$ngram" "${extra[@]}" "${order[@]}"
 done
-python3 "$dir/compare.py" speed "$work" | tee "$work/abba.jsonl"
+"$python" "$dir/compare.py" speed "$work" | tee "$work/abba.jsonl"

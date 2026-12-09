@@ -2,7 +2,6 @@
 """Loopback-only Flash-Next qualification client. All processes are owned by this run."""
 
 import json
-import os
 import subprocess
 import time
 from argparse import ArgumentParser
@@ -101,13 +100,12 @@ def request(path, body=None, timeout=90):
 
 
 @contextmanager
-def server(binary, output, c, helper, mode, *, fixed_k=None, qwen4=False):
-    leaf = "QWEN4_35B_A3B" if qwen4 else "QWEN3_8_FLASH_NEXT"
+def server(args, output, c):
     common = [
-        str(binary),
-        os.environ[f"NINFER_{leaf}_WEIGHTS"],
+        str(args.binary),
+        str(args.weights),
         "--ngram-table",
-        os.environ[f"NINFER_{leaf}_NGRAM_TABLE"],
+        str(args.ngram_table),
         "--ngram-ram-capacity",
         "4096",
         "--expert-prefill-activation",
@@ -130,27 +128,26 @@ def server(binary, output, c, helper, mode, *, fixed_k=None, qwen4=False):
         "8192",
         "--preserve-thinking",
     ]
-    if helper:
+    if args.helper_pci:
         common += [
             "--expert-helper-pci",
-            os.environ["NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI"],
+            args.helper_pci,
             "--expert-residency",
             "adaptive",
         ]
-    if mode == "memory":
+    if args.mode == "memory":
         # Auto policy is sensitive to configured C; this common context leaves C12 at 983040.
         common += ["--kv-capacity", "auto", "--max-context", "81920"]
     else:
         common += [
             "--kv-capacity",
-            "600000" if qwen4 else "1000000",
+            "600000" if args.qwen4 else "1000000",
             "--max-context",
-            "131072" if qwen4 else "260000",
+            "131072" if args.qwen4 else "260000",
             "--speculation-log",
             str(output.with_suffix(".spec.jsonl")),
         ]
-    if mode == "tap":
-        fixed_k = 3
+    fixed_k = 3 if args.mode == "tap" else args.fixed_k
     if fixed_k is not None:
         common += ["--spec", "dflash", "--draft-tokens", str(fixed_k)]
     # Refuse another listener rather than accidentally sending requests to it.
@@ -169,7 +166,7 @@ def server(binary, output, c, helper, mode, *, fixed_k=None, qwen4=False):
                 deadline = time.monotonic() + 145
                 while True:
                     if child.poll() is not None or time.monotonic() >= deadline:
-                        raise RuntimeError(f"{binary} not ready; see {log.name}")
+                        raise RuntimeError(f"{args.binary} not ready; see {log.name}")
                     try:
                         request("/health", timeout=1)
                         if child.poll() is None:
@@ -178,7 +175,7 @@ def server(binary, output, c, helper, mode, *, fixed_k=None, qwen4=False):
                         time.sleep(0.5)
                 yield
                 if child.poll() is not None:
-                    raise RuntimeError(f"{binary} exited during test; see {log.name}")
+                    raise RuntimeError(f"{args.binary} exited during test; see {log.name}")
             finally:
                 if child.poll() is None:
                     child.terminate()
@@ -187,9 +184,11 @@ def server(binary, output, c, helper, mode, *, fixed_k=None, qwen4=False):
                     except subprocess.TimeoutExpired as error:
                         child.kill()
                         child.wait()
-                        raise RuntimeError(f"{binary} did not drain; see {log.name}") from error
+                        raise RuntimeError(
+                            f"{args.binary} did not drain; see {log.name}"
+                        ) from error
             if child.returncode != 0:
-                raise RuntimeError(f"{binary} exit {child.returncode}; see {log.name}")
+                raise RuntimeError(f"{args.binary} exit {child.returncode}; see {log.name}")
 
 
 def wave(prompts, greedy, thinking, length):
@@ -235,7 +234,7 @@ def partition(path, waves):
     if any(r["type"] == "drops" and r["count"] != 0 for r in records):
         raise ValueError(f"dropped telemetry: {path}")
     requests = [r for r in records if r["type"] == "request"]
-    expected = sum(n for _, n in waves)
+    expected = sum(n for _, n, _ in waves)
     # Helper startup issues its own short warm-up requests before the measured waves.
     while len(requests) > expected and requests[0]["output_tokens"] <= 8:
         requests.pop(0)
@@ -243,7 +242,7 @@ def partition(path, waves):
     if len(ids) != expected or len(set(ids)) != len(ids):
         raise ValueError(f"unexpected logged requests in {path}: {ids}")
     pos = 0
-    for target, n in waves:
+    for target, n, wave_index in waves:
         mine = set(ids[pos : pos + n])
         pos += n
         batches = {r["batch"] for r in records if r["type"] == "round" and r["id"] in mine}
@@ -252,7 +251,7 @@ def partition(path, waves):
         ):
             raise ValueError(f"waves overlapped in {path}")
         subset = [
-            r
+            dict(r, wave=wave_index) if r["type"] == "request" else r
             for r in records
             if (r["type"] in ("request", "round") and r["id"] in mine)
             or (r["type"] == "timing" and r["batch"] in batches)
@@ -264,8 +263,10 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("speed", "tap", "memory"))
     parser.add_argument("binary", type=Path)
-    parser.add_argument("helper", choices=("off", "on"))
     parser.add_argument("root", type=Path)
+    parser.add_argument("--weights", type=Path, required=True)
+    parser.add_argument("--ngram-table", type=Path, required=True)
+    parser.add_argument("--helper-pci")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--fixed-k", type=int, choices=range(8))
     parser.add_argument("--concurrency", nargs="+", type=int, choices=range(1, 13))
@@ -276,25 +277,24 @@ def main():
     )
     parser.add_argument("--qwen4", action="store_true")
     args = parser.parse_args()
-    if args.tokens < 1 or (args.qwen4 and args.helper == "on"):
+    if args.tokens < 1 or (args.qwen4 and args.helper_pci):
         parser.error("need a positive token limit and no helper for Qwen4")
     args.root.mkdir(parents=True, exist_ok=False)
-    helper = args.helper == "on"
     if args.mode == "memory":
         for c in (1, 8, 12):
-            with server(args.binary, args.root / f"c{c}", c, helper, args.mode):
+            with server(args, args.root / f"c{c}", c):
                 pass
     elif args.mode == "tap":
         stem = args.root / "tap"
         waves = []
-        with server(args.binary, stem, 1, helper, args.mode):
+        with server(args, stem, 1):
             for i, prompt in enumerate(CHAT):
                 target = args.root / f"chat{i}"
                 save(target.with_suffix(".json"), wave([prompt], True, True, 768))
-                waves.append((target, 1))
+                waves.append((target, 1, i))
         partition(stem.with_suffix(".spec.jsonl"), waves)
     else:
-        cells = list(args.concurrency or CELLS[args.helper])
+        cells = list(args.concurrency or CELLS["on" if args.helper_pci else "off"])
         if args.prompts_per_genre is not None and any(
             args.prompts_per_genre < c or args.prompts_per_genre % c for c in cells
         ):
@@ -308,20 +308,18 @@ def main():
         for c in cells:
             stem = args.root / f"c{c}"
             manifest = []
-            with server(
-                args.binary, stem, c, helper, args.mode, fixed_k=args.fixed_k, qwen4=args.qwen4
-            ):
+            with server(args, stem, c):
                 for genre in genres:
                     groups = panel(genre, c, (args.prompts_per_genre or panel_requests(c)) // c)
                     for i, prompts in enumerate(groups):
                         target = args.root / f"c{c}-{genre}-w{i:02}"
                         save(target.with_suffix(".json"), wave(prompts, False, False, args.tokens))
-                        manifest.append((target, c))
+                        manifest.append((target, c, i))
             partition(stem.with_suffix(".spec.jsonl"), manifest)
             for genre in genres:
                 wave_logs = [
                     target.with_suffix(".spec.jsonl")
-                    for target, _ in manifest
+                    for target, _, _ in manifest
                     if target.name.startswith(f"c{c}-{genre}-")
                 ]
                 (args.root / f"c{c}-{genre}.spec.jsonl").write_text(

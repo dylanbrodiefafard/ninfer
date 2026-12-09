@@ -15,11 +15,19 @@ from statistics import median
 from compare import batch_telemetry, rows, valid_batch
 
 
-def full_batches(path, concurrency):
+def full_batches(path, concurrency, arm):
     batches, times = batch_telemetry(rows(path), path)
-    for batch, records in batches.items():
-        t = times.get(batch)
-        if t is None or t["c"] != concurrency or not valid_batch(t, records):
+    for batch, t in times.items():
+        if t["c"] != concurrency:
+            continue
+        # A fixed draft arm can legally fall back to K0 near the output limit. That time
+        # belongs in served throughput but cannot price the configured draft block.
+        if t["k"] == 0:
+            continue
+        if t["k"] != arm:
+            raise ValueError(f"{path}: expected fixed K{arm}, got K{t['k']}")
+        records = batches.get(batch, [])
+        if not valid_batch(t, records):
             continue
         if all(
             r["full_walk"] and r["extent"] == t["k"] and r["published"] == 1 + r["accepted"]
@@ -59,30 +67,34 @@ def replay(batches, costs, prior):
 
 def main():
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("ceiling", type=Path, help="forced ceiling log for one genre")
     parser.add_argument(
-        "cost_logs", type=Path, nargs="+", help="matched forced-K logs including ceiling"
+        "--arm",
+        metavar=("K", "LOG"),
+        nargs=2,
+        action="append",
+        required=True,
+        help="configured fixed arm and its log for one genre; widest arm supplies replay walks",
     )
     parser.add_argument("-c", "--concurrency", type=int, required=True)
     args = parser.parse_args()
-    batches = list(full_batches(args.ceiling, args.concurrency))
-    ceiling = {r["k"] for r, _ in batches}
-    if len(ceiling) != 1:
-        raise ValueError("need a nonempty fixed-ceiling panel")
-    max_k = ceiling.pop()
-    timings = {}
-    for path in args.cost_logs:
-        samples = [t for t, _ in full_batches(path, args.concurrency)]
-        arms = {t["k"] for t in samples}
-        if len(arms) != 1:
-            raise ValueError(f"{path}: need one timed forced arm")
-        k = arms.pop()
-        if k in timings or k > max_k:
-            raise ValueError(f"{path}: duplicate arm or arm wider than ceiling")
-        timings[k] = samples
-    if len(timings) < 2 or max_k not in timings:
-        raise ValueError("measure the ceiling and at least one shorter arm")
     c = args.concurrency
+    arms = {}
+    for k, path in args.arm:
+        arm = int(k)
+        if arm not in range(1, 8) or arm in arms:
+            parser.error(f"expected a unique drafting arm K1-K7, got K{k}")
+        arms[arm] = Path(path)
+    if len(arms) < 2:
+        parser.error("measure the ceiling and at least one shorter arm")
+    timings = {}
+    max_k = max(arms)
+    for arm, path in arms.items():
+        samples = list(full_batches(path, c, arm))
+        if not samples:
+            raise ValueError(f"{path}: no full-extent timed K{arm} batches")
+        timings[arm] = [t for t, _ in samples]
+        if arm == max_k:
+            batches = samples
     # Normalize to the narrow measured arm's median misses per verification column. The
     # reference differs from production's first incumbent; this is a sensitivity analysis.
     base = min(timings)

@@ -14,6 +14,9 @@ OPS = ("bf16_projection", "hyper_connection", "fp8_mixer_out", "moe_route")
 CELLS = {"off": (1, 4, 8, 12), "on": (1, 2, 4)}
 GENRES = ("prose", "code")
 MAX_EXCLUDED_BATCH_SHARE = 0.05
+MIN_FULL_C_TOKENS = 64
+MIN_FULL_C_SHARE = 0.5
+MAX_REPEAT_SPREAD = 0.05
 
 
 def panel_requests(c):
@@ -95,7 +98,31 @@ def valid_batch(t, rounds):
     )
 
 
-def timing(path, c, genre):
+def wave_exposure(requests, full, planned_waves):
+    members = defaultdict(list)
+    for r in requests:
+        wave = r["wave"]
+        if wave not in range(planned_waves):
+            raise ValueError(f"unexpected wave {wave} in aggregate")
+        members[wave].append(r)
+    full_tokens = Counter()
+    for r in full:
+        full_tokens[r["id"]] += r["published"]
+    return [
+        dict(
+            wave=wave,
+            requests=len(members[wave]),
+            min_full_c_tokens=min((full_tokens[r["id"]] for r in members[wave]), default=0),
+            min_full_c_share=min(
+                (full_tokens[r["id"]] / max(1, r["output_tokens"]) for r in members[wave]),
+                default=0,
+            ),
+        )
+        for wave in range(planned_waves)
+    ]
+
+
+def timing(path, c, genre, *, planned_waves=None):
     data = rows(path)
     requests = [r for r in data if r["type"] == "request"]
     ids = {r["id"] for r in requests}
@@ -113,6 +140,13 @@ def timing(path, c, genre):
     all_rounds = [r for batch in batches.values() for r in batch]
     excluded = len(full_ids) - len(full_times)
     excluded_share = excluded / len(full_ids) if full_ids else 1.0
+    exposure = wave_exposure(requests, full, planned_waves) if planned_waves is not None else []
+    sufficient = all(
+        w["requests"] == c
+        and w["min_full_c_tokens"] >= MIN_FULL_C_TOKENS
+        and w["min_full_c_share"] >= MIN_FULL_C_SHARE
+        for w in exposure
+    )
     per_arm = {}
     for k in sorted({t["k"] for t in full_times.values()}):
         trials = [r for r in full if r["k"] == k and r["extent"] == k and k > 0 and r["full_walk"]]
@@ -143,7 +177,9 @@ def timing(path, c, genre):
         valid_full_batch_times=len(full_times),
         excluded_full_batches=excluded,
         excluded_full_batch_share=excluded_share,
-        comparable=bool(full_times) and excluded_share <= MAX_EXCLUDED_BATCH_SHARE,
+        wave_exposure=exposure,
+        sufficient_full_c_exposure=sufficient,
+        comparable=bool(full_times) and excluded_share <= MAX_EXCLUDED_BATCH_SHARE and sufficient,
         full_accepted=mean(r["accepted"] for r in full) if full else None,
         all_accepted=mean(r["accepted"] for r in all_rounds) if all_rounds else None,
         all_published=mean(r["published"] for r in all_rounds) if all_rounds else None,
@@ -159,15 +195,19 @@ def speed(root):
     for c in CELLS[mode]:
         for genre in GENRES:
             name = f"c{c}-{genre}.spec.jsonl"
-            data = {arm: timing(root / arm / name, c, genre) for arm in ("A1", "B1", "B2", "A2")}
-            if any(session["requests"] != panel_requests(c) for session in data.values()):
-                raise ValueError(f"{name}: need exactly {panel_requests(c)} requests per session")
+            data = {
+                arm: timing(root / arm / name, c, genre, planned_waves=panel_requests(c) // c)
+                for arm in ("A1", "B1", "B2", "A2")
+            }
             if any(not s["comparable"] or not s["published_per_device_ms"] for s in data.values()):
                 emit(
                     cell=name,
                     sessions=data,
                     status="inconclusive",
+                    reason="insufficient or invalid full-C telemetry",
                     max_excluded_full_batch_share=MAX_EXCLUDED_BATCH_SHARE,
+                    min_full_c_tokens=MIN_FULL_C_TOKENS,
+                    min_full_c_share=MIN_FULL_C_SHARE,
                 )
                 failed = True
                 continue
@@ -175,16 +215,28 @@ def speed(root):
             spread = max(abs(a2 - a1) / mean((a1, a2)), abs(b2 - b1) / mean((b1, b2)))
             pairs = [b1 / a1 - 1, b2 / a2 - 1]
             regression = all(x < -spread for x in pairs)
+            status = "comparable"
+            reason = None
+            if regression:
+                status = "regression"
+                reason = "both paired losses exceed repeat spread"
+            elif spread > MAX_REPEAT_SPREAD:
+                status = "inconclusive"
+                reason = "excessive repeat spread"
+            elif all(x < 0 for x in pairs):
+                status = "inconclusive"
+                reason = "both pairs lose but not beyond repeat spread"
             emit(
                 cell=name,
                 sessions=data,
-                status="regression" if regression else "comparable",
+                status=status,
+                reason=reason,
                 branch_rate_delta_pct=100 * (mean((b1, b2)) / mean((a1, a2)) - 1),
                 pair_rate_delta_pct=[100 * x for x in pairs],
                 repeat_spread_pct=100 * spread,
                 consistent_regression=regression,
             )
-            failed |= regression
+            failed |= status != "comparable"
     return int(failed)
 
 
