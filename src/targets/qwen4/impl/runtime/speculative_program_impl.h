@@ -11,10 +11,10 @@ void Program::initialize_speculative(Lane lane, RestorePhase phase) {
         auto& calibration  = state_.dflash_lane(lane);
         const auto pending = calibration.pending;
         runtime::AdaptiveDraftState prior;
+        prior.law = draft_law(open_control(lane).sampling);
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
         if (phase == RestorePhase::AppendTurn && adaptive_width()) {
-            prior = runtime::adaptive_turn_prior(calibration.adaptive,
-                                                 draft_law(sampling_config(lane)));
+            prior = runtime::adaptive_turn_prior(calibration.adaptive, prior.law);
         }
 #endif
         calibration          = {};
@@ -58,10 +58,9 @@ void Program::force_adaptive_arm(std::optional<std::int32_t> arm) {
     forced_adaptive_arm_ = arm;
 }
 
-runtime::AdaptiveDraftLaw Program::draft_law(const ops::SamplingConfig& config) noexcept {
-    if (config.temperature <= 0.0F) { return runtime::AdaptiveDraftLaw::Greedy; }
-    return config.p_less != 0 ? runtime::AdaptiveDraftLaw::PLess
-                              : runtime::AdaptiveDraftLaw::Sampled;
+runtime::AdaptiveDraftLaw Program::draft_law(const LaneSampling& sampling) noexcept {
+    if (sampling.temperature <= 0.0F) { return runtime::AdaptiveDraftLaw::Greedy; }
+    return sampling.p_less ? runtime::AdaptiveDraftLaw::PLess : runtime::AdaptiveDraftLaw::Sampled;
 }
 
 std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const std::int64_t> room) {
@@ -152,8 +151,7 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
         any_room            = any_room || draft_room[row] > 0;
         pending_lanes_[row] = lanes[row];
         if (adaptive_width()) {
-            auto& evidence = state_.dflash_lane(lanes[row]).adaptive;
-            evidence.law   = draft_law(config);
+            const auto& evidence = state_.dflash_lane(lanes[row]).adaptive;
             if (speculation_log_) { prior_hazard_exposure_[row] = evidence.hazard_exposure[0]; }
             pending_length = std::max(pending_length, state_.committed(lanes[row]));
         }

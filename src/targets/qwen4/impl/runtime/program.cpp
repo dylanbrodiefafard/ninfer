@@ -1374,7 +1374,22 @@ void Program::restore_lane(Lane lane, std::span<const std::int32_t> prefix,
 void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
     LaneControl& control = open_control(lane);
     validate_sampling(sampling);
+    const auto law = draft_law(sampling);
+    if (dflash_ && pending_batch_ && state_.dflash_lane(lane).adaptive.law != law) {
+        throw std::logic_error("qwen4 cannot change the sampling law mid-round");
+    }
     control.sampling = sampling;
+    if (dflash_) {
+        auto& calibration = state_.dflash_lane(lane);
+        if (calibration.adaptive.law != law) {
+            // A law change is a request-control operation, not part of a decode attempt.
+            // Pending context features belong to the committed tokens, not the sampler.
+            const auto pending       = calibration.pending;
+            calibration              = {};
+            calibration.pending      = pending;
+            calibration.adaptive.law = law;
+        }
+    }
 }
 
 void Program::set_allowed_tokens(Lane lane, std::span<const std::uint32_t> words,

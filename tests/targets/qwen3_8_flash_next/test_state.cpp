@@ -217,18 +217,19 @@ void versioned_dflash_continuation() {
     expect(dflash.adaptive.hazard_failures[0] == 0.5F && dflash.adaptive.hazard_exposure[0] == 2.5F,
            "current continuation transports request hazard evidence");
 
-    // Both legacy layouts zeroed the unused word. Preserve a numerically plausible payload,
-    // which is not sufficient to distinguish old hazard units from the current units.
-    constexpr std::uint32_t kLegacyWord = 0;
-    auto* tag = static_cast<std::byte*>(image.data()) + image.size() - sizeof(kLegacyWord);
-    std::memcpy(tag, &kLegacyWord, sizeof(kLegacyWord));
+    // Plausible hazard values cannot distinguish the unversioned footer or the immediately
+    // preceding version (which did not encode the sampling law) from the current schema.
     dflash.adaptive.hazard_exposure[0] = 7.0F;
-    bool rejected                      = false;
-    try {
-        state.unpack_continuation(lane, image.data(), device.stream);
-    } catch (const std::invalid_argument&) { rejected = true; }
-    expect(rejected && dflash.adaptive.hazard_exposure[0] == 7.0F,
-           "legacy image is rejected without replacing live hazard evidence");
+    for (const std::uint32_t version : {0U, 0x51440001U}) {
+        auto* tag = static_cast<std::byte*>(image.data()) + image.size() - sizeof(version);
+        std::memcpy(tag, &version, sizeof(version));
+        bool rejected = false;
+        try {
+            state.unpack_continuation(lane, image.data(), device.stream);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected && dflash.adaptive.hazard_exposure[0] == 7.0F,
+               "legacy image is rejected without replacing live hazard evidence");
+    }
 }
 
 int main() {
