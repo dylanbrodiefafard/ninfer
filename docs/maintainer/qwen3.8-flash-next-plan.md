@@ -473,9 +473,11 @@ after each target layer's MoE inject (not an HC read).
   9-15%; this model predicts every speculative arm loses at C=4. That is a study projection,
   not the native result. Native DFlash2 runs K in 0..7 (block 8); adaptive drafting uses the
   shared online picker (`src/runtime/generation/adaptive_draft.h`, timed arm exploration) up to
-  K3 on the primary alone and K5 with the R9700 helper. The fixed-arm measurements below
-  ([primary alone](#per-batch-speculation-table-2026-11-16),
-  [helper](#helper-placement-table-2026-11-20)) set those ceilings.
+  K3 on the primary alone, or K7 at compact C1–C2 and K5 at C3–C12 with the R9700 helper.
+  The FX1 fixed-arm grid below seeds timing and pooled hazard estimates; missing arms are
+  fitted online. Confirmed cells stay measured until expiry and exploration is adjacent to
+  the current arm. The time model compares replays at the first clean incumbent's miss density
+  for that batch, using a 30 µs/miss correction bounded to ±25% of the measured time.
 
 ### Native DFlash2 qualification status
 
@@ -600,9 +602,10 @@ raw/Zstd SSD transport current/rewrite/rollback images
 and QSA pages byte-for-byte. Engine tests cover fixed/adaptive streamed logprobs, caller stops,
 cancellation, retained lanes, RAM/SSD reuse and source-preserving disposable turns. Live RAM
 suspension preserves standard and p-less sampled IDs, calibration, counts and cumulative request
-statistics through physical-lane changes and in-place/relocated credit growth. New requests,
-including VRAM/RAM/SSD prefix hits, reset both hazard and draft-temperature calibration and
-statistics; live Decoding restore preserves them. The Engine-wide picker excludes timing
+statistics through physical-lane changes and in-place/relocated credit growth. New requests reset
+proposal-temperature calibration and statistics. An append at the same committed conversation
+frontier in VRAM/RAM/SSD with an unchanged sampling law keeps one quarter of the hazard evidence;
+other prefix reuse resets it. Live Decoding restore preserves it undiminished. The Engine-wide picker excludes timing
 samples submitted during KV transfers, including direct device-to-SSD spills; clean K0
 replays still train the timing model. Context checkpoints
 remain unsupported even when DFlash2 is active.

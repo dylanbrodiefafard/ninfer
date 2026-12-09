@@ -119,8 +119,8 @@ tokens and the optimized proposal head when its companion is present. Otherwise 
 off. `--spec none` explicitly disables it; explicit `--spec dflash` settings override the defaults.
 Qwen3.8-27B NVFP4 DFlash2 supports chain windows from one to seven. Flash-Next supports K=0..7,
 including root-only K0 and automatic chain width K+1; adaptive drafting uses the same online
-picker as the 27B over arms K0 up to a startup ceiling of K3 on the primary alone, or K5 with the
-expert helper. Its full shared FP8 head is used; `--lm-head-draft` and `--dflash-verify-width` are rejected.
+picker over arms K0 through K3 on the primary alone, or with the expert helper, through K7 at
+compact C1–C2 and K5 at C3–C12. Its full shared FP8 head is used; `--lm-head-draft` and `--dflash-verify-width` are rejected.
 Qwen4-35B-A3B runs its causal DFlash2 companion the same way, with a K7 startup ceiling and the
 full shared head.
 MTP execution is disabled in the Engine,
@@ -410,8 +410,8 @@ Flash-Next processes a prompt in 16,384-token super-chunks of `--prefill-chunk`-
 layer-major so that a layer's streamed expert records serve every sub-chunk; Qwen4-35B-A3B, which
 streams no records, prefills one `--prefill-chunk` sub-chunk per super-chunk. The super-chunk is
 the unit between which other requests decode and a short prompt may start. A complete DFlash2 companion enables adaptive drafting automatically with a full shared
-proposal head and a startup ceiling: K3 for Flash-Next on the primary alone, K5 with
-`--expert-helper-pci`, and K7 for Qwen4-35B-A3B. `--spec none` disables it; `--spec dflash --draft-tokens K` fixes K
+proposal head: K3 for Flash-Next on the primary alone, K7 at compact C1–C2 and K5 at C3–C12
+with `--expert-helper-pci`, and K7 for Qwen4-35B-A3B. `--spec none` disables it; `--spec dflash --draft-tokens K` fixes K
 in [0,7] (the drafter's block of eight bounds it), and `--adaptive-draft` turns that value into
 the ceiling. Each round runs one shared arm in [K0, ceiling], chosen by the online picker the
 Qwen3.8-27B also uses: it maximizes the batch's expected published tokens per second, with the

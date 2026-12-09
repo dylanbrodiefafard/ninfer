@@ -2247,9 +2247,9 @@ arm's hazard ratio), so a table move changes a prediction only through its prior
 prior counts 16 trials. The speculation log's timing record gains `explored` and `time_source`.
 The Engine samples copy readiness before replay submission: overlapping RAM/SSD restores,
 retained saves and direct SSD spills do not train the time model, and clean K0 replays do.
-The Qwen4-family DFlash continuation schema tags the absolute exposure layout. Live resume
-preserves same-request evidence; VRAM, RAM and SSD prefix reuse by a new request resets it
-because the sampling law and the continuation's content can change.
+The Qwen4-family DFlash continuation schema tags the absolute exposure layout and records the
+sampling law. Live resume preserves same-request evidence. Qwen4-35B resets it for new requests;
+Flash-Next can carry discounted evidence on a same-law append at the full committed frontier.
 
 **Validation** (adaptive only; the fixed arms are unaffected and the earlier runs remain the
 baseline). lanes-bench, p-less 1.5, 4,096-token prompts, 1,024 outputs per row, 600K NVFP4 pool,

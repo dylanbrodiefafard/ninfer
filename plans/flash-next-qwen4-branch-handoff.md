@@ -19,9 +19,11 @@ recorded.
    output and continuation tests bitwise identical (§9.4). Everything below came later.
 2. **Speculation policy** (`27031ab6d`, `fc735d840`): the shared online draft-width picker
    (`src/runtime/generation/adaptive_draft.h`) replaced Flash-Next's static speculation tables and
-   step-down windows. Ceilings are unchanged: K3 on the primary alone, K5 with the helper. The
-   continuation codec carries a request's hazard evidence for live RAM suspension/resume. A new
-   request calibrates afresh even on a VRAM, RAM or SSD prefix hit. The round-time model and
+   step-down windows. The primary stays at K3; with the helper the ceiling is K7 at compact
+   C1–C2 and K5 at C3–C12. Flash-Next uses FX1 timing and hazard priors, probes adjacent arms,
+   and corrects for expert-tail misses. Live resume preserves all evidence. A new request gets
+   one quarter of the preceding turn's hazard evidence only when it appends at the committed
+   frontier in VRAM/RAM/SSD with the same sampling law; draft temperature resets on every turn. The round-time model and
    absolute hazard units (`plans/qwen4-35b-a3b.md` §9.17) apply to Flash-Next too. Observations
    submitted during KV copies are excluded from the time model, including direct SSD spills and
    cancelled or failed copy holds whose fences have not settled. Clean K0 replays are eligible. DFlash images and SSD fingerprints carry a schema tag; move
