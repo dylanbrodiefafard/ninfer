@@ -1258,6 +1258,7 @@ void ServeMetrics::attach(const ServeOptions& options, const ninfer::LoadSummary
     }
     startup->engine_labels = {
         {"adaptive_draft", yn(options.speculative.adaptive_draft)},
+        {"dflash_confidence_gate", yn(options.speculative.dflash_confidence_gate)},
         {"auth", yn(!options.api_key.empty())},
         {"context_checkpoints", checkpoints},
         {"cors", yn(options.enable_cors)},

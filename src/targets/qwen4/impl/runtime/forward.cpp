@@ -32,6 +32,7 @@
 #include "ninfer/ops/stream_mean.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/token_logprobs.h"
+#include "targets/qwen4/impl/runtime/confidence_gate.h"
 
 #include <algorithm>
 #include <chrono>
@@ -526,6 +527,10 @@ std::size_t Forward::graph_count(const ForwardOptions& options, std::int32_t lan
         for (std::int32_t rows = 1; rows <= lanes; ++rows) {
             count += 3U * static_cast<std::size_t>(options.verify_width_for(rows));
         }
+        const auto c1 = options.verify_width_for(1);
+        if (options.confidence_threshold > 0.0F && c1 > 2) {
+            count += static_cast<std::size_t>(c1 - 2) + static_cast<std::size_t>(c1 - 1);
+        }
     }
     return count;
 }
@@ -605,7 +610,8 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder, Exp
         }
         spec_ingress_staging_.emplace(sizeof(SpecIngress));
         spec_egress_staging_.emplace(sizeof(SpecEgress));
-        if (options_.capture_proposal_confidence) {
+        if (options_.capture_proposal_confidence ||
+            (options_.confidence_threshold > 0.0F && options_.verify_width_for(1) > 2)) {
             const auto elems = SpeculativeRows::kProposalCandidates *
                                static_cast<std::size_t>(options_.max_verify_width - 1) *
                                static_cast<std::size_t>(state_.lanes());

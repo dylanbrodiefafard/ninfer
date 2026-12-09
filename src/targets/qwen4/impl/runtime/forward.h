@@ -64,6 +64,8 @@ enum class ExpertStaging : std::uint8_t { Disabled, Enabled };
 
 struct ForwardOptions {
     bool capture_proposal_confidence = false;
+    // Flash-Next C1 only. Zero keeps the fused proposal/verification graph.
+    float confidence_threshold = 0.0F;
     // Widest sub-chunk, in [1, ops::kMoeMaxTokens]: the token count each layer's Ops take at once.
     // Per-call activations and workspaces are sized for it.
     std::int32_t max_chunk_tokens = 4096;
@@ -280,6 +282,7 @@ struct SpeculativeRows {
     // Root constraint failures only; hypothetical failures clip counts and retry at the root.
     std::span<const std::exception_ptr> row_errors;
     std::span<const float> calibration;
+    std::span<const std::int32_t> verified_extents;
     // Optional pinned selector probabilities [candidate, draft column, compact row]. Valid
     // until the next speculative replay; not part of the published token packet.
     static constexpr std::size_t kProposalCandidates = 16;
@@ -456,7 +459,8 @@ public:
                                             std::span<const ops::SamplingConfig> configs,
                                             std::int32_t k, std::span<const std::int32_t> extents,
                                             RoundLogprobs logprobs,
-                                            std::span<const qwen3_6::OutputSession* const> outputs);
+                                            std::span<const qwen3_6::OutputSession* const> outputs,
+                                            bool allow_confidence_gate = false);
     // Publishes each row's prefix of the pending speculate() round and commits it (commit_verify's
     // contract). Graph B counted every produced token of a positive-temperature row with token
     // counts, exactly once; a row published short of its produced count has the unpublished
@@ -792,7 +796,9 @@ private:
     // the rows' deferred prefixes applied; Failed marks lanes that had one ambiguous.
     enum class RoundOutcome : std::uint8_t { Completed, Failed };
     void settle_round_prefixes(std::span<const std::int32_t> lanes, RoundOutcome outcome);
-    void enqueue_spec_a(std::int32_t width, std::int32_t rows);
+    enum class SpecPath : std::uint8_t { Fused, Split };
+    void enqueue_spec_proposal(std::int32_t width, std::int32_t rows, SpecPath path);
+    void enqueue_spec_a(std::int32_t width, std::int32_t rows, SpecPath path);
     void enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchange_masks);
     void capture_spec_graphs();
     void require_resolved() const;
@@ -995,6 +1001,9 @@ private:
     // Graph B has an unmasked and a mask-exchange topology per (K, batch).
     std::vector<DecodeGraphDefinition> spec_a_definitions_, spec_b_definitions_;
     std::vector<DecodeGraphExecutable> spec_a_graphs_, spec_b_graphs_;
+    // Extra C1 shapes only, indexed by K. All capture the same ingress and proposal addresses.
+    std::vector<DecodeGraphDefinition> spec_proposal_definitions_, spec_verify_a_definitions_;
+    std::vector<DecodeGraphExecutable> spec_proposal_graphs_, spec_verify_a_graphs_;
     // Licensed views differ from the raw egress when a matcher rejects a hypothetical
     // node. Keep raw sampled counts for exact token-count rollback during resolution.
     std::array<std::int32_t, kMaxLanes> licensed_counts_{}, licensed_accepted_{};

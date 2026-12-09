@@ -56,7 +56,7 @@ def validate_timing(row):
     if not (
         row["batch"] > 0
         and 1 <= row["c"] <= 12
-        and 0 <= row["k"] <= 7
+        and 0 <= row["k"] <= row.get("draft_k", row["k"]) <= 7
         and type(row["helper"]) is bool
         and type(row["split"]) is bool
         and type(row["valid"]) is bool
@@ -67,6 +67,7 @@ def validate_timing(row):
 
 def validate_row(row):
     k, a, n, extent = (row[key] for key in ("k", "accepted", "published", "extent"))
+    draft_k = row.get("draft_k", k)
     if not (
         row["id"] > 0
         and row["batch"] > 0
@@ -74,8 +75,8 @@ def validate_row(row):
         and type(row["helper"]) is bool
         and type(row["full_walk"]) is bool
         and 0 <= row["sampler"] < len(SAMPLERS)
-        and len(row["top1"]) == k
-        and 0 <= a <= extent <= k <= 7
+        and len(row["top1"]) == draft_k
+        and 0 <= a <= extent <= k <= draft_k <= 7
         and a <= n <= extent + 1
         and all(math.isfinite(q) and 1 / 16 - 1e-6 <= q <= 1.0 for q in row["top1"])
     ):
@@ -276,6 +277,7 @@ class Analysis:
 
         if not all(
             row["sampler"] == 1
+            and row.get("draft_k", k) == k
             and row["full_walk"]
             and row["extent"] == k
             and row["published"] == row["accepted"] + 1

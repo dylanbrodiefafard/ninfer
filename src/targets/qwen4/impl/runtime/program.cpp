@@ -1,6 +1,7 @@
 #include "targets/qwen4/impl/runtime/program.h"
 
 #include NINFER_QWEN4_LEAF_MODEL
+#include "targets/qwen4/impl/runtime/confidence_gate.h"
 #include "targets/qwen4/impl/runtime/graph_memory.h"
 
 #include "artifact/materializer.h"
@@ -46,10 +47,15 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 
 void validate_speculative_options(const SpeculativeOptions& options) {
     validate_speculative_backend(options.backend);
+#if !NINFER_QWEN4_LEAF_EXPERT_HELPER
+    if (options.dflash_confidence_gate) {
+        throw std::invalid_argument("--dflash-confidence-gate requires Flash-Next DFlash2");
+    }
+#endif
     if (options.backend == SpeculativeBackend::None) {
         if (options.draft_tokens != 0 || options.adaptive_draft ||
             options.proposal_head != ProposalHead::Full || options.dflash_verify_width != 0 ||
-            options.dflash_p_less_draft_temperature) {
+            options.dflash_confidence_gate || options.dflash_p_less_draft_temperature) {
             throw std::invalid_argument("qwen4 speculation options require --spec dflash");
         }
         return;
@@ -173,6 +179,11 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
         forward.max_verify_width = round_width(options);
         forward.dflash_features  = DflashExecution::Enabled;
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
+        if (options.speculative.dflash_confidence_gate) {
+            forward.confidence_threshold = options.expert_helper_pci
+                                               ? picker_prior::kHelperConfidenceThreshold
+                                               : picker_prior::kPrimaryConfidenceThreshold;
+        }
         if (options.speculative.adaptive_draft && options.expert_helper_pci) {
             for (std::int32_t rows = 1; rows <= options.lanes; ++rows) {
                 forward.verify_width_by_batch.at(static_cast<std::size_t>(rows - 1)) =

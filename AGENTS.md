@@ -108,7 +108,9 @@ directly from VRAM to SSD before its lane is released, and SSD restores never ne
 Its optional DFlash2 companion enables chain-only K0–7 speculation with the full shared proposal
 head: the shared online picker chooses each round's arm up to the default adaptive ceiling of the
 running placement (K3 on the primary alone; with the helper, K7 at compact C1–C2 and K5 at
-C3–C12). Other arms run as explicitly fixed arms. Complete retained, RAM and SSD continuations
+C3–C12). Other arms run as explicitly fixed arms. With the opt-in `--dflash-confidence-gate`,
+compact C1 sampled rounds can verify a shorter prefix of the selected draft; greedy rounds,
+measurement and exploration, and C2–C12 keep their existing behavior. Complete retained, RAM and SSD continuations
 include cyclic draft context and pending features. An append at the exact committed conversation
 frontier retains one quarter of the preceding turn's hazard evidence under the same sampling law;
 other prefix hits reset it. Every new request resets draft-temperature calibration and statistics;

@@ -4,13 +4,13 @@
 // record Ops fold each row's deferred GDN prefix, read from the descriptors prepare_verify writes
 // into the verify ingress that graph A uploads.
 
-void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
-    feature_offset_  = 0;
-    feature_columns_ = width * rows;
+void Forward::enqueue_spec_proposal(std::int32_t width, std::int32_t rows, SpecPath path) {
     CUDA_CHECK(cudaMemcpyAsync(verify_.spec_ingress.data, spec_ingress_staging_.value().data(),
                                sizeof(SpecIngress), cudaMemcpyHostToDevice, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(verify_.ingress.data, verify_ingress_staging_.value().data(),
-                               sizeof(VerifyIngress), cudaMemcpyHostToDevice, stream_));
+    if (path == SpecPath::Fused) {
+        CUDA_CHECK(cudaMemcpyAsync(verify_.ingress.data, verify_ingress_staging_.value().data(),
+                                   sizeof(VerifyIngress), cudaMemcpyHostToDevice, stream_));
+    }
     const Tensor lanes = at(verify_.spec_ingress, offsetof(SpecIngress, lanes), DType::I32, {rows});
     const Tensor append_counts =
         at(verify_.spec_ingress, offsetof(SpecIngress, append_counts), DType::I32, {rows});
@@ -22,7 +22,6 @@ void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
     drafter_->backup_context(backup_slots, verify_.context_key_backup, verify_.context_value_backup,
                              rows);
     drafter_->append_pending(append_positions, append_counts, lanes);
-    const SubChunk chunk = verify_batch(width, rows);
     if (width > 1) {
         const Tensor anchors =
             at(verify_.spec_ingress, offsetof(SpecIngress, anchors), DType::I32, {rows});
@@ -42,8 +41,13 @@ void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
         Tensor selector_q(verify_.selector_q.data, DType::FP32, {candidates, width - 1, rows});
         drafter_->propose(width, anchors, frontiers, valid, lanes, configs, drafts, selector_ids,
                           selector_q, draft_head_done_.value().get());
-        Tensor ids = chunk.token_ids.view({width, rows});
-        ops::speculative_prepare_verify_ids(anchors, drafts, extents, ids, stream_);
+        if (path == SpecPath::Split) {
+            CUDA_CHECK(cudaMemcpyAsync(proposal_q_staging_->data(), selector_q.data,
+                                       selector_q.bytes(), cudaMemcpyDeviceToHost, stream_));
+        } else {
+            Tensor ids = verify_batch(width, rows).token_ids.view({width, rows});
+            ops::speculative_prepare_verify_ids(anchors, drafts, extents, ids, stream_);
+        }
         auto& host = *static_cast<SpecEgress*>(spec_egress_staging_.value().data());
         CUDA_CHECK(cudaMemcpyAsync(host.drafts.data(), drafts.data, drafts.bytes(),
                                    cudaMemcpyDeviceToHost, stream_));
@@ -52,6 +56,20 @@ void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
     // graph dependency and cannot fence the pinned draft packet for CPU n-gram lookup.
     CUDA_CHECK(
         cudaEventRecordWithFlags(drafts_ready_.value().get(), stream_, cudaEventRecordExternal));
+}
+
+void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows, SpecPath path) {
+    if (path == SpecPath::Split) {
+        CUDA_CHECK(cudaMemcpyAsync(verify_.spec_ingress.data, spec_ingress_staging_.value().data(),
+                                   sizeof(SpecIngress), cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(verify_.ingress.data, verify_ingress_staging_.value().data(),
+                                   sizeof(VerifyIngress), cudaMemcpyHostToDevice, stream_));
+    } else {
+        enqueue_spec_proposal(width, rows, SpecPath::Fused);
+    }
+    feature_offset_        = 0;
+    feature_columns_       = width * rows;
+    const SubChunk chunk   = verify_batch(width, rows);
     const Tensor canonical = state_.ple_history();
     CUDA_CHECK(cudaMemcpyAsync(verify_.ple_states.data, canonical.data, canonical.bytes(),
                                cudaMemcpyDeviceToDevice, stream_));
@@ -138,9 +156,9 @@ void Forward::enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchang
         ops::speculative_accept_greedy_drafts(
             target, packed_logits, drafts, extents, lengths, anchors, licensed, counts, accepted,
             kTokenDomain, configs, work_, stream_, &selector_ids, &selector_q, &calibration);
-        if (proposal_q_staging_) {
-            // Graph A produces the full Markov path even for clipped rows. The existing Graph B
-            // completion fence makes this numeric sidecar readable without a new host wait.
+        if (options_.capture_proposal_confidence) {
+            // A wider C1 proposal has the same contiguous prefix. The copy only overwrites
+            // that prefix of the pinned packet, leaving the gated-off suffix for telemetry.
             CUDA_CHECK(cudaMemcpyAsync(proposal_q_staging_->data(), selector_q.data,
                                        selector_q.bytes(), cudaMemcpyDeviceToHost, stream_));
         }
@@ -171,6 +189,13 @@ void Forward::capture_spec_graphs() {
     spec_b_definitions_.resize(2 * size);
     spec_a_graphs_.resize(size);
     spec_b_graphs_.resize(2 * size);
+    if (options_.confidence_threshold > 0.0F && options_.verify_width_for(1) > 2) {
+        const auto c1 = static_cast<std::size_t>(options_.verify_width_for(1));
+        spec_proposal_definitions_.resize(c1);
+        spec_verify_a_definitions_.resize(c1);
+        spec_proposal_graphs_.resize(c1);
+        spec_verify_a_graphs_.resize(c1);
+    }
     for (std::int32_t k = 0; k < options_.max_verify_width; ++k) {
         for (std::int32_t rows = 1; rows <= state_.lanes(); ++rows) {
             if (k >= options_.verify_width_for(rows)) { continue; }
@@ -179,7 +204,24 @@ void Forward::capture_spec_graphs() {
                 static_cast<std::size_t>(rows - 1);
             capture_graph(
                 spec_a_definitions_[index], spec_a_graphs_[index],
-                [this, k, rows] { enqueue_spec_a(k + 1, rows); }, priority_stream_.value().get());
+                [this, k, rows] { enqueue_spec_a(k + 1, rows, SpecPath::Fused); },
+                priority_stream_.value().get());
+            if (rows == 1 && !spec_proposal_graphs_.empty()) {
+                const auto arm = static_cast<std::size_t>(k);
+                // The gate is used only from K>=2 and cannot trim the first hop.
+                if (k >= 2) {
+                    capture_graph(
+                        spec_proposal_definitions_[arm], spec_proposal_graphs_[arm],
+                        [this, k] { enqueue_spec_proposal(k + 1, 1, SpecPath::Split); },
+                        priority_stream_.value().get());
+                }
+                if (k >= 1) {
+                    capture_graph(
+                        spec_verify_a_definitions_[arm], spec_verify_a_graphs_[arm],
+                        [this, k] { enqueue_spec_a(k + 1, 1, SpecPath::Split); },
+                        priority_stream_.value().get());
+                }
+            }
             for (const bool exchange : {false, true}) {
                 const auto target_index = 2 * index + static_cast<std::size_t>(exchange);
                 capture_graph(
@@ -195,7 +237,8 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
                                    std::span<const std::int32_t> anchors,
                                    std::span<const ops::SamplingConfig> configs, std::int32_t k,
                                    std::span<const std::int32_t> extents, RoundLogprobs logprobs,
-                                   std::span<const qwen3_6::OutputSession* const> outputs) {
+                                   std::span<const qwen3_6::OutputSession* const> outputs,
+                                   bool allow_confidence_gate) {
     if (drafter_ == nullptr || speculative_pending_ || k < 0 || k >= options_.max_verify_width ||
         lanes.empty() || lanes.size() > static_cast<std::size_t>(state_.lanes()) ||
         k >= options_.verify_width_for(static_cast<std::int32_t>(lanes.size())) ||
@@ -207,8 +250,13 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         return output != nullptr && output->has_token_masks();
     });
     if (exchange_masks) { token_masks_->bind(outputs, configs); }
-    const auto width = k + 1;
-    const auto rows  = static_cast<std::int32_t>(lanes.size());
+    const auto draft_k       = k;
+    auto width               = k + 1;
+    const auto rows          = static_cast<std::int32_t>(lanes.size());
+    const auto& first_config = configs.front();
+    const bool gated = allow_confidence_gate && !spec_proposal_graphs_.empty() && rows == 1 &&
+                       k >= 2 && extents.front() > 0 && first_config.temperature > 0.0F &&
+                       (first_config.p_less == 0 || first_config.draft_temperature > 0.0F);
     std::array<std::int32_t, kMaxLanes> valid{};
     std::array<std::int32_t, kVerifyMaxColumns> ids{};
     auto& ingress = *static_cast<SpecIngress*>(spec_ingress_staging_.value().data());
@@ -258,39 +306,76 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
                 anchors[row];
         }
     }
-    const auto count = lanes.size() * static_cast<std::size_t>(width);
-    prepare_verify(lanes, std::span<const std::int32_t>(ids).first(count), width,
-                   std::span<const std::int32_t>(valid).first(lanes.size()));
-    const auto index = static_cast<std::size_t>(k) * static_cast<std::size_t>(state_.lanes()) +
-                       static_cast<std::size_t>(rows - 1);
-    auto& output     = *static_cast<SpecEgress*>(spec_egress_staging_.value().data());
+    auto count = lanes.size() * static_cast<std::size_t>(width);
+    if (!gated) {
+        prepare_verify(lanes, std::span<const std::int32_t>(ids).first(count), width,
+                       std::span<const std::int32_t>(valid).first(lanes.size()));
+    }
+    auto& output = *static_cast<SpecEgress*>(spec_egress_staging_.value().data());
     std::span<const qwen3_6::TokenMaskResult> mask_results;
     bool layers_submitted = false;
     try {
+        cudaStream_t priority = nullptr;
+        if (gated) {
+            CUDA_CHECK(cudaEventRecord(replay_start_.get(), stream_));
+            priority = fork_priority_stream();
+            spec_proposal_graphs_.at(static_cast<std::size_t>(draft_k)).launch(priority);
+            wait_after_warning(draft_head_done_.value().get(), drafts_ready_.value().get());
+            // The fence protects both the draft readback and rewriting the pinned ingress.
+            // C1 is a contiguous prefix, so all target graphs read the original proposal q
+            // directly, even when the target runs at a different K than the drafter.
+            const auto* q = static_cast<const float*>(proposal_q_staging_->data());
+            std::array<float, kDflashMaxK> top1{};
+            constexpr auto candidates = SpeculativeRows::kProposalCandidates;
+            for (std::size_t hop = 0; hop < static_cast<std::size_t>(extents.front()); ++hop) {
+                const auto* start = q + hop * candidates;
+                top1[hop]         = *std::max_element(start, start + candidates);
+            }
+            k = qwen4::confidence_extent(
+                std::span<const float>(top1).first(static_cast<std::size_t>(extents.front())),
+                options_.confidence_threshold);
+            width              = k + 1;
+            count              = static_cast<std::size_t>(width);
+            valid[0]           = width;
+            ingress.valid[0]   = width;
+            ingress.extents[0] = k;
+            std::copy_n(output.drafts.begin(), k, ids.begin() + 1);
+            prepare_verify(lanes, std::span<const std::int32_t>(ids).first(count), width,
+                           std::span<const std::int32_t>(valid).first(1));
+        }
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         if (helper_) {
             static_cast<void>(helper_->begin_round(rows, width, round_split(rows, width)));
         }
 #endif
-        CUDA_CHECK(cudaEventRecord(replay_start_.get(), stream_));
+        if (!gated) {
+            CUDA_CHECK(cudaEventRecord(replay_start_.get(), stream_));
+            priority = fork_priority_stream();
+        }
+        const auto index = static_cast<std::size_t>(k) * static_cast<std::size_t>(state_.lanes()) +
+                           static_cast<std::size_t>(rows - 1);
         feature_offset_  = 0;
         feature_columns_ = width * rows;
-        // Graph A's drafter runs beside the previous commit's GDN fold, which the graph waits for
-        // before its first target layer; stream_ resumes after the whole graph.
+        // The drafter can overlap the previous GDN fold. The target layers wait for it.
         layers_submitted = true;
-        spec_a_graphs_.at(index).launch(fork_priority_stream());
-        join_priority_stream();
-        // A K0 graph A runs no drafter, so it records no draft_head_done_, and its drafts_ready_
-        // follows only the ingress uploads.
-        if (k > 0) {
-            wait_after_warning(draft_head_done_.value().get(), drafts_ready_.value().get());
+        if (gated) {
+            spec_verify_a_graphs_.at(static_cast<std::size_t>(k)).launch(priority);
         } else {
-            CUDA_CHECK(cudaEventSynchronize(drafts_ready_.value().get()));
+            spec_a_graphs_.at(index).launch(priority);
+        }
+        join_priority_stream();
+        if (!gated) {
+            // A K0 graph A runs no drafter and records no draft_head_done_.
+            if (k > 0) {
+                wait_after_warning(draft_head_done_.value().get(), drafts_ready_.value().get());
+            } else {
+                CUDA_CHECK(cudaEventSynchronize(drafts_ready_.value().get()));
+            }
         }
         auto& verify_ingress = *static_cast<VerifyIngress*>(verify_ingress_staging_.value().data());
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             state_.set_dflash_pending_count(lanes[row], 0);
-            for (std::int32_t column = 1; column < width; ++column) {
+            for (std::int32_t column = 1; !gated && column < width; ++column) {
                 verify_ingress.tokens[row * static_cast<std::size_t>(width) +
                                       static_cast<std::size_t>(column)] =
                     column <= extents[row] ? output.drafts[row * static_cast<std::size_t>(k) +
@@ -376,9 +461,10 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             .calibration =
                 span(output.calibration, lanes.size() * static_cast<std::size_t>(k) *
                                              ops::kPLessProposalCalibrationTemperatureCount),
-            .proposal_q   = proposal_q_staging_ && k > 0
+            .verified_extents = span(ingress.extents, lanes.size()),
+            .proposal_q   = options_.capture_proposal_confidence && draft_k > 0
                                 ? std::span(static_cast<const float*>(proposal_q_staging_->data()),
-                                            lanes.size() * static_cast<std::size_t>(k) *
+                                            lanes.size() * static_cast<std::size_t>(draft_k) *
                                                 SpeculativeRows::kProposalCandidates)
                                 : std::span<const float>{},
             .logprobs     = span(output.logprobs, count),

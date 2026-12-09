@@ -51,13 +51,14 @@ json encode(const SpeculationLogRecord& record) {
         [](const auto& row) -> json {
             if constexpr (std::is_same_v<std::decay_t<decltype(row)>, LoggedSpeculationRound>) {
                 auto top1 = json::array();
-                for (const float q : std::span(row.top1).first(row.k)) { top1.push_back(q); }
+                for (const float q : std::span(row.top1).first(row.draft_k)) { top1.push_back(q); }
                 return {{"type", "round"},
                         {"id", row.request},
                         {"batch", row.batch},
                         {"c", row.concurrency},
                         {"helper", row.helper},
                         {"k", row.k},
+                        {"draft_k", row.draft_k},
                         {"extent", row.extent},
                         {"accepted", row.accepted},
                         {"published", row.published},
@@ -70,6 +71,7 @@ json encode(const SpeculationLogRecord& record) {
                                {"batch", row.batch},
                                {"c", row.concurrency},
                                {"k", row.k},
+                               {"draft_k", row.draft_k},
                                {"helper", row.helper},
                                {"split", row.split},
                                {"valid", row.valid},

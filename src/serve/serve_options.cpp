@@ -135,7 +135,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-request-mib N] [--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
            "[--kv-dtype bf16|int8|nvfp4] [--sage] [--keep-frac F] [--xattn-tau F] "
-           "[--spec none|dflash --draft-tokens N] "
+           "[--spec none|dflash --draft-tokens N] [--dflash-confidence-gate] "
            "[--adaptive-draft] "
            "[--dflash-verify-width N] [--dflash-p-less-draft-temperature T] "
            "[--default-max-tokens N] "
@@ -385,6 +385,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
         } else if (arg == "--adaptive-draft") {
             options.speculative.adaptive_draft = true;
+        } else if (arg == "--dflash-confidence-gate") {
+            options.speculative.dflash_confidence_gate = true;
         } else if (arg == "--dflash-verify-width") {
             options.speculative.dflash_verify_width =
                 static_cast<std::uint32_t>(parse_nonnegative_int(

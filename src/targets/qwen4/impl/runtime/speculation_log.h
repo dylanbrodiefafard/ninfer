@@ -28,7 +28,8 @@ struct LoggedSpeculationRound {
     std::uint64_t batch     = 0;
     std::size_t concurrency = 0;
     bool helper             = false;
-    std::size_t k           = 0;
+    std::size_t k           = 0; // verification arm
+    std::size_t draft_k     = 0;
     std::int32_t extent     = 0;
     std::int32_t accepted   = 0;
     std::int32_t published  = 0;
@@ -54,7 +55,8 @@ struct LoggedSpeculationRequest {
 struct LoggedRoundTiming {
     std::uint64_t batch     = 0;
     std::size_t concurrency = 0;
-    std::size_t k           = 0;
+    std::size_t k           = 0; // verification arm
+    std::size_t draft_k     = 0;
     bool helper             = false;
     bool split              = false;
     // False when the round's device stamps were not in stream order: its per-card times are 0.

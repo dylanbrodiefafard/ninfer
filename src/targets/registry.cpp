@@ -248,6 +248,10 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     artifact::Reader reader = timed_startup_phase(
         "artifact-open", [&] { return artifact::Reader(options.artifact_path); });
     const auto& identity = reader.identity();
+    if (options.speculative.dflash_confidence_gate &&
+        identity.model_id != Qwen3_8FlashNext::model_id) {
+        throw std::invalid_argument("--dflash-confidence-gate requires Flash-Next DFlash2");
+    }
     if (identity.model_id == Qwen3_6_27B::model_id) {
         return construct_registered<Qwen3_6_27B, LoadedQwen3_6_27B, Qwen3_6_27BInstance>(
             options, device, reader, load_start, Qwen3_6_27B::target_key);

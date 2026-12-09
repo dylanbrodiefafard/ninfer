@@ -182,7 +182,7 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
         pending_extents_[row] =
             static_cast<std::int32_t>(std::min<std::int64_t>(k, draft_room[row]));
     }
-    pending_k_           = k;
+    pending_draft_k_     = k;
     pending_speculative_ = dflash_ != nullptr;
     if (dflash_ == nullptr) {
         decode(lanes, anchors, std::span<std::int32_t>(ordinary_tokens_).first(lanes.size()),
@@ -209,13 +209,21 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
                 std::span<const float>(ordinary_top_logprobs_).first(lanes.size() * kTopLogprobs)};
     } else {
         upload_masks();
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+        // Cold measurements and probes must observe the uncensored arm.
+        const bool allow_gate = !adaptive_width() || pending_incumbent_;
+#else
+        constexpr bool allow_gate = false;
+#endif
         pending_round_ = forward_.speculate(
             lanes, anchors,
             std::span<const ops::SamplingConfig>(round_sampling_).first(lanes.size()), k,
             std::span<const std::int32_t>(pending_extents_).first(lanes.size()), logprobs,
-            std::span<const qwen3_6::OutputSession* const>(outputs).first(lanes.size()));
+            std::span<const qwen3_6::OutputSession* const>(outputs).first(lanes.size()),
+            allow_gate);
         for (const auto lane : lanes) { clear_allowed_tokens(lane); }
     }
+    pending_k_     = pending_round_.width - 1;
     pending_batch_ = true;
     return pending_round_;
 }
@@ -239,7 +247,9 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
                        .sides          = forward_.last_round_sides()};
         round_timing_.add(last_round_.sides);
         if (adaptive_width()) {
-            // Device time of the round's graphs, which is within 1% of its wall time at C1.
+            // Charge end-to-end replay (including the sunk drafter and the host decision) to
+            // the actual verify shape, which determines target work and tail normalization.
+            // Exploration and cold measurement stay ungated; K0 always has no drafter.
             const auto rows = static_cast<std::uint32_t>(counts.size());
             const auto arm  = static_cast<std::uint32_t>(pending_k_);
             float seconds   = last_round_.replay_ms / 1000.0F;
@@ -262,7 +272,7 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
     for (std::size_t row = 0; row < counts.size(); ++row) {
         if (!dflash_ || counts[row] == 0) { continue; }
         auto& stats             = open_control(pending_lanes_[row]).speculative;
-        const auto extent       = pending_speculative_ ? pending_extents_[row] : 0;
+        const auto extent       = pending_round_.verified_extents[row];
         stats.live_draft_tokens = static_cast<std::uint32_t>(pending_k_);
         ++stats.rounds_per_draft[static_cast<std::size_t>(pending_k_)];
         if (extent == 0) {
@@ -281,13 +291,12 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
         // toward the engine-global hazards and the picker retries a drafting arm. Matcher
         // licensing can truncate a device walk even when every licensed token is published;
         // such a prefix is not an acceptance observation.
-        if (adaptive_width() && pending_speculative_ &&
-            (extent == 0 || counts[row] == pending_round_.raw_counts[row])) {
-            const auto accepted = extent == 0 ? 0 : pending_round_.accepted[row];
-            runtime::adaptive_record_round(
-                state_.dflash_lane(pending_lanes_[row]).adaptive,
-                static_cast<std::uint32_t>(accepted), static_cast<std::uint32_t>(extent),
-                static_cast<std::uint32_t>(pending_k_), &adaptive_hops_, pending_role_);
+        if (adaptive_width() && pending_speculative_) {
+            qwen4::record_verified_draft_round(
+                state_.dflash_lane(pending_lanes_[row]).adaptive, adaptive_hops_,
+                static_cast<std::uint32_t>(pending_round_.accepted[row]),
+                static_cast<std::uint32_t>(extent), static_cast<std::uint32_t>(pending_draft_k_),
+                counts[row] == pending_round_.raw_counts[row], pending_role_);
         }
         const auto& config = round_sampling_[row];
         if (pending_speculative_ && pending_k_ > 0 && extent > 0 && config.p_less != 0 &&
@@ -341,6 +350,7 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
     std::array<SpeculationLogRecord, kMaxLanes + 1> records;
     const auto batch          = ++logged_batch_;
     const auto k              = static_cast<std::size_t>(pending_k_);
+    const auto draft_k        = static_cast<std::size_t>(pending_draft_k_);
     constexpr auto candidates = SpeculativeRows::kProposalCandidates;
     for (std::size_t row = 0; row < counts.size(); ++row) {
         const auto& config = round_sampling_[row];
@@ -349,16 +359,17 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
                                     .concurrency = counts.size(),
                                     .helper      = helper_placement(),
                                     .k           = k,
-                                    .extent      = pending_extents_[row],
+                                    .draft_k     = draft_k,
+                                    .extent      = pending_round_.verified_extents[row],
                                     .accepted = std::min(pending_round_.accepted[row], counts[row]),
                                     .published = counts[row],
                                     .full_walk = counts[row] == pending_round_.raw_counts[row],
                                     .sampler =
                                         logged_sampler(config.temperature, config.p_less != 0),
                                     .prior_hazard_exposure = prior_hazard_exposure_[row]};
-        for (std::size_t hop = 0; hop < k; ++hop) {
+        for (std::size_t hop = 0; hop < draft_k; ++hop) {
             const auto q =
-                pending_round_.proposal_q.subspan((row * k + hop) * candidates, candidates);
+                pending_round_.proposal_q.subspan((row * draft_k + hop) * candidates, candidates);
             item.top1[hop] = *std::max_element(q.begin(), q.end());
         }
         records[row] = item;
@@ -372,6 +383,7 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
         LoggedRoundTiming{.batch         = batch,
                           .concurrency   = counts.size(),
                           .k             = k,
+                          .draft_k       = draft_k,
                           .helper        = sides.helper,
                           .split         = sides.shape.split,
                           .valid         = sides.valid,

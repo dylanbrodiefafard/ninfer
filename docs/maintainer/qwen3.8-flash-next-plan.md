@@ -454,6 +454,16 @@ after each target layer's MoE inject (not an HC read).
   histories; zero publication starts no fetch. Lane reset/restore joins the worker and invalidates
   that lane's entry, so retained/RAM/SSD/live restoration needs no pending I/O in its image.
   Prefill and anchor reads serialize through the same table and bounded row cache.
+- Opt-in confidence gating changes this schedule only for compact C1 sampled chains. It runs
+  the drafter at the selected arm and uses the draft-readback fence to stop before the first
+  low-confidence hop after hop 0. The target-only A and existing B graphs execute at the
+  retained width. Their proposal tensors alias the contiguous prefix of the original C1 output;
+  neither the verified draft IDs and their proposal law nor the sampler's RNG keys are rewritten.
+  Each decision depends on the proposal law given the prefix, not on the current draw or later
+  hops. In p-less block verification the cutoff is just a leaf of the proposal tree. Round
+  time includes the drafter and is bucketed by executed verify width; request hazards observe
+  verified hops against the original draft arm, and exploration and cold measurements keep
+  the full walk. Continuation layouts and Qwen4-35B execution do not change.
 - Expert cost: replaying the split-LRU cache simulation with verify windows, expert pairs per
   step grow 1.64x at W=2, 2.69x at W=4, 4.37x at W=8; PCIe per committed token is 1.9-2.8 ms at
   W=4 (3 committed) and 1.6-3.2 ms at W=8 (4 committed) against 2.2 ms for plain decode, because

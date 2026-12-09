@@ -31,10 +31,8 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     if (options.backend == SpeculativeBackend::None) {
         if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full ||
             options.dflash_verify_width != 0 || options.adaptive_draft ||
-            options.dflash_p_less_draft_temperature.has_value()) {
-            throw std::invalid_argument(
-                "--draft-tokens, --lm-head-draft, --dflash-verify-width, and --adaptive-draft "
-                "require --spec dflash");
+            options.dflash_confidence_gate || options.dflash_p_less_draft_temperature.has_value()) {
+            throw std::invalid_argument("explicit speculation options require --spec dflash");
         }
         return;
     }

@@ -4,6 +4,12 @@
 
 namespace ninfer::targets::qwen3_8_flash_next::picker_prior {
 
+// C1 frozen-prefix replay on FX1 code and prose, using measured per-K branch times.
+// Helper 0.85 preserves more code acceptance than 0.95; primary 0.99 is the best
+// common cutoff for both genres. C4 rarely shrinks the widest row and loses throughput.
+inline constexpr float kHelperConfidenceThreshold  = 0.85F;
+inline constexpr float kPrimaryConfidenceThreshold = 0.99F;
+
 // FX1 greedy fixed-arm grid (fdfe442b2). Root costs are ratios to K0 at the same C.
 struct SpeculativeBatchPolicy {
     std::int32_t fx1_arm;

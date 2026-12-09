@@ -221,7 +221,7 @@ add_test(NAME ninfer_qwen3_8_flash_next_program_parity_real_test
 set_tests_properties(ninfer_qwen3_8_flash_next_program_parity_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 foreach(mode IN ITEMS retained reuse-parity gdn-deferral gdn-deferral-engine ram-tiers disk-tiers live-tiers oversize-tiers dflash-masks
-                     dflash-mask-program idle-timeout idle-headroom flex-refill)
+                     dflash-mask-program dflash-confidence idle-timeout idle-headroom flex-refill)
   string(REPLACE "-" "_" test_mode "${mode}")
   add_test(NAME ninfer_qwen3_8_flash_next_${test_mode}_real_test
     COMMAND ${NINFER_TEST_LAUNCHER}
@@ -275,6 +275,8 @@ ninfer_add_test(ninfer_admission_policy_test SOURCES test_admission_policy.cpp)
 ninfer_add_test(ninfer_kv_capacity_test SOURCES test_kv_capacity.cpp)
 ninfer_add_test(ninfer_typical_cycle_test SOURCES test_typical_cycle.cpp)
 ninfer_add_test(ninfer_adaptive_draft_test SOURCES test_adaptive_draft.cpp)
+ninfer_add_test(ninfer_dflash_confidence_test SOURCES targets/qwen3_8_flash_next/test_confidence_gate.cpp)
+set_tests_properties(ninfer_dflash_confidence_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_sampling_defaults_test
   SOURCES test_sampling_defaults.cpp
   LIBRARIES ninfer_engine)

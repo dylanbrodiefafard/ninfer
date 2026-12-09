@@ -145,6 +145,8 @@ struct SpeculativeOptions {
     // Startup-only: capture extra K arms and select live K from measured target-specific
     // throughput.
     bool adaptive_draft = false;
+    // Flash-Next only: opt in to confidence-gated verification for compact C1 rounds.
+    bool dflash_confidence_gate = false;
     // DFlash2 draft temperature for p-less requests: drafts are drawn from the 16-candidate
     // path-select softmax at this temperature and verified against their true proposal q, which
     // keeps the target distribution exact. Unset, each chain round uses the temperature the online

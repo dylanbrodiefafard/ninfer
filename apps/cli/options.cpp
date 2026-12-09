@@ -142,6 +142,7 @@ std::string usage_text(const char* argv0) {
            "       [--kv-dtype bf16|int8|nvfp4] [--sage] [--keep-frac F] [--xattn-tau F]\n"
            "       [--spec none|dflash --draft-tokens N]\n"
            "       [--adaptive-draft] [--dflash-verify-width N] [--lm-head-draft]\n"
+           "       [--dflash-confidence-gate (Flash-Next DFlash2)]\n"
            "       [--dflash-p-less-draft-temperature T]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
@@ -288,6 +289,8 @@ Options parse_options(int argc, char** argv) {
             options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
         } else if (arg == "--adaptive-draft") {
             options.speculative.adaptive_draft = true;
+        } else if (arg == "--dflash-confidence-gate") {
+            options.speculative.dflash_confidence_gate = true;
         } else if (arg == "--dflash-verify-width") {
             options.speculative.dflash_verify_width = parse_u32(value(arg), "dflash-verify-width");
         } else if (arg == "--dflash-p-less-draft-temperature") {

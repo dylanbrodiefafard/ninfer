@@ -533,9 +533,10 @@ private:
     std::array<TokenId, kTopLogprobs * kMaxLanes> ordinary_top_ids_{};
     std::array<float, kTopLogprobs * kMaxLanes> ordinary_top_logprobs_{};
     SpeculativeRows pending_round_;
-    std::int32_t pending_k_   = 0;
-    bool pending_batch_       = false;
-    bool pending_speculative_ = false;
+    std::int32_t pending_k_       = 0;
+    std::int32_t pending_draft_k_ = 0;
+    bool pending_batch_           = false;
+    bool pending_speculative_     = false;
     // Adaptive DFlash2 width (runtime/generation/adaptive_draft.h): the Program-wide hop
     // hazards, and per compact batch size (index batch - 1) the round-time model and the live
     // arm. Every arm in [0, startup ceiling] is captured, so each is a candidate.

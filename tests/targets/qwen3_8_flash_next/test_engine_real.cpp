@@ -2076,6 +2076,9 @@ void cancellation(ninfer::Engine& engine, RepeatedRequests& repeated) {
 #include "dflash_engine_cases.h"
 #include "dflash_acceptance_cases.h"
 #include "dflash_mask_cases.h"
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+#    include "dflash_confidence_cases.h"
+#endif
 
 void engine_suite(const Inputs& inputs) {
     EngineBatch observations;
@@ -2948,6 +2951,10 @@ int main(int argc, char** argv) {
             gdn_deferral_cases(inputs);
         } else if (mode == "--gdn-deferral-engine") {
             gdn_deferral_engine_cases(inputs);
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+        } else if (mode == "--dflash-confidence") {
+            dflash_confidence_cases(inputs);
+#endif
         } else if (mode == "--dflash-reuse-calibration") {
             dflash_reuse_calibration(inputs);
         } else if (mode == "--dflash-program") {
@@ -2999,6 +3006,9 @@ int main(int argc, char** argv) {
                          "--reuse-parity|--verify-parity|--gdn-deferral|--gdn-deferral-engine|"
                          "--dflash-program|--dflash-engine|--dflash-acceptance|--dflash-reuse-"
                          "calibration|"
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+                         "--dflash-confidence|"
+#endif
                          "--dflash-masks|--dflash-"
                          "mask-program|"
                          "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"
