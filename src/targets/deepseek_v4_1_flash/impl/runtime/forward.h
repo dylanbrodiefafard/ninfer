@@ -203,8 +203,8 @@ struct SampledLayout {
  *
  * With `route_counts` (device I64 [192, 40], borrowed; adaptive residency's lifetime lookup
  * table) every Append forward adds its distinct routed-record demand (ops::iq_expert_route_counts),
- * including verification columns later masked out or rejected:
- * decode and verification count, prefill does not.
+ * including verification columns that are later rejected. A padding column (negative position)
+ * routes to no expert and adds nothing. Decode and verification count; prefill does not.
  */
 class Forward {
 public:
