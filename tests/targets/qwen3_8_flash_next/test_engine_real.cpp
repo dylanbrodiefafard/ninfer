@@ -1381,15 +1381,37 @@ void tier_suite(const Inputs& inputs, bool disk) {
             const auto direct = reusable(engine, extended, 8);
             require(direct.reused_prompt_tokens == prefix.size(),
                     "tier reference did not use direct retained prefix");
-            for (std::uint32_t i = 0; i < (disk ? 6U : 1U); ++i) {
-                (void)reusable(engine, prompt_tokens(600, 1800 + i));
+            (void)reusable(engine, prompt_tokens(600, 1800));
+            if (disk) {
+                // The rollback image is the only capture so far. Let its idle spill commit
+                // before adding other eviction candidates: RAM reclaim prefers ready, durable
+                // entries, so evicting a filler does not prove the source left RAM.
+                const auto deadline = Clock::now() + std::chrono::seconds(30);
+                auto stats          = engine.runtime_stats();
+                while (stats.kv_disk_captures == 0 && Clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    stats = engine.runtime_stats();
+                }
+                require(stats.kv_ram_captures == 1 && stats.kv_disk_captures == 1 &&
+                            stats.kv_disk_entry_count == 1,
+                        "rollback frontier did not become the sole durable SSD entry");
+                for (std::uint32_t i = 1; i < 6 && stats.kv_ram_evictions == 0; ++i) {
+                    (void)reusable(engine, prompt_tokens(600, 1800 + i));
+                    stats = engine.runtime_stats();
+                }
+                require(stats.kv_ram_evictions > 0, "fillers did not force RAM reclaim");
             }
             const auto restored = reusable(engine, prefix);
-            require(restored.reused_prompt_tokens == prefix.size(),
-                    "host tier did not restore rollback frontier");
-            require(restored.prefix_reuse_source == (disk ? ninfer::PrefixReuseSource::HostDisk
-                                                          : ninfer::PrefixReuseSource::HostRam),
-                    "host tier reported the wrong source");
+            constexpr std::array sources{"none", "VRAM", "RAM", "SSD"};
+            const auto expected_source =
+                disk ? ninfer::PrefixReuseSource::HostDisk : ninfer::PrefixReuseSource::HostRam;
+            require(
+                restored.prefix_reuse_source == expected_source &&
+                    restored.reused_prompt_tokens == prefix.size(),
+                "rollback frontier expected " +
+                    std::string(sources.at(static_cast<std::size_t>(expected_source))) + ", got " +
+                    sources.at(static_cast<std::size_t>(restored.prefix_reuse_source)) + " with " +
+                    std::to_string(restored.reused_prompt_tokens) + " reused tokens");
             require_equal(restored.generated_token_ids, first.generated_token_ids,
                           "host restored exact-prefix logits");
             const auto continued = reusable(engine, extended, 8);
