@@ -79,7 +79,7 @@ void dflash_program_cases(const Inputs& inputs) {
         options.lanes              = 3;
         options.context_tokens     = 128;
         options.kv_capacity_tokens = 384;
-        // The K7 ceiling makes every arm K0..K7 a candidate of the adaptive picker.
+        // Configure K7 to distinguish the primary table from the captured ceiling.
         options.speculative.backend        = ninfer::SpeculativeBackend::DFlash;
         options.speculative.draft_tokens   = fn::kDflashMaxK;
         options.speculative.adaptive_draft = true;
@@ -112,47 +112,58 @@ void dflash_program_cases(const Inputs& inputs) {
             return round.width - 1;
         };
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
-        // Test helper warm start at compact C2 (where K7 is captured) and primary at C3.
-        const std::size_t warm_rows = options.expert_helper_pci ? 2 : lanes.size();
-        const auto warm_lanes       = std::span(lanes).first(warm_rows);
-        const auto warm_anchors     = std::span(anchors).first(warm_rows);
-        const auto warm_limits      = std::span(limits).first(warm_rows);
-        const auto first            = settle(warm_lanes, warm_anchors, warm_limits);
-        const auto second           = settle(warm_lanes, warm_anchors, warm_limits);
-        require(first > 0 && second > 0 && first <= fn::kDflashMaxK && second <= fn::kDflashMaxK &&
-                    (first != 1 || second != fn::kDflashMaxK),
-                "Flash-Next warm start ran the cold K1/K7 bracket or did not draft");
-#else
-        // The unseeded resident leaf measures the two ends of the captured chain first.
-        for (const std::int32_t arm : {1, fn::kDflashMaxK}) {
-            require(settle(lanes, anchors, limits) == arm,
-                    "a cold engine did not run its two bracket arms");
-        }
+        if (!options.expert_helper_pci) {
+            constexpr std::array<std::uint32_t, 3> kClipped{1, 2, 1};
+            constexpr std::array<std::uint32_t, 3> kRootOnly{1, 1, 1};
+            require(settle(lanes, anchors, limits) == 2 && settle(lanes, anchors, kClipped) == 2 &&
+                        settle(lanes, anchors, kRootOnly) == 0 &&
+                        settle(lanes, anchors, limits) == 2,
+                    "the primary table lost its C3 arm across clipping or root-only drain");
+            require(settle(std::span(lanes).first(2), std::span(anchors).first(2),
+                           std::span(limits).first(2)) == 3,
+                    "the primary table did not select K3 when the compact batch shrank to C2");
+        } else
 #endif
-        const auto chosen = settle(lanes, anchors, limits);
-        require(chosen >= 0 && chosen <= fn::kDflashMaxK, "the picker left the captured arms");
-        // A round in which a row drafts nothing still ages its hazard evidence by one discount,
-        // so a request held at K0 by a run of rejections relaxes toward the engine-global hazards
-        // instead of staying there.
-        const auto aged = program.state().dflash_lane(lanes[0]).adaptive;
-        require(std::any_of(std::begin(aged.hazard_exposure), std::end(aged.hazard_exposure),
-                            [](float exposure) { return exposure > 0.0F; }),
-                "the drafting rounds left no content evidence to age");
-        program.force_adaptive_arm(0);
-        require(settle(lanes, anchors, limits) == 0, "the forced K0 round drafted");
-        program.force_adaptive_arm(std::nullopt);
-        const auto& relaxed = program.state().dflash_lane(lanes[0]).adaptive;
-        for (std::size_t hop = 0; hop < ninfer::runtime::kAdaptiveMaxHops; ++hop) {
-            require(relaxed.hazard_failures[hop] ==
-                            aged.hazard_failures[hop] * ninfer::runtime::kAdaptiveDiscount &&
-                        relaxed.hazard_exposure[hop] ==
-                            aged.hazard_exposure[hop] * ninfer::runtime::kAdaptiveDiscount,
-                    "a K0 round did not age the request's hazard evidence");
+        {
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+            // Test the helper warm start at compact C2, where K7 is captured.
+            const auto warm_lanes   = std::span(lanes).first(2);
+            const auto warm_anchors = std::span(anchors).first(2);
+            const auto warm_limits  = std::span(limits).first(2);
+            const auto first        = settle(warm_lanes, warm_anchors, warm_limits);
+            const auto second       = settle(warm_lanes, warm_anchors, warm_limits);
+            require(first > 0 && second > 0 && first <= fn::kDflashMaxK &&
+                        second <= fn::kDflashMaxK && (first != 1 || second != fn::kDflashMaxK),
+                    "Flash-Next warm start ran the cold K1/K7 bracket or did not draft");
+#else
+            // The unseeded resident leaf measures the two ends of the captured chain first.
+            for (const std::int32_t arm : {1, fn::kDflashMaxK}) {
+                require(settle(lanes, anchors, limits) == arm,
+                        "a cold engine did not run its two bracket arms");
+            }
+#endif
+            const auto chosen = settle(lanes, anchors, limits);
+            require(chosen >= 0 && chosen <= fn::kDflashMaxK, "the picker left the captured arms");
+            // A row that drafts nothing ages its evidence, so K0 does not trap the picker.
+            const auto aged = program.state().dflash_lane(lanes[0]).adaptive;
+            require(std::any_of(std::begin(aged.hazard_exposure), std::end(aged.hazard_exposure),
+                                [](float exposure) { return exposure > 0.0F; }),
+                    "the drafting rounds left no content evidence to age");
+            program.force_adaptive_arm(0);
+            require(settle(lanes, anchors, limits) == 0, "the forced K0 round drafted");
+            program.force_adaptive_arm(std::nullopt);
+            const auto& relaxed = program.state().dflash_lane(lanes[0]).adaptive;
+            for (std::size_t hop = 0; hop < ninfer::runtime::kAdaptiveMaxHops; ++hop) {
+                require(relaxed.hazard_failures[hop] ==
+                                aged.hazard_failures[hop] * ninfer::runtime::kAdaptiveDiscount &&
+                            relaxed.hazard_exposure[hop] ==
+                                aged.hazard_exposure[hop] * ninfer::runtime::kAdaptiveDiscount,
+                        "a K0 round did not age the request's hazard evidence");
+            }
+            const auto lone = settle(std::span(lanes).first(1), std::span(anchors).first(1),
+                                     std::span(limits).first(1));
+            require(lone >= 0 && lone <= fn::kDflashMaxK, "the picker left the captured arms");
         }
-        // A new batch size borrows the nearest batch size's line instead of measuring again.
-        const auto lone = settle(std::span(lanes).first(1), std::span(anchors).first(1),
-                                 std::span(limits).first(1));
-        require(lone >= 0 && lone <= fn::kDflashMaxK, "the picker left the captured arms");
         // A rejected round is not an acceptance observation: the request's continuation, which
         // carries its hazard evidence, is unchanged.
         ninfer::PinnedHostBuffer before(program.state().continuation_bytes());

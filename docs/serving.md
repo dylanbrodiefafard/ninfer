@@ -1369,10 +1369,12 @@ preserves its source and suppresses checkpoint captures; disposable idle state i
 The shared RAM tier and inclusive SSD tier preserve complete QSA/GDN/PLE/tail-logit images,
 including saved rewrite/occupy boundaries. System-prefix anchors remain RAM-only. An ordinary
 source may migrate to RAM to make a disposable destination feasible; the branch itself does
-not persist. A complete DFlash2 companion enables chain-only adaptive drafting with a K3 ceiling
-(primary only), or K7 at compact C1–C2 and K5 at C3–C12 with the helper, using the full shared FP8 head. Fixed K in 0..7 is selected with `--spec dflash --draft-tokens K`;
-`--adaptive-draft` uses that value as the ceiling, and the online arm picker shared with
-Qwen3.8-27B chooses each round's arm up to it ([CLI](cli.md#speculative-decoding)). Its cyclic KV, pending features and calibration accompany retained,
+not persist. A complete DFlash2 companion enables chain-only adaptive drafting with the full
+shared FP8 head. On the primary alone, the FX1 table picks K3 at compact C1–C2, K2 at C3–C5
+and K1 at C6–C12, without online switching. With the helper, the online picker selects up to K7
+at compact C1–C2 and K5 at C3–C12. `--spec dflash --draft-tokens K` selects fixed K in 0..7;
+adding `--adaptive-draft` uses K as a ceiling ([CLI](cli.md#speculative-decoding)). Cyclic KV,
+pending features and calibration accompany retained,
 RAM and SSD continuations; live resume preserves request counters and sampling history. K0 still
 maintains this context and defers publication. `--lm-head-draft`, `--dflash-verify-width` and context
 checkpoints are unsupported. Tools, constraints, reasoning budgets, logprobs and cancellation

@@ -471,10 +471,12 @@ after each target layer's MoE inject (not an HC read).
   simulator (strict capacity, fill on miss, 26.8 GB/s) and modeling dense time at the roof gives
   C=1 160 tok/s at K=2 against 147 autoregressive at 19.95 GB (190 against 165 at 23.4 GB),
   9-15%; this model predicts every speculative arm loses at C=4. That is a study projection,
-  not the native result. Native DFlash2 runs K in 0..7 (block 8); adaptive drafting uses the
-  shared online picker (`src/runtime/generation/adaptive_draft.h`, timed arm exploration) up to
-  K3 on the primary alone, or K7 at compact C1–C2 and K5 at C3–C12 with the R9700 helper.
-  The FX1 fixed-arm grid below seeds timing and pooled hazard estimates; missing arms are
+  not the native result. Native DFlash2 runs K in 0..7 (block 8). Adaptive drafting on the
+  primary alone uses the FX1 table by compact batch: K3 at C1–C2, K2 at C3–C5 and K1 at C6–C12.
+  The configured ceiling can lower the table arm; with a positive ceiling K0 is only the
+  no-draft-room fallback. With the R9700 helper, the shared online picker
+  (`src/runtime/generation/adaptive_draft.h`) runs up to K7 at compact C1–C2 and K5 at C3–C12.
+  The helper FX1 fixed-arm grid seeds timing and pooled hazard estimates; missing arms are
   fitted online. Confirmed cells stay measured until expiry. About one round in 32 is a probe
   opportunity. Half draw uniformly among eligible drafting arms and calibrate global hazards on
   full-extent, fully published walks; the draw does not depend on the incumbent or measured
@@ -487,7 +489,8 @@ after each target layer's MoE inject (not an HC read).
 The append converter and optional binder support a complete 66-tensor companion (32 NVFP4
 matrices, 34 BF16 tensors), preserving base payloads. See the
 [artifact contract](qwen3.8-flash-next-artifact.md#10-optional-dflash2-companion). CLI/server startup
-enables adaptive drafting with a K3 ceiling when that companion is present. The native drafter
+enables the primary-only compact-batch table with a K3 ceiling when that companion is present.
+The native drafter
 uses its five layers, independent committed-context projections and full shared FP8 head, which
 every lane's draft columns read in SmallT launches of whole chains of at most 41 columns (an
 Op-contract exception: the FP8 packed-sequence rule keeps independent routes elsewhere, but
@@ -606,10 +609,10 @@ and QSA pages byte-for-byte. Engine tests cover fixed/adaptive streamed logprobs
 cancellation, retained lanes, RAM/SSD reuse and source-preserving disposable turns. Live RAM
 suspension preserves standard and p-less sampled IDs, calibration, counts and cumulative request
 statistics through physical-lane changes and in-place/relocated credit growth. New requests reset
-proposal-temperature calibration and statistics. An append at the same committed conversation
+proposal-temperature calibration and statistics. With the helper, an append at the committed
 frontier in VRAM/RAM/SSD with an unchanged sampling law keeps one quarter of the hazard evidence;
-other prefix reuse resets it. Live Decoding restore preserves it undiminished. The Engine-wide picker excludes timing
-samples submitted during KV transfers, including direct device-to-SSD spills; clean K0
+other prefix reuse resets it. Live decoding restore preserves it undiminished. The helper picker
+excludes timing samples submitted during KV transfers, including direct device-to-SSD spills; clean K0
 replays still train the timing model. Context checkpoints
 remain unsupported even when DFlash2 is active.
 
@@ -752,9 +755,9 @@ best arms are not measurements of p-less performance.
 
 ### Per-batch speculation table (2026-11-16)
 
-These fixed-arm measurements defined a static per-batch K table with request-local acceptance
-step-down; the shared online picker (`src/runtime/generation/adaptive_draft.h`) replaced both
-on 2026-12-05, and the measurements remain the evidence for the K3 primary-only ceiling. On RTX 5090 Gen5 x16, CUDA 13.1, Release `sm_120a`, baseline
+These fixed-arm measurements define the primary-only per-batch table and its K3 default
+ceiling. Primary-only dispatch uses the table without the original request-local acceptance
+step-down. On RTX 5090 Gen5 x16, CUDA 13.1, Release `sm_120a`, baseline
 `a1a5580c`, build `/build/sol-picker` in `ninfer-builder-flashnext`, the public Engine
 `lanes-bench` fixed-arm grid uses the DFlash companion, external int8 n-gram table,
 `out/flashnext/long_tokens.i32`, NVFP4 KV, 4096-token prompts, 512 greedy outputs, chunk 4096
@@ -904,9 +907,8 @@ Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
   the attention input and drafter gate/up, `bf16_projection` GEMM, NVFP4 M64 tiles) are already
   covered by their Op oracles up to T65 or beyond. Same-column model qualification at W=2..8
   passes ([verification floors](#native-dflash2-qualification-status)).
-- The online picker's arms cover K0..K7 up to the startup ceiling; every arm in that range has
-  captured graphs and is measured per batch size before the picker compares arms, and again
-  when its timing evidence expires.
+- The helper online picker considers K0 through the compact-batch ceiling. It starts with FX1
+  timing priors, models missing measurements, and refreshes timing as evidence expires.
 
 **Helper transport.** The decode mailbox capacity is `lanes × W_c` ≤ 96 tokens
 (`kExpertMailboxMaxTokens`). Request DMA transfers all columns of each packet of at least 48
@@ -957,11 +959,15 @@ At C1 a round grows only about 0.6 ms per extra chain column, so on this high-ac
 commits 2.0× the drafts of K3 for 1.19× the round time (+44% tok/s). With 21 to 36 rounds per arm
 and one prompt this shows that K > 3 can pay at C1, not by how much in general.
 
-**Defaults for K4..K7.** With the expert helper the
-[helper-placement table](#helper-placement-table-2026-11-20) selects K5 at C1–C3 and K3 at C4.
-On the primary alone the startup ceiling stays K3; the online picker that replaced both static
-tables (2026-12-05) measures round time live, but before a primary-only arm above three becomes
-selectable:
+**Default policy by placement.** The 2026-12-10 served ABBA against FX1 (`fdfe442b2`), using
+NVFP4 KV and published tokens per valid full-batch device-ms, supported keeping the helper's
+online picker: both pairs improved in every C1/C2/C4 prose/code cell (+1.1% to +9.3%). The
+primary-only online trial lost both pairs in five of eight cells (up to −4.1%). Same-arm round
+times were similar; wide batches selected K0 despite a worse rate than K1, and one C4 prose
+session spent 96% of rounds at K1. Primary-only dispatch therefore uses the FX1 compact-batch
+table without exploration or online switching. Rerun the primary-only real suites and served
+ABBA to qualify the change. K4–K7 on the primary alone are fixed-arm experiments; before
+raising its default above K3:
 
 1. Re-run `--verify-parity` (W=2..8 same-column floors), `--dflash-program`, `--dflash-engine`,
    `--dflash-masks`, `--dflash-mask-program`, the live/RAM/SSD tier cases, the helper smoke and

@@ -11,17 +11,13 @@ struct SpeculativeBatchPolicy {
     std::array<double, 7> root_cost;
 };
 
-inline constexpr std::array<SpeculativeBatchPolicy, 7> kPrimaryOnlyRows{{
-    {3, {{{0.777}, {0.688, 0.755}, {0.663, 0.765, 0.782}}}, {1.42, 1.73, 1.78}},
-    {3, {{{0.762}, {0.733, 0.739}, {0.707, 0.755, 0.762}}}, {1.43, 1.81, 2.03}},
-    {2, {{{0.793}, {0.782, 0.773}, {0.773, 0.751, 0.746}}}, {1.56, 2.00, 2.61}},
-    {2, {{{0.835}, {0.844, 0.809}, {0.807, 0.795, 0.805}}}, {1.65, 2.19, 2.59}},
-    {2, {{{0.823}, {0.831, 0.770}, {0.778, 0.782, 0.790}}}, {2.32, 2.23, 3.07}},
-    {1, {{{0.848}, {0.820, 0.820}, {0.802, 0.847, 0.856}}}, {1.78, 2.43, 3.07}},
-    {1, {{{0.853}, {0.830, 0.820}, {0.778, 0.797, 0.808}}}, {1.71, 2.35, 3.09}},
-}};
-inline constexpr std::array<std::uint8_t, kMaximumConcurrency> kPrimaryOnlyRowOfBatch{
-    0, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6, 6};
+// FX1 primary-only dispatch by compact batch. All narrower positive arms down to K1 were
+// measured, so a smaller configured ceiling can cap the table directly.
+[[nodiscard]] constexpr std::int32_t primary_arm(std::size_t rows, std::int32_t ceiling) {
+    constexpr std::array<std::int32_t, kMaximumConcurrency> kArms{3, 3, 2, 2, 2, 1,
+                                                                  1, 1, 1, 1, 1, 1};
+    return std::min(kArms.at(rows - 1U), ceiling);
+}
 
 // With the R9700 expert helper, 1,000,000-token KV pool, context 125000, 4096-token prompts
 // (docs/maintainer/qwen3.8-flash-next-plan.md, "Helper-placement table"): C1 and C2 average
@@ -76,8 +72,6 @@ inline constexpr std::array<std::uint8_t, kMaximumConcurrency> kExpertHelperRowO
 
 
 // K0 published tokens/s from the same grid (one token per row per replay).
-inline constexpr std::array kPrimaryRootRate{125.95, 188.41, 234.18, 242.76,
-                                             228.02, 232.37, 214.59};
 inline constexpr std::array kHelperRootRate{129.5, 215.3, 330.0, 330.0, 402.9, 454.0, 504.0, 550.0};
 // The wide primary rounds in the Fable panel showed about 30 µs per excess cache miss.
 inline constexpr float kSecondsPerTailMiss = 30.0e-6F;
@@ -87,21 +81,16 @@ inline constexpr float kSecondsPerTailMiss = 30.0e-6F;
     return helper && rows > 2 ? std::min(captured, 5U) : captured;
 }
 
-inline void seed(runtime::AdaptiveRoundTimeModel& time, runtime::AdaptiveHopRates& hops,
-                 std::uint32_t max_rows, std::uint32_t ceiling, bool helper) {
+inline void seed_helper(runtime::AdaptiveRoundTimeModel& time, runtime::AdaptiveHopRates& hops,
+                        std::uint32_t max_rows, std::uint32_t ceiling) {
     for (std::uint32_t rows = 1; rows <= max_rows; ++rows) {
-        auto& table          = time.by_batch.at(rows - 1U);
-        table.keep_confirmed = true;
-        const auto index     = rows - 1U;
-        const auto measured_row =
-            helper ? kExpertHelperRowOfBatch.at(index) : kPrimaryOnlyRowOfBatch.at(index);
-        const auto& source =
-            helper ? kExpertHelperRows.at(measured_row) : kPrimaryOnlyRows.at(measured_row);
-        const double root =
-            static_cast<double>(rows) /
-            (helper ? kHelperRootRate.at(measured_row) : kPrimaryRootRate.at(measured_row));
+        auto& table             = time.by_batch.at(rows - 1U);
+        table.keep_confirmed    = true;
+        const auto measured_row = kExpertHelperRowOfBatch.at(rows - 1U);
+        const auto& source      = kExpertHelperRows.at(measured_row);
+        const double root       = static_cast<double>(rows) / kHelperRootRate.at(measured_row);
         runtime::adaptive_seed_time(table, 0, root, 4096);
-        for (std::uint32_t arm = 1; arm <= batch_ceiling(ceiling, rows, helper); ++arm) {
+        for (std::uint32_t arm = 1; arm <= batch_ceiling(ceiling, rows, true); ++arm) {
             if (const double ratio = source.root_cost.at(arm - 1U); ratio > 0.0) {
                 runtime::adaptive_seed_time(table, arm, root * ratio, 4096);
             }
@@ -111,24 +100,17 @@ inline void seed(runtime::AdaptiveRoundTimeModel& time, runtime::AdaptiveHopRate
     // trials do not set the prior. Only greedy was measured: transfer it weakly to the other
     // laws, then learn each law independently from its own exploration rounds.
     std::array<double, 7> failures{}, reached{};
-    const auto accumulate = [&](const auto& grid) {
-        for (const auto& row : grid) {
-            for (std::size_t arm = 0; arm < row.acceptance.size(); ++arm) {
-                if (row.root_cost.at(arm) == 0.0) { continue; }
-                double survival = 1.0;
-                for (std::size_t hop = 0; hop <= arm; ++hop) {
-                    const double p = row.acceptance.at(arm).at(hop);
-                    reached.at(hop) += survival;
-                    failures.at(hop) += survival * (1.0 - p);
-                    survival *= p;
-                }
+    for (const auto& row : kExpertHelperRows) {
+        for (std::size_t arm = 0; arm < row.acceptance.size(); ++arm) {
+            if (row.root_cost.at(arm) == 0.0) { continue; }
+            double survival = 1.0;
+            for (std::size_t hop = 0; hop <= arm; ++hop) {
+                const double p = row.acceptance.at(arm).at(hop);
+                reached.at(hop) += survival;
+                failures.at(hop) += survival * (1.0 - p);
+                survival *= p;
             }
         }
-    };
-    if (helper) {
-        accumulate(kExpertHelperRows);
-    } else {
-        accumulate(kPrimaryOnlyRows);
     }
     for (std::uint32_t law = 0; law < runtime::kAdaptiveDraftLaws; ++law) {
         for (std::size_t hop = 0; hop < failures.size(); ++hop) {

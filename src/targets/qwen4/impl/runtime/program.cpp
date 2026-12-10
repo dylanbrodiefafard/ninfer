@@ -936,10 +936,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     // what is left must still cover the headroom.
     check_host_headroom("the Flash-Next Program's host regions", 0);
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
-    if (adaptive_width()) {
-        picker_prior::seed(
-            adaptive_time_, adaptive_hops_, static_cast<std::uint32_t>(state_.lanes()),
-            static_cast<std::uint32_t>(speculative_options_.draft_tokens), helper_placement());
+    if (uses_online_draft_picker()) {
+        picker_prior::seed_helper(adaptive_time_, adaptive_hops_,
+                                  static_cast<std::uint32_t>(state_.lanes()),
+                                  speculative_options_.draft_tokens);
     }
 #endif
 }

@@ -1009,11 +1009,22 @@ void test_expired_cell_falls_back_to_the_model() {
            "an unknown tree arm is measured");
 }
 
+void test_flash_next_primary_arm_table() {
+    namespace prior = ninfer::targets::qwen3_8_flash_next::picker_prior;
+    for (std::size_t rows = 1; rows <= ninfer::kMaximumConcurrency; ++rows) {
+        const auto fx1_arm = rows <= 2 ? 3 : rows <= 5 ? 2 : 1;
+        for (std::int32_t ceiling = 0; ceiling <= 7; ++ceiling) {
+            expect(prior::primary_arm(rows, ceiling) == std::min(ceiling, fx1_arm),
+                   "primary-only Flash-Next dispatch uses the FX1 compact-batch arm");
+        }
+    }
+}
+
 void test_flash_next_warm_picker() {
     namespace prior = ninfer::targets::qwen3_8_flash_next::picker_prior;
     rt::AdaptiveRoundTimeModel timing;
     rt::AdaptiveHopRates rates;
-    prior::seed(timing, rates, 4, 7, true);
+    prior::seed_helper(timing, rates, 4, 7);
     expect(prior::batch_ceiling(7, 1, true) == 7 && prior::batch_ceiling(7, 2, true) == 7 &&
                prior::batch_ceiling(7, 3, true) == 5 && prior::batch_ceiling(7, 4, true) == 5 &&
                prior::batch_ceiling(3, 1, false) == 3,
@@ -1088,6 +1099,7 @@ void test_flash_next_tail_and_turn_evidence() {
 } // namespace
 
 int main() {
+    test_flash_next_primary_arm_table();
     test_flash_next_warm_picker();
     test_flash_next_tail_and_turn_evidence();
     test_y_is_one_plus_product_of_r();

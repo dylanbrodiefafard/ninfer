@@ -1538,8 +1538,9 @@ void dflash_reuse_calibration(const Inputs& inputs) {
             std::ifstream log(options.speculation_log_path);
             require(static_cast<bool>(log), "cannot read calibration telemetry");
             std::optional<std::uint64_t> previous;
-            std::size_t requests = 0;
-            float first_exposure = 0.0F;
+            std::size_t requests     = 0;
+            float first_exposure     = 0.0F;
+            const bool online_picker = inputs.expert_helper_pci.has_value();
             for (std::string line; std::getline(log, line);) {
                 const auto row = nlohmann::json::parse(line);
                 // The log closes with a drops row even when nothing was dropped.
@@ -1551,9 +1552,12 @@ void dflash_reuse_calibration(const Inputs& inputs) {
                 if (row.at("type") != "round") { continue; }
                 const auto request  = row.at("id").get<std::uint64_t>();
                 const auto exposure = row.at("prior_hazard_exposure").get<float>();
+                if (!online_picker) {
+                    require(exposure == 0.0F, "the primary table produced online hazard evidence");
+                }
                 if (previous != request) {
                     ++requests;
-                    if (requests == 2) {
+                    if (requests == 2 && online_picker) {
                         require(exposure > 0.0F && exposure < first_exposure,
                                 "same-law continuation lost or failed to discount its hazards");
                     } else {
@@ -1563,8 +1567,8 @@ void dflash_reuse_calibration(const Inputs& inputs) {
                 }
                 if (requests == 1) { first_exposure = std::max(first_exposure, exposure); }
             }
-            require(requests == 3 && first_exposure > 0.0F,
-                    "calibration test did not observe training, same-law carry and law reset");
+            require(requests == 3 && (!online_picker || first_exposure > 0.0F),
+                    "calibration test did not observe three turns or helper hazard training");
         }
     } catch (...) {
         std::filesystem::remove_all(directory);

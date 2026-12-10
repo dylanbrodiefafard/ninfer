@@ -40,8 +40,8 @@ not promises of completion. All rates use NVFP4 KV.
 
 (a) Flash-Next real DFlash Program/Engine, masks, retained/RAM/SSD/live, and
 same-law versus changed-law reuse with the asserted source at all three tiers.
-Off adds the State codec; on adds helper smoke and runs the warm start with the
-helper at compact C2. Budget 11–15 min each (the old off disk fixture alone took
+Off checks the FX1 table and root-only drain, and adds the State codec. On adds
+helper smoke, the warm start at compact C2, and same-law hazard carry. Budget 11–15 min each (the old off disk fixture alone took
 about 4–5 min; allow for separate model loads and the extra tier checks). Cap
 16 min each.
 "$GPU" cuda 960 "$PICKER/picker-real.sh" off "$R/real-off" "$REAL" "$FN" "$FN_NGRAM" "$STATE"

@@ -1500,7 +1500,8 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     if (sampled_rows != 0) {
         // Read the fences before submission. They may settle by the time the replay returns,
         // and the disk restore fence does not account for direct device-to-disk spills.
-        const bool overlaps_kv_copy = self.program.adaptive_width() && (self.ram || self.disk) &&
+        const bool overlaps_kv_copy = self.program.uses_online_draft_picker() &&
+                                      (self.ram || self.disk) &&
                                       (!kv_copies_ready() || !self.cancel_copy_stream_ready() ||
                                        (self.disk && self.disk->device_spill_pending()));
         const auto started          = Clock::now();

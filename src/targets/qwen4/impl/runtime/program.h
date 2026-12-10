@@ -360,7 +360,7 @@ public:
         std::span<const Lane> lanes, std::span<const std::int32_t> anchors,
         std::span<const std::uint32_t> output_limits, RoundLogprobs logprobs,
         runtime::AdaptiveTimingSample timing_sample = runtime::AdaptiveTimingSample::Clean);
-    [[nodiscard]] bool adaptive_width() const noexcept;
+    [[nodiscard]] bool uses_online_draft_picker() const noexcept;
     void resolve_round(std::span<const std::int32_t> counts,
                        std::span<const std::uint64_t> request_ids = {});
 

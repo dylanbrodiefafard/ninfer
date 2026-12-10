@@ -106,15 +106,16 @@ preserve their source. Shared RAM and inclusive SSD tiers transport its complete
 continuation and QSA pages; a retained continuation larger than the RAM tier can hold is written
 directly from VRAM to SSD before its lane is released, and SSD restores never need RAM; RAM-on execution uses funded output windows and secured live suspension.
 Its optional DFlash2 companion enables chain-only K0–7 speculation with the full shared proposal
-head: the shared online picker chooses each round's arm up to the default adaptive ceiling of the
-running placement (K3 on the primary alone; with the helper, K7 at compact C1–C2 and K5 at
-C3–C12). Other arms run as explicitly fixed arms. Complete retained, RAM and SSD continuations
-include cyclic draft context and pending features. An append at the exact committed conversation
-frontier retains one quarter of the preceding turn's hazard evidence under the same sampling law;
-other prefix hits reset it. Every new request resets draft-temperature calibration and statistics;
-live suspension preserves both calibrations and request statistics. The picker starts from
-placement-specific priors, uses uniform drafting-arm probes for pooled hazards and adjacent
-probes for timing only, and fits clean replay times normalized for excess expert-tail misses. Flash-Next rejects
+head. Primary-only adaptive drafting uses the FX1 table at compact C1–C2 (K3), C3–C5 (K2),
+and C6–C12 (K1), bounded by the configured ceiling. It never explores or switches arms at a
+fixed batch size except for K0 when no row can draft. With the helper, the online picker uses a
+default ceiling of K7 at compact C1–C2 and K5 at C3–C12. Explicit fixed arms remain available.
+Complete retained, RAM and SSD continuations include cyclic draft context and pending features.
+The helper picker carries one quarter of the preceding turn's hazard evidence only on a same-law
+append at the exact committed frontier. Every new request resets draft-temperature calibration
+and statistics; live suspension preserves calibrations and request statistics. The helper picker
+starts from FX1 priors, uses uniform drafting-arm probes for pooled hazards and adjacent probes
+for timing only, and fits clean replay times normalized for excess expert-tail misses. Flash-Next rejects
 context checkpoints, the optimized proposal head, explicit verify widths, Vision, INT8 KV and
 sparse or Sage attention. Its experimental `--expert-helper-pci` option selects one gfx1201 R9700
 in an opt-in HIP-enabled build for expert ownership in decode, verification and prefill, static or

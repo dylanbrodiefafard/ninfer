@@ -118,11 +118,11 @@ For Qwen3.8-27B, CLI startup inspects the artifact directory and enables adaptiv
 tokens and the optimized proposal head when its companion is present. Otherwise speculation stays
 off. `--spec none` explicitly disables it; explicit `--spec dflash` settings override the defaults.
 Qwen3.8-27B NVFP4 DFlash2 supports chain windows from one to seven. Flash-Next supports K=0..7,
-including root-only K0 and automatic chain width K+1; adaptive drafting uses the same online
-picker over arms K0 through K3 on the primary alone, or with the expert helper, through K7 at
-compact C1–C2 and K5 at C3–C12. Its full shared FP8 head is used; `--lm-head-draft` and `--dflash-verify-width` are rejected.
-Qwen4-35B-A3B runs its causal DFlash2 companion the same way, with a K7 startup ceiling and the
-full shared head.
+including root-only K0 and automatic chain width K+1. On the primary alone, adaptive drafting
+uses the FX1 table: K3 at compact C1–C2, K2 at C3–C5 and K1 at C6–C12. With the expert helper,
+the online picker runs up to K7 at compact C1–C2 and K5 at C3–C12. Flash-Next uses the full
+shared FP8 head; `--lm-head-draft` and `--dflash-verify-width` are rejected. Qwen4-35B-A3B
+uses the online picker with a K7 startup ceiling and the full shared head.
 MTP execution is disabled in the Engine,
 CLI, and server. Stored MTP tensors do not enable execution or affect the cache fingerprint.
 The companion is text-only internally, but a `--vision` Engine supplies it target hidden
@@ -413,16 +413,18 @@ the unit between which other requests decode and a short prompt may start. A com
 proposal head: K3 for Flash-Next on the primary alone, K7 at compact C1–C2 and K5 at C3–C12
 with `--expert-helper-pci`, and K7 for Qwen4-35B-A3B. `--spec none` disables it; `--spec dflash --draft-tokens K` fixes K
 in [0,7] (the drafter's block of eight bounds it), and `--adaptive-draft` turns that value into
-the ceiling. Each round runs one shared arm in [K0, ceiling], chosen by the online picker the
-Qwen3.8-27B also uses: it maximizes the batch's expected published tokens per second, with the
+the ceiling. Each round runs one shared arm. Primary-only Flash-Next caps the FX1 table arm at
+the configured ceiling, with no exploration or online switching. With a positive ceiling, K0 is
+used only when no row can draft. Helper Flash-Next and Qwen4-35B use the online picker also
+used by Qwen3.8-27B: it maximizes the batch's expected published tokens per second, with the
 expected tokens from per-hop rejection hazards adjusted by each request's own
 hazard evidence, and the seconds from each arm's device round time at the current batch size and
 context length. Round-time evidence ages with every round at its batch size. An arm without
 fresh evidence (never run, or not run for about 710 rounds at that batch size) is predicted from
 a line in verify tokens through the fresh arms, taken from the nearest batch size when its own
 has too few, and runs only while the model's tracked error cannot exclude that it is the best;
-its round then replaces the prediction. Flash-Next starts from FX1 timing and hazard priors for
-its placement. About one round in 32 is a probe opportunity: half draw uniformly among eligible
+its round then replaces the prediction. Helper Flash-Next starts from FX1 timing and hazard
+priors. About one round in 32 is a probe opportunity: half draw uniformly among eligible
 drafting arms to calibrate global hazards independently of the incumbent; the other half probe
 an eligible adjacent arm for timing and never update global hazards. Qwen4-35B instead starts
 with K1 and the ceiling on a cold engine; its uniform exploration draws are thinned by a factor
@@ -431,14 +433,13 @@ Rows whose
 output limit or reservation allows fewer drafts use only that many hops of the shared arm.
 Verification records, chain graphs and drafter transfer panels are sized for the configured
 ceiling, so a higher ceiling costs more device memory (less expert cache) and startup capture.
-Rejected and partially published walks are not acceptance observations. Flash-Next carries a
-quarter of the preceding turn's hazard evidence on a same-law append at the committed frontier,
-regardless of tier. Shared checkpoints carry no evidence, even if indexed as a tier frontier.
-The shared width is the largest request policy window among rows eligible to draft, and every
-eligible row drafts that full width: a row's unverified columns would save only their
-routed-expert work, so a request's own lower ceiling only votes for the width. Output clipping
-alone does not change the symmetric proposal width. Request-local policy state
-survives live RAM suspension and resets for a new request. All graphs, features and draft context are funded
+Rejected and partially published walks are not acceptance observations. With the helper,
+Flash-Next carries a quarter of the preceding turn's hazard evidence on a same-law append at
+the committed frontier, regardless of tier. Shared checkpoints carry no evidence, even if indexed
+as a tier frontier. Primary-only Flash-Next does not train hazard evidence. Each eligible row
+uses the shared arm up to its available room; unverified columns save only their routed-expert
+work. For table and fixed arms, a row's output clipping alone does not change the symmetric
+proposal width. Live RAM suspension preserves request-local state. All graphs, features and draft context are funded
 before sizing the expert cache. The target rejects `--lm-head-draft`, `--dflash-verify-width`, `--context-checkpoints`,
 `--vision`, `--kv-dtype int8`, `--sage`, `--keep-frac`, `--xattn-tau` and `--no-cuda-graph`;
 Engine scoring supports only the prefill schedule. Idle lanes retain exact continuation state:

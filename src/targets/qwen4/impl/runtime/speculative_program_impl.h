@@ -13,7 +13,7 @@ void Program::initialize_speculative(Lane lane, RestorePhase phase) {
         runtime::AdaptiveDraftState prior;
         prior.law = draft_law(open_control(lane).sampling);
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
-        if (phase == RestorePhase::AppendTurn && adaptive_width()) {
+        if (phase == RestorePhase::AppendTurn && uses_online_draft_picker()) {
             prior = runtime::adaptive_turn_prior(calibration.adaptive, prior.law);
         }
 #endif
@@ -44,7 +44,10 @@ bool Program::helper_placement() const noexcept {
 #endif
 }
 
-bool Program::adaptive_width() const noexcept {
+bool Program::uses_online_draft_picker() const noexcept {
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+    if (!helper_placement()) { return false; }
+#endif
     return dflash_ != nullptr && speculative_options_.adaptive_draft;
 }
 
@@ -125,6 +128,7 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
     auto k = dflash_ == nullptr     ? 0
              : forced_adaptive_arm_ ? *forced_adaptive_arm_
                                     : static_cast<std::int32_t>(speculative_options_.draft_tokens);
+    const bool online_picker    = uses_online_draft_picker();
     bool any_room               = false;
     std::int32_t pending_length = 0;
     std::array<const qwen3_6::OutputSession*, kMaxLanes> outputs{};
@@ -153,7 +157,7 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
                 : std::min(static_cast<std::int64_t>(output_limits[row]) - 1, room - 1);
         any_room            = any_room || draft_room[row] > 0;
         pending_lanes_[row] = lanes[row];
-        if (adaptive_width()) {
+        if (online_picker) {
             const auto& evidence = state_.dflash_lane(lanes[row]).adaptive;
             if (speculation_log_) { prior_hazard_exposure_[row] = evidence.hazard_exposure[0]; }
             pending_length = std::max(pending_length, state_.committed(lanes[row]));
@@ -166,15 +170,20 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
     pending_incumbent_ = false;
 #endif
     pending_time_source_ = runtime::AdaptiveTimeSource::Unknown;
-    if (adaptive_width() && !forced_adaptive_arm_) {
+    if (online_picker && !forced_adaptive_arm_) {
         // The picker (runtime/generation/adaptive_draft.h) maximizes the batch's expected
         // published tokens per second of estimated round time over arms [0, ceiling].
         k = choose_arm(lanes, std::span<const std::int64_t>(draft_room).first(lanes.size()));
     } else if (!any_room) {
-        // Fixed and forced arms retain their proposal width until every row is root-only;
+        // Table, fixed and forced arms retain their proposal width until every row is root-only;
         // output clipping alone must not change a symmetric proposal's width.
         k = 0;
     }
+#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+    else if (dflash_ && speculative_options_.adaptive_draft && !forced_adaptive_arm_) {
+        k = picker_prior::primary_arm(lanes.size(), k);
+    }
+#endif
     // Every row drafts the shared width its room allows: the round's dense and attention work
     // covers K + 1 columns per row regardless, and a row's unverified columns would save only
     // their routed-expert work.
@@ -231,6 +240,7 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
             throw std::invalid_argument("qwen4 resolution exceeds its licensed packet");
         }
     }
+    const bool online_picker = uses_online_draft_picker();
     if (pending_speculative_) {
         forward_.resolve_speculative(counts);
         // The round's timing settles with its resolution, after the commit is enqueued.
@@ -238,7 +248,7 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
                        .replay_ms      = forward_.last_replay_ms(),
                        .sides          = forward_.last_round_sides()};
         round_timing_.add(last_round_.sides);
-        if (adaptive_width()) {
+        if (online_picker) {
             // Device time of the round's graphs, which is within 1% of its wall time at C1.
             const auto rows = static_cast<std::uint32_t>(counts.size());
             const auto arm  = static_cast<std::uint32_t>(pending_k_);
@@ -281,7 +291,7 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
         // toward the engine-global hazards and the picker retries a drafting arm. Matcher
         // licensing can truncate a device walk even when every licensed token is published;
         // such a prefix is not an acceptance observation.
-        if (adaptive_width() && pending_speculative_ &&
+        if (online_picker && pending_speculative_ &&
             (extent == 0 || counts[row] == pending_round_.raw_counts[row])) {
             const auto accepted = extent == 0 ? 0 : pending_round_.accepted[row];
             runtime::adaptive_record_round(
