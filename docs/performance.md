@@ -5504,9 +5504,11 @@ are excluded. These rates do not measure p-less acceptance or throughput.
 | 8 | 265.29 |
 
 This pass ran the [per-batch K table](maintainer/qwen3.8-flash-next-plan.md#per-batch-speculation-table-2026-11-16)
-with request-local acceptance step-down, which the online arm picker has since replaced: initial
-K 3 at C1–2, 2 at C3–5 and 1 at C6–8, with a request's ceiling capped at the batch table's arm for
-its lifetime. It does not measure fixed-arm alternatives or establish an optimal-K guarantee.
+with request-local acceptance step-down: the initial arm was K3 at C1–C2, K2 at C3–C5 and K1
+at C6–C8. Current primary-only Flash-Next uses FX1's static dispatch by compact batch: K3 at
+C1–C2, K2 at C3–C5 and K1 at C6–C12, bounded by the configured ceiling and without request-local
+step-down. Helper-enabled Flash-Next uses the online picker. This sweep does not measure
+fixed-arm alternatives or establish an optimal-K guarantee.
 
 Example, in the builder container under the GPU queue lock. It reproduces the greedy sweep; with
 a parity build that accepts `--sampler`, add `--sampler p-less --seed S` for the representative

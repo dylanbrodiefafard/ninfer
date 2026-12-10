@@ -801,10 +801,9 @@ Complete A/B tables, qualification and limitations: `out/sol/picker-table-report
 
 With the R9700 expert helper the helper keeps most expert records in VRAM, so a wider
 verification round costs far less relative to K0 than on the primary alone, where it reads more
-of the routed tail from host memory. These measurements defined the helper placement's rows of
-the static table the online picker replaced; the picker measures each Program's round times
-live, so placement needs no table of its own. They set the product startup ceiling with the
-helper, K5 (K3 on the primary alone).
+of the routed tail from host memory. These measurements defined the historical helper dispatch
+table and now seed the helper's online timing and hazard estimates. The helper picker runs up to
+K7 at compact C1–C2 and K5 at C3–C12; the primary alone uses the static compact-batch table above.
 
 Fixed-arm fresh-process `lanes-bench`, helper on (`--expert-helper-pci`), 1,000,000-token KV pool,
 context 125000, chunk 4096, super-chunk 16384, NVFP4 KV, DFlash companion,

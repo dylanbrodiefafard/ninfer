@@ -35,10 +35,11 @@ Next steps, in order, after §1.1–§1.5 have produced and qualified an artifac
      distribution). No public source documents the reduction (searched 2026-12-05: the drafter's
      card defers to an unpublished SGLang day-0 build), so the `dflash-acceptance` Engine test
      guards it. Flash-Next keeps the stream mean until it is re-measured with its own artifact.
-   - The shared online picker replaces the static speculation tables for both Qwen4-family
-     identities. After the K0-lock fix (§9.8) it is within noise of the best fixed arm at C4,
-     2.4% behind fixed K1 at C12 (exploration of the expensive arms), and within a few percent
-     at C1, where five seeds cannot resolve the difference.
+   - Qwen4-35B-A3B and helper-enabled Flash-Next use the shared online picker. Primary-only
+     Flash-Next uses FX1's static compact-batch table without request-local step-down. On
+     Qwen4-35B-A3B after the K0-lock fix (§9.8), the picker is within noise of the best fixed arm
+     at C4, 2.4% behind fixed K1 at C12 (exploration of the expensive arms), and within a few
+     percent at C1, where five seeds cannot resolve the difference.
    - Open: the CPU oracle `tools/reference/qwen4_35b_a3b/dflash2.py` remains unvalidated and is
      no longer needed to decide the tap.
 2. **S8: done** (§9.8). With resident experts, drafting wins at every C (fixed K1 beats plain
