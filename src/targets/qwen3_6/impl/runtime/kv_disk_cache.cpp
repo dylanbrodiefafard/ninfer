@@ -3451,6 +3451,7 @@ bool KVDiskCache::make_capacity(std::uint64_t needed, std::unique_lock<std::mute
         // Another thread's round (worker quarantine eviction) still holds its victims' bytes
         // until its tombstones are durable; count them as freed only once it finishes, so
         // they are neither skipped in favour of valid entries nor reported as a shortfall.
+        if (pack_allocated_bytes_ <= available) { break; }
         settle();
         if (pack_allocated_bytes_ <= available) { break; }
         // A round that evicted yet freed nothing (its extents are leased by readers or failed to
@@ -3670,31 +3671,34 @@ bool KVDiskCache::punch_pack_range(DiskObjectKind kind, std::uint32_t segment, s
 
 void KVDiskCache::rebuild_free_extents() {
     // Capacity credits a released extent only once its blocks are punched out, so a store whose
-    // filesystem cannot punch would never free room. Refuse it at open.
+    // filesystem cannot punch would never free room. Refuse it at open. A probe that cannot be
+    // written (a full or read-only filesystem) proves nothing either way and is skipped.
     {
         const auto probe = pack_store_->root / "punch-probe";
-        bool supported   = false;
+        int punch_error  = 0;
         {
             ScopedFd fd(::open(probe.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
-            if (fd.value >= 0) {
-                std::array<std::uint8_t, 2 * kDiskPageIoAlignment> bytes{};
-                bytes.fill(0xa5);
-                int result = -1;
-                if (::pwrite(fd.value, bytes.data(), bytes.size(), 0) ==
-                    static_cast<ssize_t>(bytes.size())) {
-                    do {
-                        result = ::fallocate(fd.value, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                                             0, kDiskPageIoAlignment);
-                    } while (result != 0 && errno == EINTR);
-                }
-                supported = result == 0;
+            std::array<std::uint8_t, 2 * kDiskPageIoAlignment> bytes{};
+            bytes.fill(0xa5);
+            if (fd.value >= 0 && ::pwrite(fd.value, bytes.data(), bytes.size(), 0) ==
+                                     static_cast<ssize_t>(bytes.size())) {
+                int result = 0;
+                do {
+                    result = ::fallocate(fd.value, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0,
+                                         kDiskPageIoAlignment);
+                } while (result != 0 && errno == EINTR);
+                if (result != 0) { punch_error = errno; }
             }
         }
         std::error_code ec;
         std::filesystem::remove(probe, ec);
-        if (!supported) {
+        if (punch_error == EOPNOTSUPP || punch_error == ENOSYS) {
             throw std::runtime_error("KV disk location's filesystem does not support "
                                      "FALLOC_FL_PUNCH_HOLE, which the disk tier requires");
+        }
+        if (punch_error != 0) {
+            throw std::runtime_error(std::string("KV disk punch-hole probe failed: ") +
+                                     std::strerror(punch_error));
         }
     }
     pack_allocated_bytes_ = 0;
@@ -3845,6 +3849,11 @@ void KVDiskCache::reclaim_objects(std::unique_lock<std::mutex>* lock) {
         id = ref.next_reclaim;
     }
     if (retired.objects.empty()) { return; }
+    // Allocated before any object is marked or unlinked from the pending list: a bad_alloc
+    // must leave the reclaim state untouched.
+    std::vector<bool> punched(retired.objects.size(), false);
+    std::vector<std::size_t> order;
+    order.reserve(retired.objects.size());
     for (const auto& [id, ref] : retired.objects) {
         (void)ref;
         objects_.at(id).reclaiming = true;
@@ -3861,10 +3870,6 @@ void KVDiskCache::reclaim_objects(std::unique_lock<std::mutex>* lock) {
             link = &ref.next_reclaim;
         }
     }
-    // Allocated before the flag and unlock: a bad_alloc must not leave a reclaim in flight.
-    std::vector<bool> punched(retired.objects.size(), false);
-    std::vector<std::size_t> order;
-    order.reserve(retired.objects.size());
     reclaiming_objects_ = true;
     if (lock != nullptr) { lock->unlock(); }
     try {
@@ -5150,6 +5155,19 @@ void KVDiskCache::defrag_idle_step(std::unique_lock<std::mutex>& lock) {
     DiskObjectKind kind = DiskObjectKind::Main;
     bool held           = false;
     defrag_active_      = true;
+
+    // Spill admission waits for this flag, so it must clear on every exit, an escaping
+    // exception included. Every exit holds the lock.
+    struct ActiveGuard {
+        KVDiskCache& cache;
+
+        ~ActiveGuard() {
+            cache.defrag_active_ = false;
+            cache.idle_cv_.notify_all();
+            cache.cv_.notify_all();
+        }
+    } active_guard{*this};
+
     try {
         reclaim_objects(&lock);
         reap_relocated_extents(lock);
