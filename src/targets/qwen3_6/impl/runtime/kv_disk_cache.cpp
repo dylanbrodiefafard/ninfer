@@ -2760,7 +2760,7 @@ void KVDiskCache::load_index() {
     queue_tombstone_object_unlinks();
     flush_queued_unlinks();
     bool trimmed = false;
-    while (pack_storage_bytes_ > config_.capacity_bytes) {
+    while (pack_allocated_bytes_ > config_.capacity_bytes) {
         bool evicted = fifo_evict_one();
         if (!evicted) {
             EvictionBatch batch;
@@ -3254,7 +3254,7 @@ bool KVDiskCache::select_capacity_victims_locked(std::uint64_t available,
         // directory fsync, covers the whole shortfall. Shared extents free only with their
         // last reference.
         std::unordered_map<std::uint64_t, std::uint32_t> released;
-        std::uint64_t projected = unique_bytes_;
+        std::uint64_t projected = pack_allocated_bytes_;
         for (const std::uint64_t id : fifo_) {
             if (projected <= available) { break; }
             if (failed.count(id) != 0 || !begin_entry_eviction_locked(id, batch)) { continue; }
@@ -3407,7 +3407,21 @@ bool KVDiskCache::evict_entry(std::uint64_t entry_id) {
 bool KVDiskCache::make_capacity(std::uint64_t needed, std::unique_lock<std::mutex>& lock) {
     if (needed > config_.capacity_bytes) { return false; }
     const std::uint64_t available = config_.capacity_bytes - needed;
-    if (unique_bytes_ > available) {
+    // The spill's extents are charged against allocated pack bytes, whatever their kind, so
+    // that is what must fit. Dead objects count until reclaimed; release them before deciding
+    // whether eviction is needed, waiting out a reclaim or map publication in flight (either
+    // skips this thread's reclaim), another thread's eviction round, and a relocation whose
+    // target is charged until the foreground work it yields to cancels it.
+    const auto settle = [&] {
+        idle_cv_.wait(lock, [&] {
+            return eviction_rounds_in_flight_ == 0 && !reclaiming_objects_ &&
+                   !map_checkpoint_publishing_ && !defrag_active_;
+        });
+        reclaim_objects(&lock);
+        reap_relocated_extents(lock);
+    };
+    if (pack_allocated_bytes_ > available) { settle(); }
+    if (pack_allocated_bytes_ > available) {
         // A claimed entry or spill parent cannot be evicted. Count its unique
         // extents before deleting any unrelated resident: eviction cannot make
         // an admission fit below this floor. Shared pages are billed only once.
@@ -3429,14 +3443,21 @@ bool KVDiskCache::make_capacity(std::uint64_t needed, std::unique_lock<std::mute
         if (protected_bytes > available) { return false; }
     }
     bool trimmed = false;
+    // Allocated bytes before the last round, set only when that round evicted.
+    std::optional<std::uint64_t> evicted_from;
     // Victims whose tombstone did not become durable; later rounds pass over them.
     std::unordered_set<std::uint64_t> failed;
     for (;;) {
         // Another thread's round (worker quarantine eviction) still holds its victims' bytes
         // until its tombstones are durable; count them as freed only once it finishes, so
         // they are neither skipped in favour of valid entries nor reported as a shortfall.
-        idle_cv_.wait(lock, [&] { return eviction_rounds_in_flight_ == 0; });
-        if (unique_bytes_ <= available) { break; }
+        settle();
+        if (pack_allocated_bytes_ <= available) { break; }
+        // A round that evicted yet freed nothing (its extents are leased by readers or failed to
+        // punch) shows further victims would not help either; stop rather than empty the cache.
+        if (evicted_from && pack_allocated_bytes_ >= *evicted_from) { break; }
+        const std::uint64_t round_from = pack_allocated_bytes_;
+        evicted_from.reset();
         // Each round writes its victims' tombstones with the mutex released and fsyncs the
         // tombstone directory once; the victims are already unavailable to lookups.
         EvictionBatch batch;
@@ -3446,13 +3467,14 @@ bool KVDiskCache::make_capacity(std::uint64_t needed, std::unique_lock<std::mute
             if (!victim.persisted) { failed.insert(victim.entry_id); }
         }
         if (evicted) {
-            trimmed = true;
+            trimmed      = true;
+            evicted_from = round_from;
             (void)flush_queued_unlinks(lock);
         }
     }
     const bool unlinked = flush_queued_unlinks(lock);
     if (trimmed && unlinked) { persist_eviction(lock); }
-    return unique_bytes_ <= available;
+    return pack_allocated_bytes_ <= available;
 }
 
 void KVDiskCache::reserve_object_ids_locked(std::uint64_t count,
@@ -3567,9 +3589,14 @@ KVDiskCache::ObjectRef::Location KVDiskCache::reserve_pack_extent(DiskObjectKind
     location.store        = pack_store_;
     location.lease        = std::make_shared<ObjectRef::ReadLease>();
     location.extent_bytes = bytes;
-    const auto k          = kind_index(kind);
-    auto& free            = free_extents_[k];
-    const auto fit        = free.sizes.lower_bound(bytes);
+    // Holes are punched out of their files, so reusing one allocates disk blocks just as an
+    // append does: both count against the budget.
+    if (bytes > config_.capacity_bytes || pack_allocated_bytes_ > config_.capacity_bytes - bytes) {
+        throw std::runtime_error("KV disk pack storage capacity exceeded");
+    }
+    const auto k   = kind_index(kind);
+    auto& free     = free_extents_[k];
+    const auto fit = free.sizes.lower_bound(bytes);
     if (fit != free.sizes.end()) {
         const auto [segment, offset] = fit->second;
         const auto remaining         = fit->first - bytes;
@@ -3587,10 +3614,8 @@ KVDiskCache::ObjectRef::Location KVDiskCache::reserve_pack_extent(DiskObjectKind
         location.segment = segment;
         location.offset  = offset;
         pack_segments_[k].at(segment).occupied_bytes += bytes;
+        pack_allocated_bytes_ += bytes;
         return location;
-    }
-    if (bytes > config_.capacity_bytes || pack_storage_bytes_ > config_.capacity_bytes - bytes) {
-        throw std::runtime_error("KV disk pack storage capacity exceeded");
     }
     auto segment = pack_active_segment_[k];
     auto offset  = pack_active_tail_[k];
@@ -3611,7 +3636,7 @@ KVDiskCache::ObjectRef::Location KVDiskCache::reserve_pack_extent(DiskObjectKind
     auto& state = pack_segments_[k][segment];
     state.bytes = offset + bytes;
     state.occupied_bytes += bytes;
-    pack_storage_bytes_ += bytes;
+    pack_allocated_bytes_ += bytes;
     pack_active_segment_[k] = segment;
     pack_active_tail_[k]    = offset + bytes;
     location.segment        = segment;
@@ -3627,10 +3652,52 @@ void KVDiskCache::release_pack_extent(DiskObjectKind kind, const ObjectRef::Loca
     }
     insert_free_extent(kind, location.segment, location.offset, location.extent_bytes);
     segment.occupied_bytes -= location.extent_bytes;
+    pack_allocated_bytes_ -= location.extent_bytes;
+}
+
+bool KVDiskCache::punch_pack_range(DiskObjectKind kind, std::uint32_t segment, std::uint64_t offset,
+                                   std::uint64_t bytes) const noexcept {
+    try {
+        const auto fd = acquire_pack_descriptor(pack_store_, kind, segment, false);
+        int result    = 0;
+        do {
+            result = ::fallocate(fd->buffered, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                                 static_cast<off_t>(offset), static_cast<off_t>(bytes));
+        } while (result != 0 && errno == EINTR);
+        return result == 0;
+    } catch (...) { return false; }
 }
 
 void KVDiskCache::rebuild_free_extents() {
-    pack_storage_bytes_ = 0;
+    // Capacity credits a released extent only once its blocks are punched out, so a store whose
+    // filesystem cannot punch would never free room. Refuse it at open.
+    {
+        const auto probe = pack_store_->root / "punch-probe";
+        bool supported   = false;
+        {
+            ScopedFd fd(::open(probe.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+            if (fd.value >= 0) {
+                std::array<std::uint8_t, 2 * kDiskPageIoAlignment> bytes{};
+                bytes.fill(0xa5);
+                int result = -1;
+                if (::pwrite(fd.value, bytes.data(), bytes.size(), 0) ==
+                    static_cast<ssize_t>(bytes.size())) {
+                    do {
+                        result = ::fallocate(fd.value, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                                             0, kDiskPageIoAlignment);
+                    } while (result != 0 && errno == EINTR);
+                }
+                supported = result == 0;
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove(probe, ec);
+        if (!supported) {
+            throw std::runtime_error("KV disk location's filesystem does not support "
+                                     "FALLOC_FL_PUNCH_HOLE, which the disk tier requires");
+        }
+    }
+    pack_allocated_bytes_ = 0;
     pack_active_segment_.fill(0);
     pack_active_tail_.fill(0);
     pack_last_segment_.fill(0);
@@ -3673,6 +3740,10 @@ void KVDiskCache::rebuild_free_extents() {
             for (auto it = occupied.lower_bound({segment, 0});
                  it != occupied.end() && it->first.first == segment; ++it) {
                 if (it->first.second > offset) {
+                    // A crash may have come between a release's map record and its punch.
+                    if (!punch_pack_range(kind, segment, offset, it->first.second - offset)) {
+                        throw std::runtime_error("failed to punch a free KV disk pack range");
+                    }
                     insert_free_extent(kind, segment, offset, it->first.second - offset);
                 }
                 offset = it->first.second + it->second;
@@ -3687,7 +3758,7 @@ void KVDiskCache::rebuild_free_extents() {
                 }
                 state.bytes = offset;
             }
-            pack_storage_bytes_ += state.bytes;
+            pack_allocated_bytes_ += state.occupied_bytes;
             if (segment == pack_active_segment_[k]) { pack_active_tail_[k] = state.bytes; }
         }
     }
@@ -3711,7 +3782,6 @@ void KVDiskCache::trim_pack_tails(std::unique_lock<std::mutex>* lock, PackTrim p
                 continue;
             }
             const auto tail  = last->first.second;
-            const auto bytes = last->second->first;
             auto size_node   = free.sizes.extract(last->second);
             auto offset_node = free.offsets.extract(last);
             state.trimming   = true;
@@ -3749,7 +3819,6 @@ void KVDiskCache::trim_pack_tails(std::unique_lock<std::mutex>* lock, PackTrim p
                 }
             }
             if (lock != nullptr && !lock->owns_lock()) { lock->lock(); }
-            pack_storage_bytes_ -= bytes;
             state.bytes = tail;
             if (segment == pack_active_segment_[k]) { pack_active_tail_[k] = tail; }
             state.trimming = false;
@@ -3792,6 +3861,10 @@ void KVDiskCache::reclaim_objects(std::unique_lock<std::mutex>* lock) {
             link = &ref.next_reclaim;
         }
     }
+    // Allocated before the flag and unlock: a bad_alloc must not leave a reclaim in flight.
+    std::vector<bool> punched(retired.objects.size(), false);
+    std::vector<std::size_t> order;
+    order.reserve(retired.objects.size());
     reclaiming_objects_ = true;
     if (lock != nullptr) { lock->unlock(); }
     try {
@@ -3804,13 +3877,52 @@ void KVDiskCache::reclaim_objects(std::unique_lock<std::mutex>* lock) {
             objects_.at(id).reclaiming = false;
             unlink_unreferenced(id);
         }
+        idle_cv_.notify_all();
         throw;
+    }
+    // The Delete record is durable and no reader holds a lease, so the extents' blocks can go
+    // before the extents become reusable. Contiguous extents are punched as one range.
+    std::uint64_t unpunched_bytes = 0;
+    {
+        for (std::size_t i = 0; i < retired.objects.size(); ++i) {
+            const auto& location = retired.objects[i].second.location;
+            if (location.store && location.extent_bytes != 0) { order.push_back(i); }
+        }
+        const auto key = [&](std::size_t i) {
+            const auto& ref = retired.objects[i].second;
+            return std::tuple{kind_index(ref.kind), ref.location.segment, ref.location.offset};
+        };
+        std::sort(order.begin(), order.end(),
+                  [&](std::size_t a, std::size_t b) { return key(a) < key(b); });
+        for (std::size_t begin = 0; begin < order.size();) {
+            const auto& first        = retired.objects[order[begin]].second;
+            std::uint64_t end_offset = first.location.offset + first.location.extent_bytes;
+            std::size_t end          = begin + 1;
+            while (end < order.size()) {
+                const auto& next = retired.objects[order[end]].second;
+                if (next.kind != first.kind || next.location.segment != first.location.segment ||
+                    next.location.offset != end_offset) {
+                    break;
+                }
+                end_offset += next.location.extent_bytes;
+                ++end;
+            }
+            const bool ok =
+                punch_pack_range(first.kind, first.location.segment, first.location.offset,
+                                 end_offset - first.location.offset);
+            for (std::size_t i = begin; i < end; ++i) { punched[order[i]] = ok; }
+            if (!ok) { unpunched_bytes += end_offset - first.location.offset; }
+            begin = end;
+        }
     }
     if (lock != nullptr && !lock->owns_lock()) { lock->lock(); }
     packset_publication_pending_sync_ = false;
+    // An extent whose blocks could not be released stays allocated until reopen re-punches it.
+    if (unpunched_bytes != 0) { note_drop(KvDiskDropReason::Persist); }
     try {
-        for (const auto& [id, ref] : retired.objects) {
-            release_pack_extent(ref.kind, ref.location);
+        for (std::size_t i = 0; i < retired.objects.size(); ++i) {
+            const auto& [id, ref] = retired.objects[i];
+            if (punched[i]) { release_pack_extent(ref.kind, ref.location); }
             objects_.erase(id);
         }
         trim_pack_tails(lock, PackTrim::EmptyOnly);
@@ -3824,6 +3936,7 @@ void KVDiskCache::reclaim_objects(std::unique_lock<std::mutex>* lock) {
             }
         }
         reclaiming_objects_ = false;
+        idle_cv_.notify_all();
         throw;
     }
     reclaiming_objects_ = false;
@@ -4985,16 +5098,46 @@ bool KVDiskCache::maintenance_ready() const {
            std::chrono::steady_clock::now() >= maintenance_due_;
 }
 
-void KVDiskCache::reap_relocated_extents() {
+void KVDiskCache::reap_relocated_extents(std::unique_lock<std::mutex>& lock) {
     if (map_writes_failed_.load(std::memory_order_relaxed)) { return; }
+    // Reserve first: a bad_alloc must leave every retired extent in place.
+    std::vector<bool> punched;
+    punched.reserve(retired_extents_.size());
+    std::list<RetiredExtent> ready;
     for (auto it = retired_extents_.begin(); it != retired_extents_.end();) {
-        if (it->location.lease.use_count() != 1) {
-            ++it;
-            continue;
+        const auto next = std::next(it);
+        if (it->location.lease.use_count() == 1) {
+            ready.splice(ready.end(), retired_extents_, it);
         }
-        release_pack_extent(it->kind, it->location);
-        it                           = retired_extents_.erase(it);
-        maintenance_done_generation_ = 0;
+        it = next;
+    }
+    if (ready.empty()) { return; }
+    // No reader leases these ranges and nothing else can reach them, so their blocks are
+    // released with the mutex dropped.
+    lock.unlock();
+    for (const RetiredExtent& extent : ready) {
+        punched.push_back(punch_pack_range(extent.kind, extent.location.segment,
+                                           extent.location.offset, extent.location.extent_bytes));
+    }
+    lock.lock();
+    maintenance_done_generation_ = 0;
+    std::size_t i                = 0;
+    try {
+        while (!ready.empty()) {
+            const RetiredExtent& extent = ready.front();
+            if (punched[i]) {
+                release_pack_extent(extent.kind, extent.location);
+            } else {
+                // It stays allocated until reopen re-punches the gap.
+                note_drop(KvDiskDropReason::Persist);
+            }
+            ready.pop_front();
+            ++i;
+        }
+    } catch (...) {
+        // Unreleased extents return to the list; a later reap punches them again.
+        retired_extents_.splice(retired_extents_.end(), ready);
+        throw;
     }
 }
 
@@ -5009,7 +5152,7 @@ void KVDiskCache::defrag_idle_step(std::unique_lock<std::mutex>& lock) {
     defrag_active_      = true;
     try {
         reclaim_objects(&lock);
-        reap_relocated_extents();
+        reap_relocated_extents(lock);
         trim_pack_tails(&lock, PackTrim::FreeTails);
         if (maintenance_interrupted(epoch)) {
             defrag_active_ = false;
@@ -5037,7 +5180,9 @@ void KVDiskCache::defrag_idle_step(std::unique_lock<std::mutex>& lock) {
             defrag_candidates_generation_ = durable_generation_;
         }
         std::optional<ExtentKey> destination;
-        while (!defrag_candidates_.empty() && !destination) {
+        // A relocation allocates its target before releasing its source. It must neither take
+        // room an installed spill was admitted against nor exceed the budget.
+        while (!spill_ && !defrag_candidates_.empty() && !destination) {
             const auto candidate_id = defrag_candidates_.back().id;
             defrag_candidates_.pop_back();
             const auto found = objects_.find(candidate_id);
@@ -5049,7 +5194,9 @@ void KVDiskCache::defrag_idle_step(std::unique_lock<std::mutex>& lock) {
             }
             const auto k        = kind_index(ref.kind);
             const auto& segment = pack_segments_[k].at(ref.location.segment);
-            if (segment.trimming || segment.occupied_bytes > segment.bytes - segment.bytes / 4) {
+            if (segment.trimming || segment.occupied_bytes > segment.bytes - segment.bytes / 4 ||
+                ref.location.extent_bytes > config_.capacity_bytes ||
+                pack_allocated_bytes_ > config_.capacity_bytes - ref.location.extent_bytes) {
                 continue;
             }
             const ExtentKey from{ref.location.segment, ref.location.offset};
@@ -5095,6 +5242,7 @@ void KVDiskCache::defrag_idle_step(std::unique_lock<std::mutex>& lock) {
         target.segment = destination->first;
         target.offset  = destination->second;
         pack_segments_[kind_index(kind)].at(target.segment).occupied_bytes += target.extent_bytes;
+        pack_allocated_bytes_ += target.extent_bytes;
         ++objects_.at(id).hold_refs;
         held                 = true;
         const auto input     = acquire_pack_descriptor(source.store, kind, source.segment, false);
@@ -5199,7 +5347,7 @@ void KVDiskCache::defrag_idle_step(std::unique_lock<std::mutex>& lock) {
     source = {};
     target = {};
     try {
-        reap_relocated_extents();
+        reap_relocated_extents(lock);
     } catch (const std::bad_alloc&) { note_drop(KvDiskDropReason::OptionalAlloc); }
     defrag_active_ = false;
     idle_cv_.notify_all();
@@ -7387,7 +7535,7 @@ void KVDiskCache::wait_idle_and_fsync() {
                !defrag_active_ && eviction_rounds_in_flight_ == 0;
     });
     reclaim_objects(&lock);
-    reap_relocated_extents();
+    reap_relocated_extents(lock);
     checkpoint_object_map(lock);
     try {
         write_manifest(lock);
@@ -8534,7 +8682,7 @@ KvDiskSnapshot KVDiskCache::snapshot_locked() const noexcept {
         .load_seconds   = load_seconds_,
         .spill_active   = spill_.has_value() || idle_pinning_ || emergency_preparing_,
         .defrag_active  = defrag_active_,
-        .storage_bytes  = static_cast<std::size_t>(pack_storage_bytes_),
+        .storage_bytes  = static_cast<std::size_t>(pack_allocated_bytes_),
         .restore_active = restore_target_.has_value(),
         .pending_jobs =
             restore_q_.size() + emergency_q_.size() + idle_q_.size() + prefetch_q_.size(),
@@ -9923,15 +10071,13 @@ void KVDiskCache::test_set_pack_position(DiskObjectKind kind, std::uint32_t segm
     }
     const std::size_t index = kind_index(kind);
     auto& state             = pack_segments_[index][segment];
-    if (state.occupied_bytes != 0 || tail < state.bytes ||
-        tail - state.bytes > config_.capacity_bytes - pack_storage_bytes_) {
-        throw std::logic_error("test KV pack position exceeds physical capacity");
+    if (state.occupied_bytes != 0 || tail < state.bytes) {
+        throw std::logic_error("test KV pack position moves inside an occupied segment");
     }
     ScopedFd fd(::open(pack_path(kind, segment).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
     if (fd.value < 0 || ::ftruncate(fd.value, static_cast<off_t>(tail)) != 0) {
         throw std::runtime_error("failed to extend test KV pack segment");
     }
-    pack_storage_bytes_ += tail - state.bytes;
     state.bytes                 = tail;
     pack_last_segment_[index]   = std::max(pack_last_segment_[index], segment);
     pack_active_segment_[index] = segment;

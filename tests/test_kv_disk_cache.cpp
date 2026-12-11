@@ -487,14 +487,19 @@ q36::detail::RamCaptureSource make_source(q36::PreparedPromptData& retained,
 
 std::uint64_t capture_tokens(q36::detail::KVRamCache& ram, ninfer::PagedKVPool& pool,
                              ninfer::PagedKVAllocation& alloc, ninfer::DeviceContext& ctx,
-                             const std::vector<ninfer::TokenId>& prompt_tokens) {
+                             const std::vector<ninfer::TokenId>& prompt_tokens,
+                             const ninfer::Tensor* tail_hidden = nullptr) {
     auto prompt   = text_prompt(prompt_tokens);
     auto retained = prompt;
     retained.token_ids.push_back(0);
     q36::detail::ResidentPrefixIdentity identity;
     auto source = make_source(retained, identity, alloc, pool, ctx.copy_stream,
                               static_cast<std::uint32_t>(prompt_tokens.size()));
-    auto id     = capture_or_evict(ram, source);
+    if (tail_hidden != nullptr) {
+        source.tail_hidden       = tail_hidden;
+        source.tail_hidden_valid = true;
+    }
+    auto id = capture_or_evict(ram, source);
     if (!id) { throw std::runtime_error("RAM capture failed"); }
     ctx.synchronize_all();
     ram.wait_pending_copies();
@@ -2337,7 +2342,9 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
             source.release();
             return fail("large defrag eviction failed");
         }
-        const auto storage = pack_file_bytes(dir.path);
+        disk.wait_idle_and_fsync();
+        const auto storage   = pack_file_bytes(dir.path);
+        const auto allocated = disk.snapshot().storage_bytes;
         {
             UnlockedIoHold first_move(disk, q36::detail::DiskUnlockedIo::DefragMapped);
             disk.set_cache_idle(true);
@@ -2377,8 +2384,8 @@ int test_idle_defrag_large_state(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
             return fail("large state defrag did not finish");
         }
         disk.wait_idle_and_fsync();
-        if (pack_file_bytes(dir.path) > storage ||
-            disk.snapshot().storage_bytes != pack_file_bytes(dir.path)) {
+        // Relocation moves bytes without changing what is allocated once its source is reaped.
+        if (pack_file_bytes(dir.path) > storage || disk.snapshot().storage_bytes != allocated) {
             source.release();
             return fail("large state defrag grew storage");
         }
@@ -2473,7 +2480,9 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                 source.release();
                 return fail("defrag fixture eviction failed");
             }
-            const auto storage_before = pack_file_bytes(dir.path);
+            disk.wait_idle_and_fsync();
+            const auto storage_before   = pack_file_bytes(dir.path);
+            const auto allocated_before = disk.snapshot().storage_bytes;
             // Write-behind permission alone must not trigger relocation during active decoding.
             disk.request_idle_spill();
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -2636,7 +2645,7 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                 }
             }
             if (pack_file_bytes(dir.path) > storage_before ||
-                disk.snapshot().storage_bytes != pack_file_bytes(dir.path)) {
+                disk.snapshot().storage_bytes != allocated_before) {
                 source.release();
                 return fail("idle defrag grew pack storage or lost its accounting");
             }
@@ -2691,8 +2700,8 @@ int test_bounded_storage_churn(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
                 return fail("bounded storage churn could not reuse evicted space");
             }
             disk.wait_idle_and_fsync();
-            const auto physical = pack_file_bytes(dir.path);
-            if (physical > cfg.capacity_bytes || disk.snapshot().storage_bytes != physical) {
+            const auto allocated = disk.snapshot().storage_bytes;
+            if (allocated > cfg.capacity_bytes || allocated > pack_file_bytes(dir.path)) {
                 source.release();
                 return fail("pack growth exceeded physical capacity or escaped accounting");
             }
@@ -2853,8 +2862,8 @@ int test_backing_file_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
         const bool retained =
             disk.plan_match(prompt, q36::detail::prefix_hash_chain(prompt)).has_value();
         if (retained != (damage == 2) ||
-            disk.snapshot().storage_bytes != pack_file_bytes(dir.path) ||
-            pack_file_bytes(dir.path) > cfg.capacity_bytes) {
+            disk.snapshot().storage_bytes > pack_file_bytes(dir.path) ||
+            disk.snapshot().storage_bytes > cfg.capacity_bytes) {
             source.release();
             return fail("backing recovery retained invalid data or miscounted storage");
         }
@@ -2867,8 +2876,8 @@ int test_backing_file_recovery(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& 
                 return fail("backing recovery prevented reuse");
             }
             disk.wait_idle_and_fsync();
-            if (pack_file_bytes(dir.path) > cfg.capacity_bytes ||
-                disk.snapshot().storage_bytes != pack_file_bytes(dir.path)) {
+            if (disk.snapshot().storage_bytes > cfg.capacity_bytes ||
+                disk.snapshot().storage_bytes > pack_file_bytes(dir.path)) {
                 source.release();
                 return fail("backing recovery permitted uncharged growth");
             }
@@ -2918,8 +2927,8 @@ int test_retirement_durability_failure(ninfer::DeviceContext& ctx, ninfer::Paged
                 return fail("retirement fault prevented retry");
             }
             disk.wait_idle_and_fsync();
-            if (pack_file_bytes(dir.path) > cfg.capacity_bytes ||
-                pack_file_bytes(dir.path) != disk.snapshot().storage_bytes) {
+            if (disk.snapshot().storage_bytes > cfg.capacity_bytes ||
+                disk.snapshot().storage_bytes > pack_file_bytes(dir.path)) {
                 source.release();
                 return fail("retirement failure lost physical accounting");
             }
@@ -8555,6 +8564,86 @@ int test_capacity_eviction_tombstone_failure(ninfer::DeviceContext& ctx, ninfer:
     return failures;
 }
 
+// Capacity eviction must release room of the kind a spill needs. Evicting page-only entries
+// frees page extents; the incoming entry also carries a State object, which no page hole can
+// hold. Once the victims are gone the entry fits the budget and must spill.
+int test_capacity_eviction_frees_room_of_any_kind(ninfer::DeviceContext& ctx,
+                                                  ninfer::PagedKVPool& pool) {
+    constexpr int kVictims               = 8;
+    constexpr std::size_t kHiddenBytes   = 256ULL << 10;
+    constexpr std::uint64_t kAmpleBudget = 64ULL << 20;
+    q36::detail::KVRamCache ram(64ULL << 20);
+    auto alloc = pool.reserve(3);
+    alloc.materialize_pages(2, ctx.stream);
+    fill_logical_pages(pool, alloc, 7);
+    ninfer::DeviceBuffer hidden_data(kHiddenBytes);
+    hidden_data.fill(0x5a);
+    ninfer::Tensor hidden(hidden_data.p, ninfer::DType::U8,
+                          {static_cast<std::int64_t>(kHiddenBytes)});
+    const std::vector<ninfer::TokenId> incoming(128, 400);
+    const auto spill = [&](q36::detail::KVDiskCache& disk,
+                           const std::vector<ninfer::TokenId>& tokens, bool with_hidden) {
+        const auto ram_id =
+            capture_tokens(ram, pool, alloc, ctx, tokens, with_hidden ? &hidden : nullptr);
+        disk.note_ram_resident(ram_id, 0);
+        const bool spilled = disk.emergency_spill_ram(ram_id);
+        const bool retired = ram.evict_one_unpinned(ram_id);
+        disk.forget_ram_resident(ram_id);
+        return spilled && retired;
+    };
+    const auto options = [&](const fs::path& path, std::uint64_t budget) {
+        auto cfg =
+            disk_config(path, ram, pool, nullptr, ninfer::SpeculativeBackend::None, budget, 4096);
+        cfg.hidden_bytes = kHiddenBytes;
+        return cfg;
+    };
+    const auto setup = [&](q36::detail::KVDiskCache& disk) {
+        for (int i = 0; i < kVictims; ++i) {
+            if (!spill(disk, std::vector<ninfer::TokenId>(128, 300 + i), false)) { return false; }
+        }
+        disk.wait_idle_and_fsync();
+        return true;
+    };
+    std::uint64_t setup_bytes    = 0;
+    std::uint64_t incoming_bytes = 0;
+    {
+        TmpDir dir("any-kind-measure");
+        q36::detail::KVDiskCache disk(options(dir.path, kAmpleBudget));
+        const bool ready = setup(disk);
+        setup_bytes      = disk.snapshot().used_bytes;
+        if (!ready || !spill(disk, incoming, true)) {
+            alloc.release();
+            return fail("any-kind fixture spill failed");
+        }
+        disk.wait_idle_and_fsync();
+        incoming_bytes = disk.snapshot().used_bytes - setup_bytes;
+    }
+    // Room for the setup plus a quarter of the incoming entry: it fits only after evictions,
+    // and its State object cannot reuse the page holes they leave.
+    const std::uint64_t budget = setup_bytes + incoming_bytes / 4;
+    TmpDir dir("any-kind");
+    q36::detail::KVDiskCache disk(options(dir.path, budget));
+    const bool ready   = setup(disk);
+    const bool spilled = spill(disk, incoming, true);
+    disk.wait_idle_and_fsync();
+    alloc.release();
+    const auto snapshot = disk.snapshot();
+    const auto failed =
+        snapshot.drop_reasons[static_cast<std::size_t>(ninfer::KvDiskDropReason::SpillFailed)];
+    if (!ready || !spilled || failed != 0 || planned_entry(disk, incoming) == 0) {
+        return fail("capacity eviction left no room of the kind the spill needs");
+    }
+    // Victims are equal-sized and carry no hidden state, so they are counted rather than planned.
+    const std::uint64_t victim_bytes = setup_bytes / kVictims;
+    const std::uint64_t needed =
+        (setup_bytes + incoming_bytes - budget + victim_bytes - 1) / victim_bytes;
+    if (snapshot.evictions != needed || snapshot.entry_count != kVictims + 1 - needed) {
+        return fail("any-kind spill evicted more than it needed");
+    }
+    if (snapshot.storage_bytes > budget) { return fail("any-kind spill exceeded the disk budget"); }
+    return 0;
+}
+
 // invalidate_entry never throws or waits for a spill that pins the entry: the quarantine is
 // immediate, the spill built on it abandons, and the disk worker evicts the entry once its
 // pins drop. The quarantine survives a reopen.
@@ -12135,7 +12224,7 @@ int test_smaller_capacity_open_persists_eviction(ninfer::DeviceContext& ctx,
                 return fail("smaller-capacity open did not persist FIFO eviction to MANIFEST");
             }
             if (small.snapshot().storage_bytes > cfg.capacity_bytes ||
-                pack_file_bytes(dir.path) != small.snapshot().storage_bytes) {
+                small.snapshot().storage_bytes > pack_file_bytes(dir.path)) {
                 alloc.release();
                 return fail("smaller-capacity open exceeded physical pack capacity");
             }
@@ -18754,6 +18843,7 @@ int main(int argc, char** argv) {
     failures += test_capacity_eviction_tombstone_runs_without_index_mutex(ctx, paged_pool);
     failures += test_capacity_eviction_tombstone_failure(ctx, paged_pool, false);
     failures += test_capacity_eviction_tombstone_failure(ctx, paged_pool, true);
+    failures += test_capacity_eviction_frees_room_of_any_kind(ctx, paged_pool);
     failures += test_invalidate_during_spill_defers_eviction(ctx, paged_pool);
     failures += test_discard_while_spill_pinned_defers_free(ctx, paged_pool);
     failures += test_checkpoint_images_survive_host_load(ctx, paged_pool);

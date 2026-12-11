@@ -1187,17 +1187,26 @@ map and CRC-framed Put/Delete/Move journal resolve stable object IDs to extents.
 CRC32C checks remain unchanged. Adjacent page writes use one `pwritev`; reused nonadjacent slots
 are submitted as separate contiguous runs.
 
-The existing `--kv-disk-capacity` MiB value bounds the sum of pack-file lengths, including
-interior free extents and writes reserved before I/O starts. Extents are allocated from a
-coalescing best-fit index before growing a pack. A completely free segment is truncated with
-its slot unavailable to writers until truncation finishes. Index, entry, and filesystem metadata
-is additional overhead. Metadata-only journal checkpoints bound the index: after the log exceeds
-the greater of 64 KiB or twice the current object population's frame bytes, a quiescent worker
-writes a new base and empty log, syncs their namespace, and atomically publishes the index epoch.
-Old index files can then be removed without moving any payload. Captures that cannot fit a
-free extent or bounded pack growth are optional misses, not inference failures. Reopening with
-a smaller budget evicts ordinary and skipped entries until pack lengths fit; fragmentation may
-require evicting extra entries to release a whole segment.
+`--kv-disk-capacity` bounds allocated pack extents in MiB: live objects, dead objects awaiting
+reclamation, retired extents still leased by readers, relocation targets, and writes reserved
+before I/O starts. A released extent is punched out of its pack file (`FALLOC_FL_PUNCH_HOLE`)
+after its Delete record is durable and before it becomes reusable, and opening a store re-punches
+every free gap. A free extent of any kind or size therefore costs no disk space, and file length
+is not a capacity quantity. The location's filesystem must support hole punching, which opening
+the store probes. A filesystem that allocates in records larger than 4 KiB (ZFS) frees only the
+whole records inside a punched range, so disk usage can exceed allocated bytes by up to a record
+at each end of a free range. Hole reuse and append both charge the budget. Spill admission
+reclaims dead objects and then evicts until the allocated bytes plus every new extent of the spill
+fit, so evicting one kind of object makes room for another; relocation never starts while a spill
+is installed. Extents are allocated from a coalescing best-fit index before growing a pack. A
+completely free segment is truncated with its slot unavailable to writers until truncation
+finishes. Index, entry, and filesystem metadata is additional overhead. Metadata-only journal
+checkpoints bound the index: after the log exceeds the greater of 64 KiB or twice the current
+object population's frame bytes, a quiescent worker writes a new base and empty log, syncs their
+namespace, and atomically publishes the index epoch. Old index files can then be removed without
+moving any payload. Captures that cannot fit a the budget after eviction are optional misses, not
+inference failures. Reopening with a smaller budget evicts ordinary and skipped entries until the
+allocated bytes fit.
 
 The publication order is segment bytes and segment namespace, object-map log, entry metadata,
 then manifest. Each preceding stage is synchronized before the next one becomes durable. A crash

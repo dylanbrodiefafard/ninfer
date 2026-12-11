@@ -190,7 +190,7 @@ The RTX 5090 tree investigation is in
 | `--kv-idle-timeout SECONDS` | paged-Program identities (Flash-Next, Qwen4-35B-A3B, mistral5-nano) with a RAM tier: evict retained idle lanes after this many seconds, except the most recently idle lane; `0` disables | `30` with such an identity's RAM tier enabled; otherwise `0` |
 | `--kv-idle-headroom TOKENS` | paged-Program idle expiry stops once the expert cache can hold its flex demand (zero on Qwen4-35B-A3B; on mistral5-nano normally the whole flex region, so expiry never stops) plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-ram-system-prompts N` | Retain up to N rendered system prefixes inside the RAM budget; nonzero requires RAM capacity | `0` |
-| `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
+| `--kv-disk-capacity off\|N` | SSD KV prefix-cache capacity in MiB of allocated pack extents; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
 | `--prefill-chunk N` | positive text-prefill chunk, in multiples of 128 | `16384` for mistral5-nano; otherwise `4096` |
@@ -577,14 +577,14 @@ decimal integer; `0` is rejected. Construction fails if the host pin cannot be a
 configured arena is prefaulted and pinned at startup, including unused capacity. Cache payload
 usage excludes that unused reservation and the separate checkpoint slab; leave RAM for the
 process, disk-cache metadata, and the operating system.
-`--kv-disk-capacity N` is a third-tier SSD pack-file budget in MiB. It requires
+`--kv-disk-capacity N` is a third-tier SSD budget in MiB of allocated pack extents. It requires
 `--kv-ram-capacity > 0` and `--kv-disk-location PATH`. Location without capacity is an error.
-The bound covers allocated pack extents, reusable free slots, and writes in progress. Evicted
-extents are reused in place; fully free segments are truncated. During Engine idle periods,
-bounded defragmentation moves records from sparse packs into existing free extents and trims
+The bound covers live objects, evicted objects awaiting release, and writes in progress. Freed
+ranges are punched out of the pack files, so the location's filesystem must support hole punching
+(ext4, XFS and ZFS do); fully free segments are truncated. During Engine idle periods, bounded defragmentation moves records from sparse packs into existing free extents and trims
 free tails. Copies use at most 1 MiB per chunk, paced at least 16 ms apart, and stop when work
-arrives. Both old and new extents stay within the same pack-file budget. Small index, entry, and filesystem metadata adds overhead outside
-the pack-file bound. Metadata-only journal checkpoints keep the index bounded. A capture that
+arrives. Both old and new extents stay within the same budget. Small index, entry, and filesystem metadata adds overhead outside
+the bound. Metadata-only journal checkpoints keep the index bounded. A capture that
 cannot fit without overwriting a retained or in-flight image is skipped; generation continues.
 `--kv-disk-compress zstd` compresses new GDN/hidden/cyclic blobs only; KV pages are never
 application-compressed. Disk is inclusive: a VRAM or RAM hit does not delete the committed SSD

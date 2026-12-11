@@ -497,6 +497,8 @@ public:
 
     [[nodiscard]] bool test_manifest_io_entered() const;
     void test_set_free_bytes_override(std::optional<std::uint64_t> bytes);
+    // Moves the append position of an unoccupied segment to tail. The skipped range stays a
+    // filesystem hole, so it is not charged against capacity.
     void test_set_pack_position(DiskObjectKind kind, std::uint32_t segment, std::uint64_t tail);
     void test_arm_partial_pwritev(std::size_t max_bytes);
     void test_arm_fault(DiskFaultPoint point);
@@ -859,7 +861,11 @@ private:
     };
 
     [[nodiscard]] ObjectRef::Location reserve_pack_extent(DiskObjectKind kind, std::uint64_t bytes);
+    // The extent's range must already be punched out of its pack file.
     void release_pack_extent(DiskObjectKind kind, const ObjectRef::Location& location);
+    // Deallocates a free range's filesystem blocks; the file length is unchanged.
+    [[nodiscard]] bool punch_pack_range(DiskObjectKind kind, std::uint32_t segment,
+                                        std::uint64_t offset, std::uint64_t bytes) const noexcept;
     void insert_free_extent(DiskObjectKind kind, std::uint32_t segment, std::uint64_t offset,
                             std::uint64_t bytes);
     void rebuild_free_extents();
@@ -871,7 +877,7 @@ private:
         ObjectRef::Location location;
     };
 
-    void reap_relocated_extents();
+    void reap_relocated_extents(std::unique_lock<std::mutex>& lock);
     void defrag_idle_step(std::unique_lock<std::mutex>& lock);
     [[nodiscard]] bool maintenance_ready() const;
     [[nodiscard]] bool maintenance_interrupted(std::uint64_t epoch) const;
@@ -1286,7 +1292,10 @@ private:
     std::array<FreeExtentIndex, 5> free_extents_;
     std::array<std::map<std::uint32_t, PackSegment>, 5> pack_segments_;
     std::array<std::uint32_t, 5> pack_last_segment_{};
-    std::uint64_t pack_storage_bytes_                       = 0;
+    // Bytes of every reserved pack extent, live or awaiting release: the quantity capacity bounds.
+    // Free extents are punched out of their files, so this is the store's disk usage up to the
+    // filesystem's allocation granularity.
+    std::uint64_t pack_allocated_bytes_                     = 0;
     std::uint64_t pending_reclaim_head_                     = 0;
     std::size_t pending_reclaim_count_                      = 0;
     bool reclaiming_objects_                                = false;

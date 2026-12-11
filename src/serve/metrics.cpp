@@ -962,7 +962,8 @@ std::string render_text(const MetricsSnapshotData& data) {
     w.gauge("ninfer_kv_disk_defrag_active", "Idle disk defragmentation active.",
             std::uint64_t{stats.kv_disk_defrag_active});
     w.gauge("ninfer_kv_disk_storage_bytes",
-            "Disk pack storage bytes, including free slots and writes in progress.",
+            "Disk pack bytes allocated to objects, including ones awaiting release and writes in "
+            "progress; freed ranges are punched out of the pack files.",
             std::uint64_t{stats.kv_disk_storage_bytes});
     w.gauge("ninfer_kv_disk_restore_active", "Disk restore target active.",
             std::uint64_t{stats.kv_disk_restore_active});

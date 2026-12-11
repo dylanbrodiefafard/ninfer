@@ -958,7 +958,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-idle-timeout SECONDS` | paged-Program identities (Flash-Next, Qwen4-35B-A3B, mistral5-nano) with a RAM tier: timeout retained idle lanes except the most recently idle lane; ordinary state migrates complete to RAM and disposable state is released; `0` disables | `30` with such an identity's RAM tier enabled; otherwise `0` |
 | `--kv-idle-headroom TOKENS` | paged-Program idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand (zero on Qwen4-35B-A3B; on mistral5-nano normally the whole flex region, so expiry never stops) plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
-| `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
+| `--kv-disk-capacity off\|N` | SSD KV prefix-cache capacity in MiB of allocated pack extents; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
 | `--max-concurrency N` | maximum admitted requests; valid range `1..12` | `1` |
@@ -1530,20 +1530,21 @@ completed copies can still publish when issuance is gated.
 secured live continuations; it does not change GPU pool sizing. One long DFlash chat with five
 context-checkpoint heads is about 6 GiB in that FIFO; `off` still keeps same-lane GDN rollback on
 the live pinned log, but other-lane restore after eviction needs the FIFO.
-`--kv-disk-capacity` is a third-tier SSD pack-file budget in MiB. It requires
+`--kv-disk-capacity` is a third-tier SSD budget in MiB of allocated pack extents. It requires
 `--kv-ram-capacity > 0` and `--kv-disk-location`. Disk is inclusive of VRAM/RAM hits; equal reuse
 length prefers VRAM, then RAM, then disk. `--kv-disk-compress` is not part of the directory
 fingerprint and affects new GDN/hidden/cyclic writes only.
-The existing `--kv-disk-capacity N` bounds pack-file bytes, including reusable free slots and
-writes in progress. Eviction retires extents durably and reuses their space without copying live
-KV payloads. Fully free segments are truncated. When the Engine has no active or pending
+`--kv-disk-capacity N` bounds allocated pack extents, including evicted objects awaiting release
+and writes in progress. Eviction retires extents durably and punches their ranges out of the pack
+files, so freed space serves any later write without copying live KV payloads; the location's
+filesystem must support hole punching (ext4, XFS and ZFS do). Fully free segments are truncated. When the Engine has no active or pending
 requests, bounded idle defragmentation can move records from sparse packs into existing holes
 and trim free tails. Copy chunks are at most 1 MiB, paced at least 16 ms apart; request work
-interrupts further copying. Both copies count against the same pack-file limit.
+interrupts further copying. Both copies count against the same limit.
 `ninfer_kv_disk_defrag_active` and throughput `work=defrag` expose this maintenance. Small index, entry, and filesystem metadata
-adds overhead outside the pack-file bound; metadata-only journal checkpoints keep the index
-bounded. The `ninfer_kv_disk_storage_bytes` gauge and throughput `storage=` value report pack
-storage, while `kv-disk=` continues to report live unique-object occupancy.
+adds overhead outside the bound; metadata-only journal checkpoints keep the index
+bounded. The `ninfer_kv_disk_storage_bytes` gauge and throughput `storage=` value report allocated
+pack extents, while `kv-disk=` continues to report live unique-object occupancy.
 Runtime cache capacity or optional capture-allocation failures skip the capture and do not reject
 generation. Optional cache-lookup allocation failure leaves normal cold admission available.
 If a disk cache read or optional RAM/disk restore metadata or CUDA-event allocation fails before
