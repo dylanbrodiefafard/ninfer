@@ -99,6 +99,10 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
     return compiler_.compile_tools(std::move(definitions), std::move(dispatch), prologue);
 }
 
+std::shared_ptr<const TokenGrammarData> TokenGrammarCompiler::compile_tool_free() {
+    return compiler_.compile_tool_free({"<｜DSML｜", "</｜DSML｜", "<think>", "</think>"});
+}
+
 bool valid_tool_arguments(const TokenGrammarData& grammar, std::string_view name,
                           std::string_view arguments_json) {
     const auto definition = std::find_if(

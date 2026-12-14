@@ -3829,6 +3829,75 @@ int test_official_recovery_splice() {
                       stacked->token_ids().size() <=
                           cycle_frontend.recovery_prompt_token_bound(cyclic_prompt, *cycle),
                   "a notice after cycle surgery lost feedback or exceeded its envelope");
+
+        auto poll = input;
+        for (unsigned round = 3; round <= 6; ++round) {
+            auto poll_turn              = poll.messages[4];
+            auto result                 = poll.messages[5];
+            poll_turn.reasoning_content = "Checking status.";
+            poll_turn.tool_calls[0].id  = std::to_string(round);
+            result.tool_call_id         = poll_turn.tool_calls[0].id;
+            poll.messages.push_back(std::move(poll_turn));
+            poll.messages.push_back(std::move(result));
+            if (round != 3 && round != 6) { continue; }
+            const bool escalate = round == 6;
+            using enum ninfer::runtime::GenerationRecoveryNotice;
+            const auto proof    = ninfer::runtime::GenerationRecoveryContext::analyze(poll);
+            const auto feedback = proof->recovery_insert(
+                poll.messages[4].tool_calls, 1, escalate ? ToolLoopEscalation : ToolLoopNudge);
+            const auto attempt = cycle_frontend.splice_recovery_prompt(
+                {}, poll, feedback, proof, !escalate, {},
+                escalate ? ninfer::runtime::RecoveryOutputMode::TextOnly
+                         : ninfer::runtime::RecoveryOutputMode::Native);
+            auto conversation = poll;
+            for (std::size_t index = 2; index < conversation.messages.size(); index += 2) {
+                conversation.messages[index].reasoning_content.clear();
+            }
+            conversation.messages.insert(conversation.messages.end(), feedback.begin(),
+                                         feedback.end());
+            auto expected =
+                FrontendFactory::inspect(cycle_frontend.prepare(conversation)).token_ids;
+            if (escalate) {
+                using namespace ninfer::targets::qwen3_6;
+                const auto open   = official_tokenizer().encode(kRecoveryThinkingPrologue);
+                const auto closed = official_tokenizer().encode(kRecoveryNonThinkingPrologue);
+                if (expected.size() < open.size()) {
+                    throw std::logic_error("missing native header");
+                }
+                failures += check(std::ranges::equal(open, std::span(expected).last(open.size())),
+                                  "native thinking render lost its generation header");
+                expected.resize(expected.size() - open.size());
+                expected.insert(expected.end(), closed.begin(), closed.end());
+            }
+            failures += check(attempt && std::ranges::equal(attempt->token_ids(), expected),
+                              "tool-loop retry must match the native conversation splice");
+            if (!attempt || !escalate) { continue; }
+            const auto& grammar = *FrontendFactory::inspect(*attempt).token_grammar;
+            for (const auto opener :
+                 {"<tool_call>", "<function=inspect>", "<invoke", "<parameter"}) {
+                xgrammar::GrammarMatcher matcher(grammar.compiled);
+                failures += check(!matcher.AcceptString(opener),
+                                  "text-only Qwen grammar admitted tool markup");
+            }
+            auto output = cycle_frontend.make_output_session(*attempt, {});
+            auto tokens = official_tokenizer().encode("Result pending.");
+            tokens.push_back(official_tokenizer().default_stop_token_ids().front());
+            std::string answer;
+            for (const auto token : tokens) {
+                std::vector<std::uint32_t> mask(fi::kTokenMaskWords);
+                output.fill_token_masks(std::array<ninfer::TokenId, 1>{0},
+                                        std::array<std::int32_t, 1>{-1}, mask);
+                if ((mask[token / 32] & (1U << (token % 32))) == 0) {
+                    failures += check(false, "text-only Qwen mask rejected answer or EOS");
+                    break;
+                }
+                (void)output.preview(std::span(&token, 1), 100, ninfer::FinishReason::OutputLimit);
+                for (const auto& delta : output.commit_preview()) { answer += delta.text; }
+            }
+            failures += check(output.terminal() && output.tool_calls().empty() &&
+                                  answer == "Result pending.",
+                              "tool-free Qwen response must publish as text");
+        }
     }
     return failures;
 }

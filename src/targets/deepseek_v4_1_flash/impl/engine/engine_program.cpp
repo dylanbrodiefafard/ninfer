@@ -1135,14 +1135,13 @@ EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     }
     // One quantum per prefill step (super-chunk, ending early at the system frontier) and per
     // decoded token after the first. A generation-recovery retry prefills a suffix of the reserved
-    // context in one step at most per super-chunk, and resolves its first token, at most
-    // maximum_attempts times.
+    // context in one step at most per super-chunk and resolves its first token.
     summary.service_work_quanta =
         prefill_steps(summary.prompt_tokens, 0, base.system_frontier_) +
         (summary.effective_output_tokens == 0 ? 0U : summary.effective_output_tokens - 1U);
-    if (prompt.generation_recovery_context()) {
+    if (const auto recovery = prompt.generation_recovery_context()) {
         summary.service_work_quanta +=
-            runtime::GenerationRecoveryContext::maximum_attempts *
+            recovery->attempt_bound() *
             (prefill_steps(base.reserve_tokens_, 0, base.system_frontier_) + 2U);
     }
 
@@ -1187,11 +1186,15 @@ RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane, const Prepa
     };
     std::size_t frontier       = entry.tokens.size();
     PrefixReusePath reuse_path = PrefixReusePath::AppendAtFrontier;
-    if (!extends(frontier)) {
-        const std::optional<std::int64_t> checkpoint = impl_->program.checkpoint(*entry.lane);
-        if (!checkpoint || !extends(static_cast<std::size_t>(*checkpoint))) { return plan; }
+    const auto checkpoint      = impl_->program.checkpoint(*entry.lane);
+    // Prefer the original turn checkpoint on a retry, even if the prompt also extends a
+    // rejected batch at the live frontier. The branch must not replace that turn checkpoint.
+    if ((base.recovery_splice_ || !extends(frontier)) && checkpoint &&
+        extends(static_cast<std::size_t>(*checkpoint))) {
         frontier   = static_cast<std::size_t>(*checkpoint);
         reuse_path = PrefixReusePath::RestoreTurnCheckpoint;
+    } else if (!extends(frontier)) {
+        return plan;
     }
     // A disposable turn forks the retained lane into another lane, which needs a second lane and
     // room for the fork beside its source. Where the Engine can never provide both (one lane, or

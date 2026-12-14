@@ -111,15 +111,20 @@ bool GenerationRecoveryContext::repeated_reasoning(std::string_view a, std::stri
 
 std::shared_ptr<const GenerationRecoveryContext>
 GenerationRecoveryContext::analyze(const PromptInput& input) {
-    if (!input.options.enable_thinking || !input.options.add_generation_prompt) { return {}; }
+    if (!input.options.add_generation_prompt ||
+        (!input.options.enable_thinking && input.options.tool_jsons.empty())) {
+        return {};
+    }
     for (const auto& message : input.messages) {
         for (const auto& part : message.parts) {
             if (part.kind != MessagePartKind::Text) { return {}; }
         }
     }
-    auto result    = std::make_shared<GenerationRecoveryContext>();
-    result->input_ = input;
-    if (input.options.tool_jsons.empty()) { return result; }
+    auto result = std::make_shared<GenerationRecoveryContext>();
+    if (input.options.tool_jsons.empty()) {
+        result->input_ = input;
+        return result;
+    }
 
     // Inspect only complete trailing rounds. A user message, unfinished call,
     // non-tool assistant turn or media cannot be crossed as unchanged evidence.
@@ -131,7 +136,7 @@ GenerationRecoveryContext::analyze(const PromptInput& input) {
     constexpr std::size_t maximum_period = 4;
     std::vector<Round> rounds;
     std::size_t end = input.messages.size();
-    while (end != 0 && rounds.size() < 2 * maximum_period) {
+    while (end != 0 && rounds.size() < tool_escalation_repeat_count * maximum_period) {
         const auto tool_end = end;
         while (end != 0 && input.messages[end - 1].role == ChatRole::Tool) { --end; }
         if (end == 0 || end == tool_end) { break; }
@@ -145,50 +150,78 @@ GenerationRecoveryContext::analyze(const PromptInput& input) {
             const ChatMessage* matched = nullptr;
             for (std::size_t i = end; i < tool_end; ++i) {
                 if (input.messages[i].tool_call_id == call.id) {
-                    if (matched != nullptr) { return result; }
+                    if (matched != nullptr) {
+                        matched = nullptr;
+                        break;
+                    }
                     matched = &input.messages[i];
                 }
             }
             if (matched == nullptr || std::find(round.results.begin(), round.results.end(),
                                                 matched) != round.results.end()) {
-                return result;
+                break;
             }
             round.results.push_back(matched);
         }
+        if (round.results.size() != assistant.tool_calls.size()) { break; }
         rounds.push_back(std::move(round));
         --end;
     }
-    // Reverse-chronological rounds: after two identical cycles, the next
-    // proposal must repeat the oldest phase of the most recent cycle.
-    for (std::size_t period = 1; 2 * period <= rounds.size(); ++period) {
-        bool repeated = true;
-        for (std::size_t phase = 0; phase < period && repeated; ++phase) {
-            const auto& first  = rounds[phase + period];
-            const auto& second = rounds[phase];
-            const auto& x      = first.assistant->tool_calls;
-            const auto& y      = second.assistant->tool_calls;
-            const auto match   = period > 1     ? ReasoningMatch::Whole
-                                 : x.size() > 1 ? ReasoningMatch::WholeOrLongPassage
-                                                : ReasoningMatch::Passage;
-            repeated           = x.size() == y.size();
-            for (std::size_t call = 0; call < x.size() && repeated; ++call) {
-                repeated = same_call(x[call], y[call]) &&
-                           same_result(*first.results[call], *second.results[call]);
+    const auto same_round = [](const Round& first, const Round& second) {
+        const auto& x = first.assistant->tool_calls;
+        const auto& y = second.assistant->tool_calls;
+        if (x.size() != y.size()) { return false; }
+        for (std::size_t call = 0; call < x.size(); ++call) {
+            if (!same_call(x[call], y[call]) ||
+                !same_result(*first.results[call], *second.results[call])) {
+                return false;
             }
-            repeated = repeated && repeated_reasoning(first.assistant->reasoning_content,
-                                                      second.assistant->reasoning_content, match);
-            if (repeated) { result->reasoning_match_ = match; }
         }
-        if (repeated) {
-            const auto& next            = *rounds[period - 1].assistant;
-            result->repeated_calls_     = next.tool_calls;
-            result->repeated_reasoning_ = next.reasoning_content;
-            for (const Round& round : std::span(rounds).first(2 * period)) {
-                result->cycle_assistants_.push_back(round.assistant - input.messages.data());
-            }
+        return true;
+    };
+    const auto record = [&](std::size_t period, std::uint32_t count, ReasoningMatch match) {
+        // Rounds are newest first: the next proposal repeats the oldest phase of the last cycle.
+        const auto& next            = *rounds[period - 1].assistant;
+        result->repeated_calls_     = next.tool_calls;
+        result->repeated_reasoning_ = count == 2 ? next.reasoning_content : std::string{};
+        result->reasoning_match_    = match;
+        result->tool_repeat_count_  = count;
+        result->cycle_assistants_.clear();
+        for (const Round& round : std::span(rounds).first(count * period)) {
+            result->cycle_assistants_.push_back(round.assistant - input.messages.data());
+        }
+    };
+    // Prefer the shortest reasoning-free proof. Until it forms, keep the shortest
+    // two-cycle proof backed by reasoning in every phase.
+    for (std::size_t period = 1; 2 * period <= rounds.size(); ++period) {
+        const auto latest   = std::span(rounds).first(period);
+        std::uint32_t count = 1;
+        while (count < tool_escalation_repeat_count && (count + 1) * period <= rounds.size() &&
+               std::ranges::equal(latest, std::span(rounds).subspan(count * period, period),
+                                  same_round)) {
+            ++count;
+        }
+        if (count >= 3) {
+            record(period, count, ReasoningMatch::Whole);
             break;
         }
+        if (count != 2 || result->has_repeated_tool_history() || !input.options.enable_thinking) {
+            continue;
+        }
+        const auto match       = period > 1 ? ReasoningMatch::Whole
+                                 : latest.front().assistant->tool_calls.size() > 1
+                                     ? ReasoningMatch::WholeOrLongPassage
+                                     : ReasoningMatch::Passage;
+        bool reasoning_matches = true;
+        for (std::size_t phase = 0; phase < period && reasoning_matches; ++phase) {
+            reasoning_matches =
+                repeated_reasoning(rounds[phase + period].assistant->reasoning_content,
+                                   latest[phase].assistant->reasoning_content, match);
+        }
+        if (reasoning_matches) { record(period, count, match); }
     }
+    if (!input.options.enable_thinking && !result->has_repeated_tool_history()) { return {}; }
+    result->input_ = input;
     return result;
 }
 
@@ -196,7 +229,18 @@ bool GenerationRecoveryContext::repeats(std::span<const ToolCall> calls,
                                         std::string_view reasoning) const {
     return has_repeated_tool_history() && calls.size() == repeated_calls_.size() &&
            std::equal(calls.begin(), calls.end(), repeated_calls_.begin(), same_call) &&
-           repeated_reasoning(reasoning, repeated_reasoning_, reasoning_match_);
+           (tool_repeat_count_ >= 3 ||
+            repeated_reasoning(reasoning, repeated_reasoning_, reasoning_match_));
+}
+
+ToolCycleAction GenerationRecoveryContext::tool_cycle_action(std::span<const ToolCall> calls,
+                                                             std::string_view reasoning,
+                                                             std::uint32_t attempts,
+                                                             bool nudged) const {
+    if (nudged || !repeats(calls, reasoning)) { return ToolCycleAction::Publish; }
+    if (tool_repeat_count_ >= tool_escalation_repeat_count) { return ToolCycleAction::Escalate; }
+    if (tool_repeat_count_ >= 3) { return ToolCycleAction::Nudge; }
+    return attempts >= maximum_attempts ? ToolCycleAction::Escalate : ToolCycleAction::Retry;
 }
 
 void append_recovery_feedback(std::vector<ChatMessage>& messages,
@@ -233,7 +277,7 @@ GenerationRecoveryContext::rewrite_recovery_chat(std::span<const ChatMessage> pr
 std::vector<ChatMessage>
 GenerationRecoveryContext::recovery_insert(std::span<const ToolCall> calls, std::uint32_t attempt,
                                            GenerationRecoveryNotice reason) const {
-    if (attempt == 0 || attempt > maximum_attempts) {
+    if (attempt == 0 || attempt > attempt_bound()) {
         throw std::invalid_argument("invalid bounded generation recovery attempt");
     }
     std::vector<ChatMessage> inserted;
@@ -287,21 +331,33 @@ GenerationRecoveryContext::recovery_insert(std::span<const ToolCall> calls, std:
             "ninfer_rejected_" + std::to_string(attempt) + "_" + std::to_string(i);
     }
     inserted.push_back(std::move(candidate));
+    const auto feedback = [&]() -> std::string {
+        if (reason == GenerationRecoveryNotice::ToolLoopEscalation) {
+            return "NInfer did not execute this proposed call. The conversation is stuck in a "
+                   "tool loop with unchanged results. End this turn with a text answer using "
+                   "the results already available. Do not call any tools.";
+        }
+        if (reason == GenerationRecoveryNotice::ToolLoopNudge) {
+            return "NInfer did not execute this proposed call. The same calls returned identical "
+                   "results " +
+                   std::to_string(tool_repeat_count_) +
+                   " times. Do not repeat them. Take the next step of the task: delegate if "
+                   "appropriate, change approach, or answer with what is known. Repeat a call "
+                   "only when polling for a result that is expected to change.";
+        }
+        return "NInfer did not execute this proposed call. It detected repeated reasoning and "
+               "the same completed tool cycle twice with unchanged results. This is engine "
+               "recovery feedback, not a new tool result. Use the results already in the "
+               "conversation and take a substantive next step toward the user's task. The "
+               "proposed batch matches the observed completed cycle. If a repeat is genuinely "
+               "necessary, identify what changed or what new information it obtains.";
+    }();
     const auto& proposed = inserted.back().tool_calls;
     for (const auto& call : proposed) {
         ChatMessage message;
         message.role         = ChatRole::Tool;
         message.tool_call_id = call.id;
-        message.parts.push_back(MessagePart{
-            .kind = MessagePartKind::Text,
-            .text =
-                "NInfer did not execute this proposed call. It detected repeated reasoning and "
-                "the same completed tool cycle twice with unchanged results. This is engine "
-                "recovery "
-                "feedback, not a new tool result. Use the results already in the conversation "
-                "and take a substantive next step toward the user's task. The proposed batch "
-                "matches the observed completed cycle. If a repeat is "
-                "genuinely necessary, identify what changed or what new information it obtains."});
+        message.parts.push_back(MessagePart{.kind = MessagePartKind::Text, .text = feedback});
         inserted.push_back(std::move(message));
     }
     return inserted;
@@ -316,7 +372,11 @@ GenerationRecoveryContext::recovery_insert_variants(std::uint32_t attempt) const
         variants.push_back(recovery_insert({}, attempt, notice));
     }
     if (has_repeated_tool_history()) {
-        variants.push_back(recovery_insert(repeated_calls_, attempt));
+        const auto notice = tool_repeat_count_ >= 3 ? GenerationRecoveryNotice::ToolLoopNudge
+                                                    : GenerationRecoveryNotice::RepeatedReasoning;
+        variants.push_back(recovery_insert(repeated_calls_, attempt, notice));
+        variants.push_back(recovery_insert(repeated_calls_, attempt,
+                                           GenerationRecoveryNotice::ToolLoopEscalation));
     }
     return variants;
 }

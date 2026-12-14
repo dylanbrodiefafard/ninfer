@@ -615,7 +615,8 @@ bool OutputSession::has_answer_content() const noexcept {
 
 bool OutputSession::preview_free_text_content() const noexcept {
     const bool response_grammar =
-        impl_ != nullptr && impl_->grammar != nullptr && impl_->grammar->definitions.empty();
+        impl_ != nullptr && impl_->grammar != nullptr &&
+        impl_->grammar->kind == runtime::grammar::TokenGrammarKind::Response;
     return impl_ != nullptr && impl_->preview_ready && !impl_->raw && !response_grammar &&
            impl_->preview_state.parser.channel() == OutputChannel::Content;
 }
@@ -760,19 +761,25 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
 std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
     std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
-    std::span<const ChatMessage> prior_feedback) const {
+    std::span<const ChatMessage> prior_feedback, runtime::RecoveryOutputMode mode) const {
+    const bool text_only = mode == runtime::RecoveryOutputMode::TextOnly;
+    if (text_only && enable_thinking) {
+        throw std::invalid_argument("text-only retry cannot think");
+    }
     if (recovery) {
         if (auto rewritten = recovery->rewrite_recovery_chat(prior_feedback, insert)) {
             const auto start = std::chrono::steady_clock::now();
             auto data        = std::make_unique<PreparedPromptData>(
                 encode_chat(*tokenizer_, std::move(*rewritten)));
-            if (!data->starts_in_reasoning) {
-                throw std::logic_error("rewritten DeepSeek recovery chat has no reasoning opener");
+            if (!open_generation_header(data->token_ids)) { return std::nullopt; }
+            if (data->starts_in_reasoning && !enable_thinking) {
+                data->token_ids.back() = fi::kThinkCloseToken;
             }
-            if (!enable_thinking) { data->token_ids.back() = fi::kThinkCloseToken; }
+            if (!data->starts_in_reasoning && enable_thinking) { return std::nullopt; }
             data->starts_in_reasoning = enable_thinking;
-            data->grammar =
-                grammar_->compile(data->tools, enable_thinking, source.options.output_constraint);
+            data->grammar         = text_only ? grammar_->compile_tool_free()
+                                              : grammar_->compile(data->tools, enable_thinking,
+                                                                  source.options.output_constraint);
             data->recovery        = std::move(recovery);
             data->recovery_splice = true;
             static_cast<void>(checked_token_count(data->token_ids.size()));
@@ -782,7 +789,7 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
         }
     }
     std::optional<bool> reasoning_open = open_generation_header(prefix);
-    if (!reasoning_open || insert.empty()) { return std::nullopt; }
+    if (!reasoning_open || insert.empty() || text_only) { return std::nullopt; }
     // Without declared tools and preserved reasoning, the encoder drops the reasoning of every
     // assistant turn before the latest user or system turn, which the inserted notice becomes:
     // when the source ends with that latest turn, only the failed turn changes, rendering with
@@ -825,7 +832,7 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
 std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt,
                                                     const RecoveryContext& context,
                                                     std::uint32_t maximum_attempts) const {
-    if (!prompt || maximum_attempts > RecoveryContext::maximum_attempts ||
+    if (!prompt || maximum_attempts > context.attempt_bound() ||
         !open_generation_header(prompt.token_ids())) {
         throw std::invalid_argument("invalid bounded recovery envelope");
     }

@@ -875,6 +875,7 @@ struct GenerationRecoveryStats {
     // Corroborated reasoning replay omitted from answer publication; tokens remain in usage/KV.
     std::uint32_t framing_repairs          = 0;
     std::uint32_t discarded_content_tokens = 0;
+    bool tool_free_retry                   = false;
 };
 
 struct ReasoningLimitForcedToken {

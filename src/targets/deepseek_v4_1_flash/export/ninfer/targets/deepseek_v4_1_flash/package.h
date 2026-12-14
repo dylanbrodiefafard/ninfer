@@ -66,12 +66,11 @@
 // failed request release their lanes.
 //
 // Generation recovery (runtime::GenerationRecoveryContext, the frontend's DeepSeek splice): a
-// retry retains its lane and continues it at the turn checkpoint of its prompt (the spliced prompt
-// drops the failed attempt's tokens), so only the closing turn, the feedback and the generation
-// header are prefilled, and keeps that checkpoint (TurnCheckpoint::KeepExisting), which the
-// client's next turn extends; a retry resumed elsewhere (its lane's frontier, a host tier entry or
-// cold) takes its own. While a request reasons, each decode round arms the cycle exit of its
-// first sampled token (runtime/contract/typical_cycle.h).
+// retry prefers the matching turn checkpoint and keeps it for the client's next turn. An edited
+// tool retry that cannot reuse it runs without cache writes, beside its retained source if a
+// spare lane and its KV reservation fit. Otherwise the executor attempts a complete RAM capture
+// before rebuilding the source lane. While a request reasons, each decode round can arm the
+// cycle exit of its first sampled token (runtime/contract/typical_cycle.h).
 //
 // Host KV tiers (opt-in --kv-ram-capacity, with the SSD tier --kv-disk-* behind it): before the
 // executor releases a cache-writing retained lane it stores the lane in the RAM tier, keyed by its
@@ -175,8 +174,10 @@ private:
  */
 class EngineProgram {
 public:
-    using PreparedPrompt = deepseek_v4_1_flash::PreparedPrompt;
-    using OutputSession  = deepseek_v4_1_flash::OutputSession;
+    // A tool-history edit before the turn checkpoint needs an independent continuation.
+    static constexpr bool isolate_edited_tool_retries = true;
+    using PreparedPrompt                              = deepseek_v4_1_flash::PreparedPrompt;
+    using OutputSession                               = deepseek_v4_1_flash::OutputSession;
 
     EngineProgram(const LoadedModel& model, const EngineOptions& options, DeviceContext& device);
     ~EngineProgram();

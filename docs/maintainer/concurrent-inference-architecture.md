@@ -366,11 +366,11 @@ Program drains before destroying borrowed sessions, including an exception after
 fork but before its join.
 
 Runtime may withhold a completed repeated call, or pause persistent thinking after a
-committed decode round, and rebuild that request on its existing
-lane. This is neither preemption nor another admission. The conservative family detector
-requires unchanged associated results and repeated reasoning in text-only history.
-Reasoning-only retries require three non-overlapping occurrences of the same exact 256-token
-passage within the current generated attempt. The frontend's tokenizer maps tokens made entirely
+committed decode round, and rebuild that request without another admission. In text-only history,
+three trailing identical tool cycles prove a loop without reasoning, or two with repeated reasoning.
+Both require matching ordered calls and associated results in every phase. The reasoning retry can
+trigger after twenty cycle exclusions in the current attempt, or after three non-overlapping
+occurrences of the same exact 256-token passage within it. The frontend's tokenizer maps tokens made entirely
 of ASCII digits to one class for this proof. A rolling hash locates candidates, which must pass an
 exact class-sequence comparison; only disjoint occurrences increment the count. Different
 separations are allowed, so changing a loop's period does not hide persistent repetition.
@@ -378,20 +378,21 @@ Repeated passage coverage must also contain at least 4,096 distinct redundant to
 the incremental interval union counts overlapping windows only once. This is evidence
 of repeated work, not a generated-reasoning length limit.
 The state resets on retry and cannot use original prompt tokens or another attempt.
-The frontend retains the owning original text-only thinking chat. A notice-only retry splices
-onto the resident prompt and closes the open think turn. A duplicate-tool retry re-renders
-history after removing the reasoning from the two proved cycles. Qwen and Flash-Next request a
-rewrite image at the exact last matching token before that edit, if reached during prefill.
-Planning reserves service work for up to two retries, each within the original
+The frontend owns the original chat for recovery. A notice-only retry splices onto the resident
+prompt and closes the open think turn. A tool-loop retry re-renders history without the proved
+cycles' reasoning. Qwen and Flash-Next request a rewrite image at the exact last matching token
+before that edit, if reached during prefill. Planning reserves service work for two ordinary
+retries and at most one final tool-loop intervention, each within the original
 context entitlement (consumed completion space can accommodate the notice). A
 repair must fit the original resource commitment and preserve the remaining
 output budget; otherwise recovery fails explicitly for that request.
 
-At the committed round boundary the retry leaves the decode-ready set. It stays on its
-admitted lane and keeps earlier feedback in the replacement prompt. A ready checkpoint whose
-tokens match that prompt's prefix is restored and the suffix is
-prefilled. The retry does not take a new admission and does not trim at an arbitrary
-token. Retry queue entries are bounded by admitted slots and checked against current lane
+At the committed round boundary the retry leaves the decode-ready set and keeps earlier feedback
+in its replacement prompt. A ready checkpoint whose tokens match that prompt's prefix is restored
+and the suffix is prefilled. An edited DeepSeek retry that misses its checkpoint can take an
+independent disposable lane, keeping the original for the client's unedited next turn. Without a
+funded spare lane, it attempts a complete RAM capture before replacing the original lane. The
+retry neither takes a new request admission nor trims at an arbitrary token. Retry queue entries are bounded by admitted slots and checked against current lane
 ownership. Other lanes still decode outside the exclusive retry prefill; a resident-miss
 host restore holds its lane in copy-hold like an admission, so they keep decoding while the
 RAM or disk image copies, and a failed host restore cold-prefills the same lane.
@@ -399,9 +400,10 @@ RAM or disk image copies, and a failed host restore cold-prefills the same lane.
 Calls remain unpublished until recovery accepts the terminal result. Already streamed prose
 and reasoning cannot be retracted. All generated attempts consume the original token budget;
 additional prefill tokens/time are reported separately, without changing original prompt
-usage. At most two repair attempts are allowed. Exhaustion is a request error, not EOS
-injection, release of a known repeated call, an engine shutdown, or a promise of useful
-progress. Cancellation uses the normal boundary-owned lane cleanup.
+usage. A nudge may publish an affirmed poll, disarming the proof for the request. Six identical
+cycles or exhaustion of the reasoning-backed tool retries select a final attempt whose grammar
+only admits text. If it cannot complete an answer, exhaustion is a request error, not EOS injection
+or an engine shutdown. Cancellation uses the normal boundary-owned lane cleanup.
 
 ---
 

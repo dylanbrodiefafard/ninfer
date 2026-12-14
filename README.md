@@ -254,15 +254,15 @@ Papers:
 
 Reasoning loops have been rare in local use; their frequency has not been systematically measured.
 Recovery excludes the token continuing a detected reasoning cycle, preserves reasoning-end and
-stop tokens, and leaves grammar-constrained tool-call output intact. Persistent repeated reasoning
-or confirmed duplicate tool-call loops can trigger up to **two internal retries** within the
-original output budget. Back-to-back identical calls are withheld when unchanged tool results
-and repeated reasoning confirm an unproductive loop; legitimate repeats remain possible.
+stop tokens, and leaves grammar-constrained tool-call output intact. Persistent reasoning loops and
+confirmed tool cycles can trigger internal retries within the original output budget. Repeated
+unchanged tool results can prove a loop even without reasoning. Recovery can nudge once and publish
+an affirmed poll, or make one final attempt constrained to answer without tools.
 
-Retries preserve the prompt and real tool results, omit the failed attempt from the retry context,
-and add feedback asking for progress. Already streamed text remains visible. If recovery fails after
-two retries, the request returns an error. Long reasoning alone does not trigger recovery; internal
-retries exclude media and raw output. See the [serving guide](docs/serving.md#function-tools) for the full conditions.
+Retries keep the user task and actual tool results, omit the failed attempt, and add feedback asking
+for progress. Already streamed text remains visible. If bounded recovery fails, the request returns
+an error. Long reasoning alone does not trigger recovery; internal retries exclude media and raw
+output. See the [serving guide](docs/serving.md#function-tools) for the full conditions.
 
 ## Run
 

@@ -153,13 +153,15 @@ public:
     ~Frontend();
 
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
-    // A notice appends to the resident prompt. A duplicate-tool retry re-renders the edited
-    // native chat, with `prior_feedback` holding complete closed turns from accepted retries.
-    // Empty if a required suffix cannot round-trip.
+    // A notice appends to the resident prompt. A tool-loop retry re-renders the edited chat with
+    // `prior_feedback` holding closed turns from accepted retries. TextOnly keeps the native
+    // history and declarations but uses a non-thinking header and a grammar excluding tool blocks.
+    // Returns nullopt if the required framing or insert cannot round-trip.
     [[nodiscard]] std::optional<PreparedPrompt> splice_recovery_prompt(
         std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
         std::shared_ptr<const runtime::GenerationRecoveryContext> recovery, bool enable_thinking,
-        std::span<const ChatMessage> prior_feedback = {}) const;
+        std::span<const ChatMessage> prior_feedback = {},
+        runtime::RecoveryOutputMode mode            = runtime::RecoveryOutputMode::Native) const;
     // Bounds both the original and cycle-edited prompt plus native feedback growth.
     // Generated IDs consume the existing output allowance and are not charged twice.
     [[nodiscard]] std::uint32_t

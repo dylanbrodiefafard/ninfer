@@ -243,17 +243,18 @@ public:
      * drops the failed turn's reasoning, the prefix's reasoning-opening header token becomes the
      * closed one instead of being followed by the reasoning close. The exception is such a
      * conversation ending with tool results, whose native render would also drop reasoning inside
-     * the resident prefix: it keeps the reasoning-kept splice. The prompt keeps `source`'s
-     * tools and output constraint, carries `recovery` and is a recovery_splice(). nullopt when the
-     * prefix does not end with a generation header, the insert is not of that shape, or it does
-     * not render. Rejected tool batches instead re-render the edited chat, with `prior_feedback`
-     * holding complete closed turns from accepted retries.
+     * the resident prefix: it keeps the reasoning-kept splice. The prompt carries `recovery` and
+     * is a recovery_splice(). Rejected tool batches instead re-render the edited chat with
+     * `prior_feedback` holding closed turns from accepted retries. TextOnly keeps those native
+     * messages and declarations but replaces the output grammar with free text excluding DSML;
+     * it requires a non-thinking generation header. Returns nullopt if the required framing or
+     * insert cannot be rendered.
      */
-    [[nodiscard]] std::optional<PreparedPrompt>
-    splice_recovery_prompt(std::vector<TokenId> prefix, const PromptInput& source,
-                           std::span<const ChatMessage> insert,
-                           std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
-                           std::span<const ChatMessage> prior_feedback = {}) const;
+    [[nodiscard]] std::optional<PreparedPrompt> splice_recovery_prompt(
+        std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
+        std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
+        std::span<const ChatMessage> prior_feedback = {},
+        runtime::RecoveryOutputMode mode            = runtime::RecoveryOutputMode::Native) const;
     // An upper bound of the prompt tokens of `prompt` after `maximum_attempts` splices with the
     // context's feedback variants (the generated tokens a splice drops are not counted).
     // std::invalid_argument for more attempts than the context allows or a prompt without an open

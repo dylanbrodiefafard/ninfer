@@ -290,6 +290,8 @@ int main() {
             cause("exhausted", ninfer::runtime::kRecoveryPrologueExhausted) == "prologue" &&
             cause("exhausted", ninfer::runtime::kRecoveryLaneExhausted) == "lane_rebuild" &&
             cause("retry_triggered", "repeated_reasoning") == "repeated_reasoning" &&
+            cause("retry_triggered", "tool_loop_nudge") == "tool_loop_nudge" &&
+            cause("retry_triggered", "tool_loop_escalation") == "tool_loop_escalation" &&
             cause("exhausted", "repeated_content") == "repeated_content" &&
             cause("finished", "tool_calls") == "tool_calls" &&
             cause("exhausted", "garbage") == "other",

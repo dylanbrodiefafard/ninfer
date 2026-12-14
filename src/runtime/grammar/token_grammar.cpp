@@ -667,12 +667,24 @@ TokenGrammarCompiler::compile_tools(std::vector<ToolDefinition> definitions, Jso
     try {
         auto compiled = compiler.CompileStructuralTag(
             Json{{"type", "structural_tag"}, {"format", format}}.dump());
-        return std::make_shared<const TokenGrammarData>(TokenGrammarData{
-            arguments.get(), std::move(compiled), token_domain_, prologue.has_value()});
+        return std::make_shared<const TokenGrammarData>(
+            TokenGrammarData{arguments.get(), std::move(compiled), token_domain_,
+                             prologue.has_value(), TokenGrammarKind::Tools});
     } catch (const std::runtime_error& error) {
         throw RequestError(RequestErrorKind::InvalidToolSchema,
                            std::string("invalid or unsupported tool schema: ") + error.what());
     }
+}
+
+std::shared_ptr<const TokenGrammarData>
+TokenGrammarCompiler::compile_tool_free(std::vector<std::string> excluded_markup) {
+    const Json format{{"type", "any_text"}, {"excludes", std::move(excluded_markup)}};
+    std::scoped_lock lock(mutex_);
+    const ReleaseCompileHeap release_compile_heap;
+    auto compiled = vocabulary_compiler().CompileStructuralTag(
+        Json{{"type", "structural_tag"}, {"format", format}}.dump());
+    return std::make_shared<const TokenGrammarData>(TokenGrammarData{
+        {}, std::move(compiled), token_domain_, false, TokenGrammarKind::ToolFree});
 }
 
 } // namespace ninfer::runtime::grammar

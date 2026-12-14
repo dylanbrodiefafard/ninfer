@@ -251,13 +251,13 @@ Reasoning excludes `<tool_call>` so a real call must follow `</think>`; ordinary
 and tools-off/raw output remain allowed. This is a sampling-domain constraint,
 not response-text deletion or an automatic retry.
 
-With current declared tools, Engine separately withholds suspected duplicate-tool loops
-using repeated reasoning, identical calls and unchanged associated results. It can rebuild
-the internal context and retry at most twice, within the original output budget and resource
-reservation. Rejected calls are not printed or executed; already printed reasoning/prose is
-not retracted. Exhaustion is an explicit request error, not forced EOS or an engine shutdown.
-For text-only thinking requests, persistent reasoning can also trigger an internal retry:
-three non-overlapping occurrences of the same exact 256-token reasoning passage must
+With declared tools, Engine separately withholds a batch that repeats a cycle with identical
+calls and unchanged associated results. Two cycles require repeated reasoning; three do not. A
+one-time polling nudge lets the model affirm a repeat. Six identical cycles or exhaustion of the
+reasoning-backed retries trigger one final text-only attempt with no tool calls. Rejected calls
+are not printed or executed, and already printed reasoning and prose are not retracted.
+For text-only thinking requests, twenty cycle exclusions in one attempt can trigger a reasoning
+retry. Alternatively, three non-overlapping occurrences of the same exact 256-token reasoning passage must
 appear in the current generated attempt, and repeated passages must cover at least 4,096
 distinct redundant tokens. Overlapping windows count those tokens only once. This is a
 repetition-evidence threshold, not a 4,096-token reasoning limit. The occurrences need not
@@ -266,10 +266,11 @@ so changing words elsewhere in a multi-paragraph loop does not hide the repeated
 Tokens containing only ASCII digits compare as one class; hashes locate candidates and exact
 comparison of the resulting token classes confirms them. Two copies alone do not trigger a retry.
 The retry omits the failed generation and adds an engine notice or rejected-call feedback. A
-duplicate-tool retry also removes the reasoning of the two proved cycles from the prompt, leaving
+tool-loop retry also removes the reasoning of the proved trailing cycles from the prompt, leaving
 earlier reasoning, original user content and actual tool results subject to the native render.
-The prefill resumes only from a complete matching prefix if one is available. Reasoning and
-duplicate-tool recovery share the two-retry budget.
+The prefill resumes only from a complete matching prefix if one is available. Ordinary recovery
+shares two retries, plus at most one final tool-cycle intervention within the original output
+budget and resource reservation. Exhaustion is a request error, not an engine shutdown.
 Raw output and media inputs do not use these internal retries. See the serving reference
 for the detector's conservative scope and recovery usage fields.
 

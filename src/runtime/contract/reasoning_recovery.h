@@ -12,6 +12,10 @@
 
 namespace ninfer::runtime {
 
+// Leave the recorded incident's reasoning escapes (at most 17 per request) alone while
+// catching the reviewer's sustained near-periodic attempts (27 or more exclusions).
+inline constexpr std::uint32_t kReasoningCycleRetryExclusions = 20;
+
 // The caller's unmerged stop policy distinguishes an explicit token stop from
 // a natural model EOS. A caller stop ends the request even if completed calls
 // also establish repetition; recovery must never turn it into another attempt.

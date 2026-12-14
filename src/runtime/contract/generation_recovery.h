@@ -25,22 +25,29 @@ enum class GenerationRecoveryNotice : std::uint8_t {
     ReasoningLimit,
     RepeatedReasoning,
     ReasoningReplay,
-    RepeatedContent
+    RepeatedContent,
+    ToolLoopNudge,
+    ToolLoopEscalation
 };
 
-// Captures text-only thinking input for bounded internal regeneration.
-// Tool evidence: two consecutive identical cycles of one to four complete
-// rounds, identical ordered call batches and associated results, and substantial
-// repeated reasoning in each phase. Multi-round cycles require whole reasoning;
-// a single multi-call round may instead share a long, near-total passage. The next proposal
-// must repeat the whole
-// expected batch and reasoning. An intervening user turn, changed cycle or media
-// disables this proof.
+enum class RecoveryOutputMode : std::uint8_t { Native, TextOnly };
+enum class ToolCycleAction : std::uint8_t { Publish, Retry, Nudge, Escalate };
+
+// Captures text-only chat input for bounded internal regeneration. A trailing period of
+// one to four complete rounds must repeat the ordered calls and their associated results.
+// Three cycles are sufficient alone; two also require substantial repeated reasoning in each
+// phase and in the next proposal. No proof crosses an intervening non-tool turn or media.
 // It is not a claim to infer arbitrary external tool side effects.
 class GenerationRecoveryContext {
 public:
     static constexpr std::uint32_t maximum_attempts = 2;
-    // nullptr unless the input is a text-only thinking chat with a generation prompt.
+    // Reserve a final intervention even if the ordinary clean retries have been used.
+    static constexpr std::uint32_t maximum_tool_attempts = maximum_attempts + 1;
+    // Three unchanged cycles justify a nudge; twice that evidence justifies taking away tools
+    // even across separate requests that each affirm the same poll.
+    static constexpr std::uint32_t tool_escalation_repeat_count = 6;
+    // Null unless the input is a text-only chat with a generation prompt and either thinking
+    // is enabled or a reasoning-free tool proof exists.
     [[nodiscard]] static std::shared_ptr<const GenerationRecoveryContext>
     analyze(const PromptInput& input);
 
@@ -50,9 +57,20 @@ public:
 
     [[nodiscard]] bool repeats(std::span<const ToolCall> calls, std::string_view reasoning) const;
 
+    // The proved cycle count, saturated at the escalation threshold.
+    [[nodiscard]] std::uint32_t tool_repeat_count() const noexcept { return tool_repeat_count_; }
+
+    [[nodiscard]] ToolCycleAction tool_cycle_action(std::span<const ToolCall> calls,
+                                                    std::string_view reasoning,
+                                                    std::uint32_t attempts, bool nudged) const;
+
+    [[nodiscard]] std::uint32_t attempt_bound() const noexcept {
+        return has_repeated_tool_history() ? maximum_tool_attempts : maximum_attempts;
+    }
+
     [[nodiscard]] const PromptInput& input() const noexcept { return input_; }
 
-    // Returns the original chat with reasoning removed from the two proved cycles only.
+    // Returns the original chat with reasoning removed from the proved trailing cycles only.
     [[nodiscard]] PromptInput without_cycle_reasoning() const;
 
     // A duplicate-tool retry (including a subsequent retry of that rewritten chat) must
@@ -69,7 +87,7 @@ public:
     // Only the new messages. Empty calls are one system notice. Calls are one
     // assistant message plus one tool message per call. History is not copied
     // and reasoning_content is not cleared. std::invalid_argument for an attempt
-    // outside [1, maximum_attempts] and for calls other than the proven batch.
+    // outside [1, attempt_bound()] and for calls other than the proven batch.
     [[nodiscard]] std::vector<ChatMessage> recovery_insert(
         std::span<const ToolCall> calls, std::uint32_t attempt,
         GenerationRecoveryNotice reason = GenerationRecoveryNotice::RepeatedReasoning) const;
@@ -79,6 +97,7 @@ private:
     std::vector<ToolCall> repeated_calls_;
     std::string repeated_reasoning_;
     std::vector<std::size_t> cycle_assistants_;
+    std::uint32_t tool_repeat_count_ = 0;
     enum class ReasoningMatch : std::uint8_t { Passage, Whole, WholeOrLongPassage };
     [[nodiscard]] static bool repeated_reasoning(std::string_view a, std::string_view b,
                                                  ReasoningMatch match);

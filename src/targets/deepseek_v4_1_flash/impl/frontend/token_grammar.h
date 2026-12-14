@@ -53,6 +53,8 @@ public:
     compile(std::span<const std::string> tools, bool starts_in_reasoning,
             const std::optional<OutputConstraint>& constraint);
 
+    [[nodiscard]] std::shared_ptr<const TokenGrammarData> compile_tool_free();
+
 private:
     runtime::grammar::TokenGrammarCompiler compiler_;
 };
