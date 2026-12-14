@@ -5004,6 +5004,62 @@ Results on head + that change (static pair, ranked band):
   0.00583, max 0.409, top-1 0.981.
 - Step 4, served C16 (speculation off, p-less 1.5, 512-token cap, decode width 16.00): code
   518.1 client tok/s (one-helper S14a 483.3, +7.2%), prose 537.8 (433.3, +24.1%).
+- DSpark on the pair. Adaptive DSpark first failed at warm-up (`swa_kv_append` alignment at a
+  lane count that is not a multiple of four); the integration fix `dfa0ac34b` and S28's per-row
+  widths (`f512a443c`) were cherry-picked. The driver (`ninfer_deepseek_v4_1_flash_dspark`, now
+  B = 1..16) ran out of device memory instantiating graphs at B11: the lazily captured verify,
+  draft and round graphs (about 5.5 MB each, up to about 200 shapes at 16 lanes) were unbounded
+  inside the 1 GiB reserve. `Program::instantiate_within_reserve` now evicts the least recently
+  used speculative executable on an instantiation or upload OOM and whenever less than 256 MiB
+  stays free; the rerun held 249 MiB free from B7 to B16. Greedy gate: code 4/4; prose 3/4, the
+  fourth parting at a top-2 margin of exactly 0.25 logits (the gate's strict bound, two BF16
+  steps). On the panels a K5 round costs 1.73 K0 rounds at B1 (the bring-up table: 3.06), and
+  drafting beat K0 at every B on code (2.39x at B1, 1.23x at B16) but only up to B3 and at B6 on
+  prose (first-hop acceptance about 0.6 against 0.9).
+- Served p-less 1.5 cells (client tok/s, code/prose; `--spec none` against adaptive DSpark with
+  the provisional K3/K2 defaults): C1 125.0/131.8 against 177.3/135.2 (K5); C2 201.3/205.6
+  against 262.7/199.3; C3 251.6/257.9 against 297.1/249.5; C4 300.5/304.7 against 342.6/274.2;
+  C8 417.9/418.3 against 428.4/339.4; C12 469.0/477.9 against 465.7/390.5; C16 518.1/537.8
+  against 506.0/467.1 (K2). Served chat commits fewer tokens per round than the panels (C8 K3:
+  2.66 code, 2.12 prose per row-round), and a prose request never reaches the step-down's 0.55
+  acceptance ratio, so `kDsparkPairBatchPolicy` (selected with two helpers) defaults to K5 at C1,
+  K3 at C2-C3 and K0 from C4; S30's online picker replaces the static choice.
+  With that table the DSpark artifact served C1 176.2/134.8 and C4 294.4/283.1 (every round
+  K0): even without drafting it trails the base artifact at C4 by 2% on code and 7% on prose,
+  because the drafter's records shrink the 5090's expert placement (more routes to the helpers)
+  and every committed token feeds the drafter's feature rings. A picker cannot recover that
+  share; a placement that prices the companion's records against the routed ones can.
+
+**S30, online adaptive DSpark drafting (queued 2026-12-14, user request).** Replace DeepSeek's
+static arm table plus request step-down (`dspark_policy.h`, `SpeculativeRequestPolicy`) with the
+shared online picker that Flash-Next and Qwen4-35B-A3B run (`src/runtime/generation/
+adaptive_draft.h`, on `qwen3.8-flash-next`, not yet on the DeepSeek branches): engine-global
+per-hop rejection hazards learned only from uniform exploration rounds (DSpark is causal, so its
+hop hazards do not depend on K, the picker's rho = 1 case), per-request hazard evidence that only
+predicts, and per-batch-size round-time least squares with adjacent timing probes, so arm choice
+follows the live placement (one helper, pair, adaptive residency) and content (code against prose)
+instead of a fixed table. The pair table measured on 2026-12-14 (`out/tmp-pair/runs/table-pair`)
+supplies the priors at C1–C16. Scope: bring `adaptive_draft.h` across (merge or cherry-pick with
+its tests), map the DSpark round (chain-only K0–5, S28 per-row extents, constrained-row clamps
+withheld from observation) onto its arm and observation interfaces, carry its continuation fields
+in DeepSeek's retained/RAM/SSD state as Flash-Next does (draft calibration reset per request,
+one quarter of the hazard evidence on a same-law exact-frontier append), and expose it under
+`--adaptive-draft`. Gate: served ABBA against the static pair table at C1/C4/C8/C12/C16, code and
+prose, p-less 1.5; it ships only if no cell is slower beyond noise.
+
+**S31, served expert-route profile for placement and mirrors (queued 2026-12-14, user request).**
+The integration branch already writes DeepSeek route profiles (`--expert-route-profile`,
+`fef66a758` on the shared writer of `356fabe44`); `deepseek-pair` predates them and rejects the
+flag, so it gains them by merging the integration branch. The static placement prior
+(`kExpertRouteCounts`) still comes from the M0 coding dumps. On the pair at static residency all
+7,680 records are resident, but unevenly: the 5090 holds 2,384, the cold R9700 3,798 (0.58 GB
+free) and the hot R9700 1,498 (12.9 GB, 20.4 GB free), because the ranked band balances load,
+not bytes. Remaining scope: (1) a converter that merges served snapshots into the compiled
+placement prior and a mirror plan (which records to duplicate on which bank, filling the hot
+bank's spare bytes) for static residency; (2) the same counts seed `--expert-residency
+adaptive`, whose `SymmetricMirrors` pair mode already fills each bank's residual bytes with the
+peer's hottest records. Gate: placement from real traffic against the M0 prior in a served ABBA,
+code and prose, C1–C16.
 
 **Widening past 128 columns (S19, C20 × 8 = 160).** The pair code is written for the C16
 width of 128 and has spots that do not conflict textually. The partition's `kPairThreads = 128`
