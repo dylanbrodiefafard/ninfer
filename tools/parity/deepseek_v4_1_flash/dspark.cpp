@@ -5,11 +5,11 @@
 //   - greedy:  P5 for verify against decode: each of the first four prompts decoded greedily one
 //              token per forward and by DSpark K5 rounds; the streams must agree until a step whose
 //              decode logits' top-2 margin is within the route floor (kTieMargin);
-//   - accept:  P7 at the Program level: B = min(12, prompts) lanes under p-less 1.5 run fixed K5
+//   - accept:  P7 at the Program level: B = min(16, prompts) lanes under p-less 1.5 run fixed K5
 //              rounds; reports the accepted length and the per-hop acceptance P(hop i accepted |
 //              hop i reached), and writes one JSON line per drafted hop (round, row, hop, the
 //              confidence logit, accepted) to --confidence-log;
-//   - speed:   p-less 1.5 aggregate tok/s and round latency at B = 1..12 for K = 0 (plain decode)
+//   - speed:   p-less 1.5 aggregate tok/s and round latency at B = 1..16 for K = 0 (plain decode)
 //              and the fixed arms K = 1..5, interleaved round by round on the same lanes;
 //              --no-dspark runs K = 0 on a Program without the drafter (the reference).
 //
@@ -247,8 +247,9 @@ nlohmann::json greedy_gate(ds::Program& program,
 nlohmann::json accept_run(ds::Program& program,
                           const std::vector<std::vector<std::int32_t>>& prompts,
                           std::int32_t rounds, float draft_temperature, const fs::path& log_path) {
-    const auto b = static_cast<std::int32_t>(std::min<std::size_t>(12, prompts.size()));
-    Rows rows    = open_rows(program, prompts, b, std::int64_t{rounds} * 6 + 8, p_less());
+    const auto b = static_cast<std::int32_t>(
+        std::min<std::size_t>(std::size_t{ds::kMaxLanes}, prompts.size()));
+    Rows rows = open_rows(program, prompts, b, std::int64_t{rounds} * 6 + 8, p_less());
     std::ofstream log;
     if (!log_path.empty()) { log.open(log_path); }
     std::vector<std::int64_t> reached(5, 0), accepted(5, 0);
@@ -352,7 +353,7 @@ nlohmann::json speed_table(ds::Program& program,
                            const std::vector<std::vector<std::int32_t>>& prompts,
                            std::int32_t rounds, float draft_temperature, std::int32_t max_arm) {
     nlohmann::json out;
-    for (std::int32_t b = 1; b <= 12; ++b) {
+    for (std::int32_t b = 1; b <= ds::kMaxLanes; ++b) {
         const auto arms = static_cast<std::size_t>(max_arm) + 1;
         Rows rows = open_rows(program, prompts, b, std::int64_t{rounds + 1} * 21 + 8, p_less());
         std::vector<std::int64_t> tokens(arms, 0);
@@ -401,7 +402,7 @@ int run(const Options& o) {
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(o.weights);
     const ds::LoadedModel model(reader, device);
-    constexpr std::int32_t kLanes      = 12;
+    constexpr std::int32_t kLanes      = ds::kMaxLanes;
     constexpr std::int32_t kMaxContext = 8192;
     ds::Program program(
         model,
