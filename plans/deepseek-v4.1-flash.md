@@ -5097,6 +5097,33 @@ selects the arms while the S28 per-row extents and S25 logprobs/telemetry use th
 Qualify pair parity, DSpark greedy, the Engine suite on the pair, and served retention at
 production flags before deploying.
 
+Status at deployment, 2026-12-14 09:29:
+- **Production.** The merge build serves production on port 8002 at the user's request: static residency, 6 GiB KV RAM tier, route profile and speculation log on.
+- **Placement at startup.** The 5090 holds 2,054 records. The hot R9700 holds 1,855 (17.1 GB free). The cold R9700 holds 3,771 (0.58 GB free).
+- **DSpark greedy, 128/128.** Code passes 4/4. Prose passes 3/4; prompt 2 diverges at margin 0.25, the strict near-tie boundary, the same class as the pre-merge pair's prompt 3.
+- **Production dry run.** Decode is 242–273 tok/s at C1. The second turn is `restore_turn_checkpoint` with 1,844 tokens cached and an 83 ms TTFT.
+- **First served requests.** System-prompt reuse comes from `host_ram` (0–1 ms load). Prefill is 1.4–2.2k tok/s on 1.5–3.2k-token prompts.
+- **Still pending.** The served speed cells (the first attempt only failed the harness's KV-free assertion, since relaxed for retention) and the Engine suite (base, `--kv-tiers`, `--prefill`, `--dspark-logprobs`).
+- **Read-only review.** Two P2 findings are inherited from the integration: a cancel during the final prefill step loses the resumed continuation, and cancelling an admission copy hold can abort an untouched retained source. One P3 is merge-specific: a flex reclaim failure leaves a retained lane half-rewound, because `reopen_lane` mutates state before `reserve_pages`.
+
+**S33, decoder bounded replay on the helper pair (queued 2026-12-14, user request).** S20's
+`--prefill-mode replay` runs layers 20–39 only over an append's last 128 tokens. That is about 8 B
+instead of 16 B active parameters per prompt token, so about 2× prefill. S32 rejects it with
+helpers, so production prefills the full forward (1.4–2.2k tok/s on its first served prompts).
+
+Scope:
+- Port the replay ticket schedule onto the pair's multi-bank prefill. The encoder layers 0–19 run over every token, through the same per-sub-chunk helper DMA ring as the full forward. The decoder layers 20–39 run over the 128-column tail, whose helper routes take the decode-width pair partition or a short prefill round.
+- Keep replay's state contract. Layer 20's compressed rows and index keys come from the encoder. The decoder and DSpark rings come from the tail. A lane mid-replay refuses every forward but its next prompt step.
+- Make retention, RAM/SSD restore and disposable forks on the pair carry exactly what they carry for a one-helper replay lane.
+- Keep the padding sentinel off the fused pair partition, as S32 does.
+
+Gates:
+- Replay against the full forward on the pair: coding-prompt KL and top-1 of the first generated positions, and the smoke prompts. These are S20's criteria, repeated on the pair, because helper rounding differs from the one-helper build.
+- The Engine `--prefill` and `--kv-tiers` suites with replay on.
+- Served TTFT and prefill tok/s at 2k/16k/64k prompts, plus C1/C8 decode, against the full forward. A decode regression blocks; replay must not slow decode.
+
+It may become the production default only after those gates; that is a contract change.
+
 **Widening past 128 columns (S19, C20 × 8 = 160).** The pair code is written for the C16
 width of 128 and has spots that do not conflict textually. The partition's `kPairThreads = 128`
 (one thread per column) fails `static_assert(kPairThreads >= kIqPartitionMaxTokens)`; it needs at
