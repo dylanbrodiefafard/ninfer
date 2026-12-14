@@ -5120,6 +5120,16 @@ Scope:
 2. **A reasoning-free tool proof.** When a round's reasoning is shorter than the 64-word window or absent, three consecutive identical rounds stand as proof. Each round has the same ordered call batch and the same associated results, with no intervening user turn or media. Long-reasoning rounds keep the existing two-round reasoning proof. The rule lives in the shared contract, so Flash-Next and Qwen4-35B-A3B get it too.
 3. **A nudge, not a block, for polling.** On the reasoning-free proof, the first retry's feedback states that the call returned the identical result N times. It asks the model to repeat the call only when polling for a result that is expected to change, and otherwise to use the result or take a different step. If the retry still proposes the same call, the engine publishes it and does not fail the request: the model has affirmed the poll. That proof then stays disarmed for this request, so a patient poller is delayed by one retry, never stopped. The reasoning-backed proof keeps its current two-retry bound.
 
+**Incident diagnosis (2026-12-14 afternoon, two pi sub-agents at about 75k-100k tokens, effort `xhigh`).** The reasoning degenerated into a paragraph loop (about 140 repeats of six short paragraphs, the model writing "I'm looping. Stop.") and a counting loop ("… line 785. Good.", "… line 786. Good.", …). Single-token cycle exclusions only perturbed it. The repeated-reasoning retry never ran: `clean_retries_forbidden` is true for every request with a thinking budget in Close mode, and production sets `--default-thinking-token-budget 8192`, so reasoning ran to the cap. After the forced close the model repeated its tool batch, the duplicate-tool proof fired and the request failed without a retry. The client resent it about nine times; p-less at T = 1.0 keeps a single token wherever the top probability exceeds about the collision probability, so the seeds reproduced the failure.
+
+Added scope (user decision, 2026-12-14):
+4. **Retries under a reasoning budget.** Clean retries stay allowed until the cap has actually forced a close; a discarded attempt's reasoning is refunded to the budget.
+5. **Loop retries drop the cycle's reasoning.** A duplicate-tool retry omits the `reasoning_content` of the rounds in the proven cycle, so the retry does not re-read the loop.
+6. **Digit-insensitive repetition matching** in the tool-cycle reasoning comparison and the generated repeated-reasoning detector, so counting loops count as repeats.
+7. **`xhigh` maps to `high` (75)** instead of `max`; the loops began when `xhigh` reached effort 100.
+
+Implementation: branch `deepseek-loop-recovery` (pi worker, CPU gates). Deployment waits for the user's go.
+
 Gates:
 - Contract unit tests for the three-round proof, the disarm after an affirmed repeat, and polling with changing results (no proof).
 - The DeepSeek and Qwen frontend splice tests.
@@ -5128,7 +5138,7 @@ Gates:
 
 **S35, p-less temperature ladder for DeepSeek (queued 2026-12-14, user request).** Production samples p-less at temperature 1.0, borrowed from Flash-Next's ladder, where 1.5 scored 7.7 points below 1.0. DeepSeek has no ladder of its own. Run the ladder benchmark ([`docs/maintainer/ladder-benchmark.md`](../docs/maintainer/ladder-benchmark.md), `eval/README.md`) on the pair production build, served as production serves it.
 
-Temperatures: 0.6, 0.8, 1.0, 1.2 and 1.5, plus the model card's recommended preset as the reference arm. Throughput per temperature comes from the same run, since DSpark acceptance falls as temperature rises.
+Temperatures: 0.6, 0.8, 1.0, 1.2 and 1.5 under p-less, plus a plain-sampling arm (`--no-p-less-sampling`, the model card's recommended preset). Under p-less a confident distribution keeps one token at any reasonable temperature, so the plain arm tests whether p-less's near-greedy behavior inside loops costs quality or causes the reasoning loops of the S34 incidents. Score loop incidence (recovery events per request) alongside accuracy. Throughput per temperature comes from the same run, since DSpark acceptance falls as temperature rises.
 
 Output: the highest temperature with no quality loss beyond the ladder's noise against the best arm, and the speed at each. If the result differs from 1.0, the production temperature changes with the user's approval. Budget: size it with the ladder's own cost estimate before launch, within the GPU-window limits, split into per-temperature steps.
 
