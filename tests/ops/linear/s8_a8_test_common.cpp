@@ -388,7 +388,10 @@ int run_quantized_grouped(const ProblemCase& p, std::span<const std::int32_t> to
                 Tensor(param_buffer.data(), DType::FP32, {2, capacity, out_groups})};
             auto out = ops::i8g32_activation_columns(all, kFirst, t);
             if (fused) {
-                ops::grouped_linear(x, weight, p.groups, out, workspace, stream.get());
+                // Decode widths must work without scratch; wider calls materialize the result.
+                const bool compact = ops::grouped_linear_i8g32_workspace_bytes(t) == 0;
+                ops::grouped_linear(x, weight, p.groups, out, compact ? DeviceSpan{} : workspace,
+                                    stream.get());
             } else {
                 ops::i8g32_quantize(raw, out, stream.get());
             }

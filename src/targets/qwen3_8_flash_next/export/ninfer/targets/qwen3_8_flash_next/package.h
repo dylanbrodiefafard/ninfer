@@ -44,9 +44,9 @@
 #include "ninfer/types.h"
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/types.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_snapshot.h"
+#include "runtime/kv_tiers/kv_disk_snapshot.h"
 #include "targets/qwen3_6/impl/runtime/kv_gpu_snapshot.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_snapshot.h"
+#include "runtime/kv_tiers/kv_ram_snapshot.h"
 #include <ninfer/targets/qwen3_6/frontend.h>
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 
@@ -171,6 +171,15 @@ public:
     [[nodiscard]] bool
     can_admit_lane_after_releasing(std::uint32_t lane, const RequestPlan& plan,
                                    std::span<const std::uint32_t> release_lanes) const noexcept;
+    // Whether `resources` fit on `lane` (counting the pages the lane already reserves) once the
+    // retained `release_lanes` are released. Unlike admission it accepts an occupied lane.
+    [[nodiscard]] bool
+    kv_fits_after_releasing(std::uint32_t lane, const runtime::AdmissionResources& resources,
+                            std::span<const std::uint32_t> release_lanes) const noexcept;
+    // Whether reusing retained `lane` in place for `plan` loses no other conversation's turn:
+    // the plan reuses the lane's last prompt, through its turn-closure checkpoint.
+    [[nodiscard]] bool retained_lane_extended_by(std::uint32_t lane,
+                                                 const RequestPlan& plan) const noexcept;
 
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
 
@@ -314,10 +323,10 @@ public:
 
     void shutdown_kv_tiers(const LoadProgress& progress = {});
     void set_cache_idle(bool idle);
-    [[nodiscard]] qwen3_6::detail::KvRamSnapshot kv_ram_snapshot() const noexcept;
-    [[nodiscard]] qwen3_6::detail::KvRamCopySeconds harvest_kv_ram_copy_seconds();
-    [[nodiscard]] std::optional<qwen3_6::detail::KvDiskSnapshot> try_kv_disk_snapshot() const;
-    [[nodiscard]] qwen3_6::detail::KvDiskCopySeconds harvest_kv_disk_copy_seconds();
+    [[nodiscard]] runtime::kv_tiers::KvRamSnapshot kv_ram_snapshot() const noexcept;
+    [[nodiscard]] runtime::kv_tiers::KvRamCopySeconds harvest_kv_ram_copy_seconds();
+    [[nodiscard]] std::optional<runtime::kv_tiers::KvDiskSnapshot> try_kv_disk_snapshot() const;
+    [[nodiscard]] runtime::kv_tiers::KvDiskCopySeconds harvest_kv_disk_copy_seconds();
 
     [[nodiscard]] qwen3_6::detail::KvGpuSnapshot kv_gpu_snapshot() const noexcept;
 

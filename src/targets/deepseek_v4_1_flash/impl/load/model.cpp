@@ -1,5 +1,7 @@
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 
+#include "targets/deepseek_v4_1_flash/impl/config.h"
+
 #include "artifact/binder.h"
 #include "artifact/typed_binding.h"
 

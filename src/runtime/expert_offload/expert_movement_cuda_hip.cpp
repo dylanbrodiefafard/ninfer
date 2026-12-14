@@ -47,8 +47,7 @@ std::size_t slot_bytes_of(const ExpertMovementCudaHip::Resources& resources) {
 } // namespace
 
 ExpertMovementCudaHip::ExpertMovementCudaHip(Resources resources)
-    : resources_(std::move(resources)),
-      counts_snapshot_(records_of(resources_) * sizeof(std::int64_t)),
+    : resources_(resources), counts_snapshot_(records_of(resources_) * sizeof(std::int64_t)),
       slots_snapshot_(std::max<std::size_t>(slot_bytes_of(resources_), 1)),
       slot_records_(slot_bytes_of(resources_) / sizeof(std::int32_t)) {}
 

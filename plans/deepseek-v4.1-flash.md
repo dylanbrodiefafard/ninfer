@@ -137,12 +137,13 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > drafter histories in per-lane slots, and FP4 compressed-KV and index-key rows in its paged pool,
 > sized by `--kv-capacity` (at most 3,000,000 tokens; `auto` reserves
 > `max_concurrency × ceil(max_context / 64)` pages and rejects totals above 46,875 pages);
-> `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
+> `--kv-dtype` accepts only its default `nvfp4`. Prefill runs the full forward of all 40 layers in
 > sub-chunks of at most 4,096 tokens and is interrupted only at 16,384-token super-chunk
 > boundaries. It serves one to sixteen requests under the same Engine scheduling, retains idle
-> lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; it
-> has no RAM or SSD continuation tier, idle-timeout eviction, live suspension or context
-> checkpoint, and reserves output KV to completion. Its optional DSpark companion, converted from
+> lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; an
+> opt-in RAM tier (SSD behind it) stores retained lanes before their release (S21b); it has no
+> idle-timeout eviction, live suspension or context checkpoint, and reserves output KV to
+> completion. Its optional DSpark companion, converted from
 > the base checkpoint's `mtp.*` tensors, enables chain-only K1–5 speculation with block
 > verification of its recorded 16-candidate proposal law under the running placement's measured
 > per-batch table; without it the identity runs without speculation. Reasoning effort is the
@@ -228,14 +229,15 @@ Change these rows:
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
 | `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
 | `--reasoning-effort none\|low\|medium\|high\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` to 75, `max` to 100; `xhigh` is rejected with `reasoning_effort_not_supported` |
-| `--speculation-log`, `--expert-route-profile` | telemetry, unchanged |
+| `--speculation-log` (with `--spec dspark`), `--expert-route-profile` | telemetry in the Flash-Next formats (S25): DeepSeek's timing record carries the round's wall time only, its route snapshots are `[40][192]` with one `iq` codec |
+| `--kv-ram-capacity` (at most 16 GiB), `--kv-disk-*`, `--kv-ram-system-prompts` | the opt-in host tiers (S21b) and RAM-only system-prompt entries (S25) |
 
-Rejected with a typed startup error that names the identity: `--kv-dtype`, `--vision`,
-`--context-checkpoints`, `--capture-context-checkpoint`, `--lm-head-draft`,
-`--dflash-p-less-draft-temperature`, `--dflash-verify-width`, `--kv-ram-capacity`,
-`--kv-ram-system-prompts`, `--kv-disk-*`, `--kv-idle-timeout`, `--kv-idle-headroom`, `--sage`,
-`--xattn-tau`, `--keep-frac`, `--qsa-select-budget` and `--expert-prefill-activation`. The
-identity's activation profile is fixed at A8.
+Rejected with a typed startup error that names the identity: `--kv-dtype` other than its default
+`nvfp4` (the model defines its formats), `--vision`, `--context-checkpoints`,
+`--capture-context-checkpoint`, `--lm-head-draft`, `--dflash-p-less-draft-temperature`,
+`--dflash-verify-width`, `--kv-idle-timeout`, `--kv-idle-headroom`, `--sage`, `--xattn-tau`,
+`--keep-frac`, `--qsa-select-budget` and `--expert-prefill-activation`. The identity's activation
+profile is fixed at A8.
 
 Vision is deferred, not designed. The mmproj (0.97 GB BF16) and `bias_vl` are not ingested in v1;
 the router uses `bias` only, and every token is a text token for Engram. Adding Vision later is a
@@ -532,9 +534,10 @@ are NInfer's, chosen to fit the existing accept Op exactly.
 - **Width policy.** v1 uses the measured per-batch K table with request-local step-down over arms
   K1–K5, from the shared `src/runtime/speculation` owner (§5.4), measured for each placement.
   A request's arm only votes for the round's width: the round drafts the widest extent any row's
-  own arm and limits allow, and every row drafts that width up to its own output limit and reservation (S28), because
-  the drafter, routed experts, projections and head run on all b × width columns and a padding
-  column saves only its attention, index selection and state writes.
+  own arm and limits allow, and every row drafts that width up to its own output limit and
+  reservation (S28). The drafter, dense projections and head retain the rectangular batch.
+  Attention, index selection and state writes skip padding, and in helper-free forwards so do
+  routed experts (S29/S32).
 - **Confidence scheduler.** DSpark's scheduler ([MODEL] §8 item 43) is a planned experiment, not a
   late candidate: a verify column costs about 15% of a K0 round here against 8% for Flash-Next, so
   stopping early at low confidence is worth more than it was for DFlash2. S9 logs c_i with every
@@ -737,6 +740,27 @@ rewrite or occupy checkpoints. A post-v1 alternative to checkpoints is in §4.6.
 v1 ships the full forward. Bounded replay is a later `--prefill-mode` (post-v1, §8.2). If its
 qualification holds, it may become the default; that is a contract change at that time.
 
+**Implemented as opt-in `--prefill-mode replay` (S20, §8.4).** Decoder SWA bounded replay ([TR]
+§2.2 and §3.2.2): every prompt append longer than one window runs the encoder (layers 0–19) and
+layer 20's compressed rows and index keys over every token, and layers 20–39 over the append's last
+128 tokens only, every decoder window truncated at the first of them. Layer 20's global KV depends
+only on the residual entering layer 20 and layer 19's FFN pre mix, which the encoder forwards keep
+for the tail in a 128-column buffer; both Engram layers and every pending compressor lie in the
+encoder, and mHC carries no state across tokens, so the encoder state and global KV equal the full
+forward's. The decoder rings, the DSpark rings (filled from the tail's layer 37–39 features) and
+the first sampled distribution are the approximation. A prompt whose last super-chunk would hold
+fewer than 128 tokens ends the previous one early. A lane mid-replay (encoded past its decoder
+state) refuses every forward but the prompt's next step. An append of at least 128 tokens to a
+lane that holds positions replays its own last 128 tokens and reads no older decoder state, so it
+equals a replay of the whole sequence; a shorter append to a held lane runs the full forward as
+an ordinary continuation: the held lane's decoder rings (from decode or from its last prefill's
+tail) are valid for it, whereas replaying it would need the encoder output of held positions, which
+the lane does not keep. Prompts of at most 128
+tokens, decode, verification, `score` and tooling appends run the full forward. Expected gain (to be
+measured, S20 gate): the 128-column tail still reads almost every decoder expert once, and the
+host-side Engram gather per sub-chunk is not halved, so about ×1.2–1.4 at 4K and ×1.6–1.9 at
+32K–100K rather than 2× (vLLM measured a 30–40% prefill compute cut with CUDA graphs).
+
 Estimated full-forward prefill (model, unmeasured):
 - **Final layout:** 4–7K tok/s at 4K–32K. The bounds are the 5090 compute of 0.3–0.5 s per 4,096
   sub-chunk and the x4 helper link: 23.6 MB of A8 activations up and 42 MB of BF16 partials down
@@ -857,7 +881,7 @@ independent of context (about 60 MB for selection at any context, §5.1).
 | Flash-Next feature | v1 | Reason |
 |---|---|---|
 | C1–C16 Engine scheduling, FIFO ingress, compact batches, prefill interruption at super-chunk boundaries, spare-lane short prefill | yes | the Engine is shared; Qwen remains at C1–C12 |
-| Retained idle lanes, exact-prefix reuse at the current frontier | yes | 890 B/token: a 64K conversation is 58 MB |
+| Retained idle lanes, exact-prefix reuse at the current frontier | planned, not in the Engine yet (the adapter retains no lane; AGENTS.md) | 890 B/token: a 64K conversation is 58 MB |
 | Disposable turns (`cache_write: false`) | yes | fork is 5.6 MB plus page copies |
 | Reasoning-token budgets | yes | the close id 128822 |
 | Cycle escape, framing repair | absent | Qwen-template-specific recovery; the contract says so |
@@ -1799,10 +1823,10 @@ prompts of 1.6k-3.9k tokens, the Engine real test, `tools/bench/run_constrained_
   to the host tail, so DSpark is about neutral there. The request step-down
   (`src/runtime/speculation`, below 0.55 of the table's hop acceptance) does not react to an
   acceptance that is merely too low for the arm's root cost.
-- Open: an Engine `--speculation-log` (the c_i sink is the driver's `--confidence-log`); logprob
-  rows run plain decode; DSpark weights are materialized under `--spec none`, and
+- Open: DSpark weights are materialized under `--spec none`, and
   `Program::memory` omits them; the W8 A8 config retune; R9700 helper tables (S7c/S11); a
-  root-cost-aware step-down (S11).
+  root-cost-aware step-down (S11). The Engine `--speculation-log` and DSpark logprob rows landed
+  in S25.
 
 #### S11b DSpark pricing experiment
 
@@ -5048,9 +5072,8 @@ one quarter of the hazard evidence on a same-law exact-frontier append), and exp
 prose, p-less 1.5; it ships only if no cell is slower beyond noise.
 
 **S31, served expert-route profile for placement and mirrors (queued 2026-12-14, user request).**
-The integration branch already writes DeepSeek route profiles (`--expert-route-profile`,
-`fef66a758` on the shared writer of `356fabe44`); `deepseek-pair` predates them and rejects the
-flag, so it gains them by merging the integration branch. The static placement prior
+The pair and integration branches both write DeepSeek route profiles (`--expert-route-profile`);
+S32 uses the shared writer and integration's format for all placements. The static placement prior
 (`kExpertRouteCounts`) still comes from the M0 coding dumps. On the pair at static residency all
 7,680 records are resident, but unevenly: the 5090 holds 2,384, the cold R9700 3,798 (0.58 GB
 free) and the hot R9700 1,498 (12.9 GB, 20.4 GB free), because the ranked band balances load,
@@ -5061,22 +5084,18 @@ adaptive`, whose `SymmetricMirrors` pair mode already fills each bank's residual
 peer's hottest records. Gate: placement from real traffic against the M0 prior in a served ABBA,
 code and prose, C1–C16.
 
-**S32, merge the integration branch into the pair (queued 2026-12-14).** Production DeepSeek
-needs the pair plus the integration's serving stages (S20 decoder replay, S21 retention and
-RAM/SSD tiers, S24 recovery and interruption, S25 system-prompt entries and DSpark logprobs,
-S27 fault tests, `718b72bf9` padding skip). A first merge of `origin/deepseek-v4.1-flash`
-(`33913bbe9`) conflicts in 23 files; the partial resolution is kept outside git at
-`out/worktrees/deepseek-pair/out/tmp-pair/merge-wip/partial-merge.patch`. Decided there: the
-pair's multi-bank helper paths stay, decoder replay prefill is rejected with helpers (its
-request index assumes one helper), and padding positions reach the router only without helpers,
-because the pair's fused publication and partition kernels take real expert ids only (the
-prefill-with-map kernel already takes the inactive id). Open: `State`. The pair maps KV pages
-through its own inventory with whole-extent flex lending (`--expert-flex-mirrors`), the
-integration through `PagedKVAllocation` with trim and turn checkpoints, which retention needs.
-The merge takes the integration's allocation and either ports flex lending onto it or drops the
-experimental flex mirrors (one-helper oriented; the pair holds every record). Gate: the pair
-parity and DSpark greedy checks, the integration's Engine suite on the pair, and a served
-retention check at production flags.
+**S32, merge the integration branch into the pair (2026-12-14; GPU gates pending).** The pair's
+multi-bank helper paths coexist with S20 bounded replay, S21 retention and RAM/SSD tiers, S24
+recovery and interruption, S25 system-prompt entries and DSpark logprobs, S27 fault tests and
+S29 padding skip. Replay is helper-free: prefill tickets index full forwards by layer across
+all 40 layers. Padding positions reach the router only without helpers because the fused pair
+publication and partition kernels require real expert IDs. The helper prefill route-map Op and
+shared route counters still understand the inactive sentinel. DeepSeek uses `PagedKVAllocation`
+for all lanes, with whole-extent withholding for `--expert-flex-mirrors`; see the [paged KV
+contract](../docs/maintainer/paged-kv-cache.md#55-withheld-pages). The pair-specific DSpark table
+selects the arms while the S28 per-row extents and S25 logprobs/telemetry use the resulting round.
+Qualify pair parity, DSpark greedy, the Engine suite on the pair, and served retention at
+production flags before deploying.
 
 **Widening past 128 columns (S19, C20 × 8 = 160).** The pair code is written for the C16
 width of 128 and has spots that do not conflict textually. The partition's `kPairThreads = 128`
@@ -5585,7 +5604,7 @@ each must pass its own gate.
 
 1. **S16a on the pair.** Pair P5, prose B8/B12 first.
 2. **S15e fused route select on the pair.**
-3. **Sparse-MQA independent tiles gated to T 4–8 (S18a, building).** Estimate 0.09 ms at B4
+3. **Sparse-MQA independent tiles, gated to T 6–8 and 14 (S18a, regated; GPU re-qualification pending).** Estimate 0.09 ms at B4
    and 0.13 ms at B8.
 4. **mHC coefficient path at T 13–16 (S18b, building).** Estimate 0.2–0.45 ms at C16.
 5. **Excess on the R9700 gate/up → down edge (S18d probe).** About 4 µs per layer, 0.16 ms
@@ -5725,7 +5744,1049 @@ the three affected host tests and pair mailbox CPU test passed. Locked GPU time,
 waits: 17 s initial Op, 120 s repeat, 100 s focused tests, 308 s code P5 and 500 s prose P5
 (17 min 25 s total).
 
+**Round-5 targets (2026-12-05, CPU-only analysis).** Inputs: the S17b exports
+(`deepseek-s17b`, `052fbf612`, `out/tmp-s17b/`, including per-kernel sums from the node-trace
+SQLite files), §7, S10a, S12j/S12k, S13b, S13d, S14b, S16c, S11d and the S18a–S18d branch
+records. The target is the final topology: the RTX 5090 keeps its fixed slots, the hot (Gen5 x8)
+and cold (Gen4 x4, chipset) R9700s own the rest, no host tail, C1–C16 (C20 considered), p-less
+1.5. No GPU ran. Gains are estimates to be confirmed by each kill test.
+
+*Pair budget.* The topology-independent 5090 path (dense, shared expert, mHC, attention/index/
+state, router and control, head, Engram, gaps) is about 6.4 / 7.3 / 8.6 ms per round at code
+C1 / C8 / C16 in S17b. Within it, layer entry to publish (4.2 / 4.9 / 5.9 ms) is on the critical
+path for every side. The MoE branch is the per-layer maximum of three sides. S17b's
+short-mode resident local IQ (1.37 / 4.75 / 7.81 ms, code) approximates the 5090 side without
+the tail. In the S16c pair replay, the 5090 is the slowest side on 12.6 / 6.9 / 5.0 code layers per
+round at C1 / C8 / C12 (positive margins 0.23 / 0.19 / 0.15 ms) and almost never on prose; the
+helpers dominate the rest. Scaling the one-helper S17b helper spans to the S10a banks instead
+puts code C8 within about 10% across all three sides. Either way, a speedup on one side pays
+only on layers where that side is critical, unless S12j/S12o dispatch rebalances the work. On the
+pair, credit 30–60% of a side's saving at code C8–C16 and less at C1. The S12k pair model gives
+17.5 / 20.9 ms per round at code C12 / C16. Below, percentages use about 8.5 / 16 / 22 ms per round at
+C1 / C8 / C16 (code; prose rounds are longer).
+
+*Headroom.* The large dense projections are at 85–95% of the sustained read roof. The remaining
+pre-publish latency is a tail of items at or under 0.6 ms per round, most of them already queued
+(S15b/S15e, S16b, S18a, S18c). Each MoE side runs at about 80% of its byte roof: 5090 routed IQ
+at T = 12 is at 80–83% of 1,674.5 GB/s; the R9700 chain is at 493–508 GB/s against the measured
+620 GB/s record roof. Without speculation, the kernel and schedule headroom left on the pair is
+about **3–6% at C8–C16 and about 1% at C1**, mostly in per-column routed-expert work. The large
+remaining levers are already queued structural items: DSpark priced on the pair (the one-helper
+failure, lost 5090 slots spilling to the tail, cannot recur with about 23 GB of helper slack);
+pair dispatch balance (S12j water-fill models −5% code and −18% prose MoE time, symmetric
+interleaving −12% / −20%); and C20 for aggregate throughput.
+
+*Ranked stages.* All four are new or changed relative to §8.2–§8.4. R5a, R5b and R5d keep bitwise
+outputs.
+
+1. **R5a: 5090 resident routed IQ, adjacent halves at 5–48-token decode calls (S11d K2,
+   re-implemented; the candidate was not committed).**
+   - *Cost attacked.* Resident local IQ is 1.37 / 4.75 / 7.81 ms per round at code C1 / C8 / C16
+     (prose 1.13 / 4.61 / 7.74), the largest single 5090 cost at C8–C16 once the tail is gone. The
+     change applies to IQ1_M and IQ2_XS jobs of up to four columns in calls of more than four
+     tokens: gate/up in 23 of 40 layers and down in 32, about two thirds of the IQ bytes.
+   - *Mechanism.* Each such sub-block now issues two masked K32 MMAs. The candidate maps a
+     token's two K halves onto adjacent output columns of one MMA and combines them in int32:
+     48% fewer MMAs, the same weight pass and the same FP32 chain. S11d measured the Op at
+     T = 8 / 12 / 48 at −16.4% / −16.2% / −12.6% (IQ1_M) and −11.1% / −10.9% / −11.1% (IQ2_XS).
+     At T = 12 it moved from 80.1% / 83.5% to 95.6% / 93.7% of the model-byte roof, and gate/up
+     DRAM throughput from 70.4% / 74.4% to 80.1% / 82.7% (NCU). All 196 + 48 FP64 cases passed
+     and every output byte matched.
+   - *What is different.* S11d dropped the candidate at P5: helper-on B8 went 394.8–395.4 →
+     389.4–391.5 tok/s and B12 464.1–468.5 → 460.1–461.1. Both tested placements read 8–41 GB of
+     mapped host records through the same kernels. The pair has no mapped records. The stated
+     hypothesis, to test first, is that the candidate's issue and register profile reduced
+     outstanding PCIe reads on mapped jobs.
+   - *kdev card (on paper: the classifier has no IQ qtype).*
+     1. Public Op `iq_clamped_experts`, target routing, decode, total T 5–48. Per-expert gate|up
+        is [4,608 × 5,120] and down [5,120 × 2,304]; records are 7.74–10.23 MB.
+     2. Model bytes are the distinct records plus activations. AI is about 2 × (columns per job)
+        / (0.22–0.28 B per weight), roughly 7–25 FLOP/B against an int8 ridge near 1,000:
+        **DRAM**.
+     3. The measured rate is 80–83% of 1,674.5 GB/s.
+     4. Idea `profiled_overhead`, bottleneck `instruction`; the S11d NCU and MMA counts are the
+        same-kernel evidence.
+     5. Legal: `mma.sync` m16n8k32 s8, no shared-memory change. The candidate must keep the
+        launch-bound CTAs per SM.
+     6. It stays in the existing family.
+     7. Public-Op ABBA first.
+     8. If it loses, delete it.
+
+     A proxy `kdev bound --idea profiled_overhead` at a DRAM Linear point returns ALLOW and
+     refuses occupancy, tile_shape, software_pipeline and new_family. `profiled_new_family` is
+     not admissible at 80% of roof (the limit is 60%). The 5090 down kernel did not improve under
+     NCU in S11d. Its short K (three super-blocks per warp) is a separate NCU question: it admits
+     a candidate only with same-kernel evidence below 60% of roof. Nothing is proposed for it here.
+   - *Estimate.* Local IQ −5–8% from C5 up. Pair-realized: C1 0, C8 0.08–0.25 ms
+     (0.5–1.5%), C16 0.12–0.4 ms (0.5–1.8%). If S12n/S12o shift mirrored work to the 5090, the
+     upper bound is the full 0.25–0.4 / 0.4–0.6 ms. Prose gains are smaller at C8–C16, where the
+     helpers bound it.
+   - *Kill test (about 10 min, 5090 only).*
+     1. Cold public-Op ABBA on resident records with real S7c route sets at T = 5 / 8 / 12 / 16 /
+        20 / 48 (T = 4 is the unchanged control). Kill below −5% at T = 8–16, or on any slower
+        cell.
+     2. Repeat with 5% and 10% of records host-mapped. A loss only with mapped records confirms
+        the stated mechanism and leaves pair P5 as the Engine gate. A gain there as well leaves
+        the S11d P5 loss unexplained: stop.
+   - *Risk.* Bitwise identical (exact int32 combine, unchanged FP32 order). Register growth could
+     cost the T = 1-rate occupancy at T ≤ 4, which takes a different path.
+
+2. **R5b: R9700 down projection, cross-item record prefetch.**
+   - *Cost attacked.* Helper down is 0.60 / 3.15 / 5.05 ms per round (code C1 / C8 / C16) and
+     0.73 / 4.45 / 7.29 (prose), against gate/up at 1.09 / 5.21 / 8.53 and 1.33 / 7.76 / 12.95 (S17b,
+     one helper). S13b: at B12, IQ1_M down takes 18.6–19.8% more time per useful record byte than
+     gate/up, and removing the merge and BF16 stores does not change that. IQ1_M is the down codec
+     in 28 of 40 layers.
+   - *Mechanism.* Down's K = 2,304 gives each of the three K-split waves only three super-blocks.
+     Each item loads its first chunk at item start, then runs three LDS barriers and the merge.
+     The eight slot workgroups loop about five items each at C16, so the first-chunk latency is
+     exposed once per item. Gate/up amortizes it over ten super-blocks per wave. The candidate
+     issues the next item's first chunk (and its activation rows) before the current item's
+     partial reduction and merge. Bytes, K ranges and summation order are unchanged. This
+     differs from S13b (launch fusion, epilogue), K4/K5 (grouping bypass, global A fragments)
+     and S12g (gate/up waves).
+   - *Estimate.* Closing half the IQ1_M gap takes down −5% and helper IQ busy about −2%. On the
+     pair, which is helper-critical on most prose layers and roughly half of code layers at
+     C8–C16: C1 ≤ 0.02 ms, C8 0.05–0.2 ms (0.3–1.2%), C16 0.1–0.3 ms (0.5–1.4%). Prose
+     sits at the upper end.
+   - *Kill test (about 5 min, one R9700; transfers as is).* Routed-chain bench
+     (`bench/ops/r9700/iq_clamped_experts_helper_bench.hip`, `--mailbox-repeat`), ABBA at
+     30% / 57% ownership, three codecs, B1 / B4 / B8 / B12 / B16, with the exact byte compare. Kill
+     if down time per useful byte does not fall at least 4% at B8–B16, or if any cell is slower
+     beyond drift.
+   - *Risk.* Bitwise identical. VGPR pressure at the 10–12-wave down targets can spill: check
+     the ISA.
+
+3. **R5c: sparse MQA at T 9–20, 32 heads per CTA.**
+   - *Cost attacked.* 23.5 / 30.3 / 35.6 µs per call at C8 / C12 / C16, which is 0.94 / 1.21 /
+     1.43 ms per round. It is pre-publish, so it is critical on every topology. At C16 the grid
+     is 128 CTAs (2 splits × 4 head groups × 16 columns; 216 registers and 89,344 B of shared
+     memory, so one CTA per SM). Each CTA walks five 64-key chunks serially, and each of a
+     column's four head-group CTAs re-decodes the same 640 key rows.
+   - *Mechanism.* 32 heads per CTA with 32-key chunks keep shared memory near 74 KB. The O state
+     overlays the dead query and key tiles. Key decode per column halves, and five splits fit
+     in about 160 CTAs, so the serial chunk chain per CTA shortens.
+   - *Estimate.* −20–35% per call: C1 0 (incumbent kept), C8 ≤ 0.1 ms (S18a already owns
+     T ≤ 8), C12 0.2–0.4 ms, C16 0.3–0.5 ms (1.3–2.2%), more at C20.
+   - *Feasibility risk.* The O accumulators double to about 64 registers per lane, against 216
+     today.
+   - *Kill test (about 5 min).* Cold public-Op ABBA (`ninfer_sparse_mqa_bench`, S18a setup,
+     1,024 and 4,096 tokens) at T = 9 / 12 / 14 / 16 / 20. Kill below −15% at T ≥ 12, or on
+     spills.
+   - *Risk.* Not bitwise: chunk grouping of the online softmax and the split-merge
+     association change. Use the FP64 oracle tolerance and the P5 route floor. Gate it by width.
+
+4. **R5d: wide prearmed requests (S13d) for T 13–20, chipset helper first.**
+   - *Cost attacked.* Pinned ready-to-stage on the x4 card is 11.7 / 13.6 / 15.3 / 17.8 / 20.9 µs
+     at W1 / W4 / W8 / W12 / W16 (S14b). On the cold side that is up to 0.84 ms per round at C16.
+     Prose sends full cold packets on about 34 of 40 layers at C12 (S16c replay), so a wide
+     prearmed full-row layout costs no extra bytes there.
+   - *Mechanism.* Publish the activation rows before routing and prefetch them on the helper,
+     as S13d does for T ≤ 12. This hides the import behind the 5090 router, top-six, partition
+     and publish chain (about 15–18 µs per layer). At W12 S13d saved 3.6 / 5.4 µs (min / median)
+     per layer.
+   - *Estimate.* 3–6 µs per exposed cold layer at W13–W20: C16 0.1–0.2 ms (0.5–1%),
+     0 below C13. It is conditional on S13d passing on the pair.
+   - *Kill test (under 1 min, the existing chipset R9700 has H2's link class).* The S13d
+     ready-packet probe at W13 / W16 / W20, full packets. Kill if the median saving is under
+     3 µs at W16. For code, where cold packets are partial, keep the compact layout per bank.
+   - *Risk.* Bitwise identical (transport only), but it is mailbox code: no racecheck on
+     cross-device mailbox paths. Use the S13d exact-byte and failure-handoff tests.
+
+Not proposed:
+- 5090 IQ occupancy, tile, persistent-down or split-K variants: kdev refuses them at a DRAM
+  point without same-kernel evidence below 60% of roof.
+- `q_a|kv` and shared Q5_K at 68–72% of roof: the S12h variants failed.
+- L2 prefetch (S14c), Engram read-ahead (S15d), wide S8 tiles (S15a), the shared slice (S16c),
+  the CPU relay (S14b) and compact mHC at T 13–16 (S18b, B16 −1.2%).
+- Retained R9700 edge removals: S18d priced them at 2–2.5 times less than the traces.
+
+Carry-overs for the next window:
+- S18c prose P5.
+- S18a with the gate restricted to T = 6–8 and 14.
+- The pair queue above (S15e, S16a, S13d, S16b, S12o, S12n, DSpark).
+
+*C12 → C16 scaling and C20.* P5 C12 → C16 cost 4.37 ms more per round on code (22.17 → 26.54)
+and 4.70 ms on prose (37.39 → 42.09). That is 1.1–1.2 ms per added column, against an average
+of 1.85 / 3.12 ms per token at B12, for +11.4% / +18.5% aggregate (served +10.8–12.2%, S12k and
+S14a). In S17b's traced C12 → C16 code step (+2.80 ms per round):
+- Local IQ added 2.43 ms and the R9700 IQ span 2.51 ms, in parallel.
+- mHC added 0.47 ms, acquire 0.17 ms and attention 0.15 ms.
+- Dense fell by 0.17 ms.
+
+The 5090's non-MoE path is already amortized to about 0.54 ms per token at C16. Past C16,
+aggregate throughput is limited by distinct routed-expert bytes on the critical side, which is
+the helpers on the pair. Uniform-routing distinct experts per layer go 59.8 → 76.5 → 90.2 at
+C12 / C16 / C20, so expert bytes per token fall only about 6% from C16 to C20. Expect roughly
++6–9% aggregate at C20 versus C16, at about 20% higher per-stream latency.
+
+C20 first needs the S14a C16 ceilings raised (lanes, executor rows, 16 × 8-column mailbox,
+DSpark tables) and every T ≤ 16 dispatch band re-checked at T 17–20: S8 decode, S18c fused
+`output_a`, the sparse MQA splits and the mHC cluster path. Of the targets above, R5a and R5b
+help most at C16–C20, because they act on per-column routed work that grows with width; R5c
+adds about 0.4–0.6 ms at C20 on the pre-publish path.
+
+**S21, prompt and turn caching (2026-12-05, phase 1 landed CPU-checked; phases 2–3 designed,
+not implemented).** Branch `deepseek-s21` off `f3a5c13ae`; GPU gates prepared, not run
+(production held both GPUs).
+
+*Phase 1 (landed): VRAM retention, exact-prefix reuse at the current frontier, disposable forks.*
+- Complete continuation state of a lane: the 40 SWA ring slices (5,406,720 B), the 3 ratio-2
+  compressor pending pairs (12,288 B), the compressed-KV pages of `[0, position)` (890 B/token),
+  the 3 DSpark ring slices (405,504 B), host position and Engram history (last 3 tokens), the
+  EngineProgram ledger (prompt plus published tokens actually appended) and the DSpark p-less
+  calibration. Penalty counts, sampling, the width policy and statistics are per request and reset.
+  There are no pending DSpark features: committed columns project into the rings at commit.
+- A request that allows prefix reuse keeps its lane at terminal resolution or cancellation (in or
+  between rounds; a cancelled round appended its input, so the ledger then holds every published
+  token), trimmed to `pages_for(position)`; a cancelled prefill closes. A prompt that extends the
+  ledger by at least `Program::minimum_held_append()` tokens reopens the lane (`VramResident`,
+  `AppendAtFrontier`). `cache_write: false` forks it (`Program::fork_lane`: slot, DSpark rings,
+  `copy_paged_kv_allocation`) into another lane; where no fork can ever fit (one lane, or an
+  explicit pool smaller than source plus fork) it plans cold. Release order: disposable, then LRU.
+- The compressed-KV pool moved onto the core `PagedKVPool` (twelve storage-only U8 planes,
+  `{row bytes × rows / 64, 64, 1, pages}`, viewed by the Ops as `{row bytes, rows, pages}`);
+  DeepSeek's own page allocator is gone. This is also what lets the shared tiers carry its pages.
+- Chunked execution, funded windows and live suspension stay off (completion reservation): S19's
+  20 lanes would make the executor's 2^E victim ranking infeasible, and under `auto` retained plus
+  active pages never exceed the pool.
+- Checks: -Werror HIP build of everything; clang-tidy 22.1.8 on changed lines 0 diagnostics; CPU
+  tests (cpu label, OpenAI/Anthropic schema, admission/kv-pressure/idle-lane/capacity, options)
+  pass. Two Opus reviews: correctness found an infeasible-fork failure on small explicit pools
+  (fixed: cold plan), a `score()` that released retained lanes before validating (fixed), dead
+  code and doc wording (fixed); design review recommended the items below and removing needless
+  stream syncs (done).
+
+*Phase 1b (landed 2026-12-05): turn checkpoint.* The prefill step that completes a prompt of P
+positions snapshots the fixed slot and DSpark rings as their state at P − 1 into a second slot
+image (5.6 MB per lane on the device; 112 MB at 20 lanes, taken from the expert budget). The rings
+at P already hold every row an append at P − 1 reads and that append rewrites slot P − 1 first;
+the pending pairs are committed from column P − 2 (a one-column last sub-chunk keeps the lane's);
+the append-only pool needs no page copy. A prompt that shares the previous prompt only up to its
+last token (thinking turns whose reasoning the template drops, clients that drop
+`reasoning_content`, re-rendered or regenerated replies) rewinds the retained lane there
+(`RestoreTurnCheckpoint`), consumed or forked; the full frontier is preferred when it matches.
+`Program::reopen_lane(lane, image, ...)` rewinds and re-reserves in one checked call, returning
+the abandoned reply's pages beyond the new reservation. Engine test (run before the retention
+case, so idle lanes compete with the checkpoint lane): after a 300-token reply (rings wrapped), a
+regenerated prompt reserving less than the retained frontier and two prompts diverging at P − 1
+at a sub-chunk boundary equal their cold requests bitwise. The tool-call gate gains `drop`
+history legs (checkpoint-only reuse). Correctness review (Opus) verified rings, pending parity
+cases, pool visibility, DSpark windows and the commit buffer; its findings were fixed: admission
+tested a checkpoint plan against the live frontier (it ran cold whenever another lane was idle),
+a rewound lane kept the dropped reply's pages, an unused checkpoint copy on forks, the rewind ran
+before the fallible re-reservation, and a one-token prompt recorded a checkpoint at 0.
+
+*S20 interaction (decided by the coordinator).* `minimum_held_append()` stays 1 in both prefill
+modes. In replay mode a held-lane append shorter than 128 tokens runs as a full-forward
+continuation: the held lane's decoder rings are valid (decode or the replayed tail wrote them),
+so this is the same arithmetic as multi-token decode after a replayed prefill. S20 implements
+that side; S21 keeps the minimum at 1. A checkpoint taken at P − 1 inside a replayed tail holds
+the tail's decoder rings; a restore followed by a short full-forward append is the same rule.
+
+*Conflicts.* S19: text conflicts in AGENTS.md, README, cli.md, serving.md (lane and pool numbers
+beside the new retention text); no code conflict. S20: AGENTS.md, README, serving.md and
+`program.h` (both add Program members). deepseek-pair is not helper-only: its opt-in flex
+mirrors lend free KV extents to the expert cache through its own `KvPageInventory` in
+`state.{h,cpp}` and `program.cpp`, which conflicts with the `PagedKVPool` move. Resolution for
+the merge stage (not merged here): replace `KvPageInventory` with the core pool's loan states, as
+Flash-Next does: lowest-free allocation already leaves whole top extents free;
+`PagedKVPool::withhold_pages(first, count)` lends a free extent to the mirrors and
+`restore_pages` returns it before admission maps it (the reclaim callback of `take()` becomes
+the pool owner's restore-before-materialize step); `State::reserve` restores withheld extents its
+materialization needs. Retained lanes and turn checkpoints hold pages that are then not
+lendable, so with flex mirrors on DeepSeek adopts Flash-Next's idle rule: `--kv-idle-timeout`
+releases idle retained lanes (exempting the most recently idle) only while lendable extents are
+fewer than flex demand plus `--kv-idle-headroom`; with mirrors off retention is unchanged.
+
+*Next (ranked).*
+1. Phase 1b, a generation-opener slot checkpoint (`RestoreTurnCheckpoint`): the global KV is
+   append-only and rows past a frontier are invisible until rewritten, so restoring an earlier
+   frontier needs only a 5.6 MB slot snapshot, no page copy. It turns thinking turns without
+   tools (`drop_thinking` diverges at P − 1), clients that drop `reasoning_content`, re-render
+   mismatches and regenerate into reply-sized prefills. Do it before the RAM tier: the tier entry
+   must carry the image.
+2. Record why reuse misses (longest common prefix against the retained frontier). Known risks:
+   non-string DSML parameters re-dumped with different separators, parser-normalized whitespace,
+   non-canonical BPE at temperature 1.5.
+3. Phases 2–3 (not started; larger than one stage). The shared tiers are family-shaped well
+   beyond their interfaces: `kv_ram_cache.cpp` and `kv_disk_cache.cpp` reference GDN state about
+   130 times, ladders about 65, tail hidden state about 40 and Flash-Next's images about 45, and
+   eight tests plus the 27B and Flash-Next real tests bind them. Work units, each a committed,
+   behaviour-preserving step with the kv-tier unit tests and the Flash-Next/27B real tier tests
+   (RAM/SSD bitwise restore) as its gate: (a) a neutral owner (`src/runtime/kv_tiers/`) for the
+   entry container, index, LRU, pinned arena, spill worker and file format, leaving the family
+   payload codecs in `qwen3_6`; (b) token-span `plan_match` and `prefix_hash_chain` with an
+   optional resident identity; (c) target-neutral opaque continuation and checkpoint images
+   (replacing `flash_next_state`/`flash_next_rewrite`); (d) a fingerprint over an opaque
+   target-state descriptor; (e) DeepSeek's single continuation-image owner and its RAM tier;
+   (f) its SSD tier; (g) Engine tests and the gate's (c)/(d) variants. Previous design notes:
+   generalize, not copy, the shared tiers: `plan_match`/`prefix_hash_chain` over a
+   token span, target-neutral opaque continuation images (rename `flash_next_state`), a disk
+   fingerprint over an opaque target-state descriptor (layout version, slot bytes, DSpark,
+   prefill mode, artifact identity), and a neutral owner outside `qwen3_6::detail`. One
+   continuation image with one owner (calibration and ledger now in EngineProgram, Engram history
+   in the Program). RAM tier opt-in, recommended 8 GiB (about 85 retained 100K conversations at
+   about 95–101 MB each), never above 16 GiB beside the 41 GB pinned host tail; idle timeout 0
+   (capture at eviction). SSD mainly survives production restarts. A RAM tier with chunked
+   execution off is an executor combination never run before and needs Engine tests.
+4. §4.6 exact truncation reuse stays post-v1; its cost is about 104K token-layer-forwards
+   (127 × 820), not 2,600, and the recompute must not rewrite compressed rows or pending state.
+
+*GPU gates (`out/tmp-s21/runbook.txt`, all via `gpu-step.sh`).* Engine suite with the helper
+(retention: aligned continuation bitwise against the cold whole prompt, fork bitwise against its
+consumed source, cancelled-frontier and agent-turn reuse; ~12–16 min) and without it (~15 min);
+served multi-turn TTFT at 8K/32K/100K × 4 turns, cached against `--no-prefix-reuse` (public
+CPython stdlib prompts; ~15–20 min); multi-turn tool-call gate, cold against retained, OpenAI and
+Anthropic, p-less 1.5 C4 and greedy sequential (~50–65 min). Greedy turns after the first are
+reported, not required identical to the cold leg: the retained turn's earlier output was appended
+by decode rounds, the cold one re-prefills it. RAM and SSD variants wait for phases 2–3.
+
+**S21b, shared host KV tiers generalized and DeepSeek RAM/SSD tiers (2026-12-05, units (a)–(g)
+landed CPU-checked; GPU gates pending).** Branch `deepseek-s21b` off `7211a41d5`; no GPU run
+(production held both GPUs).
+
+*Landed, each a behaviour-preserving commit.*
+- (b) `3dec4bab0`: tier lookups take a `PrefixQuery` (token span, target prefix hash chain,
+  backend policy, optional exact identity comparison). Entries store the target identity as an
+  opaque packed image (`PrefixIdentityImage`); the disk tier validates, hashes and compares stored
+  images through the target's `PrefixIdentityCodec`, or as token ids alone without one (no
+  identity object on disk). The Qwen3.6 family supplies an in-place packed comparison and its
+  codec; the reuse readiness rule and checkpoint kinds moved with the tiers.
+- (a) `b098302a0`: the RAM and SSD tiers (entry container, index, LRU, pinned arena, spill worker,
+  file format) moved to `src/runtime/kv_tiers` (`ninfer::runtime::kv_tiers`, library
+  `ninfer_kv_tiers` over core containers and zstd); `RewriteCheckpointKind` is the tiers' enum,
+  aliased by the Qwen frontend. AGENTS.md lists the new owner.
+- (c) `edf5db443`: Flash-Next's images are the neutral `continuation` / `rewrite_continuation`
+  (enumerator values and layouts unchanged).
+- (d) `9d130bf84`: the disk fingerprint keys on `continuation_bytes` plus an opaque target-state
+  descriptor (`TargetStateDescriptor`); Flash-Next writes its n-gram identity and select budget as
+  that descriptor, a target without one keeps eight zero bytes, so every existing FINGERPRINT file
+  encodes and decodes to identical bytes (a mismatch would stop production at startup).
+- The 27B's GDN, hidden and DFlash sections are still transported by the neutral tiers as core
+  containers (`LinearAttentionStatePool`, `Tensor`, `CyclicKVCache`); splitting them into family
+  codecs is a section-model change of the entry layouts that needs the GPU tier tests to qualify.
+
+*Checks.* -Werror HIP build of everything after each unit; CPU tests (cpu label, runtime
+mechanisms, frontends, admission/idle-lane/capacity/kv-pressure, OpenAI/Anthropic/Responses schema,
+serve/CLI options) pass; clang-tidy 22.1.8 on changed lines 0 diagnostics (two TUs that include
+the generated xgrammar header cannot be analyzed in the tidy container). Opus correctness review of
+(a)–(d): no behaviour change for Flash-Next or 27B; its minor findings were fixed (restored identity
+unpacked before lane state changes, include order, device-spill contract wording, ownership table).
+GPU regression gate (mandatory before merge, ~35–47 min): `out/tmp-s21b/runbook.txt`.
+
+*Landed (e)–(g).*
+- Review fixes (follow-up commit): the target-neutral `kv_tiers::HostTiers` owns the RAM and SSD
+  tiers, the pending disk ticket and the copy-hold fence, and registers captured entries for
+  spilling (`store`); DeepSeek's EngineProgram forwards to it in one line each. Flash-Next keeps
+  its own glue for now (its capture interleaves live-credit and extent bookkeeping between the
+  store and the spill note); moving it onto `HostTiers` is a byte-identical refactor that needs
+  the Flash-Next tier GPU tests and is left for the merge stage. Images are copied once per
+  retention on the device stream; the restored position and Engram history length are checked
+  against the plan; the Engram identity is the tier header's value-relevant members (format,
+  version, codec, artifact binding, source table) as parsed by `EngramFeeder`, so a re-ranked hot
+  section keeps the SSD tier. The SSD tier hashes the whole artifact at every start with it (as
+  Flash-Next does); its startup cost is to be measured in the GPU step.
+- `d70c139a6`: the RAM capture's room-making loop is the shared `kv_tiers::store_in_ram` (Flash-Next
+  maps its outcomes unchanged); the disk tier rejects a RAM entry whose identity mode differs from
+  its codec when the entry is noted for spilling (the identity-mode guard).
+- `29c07b812`: `artifact::Reader::all_tensors_content_identity`, Flash-Next's fingerprint input
+  unchanged.
+- `0109c3882`: DeepSeek's tiers. A continuation image (`impl/engine/continuation_image.h`, layout
+  version 1: 256-byte header with position, Engram history and the DSpark p-less calibration, then
+  `Program::save_lane_image`'s slot and DSpark rings, 5.4 MB, 5.8 MB with DSpark) of the frontier
+  and, as the TurnClosure rewrite continuation, of the turn checkpoint; lane-owned pinned images
+  and fences exist only with the RAM tier. Ledger: retained tokens plus the unappended next input
+  (0 when none), token-only identity, backend policy None, no tail logits, so a host plan needs one
+  appended token. Capture at admission eviction, the score path's release and shutdown; disposable
+  lanes and oversize entries are not stored; preserve-in-RAM of fork sources stays off. A restore
+  opens an empty `Restored` lane with the plan's reservation; the tier copies the pages and the
+  selected image (the frontier's, or the checkpoint's for `RestoreTurnCheckpoint`; the other one is
+  never restored, since the request's completed prompt takes a new checkpoint), and the first
+  prefill step loads it. Disk fingerprint: the artifact's tensor content, the pool geometry,
+  `continuation_bytes`, and `continuation_state_descriptor` (layout version, lane image bytes,
+  DSpark, calibration grid, the Engram tier's content identity; the 129.5 GB table is not hashed). Options:
+  RAM opt-in, at most 16 GiB (8 GiB recommended), SSD requires RAM (the Engine's shared check),
+  system-prompt entries and idle eviction rejected. Engine tests: `--kv-tiers`
+  (`ninfer_deepseek_v4_1_flash_kv_tiers_real_test`). Docs and the AGENTS.md contract updated.
+- Left out: S20's prefill mode is not in the target-state descriptor; the merge stage adds it when
+  the S20 and S21b branches meet, so entries written under one prefill mode never restore under the
+  other.
+
+*Checks (e)–(g).* -Werror HIP build; CPU tests; clang-tidy on the changed lines; correctness and
+design reviews (below). GPU gates (`out/tmp-s21b/runbook.txt`): the regression steps 1–4 (step 4 a
+FINGERPRINT check of a directory the base build writes in the step), the DeepSeek tier and suite
+Engine tests, and the tool-call gate's RAM (c) and SSD (d) legs.
+
+**S24, agent robustness: generation recovery, prefill interruption, cancel revert (2026-12-06,
+CPU-checked; GPU gates pending).** Branch `deepseek-s24` off `4a2c4c884` (S21b); no GPU run
+(production held both GPUs).
+
+*Landed.*
+- `b611cc9f1` refactor: `GenerationRecoveryContext`/`GenerationRecoveryNotice` (the repeated-tool
+  cycle proof and the feedback messages) moved from the Qwen3.6 frontend to
+  `src/runtime/contract/generation_recovery.{h,cpp}`; Qwen keeps its prologues, suffix check and
+  replay sampling. Behaviour unchanged for Flash-Next and the 27B.
+- `a2cb131e4` generation recovery: the DeepSeek frontend attaches the context to text-only
+  thinking chats and splices retries natively (the failed turn closed as an assistant turn with
+  empty reasoning and content, the rejected DSML batch answered by `<tool_result>` feedback, or a
+  system-turn notice, then the generation header); each splice equals the encoder's render of the
+  conversation with those turns added (reasoning preserved). Output sessions report cycle-exit
+  eligibility (never `</think>` 128822, EOS or a stop), support `ReasoningLimitAction::Retry` and
+  carry the budget ledger into the retry. The EngineProgram arms the cycle exit for reasoning
+  p-less rows (plain and DSpark rounds report `cycle_exclusions`), returns the retained prompt
+  (`copy_reusable_prompt`) so a retry resumes at the turn checkpoint P-1 and prefills only the
+  splice suffix, and funds the retries' service quanta.
+- `be72fd90f` prefill interruption: `prefill_suspendable` is true while prefilling. Every prompt
+  state is per lane and each 16,384-token step completes its device work (helper prefill round,
+  mask exchange) before returning, so the executor's spare-lane rule applies unchanged.
+- `3a08711e1` cancel revert: a cache-writing continuation (VRAM frontier or checkpoint, RAM/SSD
+  restore) first copies its resumed state into the lane's turn-checkpoint image
+  (`Program::checkpoint_position`, about 5.6 MB D2D); `revert_cancelled_prefill_lane` rewinds to it
+  (`Program::retain_at_checkpoint`), trims the pages past it and retains the lane with the resumed
+  tokens and next input (restores record the entry's next input). Trade-off: until the prompt
+  completes, and after a revert, the lane's turn checkpoint is the resumed state, not the previous
+  prompt's P-1, so a reverted frontier continuation loses the regenerate-reply reuse until the
+  lane's next completed prompt (alternatives: a third slot image, +5.8 MB VRAM per lane, or a
+  per-lane pinned host spill of the old checkpoint, exact at ~0.2 ms; kept as is because only a
+  regenerate after a cancelled frontier continuation needs it).
+- `2ef8820bf` docs: serving.md, concurrent-inference-architecture.md, AGENTS.md.
+- Review fixes (`e74b9d027` and a re-review follow-up): a splice that rewinds its own VRAM lane to
+  the turn checkpoint keeps it in its completing step
+  (`Program::TurnCheckpoint::KeepExisting`, from `PreparedPrompt::recovery_splice`), so the
+  client's next turn, which re-renders the original conversation, still resumes at P-1 instead of
+  re-prefilling the whole context; without tools or preserved reasoning the splice rewrites the
+  prefix's header token to the closed one, so it equals the encoder's drop-thinking render
+  (tested for two attempts; a conversation ending with tool results keeps the reasoning-kept
+  splice, since its native render would change the resident prefix); a retry resumed at a
+  frontier, host entry or cold captures its own checkpoint; failed rows report no cycle
+  exclusion; docs corrected.
+- Known limit (shared executor, as Flash-Next RAM-off): outside chunked execution a retry must fit
+  the pages the original request admitted, so a `ReasoningLimitAction::Retry` with a budget below
+  the notice suffix (~170 tokens beyond the page slack) exhausts instead of retrying. The Engine
+  uses Close, so production is unaffected; the scripted executor test does not model pages.
+- S20 replay (not merged here): interruption stays valid (replay buffers live inside the
+  completing step; `replay_pending` is per lane); the merge must clear `replay_pending` in
+  `retain_at_checkpoint`.
+- FX1 (`fdfe442b2`): a trial `git merge-tree` of the stage head with FX1 yields the same five
+  conflicts as the base alone (Flash-Next `engine_program.cpp`, Qwen `token_grammar.{h,cpp}`, the
+  RAM/disk tier tests); S24 adds none, and its executor-facing hooks need no executor change.
+
+*Checks.* -Werror HIP build of everything; cpu-labelled CTest and the DeepSeek
+frontend/grammar/output-session and Qwen recovery-context tests pass; clang-tidy 22.1.8 on the
+changed lines 0 diagnostics (the four xgrammar-header TUs cannot be analyzed in the tidy
+container, as in S21b); format via the commit hook. Reviews (Opus, read-only): correctness found
+no high-severity issue (no state/token divergence; four medium/low: checkpoint loss on revert,
+drop-thinking splice, the Retry page limit, failed-row exclusions; all fixed or documented above);
+design kept the ownership move, splice shape, revert design and unconditional suspension, and
+asked for the kept retry checkpoint and the exact drop-thinking header (both done); the
+re-review of the fix found no correctness bug and narrowed both (keep only on a VRAM checkpoint
+rewind; no rewrite after tool results), done. GPU gates
+(`out/tmp-s24/runbook.txt`, ~56-78 min; Engine tests use the `-dspark` artifact, since the base
+artifact has no DSpark companion and the suites open DSpark Engines): device unit tests (the scripted-Program DeepSeek recovery
+executor test: duplicate-call, repeated-reasoning and limit retries), `--prefill` (100K
+interruption with TTFT and bitwise outputs; cancel revert at frontier and checkpoint, plain and
+DSpark), the S21 suite, `--kv-tiers`, the 27B recovery KV test, and a served re-run of the S22 P8
+smoke (seeds 8800/9800/10800; S22 had codegen 1/4 at 8800, three runs to 12,288 reasoning tokens).
+
+**S25, cache, telemetry and operational parity (2026-12-06, landed CPU-checked; GPU gates
+pending).** Branch `deepseek-s25` off `4a2c4c884` (S21b head); no GPU run (production held both
+GPUs, GPU-STOP set).
+
+*Landed.*
+- `356fabe44` refactor: the speculation log moved to `src/runtime/speculation`
+  (`ninfer_speculation_log`); a timing record may omit the transfer counters a target does not
+  measure (Flash-Next's bytes unchanged). The route-profile writer takes the identity, the
+  `[layers][experts]` shape and per-codec lookups from its caller. The analyzer accepts C16,
+  timing records without transfers and any rectangular route matrix.
+- `fef66a758`, `1c575919c` and the review-fix commit: DeepSeek parity.
+  - System-prompt entries (`--kv-ram-system-prompts N`). The frontend gives the system-prefix
+    frontier F (BOS, the system turn, tools and response format, before the first user token).
+    With the RAM tier and a limit, a prefill that starts before F ends a step at F, so the cold
+    prefill and a request restored at F run the same later sub-chunk and super-chunk boundaries
+    and a hit is bitwise its cold run; the service-work projection counts that step. A cold
+    request that may write the cache and reuse prefixes stores F when no entry holds it: the
+    lane's pages `[0, F)` and one live continuation image (fresh DSpark calibration), no page
+    copy, through the shared `HostTiers` (system entries never spilled to SSD, never consumed;
+    LRU among themselves). A restore reports `system_prompt_cache_hit_tokens`.
+  - DSpark logprobs: `Program::speculate` runs `ops::token_logprobs` on the verify logits of rows
+    that ask (licensed tokens, eager, one small kernel and about 16 KB D2H); the Engine publishes
+    them per token, so logprob lanes keep speculation on for their batch.
+  - Telemetry: `--speculation-log` (requires DSpark) writes round records (top-1 of the DSpark
+    16-candidate law per drafted column), a timing record per batch with the wall time of the
+    Program call as `replay_ms` and no transfer counters, and request records;
+    `--expert-route-profile` writes `[40][192]` snapshots with one `iq` codec. Misses are lookups
+    of host-tail records, exact with static residency and attributed per movement epoch with
+    adaptive residency. `route_counts.py --profile` compiles served snapshots into placement
+    counts (dumps and profiles are not mixed: they count different rounds).
+  - Contract: `--kv-dtype` accepts the default `nvfp4` only (it selects nothing); package header,
+    README, `docs/cli.md`, `docs/serving.md`, AGENTS.md and §1.4 state the delivered contract.
+- Production start script `out/sol/serve/start-deepseek-serve.sh` (main checkout, not in git) and
+  `start-deepseek-serve.md` (cutover and rollback): port 8002, model id `deepseek` until agreed
+  with the user, C16, 262,144 context, 3,000,000-token pool, adaptive helper, adaptive DSpark,
+  4 GiB Engram tier, 8 GiB RAM tier with 16 system-prompt entries, both telemetry files; it fails
+  fast while any `ninfer-serve` runs.
+
+*Checks.* -Werror HIP build; CPU tests (cpu label, frontends, DeepSeek output session, schema,
+serve/CLI options, product startup, the Flash-Next route-profile test) pass; analyzer and
+`route_counts.py` pytest pass; clang-tidy 22.1.8 on changed lines 0 diagnostics (the TUs that
+include the generated xgrammar header cannot be analyzed in the tidy container). Opus correctness
+review: one medium finding (a hit equalled cold only within one super-chunk), fixed by ending the
+step at F and counting it in the service-work projection; capture now requires a cold start;
+stalls of the synchronous store with a disk tier and telemetry I/O failures failing decode (as on
+Flash-Next) accepted. Opus design review: the always-split design, eager logprobs, wall-time timing
+and the shared library confirmed; misses under adaptive residency now attributed per epoch;
+dump/profile mixing forbidden; stale references fixed. Left: the analyzer stays under
+`tools/debug/qwen3_8_flash_next` and its built-in costs are Flash-Next's (`--costs` for DeepSeek);
+the no-consume rule for system entries could move into `KVRamCache`; per-card helper timing
+fields from `DecodeRoundTiming`.
+
+*GPU gates (`out/tmp-s25/RUNBOOK.md`, about 70–90 min).* System-prompt hit bitwise against cold,
+including a prompt past one super-chunk (`--kv-tiers`); logprobs with DSpark against plain decode
+(`--dspark-logprobs`); speculation log and route profile written and parsed (`--telemetry DIR`,
+analyzer, `route_counts.py --profile`); the DeepSeek default suite; the Flash-Next adaptive
+residency route profile after the move; the start-script dry run with production stopped.
+
+**Merge candidate `deepseek-merge-1207` (2026-12-07, CPU-checked; merged-branch GPU regression
+pending).** `deepseek-v4.1-flash` (44bb5d93d) with S21, S21b, S24, S25 and S27 merged in that
+order (normal merges). S21b, S24 and S25 fork from S21's `7211a41d5` and S21b's `4a2c4c884`; the
+kv_compress_commit column, DSpark row-padding and tiers-test fixes were cherry-picked onto each
+with identical patches and merge as one version.
+- TurnCheckpoint: one enum `{Capture, KeepExisting, Skip}` (S24's values) with S21's explicit
+  form: `Program::prefill_step(lane, remaining, turn_checkpoint, masks, limit)` takes the value as
+  a required argument, so no caller captures by default; `append`, the parity tools and S27's
+  helper tests pass Skip. S25 re-added S21's two-value enum without a conflict (its own copy of
+  the disposable-turn fix); the review caught it and it is removed.
+- S24 x S25: the EngineProgram prefill step ends at the system-prefix frontier (S25) and passes
+  the entry's Capture, KeepExisting or Skip (S24); recovery retries' service quanta count the
+  system-frontier step; RAM restores record both the next input and the system-entry hit. A
+  recovery splice carries no system frontier, so a cold spliced retry neither splits nor stores
+  the prefix (a missed optimization only; serving.md says so).
+- Checks: -Werror HIP build; CPU tests (cpu label and the device-free runtime, frontend, policy,
+  schema, option and output-session tests); pre-commit over the merge range; clang-tidy 22.1.8 on
+  the changed lines, 0 diagnostics in 108 TUs (the nine that include the generated xgrammar header
+  cannot be analyzed in the tidy container, as in S21b-S25). Opus read-only review of the resolutions: one blocker (the duplicate enum),
+  fixed; the S24 x S25 interactions (revert after a system capture, KeepExisting with host
+  restores, interruption at the frontier step) found correct.
+- GPU regression: `out/tmp-merge-1207/runbook.txt` (core ~57-76 min). On a pass,
+  `deepseek-v4.1-flash` fast-forwards to the candidate.
+- Not in the candidate: S20 (its merge must clear `replay_pending` in `retain_at_checkpoint`) and
+  FX1 (`fdfe442b2`): no DeepSeek branch carries it; its port to `src/runtime/grammar`,
+  `src/runtime/kv_tiers` and the shared executor is a separate stage.
+
+**Merge candidate `deepseek-s20m` (2026-12-07, CPU-checked; GPU runbook pending).**
+`deepseek-merge-1207` (`830793299`) with S20 (`7e5336986`) merged normally; the integration is in
+the merge commit.
+- System-prefix boundary: S25's `prefill_step(..., limit)` became an optional state `boundary`
+  (the tokens before the system-prefix frontier F). A step ends at most one super-chunk later or
+  at F; under replay the append the step belongs to ends at F, so the step that reaches it runs
+  the prefix's decoder tail without sampling. `capture_system_prefix` therefore stores a complete
+  replayed state (a Live image of a lane mid-replay would carry lagging decoder rings), and a
+  system hit stays bitwise equal to its cold prefill, which completes the same replay at F. The
+  tail-shortening rule and the replay predicate apply to the append's end, so step counts are
+  unchanged. Full mode is the merge's behavior.
+- `replay_pending`: cleared by `retain_at_checkpoint`, a Checkpoint `reopen_lane` and
+  `load_lane_image` (each replaces the live state with a complete one) and by `close_lane`;
+  `retain_lane`, `checkpoint_position` and Live `reopen_lane`/`can_reopen`/`fork_lane`/
+  `save_lane_image` refuse a lane mid-replay through the same check as the forwards. The Engine
+  never reaches those refusals (it retains, forks and saves only lanes whose prompt completed); a
+  cancelled continuation mid-replay reverts through `retain_at_checkpoint`.
+- Turn checkpoint under replay: the completing step's last encoder sub-chunk copies the pending
+  pairs and commits column t - 2 into the checkpoint image right after its forward (every ratio-2
+  compressor lies in the encoder); the rings and DSpark rings follow the decoder tail, which
+  writes exactly rows [P - 128, P - 1]. Full and replay paths share `stage_inputs` and the three
+  capture helpers; the capture drops the old checkpoint before overwriting its image.
+- A regenerated reply (one token at P - 1) resumes through a one-column forward, whereas the cold
+  replay computes that position in the 128-column decoder tail: equal in exact arithmetic, not
+  bitwise. The Engine replay suite reports it; continuations of at least 128 tokens are required
+  bitwise.
+- Tests: the Program replay test adds the Live refusals, a boundary case (rest equal to an append
+  to the completed prefix and to a restore of its live image and compressed-KV pages), the replay
+  checkpoint (a 201-token continuation equal to the cold replay; regeneration KL <= 0.05 nats)
+  and rewinds from mid-replay. The Engine `--prefill-mode replay` mode adds the turn-checkpoint and retention cases,
+  the cancelled mid-replay revert and reuse (one-lane DSpark Engine) and the system-prompt entries
+  under replay (three Engine starts). S20's tool-call gate max_tokens is 2048.
+- Checks: -Werror HIP build; CPU tests (34); clang-tidy 22.1.8 on the changed lines, 0 diagnostics
+  in 166 TUs (the ten that include the generated xgrammar header cannot be analyzed there); pre-commit;
+  an Opus read-only review (one compile defect in the test-file resolution, fixed; two hardening
+  nits taken).
+- GPU: `out/tmp-s20m/runbook.txt` (core ~71-94 min: Program replay test, Engine replay suite, the
+  merge's suite/tiers/prefill legs, tool-call cold full/replay and RAM replay with DSpark on).
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
+
+**S18c, fused grouped I8G32 quantizer at T = 9–16 (2026-12-05; merged 2026-12-06).**
+`deepseek-s18c`, `90f46ee58` on `a81e7313f`. The `output_a` fused projection/quantizer kernel is
+templated on its 8-token MMA tiles and now covers the whole decode band (`kQ5kFusedColumns` 16).
+It keeps the incumbent S8 tile (4 warps: 2 row tiles × 2 K slices, register-loaded weights);
+S15a's CTA-shared two-warp staging is not used. T = 9–16 therefore no longer writes the FP32
+latent to scratch and launches `i8g32_quantize`. The K slices, per-token FP32 chain, split order
+and quantizer arithmetic are those of the raw route, so codes and scales are bitwise unchanged;
+T ≤ 8 runs the same kernel as before.
+
+RTX 5090, CUDA 13.1.115 (`sm_120a`), all GPU and build locks held. The FP64 oracle suite (fused
+versus `i8g32_quantize` byte parity plus the Op oracle at T = 1, 2, 3, 4, 8, 9, 12, 16, 17) and
+Compute Sanitizer memcheck, racecheck and synccheck on the fused kernel passed. Cold public-Op
+ABBA then BAAB, 32-weight CUDA Graph chains, means of four per-arm medians in µs/call:
+
+| `output_a` (I8G32) | T = 8 | T = 9 | T = 12 | T = 16 |
+|---|---:|---:|---:|---:|
+| Base | 16.577 | 20.350 | 20.640 | 21.210 |
+| Candidate | 16.525 | 17.163 | 17.230 | 17.456 |
+| Change | −0.3% | −15.7% | −16.5% | −17.7% |
+
+All eight runs were byte-identical across the complete code and parameter planes. Every
+candidate median beat every base median at T = 9–16; T = 8 stayed within its 0.13 µs spread.
+The saving, 3.2–3.8 µs per layer or about 0.14 ms/round over 40 layers, is about 0.5% of a B16
+round.
+
+P5 (one R9700, helper-on static, teacher-forced p-less 1.5, 128 rounds): the non-speed reports
+agreed in every run, including code parity with 120 dense programmatic edges at T = 1 and T = 12.
+Host load from other sessions raised within-arm drift to 6–23 tok/s, against under 1 tok/s the
+previous night, so no block qualifies. Pooled over one ABBA and one BAAB block per panel
+(tok/s, base → candidate, with the largest within-arm range):
+
+| Panel | B1 | B4 | B8 | B12 | B16 |
+|---|---:|---:|---:|---:|---:|
+| Code | 115.13 → 115.39 | 287.07 → 286.85 | 403.18 → 404.39 | 477.42 → 483.37 (+1.25%) | 567.80 → 574.11 (+1.11%) |
+| Code range | 1.1% | 1.6% | 3.0% | 2.3% | 2.6% |
+| Prose | 49.56 → 48.16 | 79.86 → 78.85 | 109.11 → 106.17 | 126.24 → 129.06 (+2.2%) | 149.38 → 151.53 (+1.4%) |
+| Prose range | 11.8% | 12.7% | 12.6% | 14.6% | 19.9% |
+
+The prose ABBA showed the candidate slower at every width, including B1–B8, whose T ≤ 8 code is
+the same in both builds; the counter-ordered BAAB showed it faster. Both P5 panels are
+inconclusive (host noise), not a loss. Hold the candidate and rerun P5 code and prose ABBA at
+B8/B12/B16 on a quiet host (within-arm drift ≤ 1%), with the timed binaries under `nice -n -10`.
+Locked GPU time was 48 minutes (2,888 s), including two 11 s P5 launch failures fixed in the
+harness.
+
+**Quiet-host code P5 ABBA: code passes, prose pending (2026-12-05 13:17–13:25 CST).** Production
+was stopped; at launch I/O pressure avg10 was 0.13%, vmstat iowait 0% and swap-in negligible
+(469 s locked; output `out/tmp-s18c/p5/code-abba`, the noisy run kept as `code-abba-noisy`). All
+non-speed reports agreed. Means A → B (tok/s), paired B − A gains, and the larger within-arm
+drift:
+
+| Width | A → B | Paired | Drift | Result |
+|---|---:|---:|---:|---|
+| B1 | 115.98 → 116.02 | +0.07 / +0.01 | 0.23 | identical code, within drift |
+| B4 | 288.79 → 288.77 | +0.18 / −0.21 | 0.40 | identical code, within drift |
+| B8 | 408.79 → 408.69 | +0.01 / −0.21 | 0.34 | identical code, within drift |
+| B12 | 483.88 → 486.97 | +2.47 / +3.71 | 0.91 | gain beyond drift (+0.64%) |
+| B16 | 575.85 → 578.73 | +2.33 / +3.44 | 0.56 | gain beyond drift (+0.50%) |
+
+Both widths that take the fused route gain beyond drift in both pairs, matching the Op estimate
+of about 0.5% of a B16 round, and no width is slower beyond drift. Hold until prose P5 passes on
+a quiet host.
+
+**Quiet-host prose P5 ABBA: passes; merged (2026-12-06 07:50–08:04 CST).** Production was stopped
+for the GPU window (788 s locked). All non-speed reports agreed. Means A → B (tok/s), paired B − A
+gains, and the larger within-arm drift:
+
+| Width | A → B | Paired | Drift | Result |
+|---|---:|---:|---:|---|
+| B1 | 50.583 → 50.581 | −0.013 / +0.010 | 0.093 | identical code, within drift |
+| B4 | 84.048 → 84.087 | −0.033 / +0.111 | 0.106 | identical code, within drift |
+| B8 | 112.912 → 112.991 | +0.109 / +0.049 | 0.148 | identical code, within drift |
+| B12 | 136.910 → 137.382 | +0.357 / +0.586 | 0.225 | gain beyond drift (+0.34%) |
+| B16 | 164.418 → 165.155 | +1.148 / +0.326 | 0.832 | gain within drift (+0.45%) |
+
+B12 gains beyond drift on both panels and B16 on code; no width is slower beyond drift on either
+panel. Merged into `deepseek-v4.1-flash`.
+
+
+**S18a, width-gated sparse MQA merge launch (2026-12-05; regated to T = 6–8 and 14; merged 2026-12-06).**
+The S11k independent-tile code was never committed, so S18a re-implemented the route from its
+record (`deepseek-s18a`: `17dfdbe54`, `723cff8d3`, `4d1feae57` on `a81e7313f`, rebased as
+`b6b056a1e`, `821bc0f6b`, `f8cc93570` on `5a783153b`; the S18a-regate below replaces this gate). With 640 key
+slots (window plus 512 selected), the incumbent wants min(10, 170 / (4 T)) splits per (column,
+head group). It shrinks the cluster until the device holds that many clusters at once. On the
+RTX 5090 that cuts the splits at T = 3 (10 → 8), 4 (10 → 8), 5 (8 → 7), 6 (7 → 5), 7 (6 → 5),
+8 (5 → 4) and 14 (3 → 2); window-only and DSpark block calls are never cut. `SplitMerge::Launch`
+runs the wanted count as independent CTAs that only store their FP32 partials. A programmatically
+dependent `sparse_mqa_merge_kernel` then merges them with the cluster route's per-group code
+(`merge_unit`). `attention_plan` takes Launch at ≤ 16 columns when the cut drops at least a sixth
+of the wanted splits (5 wanted ≥ 6 clustered): T = 3, 4, 6–8 and 14. All four instantiations are
+configured in the residency initializer, which every caller reaches through workspace sizing before
+graph capture.
+
+Correctness on the RTX 5090 (CUDA 13.1, `sm_120a`):
+- The FP64 oracle passed. It now has T = 14 (Launch, I8G32) and T = 17 (cluster, BF16) edge cases.
+- Compute Sanitizer memcheck, racecheck and synccheck were clean; their cases include Launch at
+  T = 4 and T = 6.
+- A bytewise dump against `a81e7313f` at T = 1–16 matched exactly at every ungated width.
+- In P5 (code panel), B4 batched decode now equals the B1 reference bit for bit (128/128,
+  previously KL mean 4.4e-4), because T = 4 now uses the same ten splits as T = 1. Verify W2 is
+  likewise identical; verify W4 KL mean moved 5.5e-4 → 7.1e-4. Every P5 gate passed.
+
+Cold Op ABBA of the public Op (`ninfer_sparse_mqa_bench`, attn select, ratio-1 source, I8G32 output,
+CUDA Graph of 20 calls with an L2 flush before each, medians of 15). Values are µs/call, the mean of
+A1/A2 → the mean of B1/B2, with the larger within-arm drift:
+
+| T | 1,024 tokens | drift | 4,096 tokens | drift |
+|---|---:|---:|---:|---:|
+| 3 | 10.96 → 7.90 | 0.10 | 11.12 → 7.65 | 0.18 |
+| 4 | 9.87 → 8.43 | 0.21 | 11.96 → 7.89 | 0.21 |
+| 6 | 11.86 → 9.44 | 0.12 | 11.94 → 10.16 | 0.23 |
+| 7 | 11.94 → 10.21 | 0.22 | 11.94 → 10.32 | 0.11 |
+| 8 | 15.40 → 11.79 | 0.15 | 16.38 → 11.82 | 0.10 |
+| 14 | 28.53 → 22.36 | 0.10 | 28.98 → 22.85 | 0.06 |
+
+Warm (L2-resident) timing also wins at T = 3, 4, 8 and 14 (by 3.0–4.5 µs). It loses 1.2–1.6 µs at
+T = 6 and 7, where the incumbent already holds two chunks per CTA and the gain is load
+parallelism, which only the cold condition exposes.
+
+The gate comes from a measurement build that forced Launch at every split width ≤ 16. Launch at
+uncut widths lost 0.6–2.0 µs cold (the extra launch), and at T = 5 (8 vs 7 splits) it tied at
+4,096 tokens. Ungated widths run bitwise-identical code; their warm times agree within ±0.07 µs.
+Their cold cells scatter by up to 2 µs between processes in both directions (for example T = 9 at
+1,024 tokens: +2.07, but 0.00 at 4,096), which is per-process placement noise, not code. If every
+layer benefits, the expected decode saving is roughly 0.1 ms/round at B4 and 0.15 ms/round at B8.
+
+P5 (base GSQ-RCO Coder artifact, one R9700 static, 1,100-token prompts, p-less 1.5, 128
+teacher-forced rounds, legs under `nice -n -10`) ran once on the code panel. The host was loaded
+by other sessions, so the result is inconclusive. Within-arm drift was 2.0 / 2.4 / 32.4 / 11.7 /
+29.6 tok/s at B1/B4/B8/B12/B16, against under 1 tok/s on a quiet host. Means A → B were
+115.22 → 115.05, 285.11 → 288.19, 401.10 → 390.50, 469.99 → 456.91 and 567.39 → 553.57.
+B12, B16 and B1 run identical attention code, so their shifts are noise. Prose P5 was not run;
+timing A/Bs are deferred until the host is quiet. Locked GPU time was 10.5 min (probe 6 s,
+correctness and Op ABBA 34 + 34 + 67 s, P5 code 483 s).
+
+Quiet-host code P5 ABBA (2026-12-05 13:01–13:09 CST, same setup; production stopped, I/O pressure
+avg10 0.46%, vmstat iowait 0% with no swap-in at launch; 470 s locked). Non-speed reports agreed
+within each build. Means A → B (tok/s), paired B − A gains, and the larger within-arm drift:
+
+| Width | A → B | Paired | Drift | Result |
+|---|---:|---:|---:|---|
+| B1 | 116.01 → 116.04 | −0.18 / +0.23 | 0.29 | identical code, within drift |
+| B4 | 288.41 → 290.59 | +2.08 / +2.29 | 0.37 | gain beyond drift (+0.76%) |
+| B8 | 408.81 → 409.89 | +0.57 / +1.58 | 0.51 | gain beyond drift (+0.26%) |
+| B12 | 484.49 → 482.35 | −3.44 / −0.84 | 3.04 | identical code, within drift |
+| B16 | 575.98 → 575.53 | −0.54 / −0.34 | 0.52 | identical code, within drift |
+
+Both gated widths gain beyond drift, and no ungated width moves beyond its drift. B12's 3.0 tok/s
+drift is wider than the other cells'. Code passes; prose P5 is pending.
+
+Quiet-host prose P5 ABBA (2026-12-05 13:25–13:39 CST, same setup; I/O pressure avg10 0.05%,
+vmstat iowait 0% with no swap-in at launch; 788 s locked). Non-speed reports agreed within each
+build:
+
+| Width | A → B | Paired | Drift | Result |
+|---|---:|---:|---:|---|
+| B1 | 50.578 → 50.595 | +0.009 / +0.024 | 0.012 | identical code, within noise |
+| B4 | 84.199 → 83.929 | +0.001 / −0.540 | 0.413 | gated, no gain |
+| B8 | 112.924 → 113.301 | +0.333 / +0.421 | 0.067 | gain beyond drift (+0.33%) |
+| B12 | 137.260 → 137.177 | +0.038 / −0.204 | 0.121 | identical code, within drift |
+| B16 | 164.993 → 165.028 | +0.150 / −0.080 | 0.143 | identical code, within drift |
+
+B8 gains on both panels. B4 gains on code (+0.76%) but not on prose: its mean is within drift,
+and its second pair is 0.54 tok/s slower, beyond the 0.41 drift.
+
+Merge recommendation: hold, because the gated B4 cell does not clear the prose gate. A repeat
+prose ABBA at B4 would settle whether the second pair was noise. Restricting the gate to
+T = 6–8 and 14 would keep only widths that pass both panels.
+
+**S18a-regate (2026-12-05 evening, CPU only; GPU steps ready for the next quiet window).** The
+branch was rebased onto `5a783153b` (the base had moved by plan and dual-container script commits
+only; no Op source changed). `6dd1ade3a` replaces the cut-ratio rule with an explicit width set:
+`attention_plan` takes Launch only when the device cuts the cluster (clustered < wanted) and
+T ∈ {6, 7, 8, 14}. Every other width, T = 1–5 included, keeps the incumbent's cluster plan and
+code. The evidence per width:
+
+| T | Splits wanted → clustered | Cold Op (1,024 / 4,096 tokens) | Warm Op | P5 | Gate |
+|---|---|---:|---:|---|---|
+| 3, 4 | 10 → 8 | −1.5 to −4.1 µs | −3.0 to −4.5 µs | B4: code +0.76%, prose pair −0.54 beyond drift | dropped |
+| 5 | 8 → 7 | −0.37 / +0.05 µs (forced) | +1.2 µs (forced) | none | never taken |
+| 6, 7 | 7 → 5, 6 → 5 | −1.6 to −2.4 µs | +1.2 to +1.6 µs | none | kept (cold wins) |
+| 8 | 5 → 4 | −3.6 / −4.6 µs | −3.5 µs | B8: +0.26% code, +0.33% prose | kept |
+| 14 | 3 → 2 | −6.2 / −6.1 µs | −4.4 µs | none | kept |
+
+T = 5 was requested with the 5–8 band but is excluded: Launch forced there (the `abba-all`
+measurement build) ties or wins by 0.4 µs cold and loses 1.2 µs warm, so no measurement
+supports it. T = 14 stays on
+its own evidence: the largest cold and warm win of any width at both contexts, with drift at most
+0.10 µs, and no condition in which it loses. No P5 width runs T = 6, 7 or 14 (speed rounds decode
+at T = B), so their support is the Op ABBA alone; T = 6 and 7 also carry a warm-L2 loss.
+The T = 6 and 7 cold margins (1.6–2.4 µs) are close to the cold scatter between processes at
+widths with identical plans (up to about 2 µs, T = 9 and 10 above), so step 1 below re-measures
+them.
+
+The regate supersedes these earlier claims in this section:
+- The test edge cases are now T = 5 (cut, cluster, BF16) and T = 14 (Launch, I8G32), not T = 17.
+- The sanitizer cases exercise Launch only at T = 6 (the decode scenario); T = 4 is cluster again.
+- B4 batched decode no longer equals the B1 reference bit for bit: T = 4 is back to 8 clustered
+  splits, as in the incumbent.
+- The merge recommendation waits for the GPU steps below.
+With this gate B4 runs the incumbent's code, so its P5 cell must come back within drift, and B8
+is the only gated P5 cell.
+
+CPU checks: `-Werror` build of the Op test, bench and P5 tool (`/build/deepseek-s18a`, build lock,
+`--parallel 8`, `nice -n 10`); clang-tidy 22.1.8 on `sparse_mqa.cu` and the test, 0 diagnostics
+(run in `ninfer-builder-dylan`, the container with the pinned clang-tidy, over the dual build's
+compile database); the commit hook's format and lint passed. No CPU-side test covers the
+launcher.
+
+GPU steps for the next quiet window (`out/tmp-s18a/run-window.sh`, one step at a time under
+`gpu-step.sh`, which now requires `NINFER_GPU_NO_START` and `NINFER_GPU_FINISH`):
+1. `op-regate.sh` (about 2.5 min locked): plan probes, the FP64 oracle test, T = 1–16 bytewise
+   against the incumbent (asserted identical outside {6, 7, 8, 14}), memcheck, racecheck and
+   synccheck, then cold and warm Op ABBA at T = 4–8 and 14.
+2. P5 ABBA, one R9700 static, B1/4/8/12/16, code (about 8 min) then prose (about 13.5 min).
+Pass rule: B8 gains beyond drift on both panels; B1, B4, B12 and B16 stay within drift.
+
+**S18a-regate GPU results: passes; merged (2026-12-06, production stopped for the GPU window).**
+`op-regate.sh` (46 s locked): the plan probes, the FP64 oracle and memcheck, racecheck and synccheck
+passed, and T = 1–5, 9–13, 15 and 16 were bytewise identical to the incumbent. P5 ABBA, means A → B
+(tok/s), paired B − A gains, and the larger within-arm drift:
+
+| Width | Code A → B | Paired | Drift | Prose A → B | Paired | Drift |
+|---|---:|---:|---:|---:|---:|---:|
+| B1 | 116.25 → 116.09 | −0.39 / +0.07 | 0.31 | 50.563 → 50.628 | +0.013 / +0.118 | 0.092 |
+| B4 | 288.77 → 288.44 | −0.50 / −0.18 | 0.40 | 83.898 → 83.989 | +0.459 / −0.277 | 0.403 |
+| B8 | 408.79 → 410.03 | +0.99 / +1.49 | 0.27 | 112.931 → 113.165 | +0.293 / +0.177 | 0.091 |
+| B12 | 484.58 → 484.25 | −0.75 / +0.08 | 1.01 | 137.115 → 137.058 | +0.423 / −0.538 | 0.539 |
+| B16 | 575.69 → 575.62 | +0.18 / −0.33 | 0.36 | 164.866 → 164.804 | +0.126 / −0.250 | 0.316 |
+
+B8, the only gated P5 width, gains beyond drift on both panels (+0.30% code, +0.21% prose); every
+ungated width stays within drift. The pass rule holds, so S18a is merged into
+`deepseek-v4.1-flash`.
+
+**S27, helper fault and residency tests, IQ sanitizer cases, gate 5 (2026-12-06, CPU only; GPU
+steps pending).** Closes parity-audit items 24 and 25 except the prefill-interruption case, which
+belongs with S24/S25. Branch `deepseek-s27` from `44bb5d93d`.
+- The DeepSeek helper path already poisons correctly; no product bug was found. A round failure
+  (`run_round`, `run_prefill_round`) cancels and drains the helper set and propagates `HipError`
+  before any lane advances. The poisoned set then refuses every later round
+  (`ExpertHelperSet::check_failure`). `EngineProgram` reclassifies only `RequestError`, so the
+  executor fails itself (`fail_executor`, `fail_all`), `available()` turns false, and the server's
+  `/health` answers 503 from it.
+- `ninfer_deepseek_v4_1_flash_helper_real_test` (HIP builds; four ctests, one process each)
+  protects that contract on the real artifact:
+  - `engine_fault`: the registered instance and executor, with a join fault armed for the first
+    prefill round. Both requests fail with `HipError`, the executor is unavailable, a later submit
+    is rejected as Unavailable, and teardown completes.
+  - `program_fault`: a faulted decode round commits nothing, and the poisoned helper refuses the
+    next decode and prefill.
+  - `residency_fault`: an expired x4 copy of a scripted H <-> RAM exchange fails its boundary and
+    commits nothing. Teardown retains the RAM pool, the helper set and the placement's pinned
+    memory, which a held DMA could still write.
+  - `residency_schedule`: adaptive residency with poisoned freed slots across DSpark K3 rounds of
+    up to eight lanes and a 40,000-token prefill. It requires finite logits, both exchange kinds,
+    exchanges in flight across super-chunk boundaries, and `verify_expert_residency`. This is the
+    concurrency stress the P5 `--exchange-test` (bit-exact single exchanges) does not give.
+  - `Program::expert_helpers` and `EngineProgram::program` are the qualification accessors the
+    cases arm faults through. `captured_stderr` moved to `tests/captured_stderr.h`, shared with
+    Flash-Next's test.
+- Sanitizer set: `ninfer_iq_clamped_experts_test_sanitizer` covers each route and codec at
+  T = 1, 8, 49. It adds local-bitset calls at T = 6 and 300, a mapped-host-record call at T = 8,
+  and a hot expert split over several wide jobs at T = 200. `ninfer_iq_expert_partition_test`
+  joins `sanitizer` and `racecheck` unchanged. `ninfer_iq_lane_decode_test` stays out, because its
+  kernel is a test harness around device functions the clamped-experts cases already run. The
+  set's definition now includes other identities' registered Ops.
+- Merge gate 5 names every identity's files and variables, and the HIP-tree helper command.
+  `run-unit-tests.sh` now prefers `deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer`, which the
+  Engine test's DSpark Engine needs.
+- Checks:
+  - `-Werror` HIP build of `/build/deepseek-s27`.
+  - clang-tidy 22.1.8 on the changed TUs: 0 diagnostics.
+  - Commit hook: format and lint pass.
+  - `ctest -L cpu`: 18 of 18 pass.
+  - The new test's usage path (exit 2) and skip path (exit 77) were checked without devices.
+- Reviews: two read-only Opus reviews.
+  - Correctness: no high or medium findings. Fixed from the low ones: the copy-edge index now
+    comes from the enum, a leaked fd on a failed `dup2`, the hold lengthened to 30 s, the gate's
+    ctest selection, and the script text.
+  - Design: widened the clamped-experts sanitizer cases, corrected the stated reason for one
+    process per mode, gave gate 5 a runnable command, dropped the lane-decode label, deduplicated
+    `captured_stderr`, and weakened the prefill-boundary commit requirement to exchanges in
+    flight.
+- Conflicts: S21 (and S24/S25 through S21b) edits `package.h`, where S27 adds one accessor at the
+  end of `EngineProgram`. S20 and pair edit `tests/CMakeLists.txt` in other blocks.
+  `tests/targets/deepseek_v4_1_flash/test_engine_real.cpp` is untouched.
+- GPU steps: `out/tmp-s27/runbook.txt`, about 34 min locked. The sanitizer runs come first
+  (`cuda` mode, 5090 only), then the four helper modes.
+
+**S20, decoder bounded-replay prefill (2026-12-05, CPU stage; GPU gates pending).** Branch
+`deepseek-s20` from `f3a5c13ae`, commit `44358570a`. Opt-in `--prefill-mode full|replay` (CLI, serve, Engine; other
+targets reject it; default `full`). Design in §4.3 ("Implemented as opt-in").
+
+*Sources and resolved facts.* [TR] (the V4.1 technical report, §2.2 CED, §2.3.1, §3.2.1–3.2.2,
+pp. 9, 11, 19–20; arXiv 2609.19969), AMD ATOM's DeepSeek-V4.1 runtime notes ("Decoder/Encoder SWA
+bounded replay") and the vLLM DeepSeek-V4.1 blog post ("SWA bounded replay"); [REF] does not
+implement replay.
+- Split: layers 0–19 are the causal encoder, 20–39 the decoder ([TR] Fig. 3, §2.1). Decoder
+  global KV is projected from the encoder's output ([TR] eq. 1); in [REF]'s math that is layer 20's
+  attention input, the residual entering layer 20 read with layer 19's FFN pre mix, so layer 20's
+  compressed rows and index keys run on every token (AMD: compression and index keys only; vLLM runs
+  all of layer 20 on every token, equally exact and dearer). Reindex/Reuse layers 24–39 read only
+  layer 20's KV and pool, so unreplayed positions are visible to the decoder exactly as in a full
+  forward.
+- Tail and truncation: the last n_win = 128 prompt tokens; a tail row i reads decoder SWA keys
+  [max(s, i−127), i] ([TR] p. 20). Decoder SWA KV from replay is "only for decoding, not for prefix
+  caching". Post-training "simulate[s] the same replay"; no quality numbers are published beyond
+  "negligible impact" (ambiguous whether encoder, decoder or both are simulated; flagged).
+- Engram (layers 1 and 14) and every pending ratio-2 compressor (sources 2, 8, 14) lie in the
+  encoder, so both are exact; mHC has no cross-token state (derived from the model math; neither
+  runtime documents it; flagged). DSpark's rings come from layers 37–39 features of the tail, which
+  fill the drafter's 128-row window (AMD: DSpark follows the decoder).
+- Retention: the DeepSeek Engine retains no lane, so no Engine path reuses replayed state. Program
+  rules: a lane mid-replay refuses decode, verify, speculate and appends; a replayed append to a
+  held lane reads no decoder state older than its own tail, so it equals a cold replay of the whole
+  sequence (tested bitwise against replay-, full- and cold-history lanes); an append shorter than
+  128 to a held lane runs the full forward as an ordinary continuation over the lane's decoder
+  rings, which decode or the last prefill's tail wrote and which are valid for it (tested bitwise
+  against a full-forward append of the same suffix to the same history). This departs from [TR]'s
+  rule, which replays the last 128 prompt tokens including cached rows (AMD recomputes their
+  encoder rows); the lane keeps no encoder output of held positions, and the continuation is the
+  exact full forward over a replayed history, so it adds no approximation beyond that history's
+  own. S21 (branch deepseek-s21) keeps `minimum_held_append()` at 1 in both modes accordingly.
+  Not adopted: a per-lane ring of layer-20 inputs in the decode graphs (10–21 MB per lane and a
+  decode-path node), encoder replay for frontier hits.
+
+*Implementation.* `SwaStaging::history` (`SwaHistory::Truncated`) gives `sparse_mqa_attention` a
+window floor at the staging start (one comparison in `window_row`). `Forward` runs an encoder span
+(layers 0–19, then layer 20's compression; keeps the tail's residual and pre mix, 10.5 MB, only in
+replay Programs) and a decoder span (layers 20–39 over the 128-column tail, truncated windows,
+ring commit, DSpark features, head input). Helper prefill rounds carry 20 requests per pass,
+indexed from 0. `prefill_step` shortens the penultimate super-chunk so the completing step holds
+the tail (step counts unchanged). Reference `forward.py --replay-prompt P` is the independent
+replay oracle; the parity driver's `--prefill-mode/--tail/--continuation` step mode writes logits,
+positions and greedy tokens for the gates.
+
+*Checks (CPU).* -Werror build of the changed targets (dual container, HIP on); pinned clang-tidy
+22.1.8 on the lines changed since `f3a5c13ae`, 0 diagnostics after one fix (an optional access in
+the new test); pre-commit format and lint; CLI and serve option tests pass. Not run
+(GPU-only, production live): the Op test's truncated-window case and sanitizer cases, the
+Program-level replay test, the Engine replay suite, the gates.
+
+*Reviews.* Correctness (Opus): no product-path defect; fixed the reference's `layer_rms` stack for
+replay (would have crashed after the run), made cross-Program bitwise checks helper-off (a budget
+shift can move a record to the helper), a comment on layer 20's inputs, a helper name and a tool
+comment. Design alternatives (Opus): added the AGENTS.md contract sentence, a split-tail bitwise
+case (4,096 + 50 tokens against 2,000-column sub-chunks), made the reference-replay comparison a
+required gate on a prompt whose tail straddles two sub-chunks, stated the keep buffer's single-step
+lifetime, widened the KL window to 160 positions with first-position reporting, fixed §4.6's
+retention row and the speed claim. The short-append rule first refused such appends; on the
+coordinator's decision once S21 (branch deepseek-s21) added retention, it runs them as a
+full-forward continuation (the reviewer's preference; see above). An Opus review of that change
+found the predicate and the continuation's state sound and the new test's logits comparison
+vacuous (the sink-less append runs no head); fixed with a logits sink and an argmax check against
+the sampled token. A re-review of the fixes found two low items (a NaN-padded log
+line in the reference, a stale test comment), both fixed.
+
+*GPU gates (prepared in `out/worktrees/deepseek-s20/out/tmp-s20`, runbook.txt; about 65–85 min of
+GPU plus 30–60 min CPU).* Op test + sanitizers; Program replay test (helper-off); Engine replay
+suite; quality legs full/replay/replay-greedy/ref on public CPython 3.12 stdlib coding prompts at
+2K/4K/8K/32K/100K and six smoke prompts (gate proposal: per length mean KL ≤ 0.025 nats and top-1 ≥
+0.95 over the first 160 generated positions, first position reported separately); the reference
+replay oracle (P3 envelope rule); a serve tool-call gate (24 multi-turn conversations, DSpark,
+C4; vLLM issue #64584 saw broken tool arguments after prefix hits with replay on, through encoder
+replay we do not use); prefill speed ABBA at 4K/32K/100K. Stays opt-in until they pass.
+
+*Expected gain.* About ×1.2–1.4 at 4K and ×1.6–1.9 at 32K–100K (the tail still reads nearly all
+decoder experts once; the host Engram gather per sub-chunk is not halved); vLLM measured a 30–40%
+prefill compute cut with CUDA graphs and up to 12% slower without them (NInfer's prefill is
+weight/compute-bound, not launch-bound; the eager tail is ~20 layers × 30–50 launches).
+
+*Follow-ups.* Layer-39 trim to the head row in both modes (AMD; ~5% of the tail, ~2.5% of full
+prefill); overlap the next sub-chunk's Engram gather; if short held appends show a quality gap,
+[TR]-style recompute of the encoder rows over [L−128, held) without rewriting global KV (AMD's
+path); §4.6
+exact truncation reuse, which replay makes cheaper (only the 20 encoder layers' rings plus layer
+20's compression need rebuilding, about 127 × 20 rows, then a 128-row decoder tail).
+
+**S26, constrained output slower than plain (2026-12-06/07, diagnosis closed; bench-only branch
+`deepseek-s26`, 9676827f0).** S22's served run measured constrained/plain decode tok/s per stream
+of 44.6/62.2 (C1), 25.8/44.7 (C4), 21.2/26.1 (C12) and 28.3/32.5 (C16). S26 made
+`run_constrained_output.py` counterbalance the kinds (a warmup round, then A B B A waves) and ran
+its GPU gate (`out/worktrees/deepseek-s26/out/tmp-s26/RUNBOOK.txt`, results `20261207-043935`)
+under adaptive and static residency at C1/C4/C12/C16. Decomposition scripts:
+`out/worktrees/deepseek-s26/out/tmp-s26/decompose.py` (per-wave split of step time, tokens per
+step, K arms and tail share) and `robust.py` (the comparison after removing the measurement
+artifacts below).
+- *The gap is content routed to the host tail.* Constrained answers cost about 4–7% more seconds
+  per step at every C, in both residency modes. Rows that ran pure K0 in both kinds isolate the
+  forward from drafting: constrained/plain rate 0.944 static and 0.955 adaptive. Under adaptive
+  residency the tail's share of routed lookups is 0.4–0.8 points higher for constrained waves.
+  Schema-conditioned JSON and DSML answers use experts that a placement trained on code and prose
+  keeps in the pinned host tail, and each tail lookup costs about one record's PCIe transfer.
+- *Measurement artifacts inflate the raw ratio.* Requests that ran to the output limit (runaways);
+  plain "tool" prompts, which answer in prose and so are not a matched control; C1, a single
+  request per wave; and less reasoning in constrained answers, which shifts the answer share.
+- *DSpark acceptance is lower on direct JSON.* Grammar and content cannot be separated there: the
+  direct-JSON modes accept less, and the mask cannot be removed without changing the content.
+- *The grammar path is not the cause.* The host mask fill costs at most about 1 point of a round.
+- Actions: S28 (rows whose ceiling stepped down to K0 draft the round's width; done, below). The
+  routing corpus behind the static prior gets schema-JSON and DSML traffic (open). Bench fixes
+  (open): a matched plain control carrying the same schema and tool text without the mask,
+  exclusion of output-limit runaways, several sequential requests per kind at C1, and the tail
+  share per wave in the client report.
+
+**S28, DSpark rows draft the round's width (2026-12-07, CPU-checked; GPU steps pending).** Branch
+`deepseek-s28` from `830793299`. S26's constrained-output diagnosis found a row whose request
+ceiling stepped down to K0 drafting nothing while the other rows kept the round at five hops: at
+static C4 the constrained json row spent 117 of 213 steps that way, at C12 64.
+- Cost evidence. The verify forward computes b × (hops + 1) columns, and only sparse MQA, index
+  selection and the ring/compressor state writes skip a padding column (position -1). The router,
+  routed experts (local and helper send), every projection, mHC and the head run on all of them,
+  and the drafter proposes every hop for every row. Making a padding column live adds about
+  0.08 ms (the K14 profile: sparse MQA 0.48 to 0.94 ms from C1 to C8, index selection flat at
+  0.11 ms), 0.1-0.6% of a K4 round, under 2% at 1M context. The constrained rows' chain-mask fill
+  already covers every column.
+- Policy (`dspark_policy.h`, `EngineProgram::speculative_round`): the round drafts the widest
+  extent any row's own arm and limits allow, and every row drafts that width up to its own output
+  limit and reservation. Only a row whose extent is its own arm observes the table; extended rows
+  do not, since block verification makes a truncated longer walk a biased observation of a
+  shorter arm. P-less calibration learns from every drafted hop (prefix-stable proposals). Fixed
+  arms, C1 and adaptive C13-C16 are unchanged.
+- Expected gain: about +3-7% constrained C4 (a collapsed row at first-hop acceptance about 0.35
+  adds about 0.5 tokens to a 13-token K4 round), less at C12; plain cells unchanged.
+- Follow-up: S29 measures and removes padding's routed work. A batch-yield round width
+  (narrowing when most rows collapse) remains a separate policy question for
+  `src/runtime/speculation`.
+- Checks: `-Werror` HIP build of `/build/deepseek-s28`; `ctest -L cpu` including
+  `ninfer_deepseek_v4_1_flash_dspark_policy_test`; commit hook; clang-tidy on the changed lines.
+  Reviews: Opus correctness (no high findings; docs wording fixed) and design challenge (cost
+  confirmed; the own-arm truncated observation was declined for the block-verification bias; the
+  padding-skip lever recorded above).
+- GPU steps: `out/tmp-s28/runbook.txt` (Engine suite and DSpark logprobs on B, then a served
+  p-less ABBA against `830793299` at C1/C4/C12/C16 with S26's constrained client), about 55 min
+  locked.
+
+**S29, no routed experts for DSpark verify padding (GPU qualification pending).** On the
+qualified stack, one R9700 and static residency, the K4 P5 code probe (200 cycles) measured
+43.0/58.8/35.3 ms at B4 and 102.1/111.9/93.3 ms at B12 (uniform/padded/row absent). A padded
+column carries a real draft ID through embedding and Engram; its position alone is set to -1
+once its extent is known, including any constraint clamp. Skipped attention and state updates
+make those residuals different from live drafts, yet the old router treated them as live.
+Different experts can increase distinct host-tail records and helper traffic; the probe does
+not break down that placement effect. The padded-minus-absent deltas also include the row's
+anchor, drafting and commit, and more dense work, so they are not a speedup estimate.
+
+In S32 the target router emits inactive slots for negative positions only without helpers. IQ
+grouping schedules no job for them and merge adds no contribution. The standalone helper route
+Ops that accept inactive slots pack no compact row for them; helper-enabled DeepSeek forwards
+still supply real routes for every column. Flash-Next reads the last valid column's logits for
+its padding instead; it does not disable its routes. `(B, width)` graph keys and addresses are
+unchanged. Compacting the dense forward would vary `T` and can cross a numerical profile
+boundary (e.g. IQ FP32 vs BF16 stored contributions at 48/49). Acceptance, logprobs and commit
+use only the row's live prefix.
+
+The compact count `N` describes the rows published by CUDA and processed by HIP. The mapped
+request path imports `N` rows; at physical `T >= 48`, HIP issues fixed request DMA for `T` rows
+of activations, scales, IDs and weights, even on a skip (`N = 0`). Only `N` result rows return.
+The round ledger accounts for this request/response payload, not protocol overhead or actual
+bus transactions. Adaptive residency, route profiles and the timing tail ledger instead
+count distinct routed records per layer, excluding inactive slots. Multiplying mapped demand
+by record size gives logical demand bytes, not physical traffic: e.g. a hot expert dropping
+from nine assignments to eight at a decode tile size of eight removes a job but leaves its
+one lookup unchanged.
+
+Per-Op regressions check live bits, compact rows and distinct lookups, and memcheck gates
+primary execution with expert 0's record unavailable and no live route naming it. The
+padding-skip gate compares padded live logit bits to the baseline at identical helper-free
+placement with the same B10/K4 graph replayed across three padding patterns (`T = 50`, 46
+live). The helper-enabled gate checks the real-ID path separately, including fused pair
+publication.
 
 ## 9. Risks, open questions and user decisions
 

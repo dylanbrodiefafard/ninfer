@@ -55,6 +55,7 @@ struct Options {
     bool expert_flex_mirrors = false;
     std::optional<QsaSelectBudget> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
+    std::optional<PrefillMode> prefill_mode;
 
     bool capture_context_checkpoint = false;
     std::vector<std::uint32_t> context_checkpoint_marks;

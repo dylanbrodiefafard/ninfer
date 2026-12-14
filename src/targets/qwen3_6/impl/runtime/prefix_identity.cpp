@@ -7,6 +7,9 @@
 #include <stdexcept>
 
 namespace ninfer::targets::qwen3_6::detail {
+
+namespace kv_tiers = ::ninfer::runtime::kv_tiers;
+
 namespace {
 
 constexpr std::uint64_t kFnvPrime64  = 1099511628211ULL;
@@ -218,8 +221,7 @@ bool same_item(const VisionItem& left, const VisionItem& right) {
            same_spans(left.token_spans, right.token_spans);
 }
 
-bool prefix_item_count(const std::vector<VisionItem>& items, std::size_t tokens,
-                       std::size_t* count) {
+bool prefix_item_count(std::span<const VisionItem> items, std::size_t tokens, std::size_t* count) {
     *count          = 0;
     bool saw_suffix = false;
     for (const VisionItem& item : items) {
@@ -243,6 +245,105 @@ bool prefix_item_count(const std::vector<VisionItem>& items, std::size_t tokens,
     }
     return true;
 }
+
+// Whether the Vision items completed within the first `count` positions agree, and neither list
+// has an item divided by `count`.
+bool prefix_items_equal(std::span<const VisionItem> incoming, std::span<const VisionItem> resident,
+                        std::size_t count) {
+    std::size_t incoming_items = 0;
+    std::size_t resident_items = 0;
+    if (!prefix_item_count(incoming, count, &incoming_items) ||
+        !prefix_item_count(resident, count, &resident_items) || incoming_items != resident_items) {
+        return false;
+    }
+    for (std::size_t i = 0; i < incoming_items; ++i) {
+        if (!same_item(incoming[i], resident[i])) { return false; }
+    }
+    return true;
+}
+
+// The packed layout: u32 token count T, u32 item count, T token types, the three position axes
+// of T int32 each, then the items. Reads the counts and checks the per-token payload is present.
+struct PackedTokens {
+    std::uint32_t token_count = 0;
+    std::uint32_t item_count  = 0;
+};
+
+PackedTokens read_packed_tokens(Reader& r) {
+    PackedTokens out;
+    out.token_count = r.u32();
+    out.item_count  = r.u32();
+    const std::uint64_t token_need =
+        static_cast<std::uint64_t>(out.token_count) +
+        3ULL * static_cast<std::uint64_t>(out.token_count) * sizeof(std::int32_t);
+    if ((out.token_count != 0 &&
+         token_need / out.token_count != 1ULL + 3ULL * sizeof(std::int32_t)) ||
+        r.remain() < token_need) {
+        throw std::logic_error("prefix identity unpack token payload is truncated");
+    }
+    return out;
+}
+
+void read_vision_items(Reader& r, std::uint32_t item_count, std::vector<VisionItem>& items) {
+    constexpr std::uint64_t kMinVisionItemBytes = 1 + 12 + 16 + 32 + 4 + 4;
+    if (item_count != 0 && r.remain() / kMinVisionItemBytes < item_count) {
+        throw std::logic_error("prefix identity unpack vision list is truncated");
+    }
+    items.resize(item_count);
+    for (VisionItem& item : items) {
+        item.modality      = static_cast<PromptModality>(r.u8());
+        item.grid.temporal = r.i32();
+        item.grid.height   = r.i32();
+        item.grid.width    = r.i32();
+        item.patch_begin   = static_cast<std::size_t>(r.u64());
+        item.patch_count   = static_cast<std::size_t>(r.u64());
+        r.bytes(item.content_digest.data(), item.content_digest.size());
+        const std::uint32_t timestamp_count = r.u32();
+        if (timestamp_count != 0 && r.remain() / sizeof(double) < timestamp_count) {
+            throw std::logic_error("prefix identity unpack timestamps are truncated");
+        }
+        item.timestamps.resize(timestamp_count);
+        r.bytes(item.timestamps.data(), item.timestamps.size() * sizeof(double));
+        const std::uint32_t span_count = r.u32();
+        if (span_count != 0 && r.remain() / 16 < span_count) {
+            throw std::logic_error("prefix identity unpack token spans are truncated");
+        }
+        item.token_spans.resize(span_count);
+        for (TokenSpan& span : item.token_spans) {
+            span.begin = static_cast<std::size_t>(r.u64());
+            span.count = static_cast<std::size_t>(r.u64());
+        }
+    }
+    if (r.p != r.end) { throw std::logic_error("prefix identity unpack trailing bytes"); }
+}
+
+ResidentPrefixIdentity unpacked(std::span<const std::byte> packed) {
+    ResidentPrefixIdentity identity;
+    identity.unpack(packed.data(), packed.size());
+    return identity;
+}
+
+class FamilyIdentityCodec final : public kv_tiers::PrefixIdentityCodec {
+public:
+    [[nodiscard]] bool valid(std::span<const std::byte> identity,
+                             std::size_t tokens) const noexcept override {
+        try {
+            return unpacked(identity).size() == tokens;
+        } catch (...) { return false; }
+    }
+
+    [[nodiscard]] PrefixHash128 hash_at(kv_tiers::StoredPrefix prefix,
+                                        std::size_t count) const override {
+        return prefix_hash_at(prefix.tokens, unpacked(prefix.identity), count);
+    }
+
+    [[nodiscard]] std::size_t longest_matching_prefix(kv_tiers::StoredPrefix left,
+                                                      kv_tiers::StoredPrefix right,
+                                                      std::size_t limit) const override {
+        return detail::longest_matching_prefix(left.tokens, unpacked(left.identity), right.tokens,
+                                               unpacked(right.identity), limit);
+    }
+};
 
 } // namespace
 
@@ -323,17 +424,7 @@ bool ResidentPrefixIdentity::matches(const PreparedPromptData& prompt, std::size
         }
     }
 
-    std::size_t incoming_items = 0;
-    std::size_t resident_items = 0;
-    if (!prefix_item_count(prompt.vision_items, count, &incoming_items) ||
-        !prefix_item_count(vision_items_, count, &resident_items) ||
-        incoming_items != resident_items) {
-        return false;
-    }
-    for (std::size_t i = 0; i < incoming_items; ++i) {
-        if (!same_item(prompt.vision_items[i], vision_items_[i])) { return false; }
-    }
-    return true;
+    return prefix_items_equal(prompt.vision_items, vision_items_, count);
 }
 
 std::size_t longest_matching_prefix(std::span<const TokenId> left_tokens,
@@ -430,51 +521,62 @@ void ResidentPrefixIdentity::unpack(const void* src, std::size_t bytes) {
     }
     const auto* raw = static_cast<const std::uint8_t*>(src);
     Reader r{raw, raw + bytes};
-    const std::uint32_t token_count = r.u32();
-    const std::uint32_t item_count  = r.u32();
-    const std::uint64_t token_need =
-        static_cast<std::uint64_t>(token_count) +
-        3ULL * static_cast<std::uint64_t>(token_count) * sizeof(std::int32_t);
-    if ((token_count != 0 && token_need / token_count != 1ULL + 3ULL * sizeof(std::int32_t)) ||
-        r.remain() < token_need) {
-        throw std::logic_error("prefix identity unpack token payload is truncated");
-    }
-    token_types_.resize(token_count);
+    const PackedTokens counts = read_packed_tokens(r);
+    token_types_.resize(counts.token_count);
     r.bytes(token_types_.data(), token_types_.size());
     for (auto& axis : positions_) {
-        axis.resize(token_count);
+        axis.resize(counts.token_count);
         r.bytes(axis.data(), axis.size() * sizeof(std::int32_t));
     }
-    constexpr std::uint64_t kMinVisionItemBytes = 1 + 12 + 16 + 32 + 4 + 4;
-    if (item_count != 0 && r.remain() / kMinVisionItemBytes < item_count) {
-        throw std::logic_error("prefix identity unpack vision list is truncated");
+    read_vision_items(r, counts.item_count, vision_items_);
+}
+
+bool packed_identity_matches(const PreparedPromptData& prompt, std::span<const std::byte> packed,
+                             std::size_t count) {
+    const auto* raw = reinterpret_cast<const std::uint8_t*>(packed.data());
+    Reader r{raw, raw + packed.size()};
+    const PackedTokens counts       = read_packed_tokens(r);
+    const std::size_t prompt_tokens = prompt.token_ids.size();
+    const std::size_t stored_tokens = counts.token_count;
+    if (count > prompt_tokens || count > stored_tokens ||
+        prompt.token_types.size() != prompt_tokens ||
+        prompt.positions.size() != 3 * prompt_tokens) {
+        return false;
     }
-    vision_items_.resize(item_count);
-    for (VisionItem& item : vision_items_) {
-        item.modality      = static_cast<PromptModality>(r.u8());
-        item.grid.temporal = r.i32();
-        item.grid.height   = r.i32();
-        item.grid.width    = r.i32();
-        item.patch_begin   = static_cast<std::size_t>(r.u64());
-        item.patch_count   = static_cast<std::size_t>(r.u64());
-        r.bytes(item.content_digest.data(), item.content_digest.size());
-        const std::uint32_t timestamp_count = r.u32();
-        if (timestamp_count != 0 && r.remain() / sizeof(double) < timestamp_count) {
-            throw std::logic_error("prefix identity unpack timestamps are truncated");
-        }
-        item.timestamps.resize(timestamp_count);
-        r.bytes(item.timestamps.data(), item.timestamps.size() * sizeof(double));
-        const std::uint32_t span_count = r.u32();
-        if (span_count != 0 && r.remain() / 16 < span_count) {
-            throw std::logic_error("prefix identity unpack token spans are truncated");
-        }
-        item.token_spans.resize(span_count);
-        for (TokenSpan& span : item.token_spans) {
-            span.begin = static_cast<std::size_t>(r.u64());
-            span.count = static_cast<std::size_t>(r.u64());
+    // Little-endian int32 axes compare bytewise; the packed arrays need not be aligned.
+    const std::uint8_t* types = r.p;
+    if (count != 0 && std::memcmp(prompt.token_types.data(), types, count) != 0) { return false; }
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const std::uint8_t* stored =
+            types + stored_tokens + axis * stored_tokens * sizeof(std::int32_t);
+        if (count != 0 && std::memcmp(prompt.positions.data() + axis * prompt_tokens, stored,
+                                      count * sizeof(std::int32_t)) != 0) {
+            return false;
         }
     }
-    if (r.p != r.end) { throw std::logic_error("prefix identity unpack trailing bytes"); }
+    r.p += stored_tokens + 3 * stored_tokens * sizeof(std::int32_t);
+    std::vector<VisionItem> items;
+    read_vision_items(r, counts.item_count, items);
+    return prefix_items_equal(prompt.vision_items, items, count);
+}
+
+kv_tiers::PrefixQuery prefix_query(const PreparedPromptData& prompt,
+                                   std::span<const PrefixHash128> hash_chain,
+                                   const kv_tiers::ReuseBackendPolicy& policy) {
+    return kv_tiers::PrefixQuery{
+        .tokens     = prompt.token_ids,
+        .hash_chain = hash_chain,
+        .policy     = policy,
+        .identity_matches =
+            [&prompt](std::span<const std::byte> packed, std::size_t count) {
+                return packed_identity_matches(prompt, packed, count);
+            },
+    };
+}
+
+const kv_tiers::PrefixIdentityCodec& prefix_identity_codec() noexcept {
+    static const FamilyIdentityCodec codec;
+    return codec;
 }
 
 void ResidentPrefixIdentity::test_tamper_content_digest(std::size_t item, std::uint8_t byte) {

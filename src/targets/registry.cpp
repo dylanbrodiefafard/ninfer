@@ -110,8 +110,10 @@ decltype(auto) with_automatic_headroom_hint(const KvCapacityPolicy& policy, Fn&&
     }
 }
 
-// Engine options only qwen3.8-flash-next implements.
-void reject_flash_next_options(const EngineOptions& options, std::string_view target_key) {
+// Engine options that only qwen3.8-flash-next implements, and --prefill-mode, which only
+// deepseek-v4.1-flash implements.
+void reject_flash_next_and_deepseek_options(const EngineOptions& options,
+                                            std::string_view target_key) {
     static_cast<void>(validate_expert_helper_option(options.expert_helper_pcis,
                                                     options.expert_helper_roles, target_key));
     (void)resolve_kv_idle_timeout(options.kv_idle_timeout, options.kv_ram_capacity_bytes,
@@ -125,7 +127,7 @@ void reject_flash_next_options(const EngineOptions& options, std::string_view ta
     }
     if (!options.speculation_log_path.empty()) {
         throw std::invalid_argument("--speculation-log applies only to qwen3.8-flash-next "
-                                    "DFlash2, not to target '" +
+                                    "DFlash2 and deepseek-v4.1-flash DSpark, not to target '" +
                                     std::string(target_key) + "'");
     }
     if (options.expert_residency.mode != ExpertResidency::Static ||
@@ -141,13 +143,18 @@ void reject_flash_next_options(const EngineOptions& options, std::string_view ta
                                     "qwen3.8-flash-next, not to target '" +
                                     std::string(target_key) + "'");
     }
+    if (options.prefill_mode.has_value()) {
+        throw std::invalid_argument("--prefill-mode applies only to deepseek-v4.1-flash, not to "
+                                    "target '" +
+                                    std::string(target_key) + "'");
+    }
 }
 
 template <class Target, class Loaded, class Instance>
 ConstructedTarget construct_registered(const EngineOptions& options, DeviceContext& device,
                                        artifact::Reader& reader, Clock::time_point load_start,
                                        std::string_view target_key) {
-    reject_flash_next_options(options, target_key);
+    reject_flash_next_and_deepseek_options(options, target_key);
     if (options.expert_flex_mirrors) {
         throw std::invalid_argument("--expert-flex-mirrors is a DeepSeek-V4.1-Flash option");
     }

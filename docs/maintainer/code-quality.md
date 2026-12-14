@@ -175,7 +175,8 @@ staging, asynchronous copies, or warp-level synchronization, and initcheck for n
 arena consumers.
 
 The `sanitizer` label is the set the compute-sanitizer gates run: the Ops the qwen3.8-27b NVFP4
-DFlash2 flow dispatches. Suites whose full oracle sweep is too slow or too large under
+DFlash2 flow dispatches, and the RTX 5090 Ops of the other identities whose tests are registered
+in it. Suites whose full oracle sweep is too slow or too large under
 compute-sanitizer contribute `--sanitizer` cases instead, one launch per route at real model
 widths; registered as `<test>_sanitizer`, they also run in the ordinary unit suite, so the mode
 cannot rot. `racecheck` labels the part of the set that is also quick under racecheck, which

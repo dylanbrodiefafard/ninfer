@@ -155,6 +155,10 @@ public:
     // Whether every page of the run [first, first + count) is free; false for a run that is
     // empty or leaves the pool.
     [[nodiscard]] bool pages_free(std::uint32_t first, std::uint32_t count) const noexcept;
+    // Free page IDs strictly below `page`; excludes withheld pages.
+    [[nodiscard]] std::uint32_t free_pages_before(std::uint32_t page) const noexcept;
+    // Whether the physical page is withheld; false for an ID outside the pool.
+    [[nodiscard]] bool page_withheld(std::uint32_t page) const noexcept;
     // Moves the free run [first, first + count) to the withheld state, so no allocation maps its
     // pages until restore_pages. The pool never reads or writes page bytes, so the run's bytes
     // in every plane belong to the borrower until then. Throws std::invalid_argument unless

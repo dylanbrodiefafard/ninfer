@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/device.h"
-#include "targets/qwen3_6/impl/runtime/cache_cuda_event.h"
+#include "runtime/kv_tiers/cache_cuda_event.h"
 #include "targets/qwen3_6/impl/runtime/context_checkpoint.h"
 
 #include <cstddef>
@@ -71,7 +71,7 @@ struct ContextCheckpointHead {
 
     void prepare_copy_event() {
         if (copies_done == nullptr) {
-            create_cache_cuda_event(&copies_done, cudaEventDisableTiming);
+            runtime::kv_tiers::create_cache_cuda_event(&copies_done, cudaEventDisableTiming);
         }
     }
 

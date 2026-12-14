@@ -2,7 +2,7 @@
 #include "core/device.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 #include "throughput_floor.h"
 
@@ -93,7 +93,7 @@ int expect_logical_pages(ninfer::PagedKVPool& pool, const ninfer::PagedKVAllocat
     return 0;
 }
 
-int capture_entry(ninfer::targets::qwen3_6::detail::KVRamCache& cache, ninfer::PagedKVPool& pool,
+int capture_entry(ninfer::runtime::kv_tiers::KVRamCache& cache, ninfer::PagedKVPool& pool,
                   ninfer::PagedKVAllocation& alloc,
                   const ninfer::targets::qwen3_6::PreparedPromptData& prompt, cudaStream_t stream,
                   ninfer::LinearAttentionStatePool* gdn, const ninfer::Tensor* hidden) {
@@ -110,7 +110,7 @@ int capture_entry(ninfer::targets::qwen3_6::detail::KVRamCache& cache, ninfer::P
     }
     ninfer::targets::qwen3_6::detail::ResidentPrefixIdentity identity;
     identity.assign(retained);
-    ninfer::targets::qwen3_6::detail::RamCaptureSource source;
+    ninfer::runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = static_cast<std::uint32_t>(prompt.token_ids.size());
     source.ledger_frontier    = static_cast<std::uint32_t>(tokens);
     source.text_kv_valid      = source.execution_frontier;
@@ -125,8 +125,7 @@ int capture_entry(ninfer::targets::qwen3_6::detail::KVRamCache& cache, ninfer::P
     source.gdn_current_slot = gdn != nullptr ? 0 : -1;
     source.tail_hidden      = hidden;
     source.stream           = stream;
-    return cache.capture(source).status ==
-                   ninfer::targets::qwen3_6::detail::RamCaptureStatus::Captured
+    return cache.capture(source).status == ninfer::runtime::kv_tiers::RamCaptureStatus::Captured
                ? 0
                : 1;
 }
@@ -262,8 +261,7 @@ int main() {
     }
 
     const auto prompt = text_prompt({1, 2, 3, 4});
-    ninfer::targets::qwen3_6::detail::KVRamCache cache(
-        std::max(image_bytes * 4, std::size_t{1} << 20));
+    ninfer::runtime::kv_tiers::KVRamCache cache(std::max(image_bytes * 4, std::size_t{1} << 20));
     if (capture_entry(cache, pool, contiguous, prompt, ctx.copy_stream, nullptr, nullptr) != 0) {
         return fail("opt capture failed");
     }
@@ -271,10 +269,10 @@ int main() {
     dest.materialize_pages(kPages, ctx.stream);
     // KV-only fixture has no sampled tail hidden; a suffix regenerates it.
     const auto continuation = text_prompt({1, 2, 3, 4, 5});
-    const auto match        = cache.plan_match(
-        continuation, ninfer::targets::qwen3_6::detail::prefix_hash_chain(continuation));
+    const auto match        = cache.plan_match(ninfer::targets::qwen3_6::detail::prefix_query(
+        continuation, ninfer::targets::qwen3_6::detail::prefix_hash_chain(continuation)));
     if (!match) { return fail("opt capture did not index before copy completion"); }
-    ninfer::targets::qwen3_6::detail::RamRestoreTarget target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget target;
     target.text           = &dest;
     target.text_pool      = &pool;
     target.text_dst_pages = kPages;
@@ -326,19 +324,19 @@ int main() {
     hidden_buf.fill(0x5a);
     ninfer::Tensor hidden(hidden_buf.p, ninfer::DType::U8, {256});
     fill_logical_pages(pool, contiguous, 24);
-    ninfer::targets::qwen3_6::detail::KVRamCache gdn_cache(8ULL << 20);
+    ninfer::runtime::kv_tiers::KVRamCache gdn_cache(8ULL << 20);
     if (capture_entry(gdn_cache, pool, contiguous, prompt, ctx.copy_stream, &gdn, &hidden) != 0) {
         return fail("GDN capture failed");
     }
     auto gdn_dest = pool.reserve(kPages);
     gdn_dest.materialize_pages(kPages, ctx.stream);
-    const auto gdn_match =
-        gdn_cache.plan_match(prompt, ninfer::targets::qwen3_6::detail::prefix_hash_chain(prompt));
+    const auto gdn_match = gdn_cache.plan_match(ninfer::targets::qwen3_6::detail::prefix_query(
+        prompt, ninfer::targets::qwen3_6::detail::prefix_hash_chain(prompt)));
     if (!gdn_match) { return fail("GDN capture did not match"); }
     ninfer::DeviceBuffer hidden_out_buf(256);
     hidden_out_buf.fill(0);
     ninfer::Tensor hidden_out(hidden_out_buf.p, ninfer::DType::U8, {256});
-    ninfer::targets::qwen3_6::detail::RamRestoreTarget gdn_target;
+    ninfer::runtime::kv_tiers::RamRestoreTarget gdn_target;
     gdn_target.text             = &gdn_dest;
     gdn_target.text_pool        = &pool;
     gdn_target.text_dst_pages   = kPages;

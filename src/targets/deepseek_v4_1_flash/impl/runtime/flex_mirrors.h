@@ -84,10 +84,11 @@ public:
     // so an idle-only copy cannot block later live service. Does not publish any copy.
     void pause_for_prefill(FlexMirrorIo& io);
 
-    // Settle and discard any destination in these extents, unpublish all visible copies, and
-    // return whole extents in low-to-high order before the corresponding KV reservation.
+    // Settle and discard any destination in extents [0, highest] and unpublish all their visible
+    // copies. Only after this returns may the KV pool restore the reclaimed extents.
     void reclaim_through(std::size_t highest, FlexMirrorIo& io);
-    void lend_free(std::span<const std::int32_t> extent_free_pages) noexcept;
+    // The KV pool has withheld the whole extent and ordered later mirror writes after its uses.
+    void lend(std::size_t extent);
     void check_failure() const;
 
 private:

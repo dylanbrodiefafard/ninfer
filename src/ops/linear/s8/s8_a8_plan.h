@@ -43,7 +43,8 @@ struct S8A8Problem {
 
 inline constexpr S8A8Problem kQ5kGroupedOutput{QType::GGML_Q5_K, 8192, 4096, 8};
 inline constexpr int kQ5kGroupedKSplit = 2;
-inline constexpr int kQ5kFusedColumns  = 8;
+// Widest call of the fused grouped I8G32 route: the whole decode band.
+inline constexpr int kQ5kFusedColumns = 8 * kS8A8DecodeMaxTokenTiles;
 
 // The launch configuration of one call: the route, `token_tiles` 8-token MMA tiles per CTA,
 // `row_warps` 16-row tiles per CTA (1 in the decode band) and `k_split` warps per row tile along K.

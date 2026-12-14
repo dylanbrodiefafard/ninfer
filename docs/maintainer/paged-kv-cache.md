@@ -555,8 +555,9 @@ Withholding changes neither entitlement nor admission. `can_reserve` and
 `can_replace_entitlement` still count withheld pages as pool capacity, and `free_pages()` counts only
 the free set, so a materialization the entitlement admits can find too few free pages while runs are
 withheld. The borrower therefore restores enough runs before any materialization of the pool;
-`take_pages` throws `std::logic_error` otherwise. The only borrower is the Qwen3.8-Flash-Next expert
-cache, which lends whole extents of unreserved QSA pages to its F3 slot pool
+`take_pages` throws `std::logic_error` otherwise.
+
+The Qwen3.8-Flash-Next expert cache borrows whole extents of unreserved QSA pages for its F3 slot pool
 (`KvExpertExtents`, [Flash-Next plan](qwen3.8-flash-next-plan.md#kv-pages-as-expert-cache-slots-2026-11-15)).
 Its ordering contract: a run is restored, and the cache's slots over it borrowed, on the compute stream
 before any lane maps its pages; a run is withheld only when every page is free, after the compute
@@ -590,6 +591,17 @@ slot the most valuable candidate replaces the least valuable occupant of either 
 one-unit deadband; expert-helper plan §11.4), one copy at a time,
 with zero local demand misses in the latest decode/verification round and no prefill window.
 Completed copies publish even when issuance is gated, without changing captured table addresses.
+
+DeepSeek's optional primary flex mirrors borrow whole 1,024-page extents from its compressed KV
+pool (`KvFlexExtents`). The pool remains the only page inventory. New lanes and growing retained
+lanes reclaim crossed loans before mapping the lowest available physical IDs. This includes fork
+and host restore destinations, which open new lanes. Retirement drains a refill targeting a
+reclaimed extent and removes its visible mirrors before restoring its pages. Retention and cancel
+revert trim only pages beyond their live frontier; a close or trim lends an extent only when all
+of its pages are free. Mirror refills write on the copy stream after prior tier transfers and the
+last compute-stream use of the bytes. A retained source remains mapped until its capture is safe
+to release. A turn checkpoint shares the allocation's append-only prefix rather than pinning a
+separate set of pages. Loans do not change the pool's advertised capacity or the tier page format.
 
 ---
 
@@ -739,6 +751,13 @@ The table below counts only KV payload, excluding static slab alignment:
 | 27B MTP | BF16 | 4096 | 0.2500 MiB | 0.2461 MiB |
 | 27B MTP | INT8-G64 | 2112 | 0.1289 MiB | 0.1269 MiB |
 | 27B MTP | NVFP4-G16 | 1152 | 0.0703 MiB | 0.0692 MiB |
+| DeepSeek-V4.1-Flash compressed KV | E2M1/E4M3 rows, index codes and UE8M0 scales | 890 | 0.0543 MiB | 0.0535 MiB |
+
+The DeepSeek pool declares twelve storage-only U8 planes (main, index-code and index-scale rows of
+four KV source layers, 32 or 64 compressed rows per page); its Ops view each plane as its own row
+layout. A retained DeepSeek lane keeps the pages of its frontier, and a disposable fork copies them
+with `copy_paged_kv_allocation`. The host tiers store and restore them as canonical 64-position
+pages beside the lane's opaque continuation images (DeepSeek's RAM and SSD tiers are opt-in).
 
 The 4 MiB page group of 27B Main Text BF16 is distributed across all full-attention planes. For a
 single K or V plane of a single layer, the aggregate bytes per page ID are 128 KiB. A consumer always sees one pool-specific typed plane view, not a composite
@@ -822,7 +841,10 @@ and mapped counts still describe device allocations only.
 
 Live RAM continuations borrow secured contiguous arena credits. They are excluded from prefix
 lookup, optional eviction and disk spill. RAM occupancy includes credits and live images once,
-including transfer-held capacity. Suspension retains GPU pages until capture completion; resume
+including transfer-held capacity. Securing a credit evicts unclaimed ordinary entries first, then
+retained system prefixes, least recently restored first, and only when no retired block still
+waits for its copy fence; a credit that cannot fit even after every evictable entry is gone fails
+without evicting anything, so the shrinking grants that callers probe keep the prefix tier. Suspension retains GPU pages until capture completion; resume
 restores the exact mapped-page floor into independent pages and can select another physical lane.
 Window shrink releases only unused entitlement, preserving mapped pages and speculative headroom.
 

@@ -1,6 +1,6 @@
 #include "ninfer/engine.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_disk_cache.h"
 
 #include <filesystem>
 #include <unistd.h>
@@ -1507,8 +1507,8 @@ int exercise_shared_pool_c3(const char* artifact) {
 
 int exercise_restore_allocation_fallback(const char* artifact, bool dflash = false,
                                          bool planning = false) {
-    using Disk = ninfer::targets::qwen3_6::detail::KVDiskCache;
-    using Ram  = ninfer::targets::qwen3_6::detail::KVRamCache;
+    using Disk = ninfer::runtime::kv_tiers::KVDiskCache;
+    using Ram  = ninfer::runtime::kv_tiers::KVRamCache;
     for (bool disk : {false, true}) {
         for (std::uint32_t concurrency : {1U, 2U, 3U, 4U}) {
             struct Directory {
@@ -1603,7 +1603,7 @@ int exercise_restore_allocation_fallback(const char* artifact, bool dflash = fal
 }
 
 int exercise_capture_allocation_fallback(const char* artifact) {
-    using Ram = ninfer::targets::qwen3_6::detail::KVRamCache;
+    using Ram = ninfer::runtime::kv_tiers::KVRamCache;
     for (const bool disk : {false, true}) {
         struct Directory {
             std::filesystem::path path;

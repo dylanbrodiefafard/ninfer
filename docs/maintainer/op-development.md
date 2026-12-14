@@ -479,7 +479,8 @@ The oracle suite and the sanitizer runs want different things. The oracle needs 
 boundary and a numerical comparison; compute-sanitizer needs each kernel route executed, and its
 cost grows with launches and tracked memory. The compute-sanitizer gates therefore run a
 dedicated set, the tests labelled `sanitizer` in `tests/CMakeLists.txt`, covering the Ops the
-qwen3.8-27b NVFP4 DFlash2 flow dispatches.
+qwen3.8-27b NVFP4 DFlash2 flow dispatches and the RTX 5090 Ops of the other identities whose
+tests are registered in it.
 
 - A suite that is quick under compute-sanitizer joins the set unchanged.
 - A suite whose sweep is too slow or too large provides `--sanitizer` cases
@@ -489,8 +490,8 @@ qwen3.8-27b NVFP4 DFlash2 flow dispatches.
 - The `racecheck` label marks the part of the set that is also quick under racecheck.
 
 A new Op in that flow, or a new route in an existing one, adds its sanitizer case in the same
-change. Routes outside the flow (other targets, storage profiles, and non-default options) stay in
-the oracle suite and are sanitized when they change.
+change. Other routes (storage profiles, non-default options, and other targets' Ops not yet in the
+set) stay in the oracle suite and are sanitized when they change.
 
 ## 8. Change checklist
 

@@ -2,6 +2,8 @@
 
 #include "targets/deepseek_v4_1_flash/impl/runtime/forward.h"
 
+#include "ninfer/ops/expert_route.h"
+
 #include "runtime/expert_offload/expert_helper.h"
 #include "runtime/expert_offload/expert_helper_set.h"
 
@@ -86,7 +88,9 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& 
         static_cast<std::size_t>(shape.rows) * shape.width * kRoutes;
     const std::span<const std::int32_t> routes(static_cast<const std::int32_t*>(routes_.data()),
                                                kLayers * routes_per_layer);
-    if (!std::ranges::all_of(routes, [](std::int32_t id) { return id >= 0 && id < kExperts; })) {
+    if (!std::ranges::all_of(routes, [](std::int32_t id) {
+            return id == ops::kInactiveExpertRoute || (id >= 0 && id < kExperts);
+        })) {
         for (auto& bank : std::span(banks_).first(bank_count_)) {
             bank.ledger.add(eo::RoundSides{.shape = shape, .helper = true, .valid = false});
         }
@@ -102,11 +106,13 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& 
     ++round_;
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         const auto l = static_cast<std::size_t>(layer);
-        // IQ grouping in this shape reads a distinct record once, even if several rows route it.
+        // Count one demand lookup per distinct routed record, regardless of the number of IQ
+        // jobs that read it. record_bytes below prices that logical demand, not PCIe traffic.
         std::bitset<kExperts> seen;
         for (std::size_t i = 0; i < routes_per_layer; ++i) {
             const std::int32_t id = routes[l * routes_per_layer + i];
-            const auto expert     = static_cast<std::size_t>(id);
+            if (id == ops::kInactiveExpertRoute) { continue; }
+            const auto expert = static_cast<std::size_t>(id);
             if (seen.test(expert)) { continue; }
             seen.set(expert);
             const std::int32_t code = layer * kExperts + id;

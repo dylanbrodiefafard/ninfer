@@ -144,20 +144,84 @@ answers:
   While refill work remains, an idle worker's next boundary is the delay the Program returns:
   1 ms, backing off to 64 ms while an orphaned readback stays busy.
 
+### DeepSeek-V4.1-Flash behind the same executor
+
+`deepseek-v4.1-flash/gsq-rco-coder` drives its lane Program
+(`src/targets/deepseek_v4_1_flash/impl/runtime/program.h`) through its `EngineProgram`
+(`src/targets/deepseek_v4_1_flash/export/ninfer/targets/deepseek_v4_1_flash/package.h`, whose header
+lists the mapping) with completion reservation and chunked execution off:
+
+- **State substrate.** Compressed KV and index keys of the four KV source layers live in a
+  `PagedKVPool` of 64-position pages (890 bytes per position); the 40 sliding-window rings, the
+  ratio-2 compressor pending pairs and, with DSpark, the drafter's three rings are fixed per-lane
+  slots; the Engram history and position are host lane control.
+- **Retention.** A request that allows prefix reuse retains its Program lane at its published
+  frontier (terminal resolution, or cancellation in or between rounds), trimmed to the pages of
+  that frontier. A plan whose prompt extends the retained tokens by at least
+  `Program::minimum_held_append()` tokens reuses the lane (`VramResident`, `AppendAtFrontier`).
+  The only earlier frontier is the turn checkpoint (`RestoreTurnCheckpoint`): the prefill step
+  that completes a prompt of P positions snapshots the fixed slot and DSpark rings as their state
+  at P - 1, and the append-only pool needs no page copy to rewind there. `cache_write: false` forks the lane
+  (`Program::fork_lane`: slot, DSpark rings and page copies) into another free lane. A disposable
+  turn's prefill, forked or cold, takes no turn checkpoint (`TurnCheckpoint::Skip`: disposable
+  turns suppress future-reuse captures). Where no fork can ever fit (one lane, or a pool smaller than the
+  source plus the fork) it plans cold. Admission evicts retained lanes, disposable first, then
+  least recently used; `preserve_retained_lane` is unreachable. Both VRAM reuse frontiers cover
+  the lane's last prompt through its turn checkpoint, so `retained_lane_extended_by` holds for
+  every VRAM plan of the lane's own state and admission captures a retained lane it overwrites
+  only for a cold, host-tier or fork plan.
+- **Cancelled prefill revert.** A cache-writing request that continues a retained lane or a host
+  tier entry first makes the resumed state its lane's turn checkpoint
+  (`Program::checkpoint_position`, the slot and DSpark-ring copies; a checkpoint rewind is already
+  there), which only the prompt's completing step replaces; after a revert it stays the lane's
+  checkpoint until the next completed prompt. `revert_cancelled_prefill_lane`
+  rewinds to it (`Program::retain_at_checkpoint`), returns the pages past it and retains the lane
+  with the resumed tokens and next input; cold and disposable prefills close their lanes.
+- **Prefill interruption.** `prefill_suspendable` is true while a lane prefills: each prefill step
+  completes its device work (helper prefill rounds and the mask exchange included) and every
+  prompt state is per lane, so the §7.3 spare-lane interruption applies and resuming restages
+  nothing.
+- **Generation recovery.** The DeepSeek frontend supplies `runtime::GenerationRecoveryContext`
+  and a native-format splice (the failed turn closed with empty reasoning and content, the
+  rejected DSML batch or a system notice, the generation header). A retry retains its lane and
+  `copy_reusable_prompt` returns the prompt, so the spliced plan resumes at the turn checkpoint;
+  a splice that rewound its lane there keeps that checkpoint in its completing step
+  (`TurnCheckpoint::KeepExisting`), since the client's next turn extends it.
+  `decode_batch` arms the cycle exit of reasoning p-less rows and reports it in
+  `cycle_exclusions`.
+- **Host tiers.** With the opt-in RAM tier (owned by `runtime::kv_tiers::HostTiers`, to which the
+  EngineProgram forwards the executor's tier surface), `capture_retained_lane` stores a
+  cache-writing retained lane through `HostTiers::store` before the executor evicts it: its pages,
+  a token ledger (the retained tokens and the unappended next input; token-only identity) and two
+  continuation images (`impl/engine/continuation_image.h`: a header with the position, Engram
+  history and DSpark calibration, then `Program::save_lane_image`'s slot and rings) of the frontier
+  and, as the entry's TurnClosure rewrite checkpoint, the turn checkpoint. The images go
+  device-to-host on the device stream, once per retention, into lane-owned pinned buffers behind
+  a per-lane fence that the tier's host copies wait for and re-record. `plan_ram_reuse`/`plan_disk_reuse` match the token-prefix hash
+  chain and require one appended token. `restore_*_entry` opens an empty lane (`Restored`) with the
+  plan's reservation and lets the tier copy the pages and the selected image (frontier, or
+  checkpoint for `RestoreTurnCheckpoint`); `start_prefill_lane` loads it once the executor has
+  waited for the copies. The SSD tier behind RAM is fingerprinted with the artifact's tensor
+  content, the pool geometry and `continuation_state_descriptor` (layout version, image size,
+  DSpark, calibration grid, the Engram tier's content identity).
+
 ### 1.5 Frontend types from the target instance
 
 `ConcurrentExecutor<Instance>` takes its prompt, output-session and generation-recovery vocabulary
 from `Instance::Package::Frontend`: the frontend's `PreparedPrompt`, `OutputSession`,
 `RecoveryContext` and `RecoveryNotice` member types and its static recovery-sampling and
-undeclared-tool diagnostics. What the executor itself decides stays target-neutral in
-`src/runtime`: the published-output record (`runtime/contract/published_output.h`) and the
-recovery prefill routing (`runtime/engine/recovery_prefill.h`). `Engine::Impl` derives closed
+undeclared-tool diagnostics. Both frontends name the target-neutral recovery context
+(`runtime/contract/generation_recovery.h`: the repeated-tool-cycle proof and the feedback
+messages) and render its feedback in their own chat format. What the executor itself decides
+stays target-neutral in `src/runtime`: the published-output record
+(`runtime/contract/published_output.h`) and the recovery prefill routing
+(`runtime/engine/recovery_prefill.h`). `Engine::Impl` derives closed
 `std::variant`s from the registered Instances: one over pointers to their distinct concrete
 frontends, through which it refers to the active frontend, and one over those frontends'
 `PreparedPrompt` types, which holds each prepared prompt. Dispatches that name a concrete
 frontend (chat preparation through the Qwen3.6 encoded-history cache) handle every alternative
-explicitly. There is no virtual frontend interface. Both registered targets use the Qwen3.6
-frontend, so each variant has one alternative.
+explicitly. There is no virtual frontend interface. The two Qwen targets share the Qwen3.6
+frontend; DeepSeek-V4.1-Flash has its own.
 
 ---
 
@@ -279,8 +343,12 @@ until `</think>`. Constrained content preserves literal special-token bytes and 
 ignored model-stop bytes retain their ordinary publication policy. Tool definitions and response
 constraints cannot be combined. Tool-call parsing is enabled only for tool grammars. Program owns planner-accounted device masks and pinned host exchange
 storage. Ordinary sampling uses one mask per compact row; speculative verification uses
-one mask per row and actual chain/tree node. CUDA Graph host nodes fork grammar state
-after draft IDs/parents have arrived on the host, then upload masks for target sampling.
+one mask per row and actual chain/tree node. CUDA Graph host nodes walk the draft tree
+depth-first on the committed matcher, accepting each node's token and rolling it back, after
+draft IDs/parents have arrived on the host, then upload masks for target sampling. A preview
+advances the committed matcher, which commit keeps and discard rolls back; a mask fill during a
+pending preview is a logic error. Per-round host work thus depends on the round's tokens, not on
+the committed output length.
 Proposal sampling does not advance the grammar. Only the accepted publication transaction
 advances committed grammar; callback failures are surfaced before publication.
 
@@ -960,19 +1028,25 @@ a completion claim. The sum of completion members' immutable target-produced lif
 fits every GPU pool and lane axis, including enabled native recovery suffix growth. These claims
 prove future progress and do not allocate lifetime KV. Backed peers can evacuate so the cohort
 finishes without another RAM allocation. A cohort member can become a victim only after funding
-its image and exchanging its claim with a feasible progressing successor. Restore holds its
-completion claim before transfer and keeps image backing until all readers finish. Queued
-replacement claims remain held through capture and admission.
+its image. Restore holds its completion claim before transfer and keeps image backing until all
+readers finish.
 
-A single blocked lane waits while peers advance unless a funded queued replacement can use its
-release. Two blocked lanes, no executable work, or the finite bypass limit opens sticky drain.
-Pressure plans prove the complete post-transition resource vectors and select the minimum useful
-victim set, favoring blocked lanes and lower transfer cost. Unblocked lanes are not suspended merely
-because ingress waits. The first blocked or suspended identity freezes an incumbent epoch with at
-most `C-1` fresh admissions, without refunds; only the oldest incumbent's completion or cancellation
-resets it. Oldest suspended work precedes fresh ingress. A resumed victim must advance a useful
-chunk before resuspension unless no executable work remains. Suspended and transfer-held identities
-still count against `C + max_pending_requests` and are exempt from pre-admission queue timeout.
+One growth-blocked lane beside at least one other resident opens KV pressure at once, as does no
+executable work. The recipient is a blocked completion member, else the oldest blocked resident;
+a lane whose grant only waits for retained lanes' saves to land is not a recipient. Unused windows
+of peers shrink only when every donor at its floor proves the whole transaction. Otherwise the plan
+suspends the shortest latest-admitted-first prefix of eligible residents whose release proves the
+complete post-transition resource vectors, preferring a smaller useful grant to another capture. An
+ordinary recipient displaces only residents admitted after it; with no newer eligible victim it
+waits for peers to complete or block. A completion member may displace any eligible resident.
+Captures run one at a time, and the released capacity stays with the recipient until the last one
+completes; a cancelled recipient or a peer completion that already fits drops the rest. Queued
+requests never suspend residents. Fresh ingress waits while any request is suspended or
+growth-blocked; the oldest suspended request resumes first. A resume beside peers that can still
+run must also fit its next 8192-token grant, capped at its lifetime output. A resumed victim must
+advance a useful chunk before resuspension unless no executable work remains. Suspended and
+transfer-held identities still count against `C + max_pending_requests` and are exempt from
+pre-admission queue timeout.
 
 Capture occurs only after output/state commit and GDN history materialization. It preserves exact
 KV pages/publications, GDN, hidden/rewrite/checkpoint state, DFlash cyclic state and pending features,
@@ -1170,13 +1244,20 @@ limit, and output state are always created by the new request.
 
 Retained state occupies actual state-pool memory but not an active control slot, and does not keep future
 growth reservation. Active admission has priority; before cache occupancy blocks an otherwise feasible
-request, the retained entries on free lanes are evicted first. Every eviction outside admission (an
-active request's output-window growth, KV-pressure planning, a live resume onto a dirty lane)
-first captures the lane to the host tiers (blocking on a disk write only when no other request is
-admitted), waits for the RAM tier's pending copies (normally just that capture's page D2H), and
-keeps a lane whose capture is still in flight for a later boundary; window growth releases lanes
-one at a time in victim order, skipping such lanes, until its grant fits, and KV-pressure
-planning waits for them instead of suspending an active request. VRAM retained physical state stays on its
+request, the retained entries on free lanes are evicted first. Outside admission, an active request's
+window growth, a generation-recovery retry, a live resume and a parked admission's final re-fit
+release only as many free retained lanes as their reservation needs, in victim order. A parked
+admission's fork source and not yet released victims are never taken. Each released lane is first
+saved to the host tiers, at most once per retained continuation; a save that would wait for a disk
+write is passed over for the next lane. Unless no lane can decode or prefill, nothing waits on the
+host: until the saves' RAM copies land the lanes stay retained, a growing lane sits out rounds
+holding its claim (and KV-pressure planning does not take it as a recipient), a resume or recovery
+retry waits, and a parked admission stays parked. Releasing every eligible retained lane is proven
+sufficient before anything is saved. A grant the accounting admits but retained lanes cannot fund
+waits for a parked admission that still holds its victims; otherwise a smaller grant is tried,
+and failing all, the lane stays an ordinary growth-blocked lane that KV-pressure planning may fund.
+KV-pressure planning releases no retained lane, and secures the recipient's larger RAM credit only
+when donors or its eligible victims could fund at least its smallest grant. VRAM retained physical state stays on its
 original lane, and the Planner selects the largest legal reuse among the free lanes. Ordinary consuming hits do not copy or migrate GPU page mappings; disposable forks
 copy payloads into independently owned mappings. Equal reuse prefers a free lane with no retained
 bundle; among equal-reuse dirty free lanes disposable state precedes ordinary state, then it covers the least-recently-admitted retained chat
@@ -1312,15 +1393,21 @@ The executor captures at each admission site that is about to destroy a retained
 `clear_lane` / `evict_retained_lane` / abort / destructor:
 
 1. other free-lane retained entries the eviction loop is about to release;
-2. a selected VRAM `FullReset` plan whose target lane is still retained (the usual
-   `max_concurrency=1` load path);
+2. a selected VRAM plan whose target lane is still retained and whose prompt does not extend
+   that lane's last prompt (through its turn-closure checkpoint): a `FullReset` plan (the usual
+   `max_concurrency=1` load path) or a partial reuse in place, which keeps the lane;
 3. a RAM restore that is about to cover a still-dirty target lane.
 
 Capture queues D2H on `copy_stream` and **holds the source pages mapped** until `copies_ready`.
 Admit is two-phase: bind records the request in its lane and the retained victims awaiting release
 as copy-hold (including victims whose optional capture was dropped); other decode-ready lanes may
 run a DecodeRound while that D2H (and later restore H2D) is in flight. Admit-complete waits with `cudaEventQuery` (and `EventSynchronize` on copy
-only when membership is empty), then `evict_retained_lane` / `kv.reset()`, optional restore H2D
+only when membership is empty), then `evict_retained_lane` / `kv.reset()`. Before anything
+reserves, admit-complete re-fits the admission: peers' window grants may have spent pages it
+counted on while it was parked, so free retained lanes fund it as above, and a reservation they
+cannot fund requeues the request as a stale plan rather than failing the Program reservation.
+A requeued in-place admission that has not restored or started anything keeps its lane's
+retained conversation. Then optional restore H2D
 (a RAM restore starts only once its entry's own capture copies are ready, polled while others
 decode),
 `wait_kv_ram_copies_on_compute` immediately before this lane's `start_prefill_lane`, and harvest.

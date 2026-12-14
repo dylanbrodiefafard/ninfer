@@ -17,7 +17,7 @@ namespace {
 using FlashNextPartition =
     MoePartitionGeometry<kMoeHelperExperts, kMoeHelperRoutesPerToken, kMoeHelperMaxTokens>;
 static_assert(FlashNextPartition::kMaskWords == kMoeExpertMaskWords &&
-              kMoePartitionInactiveExpert == kMoeHelperInactiveExpert &&
+              kInactiveExpertRoute == kMoeHelperInactiveExpert &&
               static_cast<int>(MoeMirrorSide::Primary) == 0);
 
 // A compact row is the token's BF16 activation row [2560]: the block strides over the N rows'

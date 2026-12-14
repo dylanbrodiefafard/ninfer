@@ -35,7 +35,7 @@ add_library(ninfer_deepseek_v4_1_flash STATIC
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash)
 target_link_libraries(ninfer_deepseek_v4_1_flash
   PUBLIC ninfer_artifact ninfer_core ninfer_ops ninfer_deepseek_v4_1_flash_engram
-         ninfer_expert_offload
+         ninfer_expert_offload ninfer_speculation_log
   PRIVATE ninfer_target_startup)
 # R9700 expert helpers and legacy adaptive residency use the shared expert-offload runtime.
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
@@ -51,6 +51,7 @@ endif()
 target_sources(ninfer_engine PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/frontend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/package.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/engine/continuation_image.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/engine/engine_program.cpp)
 target_link_libraries(ninfer_engine
   PRIVATE ninfer_deepseek_v4_1_flash ninfer_deepseek_v4_1_flash_frontend)

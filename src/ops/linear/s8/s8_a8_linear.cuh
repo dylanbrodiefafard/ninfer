@@ -295,40 +295,47 @@ __global__ void __launch_bounds__(32 * MaxKSplit)
     }
 }
 
-// One CTA for 32 consecutive output rows and up to eight columns of the registered grouped
-// Q5_K problem. Four warps compute the same two 16-row MMAs with the same two K slices as the raw
-// projection. Scratch is [split][token][row ^ (4 * token)]; the XOR separates the four pairs of
-// token lanes into different banks at each warp store and still permits a conflict-free full-row
-// load per token. After the only CTA barrier, a warp reduces one token at a time in ascending
-// K-split order, then quantizes the 32 FP32 results directly into its group's activation plane.
+// One CTA for 32 consecutive output rows and up to 8 NTiles columns of the registered grouped
+// Q5_K problem. Four warps compute the same two 16-row tiles, the same NTiles 8-token MMA tiles
+// per warp and the same two K slices as the raw decode-band projection at that width, so every
+// FP32 sum is the raw projection's value. Scratch is [split][token][row ^ (4 (token % 8))]: within
+// each token tile the XOR separates the four pairs of token lanes into different banks at each
+// warp store, and a per-token full-row load is a permutation of the 32 banks. After the only CTA
+// barrier, a warp reduces one token at a time in ascending K-split order, then quantizes the 32
+// FP32 results directly into its group's activation plane with the arithmetic of i8g32_quantize.
 // A CTA cannot straddle a weight group (the group has 1,024 rows); output slices are 32/8-byte
 // aligned, and their common padded token stride counts groups from the slice's column zero.
 inline constexpr int kS8A8GroupedQuantizedWarps = 2 * kQ5kGroupedKSplit;
 
+template <int NTiles>
 __global__ void __launch_bounds__(32 * kS8A8GroupedQuantizedWarps)
     s8_a8_grouped_quantized_kernel(S8A8LinearArgs args, std::int8_t* codes, float2* params,
                                    std::int64_t capacity) {
-    static_assert(kQ5kFusedColumns == 8 &&
+    static_assert(NTiles >= 1 && 8 * NTiles <= kQ5kFusedColumns &&
                   (kQ5kGroupedOutput.n / kQ5kGroupedOutput.groups) % 32 == 0);
+    constexpr int kTokens      = 8 * NTiles;
     constexpr int kSliceBlocks = kQ5kGroupedOutput.k / (kS8A8SuperK * kQ5kGroupedKSplit);
-    __shared__ float partial[kQ5kGroupedKSplit][kQ5kFusedColumns][32];
-    const int warp     = static_cast<int>(threadIdx.x) >> 5;
-    const int lane     = static_cast<int>(threadIdx.x) & 31;
-    const int row_tile = warp / kQ5kGroupedKSplit;
-    const int split    = warp % kQ5kGroupedKSplit;
-    const int row0     = static_cast<int>(blockIdx.x) * 32 + row_tile * 16;
-    args.k             = kQ5kGroupedOutput.k;
-    args.group_rows    = kQ5kGroupedOutput.n / kQ5kGroupedOutput.groups;
-    float acc[1][2][2] = {};
+    __shared__ float partial[kQ5kGroupedKSplit][kTokens][32];
+    const int warp          = static_cast<int>(threadIdx.x) >> 5;
+    const int lane          = static_cast<int>(threadIdx.x) & 31;
+    const int row_tile      = warp / kQ5kGroupedKSplit;
+    const int split         = warp % kQ5kGroupedKSplit;
+    const int row0          = static_cast<int>(blockIdx.x) * 32 + row_tile * 16;
+    args.k                  = kQ5kGroupedOutput.k;
+    args.group_rows         = kQ5kGroupedOutput.n / kQ5kGroupedOutput.groups;
+    float acc[NTiles][2][2] = {};
     s8_a8_decode_dot<S8A8Q5kWeights, false>(args, row0, split * kSliceBlocks,
                                             (split + 1) * kSliceBlocks, acc);
 #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-        const int row = row_tile * 16 + (lane >> 2) + 8 * r;
+    for (int nt = 0; nt < NTiles; ++nt) {
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int token                          = 2 * (lane & 3) + j;
-            partial[split][token][row ^ (4 * token)] = acc[0][r][j];
+        for (int r = 0; r < 2; ++r) {
+            const int row = row_tile * 16 + (lane >> 2) + 8 * r;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int token                                = 8 * nt + 2 * (lane & 3) + j;
+                partial[split][token][row ^ (4 * (token % 8))] = acc[nt][r][j];
+            }
         }
     }
     __syncthreads();
@@ -336,7 +343,9 @@ __global__ void __launch_bounds__(32 * kS8A8GroupedQuantizedWarps)
     for (int token = warp; token < args.tokens; token += kS8A8GroupedQuantizedWarps) {
         float v = 0.0F;
 #pragma unroll
-        for (int s = 0; s < kQ5kGroupedKSplit; ++s) { v += partial[s][token][lane ^ (4 * token)]; }
+        for (int s = 0; s < kQ5kGroupedKSplit; ++s) {
+            v += partial[s][token][lane ^ (4 * (token % 8))];
+        }
         const float scale       = __fdiv_rn(warp_max(fabsf(v)), 127.0F);
         const int code          = i8g32_code(v, scale);
         const int sum           = __reduce_add_sync(kFullWarpMask, code);

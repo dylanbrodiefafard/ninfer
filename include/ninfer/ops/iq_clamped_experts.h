@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/expert_route.h"
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/iq_expert_record.h"
 
@@ -63,15 +64,16 @@ struct IqExpertTable {
  *
  * with SiLU(z) = z / (1 + exp(-z)) and * elementwise, where G_e, U_e [2304][5120] and D_e
  * [5120][2304] are expert e's record decoded exactly (ninfer/ops/iq_expert_record.h). Without
- * local_experts every entry is computed; with it only the entries whose expert's bit is set, and
- * the records of the other experts are not read (the RTX 5090 share of a helper split; a token
- * with no computed entry gets y[:,t] = +0 exactly). There is no shared expert.
+ * local_experts every active entry is computed; with it only active entries whose expert's bit
+ * is set are computed (the RTX 5090 share of a helper split). For Target routing,
+ * kInactiveExpertRoute names no expert; its weight is ignored and no record is read. A token with
+ * no computed entry gets y[:,t] = +0 exactly. There is no shared expert.
  *
  * Logical shapes, with E = iq_routing_experts(experts.routing): x an I8G32 activation [5120,T]
  * (ninfer/ops/i8g32_activation.h: x[k,t] is the exact product code times its group scale);
- * expert_ids I32 [K,T] with the K ids of a token distinct and in [0,E) (the router's output;
- * violating this is a precondition violation whose result is unspecified, and an id outside
- * [0,E) is clamped into it, so the Op still touches only its documented buffers); route_weights
+ * expert_ids I32 [K,T] with active ids distinct within each token and in [0,E); Target may also
+ * use repeated inactive slots. Other out-of-range ids are clamped into [0,E) so a precondition
+ * violation still touches only the documented buffers; route_weights
  * FP32 [K,T], finite; local_experts null or I32 [E / 32] holding U32 bit patterns
  * (iq_expert_mask_words); y FP32 [5120,T]; 1 <= T <= kIqExpertsMaxTokens. The plain tensors are
  * contiguous and 16-byte aligned, and y is disjoint from every input.

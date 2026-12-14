@@ -23,6 +23,14 @@
 #include <utility>
 
 namespace ninfer::serve {
+void configure_worker_pool(httplib::Server& server, const ServeOptions& options) {
+    const std::size_t worker_count = static_cast<std::size_t>(options.max_concurrency) +
+                                     options.max_pending_requests + kHttpConnectionReserve;
+    server.new_task_queue          = [worker_count] {
+        return new httplib::ThreadPool(worker_count, worker_count);
+    };
+}
+
 void handle_health(bool available, httplib::Response& response) {
     response.status = available ? 200 : 503;
     response.set_content(
@@ -189,12 +197,7 @@ HttpServer::HttpServer(ServeOptions options)
     : options_(std::move(options)),
       response_store_(options_.response_store_max_records, options_.response_store_max_bytes),
       request_jsonl_(options_.request_log_jsonl, options_.artifact_path) {
-    const std::size_t queued_requests =
-        static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests;
-    const std::size_t worker_count = queued_requests + 1;
-    server_.new_task_queue         = [queued_requests, worker_count] {
-        return new httplib::ThreadPool(worker_count, queued_requests);
-    };
+    configure_worker_pool(server_, options_);
     server_.set_payload_max_length(options_.max_request_bytes);
     register_routes();
 }

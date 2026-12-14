@@ -161,22 +161,22 @@ bool EngineProgram::start_resume(std::uint32_t lane, std::uint64_t owner,
     try {
         auto& state = impl_->program.state();
         tier::RamRestoreTarget target;
-        target.text             = &state.pages(*entry.lane);
-        target.text_pool        = &state.pool();
-        target.text_dst_pages   = pages_for_tokens(static_cast<std::uint32_t>(entry.tokens.size()));
-        target.flash_next_state = impl_->image(entry.tier_image);
-        target.flash_next_rewrite  = impl_->image(entry.rewrite_image);
-        target.flash_next_writable = entry.capture_done;
-        target.reuse               = PrefixReusePath::AppendAtFrontier;
-        target.reuse_base          = static_cast<std::uint32_t>(entry.tokens.size());
-        target.stream              = impl_->device.copy_stream;
+        target.text           = &state.pages(*entry.lane);
+        target.text_pool      = &state.pool();
+        target.text_dst_pages = pages_for_tokens(static_cast<std::uint32_t>(entry.tokens.size()));
+        target.continuation   = impl_->image(entry.tier_image);
+        target.rewrite_continuation  = impl_->image(entry.rewrite_image);
+        target.continuation_writable = entry.capture_done;
+        target.reuse                 = PrefixReusePath::AppendAtFrontier;
+        target.reuse_base            = static_cast<std::uint32_t>(entry.tokens.size());
+        target.stream                = impl_->device.copy_stream;
         impl_->device.order_copy_after_compute();
         const auto host = impl_->ram->unpack_device(saved.image_id, target);
         for (const auto& head : host.ladder_images) {
             if (head.kind == tier::ContextCheckpointKind::TurnRollback &&
                 head.frontier == entry.rollback_frontier) {
-                const HostCopy copy{entry.rollback_image, head.flash_next_state.data(),
-                                    head.flash_next_state.size()};
+                const HostCopy copy{entry.rollback_image, head.continuation.data(),
+                                    head.continuation.size()};
                 impl_->ram->copy_from_entry(saved.image_id, std::span(&copy, 1),
                                             std::span(&entry.capture_done, 1));
             }

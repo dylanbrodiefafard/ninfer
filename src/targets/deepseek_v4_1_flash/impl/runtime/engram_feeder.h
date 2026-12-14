@@ -83,6 +83,10 @@ public:
     // Rows the resident tier holds (0 without one).
     [[nodiscard]] std::int64_t resident_rows() const noexcept { return resident_rows_; }
 
+    // The tier file's content identity: its header's format, version, row codec, artifact binding
+    // and source table (name, bytes, SHA-256) as canonical JSON, which determine every row's value.
+    [[nodiscard]] const std::string& content_identity() const noexcept { return content_identity_; }
+
 private:
     struct Gather {
         EngramFeeder* feeder;
@@ -96,6 +100,7 @@ private:
     std::int32_t max_tokens_;
     std::unique_ptr<PagedRowStore> store_;
     std::int64_t resident_rows_ = 0;
+    std::string content_identity_;
     PinnedHostBuffer staging_;
     std::size_t rows_per_module_ = 0;
     std::vector<std::int64_t> rows_;

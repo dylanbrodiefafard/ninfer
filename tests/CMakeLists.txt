@@ -170,6 +170,40 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_engine_real_test
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_deepseek_v4_1_flash_engine_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# The host KV tier cases: four Engine starts (RAM and SSD, the SSD reopened, DSpark with RAM,
+# system-prompt entries).
+add_test(NAME ninfer_deepseek_v4_1_flash_kv_tiers_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --kv-tiers)
+set_tests_properties(ninfer_deepseek_v4_1_flash_kv_tiers_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# The prefill-boundary cases: a short request interrupting a 100,000-token prefill, and cancelled
+# prefills of continued lanes returning them to retention (three Engine starts).
+add_test(NAME ninfer_deepseek_v4_1_flash_prefill_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --prefill)
+set_tests_properties(ninfer_deepseek_v4_1_flash_prefill_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# Log probabilities under DSpark against plain decode: two Engine starts.
+add_test(NAME ninfer_deepseek_v4_1_flash_dspark_logprobs_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --dspark-logprobs)
+set_tests_properties(ninfer_deepseek_v4_1_flash_dspark_logprobs_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# Engine cases under --prefill-mode replay (decoder bounded replay): three Engine starts (the
+# common, turn-checkpoint and retention cases; the cancelled-prefill revert; system-prompt entries).
+add_test(NAME ninfer_deepseek_v4_1_flash_engine_replay_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_deepseek_v4_1_flash_engine_real_test> --prefill-mode replay)
+set_tests_properties(ninfer_deepseek_v4_1_flash_engine_replay_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# Bounded-replay prefill at the Program level: equality with the full forward where the mode
+# promises it, refusal of every reader of a lane mid-replay, and continuation semantics.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_prefill_replay_real_test
+  SOURCES targets/deepseek_v4_1_flash/test_prefill_replay_real.cpp
+  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact)
+set_tests_properties(ninfer_deepseek_v4_1_flash_prefill_replay_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)
@@ -349,6 +383,14 @@ set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4
   ninfer_deepseek_v4_1_flash_output_session_test
   PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)
 set_property(TEST ninfer_deepseek_v4_1_flash_grammar_test APPEND PROPERTY LABELS slow)
+# Generation recovery through the ConcurrentExecutor with the real DeepSeek frontend and a scripted
+# Program (forced token sequences): duplicate DSML call, repeated reasoning and reasoning-limit
+# retries. The executor's worker binds a CUDA device; skips without the vocabulary's artifact.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_recovery_executor_test
+  SOURCES targets/deepseek_v4_1_flash/test_recovery_executor.cpp
+  LIBRARIES ninfer_engine ninfer_deepseek_v4_1_flash_frontend ninfer_artifact CUDA::cudart)
+set_tests_properties(ninfer_deepseek_v4_1_flash_recovery_executor_test PROPERTIES
+  SKIP_RETURN_CODE 77)
 # The decode-round mask exchange on the GPU (no artifact): eager and graph rounds, row errors and
 # overlap with a stand-in forward.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_mask_exchange_test
@@ -556,6 +598,8 @@ target_include_directories(ninfer_product_startup_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/deepseek_v4_1_flash/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/export)
+# Artifact and option preflight; negative Engine startup cases fail before device creation.
+set_tests_properties(ninfer_product_startup_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_serve_system_prepend_real_test
   SOURCES test_serve_system_prepend_real.cpp
   LIBRARIES ninfer_serve ninfer_engine)
@@ -567,6 +611,11 @@ ninfer_add_test(ninfer_http_error_handler_test
   SOURCES test_http_error_handler.cpp
   LIBRARIES ninfer_serve)
 target_include_directories(ninfer_http_error_handler_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+ninfer_add_test(ninfer_http_worker_pool_test
+  SOURCES test_http_worker_pool.cpp
+  LIBRARIES ninfer_serve)
+target_include_directories(ninfer_http_worker_pool_test PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
 ninfer_add_test(ninfer_serve_metrics_test
   SOURCES test_serve_metrics.cpp
@@ -707,6 +756,7 @@ ninfer_add_op_test(ninfer_iq_clamped_experts_test
   SOURCES ops/test_iq_clamped_experts.cpp
   LIBRARIES ninfer_ops ninfer_artifact)
 set_property(TEST ninfer_iq_clamped_experts_test APPEND PROPERTY LABELS slow)
+ninfer_add_sanitizer_cases(ninfer_iq_clamped_experts_test)
 add_test(NAME ninfer_iq_clamped_experts_real_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_clamped_experts_test> --real)
 set_tests_properties(ninfer_iq_clamped_experts_real_test PROPERTIES
@@ -721,6 +771,10 @@ ninfer_add_op_test(ninfer_iq_pair_round_partition_test
 add_test(NAME ninfer_iq_pair_round_partition_cpu_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_pair_round_partition_test> --cpu)
 set_tests_properties(ninfer_iq_pair_round_partition_cpu_test PROPERTIES LABELS cpu)
+# About sixty small launches of every partition, prefill-route and route-count kernel: the sweep
+# joins the sanitizer and racecheck sets unchanged. The lane decode test's kernel is a test harness
+# around device functions that iq_clamped_experts' sanitizer cases run in production kernels.
+set_property(TEST ninfer_iq_expert_partition_test APPEND PROPERTY LABELS sanitizer racecheck)
 ninfer_add_op_test(ninfer_i8g32_quantize_test
   SOURCES ops/test_i8g32_quantize.cpp
   LIBRARIES ninfer_ops)
@@ -829,9 +883,11 @@ foreach(test_target IN LISTS ninfer_qwen3_6_27b_internal_tests)
 endforeach()
 
 # Sanitizer set: the tests the compute-sanitizer gates run. It covers the Ops the qwen3.8-27b
-# NVFP4 DFlash2 flow dispatches, text-only with NVFP4 KV. A test whose full sweep is too slow or
-# too large under compute-sanitizer contributes its `--sanitizer` cases instead; the rest run
-# unchanged. An Op added to that flow adds its test here.
+# NVFP4 DFlash2 flow dispatches, text-only with NVFP4 KV, and, labelled where their tests are
+# defined above, RTX 5090 Ops of the other targets (Flash-Next's routed-expert Ops; DeepSeek-
+# V4.1-Flash's attention, mHC, Engram, routing, DSpark and IQ routed-expert Ops). A test whose full
+# sweep is too slow or too large under compute-sanitizer contributes its `--sanitizer` cases
+# instead; the rest run unchanged. An Op added to the 27B flow adds its test here.
 #
 # `sanitizer` (memcheck and initcheck) is the whole set. `racecheck` is the part that is also
 # quick under racecheck, which tracks every shared-memory access; the GEMM-heavy linear and
@@ -959,6 +1015,30 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
       $<TARGET_FILE:ninfer_qwen3_8_flash_next_engine_real_test> --helper-smoke)
   set_tests_properties(ninfer_qwen3_8_flash_next_helper_real_test PROPERTIES
     SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 480)
+
+  # deepseek-v4.1-flash with its R9700 expert helper (NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI) on the
+  # real artifact and Engram tier: injected helper faults at Engine and Program level, and adaptive
+  # residency under a stress schedule. One process per mode: the residency fault retains the
+  # helper's memory until exit, and a failed mode cannot leave state behind for the next.
+  add_executable(ninfer_deepseek_v4_1_flash_helper_real_test
+    targets/deepseek_v4_1_flash/test_helper_real.cpp)
+  ninfer_internal_includes(ninfer_deepseek_v4_1_flash_helper_real_test)
+  target_include_directories(ninfer_deepseek_v4_1_flash_helper_real_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/src/targets/deepseek_v4_1_flash/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_27b/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/export)
+  target_link_libraries(ninfer_deepseek_v4_1_flash_helper_real_test PRIVATE
+    ninfer_engine ninfer_deepseek_v4_1_flash)
+  foreach(mode IN ITEMS engine-fault program-fault residency-fault residency-schedule)
+    string(REPLACE "-" "_" test_mode "${mode}")
+    add_test(NAME ninfer_deepseek_v4_1_flash_helper_${test_mode}_real_test
+      COMMAND ${NINFER_TEST_LAUNCHER}
+        $<TARGET_FILE:ninfer_deepseek_v4_1_flash_helper_real_test> --${mode})
+    set_tests_properties(ninfer_deepseek_v4_1_flash_helper_${test_mode}_real_test PROPERTIES
+      SKIP_RETURN_CODE 77 LABELS "cuda;hip" TIMEOUT 1200)
+  endforeach()
 
   add_library(ninfer_expert_mailbox_test_hip OBJECT test_expert_mailbox_hip.hip)
   ninfer_hip_target(ninfer_expert_mailbox_test_hip)

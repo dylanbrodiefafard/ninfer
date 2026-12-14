@@ -985,7 +985,7 @@ void bench(const Fixture& fx, const std::string& name, const std::string& schema
         nodes[0] = 0;
         std::copy_n(ids.begin() + static_cast<std::ptrdiff_t>(pos), width - 1, nodes.begin() + 1);
         const auto begin = std::chrono::steady_clock::now();
-        for (const auto& state : states) { state.fill_masks(nodes, parents, masks); }
+        for (auto& state : states) { state.fill_masks(nodes, parents, masks); }
         const double ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
                 .count();

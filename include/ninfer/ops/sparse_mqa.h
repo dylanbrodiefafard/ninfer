@@ -66,12 +66,20 @@ struct SwaRing {
 };
 
 /**
+ * What a staged column's window holds before staging.start: the ring rows of the earlier
+ * positions (Ring), or nothing (Truncated: decoder bounded replay, whose window of position p is
+ * [max(start, p - 127), p]; the model was post-trained on this truncation).
+ */
+enum class SwaHistory : std::uint8_t { Ring, Truncated };
+
+/**
  * Sliding-window rows of one chunk of one lane in transit (the prefill transaction): rows U8
  * [528, S], the row of position start + i at column i < S.
  */
 struct SwaStaging {
     Tensor rows;
     std::int32_t start = 0;
+    SwaHistory history = SwaHistory::Ring;
 };
 
 /**
@@ -196,8 +204,10 @@ void kv_compress(const Tensor& kv, const Tensor& score, const Tensor& pending,
  *
  * For every entry c = columns[j] >= 0 (device I32 [N], c < T) whose column has an even position
  * and a valid lane: pending[:, 0, lanes[c]] = kv[:, c] and pending[:, 1, lanes[c]] = score[:, c],
- * byte-exact. kv and score FP32 [512, T]; pending FP32 [512, 2, R]. The caller lists at most one
- * column per lane (the committed frontier's last position). Asynchronous, graph-capturable.
+ * byte-exact. kv and score FP32 [512, T]; pending FP32 [512, 2, R]. kv, score, positions, lanes
+ * and pending must be contiguous and 16-byte aligned; columns needs only 4-byte alignment, so it
+ * may be a view starting at any entry of a larger list. The caller lists at most one column per
+ * lane (the committed frontier's last position). Asynchronous, graph-capturable.
  */
 void kv_compress_commit(const Tensor& kv, const Tensor& score, const Tensor& positions,
                         const Tensor& lanes, const Tensor& columns, Tensor& pending,
@@ -272,7 +282,8 @@ struct SparseMqaSelection {
  * Op: sparse_mqa_attention
  *
  * For column t at position p of lane r and head h < 64, the key set J_t is the window positions
- * [max(0, p - 127), p] (each the decoded sliding-window row of that position: from `staging` when
+ * [max(f, p - 127), p], f = staging.start when staging is given with SwaHistory::Truncated and
+ * f = 0 otherwise (each the decoded sliding-window row of that position: from `staging` when
  * staging is given and the position is at least staging.start, otherwise from ring slot
  * position mod 256 of lane r) and, with a selection, the decoded main rows i = topk[j, t] with
  * 0 <= i < floor((p + 1) / ratio) of lane r (other entries are skipped). With K_j = V_j the decoded
@@ -289,16 +300,17 @@ struct SparseMqaSelection {
  * Numeric: the rotated query is rounded to BF16 for BF16 tensor-core products with the exactly
  * decoded rows; logits accumulate in FP32; softmax in FP32; each weight enters the value sum as
  * the sum of two BF16 values (error at most 2^-16 of the weight) with FP32 accumulation; the keys
- * are split over up to 10 CTAs (one per 64 key slots), a count chosen from T, n and the device's
- * cluster capacity that falls to one per column and head group at wide T, and their FP32 partial
- * softmax states are merged, so results depend on T, n and the device. The
- * oracle is the FP64 formula over the decoded state rows and the BF16 query.
+ * are split over up to 10 CTAs (one per 64 key slots), a count chosen from T and n for a 170-CTA
+ * target (and possibly cut to the device's cluster capacity) that falls to one per column and head
+ * group at wide T, and their FP32 partial softmax states are merged, so results depend on T, n and
+ * the device. The oracle is the FP64 formula over the decoded state rows and the BF16 query.
  *
  * Workspace: sparse_mqa_attention_workspace_bytes(T, n) bytes of `workspace` (n = 0 without a
- * selection), released on return: the split CTAs' FP32 merge states, which the merging CTAs read
- * through L2; zero when the call does not split. Execution: asynchronous on `stream`,
- * graph-capturable for fixed shapes and addresses; the kernel is a programmatic dependent of the
- * preceding kernel. Invalid shapes throw.
+ * selection), released on return: the split CTAs' FP32 merge states, which the merging CTAs (or,
+ * at T = 6..8 and 14 when the cluster capacity would cut the splits, a second merge kernel) read
+ * through L2; zero when the call does not split. Execution:
+ * asynchronous on `stream`, graph-capturable for fixed shapes and addresses; each kernel is a
+ * programmatic dependent of the preceding kernel. Invalid shapes throw.
  */
 [[nodiscard]] std::size_t sparse_mqa_attention_workspace_bytes(std::int32_t columns,
                                                                std::int32_t selected);

@@ -8,6 +8,7 @@
 #include "targets/deepseek_v4_1_flash/impl/config.h"
 #include "targets/deepseek_v4_1_flash/impl/model_view.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/state.h"
 
 #include "core/arena.h"
 #include "ninfer/ops/i8g32_activation.h"
@@ -44,11 +45,11 @@ struct DsparkBuffers {
 };
 
 /**
- * Owns the three stage rings (U8 [528, 256, lanes] each; slot p mod 256 of a lane holds the row
- * of position p) and the drafter's workspace. The model view (with its dspark weights), the
- * expert placement (its DSpark tables) and the target's head and embedding are borrowed and
- * must outlive the object. Construction throws std::invalid_argument without the companion or
- * for lanes outside [1, kDsparkMaxBatch].
+ * Owns the three stage rings (U8 [528, 256, lanes] each, plus a checkpoint image of them; slot p
+ * mod 256 of a lane holds the row of position p) and the drafter's workspace. The model view (with
+ * its dspark weights), the expert placement (its DSpark tables) and the target's head and embedding
+ * are borrowed and must outlive the object. Construction throws std::invalid_argument without the
+ * companion or for lanes outside [1, kDsparkMaxBatch].
  *
  * Ring contents need no initialization: a draft of a lane at anchor position P reads ring rows
  * [max(0, P - 128), P - 1], which ring maintenance wrote when those positions were committed, and
@@ -65,6 +66,7 @@ public:
 
     [[nodiscard]] std::size_t workspace_bytes() const noexcept { return arena_.capacity(); }
 
+    // Device bytes of both ring images.
     [[nodiscard]] std::size_t ring_bytes() const noexcept { return rings_storage_.bytes; }
 
     // Device bytes of the workspace a Dspark of `lanes` rows allocates, and of its workspace and
@@ -81,6 +83,20 @@ public:
      */
     void project(const Tensor& features, const Tensor& positions, const Tensor& lanes,
                  cudaStream_t stream);
+
+    // Copies lane `from_lane`'s block of every stage ring in image `from` over lane `to_lane`'s
+    // in image `to` (the two differ in image or lane; lanes in [0, lanes)), enqueued on `stream`.
+    // The checkpoint image holds the rings of a lane's turn checkpoint (State's SlotImage).
+    void copy_rings(SlotImage to, std::int32_t to_lane, SlotImage from, std::int32_t from_lane,
+                    cudaStream_t stream);
+
+    // Bytes of one lane's rings in one image: its block of each stage's ring, stage-major.
+    [[nodiscard]] static std::size_t lane_ring_bytes() noexcept;
+
+    // Copies lane `lane`'s rings of image `image` to `host` (lane_ring_bytes()), or `host` back
+    // over them, enqueued on `stream`; the caller keeps the source unchanged until it completes.
+    void save_rings(SlotImage image, std::int32_t lane, void* host, cudaStream_t stream) const;
+    void load_rings(SlotImage image, std::int32_t lane, const void* host, cudaStream_t stream);
 
     /**
      * The draft of `rows` lanes (1..lanes) and `hops` drafts (1..5): buffers() must hold the

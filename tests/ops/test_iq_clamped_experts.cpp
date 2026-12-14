@@ -39,7 +39,9 @@
 // artifact holds the drafter, unpacked by inverting the test packer; each must repack to its
 // stored bytes exactly, which binds the Op's record layout to the artifact's. The oracle then
 // evaluates the unpacked segments under the same criteria.
-// With --sanitizer, one call per kernel route and codec in each projection, with a short check.
+// With --sanitizer, one call per kernel route and codec in each projection, with a short check,
+// local-expert bitset calls on the decode and wide routes, padded calls with expert 0's record
+// unavailable, one call on mapped host records and a hot expert split over several wide jobs.
 
 #include "artifact/reader.h"
 #include "ninfer/ops/i8g32_activation.h"
@@ -233,7 +235,8 @@ struct Call {
     bool host_records = false;         // read the records from mapped host memory
 
     [[nodiscard]] bool computed(int expert) const {
-        return local.empty() || ((local[expert / 32] >> (expert % 32)) & 1U) != 0;
+        return expert != ops::kInactiveExpertRoute &&
+               (local.empty() || ((local[expert / 32] >> (expert % 32)) & 1U) != 0);
     }
 };
 
@@ -321,8 +324,8 @@ Call reversed(const Call& call) {
 }
 
 // Runs `call` through the public Op; returns y [N][5120]. Every element starts as a NaN sentinel,
-// so an unwritten element fails the numeric check.
-std::vector<float> run(const Bank& bank, const Call& call) {
+// so an unwritten element fails the numeric check. A supplied record table can omit unread records.
+std::vector<float> run(const Bank& bank, const Call& call, const DeviceBuffer* records = nullptr) {
     const int n            = call.tokens;
     const int route_count  = call.routes;
     const int expert_count = bank.experts;
@@ -373,9 +376,11 @@ std::vector<float> run(const Bank& bank, const Call& call) {
                               cudaMemcpyHostToDevice),
                    "local");
     }
-    const ops::IqExpertTable table{
-        Tensor(call.host_records ? bank.host_table->p : bank.table->p, DType::I64, {expert_count}),
-        bank.pair, bank.routing};
+    if (records == nullptr) {
+        records = call.host_records ? bank.host_table.get() : bank.table.get();
+    }
+    const ops::IqExpertTable table{Tensor(records->p, DType::I64, {expert_count}), bank.pair,
+                                   bank.routing};
     WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(bank.routing, n));
     ops::iq_clamped_experts(x, ids, weights, table, call.local.empty() ? nullptr : &local, y,
                             workspace, nullptr);
@@ -680,10 +685,55 @@ void run_pair(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t see
     }
 }
 
+// At B4/K4 and B10/K4, row 0 has only its anchor. The latter has T=50 and 46 live columns,
+// straddling the FP32/BF16 contribution boundary. Hot experts put live entries in different
+// lanes and jobs after dropping the padding.
+void check_padding(Totals& totals, const Bank& bank, std::mt19937_64& rng, int tokens,
+                   const std::vector<std::uint32_t>& local) {
+    Call call;
+    call.tokens = tokens;
+    call.routes = ops::kIqExpertRoutesPerToken;
+    call.local  = local;
+    fill_activations(call, rng);
+    fill_uniform_routes(call, rng, {1, 2, 3, 4, 5, 6});
+    for (std::size_t t = 1; t <= 4; ++t) { call.experts[t * call.routes] = 0; }
+    const auto dense = run(bank, call);
+    std::fill_n(call.experts.begin() + call.routes, 4 * call.routes, ops::kInactiveExpertRoute);
+    // Expert 0 is local but unreadable. Memcheck catches grouping that clamps -1 to 0 and
+    // schedules a record read even if merge discards the contribution. The nonzero weights
+    // likewise ensure it is the inactive id, not its weight, that disables execution.
+    DeviceBuffer records(bank.table->bytes);
+    cuda_check(cudaMemcpy(records.p, bank.table->p, records.bytes, cudaMemcpyDeviceToDevice),
+               "copy record table");
+    cuda_check(cudaMemset(records.p, 0, sizeof(std::uint64_t)), "remove expert 0 record");
+    const auto padded = run(bank, call, &records);
+    Verdict v;
+    check_numeric(bank, call, padded, {0, 1, 2, 3, 4, 5, tokens - 1}, v);
+    for (int t = 0; t < tokens; ++t) {
+        if (t >= 1 && t <= 4) { continue; }
+        const auto offset = static_cast<std::ptrdiff_t>(t) * kHidden;
+        const auto first  = dense.begin() + offset;
+        const bool same =
+            std::equal(first, first + kHidden, padded.begin() + offset, [](float a, float b) {
+                return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+            });
+        if (!same) {
+            fail(v, "live token " + std::to_string(t) + " changed under padding");
+            break;
+        }
+    }
+    report(totals, "padded row T=" + std::to_string(tokens), v);
+}
+
 // The cases every pair does not need: local-expert bitsets, mapped host records, and a prefill
 // sub-chunk with a hot expert.
+// The full suite's extents, or the --sanitizer subset: one bitset call per route, one mapped-host
+// call and a hot expert split over several wide jobs, at small T.
+enum class SpecialScope : std::uint8_t { Full, Sanitizer };
+
 void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t seed,
-                 Totals& totals) {
+                 Totals& totals, SpecialScope scope = SpecialScope::Full) {
+    const bool full = scope == SpecialScope::Full;
     const std::string pair_name =
         std::string(codec_name(pair.gate_up)) + "/" + codec_name(pair.down);
     std::printf("%s special cases\n", pair_name.c_str());
@@ -696,7 +746,13 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
     for (int e = 0; e < expert_count; ++e) {
         if (std::uniform_int_distribution<int>(0, 9)(rng) < 4) { local[e / 32] |= 1U << (e % 32); }
     }
-    for (const int n : {1, 6, 48, 300}) {
+    if (routing == IqExpertRouting::Target) {
+        check_padding(totals, bank, rng, 20, {});
+        std::vector<std::uint32_t> split(static_cast<std::size_t>(ops::kIqExpertMaskWords), 0);
+        split[0] = 0b01010101;
+        check_padding(totals, bank, rng, 50, split);
+    }
+    for (const int n : full ? std::vector<int>{1, 6, 48, 300} : std::vector<int>{6, 300}) {
         Call call;
         call.tokens = n;
         call.routes = route_count;
@@ -718,7 +774,7 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
         }
         routed_case(totals, bank, call, "local bitset T=" + std::to_string(n), 16, n <= 48);
     }
-    for (const int n : {1, 8, 200}) {
+    for (const int n : full ? std::vector<int>{1, 8, 200} : std::vector<int>{8}) {
         Call call;
         call.tokens = n;
         call.routes = route_count;
@@ -728,9 +784,10 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
         routed_case(totals, bank, call, "mapped host records T=" + std::to_string(n), 12, false);
     }
     {
-        // 4096 columns, half of them also routing to one hot expert (a 2048-column expert).
+        // 4096 columns (200 for --sanitizer), half of them also routing to one hot expert, which
+        // the wide route splits over several 64-column jobs.
         Call call;
-        call.tokens = ops::kIqExpertsMaxTokens;
+        call.tokens = full ? ops::kIqExpertsMaxTokens : 200;
         call.routes = route_count;
         fill_activations(call, rng);
         fill_random_routes(call, expert_count, rng);
@@ -742,7 +799,8 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
             }
             if (!present) { call.experts[static_cast<std::size_t>(t) * route_count + 2] = hot; }
         }
-        routed_case(totals, bank, call, "prefill T=4096 (hot expert)", 16, false);
+        routed_case(totals, bank, call,
+                    "prefill T=" + std::to_string(call.tokens) + " (hot expert)", 16, false);
     }
 }
 
@@ -909,6 +967,10 @@ int main(int argc, char** argv) {
                            v);
                 }
             }
+            // The local-expert bitset of helper-split rounds, records in mapped host memory and
+            // an expert split over several jobs.
+            run_special({IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M}, IqExpertRouting::Target, seed,
+                        totals, SpecialScope::Sanitizer);
         } else {
             const std::vector<int> full     = {1,  2,  3,  4,  5,   6,   8,   12,  16,   24,  36,
                                                48, 49, 64, 96, 128, 129, 200, 512, 1000, 4096};

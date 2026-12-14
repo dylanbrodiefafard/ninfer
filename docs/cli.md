@@ -160,7 +160,7 @@ The RTX 5090 tree investigation is in
 | `--max-context N` | per-sequence logical context ceiling | `2048` |
 | `--kv-capacity N\|auto` | explicit shared KV capacity, or automatic sizing for the selected target (see [Context and memory](#context-and-memory)) | `auto` |
 | `--kv-capacity-headroom MiB` | device memory qwen3.8-27b leaves free when sizing `--kv-capacity auto`; requires `auto` | `32` |
-| `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
+| `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes; Qwen targets also use it for live suspension and output windows up to 8192 tokens; DeepSeek-V4.1-Flash: retained lanes only, at most 16384 (8192 recommended) | `off` |
 | `--kv-idle-timeout SECONDS` | Flash-Next RAM tier: evict retained idle lanes after this many seconds, except the most recently idle lane; `0` disables | `30` with Flash-Next RAM enabled; otherwise `0` |
 | `--kv-idle-headroom TOKENS` | Flash-Next idle expiry stops once the expert cache can hold its flex demand plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-ram-system-prompts N` | Retain up to N rendered system prefixes inside the RAM budget; nonzero requires RAM capacity | `0` |
@@ -185,6 +185,7 @@ The RTX 5090 tree investigation is in
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | qwen3.8-flash-next: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. deepseek-v4.1-flash: N MiB of unlocked host RAM holding the Engram table's highest-ranked rows (`off` holds none). qwen3.8-27b rejects it | `off`; deepseek-v4.1-flash 4096 |
+| `--prefill-mode full\|replay` | deepseek-v4.1-flash only (other targets reject it): `full` runs all 40 layers over every prompt token; `replay` is experimental, approximate decoder SWA bounded replay and rejects `--expert-helper-pci`: for a prompt longer than 128 tokens, the encoder (layers 0–19) and layer 20's compressed KV and index keys run over every token and the decoder (layers 20–39) only over the last 128, whose sliding windows are truncated at the first of them. The model was post-trained on this truncation; its quality on this pruned build is under qualification. Prompts of at most 128 tokens, decode, verification and `score` are unchanged ([semantics](#deepseek-v41-flash-bounded-replay-prefill)) | `full` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default. Repeatable once with a distinct address; two addresses resolve roles; Flash-Next refuses two-helper execution and DeepSeek runs it, unqualified, on qualifying links ([expert helper](#experimental-flash-next-expert-helper)) | unset |
 | `--expert-helper-roles auto\|ordered` | With two `--expert-helper-pci` addresses only (rejected otherwise): `auto` makes the helper with the faster PCIe path hot (first address on a tie); `ordered` makes the first address hot and fails if its path is slower | `auto` with two addresses |
 | `--expert-flex-mirrors` | Unqualified DeepSeek-V4.1-Flash experiment with static helpers or the adaptive pair candidate: mirror hot helper-owned records on the RTX 5090 in wholly unreserved 65,536-token KV extents. Requires at least one extent and a compatible helper record. KV takes an extent back before reservation, without moving the durable copy. Decode and verification can use the mirrors, not prefill. Other targets reject this flag | off |
@@ -193,9 +194,9 @@ The RTX 5090 tree investigation is in
 | `--expert-residency-hysteresis RATIO` | adaptive only: an exchange needs the promoted record's rate at least `RATIO` times the demoted one's (plus 16 lookups); at least 1 | `1.25` |
 | `--expert-residency-gen5-rate N` | adaptive only: 5090 <-> RAM exchanges started per settled boundary (0 stops them) | `1` |
 | `--expert-residency-x4-rate N` | adaptive with a helper only: exchanges touching the helper started per settled boundary (0 stops them) | `1` |
-| `--expert-residency-gate on\|off` | Flash-Next adaptive only: with `on`, start 5090 <-> helper exchanges only while the helper's busy time exceeds the 5090's by 5%. Rejected for DeepSeek, which never plans direct exchanges between GPUs | `on` |
-| `--expert-route-profile PATH` | Flash-Next and DeepSeek-V4.1-Flash: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
-| `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL to a regular file (not a symlink); see [format and collection](serving.md#flash-next-traffic-telemetry) | unset |
+| `--expert-residency-gate on\|off` | Flash-Next adaptive only: with `on`, start 5090 <-> helper exchanges only while the helper's busy time exceeds the 5090's by 5%. Rejected for DeepSeek, which uses its own movement policy | `on` |
+| `--expert-route-profile PATH` | Flash-Next and DeepSeek-V4.1-Flash: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH`; see [format and collection](serving.md#speculation-and-route-telemetry) | unset |
+| `--speculation-log PATH` | Flash-Next DFlash2 or DeepSeek-V4.1-Flash DSpark: append numeric lane-round, batch-timing and request statistics as JSONL to a regular file (not a symlink); see [format and collection](serving.md#speculation-and-route-telemetry) | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. Other targets reject it | `a8` |
 | `--capture-context-checkpoint` | pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
@@ -331,9 +332,10 @@ counts and lets either class replace a less valuable one; a decode/verification 
 mirrored expert runs on the RTX 5090 instead. KV takes the lowest extents back first, whatever
 they hold, so both classes shrink as the KV pool fills. KV/cache pressure does not itself change
 helper ownership; adaptive residency can change it based on live lookups.
-DeepSeek does not maintain mirrors or flex slots; adaptive residency exchanges records between host
-RAM and either GPU's fixed slots. `--expert-route-profile PATH` writes statistics and
-is **not** a helper placement input flag.
+DeepSeek's adaptive pair can exchange durable records and mirror them on the peer bank. With
+`--expert-flex-mirrors`, static helpers or the adaptive pair can also mirror records in wholly
+unreserved primary KV extents. Prefill uses durable records only. `--expert-route-profile PATH`
+writes statistics and is **not** a helper placement input flag.
 There is no runtime profile JSON sidecar. Startup verifies byte-preserving uploads and a
 cross-device nonce before readiness; missing/unsupported devices, allocation, registration or
 exchange errors fail startup without CUDA-only fallback. Startup sizes the helper's expert bank
@@ -363,7 +365,8 @@ numerical comparisons and diagnostics. The prepared prompt must fit
 `--max-context`; generation stops at the remaining context capacity when necessary.
 
 DeepSeek-V4.1-Flash caps `--max-context` at 1,048,576 tokens and `--kv-capacity` at 3,000,000
-shared tokens. It uses model-defined state formats, not `--kv-dtype`. Auto reserves one max
+shared tokens. The model defines its KV and state formats, so `--kv-dtype` accepts only its
+default `nvfp4`, which selects nothing for DeepSeek; `bf16` and `int8` are rejected. Auto reserves one max
 context rounded up to 64-token pages for each lane (one lane in the CLI). In
 [`ninfer-serve`](serving.md#execution-behavior), DeepSeek allows `--max-concurrency 1..16`;
 Qwen remains at `1..12`. If the total exceeds 46,875 pages (3,000,000 tokens), choose an
@@ -372,14 +375,27 @@ pool is rounded up once to 64-token pages. DeepSeek admits requests only when it
 output through completion. Adaptive DSpark gives each request the widest measured arm of the
 running batch size's table under its own ceiling, with the request-local acceptance step-down
 described for Flash-Next below. A round drafts the widest extent any row's own arm, output limit and
-reservation allow, and every row drafts that width as far as its own limit allows: the round's drafter,
-routed experts, projections and head already cover every row's columns, and a row's unverified
-columns would save only their attention, index selection and state writes. Only a row that ran
+reservation allow, and every row drafts that width as far as its own limit allows. Dense projections
+and the drafter still cover padding columns; without helpers the router also suppresses their
+routed-expert work. Helper-enabled forwards still route padding. Only a row that ran
 its own unclipped arm observes the table. The table follows the helper count: with two
 `--expert-helper-pci` addresses adaptive DSpark defaults to K5 at batch size 1 and K3 at 2–3 and
 runs without drafting from 4 up, where served prose lost 10–19% to plain decode (served on the
 pair: code +42%/+30%/+18% and prose +3%/−3%/−3% at batch sizes 1/2/3); otherwise it uses the
-bring-up table and runs K0 at the unmeasured batch sizes 13–16. An explicit fixed K1–5 is not limited by the adaptive table.
+bring-up table and runs K0 at the unmeasured batch sizes 13–16. An explicit fixed K1–5 is not
+limited by the adaptive table.
+A request that allows prefix reuse leaves its lane retained at the exact state of its prompt and
+output; a later prompt that extends exactly those tokens by at least one token prefills only the
+extension. The lane also keeps a turn checkpoint one token before its prompt's end, so a prompt
+that diverges at the previous prompt's last token (a re-rendered reply, dropped reasoning, a
+regenerated reply) prefills from there; one that diverges earlier runs cold.
+The RAM tier is opt-in: `--kv-ram-capacity N` (8192 MiB recommended, at most 16384) stores a
+retained lane in pinned host RAM before admission releases it, and a later prompt that extends its
+frontier or turn checkpoint restores it exactly; `--kv-disk-capacity` and `--kv-disk-location` add
+the SSD tier behind it ([serving](serving.md#execution-behavior)). `--kv-ram-system-prompts N`
+keeps up to N RAM-only system-prefix entries, so a new conversation that shares only the system
+turn and tools prefills only its own turns. `--kv-idle-timeout` and `--kv-idle-headroom` are
+rejected.
 
 **qwen3.8-27b.** `--kv-capacity N` controls the shared physical Main Text KV pool independently
 and is rounded up to the 64-token page size. `--kv-capacity auto` loads the selected weights,
@@ -612,6 +628,25 @@ growth.
 
 All weight, sequence, workspace, request-transient, and graph allocations are released when the
 Engine is destroyed.
+
+## DeepSeek-V4.1-Flash bounded-replay prefill
+
+`--prefill-mode replay` requires helper-free execution and follows the technical report's decoder
+SWA bounded replay. The decoder's
+global KV (layer 20's compressed rows and index keys, reused by layers 21–39) depends only on the
+encoder's output, so a replayed prompt stores exactly the global KV, encoder sliding-window rings,
+compressor state and Engram history a full prefill stores. Only the decoder's sliding-window rings
+over the last 128 positions, the DSpark drafter's rings built from them, and the first sampled token
+are approximate. A prompt that spans several 16,384-token super-chunks leaves its last 128 tokens
+to the final super-chunk. An append to a sequence that already holds positions replays its own last
+128 tokens when it has at least that many, and otherwise runs the full forward over the held
+decoder state. With `--kv-ram-system-prompts`, the system prefix completes its own replay at its
+frontier, so the stored entry is the state the cold prefill continues from. Retained lanes, turn
+checkpoints and RAM/SSD entries hold the replayed state; a turn checkpoint resumes a regenerated
+reply through a one-token forward over the decoder tail's rows, equal to the cold prompt in exact
+arithmetic but not necessarily bit for bit. Expect about half the prefill work for prompts much longer than 128
+tokens; the gain is smaller at a few thousand tokens, where the 128-token decoder tail still reads
+the decoder's expert weights once.
 
 ## Constrained output
 

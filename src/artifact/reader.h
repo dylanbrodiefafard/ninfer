@@ -251,6 +251,8 @@ public:
     // Reads selected bytes; the artifact must remain immutable during use.
     [[nodiscard]] std::string
     tensor_content_identity(std::span<const TensorContentSelection> selections) const;
+    // tensor_content_identity of every tensor, whole: the identity of all numerical content.
+    [[nodiscard]] std::string all_tensors_content_identity() const;
     const std::vector<ObjectDescriptor>& objects() const noexcept;
     const ObjectDescriptor* find(std::string_view name) const noexcept;
 

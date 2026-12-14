@@ -16,8 +16,7 @@ namespace ninfer::ops::detail {
 namespace {
 
 using IqPartition =
-    MoePartitionGeometry<kIqExpertsPerLayer, kIqExpertRoutesPerToken, kIqPartitionMaxTokens>;
-static_assert(kMoePartitionInactiveExpert == kIqPartitionInactiveExpert);
+    MoePartitionGeometry<kIqExpertsPerLayer, kIqExpertRoutesPerToken, kIqPartitionMaxTokens, true>;
 
 constexpr int kGroups          = kIqExpertHidden / 32;
 constexpr int kPairThreads     = 128;
@@ -301,7 +300,7 @@ __global__ void __launch_bounds__(kThreads)
                 for (int i = 0; i < kIqExpertRoutesPerToken; ++i) {
                     const int out    = row * kIqExpertRoutesPerToken + i;
                     const bool local = (owned & (1U << i)) == 0U;
-                    request.ids[out] = local ? kIqPartitionInactiveExpert : routes[i];
+                    request.ids[out] = local ? kInactiveExpertRoute : routes[i];
                     request.weights[out] =
                         local ? 0.0F : weights[thread * kIqExpertRoutesPerToken + i];
                 }
@@ -348,9 +347,9 @@ __global__ void __launch_bounds__(kMoePrefillRoutesThreads)
 #pragma unroll
     for (int slot = 0; slot < kIqExpertRoutesPerToken; ++slot) {
         const int i       = token * kIqExpertRoutesPerToken + slot;
-        const int expert  = moe_clamped_expert<kIqExpertsPerLayer>(ids[i]);
-        const bool owned  = !moe_bit_set(excluded, expert);
-        helper_ids[i]     = owned ? expert : kIqPartitionInactiveExpert;
+        const int expert  = moe_clamped_expert<kIqExpertsPerLayer, true>(ids[i]);
+        const bool owned  = expert >= 0 && !moe_bit_set(excluded, expert);
+        helper_ids[i]     = owned ? expert : kInactiveExpertRoute;
         helper_weights[i] = owned ? weights[i] : 0.0F;
         present |= owned;
     }
@@ -603,7 +602,7 @@ void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float
         return;
     }
     const int entries = tokens * kIqExpertRoutesPerToken;
-    moe_prefill_routes_kernel<kIqExpertsPerLayer>
+    moe_prefill_routes_kernel<kIqExpertsPerLayer, true>
         <<<(entries + kMoePrefillRoutesThreads - 1) / kMoePrefillRoutesThreads,
            kMoePrefillRoutesThreads, 0, stream>>>(expert_ids, route_weights, local_experts,
                                                   helper_ids, helper_weights, entries);
@@ -638,8 +637,8 @@ __global__ void __launch_bounds__(kRouteCountThreads)
     __syncthreads();
     const std::int32_t* ids = expert_ids + layer * layer_stride;
     for (int i = static_cast<int>(threadIdx.x); i < entries; i += kRouteCountThreads) {
-        const int expert = min(max(__ldg(ids + i), 0), kIqExpertsPerLayer - 1);
-        atomicOr(&routed[expert / 32], 1U << (expert % 32));
+        const int expert = moe_clamped_expert<kIqExpertsPerLayer, true>(__ldg(ids + i));
+        if (expert >= 0) { atomicOr(&routed[expert / 32], 1U << (expert % 32)); }
     }
     __syncthreads();
     const int expert = static_cast<int>(threadIdx.x);

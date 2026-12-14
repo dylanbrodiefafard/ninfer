@@ -1,5 +1,5 @@
 #include "ninfer/engine.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
+#include "runtime/kv_tiers/kv_disk_cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1508,7 +1508,7 @@ enum class RestoreFault { CorruptPage, HostMetadata, SetupMetadata, CopyEvent };
 
 int exercise_corrupt_restore_falls_back(const char* artifact, bool dflash = false,
                                         RestoreFault fault = RestoreFault::CorruptPage) {
-    using Disk = ninfer::targets::qwen3_6::detail::KVDiskCache;
+    using Disk = ninfer::runtime::kv_tiers::KVDiskCache;
     for (std::uint32_t concurrency : {1U, 2U, 3U, 4U}) {
         const auto disk_dir = make_disk_dir("corrupt-restore");
         auto options        = [&](std::uint32_t lanes) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/kv_tiers/reuse_readiness.h"
+
 #include <ninfer/targets/qwen3_6/frontend.h>
 
 #include <array>
@@ -45,10 +47,7 @@ struct VisionItem {
     std::vector<TokenSpan> token_spans;
 };
 
-enum class RewriteCheckpointKind : std::uint8_t {
-    TurnClosure,
-    ResponseReplay,
-};
+using RewriteCheckpointKind = runtime::kv_tiers::RewriteCheckpointKind;
 
 struct RewriteCheckpointSpec {
     RewriteCheckpointKind kind = RewriteCheckpointKind::TurnClosure;
@@ -89,7 +88,7 @@ struct PreparedPromptData {
     bool starts_in_reasoning = false;
     bool tool_output_enabled = false;
     std::shared_ptr<const TokenGrammarData> token_grammar;
-    std::shared_ptr<const GenerationRecoveryContext> generation_recovery;
+    std::shared_ptr<const runtime::GenerationRecoveryContext> generation_recovery;
     PrepareStats prepare;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;

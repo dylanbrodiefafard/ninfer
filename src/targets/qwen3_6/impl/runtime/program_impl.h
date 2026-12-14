@@ -601,13 +601,14 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         const KvCacheStorage kv_cache = kv_dtype == DType::BF16 ? KvCacheStorage::BFloat16
                                         : kv_dtype == DType::U8 ? KvCacheStorage::Nvfp4
                                                                 : KvCacheStorage::Int8Group64;
-        qwen3_6::detail::DiskOpenConfig disk;
+        runtime::kv_tiers::DiskOpenConfig disk;
         disk.location       = plan.kv_disk_location;
         disk.capacity_bytes = kv_disk_capacity_bytes;
         disk.compress       = plan.kv_disk_compress;
         disk.max_context    = capacity;
         disk.ram            = kv_ram_cache_ ? &*kv_ram_cache_ : nullptr;
-        disk.fingerprint    = qwen3_6::detail::make_disk_fingerprint(
+        disk.identity_codec = &qwen3_6::detail::prefix_identity_codec();
+        disk.fingerprint    = runtime::kv_tiers::make_disk_fingerprint(
             plan.model_id, plan.weights_id, plan.artifact_tensor_identity, kv_cache,
             speculative_backend, text_pool, backend_pool, &decoder->linear_attention,
             dflash ? &dflash->local : nullptr,
@@ -624,9 +625,10 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     }
     // Rewrite captures always pass through staging, so its events exist from startup.
     if (staging_hidden.data != nullptr) {
-        qwen3_6::detail::create_cache_cuda_event(&staging_.d2d_done, cudaEventDisableTiming);
+        runtime::kv_tiers::create_cache_cuda_event(&staging_.d2d_done, cudaEventDisableTiming);
         try {
-            qwen3_6::detail::create_cache_cuda_event(&staging_.copies_done, cudaEventDisableTiming);
+            runtime::kv_tiers::create_cache_cuda_event(&staging_.copies_done,
+                                                       cudaEventDisableTiming);
         } catch (...) {
             (void)cudaEventDestroy(staging_.d2d_done);
             staging_.d2d_done = nullptr;
@@ -634,7 +636,8 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         }
     }
     try {
-        qwen3_6::detail::create_cache_cuda_event(&copy_hold_cancel_fence_, cudaEventDisableTiming);
+        runtime::kv_tiers::create_cache_cuda_event(&copy_hold_cancel_fence_,
+                                                   cudaEventDisableTiming);
     } catch (...) {
         if (staging_.copies_done != nullptr) {
             (void)cudaEventDestroy(staging_.copies_done);
@@ -706,7 +709,7 @@ ProgramImplCore::execution_window(std::uint32_t prompt_tokens, std::uint32_t out
     result.admission.backend_kv_pages =
         std::max(result.admission.backend_kv_pages, minimum.backend_kv_pages);
     if (kv_ram_cache_) {
-        result.suspension_bytes = qwen3_6::detail::KVRamCache::live_image_budget(
+        result.suspension_bytes = runtime::kv_tiers::KVRamCache::live_image_budget(
             decoder->text_kv.pool(), (backend_kv_cache() ? &backend_kv_cache()->pool() : nullptr),
             result.admission.main_kv_pages, result.admission.backend_kv_pages, frontier + 1ULL,
             identity_extra_bytes + 13ULL * (frontier + 1ULL),
@@ -886,10 +889,10 @@ bool ProgramImplCore::start_suspend(std::uint32_t lane, std::uint64_t owner) {
         }
         source.live_reserved_tail_bytes = tail_bytes;
         auto result                     = kv_ram_cache_.value().capture(source);
-        if (result.status == qwen3_6::detail::RamCaptureStatus::Oversize) {
+        if (result.status == runtime::kv_tiers::RamCaptureStatus::Oversize) {
             kv_ram_cache_.value().record_drop();
         }
-        if (result.status != qwen3_6::detail::RamCaptureStatus::Captured) {
+        if (result.status != runtime::kv_tiers::RamCaptureStatus::Captured) {
             CUDA_CHECK(cudaStreamSynchronize(device.copy_stream));
             suspended_requests_.erase(it);
             return false;
@@ -975,7 +978,7 @@ bool ProgramImplCore::start_resume(std::uint32_t lane, std::uint64_t owner,
         if (kv.backend) {
             kv.backend->materialize_pages(host_view.backend_pages, device.copy_stream);
         }
-        qwen3_6::detail::RamRestoreTarget target;
+        runtime::kv_tiers::RamRestoreTarget target;
         target.text_dst_pages    = host_view.text_pages;
         target.backend_dst_pages = host_view.backend_pages;
         target.text              = &kv.text;
@@ -1173,7 +1176,17 @@ bool ProgramImplCore::can_admit_lane_after_releasing(
         request.lifecycle == Lifecycle::Pending) {
         return false;
     }
+    return kv_fits_after_releasing(lane,
+                                   {.active_lanes     = 1,
+                                    .main_kv_pages    = plan.impl_->text_kv_page_entitlement,
+                                    .backend_kv_pages = plan.impl_->backend_kv_page_entitlement},
+                                   release_lanes);
+}
 
+bool ProgramImplCore::kv_fits_after_releasing(
+    std::uint32_t lane, const runtime::AdmissionResources& resources,
+    std::span<const std::uint32_t> release_lanes) const noexcept {
+    if (lane >= max_concurrency) { return false; }
     std::uint32_t reclaimable_text    = 0;
     std::uint32_t reclaimable_backend = 0;
     for (const std::uint32_t other : release_lanes) {
@@ -1201,16 +1214,36 @@ bool ProgramImplCore::can_admit_lane_after_releasing(
     const SequenceState& sequence = sequences[lane];
     const std::uint32_t old_text  = sequence.kv ? sequence.kv->text.page_entitlement() : 0;
     if (!can_replace(decoder->text_kv.pool(), old_text, reclaimable_text,
-                     plan.impl_->text_kv_page_entitlement)) {
+                     resources.main_kv_pages)) {
         return false;
     }
 
     const qwen3_6::PagedKVCache* backend = backend_kv_cache();
-    if (backend == nullptr) { return plan.impl_->backend_kv_page_entitlement == 0; }
+    if (backend == nullptr) { return resources.backend_kv_pages == 0; }
     const std::uint32_t old_backend =
         sequence.kv && sequence.kv->backend ? sequence.kv->backend->page_entitlement() : 0;
     return can_replace(backend->pool(), old_backend, reclaimable_backend,
-                       plan.impl_->backend_kv_page_entitlement);
+                       resources.backend_kv_pages);
+}
+
+bool ProgramImplCore::retained_lane_extended_by(std::uint32_t lane,
+                                                const RequestPlan& plan) const noexcept {
+    // Only a VRAM reuse of this lane's own state keeps it; a cold or reset plan (including a
+    // forced cold prefill over an extending prompt) overwrites the retained conversation.
+    if (!has_retained_lane(lane) || plan.impl_ == nullptr ||
+        plan.impl_->reuse_source != PrefixReuseSource::VramResident ||
+        plan.impl_->reuse == ReusePath::FullReset) {
+        return false;
+    }
+    const SequenceState& sequence = sequences[lane];
+    // A preserve-off next turn rewrites the previous reasoning, so it extends the previous
+    // prompt only through its turn-closure checkpoint.
+    const std::uint32_t previous =
+        sequence.closure_frontier != 0
+            ? std::min(requests[lane].prompt_tokens, sequence.closure_frontier)
+            : requests[lane].prompt_tokens;
+    // A VRAM plan reuses a prefix of the lane's ledger, which begins with its prompt.
+    return previous != 0 && plan.impl_->summary.reusable_prompt_tokens >= previous;
 }
 
 runtime::AdmissionResources ProgramImplCore::admission_capacity() const noexcept {
@@ -2332,7 +2365,7 @@ void ProgramImplCore::capture_system_prompt(SequenceState& sequence,
     try {
         qwen3_6::detail::ResidentPrefixIdentity identity = sequence.prefix_identity;
         identity.truncate(frontier + 1);
-        qwen3_6::detail::RamCaptureSource source;
+        runtime::kv_tiers::RamCaptureSource source;
         source.system_prompt           = true;
         source.execution_frontier      = frontier;
         source.ledger_frontier         = frontier + 1;
@@ -2343,7 +2376,11 @@ void ProgramImplCore::capture_system_prompt(SequenceState& sequence,
         source.identity = &identity;
         source.hash_f =
             sequence.prefix_hashes.at(sequence.ledger, sequence.prefix_identity, frontier);
-        if (ram.has_system_prompt(staged.prompt, source.hash_f)) { return; }
+        if (staged.prompt.system_prompt_frontier &&
+            ram.has_system_prompt(qwen3_6::detail::prefix_query(staged.prompt, {}),
+                                  *staged.prompt.system_prompt_frontier, source.hash_f)) {
+            return;
+        }
         source.text       = &kv.text;
         source.text_pool  = &decoder->text_kv.pool();
         source.text_pages = ninfer::pages_for_tokens(frontier);
@@ -2363,25 +2400,25 @@ void ProgramImplCore::capture_system_prompt(SequenceState& sequence,
         source.stream = device.copy_stream;
         for (;;) {
             const auto captured = ram.capture(source);
-            if (captured.status == qwen3_6::detail::RamCaptureStatus::Captured) {
+            if (captured.status == runtime::kv_tiers::RamCaptureStatus::Captured) {
                 // The next compute may overwrite GDN/cyclic state or the last copied KV page.
                 // The copy stream owns any H2D readers; compute waits before reusing those bytes.
                 ram.wait_entry_copies_on_stream(captured.entry_id, device.stream);
                 return;
             }
-            if (captured.status == qwen3_6::detail::RamCaptureStatus::Oversize) {
+            if (captured.status == runtime::kv_tiers::RamCaptureStatus::Oversize) {
                 ram.record_drop();
                 return;
             }
-            if (captured.status == qwen3_6::detail::RamCaptureStatus::Dropped) { return; }
+            if (captured.status == runtime::kv_tiers::RamCaptureStatus::Dropped) { return; }
             if (ram.retired_fence_pending()) {
                 ram.record_drop();
                 return;
             }
             if (kv_disk_cache_) {
                 const auto reclaimed = kv_disk_cache_->reclaim_ram_entry(false, {});
-                if (reclaimed == qwen3_6::detail::RamReclaim::Evicted ||
-                    reclaimed == qwen3_6::detail::RamReclaim::Retry) {
+                if (reclaimed == runtime::kv_tiers::RamReclaim::Evicted ||
+                    reclaimed == runtime::kv_tiers::RamReclaim::Retry) {
                     continue;
                 }
             } else {
@@ -2406,7 +2443,7 @@ bool ProgramImplCore::capture_cuts_at_rewrite(const SequenceState& sequence) con
            checkpoint.frontier < sequence.prefix_identity.size();
 }
 
-qwen3_6::detail::RamCaptureSource
+runtime::kv_tiers::RamCaptureSource
 ProgramImplCore::ram_capture_source(SequenceState& sequence,
                                     qwen3_6::detail::ResidentPrefixIdentity& cut_identity,
                                     CacheCaptureMode mode) {
@@ -2416,7 +2453,7 @@ ProgramImplCore::ram_capture_source(SequenceState& sequence,
     if (mode == CacheCaptureMode::ReachableTurn && capture_cuts_at_rewrite(sequence)) {
         return cut_ram_capture_source(sequence, cut_identity);
     }
-    qwen3_6::detail::RamCaptureSource source;
+    runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier      = sequence.execution_frontier;
     source.ledger_frontier         = sequence.ledger_frontier;
     source.rope_delta              = sequence.rope_delta;
@@ -2449,7 +2486,7 @@ ProgramImplCore::ram_capture_source(SequenceState& sequence,
         // The host tier reads the image on the copy stream after its fence.
         const ContextCheckpointHead& image = sequence.rewrite_image;
         source.rewrite_checkpoint_hidden   = &sequence.rewrite_checkpoint_hidden;
-        source.rewrite_state               = qwen3_6::detail::RewriteStateHostSource{
+        source.rewrite_state               = runtime::kv_tiers::RewriteStateHostSource{
             .conv        = image.conv.data(),
             .recurrent   = image.recurrent.data(),
             .dflash      = image.dflash ? image.dflash.data() : nullptr,
@@ -2458,7 +2495,7 @@ ProgramImplCore::ram_capture_source(SequenceState& sequence,
     }
     source.ladder_heads.reserve(sequence.context_checkpoints.size());
     for (const ContextCheckpointHead& head : sequence.context_checkpoints) {
-        RamLadderHead view;
+        runtime::kv_tiers::RamLadderHead view;
         view.frontier    = head.frontier;
         view.hash        = head.hash;
         view.kind        = head.kind;
@@ -2493,7 +2530,7 @@ ProgramImplCore::ram_capture_source(SequenceState& sequence,
 // The lane as of its turn checkpoint F: ledger, KV and identity end at F (plus the one ledger
 // slot a committed lane keeps past its execution frontier), the checkpoint state and hidden are
 // the current set, and no rewrite set or later head is stored.
-qwen3_6::detail::RamCaptureSource
+runtime::kv_tiers::RamCaptureSource
 ProgramImplCore::cut_ram_capture_source(SequenceState& sequence,
                                         qwen3_6::detail::ResidentPrefixIdentity& cut_identity) {
     // The caller has established the retained bundle; value() throws if that contract is broken.
@@ -2502,7 +2539,7 @@ ProgramImplCore::cut_ram_capture_source(SequenceState& sequence,
     cut_identity                 = sequence.prefix_identity;
     cut_identity.truncate(frontier + 1);
 
-    qwen3_6::detail::RamCaptureSource source;
+    runtime::kv_tiers::RamCaptureSource source;
     source.execution_frontier = frontier;
     source.ledger_frontier    = frontier + 1;
     source.rope_delta         = sequence.rope_delta;
@@ -2531,7 +2568,7 @@ ProgramImplCore::cut_ram_capture_source(SequenceState& sequence,
     const ContextCheckpointHead& image = sequence.rewrite_image;
     source.gdn                         = &decoder->linear_attention;
     source.gdn_current_slot = LinearStateSlots::current_state_slot(sequence.lane, max_concurrency);
-    source.current_state    = qwen3_6::detail::RewriteStateHostSource{
+    source.current_state    = runtime::kv_tiers::RewriteStateHostSource{
         .conv        = image.conv.data(),
         .recurrent   = image.recurrent.data(),
         .dflash      = image.dflash ? image.dflash.data() : nullptr,
@@ -2540,7 +2577,7 @@ ProgramImplCore::cut_ram_capture_source(SequenceState& sequence,
     source.tail_hidden = &sequence.rewrite_checkpoint_hidden;
     for (const ContextCheckpointHead& head : sequence.context_checkpoints) {
         if (head.frontier > frontier) { continue; }
-        RamLadderHead view;
+        runtime::kv_tiers::RamLadderHead view;
         view.frontier    = head.frontier;
         view.hash        = head.hash;
         view.kind        = head.kind;
@@ -2579,16 +2616,16 @@ bool ProgramImplCore::capture_retained_lane(std::uint32_t lane, std::uint64_t* r
     if (ram_entry_id != nullptr) { *ram_entry_id = 0; }
     if (deferred != nullptr) { *deferred = false; }
     if (!kv_ram_cache_ || !retained_lane_cache_writable(lane)) { return true; }
-    qwen3_6::detail::KVRamCache& ram   = *kv_ram_cache_;
-    qwen3_6::detail::KVDiskCache* disk = kv_disk_cache_ ? &*kv_disk_cache_ : nullptr;
+    runtime::kv_tiers::KVRamCache& ram   = *kv_ram_cache_;
+    runtime::kv_tiers::KVDiskCache* disk = kv_disk_cache_ ? &*kv_disk_cache_ : nullptr;
     device.order_copy_after_compute();
-    qwen3_6::detail::RamCaptureSource source;
+    runtime::kv_tiers::RamCaptureSource source;
     qwen3_6::detail::ResidentPrefixIdentity cut_identity;
     try {
         source = ram_capture_source(sequences[lane], cut_identity, mode);
         for (;;) {
             const auto result = ram.capture(source);
-            if (result.status == qwen3_6::detail::RamCaptureStatus::Captured) {
+            if (result.status == runtime::kv_tiers::RamCaptureStatus::Captured) {
                 if (disk != nullptr) {
                     disk->note_ram_resident(result.entry_id, source.disk_entry_id);
                     // Write the new entry behind on the disk worker so that a later
@@ -2599,19 +2636,19 @@ bool ProgramImplCore::capture_retained_lane(std::uint32_t lane, std::uint64_t* r
                 if (ram_entry_id != nullptr) { *ram_entry_id = result.entry_id; }
                 return true;
             }
-            if (result.status == qwen3_6::detail::RamCaptureStatus::Oversize) {
+            if (result.status == runtime::kv_tiers::RamCaptureStatus::Oversize) {
                 ram.record_drop();
                 return false;
             }
-            if (result.status == qwen3_6::detail::RamCaptureStatus::Dropped) { return false; }
+            if (result.status == runtime::kv_tiers::RamCaptureStatus::Dropped) { return false; }
             if (disk != nullptr) {
                 const auto reclaimed = disk->reclaim_ram_entry(may_block, attempt_ram_ids);
-                if (reclaimed == qwen3_6::detail::RamReclaim::Evicted ||
-                    reclaimed == qwen3_6::detail::RamReclaim::Retry) {
+                if (reclaimed == runtime::kv_tiers::RamReclaim::Evicted ||
+                    reclaimed == runtime::kv_tiers::RamReclaim::Retry) {
                     continue;
                 }
                 // Not a drop: the caller retries once the disk worker's spill lands.
-                if (reclaimed == qwen3_6::detail::RamReclaim::Pending) {
+                if (reclaimed == runtime::kv_tiers::RamReclaim::Pending) {
                     if (deferred != nullptr) { *deferred = true; }
                     return false;
                 }
@@ -2779,12 +2816,11 @@ bool ProgramImplCore::select_imported_checkpoint(std::uint32_t frontier,
     return true;
 }
 
-void ProgramImplCore::install_ram_context_checkpoints(SequenceState& sequence,
-                                                      const qwen3_6::detail::RamRestoredHost& host,
-                                                      std::uint64_t entry_id,
-                                                      std::uint32_t reuse_base, bool live_restore) {
+void ProgramImplCore::install_ram_context_checkpoints(
+    SequenceState& sequence, const runtime::kv_tiers::RamRestoredHost& host, std::uint64_t entry_id,
+    std::uint32_t reuse_base, bool live_restore) {
     if (!kv_ram_cache_) { throw std::logic_error("RAM checkpoint install requires a RAM tier"); }
-    qwen3_6::detail::KVRamCache& ram = *kv_ram_cache_;
+    runtime::kv_tiers::KVRamCache& ram = *kv_ram_cache_;
     std::vector<ContextCheckpointHead> heads;
     heads.reserve(host.ladder_images.size());
     std::vector<std::uint8_t> selected(context_marks.size() + 1, 0);
@@ -2793,7 +2829,7 @@ void ProgramImplCore::install_ram_context_checkpoints(SequenceState& sequence,
     std::vector<cudaEvent_t> fences;
     fences.reserve(host.ladder_images.size());
     try {
-        for (const qwen3_6::detail::RamLadderImage& image : host.ladder_images) {
+        for (const runtime::kv_tiers::RamLadderImage& image : host.ladder_images) {
             // Occupy keeps only heads at or before the restored base.
             if (image.frontier > reuse_base) { continue; }
             if (!live_restore &&
@@ -3014,13 +3050,13 @@ void ProgramImplCore::restore_rewrite_checkpoint_state(SequenceState& sequence) 
     record_context_checkpoint_head_use(image, device.stream);
 }
 
-qwen3_6::detail::RewriteStateHostTarget
+runtime::kv_tiers::RewriteStateHostTarget
 ProgramImplCore::rewrite_state_host_target(SequenceState& sequence) {
     // Tier restores overwrite the image by stream-ordered host copies after its fence and
     // re-record the fence after them, so staging no longer matches it.
     ContextCheckpointHead& image = sequence.rewrite_image;
     ++sequence.rewrite_image_generation;
-    return qwen3_6::detail::RewriteStateHostTarget{
+    return runtime::kv_tiers::RewriteStateHostTarget{
         .conv        = image.conv.data(),
         .recurrent   = image.recurrent.data(),
         .dflash      = image.dflash ? image.dflash.data() : nullptr,
@@ -3201,7 +3237,7 @@ void ProgramImplCore::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_
                                         const RequestPlan& plan) {
     if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
     if (!kv_ram_cache_) { throw std::logic_error("RAM restore requires an enabled RAM tier"); }
-    qwen3_6::detail::KVRamCache& ram = *kv_ram_cache_;
+    runtime::kv_tiers::KVRamCache& ram = *kv_ram_cache_;
     if (plan.impl_ == nullptr) { throw std::invalid_argument("request plan is empty"); }
     const RequestPlanImpl& request_plan = *plan.impl_;
     if (request_plan.reuse == ReusePath::FullReset || request_plan.ram_entry_id != entry_id ||
@@ -3240,7 +3276,7 @@ void ProgramImplCore::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_
         kv.text.materialize_pages(text_pages, device.copy_stream);
         if (kv.backend) { kv.backend->materialize_pages(backend_pages, device.copy_stream); }
 
-        qwen3_6::detail::RamRestoreTarget target;
+        runtime::kv_tiers::RamRestoreTarget target;
         target.text_dst_pages    = text_pages;
         target.backend_dst_pages = backend_pages;
         target.text              = &kv.text;
@@ -3264,7 +3300,10 @@ void ProgramImplCore::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_
         }
         target.stream = device.copy_stream;
 
-        qwen3_6::detail::RamRestoredHost host = ram.unpack_device(entry_id, target);
+        runtime::kv_tiers::RamRestoredHost host = ram.unpack_device(entry_id, target);
+        // Unpacked before any sequence state changes, so a malformed image changes nothing.
+        qwen3_6::detail::ResidentPrefixIdentity identity;
+        identity.unpack(host.identity.data(), host.identity.size());
         reset_gdn_history(sequence.lane);
         sequence.execution_frontier      = host.execution_frontier;
         sequence.ledger_frontier         = host.ledger_frontier;
@@ -3285,7 +3324,7 @@ void ProgramImplCore::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_
         }
         sequence.prefix_hashes.clear();
         sequence.ledger          = std::move(host.ledger);
-        sequence.prefix_identity = std::move(host.identity);
+        sequence.prefix_identity = std::move(identity);
         sequence.disk_entry_id   = host.disk_entry_id;
         sequence.mtp_draft_count = 0;
         sequence.retained        = true;
@@ -3354,13 +3393,13 @@ void ProgramImplCore::finish_ram_restore(std::uint64_t entry_id, runtime::CacheR
     }
 }
 
-qwen3_6::detail::KvRamSnapshot ProgramImplCore::kv_ram_snapshot() const noexcept {
-    return kv_ram_cache_ ? kv_ram_cache_->snapshot() : qwen3_6::detail::KvRamSnapshot{};
+runtime::kv_tiers::KvRamSnapshot ProgramImplCore::kv_ram_snapshot() const noexcept {
+    return kv_ram_cache_ ? kv_ram_cache_->snapshot() : runtime::kv_tiers::KvRamSnapshot{};
 }
 
-qwen3_6::detail::KvRamCopySeconds ProgramImplCore::harvest_kv_ram_copy_seconds() {
+runtime::kv_tiers::KvRamCopySeconds ProgramImplCore::harvest_kv_ram_copy_seconds() {
     return kv_ram_cache_ ? kv_ram_cache_->harvest_copy_seconds()
-                         : qwen3_6::detail::KvRamCopySeconds{};
+                         : runtime::kv_tiers::KvRamCopySeconds{};
 }
 
 void disk_reuse_pages(SpeculativeBackend backend, bool growing_backend, std::uint32_t reuse_base,
@@ -3391,7 +3430,7 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
                                          const RequestPlan& plan) {
     if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
     if (!kv_disk_cache_) { throw std::logic_error("disk restore requires an enabled disk tier"); }
-    qwen3_6::detail::KVDiskCache& disk = *kv_disk_cache_;
+    runtime::kv_tiers::KVDiskCache& disk = *kv_disk_cache_;
     if (plan.impl_ == nullptr) { throw std::invalid_argument("request plan is empty"); }
     const RequestPlanImpl& request_plan = *plan.impl_;
     if (request_plan.reuse == ReusePath::FullReset || request_plan.disk_entry_id != entry_id ||
@@ -3426,7 +3465,7 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
         kv.text.materialize_pages(text_pages, device.copy_stream);
         if (kv.backend) { kv.backend->materialize_pages(backend_pages, device.copy_stream); }
 
-        qwen3_6::detail::DiskRestoreTarget target;
+        runtime::kv_tiers::DiskRestoreTarget target;
         target.text_dst_pages    = text_pages;
         target.backend_dst_pages = backend_pages;
         target.text              = &kv.text;
@@ -3451,10 +3490,13 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
         target.stream               = device.copy_stream;
         target.committed_generation = request_plan.disk_committed_generation;
 
-        std::optional<qwen3_6::detail::DiskRestoredHost> loaded =
+        std::optional<runtime::kv_tiers::DiskRestoredHost> loaded =
             disk.load_host(entry_id, request_plan.disk_committed_generation);
         if (!loaded) { throw std::runtime_error("KV disk restore lost its claimed entry"); }
-        qwen3_6::detail::DiskRestoredHost host = std::move(*loaded);
+        runtime::kv_tiers::DiskRestoredHost host = std::move(*loaded);
+        // Unpacked before any sequence state changes, so a malformed image changes nothing.
+        qwen3_6::detail::ResidentPrefixIdentity identity;
+        identity.unpack(host.identity.data(), host.identity.size());
         // The restore workers decode the entry's checkpoint heads straight into pool heads.
         // Occupy keeps only heads at or before the base, so later ones are never decoded; the
         // planned head goes first so pool exhaustion cannot drop it.
@@ -3466,23 +3508,23 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
         }
         pending_disk_checkpoint_heads_.reserve(host.ladders.size());
         target.checkpoint_images.reserve(host.ladders.size());
-        std::vector<qwen3_6::detail::RamLadderIndex> wanted;
+        std::vector<runtime::kv_tiers::RamLadderIndex> wanted;
         wanted.reserve(host.ladders.size());
-        for (const qwen3_6::detail::RamLadderIndex& ladder : host.ladders) {
+        for (const runtime::kv_tiers::RamLadderIndex& ladder : host.ladders) {
             if (ladder.frontier == request_plan.reuse_base) { wanted.push_back(ladder); }
         }
-        for (const qwen3_6::detail::RamLadderIndex& ladder : host.ladders) {
+        for (const runtime::kv_tiers::RamLadderIndex& ladder : host.ladders) {
             if (ladder.frontier < request_plan.reuse_base) { wanted.push_back(ladder); }
         }
         std::vector<std::uint8_t> selected(context_marks.size() + 1, 0);
-        for (const qwen3_6::detail::RamLadderIndex& ladder : wanted) {
+        for (const runtime::kv_tiers::RamLadderIndex& ladder : wanted) {
             if (!select_imported_checkpoint(ladder.frontier, ladder.kind, selected)) { continue; }
             std::optional<ContextCheckpointHead> head = acquire_context_checkpoint_head();
             if (!head) { break; }
             head->frontier = ladder.frontier;
             head->hash     = ladder.hash;
             head->kind     = ladder.kind;
-            target.checkpoint_images.push_back(qwen3_6::detail::DiskCheckpointImageTarget{
+            target.checkpoint_images.push_back(runtime::kv_tiers::DiskCheckpointImageTarget{
                 .frontier        = head->frontier,
                 .hash            = head->hash,
                 .kind            = head->kind,
@@ -3520,7 +3562,7 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
         }
         sequence.prefix_hashes.clear();
         sequence.ledger          = std::move(host.ledger);
-        sequence.prefix_identity = std::move(host.identity);
+        sequence.prefix_identity = std::move(identity);
         sequence.disk_entry_id   = entry_id;
         sequence.mtp_draft_count = 0;
         sequence.retained        = true;
@@ -3646,8 +3688,8 @@ bool ProgramImplCore::copy_hold_cancel_settled() const {
 
 void ProgramImplCore::cancel_disk_restore() {
     if (!kv_disk_cache_) { return; }
-    qwen3_6::detail::KVDiskCache& disk = *kv_disk_cache_;
-    const std::uint64_t ticket         = pending_disk_restore_ticket_;
+    runtime::kv_tiers::KVDiskCache& disk = *kv_disk_cache_;
+    const std::uint64_t ticket           = pending_disk_restore_ticket_;
     disk.cancel_restore();
     // No restore worker writes the heads once cancellation has drained them.
     recycle_pending_disk_checkpoint_heads();
@@ -3722,15 +3764,15 @@ void ProgramImplCore::set_cache_idle(bool idle) {
     if (kv_disk_cache_) { kv_disk_cache_->set_cache_idle(idle); }
 }
 
-std::optional<qwen3_6::detail::KvDiskSnapshot>
+std::optional<runtime::kv_tiers::KvDiskSnapshot>
 ProgramImplCore::try_kv_disk_snapshot() const noexcept {
     return kv_disk_cache_ ? kv_disk_cache_->try_snapshot()
-                          : std::optional{qwen3_6::detail::KvDiskSnapshot{}};
+                          : std::optional{runtime::kv_tiers::KvDiskSnapshot{}};
 }
 
-qwen3_6::detail::KvDiskCopySeconds ProgramImplCore::harvest_kv_disk_copy_seconds() {
+runtime::kv_tiers::KvDiskCopySeconds ProgramImplCore::harvest_kv_disk_copy_seconds() {
     return kv_disk_cache_ ? kv_disk_cache_->harvest_copy_seconds()
-                          : qwen3_6::detail::KvDiskCopySeconds{};
+                          : runtime::kv_tiers::KvDiskCopySeconds{};
 }
 
 qwen3_6::detail::KvGpuSnapshot ProgramImplCore::kv_gpu_snapshot() const noexcept {
@@ -5571,16 +5613,19 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         bind_tool_mask_batch(lanes, dflash_host_ingress->sampling);
         mark_workspace_usage(owner != nullptr ? workspace_plan.dflash_mixed
                                               : workspace_plan.dflash_round);
-        const auto started = Clock::now();
+        // A round may wait on, or share PCIe bandwidth with, KV RAM/disk copies in flight.
+        const bool transfers_idle = kv_copies_ready();
+        const auto started        = Clock::now();
         schedule::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                       batch_k, live_w, envelopes, target_envelope,
                                       !use_cuda_graph || owner != nullptr, executable,
                                       owner != nullptr ? &owner->chunk : nullptr);
         const double seconds = synchronize_round_seconds(device, started);
         token_masks->rethrow_error();
-        // Fallback (extent 0) is not a k-draft round, and a mixed round's time includes its
-        // owner's chunk; neither fits T(batch_k).
-        if (adaptive_draft && realized_extent > 0 && owner == nullptr) {
+        // Fallback (extent 0) is not a k-draft round, a mixed round's time includes its owner's
+        // chunk, and a round that overlapped KV transfers can be several times slower; none
+        // fits T(batch_k).
+        if (adaptive_draft && realized_extent > 0 && owner == nullptr && transfers_idle) {
             qwen3_6::adaptive_observe_round_time(adaptive_t_by_batch[batch_idx], batch_arm,
                                                  static_cast<float>(seconds), maximum_frontier);
         }
@@ -5866,13 +5911,13 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
     out.checkpoint_image_host_bytes =
         checkpoint_image_slab_ ? checkpoint_image_slab_->capacity() : 0;
     out.checkpoint_image_pool_heads = context_checkpoint_pool_.capacity();
-    const qwen3_6::detail::KvRamSnapshot ram =
-        kv_ram_cache_ ? kv_ram_cache_->snapshot() : qwen3_6::detail::KvRamSnapshot{};
+    const runtime::kv_tiers::KvRamSnapshot ram =
+        kv_ram_cache_ ? kv_ram_cache_->snapshot() : runtime::kv_tiers::KvRamSnapshot{};
     out.kv_ram_capacity_bytes = ram.capacity_bytes;
     out.kv_ram_used_bytes     = ram.used_bytes;
     out.kv_ram_entry_count    = ram.entry_count;
-    const qwen3_6::detail::KvDiskSnapshot disk =
-        kv_disk_cache_ ? kv_disk_cache_->snapshot() : qwen3_6::detail::KvDiskSnapshot{};
+    const runtime::kv_tiers::KvDiskSnapshot disk =
+        kv_disk_cache_ ? kv_disk_cache_->snapshot() : runtime::kv_tiers::KvDiskSnapshot{};
     out.kv_disk_capacity_bytes = disk.capacity_bytes;
     out.kv_disk_used_bytes     = disk.used_bytes;
     out.kv_disk_entry_count    = disk.entry_count;

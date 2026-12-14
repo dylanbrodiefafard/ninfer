@@ -113,6 +113,21 @@ inline constexpr std::int32_t kPendingSources = 3;
     return layer > kCandidateLayer ? ops::IndexSelectMode::PoolMasked : ops::IndexSelectMode::Full;
 }
 
+// Causal encoder-decoder split ([TR] Section 2.2): layers 0..19 are the encoder and layers 20..39
+// the decoder, whose global KV (layer 20's compressed rows and index keys, which layers 21..39
+// reuse) is projected from layer 20's attention input: the residual entering layer 20 read with
+// layer 19's FFN pre mix, both encoder outputs. Decoder bounded replay
+// ([TR] Section 3.2.2) runs the decoder only over the last kReplayTokens prompt positions (one
+// sliding window), their windows truncated at the first of them.
+inline constexpr std::int32_t kDecoderFirstLayer = 20;
+inline constexpr std::int32_t kReplayTokens      = ops::kSparseMqaWindow;
+// The decoder's only KV source is layer 20 (ratio 1, no pending half-group) and both Engram
+// layers lie in the encoder, so a decoder pass carries no compressor or Engram state.
+static_assert(kDecoderFirstLayer == kCandidateLayer &&
+              kKvSourceLayers[kPendingSources] == kDecoderFirstLayer &&
+              compress_ratio(kDecoderFirstLayer) == 1 &&
+              kEngramLayerIds.back() < kDecoderFirstLayer);
+
 // Compressed rows of one 64-position page for a source of `ratio`.
 [[nodiscard]] constexpr std::int32_t compressed_rows_per_page(std::int32_t ratio) {
     return ops::kCompressedPageTokens / ratio;

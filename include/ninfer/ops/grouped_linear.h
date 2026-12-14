@@ -48,7 +48,8 @@ void grouped_linear(const I8G32Activation& x, const Weight& w, std::int32_t grou
  * Supports only the registered grouped Q5_K problem above. The output has N rows and T columns;
  * either activation may be a strided column slice. The weight, input, outputs and active scratch
  * must have disjoint storage spans. The caller owns all storage through stream completion.
- * The compact route has no global FP32 intermediate; wider calls materialize it in `workspace`.
+ * Through T = 16 there is no global FP32 intermediate or scratch requirement; wider calls
+ * materialize the FP32 result in `workspace`.
  * Invalid shapes, spans or scratch throw std::invalid_argument. */
 void grouped_linear(const I8G32Activation& x, const Weight& w, std::int32_t groups,
                     I8G32Activation& out, DeviceSpan workspace, cudaStream_t stream);

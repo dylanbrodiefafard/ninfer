@@ -1,13 +1,16 @@
-"""The DeepSeek-V4.1-Flash converter's lossless transforms, ranking and closed inventory."""
+"""The DeepSeek-V4.1-Flash converter's lossless transforms, ranking, closed inventory and
+placement counts."""
 
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from tools.convert.deepseek_v4_1_flash import convert, engram_tier, inventory
+from tools.convert.deepseek_v4_1_flash import convert, engram_tier, inventory, route_counts
 from tools.convert.deepseek_v4_1_flash.gguf import GgufModel, coder_shard_paths
 from tools.reference.deepseek_v4_1_flash import codecs, ninfer_decode
 
@@ -113,3 +116,56 @@ def test_mxfp4_plane_decoder_is_the_segment_value():
     plane = encode_iq_lane_tiles_plane(segments, "MXFP4_E2M1")
     stored = ninfer_decode.PLANE_DECODERS["MXFP4_E2M1"](plane, 32, 512)
     assert np.array_equal(stored.astype(np.float64).view(np.uint64), expected.view(np.uint64))
+
+
+def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch):
+    dump = tmp_path / "dump"
+    dump.mkdir()
+    (dump / "meta.json").write_text(json.dumps({"layers": 40, "topk": 6}))
+    routes = np.zeros((2, 40, 6), dtype="<i2")
+    routes[:, :, :] = np.arange(6, dtype="<i2")
+    (dump / "routes.i16").write_bytes(routes.tobytes())
+    start = tmp_path / "routes.json.1765000000-abc"
+    start.mkdir()
+    for sequence, count in ((0, 1), (1, 5)):
+        matrix = [[0] * 192 for _ in range(40)]
+        matrix[39][191] = count
+        profile = {
+            "version": 1,
+            "identity": {"model_id": "deepseek-v4.1-flash", "weights_id": "gsq-rco-coder"},
+            "rounds": count,
+            "decode_lookups": matrix,
+        }
+        (start / f"routes-{sequence:06d}-1765000000.json").write_text(json.dumps(profile))
+    output = tmp_path / "counts.h"
+
+    def counts(*argv: str) -> tuple[list[int], str]:
+        monkeypatch.setattr(sys, "argv", ["route_counts.py", *argv, "--output", str(output)])
+        route_counts.main()
+        text = output.read_text()
+        body = text.split("= {")[1].split("};")[0].replace("ULL", "")
+        return [int(v) for v in body.split(",") if v.strip()], text
+
+    # Two dump tokens name experts 0..5 of every layer.
+    values, _ = counts("--dump", str(dump))
+    assert len(values) == 40 * 192 and values[0] == 2 and values[5] == 2 and values[6] == 0
+    # The newest snapshot of the start holds five hits of the last record.
+    values, text = counts("--profile", str(start))
+    assert sum(values) == 5 and values[-1] == 5 and "5 served rounds" in text
+    with pytest.raises(SystemExit):
+        counts("--dump", str(dump), "--profile", str(start))
+
+    flash_next = tmp_path / "flash-next.json"
+    flash_next.write_text(
+        json.dumps(
+            {
+                **profile,
+                "identity": {"model_id": "qwen3.8-flash-next", "weights_id": "f3-fp8-nvfp4"},
+            }
+        )
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["route_counts.py", "--profile", str(flash_next), "--output", str(output)]
+    )
+    with pytest.raises(ValueError, match="route profile"):
+        route_counts.main()

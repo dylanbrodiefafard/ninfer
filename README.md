@@ -417,8 +417,9 @@ cause. The dual-card container script sets both.
 
 Startup placement uses a compiled routing profile, not a runtime JSON sidecar. It stays fixed by
 default. `--expert-residency adaptive` follows live decode/verification traffic. DeepSeek trades
-same-class records between host RAM and either GPU, and can also use the 5090 alone in a HIP-enabled
-build. See the [CLI options](docs/cli.md#common-options). Startup copies original
+same-class records between host RAM and GPU slots with zero or one helper, or among device banks
+through pinned staging with the adaptive pair. `--expert-flex-mirrors` can lend wholly unreserved
+KV extents to primary expert mirrors. See the [CLI options](docs/cli.md#common-options). Startup copies original
 expert records without repacking, checks their bytes and a mailbox nonce, and fails rather than
 falling back if the selected device or exchange is unusable. Extra host memory includes two
 16 MiB upload buffers (released after upload) and exchange storage sized to the prefill ring and
@@ -434,9 +435,25 @@ production-readiness claim is made. Ordinary Flash-Next measurements above are C
 model). DeepSeek supports up to 1,048,576 tokens per request and 3,000,000 tokens in its shared
 KV pool. Auto reserves one max context per lane, rounded up to 64-token pages; if that exceeds
 3,000,000 tokens, select an explicit `--kv-capacity` within the limit. Admission reserves each request through completion, so 16 lanes
-do not imply room for 16 maximum-length requests. With the DSpark companion, adaptive rounds of
-13–16 requests run without drafting until those widths are measured; fixed arms remain available.
-C16 and the 3M pool await qualification on the product path.
+do not imply room for 16 maximum-length requests. With the DSpark companion, the helper pair
+adapts from K5 at batch size 1, K3 at 2–3 and K0 at 4–16. Other layouts run adaptive K0 at 13–16;
+fixed K1–5 remain available in every layout.
+C16 and the 3M pool await qualification on the product path. A finished request keeps its lane in
+VRAM at the exact state of its prompt and every output token but the last, so an agent's next turn that extends the
+conversation prefills only its new tokens (`cached_tokens` in the usage reports the reused
+length). A turn that re-renders or regenerates the last reply resumes from a snapshot taken at
+the end of the previous prompt; one that edits earlier content runs cold. Retained lanes give way, least recently
+used first, to requests that need their lane or pages. With the opt-in RAM tier
+(`--kv-ram-capacity 8192` is the recommended size; at most 16384) a lane that gives way is stored
+in pinned host RAM first, and a later turn restores it exactly; `--kv-disk-capacity` and
+`--kv-disk-location` add an SSD tier behind it that survives restarts. `--kv-ram-system-prompts N`
+also keeps up to N system prompts (with their tools) in that RAM, so a new agent session that
+shares only the system prompt and tools prefills only its own turns.
+`--prefill-mode replay` (experimental, default `full`) runs DeepSeek's decoder layers only over
+the last 128 tokens of each prompt append (decoder bounded replay,
+[CLI](docs/cli.md#deepseek-v41-flash-bounded-replay-prefill)), about half the prefill work of a
+long prompt. Replay requires helper-free execution; retained lanes and tier entries hold that
+replayed state, and its quality gate against the full forward is pending.
 
 ## Docker
 

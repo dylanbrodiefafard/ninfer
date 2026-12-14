@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prefix_identity.h"
+#include "runtime/kv_tiers/reuse_readiness.h"
 
 #include <ninfer/types.h>
 
@@ -14,18 +15,14 @@
 
 namespace ninfer::targets::qwen3_6::detail {
 
-enum class ContextCheckpointKind : std::uint32_t {
-    Ladder       = 0,
-    TurnRollback = 1,
-    OnDemand     = 2, // reserved; not written this cut
-};
-
-[[nodiscard]] constexpr ninfer::PrefixReusePath
-reuse_path_for_context_checkpoint_kind(ContextCheckpointKind kind) noexcept {
-    return kind == ContextCheckpointKind::TurnRollback
-               ? ninfer::PrefixReusePath::RestoreTurnRollback
-               : ninfer::PrefixReusePath::RestoreContextCheckpoint;
-}
+using runtime::kv_tiers::ContextCheckpointKind;
+using runtime::kv_tiers::is_complete_checkpoint_restore;
+using runtime::kv_tiers::is_rewrite_checkpoint_restore;
+using runtime::kv_tiers::is_staged_checkpoint_restore;
+using runtime::kv_tiers::mtp_complete_checkpoint_ready;
+using runtime::kv_tiers::mtp_prefix_reuse_ready;
+using runtime::kv_tiers::reuse_path_for_context_checkpoint_kind;
+using runtime::kv_tiers::ReuseBackendPolicy;
 
 struct PrefillReuseHead {
     std::uint32_t frontier     = 0;
@@ -142,20 +139,6 @@ newly_frozen_context_checkpoint_tokens(std::uint32_t advertised_frontier,
     return occupied && staging_lane == lane && staging_frontier == frontier && staging_hash == hash;
 }
 
-[[nodiscard]] constexpr bool is_rewrite_checkpoint_restore(ninfer::PrefixReusePath path) noexcept {
-    return path == ninfer::PrefixReusePath::RestoreTurnCheckpoint ||
-           path == ninfer::PrefixReusePath::RestoreResponseCheckpoint;
-}
-
-[[nodiscard]] constexpr bool is_staged_checkpoint_restore(ninfer::PrefixReusePath path) noexcept {
-    return path == ninfer::PrefixReusePath::RestoreContextCheckpoint ||
-           path == ninfer::PrefixReusePath::RestoreTurnRollback;
-}
-
-[[nodiscard]] constexpr bool is_complete_checkpoint_restore(ninfer::PrefixReusePath path) noexcept {
-    return is_rewrite_checkpoint_restore(path) || is_staged_checkpoint_restore(path);
-}
-
 // Occupy-append pin of the completed frontier before suffix prefill. Exact-hit
 // (prompt_tokens == E) must not replace an older rollback head.
 [[nodiscard]] constexpr bool
@@ -186,28 +169,6 @@ should_capture_exact_hit_pin(bool request_pin, std::uint32_t execution_frontier,
         return false;
     }
     return true;
-}
-
-// RestoreContextCheckpoint with mtp_kv_valid >= F-1 is ready; it is not forced to FullReset.
-[[nodiscard]] constexpr bool mtp_complete_checkpoint_ready(ninfer::PrefixReusePath reuse,
-                                                           std::uint32_t reuse_base,
-                                                           std::uint32_t mtp_kv_valid) noexcept {
-    return is_complete_checkpoint_restore(reuse) && reuse_base != 0 &&
-           mtp_kv_valid >= reuse_base - 1;
-}
-
-// Planner FullReset fallback when MTP cannot legally continue the selected reuse path.
-[[nodiscard]] constexpr bool mtp_prefix_reuse_ready(ninfer::PrefixReusePath reuse,
-                                                    std::uint32_t reuse_base,
-                                                    std::uint32_t mtp_kv_valid,
-                                                    bool tail_hidden_valid,
-                                                    bool mtp_cache) noexcept {
-    if (reuse == ninfer::PrefixReusePath::FullReset) { return true; }
-    if (!mtp_cache) { return false; }
-    if (reuse == ninfer::PrefixReusePath::AppendAtFrontier) {
-        return tail_hidden_valid && (reuse_base == 0 || mtp_kv_valid >= reuse_base - 1);
-    }
-    return mtp_complete_checkpoint_ready(reuse, reuse_base, mtp_kv_valid);
 }
 
 // Staging D2D restore is legal only when a host head exists for that identity.
@@ -294,37 +255,6 @@ rewrite_restore_path(RewriteCheckpointKind kind) noexcept {
                : ninfer::PrefixReusePath::RestoreResponseCheckpoint;
 }
 
-struct ReuseBackendPolicy {
-    ninfer::SpeculativeBackend backend = ninfer::SpeculativeBackend::None;
-    bool mtp_cache_present             = false;
-    bool dflash_present                = false;
-};
-
-// Filter every candidate before ranking, including candidates in different RAM
-// or disk entries. An unusable longer frontier cannot hide an earlier usable head.
-[[nodiscard]] inline bool reuse_candidate_ready(const ResidentReuseState& state,
-                                                ninfer::PrefixReusePath path,
-                                                std::uint32_t frontier, std::size_t prompt_tokens,
-                                                const ReuseBackendPolicy& policy) noexcept {
-    if (path == ninfer::PrefixReusePath::AppendAtFrontier) {
-        if (prompt_tokens == frontier && !state.tail_hidden_valid) { return false; }
-        if (policy.backend == ninfer::SpeculativeBackend::DFlash &&
-            state.dflash_context_frontier != frontier) {
-            return false;
-        }
-    }
-    if (policy.backend == ninfer::SpeculativeBackend::Mtp &&
-        !mtp_prefix_reuse_ready(path, frontier, state.mtp_kv_valid, state.tail_hidden_valid,
-                                policy.mtp_cache_present)) {
-        return false;
-    }
-    if (is_rewrite_checkpoint_restore(path) &&
-        policy.backend == ninfer::SpeculativeBackend::DFlash) {
-        if (!policy.dflash_present || state.dflash_context_frontier < frontier) { return false; }
-    }
-    return true;
-}
-
 // The resident prefix-reuse decision for one request. A matching execution frontier wins as
 // an append, but each speculative backend gates the append on its continuation state before
 // the checkpoint branch runs: DFlash needs its context at the frontier, MTP needs tail
@@ -342,8 +272,14 @@ decide_resident_reuse(const ResidentReuseState& state, const PreparedPromptData&
         throw std::invalid_argument("prompt prefix hash chain does not cover the prompt");
     }
     const ReuseBackendPolicy policy{backend, mtp_cache_present, dflash_present};
+    const runtime::kv_tiers::ReuseReadiness readiness{
+        .mtp_kv_valid            = state.mtp_kv_valid,
+        .dflash_context_frontier = state.dflash_context_frontier,
+        .tail_hidden_valid       = state.tail_hidden_valid,
+    };
     const auto ready = [&](ninfer::PrefixReusePath path, std::uint32_t frontier) {
-        return reuse_candidate_ready(state, path, frontier, prompt.token_ids.size(), policy);
+        return runtime::kv_tiers::reuse_candidate_ready(readiness, path, frontier,
+                                                        prompt.token_ids.size(), policy);
     };
     const bool current_matches =
         state.execution_frontier != 0 &&

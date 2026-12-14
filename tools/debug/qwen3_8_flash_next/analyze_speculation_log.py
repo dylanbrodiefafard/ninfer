@@ -514,7 +514,9 @@ def main():
         "--costs",
         type=Path,
         help="override measured costs with nested JSON "
-        "{placement:{C:{start_k:int, batch_ms:{K:ms}, priors:{K:[p,...]}}}}; priors optional",
+        "{placement:{C:{start_k:int, batch_ms:{K:ms}, priors:{K:[p,...]}}}}; priors optional. "
+        "The built-in costs are Flash-Next's (RTX 5090 with an R9700 helper): pass this for a "
+        "DeepSeek-V4.1-Flash log, whose acceptance statistics need no costs",
     )
     routes = commands.add_parser(
         "merge-routes", help="sum the newest snapshot of each start (file or per-start directory)"

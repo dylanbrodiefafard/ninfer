@@ -32,6 +32,10 @@ constexpr ModelSamplingDefaults kDeepSeekDefaults{
                      .frequency_penalty = 0.0F},
 };
 
+// The RAM tier's pinned arena must leave the pinned expert tail and the Engram RAM tier their
+// host memory.
+constexpr std::size_t kMaxKvRamCapacityBytes = std::size_t{16} << 30;
+
 void reject(bool unsupported, const char* what) {
     if (unsupported) {
         throw std::invalid_argument(std::string("deepseek-v4.1-flash/gsq-rco-coder does not "
@@ -50,8 +54,9 @@ void Package::validate_options(const EngineOptions& options) {
         throw std::invalid_argument("DeepSeek --max-concurrency must be in [1," +
                                     std::to_string(kMaxLanes) + "]");
     }
+    // The model defines its KV and state formats; the default nvfp4 selects nothing for it.
     reject(options.kv_cache != KvCacheStorage::Nvfp4,
-           "--kv-dtype (the state codecs are fixed by the model)");
+           "--kv-dtype other than the default nvfp4 (the model defines its KV and state formats)");
     reject(options.enable_vision, "Vision (--vision)");
     reject(!options.context_checkpoint_marks.empty(),
            "context checkpoints (--context-checkpoints)");
@@ -68,10 +73,14 @@ void Package::validate_options(const EngineOptions& options) {
         throw std::invalid_argument(
             "deepseek-v4.1-flash/gsq-rco-coder: --draft-tokens must be in [0,5] (0: 5)");
     }
-    reject(options.kv_ram_capacity_bytes != 0 || options.kv_ram_system_prompts != 0,
-           "the KV RAM tier (--kv-ram-capacity, --kv-ram-system-prompts)");
-    reject(options.kv_disk_capacity_bytes != 0 || !options.kv_disk_location.empty(),
-           "the KV disk tier (--kv-disk-capacity, --kv-disk-location)");
+    // The RAM tier is opt-in (8 GiB recommended: about 450 entries of 8K tokens, each 7 MB of
+    // pages and two 5.8 MB continuation images).
+    if (options.kv_ram_capacity_bytes > kMaxKvRamCapacityBytes) {
+        throw std::invalid_argument(
+            "deepseek-v4.1-flash/gsq-rco-coder --kv-ram-capacity must be at most 16384 MiB");
+    }
+    // The Engine checks that system-prompt entries (--kv-ram-system-prompts) and the SSD tier have
+    // the RAM tier (validate_kv_system_prompt_options, validate_kv_disk_options).
     reject(options.kv_idle_timeout.has_value() || options.kv_idle_headroom.has_value(),
            "idle KV eviction (--kv-idle-timeout, --kv-idle-headroom)");
     reject(options.sage_attn || options.keep_frac < 1.0F || options.xattn_tau < 1.0F,
@@ -79,6 +88,9 @@ void Package::validate_options(const EngineOptions& options) {
     reject(options.qsa_select_budget.has_value(), "--qsa-select-budget");
     reject(options.expert_prefill_activation.has_value(),
            "--expert-prefill-activation (the activation profile is fixed at A8)");
+    reject(options.prefill_mode == PrefillMode::DecoderReplay &&
+               !options.expert_helper_pcis.empty(),
+           "--prefill-mode replay with --expert-helper-pci");
     static_cast<void>(validate_expert_helper_option(
         options.expert_helper_pcis, options.expert_helper_roles, Package::model_id));
     if (options.expert_flex_mirrors && (options.expert_helper_pcis.empty() ||
@@ -108,7 +120,8 @@ void Package::validate_options(const EngineOptions& options) {
     reject(options.expert_residency.x4_starts.has_value() && options.expert_helper_pcis.empty(),
            "--expert-residency-x4-rate without --expert-helper-pci");
     static_cast<void>(resolve_expert_movement(options.expert_residency));
-    reject(!options.speculation_log_path.empty(), "--speculation-log");
+    reject(!options.speculation_log_path.empty() && spec.backend != SpeculativeBackend::DSpark,
+           "--speculation-log without --spec dspark");
     reject(!options.use_cuda_graph, "eager decode (--no-cuda-graph)");
     if (options.ngram_table_path.empty()) {
         throw std::invalid_argument(
@@ -119,6 +132,13 @@ void Package::validate_options(const EngineOptions& options) {
         throw std::invalid_argument(
             "deepseek-v4.1-flash/gsq-rco-coder --prefill-chunk must be in [1, " +
             std::to_string(kMaxForwardTokens) + "]");
+    }
+    if (options.prefill_mode == PrefillMode::DecoderReplay &&
+        options.prefill_chunk < static_cast<std::uint32_t>(kReplayTokens)) {
+        throw std::invalid_argument(
+            "deepseek-v4.1-flash/gsq-rco-coder --prefill-mode replay needs --prefill-chunk of at "
+            "least " +
+            std::to_string(kReplayTokens));
     }
     if (options.max_context > static_cast<std::uint32_t>(kMaxContext)) {
         throw std::invalid_argument(

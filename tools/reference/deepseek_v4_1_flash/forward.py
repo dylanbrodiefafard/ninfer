@@ -21,6 +21,13 @@ RoPE angles are position * frequency in FP64 (the logical formula); the referenc
 FP32, which differs by up to about 2e-3 rad for the fastest pair at position 40K, so long-panel
 comparisons must state which angle precision they use.
 
+`--replay-prompt P` evaluates decoder SWA bounded replay ([TR] Section 3.2.2, plan Section 4.3) of a
+prompt of P tokens followed by the rest of the sequence as its teacher-forced continuation: the
+encoder (layers 0-19) and layer 20's compressed rows and index keys run over every position, the
+decoder (layers 20-39) over positions s = max(0, P - 128) onward, every decoder window truncated
+at s. A continuation position p >= P sees the window [p - 127, p] >= s, so this is also what decode
+after a replayed prefill computes; only logits at positions s and later exist.
+
 `--matmul-dtype float32` runs the weight GEMMs in FP32 (norms, softmaxes, scores and state stay
 FP64), the plan's configuration for the 40K-token panel.
 
@@ -69,6 +76,7 @@ COMPRESS_RATIOS = (0, 0) + (2,) * 18 + (1,) * 20
 KV_SOURCES = (2, 8, 14, 20)
 INDEX_SOURCES = (2, 8, 14, 20, 24, 28, 32, 36)
 CANDIDATE_SOURCE = 20
+DECODER_FIRST_LAYER = 20  # the causal encoder is layers 0-19 ([TR] Section 2.2)
 CANDIDATE_BLOCKS = 2048
 CANDIDATE_BLOCK_SIZE = 8
 INDEX_HEADS = 32
@@ -403,7 +411,10 @@ class Reference:
             topk[q0:q1, :kmax] = np.where(order == np.iinfo(np.int64).max, -1, order)
         return topk, pool
 
-    def _attention(self, L, x, positions, state):
+    def _attention(self, L, x, positions, state, own_source=True):
+        """Layer L's attention output for rows x at the consecutive positions `positions`; each
+        row's window is truncated at positions[0] (0 for a full forward, the replay start for a
+        decoder tail). own_source=False keeps the source state the caller already set."""
         pre = f"blk.{L}."
         T = x.shape[0]
         ratio = COMPRESS_RATIOS[L]
@@ -421,7 +432,7 @@ class Reference:
         main = None
         topk = None
         if ratio:
-            if L in KV_SOURCES:
+            if L in KV_SOURCES and own_source:
                 state["source"] = self._source(L, x, positions, freqs)
             source = state["source"]
             if L in INDEX_SOURCES:
@@ -452,8 +463,8 @@ class Reference:
                 q1 = min(b1, q0 + self.query_chunk)
                 t = positions[q0:q1]
                 win = t[:, None] - (WINDOW - 1) + np.arange(WINDOW)[None, :]  # [Q, 128]
-                win_ok = win >= 0
-                keys = kv[np.maximum(win, 0)]  # [Q, 128, 512]
+                win_ok = win >= positions[0]
+                keys = kv[np.maximum(win - positions[0], 0)]  # [Q, 128, 512]
                 valid = win_ok
                 if main is not None:
                     sel = topk[q0:q1]
@@ -539,12 +550,17 @@ class Reference:
 
     # ---------------------------------------------------------------- full forward
 
-    def forward(self, token_ids, log=print, logit_positions=None):
+    def forward(self, token_ids, log=print, logit_positions=None, replay_prompt=None):
         """Logits [P, vocab] at `logit_positions` (every position when None) and the trace; the
-        DSpark features are kept at the same positions."""
+        DSpark features are kept at the same positions. With replay_prompt, the decoder runs
+        bounded replay of that prompt length (module docstring); logit positions must then lie
+        at or after the replay start, and route ids of positions the decoder skips are -1."""
         token_ids = np.asarray(token_ids, dtype=np.int64)
         T = token_ids.size
-        keep = np.arange(T) if logit_positions is None else np.asarray(logit_positions)
+        start = 0 if replay_prompt is None else max(0, int(replay_prompt) - WINDOW)
+        keep = np.arange(start, T) if logit_positions is None else np.asarray(logit_positions)
+        if keep.size and keep.min() < start:
+            raise ValueError(f"logit positions before the replay start {start}")
         positions = np.arange(T)
         trace = Trace()
         emb = self.w.rows("token_embd.weight", token_ids).astype(np.float64)
@@ -553,13 +569,22 @@ class Reference:
         pre_prev = np.zeros((T, HC))
         pre_prev[:, 0] = 1.0
         state = {}
+        base = 0  # the position of row 0 of X
         for L in range(N_LAYERS):
             t0 = time.time()
             pre = f"blk.{L}."
+            own_source = True
+            if L == DECODER_FIRST_LAYER and start > 0:
+                # The decoder's global KV from every position's layer-20 attention input, then
+                # the decoder over the replay rows only.
+                x_all = rmsnorm(hc_pre(X, pre_prev), self.w.vec(pre + "attn_norm.weight"))
+                state["source"] = self._source(L, x_all, positions, rope_freqs(COMPRESS_RATIOS[L]))
+                own_source = False
+                X, pre_prev, positions, base = X[start:], pre_prev[start:], positions[start:], start
             if L in ENGRAM_LAYERS:
                 X = self._engram(L, X, engram_rows[:, ENGRAM_LAYERS.index(L)])
             if L in DSPARK_TARGET_LAYERS:
-                trace.dspark_features.append(X[keep].mean(axis=1).astype(np.float32))
+                trace.dspark_features.append(X[keep - base].mean(axis=1).astype(np.float32))
             a_pre, a_post, a_comb = hc_mixes(
                 X,
                 self.w.mat(pre + "hc_attn_fn.weight").astype(np.float64),
@@ -567,7 +592,7 @@ class Reference:
                 self.w.vec(pre + "hc_attn_base.weight"),
             )
             x = rmsnorm(hc_pre(X, pre_prev), self.w.vec(pre + "attn_norm.weight"))
-            X = hc_post(self._attention(L, x, positions, state), X, a_post, a_comb)
+            X = hc_post(self._attention(L, x, positions, state, own_source), X, a_post, a_comb)
             f_pre, f_post, f_comb = hc_mixes(
                 X,
                 self.w.mat(pre + "hc_ffn_fn.weight").astype(np.float64),
@@ -576,17 +601,25 @@ class Reference:
             )
             y = rmsnorm(hc_pre(X, a_pre), self.w.vec(pre + "ffn_norm.weight"))
             X = hc_post(self._moe(L, y, trace), X, f_post, f_comb)
+            if base > 0:
+                ids, weights = trace.routes[-1]
+                padded_ids = np.full((T, TOP_K), -1, dtype=ids.dtype)
+                padded_weights = np.zeros((T, TOP_K), dtype=weights.dtype)
+                padded_ids[base:], padded_weights[base:] = ids, weights
+                trace.routes[-1] = (padded_ids, padded_weights)
             pre_prev = f_pre
             rms = np.sqrt(np.mean(np.square(X), axis=(1, 2)))
+            if base > 0:  # positions the decoder skips have no residual: NaN
+                rms = np.concatenate([np.full(base, np.nan), rms])
             trace.layer_rms.append(rms.astype(np.float32))
             finite = bool(np.isfinite(X).all())
             trace.finite.append(finite)
             log(
-                f"layer {L:2d}: rms mean {rms.mean():.4g} max {rms.max():.4g} finite {finite} ({time.time() - t0:.1f} s)"
+                f"layer {L:2d}: rms mean {np.nanmean(rms):.4g} max {np.nanmax(rms):.4g} finite {finite} ({time.time() - t0:.1f} s)"
             )
             if not finite:
                 raise FloatingPointError(f"non-finite residual after layer {L}")
-        h = rmsnorm(hc_pre(X[keep], pre_prev[keep]), self.w.vec("output_norm.weight"))
+        h = rmsnorm(hc_pre(X[keep - base], pre_prev[keep - base]), self.w.vec("output_norm.weight"))
         logits = self._head(h)
         return logits, trace
 
@@ -626,6 +659,11 @@ def main():
         default=1,
         help="keep the logits and DSpark features of every n-th position only (long panels)",
     )
+    parser.add_argument(
+        "--replay-prompt",
+        type=int,
+        help="decoder bounded replay of a prompt of this many tokens (module docstring)",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -641,8 +679,11 @@ def main():
     numerics = Numerics(args.profile, np.float64 if args.matmul_dtype == "float64" else np.float32)
     ref = Reference(model, numerics, threads=args.threads)
     t0 = time.time()
-    logit_positions = np.arange(0, len(ids), args.logit_stride)
-    logits, trace = ref.forward(ids, logit_positions=logit_positions)
+    first = 0 if args.replay_prompt is None else max(0, args.replay_prompt - WINDOW)
+    logit_positions = np.arange(first, len(ids), args.logit_stride)
+    logits, trace = ref.forward(
+        ids, logit_positions=logit_positions, replay_prompt=args.replay_prompt
+    )
     print(f"forward of {len(ids)} tokens in {time.time() - t0:.0f} s")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
@@ -655,9 +696,10 @@ def main():
         layer_rms=np.stack(trace.layer_rms),
         dspark_features=np.stack(trace.dspark_features, axis=1),
         profile=np.array(args.profile),
+        replay_prompt=np.array(-1 if args.replay_prompt is None else args.replay_prompt),
         matmul_dtype=np.array(args.matmul_dtype),
     )
-    if args.logit_stride == 1:
+    if args.logit_stride == 1 and args.replay_prompt is None:
         summarize(ids, logits, tok)
 
 

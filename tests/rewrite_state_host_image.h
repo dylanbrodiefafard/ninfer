@@ -3,7 +3,7 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/device.h"
 #include "core/linear_attention_state.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
 
 #include <cuda_runtime.h>
 
@@ -54,11 +54,11 @@ struct RewriteStateHostImage {
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
-    [[nodiscard]] targets::qwen3_6::detail::RewriteStateHostSource source() const noexcept {
+    [[nodiscard]] runtime::kv_tiers::RewriteStateHostSource source() const noexcept {
         return {conv.data(), recurrent.data(), dflash.empty() ? nullptr : dflash.data()};
     }
 
-    [[nodiscard]] targets::qwen3_6::detail::RewriteStateHostTarget target() noexcept {
+    [[nodiscard]] runtime::kv_tiers::RewriteStateHostTarget target() noexcept {
         return {conv.data(), recurrent.data(), dflash.empty() ? nullptr : dflash.data()};
     }
 };

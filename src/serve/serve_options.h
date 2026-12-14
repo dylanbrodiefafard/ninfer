@@ -73,6 +73,7 @@ struct ServeOptions {
     bool expert_flex_mirrors = false;
     std::optional<QsaSelectBudget> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
+    std::optional<PrefillMode> prefill_mode;
     bool enable_thinking =
         true; // default thinking mode for the generation prompt (--no-thinking opts out)
     bool preserve_thinking = false;

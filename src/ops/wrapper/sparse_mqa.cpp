@@ -253,7 +253,16 @@ void kv_compress_commit(const Tensor& kv, const Tensor& score, const Tensor& pos
     require_dense(score, DType::FP32, kMainKvRowDim, t, 1, kOp, "score");
     const std::int32_t n = columns.ne[0];
     if (n <= 0 || n > kMaxColumns) { fail(kOp, "columns must list 1 to 2^20 entries"); }
-    require_dense(columns, DType::I32, n, 1, 1, kOp, "columns");
+    // The kernel reads one I32 entry per CTA, so the list needs only element alignment and may
+    // start at any entry of a larger list.
+    if (columns.dtype != DType::I32 || columns.ne[1] != 1 || columns.ne[2] != 1 ||
+        columns.ne[3] != 1) {
+        fail(kOp, "columns has the wrong dtype or shape");
+    }
+    if (columns.data == nullptr || !columns.is_contiguous() ||
+        reinterpret_cast<std::uintptr_t>(columns.data) % alignof(std::int32_t) != 0) {
+        fail(kOp, "columns must be non-null, contiguous and 4-byte aligned");
+    }
     if (pending.dtype != DType::FP32 || pending.ne[0] != kMainKvRowDim || pending.ne[1] != 2 ||
         pending.ne[2] <= 0 || pending.ne[3] != 1 || pending.data == nullptr ||
         !pending.is_contiguous() || !aligned16(pending.data)) {

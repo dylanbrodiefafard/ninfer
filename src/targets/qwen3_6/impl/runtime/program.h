@@ -9,7 +9,7 @@
 #include "ninfer/ops/sampling.h"
 #include "core/decode_graph.h"
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
-#include <ninfer/targets/qwen3_6/generation_recovery.h>
+#include "runtime/contract/generation_recovery.h"
 #include <ninfer/targets/qwen3_6/round_state.h>
 
 #include "targets/qwen3_6/impl/runtime/adaptive_draft.h"
@@ -17,8 +17,8 @@
 #include "targets/qwen3_6/impl/runtime/context_checkpoint.h"
 #include "targets/qwen3_6/impl/runtime/context_checkpoint_image.h"
 #include "targets/qwen3_6/impl/runtime/kv_gpu_snapshot.h"
-#include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
-#include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
+#include "runtime/kv_tiers/kv_ram_cache.h"
+#include "runtime/kv_tiers/kv_disk_cache.h"
 #include "targets/qwen3_6/impl/runtime/layouts.h"
 #include "targets/qwen3_6/impl/runtime/dflash_context.h"
 #include "targets/qwen3_6/impl/runtime/linear_state_slots.h"
@@ -337,6 +337,11 @@ public:
     [[nodiscard]] bool
     can_admit_lane_after_releasing(std::uint32_t lane, const RequestPlan& plan,
                                    std::span<const std::uint32_t> release_lanes) const noexcept;
+    [[nodiscard]] bool
+    kv_fits_after_releasing(std::uint32_t lane, const runtime::AdmissionResources& resources,
+                            std::span<const std::uint32_t> release_lanes) const noexcept;
+    [[nodiscard]] bool retained_lane_extended_by(std::uint32_t lane,
+                                                 const RequestPlan& plan) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
     [[nodiscard]] bool chunked_execution_enabled() const noexcept;
     [[nodiscard]] runtime::AdmissionResources
@@ -466,11 +471,11 @@ public:
     void shutdown_kv_tiers(LoadProgress progress = {});
     void set_cache_idle(bool idle);
     void install_pending_disk_restore_checkpoints();
-    [[nodiscard]] qwen3_6::detail::KvRamSnapshot kv_ram_snapshot() const noexcept;
-    qwen3_6::detail::KvRamCopySeconds harvest_kv_ram_copy_seconds();
-    [[nodiscard]] std::optional<qwen3_6::detail::KvDiskSnapshot>
+    [[nodiscard]] runtime::kv_tiers::KvRamSnapshot kv_ram_snapshot() const noexcept;
+    runtime::kv_tiers::KvRamCopySeconds harvest_kv_ram_copy_seconds();
+    [[nodiscard]] std::optional<runtime::kv_tiers::KvDiskSnapshot>
     try_kv_disk_snapshot() const noexcept;
-    qwen3_6::detail::KvDiskCopySeconds harvest_kv_disk_copy_seconds();
+    runtime::kv_tiers::KvDiskCopySeconds harvest_kv_disk_copy_seconds();
     [[nodiscard]] qwen3_6::detail::KvGpuSnapshot kv_gpu_snapshot() const noexcept;
     [[nodiscard]] bool kv_ram_copies_ready() const;
     [[nodiscard]] bool kv_disk_copies_ready() const;
@@ -603,8 +608,8 @@ public:
     qwen3_6::DFlashDecodeEgress* dflash_host_egress   = nullptr;
 
     std::size_t workspace_logical_peak_bytes = 0;
-    std::optional<qwen3_6::detail::KVRamCache> kv_ram_cache_;
-    std::optional<qwen3_6::detail::KVDiskCache> kv_disk_cache_;
+    std::optional<runtime::kv_tiers::KVRamCache> kv_ram_cache_;
+    std::optional<runtime::kv_tiers::KVDiskCache> kv_disk_cache_;
     std::uint64_t next_use_tick_ = 1;
     bool kv_tiers_shutdown_      = false;
     std::optional<std::uint32_t> pending_disk_checkpoint_lane_;
@@ -727,11 +732,11 @@ private:
                              const PreparedPromptData& prompt, const RequestBasePlanImpl& base);
     void capture_system_prompt(SequenceState& sequence, RequestControl::Prefill& staged);
     [[nodiscard]] bool capture_cuts_at_rewrite(const SequenceState& sequence) const noexcept;
-    [[nodiscard]] qwen3_6::detail::RamCaptureSource
+    [[nodiscard]] runtime::kv_tiers::RamCaptureSource
     ram_capture_source(SequenceState& sequence,
                        qwen3_6::detail::ResidentPrefixIdentity& cut_identity,
                        CacheCaptureMode mode);
-    [[nodiscard]] qwen3_6::detail::RamCaptureSource
+    [[nodiscard]] runtime::kv_tiers::RamCaptureSource
     cut_ram_capture_source(SequenceState& sequence,
                            qwen3_6::detail::ResidentPrefixIdentity& cut_identity);
     void accumulate_prefill_nll(std::span<const TokenId> ids, std::uint32_t chunk_begin,
@@ -754,7 +759,7 @@ private:
     void allocate_rewrite_image(SequenceState& sequence);
     void capture_rewrite_image(SequenceState& sequence);
     void restore_rewrite_checkpoint_state(SequenceState& sequence);
-    [[nodiscard]] qwen3_6::detail::RewriteStateHostTarget
+    [[nodiscard]] runtime::kv_tiers::RewriteStateHostTarget
     rewrite_state_host_target(SequenceState& sequence);
     void restore_dflash_cyclic_from_head(SequenceState& sequence,
                                          const ContextCheckpointHead& head);
@@ -768,7 +773,7 @@ private:
     void drop_context_checkpoints_after(SequenceState& sequence, std::uint32_t frontier) noexcept;
     void clear_context_checkpoints(SequenceState& sequence) noexcept;
     void install_ram_context_checkpoints(SequenceState& sequence,
-                                         const qwen3_6::detail::RamRestoredHost& host,
+                                         const runtime::kv_tiers::RamRestoredHost& host,
                                          std::uint64_t entry_id, std::uint32_t reuse_base,
                                          bool live_restore = false);
     void recycle_pending_disk_checkpoint_heads() noexcept;

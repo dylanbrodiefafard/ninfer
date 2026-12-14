@@ -1,7 +1,8 @@
 // sparse_mqa_attention: FP64 oracle of the sink attention over the decoded window and selected
-// compressed rows (forward.py _attention), at the 64 x 512 geometry, through the cluster-split
-// decode band (T <= 64) and the one-CTA band, with ring or staged window rows, BF16 and I8G32
-// outputs; and sparse_mqa_block_attention, the DSpark drafter's 133-row block window
+// compressed rows (forward.py _attention), at the 64 x 512 geometry, through the split decode
+// band (T <= 64; on the RTX 5090 the selected T = 6..8 and 14 calls take the merge launch, the
+// others the cluster merge) and the one-CTA band, with ring or staged window rows, BF16 and
+// I8G32 outputs; and sparse_mqa_block_attention, the DSpark drafter's 133-row block window
 // (inference/model.py DSparkAttention: the 128 committed rows and the five block rows, each block
 // column rotated at its own position), at one to twelve lanes of five-column blocks.
 
@@ -52,9 +53,12 @@ struct Scenario {
     int ratio    = 2; // 0: no selection
     bool yarn    = true;
     bool staged  = false;
-    int stage_at = 0;     // staging start position (staged only)
-    int lanes    = 0;     // ring lanes; 0: one more than the largest column lane
-    int selected = kTopK; // selection entries per column
+    int stage_at = 0; // staging start position (staged only)
+    // Staged only: the window ends at stage_at (decoder bounded replay) instead of reading the
+    // ring before it.
+    bool truncated = false;
+    int lanes      = 0;     // ring lanes; 0: one more than the largest column lane
+    int selected   = kTopK; // selection entries per column
     std::vector<Column> columns;
     std::vector<int> window_ends; // non-empty: sparse_mqa_block_attention with these ends
 };
@@ -159,7 +163,8 @@ int run_scenario(const Scenario& sc, bool quantized, std::uint32_t seed, const s
         const bool block = !sc.window_ends.empty();
         const int end    = block ? sc.window_ends[static_cast<std::size_t>(c)] : col.position;
         const int window = block ? ops::kSparseMqaBlockWindow : ops::kSparseMqaWindow;
-        for (int k = std::max(0, end - (window - 1)); k <= end; ++k) {
+        const int floor  = sc.staged && sc.truncated ? sc.stage_at : 0;
+        for (int k = std::max(floor, end - (window - 1)); k <= end; ++k) {
             ref::decode_swa_row(window_row(sc, st, col.lane, k), key.data());
             keys.push_back(key);
         }
@@ -228,7 +233,8 @@ int run_scenario(const Scenario& sc, bool quantized, std::uint32_t seed, const s
     ops::SwaRing ring{Tensor(d_ring.p, DType::U8, {528, 256, st.lanes})};
     ops::SwaStaging staging{};
     if (sc.staged) {
-        staging = {Tensor(d_staging.p, DType::U8, {528, st.staging_rows}), sc.stage_at};
+        staging = {Tensor(d_staging.p, DType::U8, {528, st.staging_rows}), sc.stage_at,
+                   sc.truncated ? ops::SwaHistory::Truncated : ops::SwaHistory::Ring};
     }
     ops::CompressedKvState state{};
     ops::SparseMqaSelection selection{};
@@ -327,7 +333,7 @@ int main(int argc, char** argv) {
     int failures = 0;
     try {
         const bool sanitizer = sanitizer_scope(argc, argv);
-        // Decode band (cluster split): mixed lanes, a window clipped at the sequence start, a
+        // Decode band (split keys): mixed lanes, a window clipped at the sequence start, a
         // padding column and an invalid lane.
         Scenario decode;
         decode.lanes   = 3;
@@ -351,6 +357,15 @@ int main(int argc, char** argv) {
             window_only.yarn    = false;
             window_only.columns = {{0, 0}, {1, 126}, {1, 127}, {0, 40000}};
             failures += run_scenario(window_only, false, 14U, "sparse_mqa_attention window only");
+            // The plan edges on the RTX 5090, both over full selections: T = 5, a cut call that
+            // keeps the cluster merge, and T = 14, the widest call with the merge launch.
+            for (const int width : {5, 14}) {
+                Scenario edge;
+                edge.lanes = width;
+                for (int j = 0; j < width; ++j) { edge.columns.push_back({j, 1500 + 61 * j}); }
+                failures += run_scenario(edge, width == 14, 60U + static_cast<std::uint32_t>(width),
+                                         "sparse_mqa_attention T=" + std::to_string(width));
+            }
         }
         // Verify-like block of one lane wide enough for one CTA per head group (T = 70).
         Scenario verify;
@@ -365,6 +380,18 @@ int main(int argc, char** argv) {
             failures += run_scenario(prefill, width > 64, 16U + static_cast<std::uint32_t>(width),
                                      "sparse_mqa_attention staged T=" + std::to_string(width));
             if (sanitizer) { break; }
+        }
+        // Decoder bounded replay: the 128-column tail of a prompt, its window truncated at the
+        // tail start (ratio 1, the decoder's source), so early columns see only staged rows while
+        // the ring holds unrelated rows of earlier positions.
+        {
+            Scenario replay;
+            replay.ratio     = 1;
+            replay.staged    = true;
+            replay.truncated = true;
+            replay.stage_at  = 7000;
+            for (int j = 0; j < 128; ++j) { replay.columns.push_back({0, 7000 + j}); }
+            failures += run_scenario(replay, true, 30U, "sparse_mqa_attention replay tail T=128");
         }
         // DSpark draft blocks: B lanes of five columns after committed positions a (one inside
         // the first window, one at 127, the others deep), the window ending at a + 5.

@@ -20,6 +20,11 @@ void require(bool condition, const char* message) {
 }
 
 void cases() {
+    const auto pair = ds::dspark_batch_policy(2);
+    require(pair[0].k == 5 && pair[1].k == 3 && pair[2].k == 3 && pair[3].k == 0 &&
+                pair[15].k == 0 && ds::dspark_batch_policy(1)[3].k > 0,
+            "the helper pair did not select its served DSpark defaults");
+
     // A C4 batch: a K4 row, a row whose request ceiling stepped down to K0, a K2 row, and a K4 row
     // two tokens from its output limit.
     constexpr std::array<ds::DsparkRowWidth, 4> rows{{

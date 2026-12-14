@@ -42,6 +42,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -81,7 +82,11 @@ struct ExpertRecords {
 
     [[nodiscard]] ExpertHostStore& store() { return tail.value(); }
 
-    [[nodiscard]] const ExpertHostStore& host() const { return tail ? *tail : *shared; }
+    [[nodiscard]] const ExpertHostStore& host() const {
+        if (tail) { return *tail; }
+        if (shared == nullptr) { throw std::logic_error("Flash-Next has no expert host store"); }
+        return *shared;
+    }
 };
 
 struct ProgramOptions {

@@ -67,6 +67,40 @@ void check_deepseek_capacity() {
     rejects(options, "--kv-capacity must be at most");
     options.max_concurrency = 17;
     rejects(options, "--max-concurrency");
+
+    // The RAM tier is opt-in up to 16 GiB with system-prompt entries; idle eviction stays off.
+    options.max_concurrency       = 4;
+    options.kv_capacity           = KvCapacityPolicy::explicit_capacity(3000000);
+    options.kv_ram_capacity_bytes = std::size_t{16} << 30;
+    DeepSeek::validate_options(options);
+    ++options.kv_ram_capacity_bytes;
+    rejects(options, "--kv-ram-capacity must be at most");
+    options.kv_ram_capacity_bytes = std::size_t{8} << 30;
+    options.kv_ram_system_prompts = 16;
+    DeepSeek::validate_options(options);
+    options.kv_idle_timeout = 30;
+    rejects(options, "--kv-idle-timeout");
+    options.kv_idle_timeout.reset();
+
+    // The default nvfp4 KV format selects nothing; another format is rejected.
+    options.kv_cache = KvCacheStorage::BFloat16;
+    rejects(options, "--kv-dtype");
+    options.kv_cache = KvCacheStorage::Nvfp4;
+
+    // Bounded replay accepts host retention, but cannot open a helper prefill round.
+    options.prefill_mode = PrefillMode::DecoderReplay;
+    DeepSeek::validate_options(options);
+    options.expert_helper_pcis = {"0000:13:00.0"};
+    rejects(options, "--prefill-mode replay with --expert-helper-pci");
+    options.expert_helper_pcis.clear();
+    options.prefill_mode.reset();
+
+    // Telemetry: the speculation log needs DSpark, the route profile does not.
+    options.speculation_log_path      = "speculation.jsonl";
+    options.expert_route_profile_path = "routes.json";
+    DeepSeek::validate_options(options);
+    options.speculative = {};
+    rejects(options, "--speculation-log without --spec dspark");
 }
 
 void check_flash_next_concurrency() {

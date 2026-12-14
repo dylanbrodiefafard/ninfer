@@ -170,6 +170,17 @@ bool PagedKVPool::pages_free(std::uint32_t first, std::uint32_t count) const noe
                static_cast<std::int32_t>(first + count - 1);
 }
 
+std::uint32_t PagedKVPool::free_pages_before(std::uint32_t page) const noexcept {
+    if (page >= page_group_count()) { return free_pages(); }
+    return static_cast<std::uint32_t>(std::lower_bound(free_page_ids_.begin(), free_page_ids_.end(),
+                                                       static_cast<std::int32_t>(page)) -
+                                      free_page_ids_.begin());
+}
+
+bool PagedKVPool::page_withheld(std::uint32_t page) const noexcept {
+    return page < page_group_count() && page_withheld_[page];
+}
+
 void PagedKVPool::withhold_pages(std::uint32_t first, std::uint32_t count) {
     if (!pages_free(first, count)) {
         throw std::invalid_argument("Paged KV withheld run must consist of free pages");

@@ -79,8 +79,10 @@ struct ReasoningPrologue {
 // Throws RequestError(InvalidToolSchema).
 [[nodiscard]] ToolDefinition parse_tool_declaration(std::string_view json);
 
-// The OutputSession owns this state. Draft-mask construction forks committed state and never
-// advances it; only a committed publication advances the grammar.
+// The OutputSession owns this state. One matcher holds the committed parse; draft-mask walks
+// advance it and roll back, and a preview stays applied until commit keeps it or discard rolls
+// it back, so per-round host work depends on the round's tokens, not on the committed length
+// (a fork copies the whole Earley history). Only a committed publication keeps grammar advanced.
 class TokenGrammarState {
 public:
     explicit TokenGrammarState(std::shared_ptr<const TokenGrammarData> grammar,
@@ -99,17 +101,30 @@ public:
     // draft token from an earlier parent. Output is node-major, mask_words() words per node,
     // including the final bonus column. Unreachable nodes have an unrestricted mask, not an empty
     // sampling domain: their parent forbids their acceptance.
+    // The tree is walked depth-first on the committed matcher, which is restored on return
+    // (also when it throws). It throws std::logic_error while a preview is pending, and must
+    // not run concurrently with a preview, commit, discard or another fill.
     void fill_masks(std::span<const TokenId> tokens, std::span<const std::int32_t> parents,
                     std::span<std::uint32_t> words, TokenId replay_close = -1,
                     std::span<const std::uint8_t> replay_close_allowed    = {},
-                    std::span<const std::uint8_t> reasoning_close_allowed = {}) const;
+                    std::span<const std::uint8_t> reasoning_close_allowed = {});
 
 private:
-    bool accept(xgrammar::GrammarMatcher& matcher, TokenId token) const;
+    // A pending preview has advanced committed_ by `applied_steps` matcher steps, which
+    // discard rolls back. After a reasoning close, `replacement` is the restarted matcher that
+    // commit moves in place of committed_.
+    struct Preview {
+        int applied_steps = 0;
+        std::optional<xgrammar::GrammarMatcher> replacement;
+    };
+
+    // Accepts `token`, counting the matcher steps a rollback must undo in `history`. An
+    // ignored model stop is validated and leaves the matcher unchanged.
+    bool advance(xgrammar::GrammarMatcher& matcher, TokenId token, int& history) const;
     std::shared_ptr<const TokenGrammarData> grammar_;
     std::vector<TokenId> ignored_model_stops_;
     xgrammar::GrammarMatcher committed_;
-    std::optional<xgrammar::GrammarMatcher> preview_;
+    std::optional<Preview> preview_;
 };
 
 // One compiler per resident frontend/tokenizer. Request grammars are immutable; mutable

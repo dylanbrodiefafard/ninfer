@@ -460,6 +460,7 @@ int main(int argc, char** argv) {
         engine_options.expert_flex_mirrors       = cli.expert_flex_mirrors;
         engine_options.qsa_select_budget         = cli.qsa_select_budget;
         engine_options.expert_prefill_activation = cli.expert_prefill_activation;
+        engine_options.prefill_mode              = cli.prefill_mode;
         engine_options.load_progress             = load_progress.callback();
 
         const auto load_started = Clock::now();

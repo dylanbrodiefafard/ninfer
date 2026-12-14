@@ -1,6 +1,6 @@
 #include "targets/qwen3_6/impl/runtime/instance.h"
 #include "targets/qwen3_6/impl/runtime/schedule.h"
-#include "targets/qwen3_6/impl/runtime/cache_cuda_event.h"
+#include "runtime/kv_tiers/cache_cuda_event.h"
 
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/sampling.h"
@@ -73,8 +73,8 @@ PrefillChunkResult prefill_text_chunk(
 MixedForwardStreams::MixedForwardStreams() {
     CUDA_CHECK(cudaStreamCreateWithFlags(&owner_stream_, cudaStreamNonBlocking));
     try {
-        qwen3_6::detail::create_cache_cuda_event(&owner_done_, cudaEventDisableTiming);
-        qwen3_6::detail::create_cache_cuda_event(&verify_done_, cudaEventDisableTiming);
+        runtime::kv_tiers::create_cache_cuda_event(&owner_done_, cudaEventDisableTiming);
+        runtime::kv_tiers::create_cache_cuda_event(&verify_done_, cudaEventDisableTiming);
     } catch (...) {
         if (owner_done_ != nullptr) { CUDA_CHECK(cudaEventDestroy(owner_done_)); }
         CUDA_CHECK(cudaStreamDestroy(owner_stream_));

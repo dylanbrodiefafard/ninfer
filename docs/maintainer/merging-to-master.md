@@ -44,11 +44,43 @@ docker exec -e ASAN_OPTIONS=protect_shadow_gap=0 ninfer-builder \
 
 Notes on scope:
 
-- Gate 5 needs `qwen3_8_27b_nvfp4.ninfer` and its DFlash2 variant; an Engine test that
-  skips because its supported artifact is missing has not run. `--print-weights` shows what is
-  bound.
-- Gates 6 to 8 run the sanitizer set: the Ops the qwen3.8-27b NVFP4 DFlash2 flow dispatches,
-  with reduced `--sanitizer` cases for the suites whose full sweep is too slow or too large
+- Gate 5 binds every supported identity's files; an Engine test that skips (exit code 77)
+  because a file or variable is missing has not run. `--print-weights` shows what is bound.
+  - qwen3.8-27b: `qwen3_8_27b_nvfp4.ninfer` and its DFlash2 variant
+    (`NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS`), for the 27B Engine tests.
+  - qwen3.8-flash-next: `qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer`
+    (`NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS`) and `ngram_table.int8.bin`
+    (`NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE`), for `ninfer_qwen3_8_flash_next_engine_real_test`
+    and every `ninfer_qwen3_8_flash_next_*_real_test` mode; the artifact alone for
+    `ninfer_artifact_direct_stream_real_test`.
+  - deepseek-v4.1-flash: `deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer`, the artifact with
+    its DSpark companion (`NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS`), and
+    `deepseek-v4.1-engram-iq4nl.bin` (`NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM`), for
+    `ninfer_deepseek_v4_1_flash_engine_real_test`;
+    the artifact alone for `ninfer_iq_clamped_experts_real_test`.
+- The expert-helper tests are part of gate 5 too. They run in the HIP-enabled tree of the
+  [dual-card development container](code-quality.md#opt-in-dual-card-development-container),
+  which `run-unit-tests.sh` does not drive, so the variables above (container paths) and the
+  R9700's address are passed by hand:
+
+  ```bash
+  docker exec -e NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS=... \
+    -e NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE=... \
+    -e NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS=... -e NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM=... \
+    -e NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI=DOMAIN:BUS:DEVICE.FUNCTION \
+    -e NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI=DOMAIN:BUS:DEVICE.FUNCTION ninfer-builder-dual-gpu \
+    ctest --test-dir /build/helper --output-on-failure \
+      -R '_helper_.*real_test$|^ninfer_deepseek_v4_1_flash_engine_real_test$'
+  ```
+
+  That runs `ninfer_qwen3_8_flash_next_helper_real_test`, every
+  `ninfer_deepseek_v4_1_flash_helper_*_real_test`, `ninfer_iq_clamped_experts_helper_real_test`
+  and `ninfer_deepseek_v4_1_flash_engine_real_test` again, which with the helper variable set
+  splits every Engine's routed experts with the R9700 under static residency;
+  `ninfer_deepseek_v4_1_flash_helper_residency_schedule_real_test` covers adaptive residency.
+- Gates 6 to 8 run the sanitizer set: the Ops the qwen3.8-27b NVFP4 DFlash2 flow dispatches and
+  the RTX 5090 Ops of the other identities whose tests are registered in it, with reduced
+  `--sanitizer` cases for the suites whose full sweep is too slow or too large
   ([Op development, sanitizer scope](op-development.md#64-sanitizer-scope)). The `racecheck`
   label is the part of that set that is also quick under racecheck; the GEMM-heavy linear and
   projection suites are in `sanitizer` only.

@@ -21,6 +21,7 @@
 #include "ninfer/engine.h"
 
 #include "artifact/reader.h"
+#include "captured_stderr.h"
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -45,7 +46,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -60,7 +60,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unistd.h>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -103,40 +102,7 @@ void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
 }
 
-// Runs `body` with file descriptor 2 redirected to a temporary file and returns what it wrote.
-// stderr is unbuffered, so every fprintf in `body` reaches the file before the descriptor is
-// restored.
-template <typename Body>
-std::string captured_stderr(Body&& body) {
-    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(std::tmpfile(), &std::fclose);
-    require(file != nullptr, "cannot create a temporary file for stderr");
-    std::fflush(stderr);
-    const int saved = ::dup(STDERR_FILENO);
-    require(saved >= 0 && ::dup2(::fileno(file.get()), STDERR_FILENO) >= 0,
-            "cannot redirect stderr");
-    try {
-        std::forward<Body>(body)();
-    } catch (...) {
-        ::dup2(saved, STDERR_FILENO);
-        ::close(saved);
-        throw;
-    }
-    std::fflush(stderr);
-    const bool restored = ::dup2(saved, STDERR_FILENO) >= 0;
-    ::close(saved);
-    require(restored, "cannot restore stderr");
-    // Nothing went through the FILE's buffer, so the descriptor holds every byte written.
-    const int fd = ::fileno(file.get());
-    require(::lseek(fd, 0, SEEK_SET) == 0, "cannot rewind the captured stderr");
-    std::string text;
-    std::array<char, 4096> buffer{};
-    for (;;) {
-        const ssize_t got = ::read(fd, buffer.data(), buffer.size());
-        require(got >= 0, "cannot read the captured stderr");
-        if (got == 0) { return text; }
-        text.append(buffer.data(), static_cast<std::size_t>(got));
-    }
-}
+using ninfer::test::captured_stderr;
 
 // Deterministic in-vocabulary tokens; the content only needs to differ between prompts.
 Tokens prompt_tokens(std::uint32_t count, std::uint32_t seed) {

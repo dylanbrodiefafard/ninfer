@@ -1,7 +1,6 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/flex_mirrors.h"
 
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
-#include "targets/deepseek_v4_1_flash/impl/runtime/kv_page_inventory.h"
 
 #include <algorithm>
 #include <cmath>
@@ -290,14 +289,9 @@ void FlexMirrors::reclaim_through(std::size_t highest, FlexMirrorIo& io) {
     }
 }
 
-void FlexMirrors::lend_free(std::span<const std::int32_t> extent_free_pages) noexcept {
-    for (std::size_t x = 0; x < extents_.size(); ++x) {
-        Extent& extent = extents_[x];
-        if (!extent.lent && extent_free_pages[x] == kFlexExtentPages) {
-            extent.lent = true;
-            request_search();
-        }
-    }
+void FlexMirrors::lend(std::size_t extent) {
+    extents_.at(extent).lent = true;
+    request_search();
 }
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

@@ -948,8 +948,8 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (flex_pool != nullptr) {
         std::vector<FlexExtentRanges> ranges;
-        ranges.reserve(flex_pool->extent_free_pages().size());
-        for (std::size_t x = 0; x < flex_pool->extent_free_pages().size(); ++x) {
+        ranges.reserve(flex_pool->flex_extent_count());
+        for (std::size_t x = 0; x < flex_pool->flex_extent_count(); ++x) {
             ranges.push_back(flex_pool->flex_ranges(x));
         }
         std::vector<FlexMirrorRecord> candidates(kRecords);
@@ -1233,15 +1233,18 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         };
     }
     if (primary_mirrors_ || adaptive_pair) {
-        checksums_          = std::move(part_checksums);
         eligibility_shadow_ = ownership.eligibility;
         table_shadow_.assign(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(kRecords));
         local_shadow_.assign(ownership.local.begin(), ownership.local.end());
     }
-    if (!adaptive) { return; }
+    if (!adaptive) {
+        checksums_ = std::move(part_checksums);
+        return;
+    }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (adaptive_pair) {
+        checksums_        = std::move(part_checksums);
         pair_spare_bytes_ = spare_bytes;
         pair_spare_base_[0] =
             reinterpret_cast<std::uint64_t>(device_records_.p) + plan_.device_bytes;
@@ -1318,6 +1321,11 @@ ExpertPlacement::~ExpertPlacement() {
         std::fprintf(stderr, "expert placement retaining %zu pinned bytes until process exit\n",
                      (tail ? tail->size() : 0) + (slack ? slack->size() : 0));
     }
+}
+
+bool ExpertPlacement::host_resident(std::int32_t record) const {
+    if (directory_) { return directory_->location(record) == eo::ExpertLocation::Ram; }
+    return plan_.tiers.at(static_cast<std::size_t>(record)) == ExpertTier::Host;
 }
 
 std::uint64_t ExpertPlacement::slack_bytes() noexcept {
@@ -1516,7 +1524,9 @@ void ExpertPlacement::publish_pair(std::vector<PairRecord> next, eo::ExpertHelpe
 #endif
 
 void ExpertPlacement::verify_tables(cudaStream_t stream) const {
-    if (!directory_ && !primary_mirrors_ && pair_records_.empty()) {
+    const auto* directory = directory_ ? &*directory_ : nullptr;
+    const bool mirrored   = primary_mirrors_ || !pair_records_.empty();
+    if (!directory && !mirrored) {
         throw std::logic_error("expert placement: no changing placement to verify");
     }
     std::vector<std::int64_t> table(kRecords);
@@ -1526,7 +1536,7 @@ void ExpertPlacement::verify_tables(cudaStream_t stream) const {
     CUDA_CHECK(cudaMemcpyAsync(local.data(), local_experts_.p, local.size() * sizeof(std::uint32_t),
                                cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    if (primary_mirrors_ || !pair_records_.empty()) {
+    if (mirrored) {
         ExpertOwnership::Eligibility eligibility;
         CUDA_CHECK(cudaMemcpyAsync(eligibility.data(), eligibility_.p, sizeof(eligibility),
                                    cudaMemcpyDeviceToHost, stream));
@@ -1566,11 +1576,11 @@ void ExpertPlacement::verify_tables(cudaStream_t stream) const {
         return;
     }
     std::vector<std::uint32_t> want(local.size(), 0);
-    for (std::int32_t code = 0; code < directory_->records(); ++code) {
-        const eo::ExpertSlotId id = directory_->slot_of(code);
+    for (std::int32_t code = 0; code < directory->records(); ++code) {
+        const eo::ExpertSlotId id = directory->slot_of(code);
         const bool helper         = id.location == eo::ExpertLocation::Helper;
         const auto at             = static_cast<std::size_t>(code);
-        if (table[at] != (helper ? 0 : static_cast<std::int64_t>(directory_->slot(id).address))) {
+        if (table[at] != (helper ? 0 : static_cast<std::int64_t>(directory->slot(id).address))) {
             throw eo::ExpertMoveError("expert placement: record " + std::to_string(code) +
                                       " has a table entry other than the directory's");
         }
@@ -1605,11 +1615,6 @@ Tensor layer_mask(const DeviceBuffer& buffer, std::int32_t layer) {
                   DType::I32, {ops::kIqExpertMaskWords});
 }
 } // namespace
-
-bool ExpertPlacement::host_resident(std::int32_t record) const {
-    if (directory_) { return directory_->location(record) == eo::ExpertLocation::Ram; }
-    return plan_.tiers.at(static_cast<std::size_t>(record)) == ExpertTier::Host;
-}
 
 Tensor ExpertPlacement::local_experts(std::int32_t layer) const {
     return layer_mask(local_experts_, layer);

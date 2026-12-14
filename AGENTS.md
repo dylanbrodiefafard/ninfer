@@ -73,8 +73,8 @@ or will be changed, proportionately and without performative apology or praise.
 
 NInfer is a from-scratch C++/CUDA inference engine for maximum inference performance on one
 NVIDIA primary GPU, compiled for `sm_120a` and tuned on an NVIDIA GeForce RTX 5090. Flash-Next
-and DeepSeek-V4.1-Flash may each use one optional startup-selected gfx1201 expert-compute helper,
-as described below; this is not a general ROCm port or multi-GPU Engine. Three identities are
+may use one optional startup-selected gfx1201 expert-compute helper, and DeepSeek-V4.1-Flash
+may use up to two, as described below; this is not a general ROCm port or multi-GPU Engine. Three identities are
 supported. The
 recommended one is `qwen3.8-27b/nvfp4`; its recommended artifact is the DFlash2 variant (NVFP4
 matrices, BF16 selector codebook) over the base Ostfralla NVFP4 shell. CLI/server default to
@@ -147,19 +147,20 @@ ingested losslessly, with GGUF IQ1_M, IQ2_XXS and IQ2_XS routed experts and Q5_K
 FP32 dense tensors, run with int8 activations quantized per 32. It requires its external IQ4_NL
 Engram table (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the highest-
 ranked rows in unlocked host RAM. Each routed record has exactly one durable copy, in a primary
-slot, the bank of its optional single `--expert-helper-pci` gfx1201 helper (HIP-enabled build) or a
-startup-pinned host tail; the startup placement balances the two GPUs' modelled busy times.
+slot, a bank of its optional `--expert-helper-pci` gfx1201 helpers (HIP-enabled build) or a
+startup-pinned host tail. Startup placement balances the participating GPUs' modelled busy times.
 Residency is static by default; `--expert-residency adaptive` in the HIP-enabled zero- and
 one-helper layouts exchanges same-class records between pinned RAM and either GPU's fixed slots
 at settled boundaries, following volume-decayed counts of distinct routed records per
 decode/verification forward. The intended deployment uses the 5090 and two R9700s. Its
 unqualified no-tail adaptive candidate exchanges same-class records between the three cards via
 pinned staging and refills peer mirrors using the same traffic counts. Two-helper execution
-starts only on independent paths of at least Gen4 x8 hot and Gen4 x4 cold capacity and is not
+starts only on independent paths of at least Gen4 x8 primary and hot and Gen4 x4 cold capacity and is not
 yet hardware-qualified (plans/deepseek-v4.1-flash.md Section 8.4). The experimental opt-in
 `--expert-flex-mirrors` lends wholly unreserved KV extents to primary copies of helper records
 with static helper residency or the adaptive pair candidate. KV admission retires those copies
-before reusing the pages. Prefill uses only durable records. With a helper, earlier traffic can
+before mapping the pages. A retained lane keeps its frontier pages mapped; closing or trimming a
+lane lends only whole free extents after their last KV accesses. Prefill uses only durable records. With a helper, earlier traffic can
 change which records contribute to its BF16 partial, so greedy output need not repeat. Decode
 and verification exchange each layer's helper routes through the decode mailbox; prefill sends
 every sub-chunk through the DMA ring. The primary retains everything else and all request
@@ -167,16 +168,51 @@ state. The helper returns its FP32 partial rounded to BF16, which the primary ad
 its unrounded sum of the local routed and shared experts. Request state has
 model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (at most
 3,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
-rejects totals above 46,875 pages); `--kv-dtype` is rejected. Prefill runs the full forward in
-sub-chunks of at most 4,096 tokens, interrupted only at 16,384-token super-chunk boundaries. It
-serves one to sixteen requests under the same Engine scheduling without lane retention, reuse, RAM
-or SSD tiers, suspension or context checkpoints, and reserves output KV to completion. Its DSpark
-companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–16 run adaptive
-K0. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
+rejects totals above 46,875 pages); `--kv-dtype` accepts only its default `nvfp4`, which selects
+nothing for it. Prefill runs the full forward in
+sub-chunks of at most 4,096 tokens, interrupted only at prefill step boundaries (16,384-token
+super-chunks, and the system-prefix frontier with system-prompt entries); experimental opt-in
+`--prefill-mode replay` instead runs decoder SWA bounded replay (layers 20–39 only over the last
+128 tokens of each prompt append, their windows truncated there; the system-prefix frontier ends
+one append, and an append shorter than 128 to a held lane runs the full forward), pending its
+quality gate. Replay rejects expert helpers; retention, turn checkpoints and the tiers then hold
+the replayed state. It
+serves one to sixteen requests under the same Engine scheduling and reserves output KV to
+completion. A request that allows prefix reuse leaves its lane retained at the exact state of the
+tokens it appended (sliding-window rings, compressor pending pairs, its compressed-KV pages,
+Engram history, DSpark rings and calibration, committed tokens) for exact-prefix reuse at that
+frontier, or at a turn checkpoint (a slot and DSpark-ring snapshot at its last prompt's final
+position minus one; the append-only pool needs no page copy); disposable turns fork it into
+another lane and take no turn checkpoint of their own, and admission releases retained lanes,
+disposable first, then least recently used.
+Its opt-in RAM tier (`--kv-ram-capacity`, recommended 8 GiB, at most 16 GiB) stores a cache-writing
+lane before admission releases it, in the shared tiers of `src/runtime/kv_tiers` with a token-only
+identity: its pages, its tokens and opaque continuation images (slot, DSpark rings, Engram history
+and calibration) of its frontier and turn checkpoint; a later prompt extending either restores it
+into an empty lane bitwise. The SSD tier behind it (`--kv-disk-*`) is keyed by the artifact's
+tensor content, the page geometry, the continuation layout, the prefill mode and the Engram tier's
+content identity,
+written behind while idle or when RAM needs room and completed at shutdown. With
+`--kv-ram-system-prompts N` it keeps up to N RAM-only system-prompt entries: a chat's prefill
+splits at its system prefix (BOS through the system turn, tools and response format, before the
+first user token), and a missing prefix is stored there (pages and one image, no page copy), so a
+later conversation of that system turn restores it exactly. A cancelled prefill
+that continued a retained lane or tier entry returns the lane to retention at the state it resumed,
+which the continuation made its turn checkpoint. Generation recovery (cycle exit and the
+repeated-reasoning, duplicate-tool and reasoning-limit retries) runs in the native format: the
+failed turn closes empty or with the rejected DSML batch, feedback follows as `<tool_result>` or
+system turns, and a retry resumed at its lane's turn checkpoint keeps it. Chunked execution stays
+off; it has no idle eviction, suspension or context-checkpoint ladder. Its DSpark
+companion supports fixed K1–5 or adaptive speculation. With two helpers the adaptive defaults
+are K5 at batch size 1, K3 at 2–3 and K0 at 4–16; otherwise unmeasured batches of 13–16 run K0.
+DSpark reports published tokens' log probabilities from their live verify columns. The router
+skips padding routes only without helpers.
+`--speculation-log` (DSpark) and `--expert-route-profile` write the Flash-Next formats. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse
 or Sage attention.
-The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
-instance, and a startup-fixed one to twelve active requests on Qwen or one to sixteen on DeepSeek.
+The workload is one NVIDIA primary, at most the target's startup-selected helpers, one resident
+model instance, and a startup-fixed one to twelve active requests on Qwen or one to sixteen on
+DeepSeek.
 The Engine forms one compact decode batch per round boundary with bounded FIFO
 ingress. A short text prefill may interrupt a large prefill at a completed chunk boundary only on a genuinely
 available spare lane with its own feasible resources; the suspended owner retains its lane
@@ -250,6 +286,7 @@ them, updating the corresponding authorities and implementation together.
 | `src/targets/<package>` | registered checkpoint identities, storage profiles, binder, `LoadedModel`, configuration, populated family model-view values and private leaf payloads, diagnostics, graph frontier values, and exactly three execution-leaf families (attention projection, GDN projection/control, post-mixer); aliases and instantiates the family runtime types | a copied Program, Text/Vision/speculative schedule, workspace composition, state transaction, or graph-capture algorithm; leaf Ops remain in `src/ops` |
 | `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its own Program (Forward, State, its expert placement inputs, warm flex ranking, refill weight and KV-extent lending over `src/runtime/expert_offload`, its n-gram row codec, hash and resident-tier policy over the core row store, and the PLE row feeder; the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers), and `EngineProgram`, the adapter that maps the ConcurrentExecutor's Program surface onto that Program; it reuses the shared Qwen3.6 frontend | family Program types, the Engine scheduler, KV-tier or speculative machinery it does not run; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL, the ConcurrentExecutor's frontend, prepared-prompt and output-session types taken from the target instance (a closed variant over the concrete frontends in the Engine), and target-neutral token grammars (`src/runtime/grammar`) | model mathematics, target state, or a virtual frontend interface |
+| `src/runtime/kv_tiers` | the target-neutral host KV tiers: the pinned RAM tier and the SSD tier (entry container, index, LRU, pinned arena, spill worker, file format and fingerprint), their reuse readiness rule, and transport of core state containers and of opaque target continuation images keyed by a target identity codec and target-state descriptor | a target's identity semantics, prefix hash, continuation layout or reuse decision |
 | `src/runtime/expert_offload` | the target-neutral expert-offload runtime over the MoE and IQ record codecs and the mapped mailbox: the helper set and its lifecycle (one or two helpers), round submission and join, bank, slot and side directories, primary residency with mirrors and flex refill, adaptive residency movement and its policy, round timing and route profiles, parameterized by a target's model view, compiled routing counts, warm flex assignments and per-round refill weight | model mathematics, record codecs, routing formulas, a scheduler of its own, or a target's record value, flex ranking and KV-extent lending |
 | `src/runtime/speculation` | the target-neutral speculative width policy (the shape and validity rule of a measured per-batch arm table, request-local acceptance step-down with probes), the p-less proposal calibrations (Engine-wide prefix acceptance per target temperature and draft length; request-local mean overlap), and the chain-commit host rules (round statistics, partial-commit trim, sampling-count rollback, mask-withheld calibration) | a target's measured tables, drafter mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |

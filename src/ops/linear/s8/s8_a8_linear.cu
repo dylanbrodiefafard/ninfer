@@ -165,12 +165,17 @@ void s8_a8_linear_launch(const S8A8Problem& problem, const Weight& weight, const
 
 void s8_a8_grouped_quantized_launch(const Weight& weight, const I8G32Activation& x,
                                     I8G32Activation& out, cudaStream_t stream) {
-    const S8A8Launch launch{S8A8Route::DecodeBand, 1, 2, kQ5kGroupedKSplit};
+    const std::int32_t tokens = x.codes.ne[1];
+    if (tokens > kQ5kFusedColumns) {
+        throw std::logic_error("s8_a8_grouped_quantized: width exceeds the fused route");
+    }
+    const S8A8Launch launch{S8A8Route::DecodeBand, div_up(tokens, 8), 2, kQ5kGroupedKSplit};
     const S8A8LinearArgs args = make_args(kQ5kGroupedOutput, weight, x, nullptr, launch);
-    s8_a8_grouped_quantized_kernel<<<kQ5kGroupedOutput.n / 32, 32 * kS8A8GroupedQuantizedWarps, 0,
-                                     stream>>>(args, static_cast<std::int8_t*>(out.codes.data),
-                                               static_cast<float2*>(out.group_params.data),
-                                               out.codes.nb[2] / 32);
+    const auto kernel         = launch.token_tiles == 1 ? s8_a8_grouped_quantized_kernel<1>
+                                                        : s8_a8_grouped_quantized_kernel<2>;
+    kernel<<<kQ5kGroupedOutput.n / 32, 32 * kS8A8GroupedQuantizedWarps, 0, stream>>>(
+        args, static_cast<std::int8_t*>(out.codes.data),
+        static_cast<float2*>(out.group_params.data), out.codes.nb[2] / 32);
     CUDA_CHECK(cudaGetLastError());
 }
 

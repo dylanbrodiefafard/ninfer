@@ -1,8 +1,8 @@
 #pragma once
 
 // The speculation log (--speculation-log): numeric lane-round, batch-timing and request records of
-// a speculative Engine, appended as JSONL by a host writer thread (docs/serving.md, "Flash-Next
-// traffic telemetry"). Targets fill the records; this file owns the queue, the file session and
+// a speculative Engine, appended as JSONL by a host writer thread (docs/serving.md, "Speculation
+// and route telemetry"). Targets fill the records; this file owns the queue, the file session and
 // the wire format.
 
 #include <array>

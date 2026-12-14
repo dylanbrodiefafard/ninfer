@@ -3,8 +3,9 @@
 // The DeepSeek-V4.1-Flash lane Program (plans/deepseek-v4.1-flash.md Sections 4.1 to 4.4 and 7.4):
 // 1..16 lanes over one paged KV pool, the Forward with its decode and verify CUDA Graphs, on-device
 // sampling, the Engram feeder and the static RTX 5090 plus pinned host tail expert placement.
-// Prefill is the full 40-layer forward of one lane in sub-chunks; decode appends one token to each
-// lane of a compact batch per forward; verify appends W columns to each lane of a batch.
+// Prefill runs one lane in sub-chunks, as the full 40-layer forward or (PrefillMode::DecoderReplay)
+// as decoder bounded replay (plan Section 4.3); decode appends one token to each lane of a compact
+// batch per forward; verify appends W columns to each lane of a batch.
 
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/dspark.h"
@@ -40,8 +41,9 @@
 #include <vector>
 
 namespace ninfer::runtime::expert_offload {
+class ExpertHelperSet;
 class ExpertMovement;
-}
+} // namespace ninfer::runtime::expert_offload
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
@@ -92,6 +94,9 @@ struct ProgramOptions {
     // width) on first use.
     std::int32_t max_verify_width = 1;
     DecodeExecution execution     = DecodeExecution::Graph;
+    // How prefill_step runs a prompt (Program::prefill_step). DecoderReplay needs a prefill chunk
+    // of at least 128.
+    PrefillMode prefill_mode = PrefillMode::Full;
     // Runs the DSpark drafter (the artifact must carry the companion): every committing forward
     // captures the drafter's features and maintains its rings, and speculate() is available.
     bool dspark = false;
@@ -110,6 +115,9 @@ struct ProgramOptions {
     runtime::expert_offload::ExpertResidencyMode expert_residency =
         runtime::expert_offload::ExpertResidencyMode::Static;
     runtime::expert_offload::ExpertMovementParams expert_movement = expert_movement_defaults();
+    // Copies each DSpark round's selector laws to host memory (SpeculativeRound::proposal_q), for
+    // the speculation log.
+    bool proposal_telemetry = false;
     // --expert-route-profile: the stem beside which the Program reserves its per-start snapshot
     // directory (runtime::expert_offload::reserve_expert_route_profile); empty for none.
     std::filesystem::path expert_route_profile;
@@ -187,6 +195,17 @@ struct SpeculativeRound {
     std::span<const float> calibration;
     // [B][K]: the drafter's confidence logits c_i.
     std::span<const float> confidence;
+    // [B][K][16] with ProgramOptions::proposal_telemetry (empty otherwise): the probabilities of
+    // each drafted hop's 16 selector candidates, the proposal law the drafter sampled from.
+    std::span<const float> proposal_q;
+    // When a row's sampling sets top_logprobs (empty when no row's does): [B][width] the log
+    // probability of each licensed token under its verify column's unmodified distribution
+    // (temperature 1, no truncation or mask), and [B][width][kTopLogprobs] the column's most
+    // probable ids, descending (lower id on ties), and their log probabilities. Only the first
+    // counts[b] slots of a reporting row are written; every other slot is unspecified.
+    std::span<const float> logprobs;
+    std::span<const std::int32_t> top_ids;
+    std::span<const float> top_logprobs;
 };
 
 /**
@@ -212,6 +231,15 @@ struct PrefillStep {
     bool complete         = false;
     SampledToken next; // valid when complete
 };
+
+/** Whether the prefill_step that completes a prompt takes the lane's turn checkpoint at the
+ *  prompt's last position minus one (Capture), leaves the lane's existing checkpoint in place
+ *  (KeepExisting; a lane without one captures), or takes none and leaves the lane's checkpoint
+ *  unchanged (Skip). A generation-recovery splice that rewinds its lane to the turn checkpoint of
+ *  the prompt it retries keeps it, since the client's next turn extends it and no later turn
+ *  shares the splice's own last position. A disposable turn (cache_write false) suppresses
+ *  future-reuse captures and skips it; so does a caller that never resumes a lane. */
+enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting, Skip };
 
 /**
  * Owns the request state of `lanes` lanes, the forward workspace and graphs, the Engram feeder and
@@ -309,6 +337,123 @@ public:
     // Releases the lane and its pages; valid at any point after open_lane.
     void close_lane(Lane lane);
 
+    // ---- Retention: a lane's complete state at its position, kept for a later continuation ----
+    //
+    // A lane's continuation state is its fixed slot (the 40 sliding-window rings and the ratio-2
+    // compressor pending pairs), the pages holding its positions, its DSpark rings (with DSpark)
+    // and its host control (position and Engram history). Penalty counts and sampling belong to
+    // a request and are reset when a continuation is reopened or forked.
+
+    // The fewest tokens an append to a lane that already holds positions may carry: the
+    // continuation must produce the logits of a new last position. The full forward needs one.
+    [[nodiscard]] static constexpr std::int64_t minimum_held_append() noexcept { return 1; }
+
+    // Keeps the open lane's state and returns its pages beyond its position, so its reservation
+    // becomes its position and no forward can append to it until reopen_lane. std::logic_error
+    // while a verify or speculative round is pending or the lane is mid-replay (prefill_step).
+    void retain_lane(Lane lane);
+
+    // Whether reopen_lane(lane, image, reserve_tokens, ...) would succeed now (false for a Live
+    // continuation of a lane mid-replay).
+    [[nodiscard]] bool can_reopen(Lane lane, SlotImage image,
+                                  std::int64_t reserve_tokens) const noexcept;
+
+    // Continues a retained (or any open) lane for a new request, at its position (image Live) or
+    // rewound to its turn checkpoint (image Checkpoint: its slot, DSpark rings, Engram history and
+    // position become the checkpoint's): sets its reservation to reserve_tokens (resume position
+    // + minimum_held_append() .. max_context), returning the pages beyond it and mapping any it
+    // lacks, zeroes its penalty counts and replaces its sampling; a Checkpoint rewind ends a
+    // bounded replay in progress. Returns false, changing nothing, when the pages are not free.
+    // Throws std::invalid_argument for a closed lane, a missing checkpoint, an invalid
+    // reservation or sampling; std::logic_error for a Live continuation of a lane mid-replay.
+    [[nodiscard]] bool reopen_lane(Lane lane, SlotImage image, std::int64_t reserve_tokens,
+                                   const LaneSampling& sampling);
+
+    // Opens a free lane holding an independent copy of open lane `source`'s continuation state,
+    // at its position (image Live) or at its turn checkpoint (image Checkpoint), with
+    // reserve_tokens positions (as reopen_lane) and fresh penalty counts; its own turn checkpoint
+    // comes from its first prompt completed under TurnCheckpoint::Capture. nullopt when
+    // can_admit(reserve_tokens) is false. The source is unchanged. Returns with the copies
+    // complete. Throws std::invalid_argument as reopen_lane, or for a Checkpoint fork of a lane
+    // without one; std::logic_error for a Live fork of a lane mid-replay.
+    [[nodiscard]] std::optional<Lane> fork_lane(Lane source, SlotImage image,
+                                                std::int64_t reserve_tokens,
+                                                const LaneSampling& sampling);
+
+    // ---- Turn checkpoint ------------------------------------------------------------------------
+    //
+    // The prefill_step that completes a prompt of P positions under TurnCheckpoint::Capture also
+    // snapshots the lane's fixed slot and DSpark rings as their state at frontier P - 1 into the
+    // lane's checkpoint image (about 5.8 MB of device copies, 5.4 MB without DSpark), with the
+    // Engram history there. The pages need no copy: the pool is append-only, and rows at positions
+    // P - 1 and later stay invisible until a forward at those positions rewrites them. So a later
+    // request whose prompt shares only the first P - 1 tokens (a re-rendered generation opener, a
+    // turn whose reasoning was dropped, a regenerated reply) resumes there exactly. A prompt of one
+    // token takes none, a step given TurnCheckpoint::KeepExisting keeps an existing one (and
+    // captures when the lane has none), and one given Skip takes none. Under decoder bounded
+    // replay the encoder's last sub-chunk takes the pending pairs and the decoder tail's rings
+    // complete the snapshot, which then holds the tail's decoder rows [P - 128, P - 1] (a
+    // continuation reads at most rows [P - 128, P - 2]). The checkpoint lasts until the next
+    // completed prompt that captures, checkpoint_position or the lane's close.
+
+    // The lane's turn checkpoint position, if any.
+    [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
+
+    // Makes the open lane's current state (slot, DSpark rings, position and Engram history) its
+    // turn checkpoint, replacing the earlier one, with the same device copies; the pages need none.
+    // A continued lane takes it before its prompt's first step, so retain_at_checkpoint can return
+    // a cancelled prompt's lane to the state it resumed. std::invalid_argument for a closed lane or
+    // one at position 0; std::logic_error while a verify or speculative round is pending or the
+    // lane is mid-replay.
+    void checkpoint_position(Lane lane);
+
+    // Rewinds the open lane to its turn checkpoint (its slot, DSpark rings, Engram history and
+    // position become the checkpoint's) and retains it there: as retain_lane, its reservation
+    // becomes that position and its pages beyond it return to the pool. Rows the abandoned
+    // positions wrote stay invisible until a forward rewrites them (the pool is append-only). The
+    // checkpoint is a complete state, so a rewind of a lane mid-replay ends its replay.
+    // std::invalid_argument for a closed lane or one without a checkpoint; std::logic_error while
+    // a verify or speculative round is pending.
+    void retain_at_checkpoint(Lane lane);
+
+    // ---- Lane images in host memory (the host KV tiers) -----------------------------------
+    //
+    // A lane image is a lane's device state at one frontier, its slot and (with DSpark) its
+    // rings, as host bytes, with the host control that resumes it. The pages travel separately
+    // (kv_pool, kv_pages). A checkpoint image stays valid beside the frontier's pages because the
+    // pool is append-only: the pages up to the checkpoint are unchanged.
+
+    struct ImageControl {
+        std::int64_t position = 0;
+        // The Engram history at `position`: its last min(position, 3) tokens, oldest first.
+        std::vector<std::int32_t> history;
+    };
+
+    // Bytes of one lane image: State::lane_slot_bytes(), then Dspark::lane_ring_bytes() with
+    // DSpark.
+    [[nodiscard]] std::size_t lane_image_bytes() const noexcept;
+    // Enqueues on `stream` the copy of open lane `lane`'s image `image` (its live state or its
+    // turn checkpoint) into `host` (lane_image_bytes() bytes) and returns that image's control.
+    // The caller orders `stream` after the device stream's last write of the lane and keeps the
+    // lane unchanged and `host` alive until the copy completes. std::invalid_argument for a
+    // closed lane or an absent checkpoint; std::logic_error for the Live image of a lane
+    // mid-replay.
+    [[nodiscard]] ImageControl save_lane_image(Lane lane, SlotImage image, void* host,
+                                               cudaStream_t stream) const;
+    // Copies `host` (a save_lane_image image) over open lane `lane`'s live state and makes
+    // `control` its position and Engram history (ending a bounded replay in progress); the
+    // reservation must exceed the position by minimum_held_append(). Returns with the copy
+    // complete. std::invalid_argument for a closed
+    // lane, a position beyond the reservation or a history other than the position's last
+    // min(position, 3) tokens.
+    void load_lane_image(Lane lane, const void* host, const ImageControl& control);
+
+    // The shared page pool, which the tiers copy pages through.
+    [[nodiscard]] PagedKVPool& kv_pool() noexcept { return state_->pool(); }
+
+    // An open lane's allocation in the pool; std::invalid_argument for a closed lane.
+    [[nodiscard]] PagedKVAllocation& kv_pages(Lane lane);
+
     // Replaces the lane's sampling from its next sampled token on; std::invalid_argument for
     // invalid parameters.
     void set_sampling(Lane lane, const LaneSampling& sampling);
@@ -318,14 +463,45 @@ public:
     [[nodiscard]] std::int64_t reserved(Lane lane) const;
 
     /**
-     * Appends the first min(remaining.size(), kSuperChunkTokens) tokens of `remaining` (the
-     * prompt tokens not yet appended, non-empty) to the lane in prefill sub-chunks; when that
-     * completes the prompt, samples the first output token, under `masks` (one row) when given.
-     * Throws std::invalid_argument for a closed lane, a token outside the vocabulary or an append
-     * beyond the reservation.
+     * Appends the first tokens of `remaining` (the prompt tokens not yet appended, non-empty) to
+     * the lane in prefill sub-chunks that start at the lane's position: at most kSuperChunkTokens,
+     * ending early at `boundary` when given (1..remaining.size(), the tokens before a state
+     * boundary such as a system-prefix frontier, which a sequence of steps passes again until one
+     * ends there). When that completes the prompt, samples the first output token, under `masks`
+     * (one row) when given, and takes, keeps or skips the turn checkpoint as `turn_checkpoint`
+     * says (KeepExisting captures when the lane has none). Throws std::invalid_argument for a
+     * closed lane, a boundary outside 1..remaining.size(), a token outside the vocabulary or an
+     * append beyond the reservation.
+     *
+     * PrefillMode::Full leaves the lane's state exact at the end of every step.
+     *
+     * PrefillMode::DecoderReplay runs a prompt append (the tokens up to the boundary or the
+     * prompt's end, which one sequence of steps appends to the lane) as decoder bounded replay
+     * ([TR] Section 3.2.2): the encoder (layers 0..19) and layer 20's compressed KV and index keys
+     * over every token, the decoder (layers 20..39) only over the append's last 128 tokens, every
+     * decoder window truncated at the first of them. A first append of at most 128 tokens runs
+     * the full forward, which then equals the replay. Encoder state and global KV equal the full
+     * forward's; the decoder rings, the DSpark rings (both filled from the tail) and the sampled
+     * distribution are the approximation. The tail reads no decoder state older than itself, so
+     * a replayed append of 128 tokens or more to a lane that holds positions gives the result a
+     * replay of the lane's whole sequence would (decode then reads the tail's rings, as after
+     * any prefill). A shorter append to a lane that holds positions runs the full forward as an
+     * ordinary continuation of the lane's decoder rings, since the lane keeps no encoder output of
+     * the held positions a replay of it would read. A step that ends at the boundary completes the
+     * append's replay there without sampling, so the lane's state at the boundary is the complete
+     * replayed state a later continuation (or a restored image of it) resumes. A step that leaves
+     * a replayed append incomplete appends fewer than kSuperChunkTokens tokens when needed so that
+     * the completing step holds the whole tail, and leaves the lane mid-replay: its decoder state
+     * lags its position, so until the completing step every other operation that reads or copies
+     * its live state throws std::logic_error (decode, verify, speculate, append, retain_lane,
+     * checkpoint_position, and a Live reopen_lane, fork_lane or save_lane_image), as does a
+     * completing step shorter than the tail. retain_at_checkpoint, a Checkpoint reopen_lane,
+     * load_lane_image and close_lane replace the lane's live state and end the replay.
      */
     [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining,
-                                           const RoundMasks* masks = nullptr);
+                                           TurnCheckpoint turn_checkpoint,
+                                           const RoundMasks* masks              = nullptr,
+                                           std::optional<std::int32_t> boundary = std::nullopt);
 
     /**
      * One decode round: lanes[i] (distinct, open, below its reservation) appends tokens[i], and
@@ -361,6 +537,11 @@ public:
 
     [[nodiscard]] bool dspark() const noexcept { return dspark_ != nullptr; }
 
+    // The Engram tier file's content identity (EngramFeeder::content_identity).
+    [[nodiscard]] const std::string& engram_identity() const noexcept {
+        return feeder_->content_identity();
+    }
+
     /**
      * One DSpark chain round (options().dspark): row b (lane lanes[b], distinct and open, whose
      * last sampled token anchors[b] is not yet appended) drafts K = max(extents) hops from its
@@ -385,7 +566,8 @@ public:
      * Resolves the last speculate(): row b published `published[b]` (0..counts[b]) of its licensed
      * tokens. Its first max(published[b], 1) verify columns are committed (the anchor and the
      * published drafts; the last published token is the lane's next input), and penalty counts of
-     * licensed tokens beyond the published prefix are undone. A row published 0 must be closed.
+     * licensed tokens beyond the published prefix are undone. A row published 0 commits only its
+     * anchor and ends its request: the lane must be closed or retained (retain_lane).
      */
     void resolve_speculation(std::span<const std::int32_t> published);
 
@@ -394,14 +576,16 @@ public:
     // [129280, columns]); `columns` at most that call's. Tooling.
     void copy_logits(std::int32_t columns, std::span<float> out);
 
-    // Teacher-forced log p(tokens[i] | tokens[0..i)) for i >= 1 (result[i - 1]), computed on a
-    // free lane that is closed again; std::runtime_error when no lane or pages are free.
+    // Teacher-forced log p(tokens[i] | tokens[0..i)) for i >= 1 (result[i - 1]), computed by the
+    // full forward (in either prefill mode: every position's logits need every layer) on a free
+    // lane that is closed again; std::runtime_error when no lane or pages are free.
     [[nodiscard]] std::vector<float> score(std::span<const std::int32_t> tokens);
 
     /**
      * Tooling: appends `tokens` to an open lane through `append.route` (teacher-forced decode
-     * rounds of one column, or prefill sub-chunks). Each forward's logits (all positions or the
-     * last of the append) and route ids go to the sinks before the next forward starts. Throws
+     * rounds of one column, or full-forward prefill sub-chunks in either prefill mode; std::
+     * logic_error for a lane mid-replay, see prefill_step). Each forward's logits (all positions or
+     * the last of the append) and route ids go to the sinks before the next forward starts. Throws
      * std::invalid_argument for a closed lane, an empty append, a token outside the vocabulary,
      * or an append beyond the reservation.
      */
@@ -415,6 +599,11 @@ public:
     // NINFER_ENABLE_HIP_EXPERT_HELPER). Tooling may queue exchanges (ExpertMovement::request) and
     // read its statistics.
     [[nodiscard]] runtime::expert_offload::ExpertMovement* expert_movement() noexcept;
+
+    // Qualification only: the expert helper set (null without a helper or without
+    // NINFER_ENABLE_HIP_EXPERT_HELPER), through which the helper real tests inject round and x4
+    // copy faults.
+    [[nodiscard]] runtime::expert_offload::ExpertHelperSet* expert_helpers() noexcept;
 
     // Tooling: while held, boundaries do not service movement, so no move commits and the
     // residency stays fixed (copies already queued still run); counted rounds still count.
@@ -459,6 +648,13 @@ private:
         LaneSampling sampling;
         // The last three tokens (the Engram n-gram history), oldest first.
         std::vector<std::int32_t> history;
+        // The turn checkpoint's position and its Engram history.
+        std::optional<std::int64_t> checkpoint;
+        std::vector<std::int32_t> checkpoint_history;
+        // Mid bounded-replay append: the encoder has appended positions whose decoder tail has not
+        // run yet, so the live decoder state lags the position and no forward but the append's
+        // next prefill_step may read the lane.
+        bool replay_pending = false;
     };
 
     struct GraphVersion {
@@ -477,6 +673,22 @@ private:
     void require_no_pending_verify() const;
     // The lane's control after checking that it is open; std::invalid_argument otherwise.
     [[nodiscard]] LaneControl& open_control(Lane lane);
+    // Enqueues the zeroing of the lane's penalty counts on the device stream.
+    // Reservation growth retires crossed flex loans before mapping. Trims and release return
+    // whole extents; their refill writes follow the last KV accesses on either stream.
+    [[nodiscard]] bool reserve_pages(Lane lane, std::int64_t positions);
+    void lend_flex_extents();
+    void reset_token_counts(Lane lane);
+    // The position a continuation of the lane resumes at: its position (Live) or its turn
+    // checkpoint (Checkpoint); nullopt for a closed lane or an absent checkpoint.
+    [[nodiscard]] static std::optional<std::int64_t> resume_position(const LaneControl& l,
+                                                                     SlotImage image) noexcept;
+    // std::logic_error when the lane is mid bounded-replay append, whose live state lags its
+    // position.
+    static void require_live_state(const LaneControl& l);
+    // open_control for an operation that reads or copies the lane's live state (a forward, a
+    // retention, a Live continuation or image): also std::logic_error while the lane is mid-replay.
+    [[nodiscard]] LaneControl& live_control(Lane lane);
     [[nodiscard]] ops::SamplingConfig sampling_config(Lane lane) const;
     // Hashes `segments` and uploads the `t` columns of pinned input words filled by the caller.
     // Stage also gathers and uploads the Engram rows; Append leaves that work to the forward's
@@ -526,10 +738,42 @@ private:
     // `tokens` columns captured (forward columns feature_first(tokens) .. tokens - 1) at
     // `positions` (device I32 over those columns; -1 skips a column). A no-op without DSpark.
     void project_features(std::int32_t tokens, const Tensor& positions);
-    // One prefill forward of `tokens` (at most prefill_chunk) of one lane, its routes and
-    // all-position logits to the sinks; samples the next token when `sample` is set.
+    // Fills and uploads the inputs of a Stage forward of `tokens` at the lane's position (token
+    // ids, positions, lanes and Engram rows) and its commit columns: the last column (the frontier
+    // the sub-chunk leaves) and, for a turn-checkpoint capture, the column before it.
+    void stage_inputs(Lane lane, std::span<const std::int32_t> tokens);
+    // Turn-checkpoint capture of a prompt of P positions (P >= 2) whose last sub-chunk is
+    // `tokens` (see prefill_step). Before that sub-chunk's forward: drops the lane's old
+    // checkpoint, copies its pending pairs into the checkpoint image and returns the Engram
+    // history of position P - 1. After its
+    // forward, before any other: commit_checkpoint_column commits its column t - 2 (t >= 2) into
+    // the image. After the lane's last forward of the prompt: finish_turn_checkpoint copies the
+    // rings and DSpark rings and makes `position` (P - 1) and `history` the lane's checkpoint.
+    [[nodiscard]] std::vector<std::int32_t>
+    begin_turn_checkpoint(Lane lane, std::span<const std::int32_t> tokens);
+    void commit_checkpoint_column(std::int32_t tokens);
+    void finish_turn_checkpoint(Lane lane, std::int64_t position,
+                                std::vector<std::int32_t> history);
+    // Samples the lane's next token from forward column `column` of the last Stage forward's head
+    // input (the mask exchange's row 0 when `masks_ready` is set), into `out`.
+    void sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEvent_t masks_ready,
+                        SampledToken& out);
+    // One full-forward prefill of `tokens` (at most prefill_chunk) of one lane, its routes and
+    // all-position logits to the sinks; samples the next token when `sample` is set, and then
+    // takes the turn checkpoint when `turn_checkpoint` is Capture (prefill_step has already
+    // resolved KeepExisting).
     void prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
-                         bool last_logits, SampledToken* sample, const RoundMasks* masks = nullptr);
+                         bool last_logits, SampledToken* sample, TurnCheckpoint turn_checkpoint,
+                         const RoundMasks* masks = nullptr);
+    // Decoder bounded replay: the encoder forward of `tokens` (at most prefill_chunk) of one lane,
+    // keeping `keep` for the decoder tail, which begins the turn-checkpoint capture when
+    // `turn_checkpoint` is Capture (it then returns the checkpoint's Engram history); and the
+    // decoder forward of the tail, the lane's last 128 positions, which samples the next token
+    // into `sample` when it is set.
+    [[nodiscard]] std::optional<std::vector<std::int32_t>>
+    replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens, const ReplayKeep& keep,
+                           TurnCheckpoint turn_checkpoint);
+    void replay_decoder_forward(Lane lane, SampledToken* sample, const RoundMasks* masks);
     void advance(LaneControl& control, std::span<const std::int32_t> tokens);
     void emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink);
     void emit_logits(std::int64_t first, std::int32_t count, const LogitsSink& sink);

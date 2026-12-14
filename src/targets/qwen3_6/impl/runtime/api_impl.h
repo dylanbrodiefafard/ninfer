@@ -168,6 +168,19 @@ bool Program<Variant>::can_admit_lane_after_releasing(
 }
 
 template <>
+bool Program<Variant>::kv_fits_after_releasing(
+    std::uint32_t lane, const runtime::AdmissionResources& resources,
+    std::span<const std::uint32_t> release_lanes) const noexcept {
+    return impl_->kv_fits_after_releasing(lane, resources, release_lanes);
+}
+
+template <>
+bool Program<Variant>::retained_lane_extended_by(std::uint32_t lane,
+                                                 const RequestPlan<Variant>& plan) const noexcept {
+    return impl_->retained_lane_extended_by(lane, plan);
+}
+
+template <>
 bool Program<Variant>::chunked_execution_enabled() const noexcept {
     return impl_->chunked_execution_enabled();
 }
@@ -524,23 +537,23 @@ void Program<Variant>::set_cache_idle(bool idle) {
 }
 
 template <>
-qwen3_6::detail::KvRamSnapshot Program<Variant>::kv_ram_snapshot() const noexcept {
+runtime::kv_tiers::KvRamSnapshot Program<Variant>::kv_ram_snapshot() const noexcept {
     return impl_->kv_ram_snapshot();
 }
 
 template <>
-qwen3_6::detail::KvRamCopySeconds Program<Variant>::harvest_kv_ram_copy_seconds() {
+runtime::kv_tiers::KvRamCopySeconds Program<Variant>::harvest_kv_ram_copy_seconds() {
     return impl_->harvest_kv_ram_copy_seconds();
 }
 
 template <>
-std::optional<qwen3_6::detail::KvDiskSnapshot>
+std::optional<runtime::kv_tiers::KvDiskSnapshot>
 Program<Variant>::try_kv_disk_snapshot() const noexcept {
     return impl_->try_kv_disk_snapshot();
 }
 
 template <>
-qwen3_6::detail::KvDiskCopySeconds Program<Variant>::harvest_kv_disk_copy_seconds() {
+runtime::kv_tiers::KvDiskCopySeconds Program<Variant>::harvest_kv_disk_copy_seconds() {
     return impl_->harvest_kv_disk_copy_seconds();
 }
 
