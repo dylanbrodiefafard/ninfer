@@ -3,6 +3,7 @@
 #include "runtime/contract/reasoning_recovery.h"
 #include "runtime/engine/recovery_prefill.h"
 #include <algorithm>
+#include <cstddef>
 #include <iostream>
 #include <span>
 #include <stdexcept>
@@ -152,6 +153,52 @@ int main() {
     changed_cycle.messages.insert(changed_cycle.messages.begin() + 9, user);
     check(!GenerationRecoveryContext::analyze(changed_cycle)->has_repeated_tool_history(),
           "a user instruction between cycles was crossed");
+    using ninfer::runtime::ToolCycleAction;
+    check(context->tool_repeat_count() == 2 &&
+              context->tool_cycle_action(calls, reasoning, 1, false) == ToolCycleAction::Retry &&
+              context->tool_cycle_action(calls, reasoning, 2, false) == ToolCycleAction::Escalate,
+          "reasoning-backed proof did not escalate after both clean retries");
+    for (const int period : {1, 2, 4}) {
+        auto history = cycle;
+        history.messages.resize(1);
+        for (int repeat = 1; repeat <= 7; ++repeat) {
+            for (int phase = 0; phase < period; ++phase) {
+                auto assistant              = cycle.messages[1 + 2 * phase];
+                auto result                 = cycle.messages[2 + 2 * phase];
+                assistant.reasoning_content = repeat % 2 ? "Checking once more." : "";
+                assistant.tool_calls.front().id += "_" + std::to_string(repeat);
+                result.tool_call_id = assistant.tool_calls.front().id;
+                history.messages.push_back(std::move(assistant));
+                history.messages.push_back(std::move(result));
+            }
+            const auto proof     = GenerationRecoveryContext::analyze(history);
+            const auto& proposal = history.messages[1].tool_calls;
+            const auto count     = repeat < 3 ? 0U : static_cast<unsigned>(std::min(repeat, 6));
+            check(proof->tool_repeat_count() == count, "wrong trailing tool repeat count");
+            const auto action = repeat < 3   ? ToolCycleAction::Publish
+                                : repeat < 6 ? ToolCycleAction::Nudge
+                                             : ToolCycleAction::Escalate;
+            check(proof->tool_cycle_action(proposal, "", 0, false) == action,
+                  "reasoning-free proof chose the wrong action");
+            if (repeat == 3) {
+                check(proof->tool_cycle_action(proposal, "", 1, true) == ToolCycleAction::Publish,
+                      "an affirmed poll did not disarm the proof");
+                auto broken = history;
+                broken.messages.back().parts[0].text += " Changed.";
+                check(!GenerationRecoveryContext::analyze(broken)->has_repeated_tool_history(),
+                      "reasoning-free proof ignored changed results");
+                broken = history;
+                broken.messages.insert(
+                    broken.messages.begin() + 1 + 2 * static_cast<std::ptrdiff_t>(period), user);
+                check(!GenerationRecoveryContext::analyze(broken)->has_repeated_tool_history(),
+                      "reasoning-free proof crossed a user turn");
+                broken                         = history;
+                broken.options.enable_thinking = false;
+                check(GenerationRecoveryContext::analyze(broken)->tool_repeat_count() == 3,
+                      "a non-thinking tool chat lost its reasoning-free proof");
+            }
+        }
+    }
     // Multiple calls in a round are matched by ID to results; result ordering
     // does not change the batch, but every call must have exactly one result.
     auto batch = input;
@@ -259,7 +306,8 @@ int main() {
         } catch (const std::invalid_argument&) { return true; }
         return false;
     };
-    check(throws_attempt(0) && throws_attempt(3), "attempt 0 or 3 was accepted");
+    check(throws_attempt(0) && throws_attempt(4),
+          "attempt outside the tool recovery bound was accepted");
     check(stored.messages[1].reasoning_content == reasoning &&
               stored.messages[0].parts[0].text == "Preserve my task." &&
               stored.messages[4].parts[0].text == "unchanged file",

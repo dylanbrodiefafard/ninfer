@@ -684,6 +684,7 @@ Json usage_to_json(const CompletionUsage& usage, const CompletionTimings* timing
                                 {"discarded_reasoning_tokens", recovery.discarded_reasoning_tokens},
                                 {"framing_repairs", recovery.framing_repairs},
                                 {"discarded_content_tokens", recovery.discarded_content_tokens},
+                                {"tool_free_retry", recovery.tool_free_retry},
                                 {"prefill_tokens", recovery.prefill_tokens},
                                 {"prefill_samples", recovery.prefill_samples},
                                 {"prepare_ms", json_decimal3(recovery.prepare_seconds * 1000.0)},

@@ -197,6 +197,59 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
     check(spliced && !std::ranges::equal(prompt_ids, spliced->token_ids()),
           "cycle surgery changes the resident history");
 
+    auto poll = input;
+    for (unsigned round = 2; round <= 6; ++round) {
+        if (round > 2) {
+            auto assistant              = poll.messages[4];
+            auto tool                   = poll.messages[5];
+            assistant.tool_calls[0].id  = "poll" + std::to_string(round);
+            assistant.reasoning_content = "Still waiting.";
+            tool.tool_call_id           = assistant.tool_calls[0].id;
+            poll.messages.push_back(std::move(assistant));
+            poll.messages.push_back(std::move(tool));
+        }
+        if (round != 3 && round != 6) { continue; }
+        const bool escalate = round == 6;
+        using enum ninfer::runtime::GenerationRecoveryNotice;
+        const auto proof    = ninfer::runtime::GenerationRecoveryContext::analyze(poll);
+        const auto feedback = proof->recovery_insert(session.tool_calls(), 1,
+                                                     escalate ? ToolLoopEscalation : ToolLoopNudge);
+        const auto attempt =
+            frontend.splice_recovery_prompt({}, poll, feedback, proof, !escalate, {},
+                                            escalate ? ninfer::runtime::RecoveryOutputMode::TextOnly
+                                                     : ninfer::runtime::RecoveryOutputMode::Native);
+        auto native = poll;
+        for (std::size_t index = 2; index < native.messages.size(); index += 2) {
+            native.messages[index].reasoning_content.clear();
+        }
+        native.messages.insert(native.messages.end(), feedback.begin(), feedback.end());
+        auto expected = prepared_tokens(frontend, native);
+        // Close only the native generation header; chat mode would also erase earlier reasoning.
+        if (escalate) { expected.back() = fi::kThinkCloseToken; }
+        check(attempt && std::ranges::equal(attempt->token_ids(), expected),
+              "tool-loop retry must match the native splice");
+        if (!attempt || !escalate) { continue; }
+        for (const auto opener :
+             {"\n\n<｜DSML｜ calls>", "<｜DSML｜ invoke", "<｜DSML｜ parameter"}) {
+            auto text            = frontend.make_output_session(*attempt, {});
+            bool rejected_opener = false;
+            for (const auto token : tokenizer.encode_trusted(opener)) {
+                if (!admits(root_mask(text), token)) {
+                    rejected_opener = true;
+                    break;
+                }
+                static_cast<void>(run(text, Tokens{token}));
+            }
+            check(rejected_opener, "tool-free DSML grammar admitted a tool opener");
+        }
+        auto text         = frontend.make_output_session(*attempt, {});
+        const auto answer = run_masked(
+            text, concat({tokenizer.encode_trusted("Result pending."), Tokens{fi::kEosToken}}));
+        check(answer.content == "Result pending." &&
+                  answer.finish == ninfer::FinishReason::StopToken && text.tool_calls().empty(),
+              "tool-free DSML response must publish as text");
+    }
+
     // A notice splice closes an empty turn; a second attempt splices onto the first.
     const std::vector<ninfer::ChatMessage> notice = context->recovery_insert(
         {}, 1, ninfer::runtime::GenerationRecoveryNotice::RepeatedReasoning);

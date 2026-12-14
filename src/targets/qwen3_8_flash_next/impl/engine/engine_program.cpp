@@ -1034,12 +1034,12 @@ RequestBasePlan EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     summary.transient_bytes      = 0;
     summary.transient_alignment  = 1;
     // One quantum per prefill step (super-chunk) and per decoded token. A generation-recovery
-    // retry re-prefills a prompt bounded by the reserved context, at most maximum_attempts times.
+    // retry re-prefills a prompt bounded by the reserved context and the proof's retry allowance.
     const std::uint64_t decode_units =
         summary.effective_output_tokens == 0 ? 0U : summary.effective_output_tokens - 1U;
     summary.service_work_quanta = impl_->prefill_steps(summary.prompt_tokens) + decode_units;
     if (data.generation_recovery) {
-        summary.service_work_quanta += runtime::GenerationRecoveryContext::maximum_attempts *
+        summary.service_work_quanta += data.generation_recovery->attempt_bound() *
                                        (impl_->prefill_steps(lifetime_tokens) + 2U);
     }
 

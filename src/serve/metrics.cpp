@@ -165,6 +165,8 @@ constexpr const char* kDirectRecoveryCauses[] = {
     "reasoning_cycle",
     "repeated_reasoning",
     "duplicate_tool_call",
+    "tool_loop_nudge",
+    "tool_loop_escalation",
     "reasoning_replay",
     "repeated_content",
     "cancelled",
@@ -178,6 +180,8 @@ constexpr const char* kRecoveryCauses[] = {
     "reasoning_cycle",
     "repeated_reasoning",
     "duplicate_tool_call",
+    "tool_loop_nudge",
+    "tool_loop_escalation",
     "repeated_content",
     "reasoning_replay",
 

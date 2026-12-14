@@ -201,9 +201,11 @@ that continued a retained lane or tier entry returns the lane to retention at th
 which the continuation made its turn checkpoint. Generation recovery (cycle exit and the
 repeated-reasoning, duplicate-tool and reasoning-limit retries) runs in the native format: the
 failed turn closes empty or with the rejected DSML batch, feedback follows as `<tool_result>` or
-system turns, and a retry resumed at its lane's turn checkpoint keeps it. A proved duplicate-tool
-cycle also loses its two cycles' historical reasoning; the edited prompt can reuse only a complete
-matching continuation, not an arbitrary prefix of a retained lane. Chunked execution stays
+system turns, and a retry resumed at its lane's turn checkpoint keeps it. Tool-loop retries omit the
+proved cycles' historical reasoning and reuse only complete matching continuations. If the edit
+invalidates the turn checkpoint, the retry can run on a disposable lane beside the retained source
+or after saving it to RAM. If neither fits, the retry may replace the source and its next turn can
+reuse only the other matching continuations still available. Chunked execution stays
 off; it has no idle eviction, suspension or context-checkpoint ladder. Its DSpark
 companion supports fixed K1–5 or adaptive speculation. With two helpers the adaptive defaults
 are K5 at batch size 1, K3 at 2–3 and K0 at 4–16; otherwise unmeasured batches of 13–16 run K0.
@@ -227,7 +229,14 @@ product. Optional reasoning-token budgets count newly committed reasoning body I
 A clean retry refunds discarded reasoning against that allowance, not against completion usage or
 the output limit. At the cap, sampling forces the native reasoning close; total output/context
 limits and caller stops retain precedence. After a forced close the attempt preserves analysis and
-disables clean retries, while cycle escape and framing repair remain active. Per-request `cache_write: false` supports disposable turns that fork coherent cached
+disables clean retries, while cycle escape and framing repair remain active. Twenty reasoning-cycle
+exclusions in committed rounds of one attempt are sufficient for a repeated-reasoning retry below the
+cap. On text-only parsed chats, two unchanged tool cycles with repeated reasoning or three
+unchanged tool cycles without it can prove a period of one to four rounds. At three to five cycles
+of reasoning-free proof, recovery nudges once; an affirmed poll publishes and disarms the proof
+for the request. At six cycles or after exhaustion of reasoning-backed tool retries, recovery makes
+one final attempt with a grammar that admits text but no tool block. It shares the original budget
+and returns a normal answer on completion, or an exhausted error if recovery fails. Per-request `cache_write: false` supports disposable turns that fork coherent cached
 state into independent allocations, preserve the original through initialization, suppress reuse
 checkpoint captures and RAM/disk writes for the branch, and prioritize disposable idle state for
 eviction. An ordinary original may migrate to full-state RAM storage to free a lane; this is not

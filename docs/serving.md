@@ -616,29 +616,37 @@ allowed. The engine never promotes reasoning markup into executable calls. Liter
 tool-enabled answer prose must use an escaped representation rather than the exact strings.
 Likewise, literal discussion of the tool opener inside reasoning must escape that opener.
 
-With generation recovery enabled, Engine can withhold an unproductive tool batch and
-retry before publishing it. The proof requires two consecutive cycles of one to four completed
-rounds, with the same ordered calls and parsed arguments, unchanged associated text results,
-and substantial repeated reasoning. For a single-call cycle, the reasoning must share a
-64-word passage. Multi-round cycles require a whole match of at least 64 words. A single
+With generation recovery enabled, Engine can withhold a proposed batch that repeats the next
+phase of a proved tool cycle. A cycle is one to four completed assistant rounds with the same
+ordered calls and parsed arguments and byte-identical associated text results in each repeat.
+The proof does not cross an intervening user turn or admit media. Three trailing identical cycles
+prove the loop even with short, changing, or absent reasoning. The two-cycle proof remains when
+substantial reasoning matches in every phase and in the proposal. A single-call round must share
+a 64-word passage; multi-round cycles require a whole match of at least 64 words. A single
 multi-call round requires a whole match or one contiguous passage of at least 1,024 words covering
-at least seven eighths of both rounds. Each maximal run of ASCII digits is one placeholder.
-The new proposal must repeat the expected batch and reasoning. Changed calls or results,
-an intervening user turn, media, or ordinary short polling do not satisfy this proof.
+at least seven eighths of both rounds. Each maximal run of ASCII digits in reasoning is one
+placeholder; arguments and results are not normalized.
 
-A duplicate-tool retry removes reasoning from the two proved cycles and the failed attempt,
-retains earlier reasoning as allowed by the native template, and adds feedback that the rejected
-batch was not executed. Actual tool results are unchanged. Earlier recovery notices stay in the
-prompt. Qwen and Flash-Next can save a rewrite checkpoint at the longest unchanged token prefix
-when prefill traverses it. A retry reuses only a matching complete continuation, not KV after the
-reasoning edit; without a matching image it prefills from an empty lane. Recovery permits
-at most two retries within the original completion token budget and resource reservation.
-It neither executes tools nor forces EOS. Already streamed reasoning/prose remains
-visible; rejected calls are never published. A novel valid call is not a guarantee that
-the model has made useful progress.
+At three to five identical cycles, a one-time nudge tells the model how many times the same calls
+returned identical results and asks it to take the next step. If the retry repeats the batch, the
+engine publishes it as an affirmed poll and disarms the proof for the rest of that request. Polls
+whose results change do not prove a loop. After six identical cycles, or after both ordinary
+retries have been used and the proposal still matches the reasoning-backed proof, the engine
+tries once with tools disabled. It asks for a text answer using the results already available, and
+the token grammar admits no tool-call block. A completed text answer is an ordinary assistant turn
+with `finish_reason: "stop"` in Chat Completions; tools are not executed by recovery.
 
-Text-only thinking requests can also retry persistent generated reasoning before
-a tool call exists. Three non-overlapping occurrences of an identical 256-token reasoning
+A tool-loop retry removes reasoning from the proved trailing cycles and the failed attempt, retains
+earlier reasoning as allowed by the native template, and adds feedback that the rejected batch was
+not executed. Actual tool results and earlier retry feedback remain. Qwen and Flash-Next can save an
+image at the longest unchanged token prefix when prefill traverses it. A retry reuses only a matching
+complete continuation, not KV after the reasoning edit. All attempts share the original output
+budget and resource entitlement. Already streamed reasoning and prose remain visible, but rejected
+calls are never published. A novel valid call is not a guarantee of progress.
+
+Text-only thinking requests can also retry persistent generated reasoning before a tool call exists.
+Twenty root-token cycle exclusions in one attempt are sufficient to trigger this retry, even when
+one-token substitutions mask exact repeats. Alternatively, three non-overlapping occurrences of an identical 256-token reasoning
 passage must appear within the current generated attempt. Their separation may differ;
 this catches multi-paragraph loops whose periods change after a one-token intervention.
 In addition, repeated passages must cover at least 4,096 distinct redundant tokens;
@@ -659,8 +667,9 @@ prefilled. When no complete checkpoint matches that prefix, the spliced prompt i
 prefilled from an empty KV image. The failed attempt's generated tokens are not part of
 the retry prompt. Already streamed reasoning remains visible, separated from
 the retry by a blank line, and charged to
-completion usage. Both recovery causes share the same maximum of two retries. Requests
-with media, raw output or disabled thinking do not use reasoning retries.
+completion usage. The ordinary retry budget is two attempts; tool-cycle recovery can use one
+final intervention after those two. Requests with media, raw output or disabled thinking do not
+use reasoning retries.
 
 `deepseek-v4.1-flash/gsq-rco-coder` runs the same recovery in its native chat format. A retry
 closes the open turn as an assistant turn with empty reasoning and content (`</think>` and the
@@ -672,20 +681,26 @@ A notice-only retry can keep its source prompt: without tools or preserved reaso
 turn's header becomes the closed `<｜Assistant｜></think>` the encoder gives an assistant turn
 before the notice (a conversation ending with tool results keeps the reasoning-kept splice).
 A notice-only retry normally resumes at the turn checkpoint (the prompt's last position minus one).
-Cycle removal changes earlier tokens, so that checkpoint and the retained frontier cannot be
-used; an older matching RAM or SSD image can supply the unchanged prefix if available. The cycle
-exit never excludes the dedicated `</think>` token or a stop token. DeepSeek has no reasoning
-replay, so framing repair never triggers.
+If a cycle edit changes tokens before that checkpoint, the retry uses an older matching RAM or SSD
+image if available, or prefills cold. It runs on a disposable branch, keeping the original lane and
+its turn checkpoint for the client's unedited next turn when a spare lane and enough KV pages are
+available. Otherwise it attempts to save the original complete continuation to RAM before replacing
+the lane. If neither can hold the original, the retry can proceed but the next turn must recompute
+from the newest matching continuation still available. The cycle exit never excludes `</think>`
+or a stop token. DeepSeek has no reasoning replay, so framing repair never triggers.
 
 Explicit caller string/token stops and cancellation terminate without a recovery retry.
 A natural model end-of-turn can still expose a confirmed duplicate call and trigger recovery.
 
-If a confirmed repeat cannot be recovered within those bounds, the request fails with
-`generation_recovery_exhausted` (`server_error`, HTTP 500 before streaming headers, or
-the protocol's stream error after headers). The engine remains available. When recovery
-occurs, vendor usage at `prompt_tokens_details.ninfer.recovery` reports attempts,
-discarded calls, `discarded_reasoning_tokens` (omitted internally, not retracted), additional
-prefill tokens/samples, and preparation/prefill milliseconds.
+If a repeated-reasoning or framing retry cannot recover, or the final tool-free attempt fails to
+complete a text answer, the request fails with `generation_recovery_exhausted` (`server_error`,
+HTTP 500 before streaming headers, or the protocol's stream error after headers). A retry that
+cannot preserve the remaining output budget or fit the reserved resources also fails. A forced
+reasoning close preserves that attempt's analysis and prevents clean retries; a proved tool loop
+eligible for terminal tool-free escalation can still proceed directly to text. The engine remains
+available. Vendor usage at `prompt_tokens_details.ninfer.recovery` reports attempts, discarded
+calls, `discarded_reasoning_tokens` (omitted internally, not retracted), additional prefill
+tokens/samples, preparation/prefill milliseconds, and whether a `tool_free_retry` started.
 Completion usage includes tokens spent on discarded attempts; original prompt usage is
 unchanged. Raw output does not use internal recovery.
 
@@ -703,8 +718,9 @@ multiple attempts. Correlate them with the server's request-scoped recovery logs
 that object reports discarded-generation retries, whereas cycle exclusions are logged.
 
 The server emits live `[req N] recovery` console records for streaming and non-streaming
-requests on all three HTTP surfaces. `retry_triggered` identifies `repeated_reasoning` or
-`duplicate_tool_call`; `retry_started` marks the retry prefill, and
+requests on all three HTTP surfaces. `retry_triggered` identifies causes such as
+`repeated_reasoning`, `duplicate_tool_call`, `tool_loop_nudge`, and `tool_loop_escalation`;
+`retry_started` marks the retry prefill, and
 `retry_prefill_complete` marks its completion. `exhausted` is a warning before the request
 error. `finished` reports the terminal outcome (including cancellation or output limits),
 not a claim that the task succeeded. Records include started attempt count,
@@ -1305,6 +1321,8 @@ rate(ninfer_speculative_accepted_tokens_total[5m])
 
 `ninfer_generation_inter_token_latency_seconds` is decode seconds per output token (TPOT).
 `ninfer_generation_output_tokens_per_second` is the inverse and matches NInfer's tok/s reports.
+`ninfer_recovery_events_total{kind="retry_triggered",cause="tool_loop_escalation"}` counts
+escalation triggers; `cause="tool_loop_nudge"` counts polling nudges.
 `ninfer_recovery_events_total{kind="cycle_exclusion"}` counts published events. The true exclusion
 count is `ninfer_recovery_cycle_exclusions_total`. An `exhausted` event's `cause` is its decision:
 `retry_budget`, `output_budget` (the repaired request cannot keep its admitted output budget or

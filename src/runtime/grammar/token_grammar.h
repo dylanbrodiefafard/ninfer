@@ -32,13 +32,16 @@ struct ToolDefinition {
     std::optional<xgrammar::CompiledGrammar> arguments_validator;
 };
 
+enum class TokenGrammarKind : std::uint8_t { Response, Tools, ToolFree };
+
 // Immutable compiled request grammar, shared by the prepared prompt and its output sessions.
 struct TokenGrammarData {
-    // Tool grammars have declarations; response grammars have no tool-publication metadata.
+    // Only call-admitting tool grammars have declarations and argument validators.
     std::vector<ToolDefinition> definitions;
     xgrammar::CompiledGrammar compiled;
     std::size_t token_domain = 0;
     bool starts_in_reasoning = false;
+    TokenGrammarKind kind    = TokenGrammarKind::Response;
 };
 
 // A reasoning phase that ends at the first occurrence of the close's bytes, however the tokens
@@ -152,6 +155,11 @@ public:
     [[nodiscard]] std::shared_ptr<const TokenGrammarData>
     compile_tools(std::vector<ToolDefinition> definitions, nlohmann::ordered_json dispatch,
                   const std::optional<ReasoningPrologue>& prologue);
+
+    // A text-only tool-recovery attempt has no reasoning prologue or call alternatives.
+    // Match protocol exclusions by bytes so no tokenization can open a tool block.
+    [[nodiscard]] std::shared_ptr<const TokenGrammarData>
+    compile_tool_free(std::vector<std::string> excluded_markup);
 
 private:
     xgrammar::GrammarCompiler& vocabulary_compiler();

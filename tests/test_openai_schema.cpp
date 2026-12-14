@@ -1087,7 +1087,8 @@ int test_response_serialization() {
                                              .prefill_tokens       = 7,
                                              .prepare_seconds      = 0.1,
                                              .prefill_seconds      = 0.2};
-    auto recovered = make_completion_timings(10, 8, 0.25, 1.0, 0, 0, 0, 0, 0, recovery);
+    recovery.tool_free_retry = true;
+    auto recovered           = make_completion_timings(10, 8, 0.25, 1.0, 0, 0, 0, 0, 0, recovery);
     const auto recovered_response = Json::parse(make_chat_completion_response(
         "recovered", "m", 111, "done", "", "stop", CompletionUsage{10, 8}, &recovered));
     const auto& recovery_details =
@@ -1096,8 +1097,11 @@ int test_response_serialization() {
                       "recovery prefill samples were counted as decode tokens");
     failures += check(recovered_response.at("usage").at("completion_tokens") == 8 &&
                           recovery_details.at("recovery").at("prefill_tokens") == 7 &&
-                          recovery_details.at("recovery").at("prefill_ms") == 200.0,
+                          recovery_details.at("recovery").at("prefill_ms") == 200.0 &&
+                          recovery_details.at("recovery").at("tool_free_retry") == true &&
+                          recovered_response.at("choices").at(0).at("finish_reason") == "stop",
                       "recovery work was hidden or changed the completion ledger");
+    recovery.tool_free_retry            = false;
     recovery.discarded_tool_calls       = 0;
     recovery.discarded_reasoning_tokens = 5;
     recovered = make_completion_timings(10, 8, 0.25, 1.0, 0, 0, 0, 0, 0, recovery);

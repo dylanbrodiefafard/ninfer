@@ -1029,7 +1029,8 @@ public:
         state.in_reasoning                  = starts_in_reasoning && !output.raw;
         state.require_initial_content = !output.raw && (state.in_reasoning || tool_output_enabled);
         grammar_data                  = std::move(grammar);
-        state.constrained_content     = grammar_data && grammar_data->definitions.empty();
+        state.constrained_content =
+            grammar_data && grammar_data->kind == runtime::grammar::TokenGrammarKind::Response;
         replay.enabled = generation_recovery && state.in_reasoning && !state.constrained_content;
         if (state.constrained_content) { state.require_initial_content = false; }
         preserve_special = preserve_special || state.constrained_content;
@@ -1922,8 +1923,7 @@ std::uint32_t
 Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt,
                                       const runtime::GenerationRecoveryContext& context,
                                       std::uint32_t maximum_attempts) const {
-    if (!impl_ || !prompt.data_ ||
-        maximum_attempts > runtime::GenerationRecoveryContext::maximum_attempts) {
+    if (!impl_ || !prompt.data_ || maximum_attempts > context.attempt_bound()) {
         throw std::invalid_argument("invalid bounded recovery envelope");
     }
     const auto original = checked_token_count(prompt.data_->token_ids.size());
@@ -1989,7 +1989,11 @@ Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt,
 std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
     std::shared_ptr<const runtime::GenerationRecoveryContext> recovery, bool enable_thinking,
-    std::span<const ChatMessage> prior_feedback) const {
+    std::span<const ChatMessage> prior_feedback, runtime::RecoveryOutputMode mode) const {
+    const bool text_only = mode == runtime::RecoveryOutputMode::TextOnly;
+    if (text_only && enable_thinking) {
+        throw std::invalid_argument("text-only retry cannot think");
+    }
     if (impl_ == nullptr || insert.empty()) { return std::nullopt; }
     try {
         if (recovery) {
@@ -1997,19 +2001,22 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
                 const auto start            = Clock::now();
                 auto options                = render_options(rewritten->options);
                 options.generation_thinking = enable_thinking;
-                const bool tool_output      = enables_tool_output(*rewritten);
+                const bool tool_output      = !text_only && enables_tool_output(*rewritten);
                 const auto rendered         = impl_->chat_template.render(
                     convert_messages(std::move(rewritten->messages)), options);
                 rewritten->options.enable_thinking = enable_thinking;
                 auto data =
                     make_text_prompt_data(fi::encode_rendered_chat(*impl_->tokenizer, rendered),
                                           rewritten->options, tool_output, start);
-                data->token_grammar = impl_->token_grammar.compile(
-                    options.tool_jsons, enable_thinking, rewritten->options.output_constraint);
+                data->token_grammar =
+                    text_only ? impl_->token_grammar.compile_tool_free()
+                              : impl_->token_grammar.compile(options.tool_jsons, enable_thinking,
+                                                             rewritten->options.output_constraint);
                 data->generation_recovery = std::move(recovery);
                 return PreparedPrompt(std::move(data));
             }
         }
+        if (text_only) { return std::nullopt; }
         std::string thinking_decoded;
         std::string content_decoded;
         const auto thinking_ids =

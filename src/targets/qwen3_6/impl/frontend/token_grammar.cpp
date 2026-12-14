@@ -81,6 +81,12 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
     return compiler_.compile_tools(std::move(definitions), std::move(dispatch), prologue);
 }
 
+std::shared_ptr<const TokenGrammarData> TokenGrammarCompiler::compile_tool_free() {
+    return compiler_.compile_tool_free({"<tool_call", "</tool_call", "<invoke", "</invoke",
+                                        "<function", "</function", "<parameter", "</parameter",
+                                        "<think>", "</think>"});
+}
+
 } // namespace ninfer::targets::qwen3_6::frontend_internal
 
 namespace ninfer::targets::qwen3_6 {

@@ -56,7 +56,8 @@ void check(bool condition, const std::string& message) {
 
 struct ScriptPlan {
     rt::RequestPlanSummary fields;
-    bool reuse = false;
+    bool reuse       = false;
+    bool cache_write = true;
 
     [[nodiscard]] const rt::RequestPlanSummary& summary() const noexcept { return fields; }
 };
@@ -66,14 +67,19 @@ struct ScriptPlan {
 }
 
 /**
- * One lane that publishes attempt k's scripted tokens (the k-th prefill's first sampled token, then
+ * Lanes that publish attempt k's scripted tokens (the k-th prefill's first sampled token, then
  * one per decode round). It retains like the DeepSeek EngineProgram: the prompt and every
  * published token but the last, with a turn checkpoint at the last prompt's final position minus
  * one; a prompt extending the frontier or the checkpoint continues the lane there.
  */
 class ScriptProgram {
 public:
+    static constexpr bool isolate_edited_tool_retries = true;
+    std::uint32_t lane_count                          = 1;
+    std::uint32_t kv_pages                            = 1;
     std::vector<Tokens> attempts;
+    std::vector<std::vector<std::size_t>> exclusions;
+    std::vector<std::uint32_t> prefill_lanes;
     // Every prefilled prompt and the prompt tokens it reused.
     std::vector<Tokens> prefilled;
     std::vector<std::uint32_t> reused;
@@ -82,7 +88,9 @@ public:
 
     [[nodiscard]] bool chunked_execution_enabled() const noexcept { return false; }
 
-    [[nodiscard]] rt::AdmissionResources admission_capacity() const noexcept { return {1, 1, 0}; }
+    [[nodiscard]] rt::AdmissionResources admission_capacity() const noexcept {
+        return {lane_count, kv_pages, 0};
+    }
 
     [[nodiscard]] ScriptPlan plan_request_base(const ds::PreparedPrompt& prompt,
                                                const rt::ResolvedExecutionOptions& options) const {
@@ -101,27 +109,30 @@ public:
         // A prefill step, the decoded tokens and each retry's prefill step and first token.
         fields.service_work_quanta =
             1 + options.requested_output_tokens +
-            2 * ninfer::runtime::GenerationRecoveryContext::maximum_attempts;
-        plan.reuse = options.allow_prefix_reuse && !options.force_cold_prefill;
+            2 * ninfer::runtime::GenerationRecoveryContext::maximum_tool_attempts;
+        plan.reuse       = options.allow_prefix_reuse && !options.force_cold_prefill;
+        plan.cache_write = options.cache_write;
         return plan;
     }
 
-    [[nodiscard]] ScriptPlan plan_request_for_lane(std::uint32_t, const ds::PreparedPrompt& prompt,
+    [[nodiscard]] ScriptPlan plan_request_for_lane(std::uint32_t lane,
+                                                   const ds::PreparedPrompt& prompt,
                                                    const ScriptPlan& base) const {
-        ScriptPlan plan = base;
-        if (!retained_ || !base.reuse) { return plan; }
+        ScriptPlan plan   = base;
+        const auto& state = states_.at(lane);
+        if (!state.retained || !base.reuse) { return plan; }
         const std::span<const TokenId> incoming = prompt.token_ids();
         const auto extends                      = [&](std::size_t frontier) {
             return frontier > 0 && incoming.size() > frontier &&
-                   std::equal(tokens_.begin(),
-                              tokens_.begin() + static_cast<std::ptrdiff_t>(frontier),
+                   std::equal(state.tokens.begin(),
+                              state.tokens.begin() + static_cast<std::ptrdiff_t>(frontier),
                               incoming.begin());
         };
-        std::size_t frontier = tokens_.size();
+        std::size_t frontier = state.tokens.size();
         auto path            = ninfer::PrefixReusePath::AppendAtFrontier;
         if (!extends(frontier)) {
-            if (!extends(checkpoint_)) { return plan; }
-            frontier = checkpoint_;
+            if (!extends(state.checkpoint)) { return plan; }
+            frontier = state.checkpoint;
             path     = ninfer::PrefixReusePath::RestoreTurnCheckpoint;
         }
         plan.fields.reusable_prompt_tokens = static_cast<std::uint32_t>(frontier);
@@ -140,8 +151,10 @@ public:
         return base;
     }
 
-    [[nodiscard]] bool can_admit_lane(std::uint32_t, const ScriptPlan& plan) const noexcept {
-        return !open_ || (retained_ && plan.fields.reusable_prompt_tokens != 0);
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const ScriptPlan& plan) const noexcept {
+        const auto& state = states_.at(lane);
+        return (!state.open && kv_fits_after_releasing(lane, plan.fields.admission, {})) ||
+               (state.retained && plan.fields.reusable_prompt_tokens != 0);
     }
 
     [[nodiscard]] bool
@@ -155,15 +168,24 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool kv_fits_after_releasing(std::uint32_t, const rt::AdmissionResources&,
-                                               std::span<const std::uint32_t>) const noexcept {
-        return true;
+    [[nodiscard]] bool
+    kv_fits_after_releasing(std::uint32_t lane, const rt::AdmissionResources& need,
+                            std::span<const std::uint32_t> victims) const noexcept {
+        std::uint32_t used = 0;
+        for (std::uint32_t other = 0; other < lane_count; ++other) {
+            if (other != lane && states_.at(other).open &&
+                std::ranges::find(victims, other) == victims.end()) {
+                ++used;
+            }
+        }
+        return used + need.main_kv_pages <= kv_pages;
     }
 
     // As in the EngineProgram: every VRAM reuse of the retained lane extends its last prompt.
-    [[nodiscard]] bool retained_lane_extended_by(std::uint32_t,
+    [[nodiscard]] bool retained_lane_extended_by(std::uint32_t lane,
                                                  const ScriptPlan& plan) const noexcept {
-        return retained_ && plan.fields.reuse_source == ninfer::PrefixReuseSource::VramResident &&
+        return states_.at(lane).retained &&
+               plan.fields.reuse_source == ninfer::PrefixReuseSource::VramResident &&
                plan.fields.reusable_prompt_tokens != 0;
     }
 
@@ -211,31 +233,34 @@ public:
     void discard_suspended(std::uint64_t) { absent("live suspension"); }
 
     [[nodiscard]] rt::PrefillStepResult
-    start_prefill_lane(std::uint32_t, const ds::PreparedPrompt& prompt, const ScriptPlan& plan,
+    start_prefill_lane(std::uint32_t lane, const ds::PreparedPrompt& prompt, const ScriptPlan& plan,
                        rt::TransientRegion, rt::PrefillPace, const ds::OutputSession* = nullptr) {
+        auto& state               = states_.at(lane);
         const std::uint32_t reuse = plan.fields.reusable_prompt_tokens;
-        if (reuse != 0 && !retained_) {
+        if (reuse != 0 && !state.retained) {
             throw std::logic_error("scripted program: a reuse plan without a retained lane");
         }
         if (prefilled.size() >= attempts.size()) {
             throw std::logic_error("scripted program: no script for another attempt");
         }
-        prompt_.assign(prompt.token_ids().begin(), prompt.token_ids().end());
-        prefilled.push_back(prompt_);
+        state.prompt.assign(prompt.token_ids().begin(), prompt.token_ids().end());
+        state.script = prefilled.size();
+        prefilled.push_back(state.prompt);
         reused.push_back(reuse);
-        open_       = true;
-        retained_   = false;
-        checkpoint_ = prompt_.size() - 1;
-        generated_.clear();
-        script_ = &attempts[prefilled.size() - 1];
-        cursor_ = 0;
+        prefill_lanes.push_back(lane);
+        state.open        = true;
+        state.retained    = false;
+        state.cache_write = plan.cache_write;
+        state.checkpoint  = plan.cache_write ? state.prompt.size() - 1 : 0;
+        state.generated.clear();
+        state.cursor = 0;
         rt::PrefillStepResult result;
-        result.summary.prompt_tokens        = static_cast<std::uint32_t>(prompt_.size());
+        result.summary.prompt_tokens        = static_cast<std::uint32_t>(state.prompt.size());
         result.summary.reused_prompt_tokens = reuse;
-        result.processed_prompt_tokens      = static_cast<std::uint32_t>(prompt_.size()) - reuse;
-        result.complete                     = true;
-        result.host_input_consumed          = true;
-        result.round.tokens                 = std::span<const TokenId>(&next(), 1);
+        result.processed_prompt_tokens = static_cast<std::uint32_t>(state.prompt.size()) - reuse;
+        result.complete                = true;
+        result.host_input_consumed     = true;
+        result.round.tokens            = std::span<const TokenId>(&next(state), 1);
         return result;
     }
 
@@ -259,23 +284,29 @@ public:
 
     [[nodiscard]] rt::BatchedGeneratedRound decode_batch(std::span<const std::uint32_t> lanes,
                                                          std::span<const rt::RoundBudget>) {
-        if (lanes.size() != 1 || !open_ || retained_) {
+        if (lanes.size() != 1) { throw std::logic_error("scripted program: unexpected batch"); }
+        auto& state = states_.at(lanes.front());
+        if (!state.open || state.retained) {
             throw std::logic_error("scripted program: decode of a lane that is not decoding");
         }
         rt::BatchedGeneratedRound round;
-        round.tokens     = std::span<const TokenId>(&next(), 1);
+        round.tokens     = std::span<const TokenId>(&next(state), 1);
         round.row_counts = std::span<const std::int32_t>(&kOne, 1);
         round.row_stride = 1;
+        if (state.script < exclusions.size()) {
+            const auto& armed         = exclusions[state.script];
+            round.cycle_exclusions[0] = std::ranges::find(armed, state.cursor) != armed.end();
+        }
         return round;
     }
 
-    void resolve_prefill_lane(std::uint32_t, bool terminal) { resolve(1, terminal); }
+    void resolve_prefill_lane(std::uint32_t lane, bool terminal) { resolve(lane, 1, terminal); }
 
-    void resolve_pending_batch(std::span<const std::uint32_t>,
+    void resolve_pending_batch(std::span<const std::uint32_t> lanes,
                                std::span<const std::uint32_t> accepted,
                                std::span<const std::uint8_t> terminal,
                                std::span<const std::uint8_t>, std::span<const std::uint8_t> = {}) {
-        resolve(accepted[0], terminal[0] != 0);
+        resolve(lanes.front(), accepted[0], terminal[0] != 0);
     }
 
     void set_suppressed_tokens_lane(std::uint32_t, std::span<const TokenId>) {}
@@ -286,34 +317,38 @@ public:
         cycle_gates.push_back(enabled);
     }
 
-    void abort_lane(std::uint32_t) noexcept { close(); }
+    void abort_lane(std::uint32_t lane) noexcept { states_.at(lane) = {}; }
 
-    [[nodiscard]] bool retain_reusable_lane(std::uint32_t) {
-        if (retained_) { return true; }
-        if (!open_ || generated_.empty()) { return false; }
-        tokens_ = prompt_;
-        tokens_.insert(tokens_.end(), generated_.begin(), generated_.end() - 1);
-        retained_ = true;
+    [[nodiscard]] bool retain_reusable_lane(std::uint32_t lane) {
+        auto& state = states_.at(lane);
+        if (state.retained) { return true; }
+        if (!state.open || state.generated.empty()) { return false; }
+        state.tokens = state.prompt;
+        state.tokens.insert(state.tokens.end(), state.generated.begin(), state.generated.end() - 1);
+        state.retained = true;
         return true;
     }
 
-    [[nodiscard]] bool copy_reusable_prompt(std::uint32_t, std::uint32_t prompt_tokens,
+    [[nodiscard]] bool copy_reusable_prompt(std::uint32_t lane, std::uint32_t prompt_tokens,
                                             std::vector<TokenId>& tokens,
                                             std::uint32_t& rewrite_frontier) const {
         tokens.clear();
-        rewrite_frontier = 0;
-        if (!retained_ || tokens_.size() < prompt_tokens) { return false; }
-        tokens.assign(tokens_.begin(), tokens_.begin() + prompt_tokens);
-        rewrite_frontier = static_cast<std::uint32_t>(checkpoint_);
+        rewrite_frontier  = 0;
+        const auto& state = states_.at(lane);
+        if (!state.retained || state.tokens.size() < prompt_tokens) { return false; }
+        tokens.assign(state.tokens.begin(), state.tokens.begin() + prompt_tokens);
+        rewrite_frontier = static_cast<std::uint32_t>(state.checkpoint);
         return true;
     }
 
     [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t) { return false; }
 
-    [[nodiscard]] bool has_retained_lane(std::uint32_t) const noexcept { return retained_; }
+    [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept {
+        return states_.at(lane).retained;
+    }
 
-    [[nodiscard]] bool retained_lane_cache_writable(std::uint32_t) const noexcept {
-        return retained_;
+    [[nodiscard]] bool retained_lane_cache_writable(std::uint32_t lane) const noexcept {
+        return has_retained_lane(lane) && states_.at(lane).cache_write;
     }
 
     [[nodiscard]] bool retained_lane_precedes(std::uint32_t, std::uint32_t) const noexcept {
@@ -328,8 +363,8 @@ public:
         absent("a RAM tier");
     }
 
-    void evict_retained_lane(std::uint32_t) {
-        if (retained_) { close(); }
+    void evict_retained_lane(std::uint32_t lane) {
+        if (has_retained_lane(lane)) { abort_lane(lane); }
     }
 
     void mark_turn_closed(std::uint32_t) noexcept {}
@@ -452,35 +487,34 @@ public:
 private:
     static constexpr std::int32_t kOne = 1;
 
+    struct Lane {
+        Tokens prompt, generated, tokens;
+        std::size_t checkpoint = 0;
+        std::size_t script     = 0;
+        std::size_t cursor     = 0;
+        TokenId sampled        = -1;
+        bool open              = false;
+        bool retained          = false;
+        bool cache_write       = false;
+    };
+
     // The attempt's next scripted token, held until the round resolves.
-    const TokenId& next() {
-        if (script_ == nullptr || cursor_ >= script_->size()) {
+    const TokenId& next(Lane& state) {
+        const auto& script = attempts.at(state.script);
+        if (state.cursor >= script.size()) {
             throw std::logic_error("scripted program: the attempt's script ran out");
         }
-        sampled_ = (*script_)[cursor_++];
-        return sampled_;
+        state.sampled = script[state.cursor++];
+        return state.sampled;
     }
 
-    void resolve(std::uint32_t accepted, bool terminal) {
-        if (accepted != 0) { generated_.push_back(sampled_); }
-        if (terminal && !retain_reusable_lane(0)) { close(); }
+    void resolve(std::uint32_t lane, std::uint32_t accepted, bool terminal) {
+        auto& state = states_.at(lane);
+        if (accepted != 0) { state.generated.push_back(state.sampled); }
+        if (terminal && !retain_reusable_lane(lane)) { abort_lane(lane); }
     }
 
-    void close() noexcept {
-        open_     = false;
-        retained_ = false;
-        tokens_.clear();
-    }
-
-    Tokens prompt_;
-    Tokens generated_;
-    Tokens tokens_;
-    std::size_t checkpoint_ = 0;
-    bool open_              = false;
-    bool retained_          = false;
-    const Tokens* script_   = nullptr;
-    std::size_t cursor_     = 0;
-    TokenId sampled_        = -1;
+    std::array<Lane, 2> states_{};
 };
 
 struct ScriptPackage {
@@ -530,25 +564,24 @@ Tokens concat(std::initializer_list<Tokens> parts) {
 struct Outcome {
     ninfer::GenerationResult result;
     std::string error;
+    std::vector<ninfer::RecoveryEvent> events;
 };
 
-// Runs one p-less request of `input` through a fresh one-lane executor over `program`.
 Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::PromptInput& input,
-            rt::ReasoningLimitAction action, std::optional<std::uint32_t> thinking_budget = {}) {
+            rt::ReasoningLimitAction action, std::optional<std::uint32_t> thinking_budget = {},
+            const ninfer::PromptInput* follow_up = nullptr) {
     ScriptLoaded loaded{frontend};
     ScriptInstance instance;
     instance.program = &program;
     instance.loaded  = &loaded;
     ninfer::EngineOptions options;
-    options.max_concurrency      = 1;
+    options.max_concurrency      = program.lane_count;
     options.max_pending_requests = 2;
     options.pending_timeout_ms   = 30000;
     options.max_context          = 32768;
     options.generation_recovery  = true;
     rt::ConcurrentExecutor<ScriptInstance> executor(instance, options, action);
 
-    ds::PreparedPrompt prompt           = frontend.prepare(input);
-    const ninfer::PromptSummary summary = prompt.summary();
     rt::ResolvedRequestOptions request;
     request.execution.sampling.p_less         = true;
     request.execution.sampling.temperature    = 1.5F;
@@ -558,10 +591,30 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
     const ninfer::CancellationView cancel(
         [deadline] { return std::chrono::steady_clock::now() >= deadline; });
     Outcome outcome;
+
+    class Sink final : public ninfer::OutputSink {
+    public:
+        explicit Sink(std::vector<ninfer::RecoveryEvent>& events) : events_(events) {}
+
+        void publish(ninfer::OutputDelta) override {}
+
+        void recovery_event(const ninfer::RecoveryEvent& event) override {
+            events_.push_back(event);
+        }
+    private:
+        std::vector<ninfer::RecoveryEvent>& events_;
+    } sink(outcome.events);
+
+    const auto submit = [&](const ninfer::PromptInput& chat, ninfer::OutputSink* output) {
+        auto prompt        = frontend.prepare(chat);
+        const auto summary = prompt.summary();
+        return executor
+            .submit(std::move(prompt), summary, 0.0, request, ninfer::OutputDelivery::TerminalOnly)
+            .wait(output, cancel);
+    };
     try {
-        auto submission = executor.submit(std::move(prompt), summary, 0.0, std::move(request),
-                                          ninfer::OutputDelivery::TerminalOnly);
-        outcome.result  = submission.wait(nullptr, cancel);
+        outcome.result = submit(input, &sink);
+        if (follow_up) { static_cast<void>(submit(*follow_up, nullptr)); }
     } catch (const ninfer::RequestError& error) {
         outcome.error                  = error.what();
         outcome.result.reasoning_limit = error.reasoning_limit();
@@ -653,6 +706,82 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                   std::string::npos &&
               rejected.result.reasoning_limit.forced_closes == 1 && capped.prefilled.size() == 1,
           "duplicate tool call after a forced close is rejected without another prefill");
+
+    const auto answer =
+        concat({tokenizer.encode_trusted("Result pending."), Tokens{fi::kEosToken}});
+    const auto trigger_count = [](const Outcome& response, std::string_view cause) {
+        return std::ranges::count_if(response.events, [cause](const auto& event) {
+            return event.kind == ninfer::RecoveryEventKind::RetryTriggered && event.cause == cause;
+        });
+    };
+    ScriptProgram exhausted;
+    exhausted.attempts = {program.attempts[0], program.attempts[0], program.attempts[0], answer};
+    const auto backed  = run(frontend, exhausted, input, rt::ReasoningLimitAction::Close);
+    check(backed.error.empty() && backed.result.recovery.attempts == 3 &&
+              backed.result.recovery.tool_free_retry &&
+              backed.result.content == "Result pending." && backed.result.tool_calls.empty() &&
+              trigger_count(backed, "duplicate_tool_call") == 2 &&
+              trigger_count(backed, "tool_loop_escalation") == 1,
+          "reasoning-backed retries must escalate once to a text answer: " + backed.error);
+
+    auto poll                          = input;
+    poll.messages[1].reasoning_content = "Is it ready?";
+    poll.messages[3].reasoning_content.clear();
+    for (unsigned count = 3; count <= 6; ++count) {
+        auto previous             = poll.messages[1];
+        auto tool                 = poll.messages[2];
+        previous.tool_calls[0].id = "poll_" + std::to_string(count);
+        tool.tool_call_id         = previous.tool_calls[0].id;
+        poll.messages.push_back(std::move(previous));
+        poll.messages.push_back(std::move(tool));
+        if (count == 3) {
+            const auto candidate = concat({Tokens{fi::kThinkCloseToken},
+                                           tokenizer.encode_trusted(call), Tokens{fi::kEosToken}});
+            auto next            = poll;
+            next.messages.push_back(text_message(ninfer::ChatRole::Assistant, "Result pending."));
+            next.messages.push_back(
+                text_message(ninfer::ChatRole::User, "Use the result and continue."));
+            for (const std::uint32_t pages : {1U, 2U}) {
+                ScriptProgram nudge;
+                nudge.lane_count = 2;
+                nudge.kv_pages   = pages;
+                nudge.attempts   = {candidate, candidate, program.attempts[1]};
+                const auto nudged =
+                    run(frontend, nudge, poll, rt::ReasoningLimitAction::Close, {}, &next);
+                check(nudged.error.empty() && nudged.result.tool_calls.size() == 1 &&
+                          nudged.result.recovery.discarded_tool_calls == 1 &&
+                          nudged.result.recovery.attempts == 1 &&
+                          trigger_count(nudged, "tool_loop_nudge") == 1,
+                      "a nudged request must publish an affirmed poll: " + nudged.error);
+                const auto checkpoint_reuse =
+                    pages == 2 && !nudge.prefilled.empty() ? nudge.prefilled.front().size() - 1 : 0;
+                check(nudge.reused.size() == 3 && nudge.reused[1] == 0 &&
+                          nudge.reused[2] == checkpoint_reuse &&
+                          (nudge.prefill_lanes[0] != nudge.prefill_lanes[1]) == (pages == 2),
+                      "edited retry must preserve exact next-turn reuse if both lanes fit");
+            }
+        }
+    }
+    for (const bool valid_answer : {false, true}) {
+        ScriptProgram escalation;
+        escalation.attempts = {concat({Tokens{fi::kThinkCloseToken}, tokenizer.encode_trusted(call),
+                                       Tokens{fi::kEosToken}}),
+                               valid_answer ? answer : Tokens{fi::kEosToken}};
+        const auto escalated = run(frontend, escalation, poll, rt::ReasoningLimitAction::Close);
+        check(trigger_count(escalated, "tool_loop_escalation") == 1 &&
+                  escalation.prefilled.size() == 2,
+              "six unchanged cycles must escalate without a nudge");
+        if (valid_answer) {
+            check(escalated.error.empty() && escalated.result.recovery.tool_free_retry &&
+                      escalated.result.content == "Result pending." &&
+                      escalated.result.tool_calls.empty() &&
+                      escalated.result.finish_reason == ninfer::FinishReason::StopToken,
+                  "escalation must publish a text answer with a natural stop: " + escalated.error);
+        } else {
+            check(escalated.error.find("bounded recovery exhausted") != std::string::npos,
+                  "an empty tool-free replacement must exhaust recovery");
+        }
+    }
 }
 
 ninfer::PromptInput thinking_question() {
@@ -697,6 +826,31 @@ void repeated_reasoning(const ds::Frontend& frontend, const fi::Tokenizer& token
           "repeated reasoning: the cycle exit is armed in reasoning only");
 }
 
+void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    constexpr auto threshold = rt::kReasoningCycleRetryExclusions;
+    Tokens thought;
+    for (std::uint32_t word = 0; word < threshold + 3; ++word) {
+        thought.push_back(static_cast<TokenId>(1000 + word));
+    }
+    ScriptProgram program;
+    const auto response = concat({thought, Tokens{fi::kThinkCloseToken},
+                                  tokenizer.encode_trusted("4"), Tokens{fi::kEosToken}});
+    program.attempts    = {response, response};
+    program.exclusions.resize(2);
+    for (std::size_t token = 2; token <= threshold + 1; ++token) {
+        program.exclusions[0].push_back(token);
+        if (token <= threshold) { program.exclusions[1].push_back(token); }
+    }
+    const auto outcome =
+        run(frontend, program, thinking_question(), rt::ReasoningLimitAction::Close, threshold + 4);
+    check(outcome.error.empty() && outcome.result.recovery.attempts == 1 &&
+              outcome.result.recovery.cycle_exclusions == 2 * threshold - 1 &&
+              outcome.result.recovery.discarded_reasoning_tokens == threshold + 1 &&
+              outcome.result.content == "4",
+          "sustained cycle exclusions must retry before the cap, and the next attempt starts at "
+          "zero");
+}
+
 void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
     ScriptProgram program;
     program.attempts = {tokenizer.encode_trusted("step0 step1 step2 step3 step4"),
@@ -729,6 +883,7 @@ int main() {
         std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     duplicate_tool_call(frontend, *tokenizer);
     repeated_reasoning(frontend, *tokenizer);
+    sustained_exclusions(frontend, *tokenizer);
     reasoning_limit(frontend, *tokenizer);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
