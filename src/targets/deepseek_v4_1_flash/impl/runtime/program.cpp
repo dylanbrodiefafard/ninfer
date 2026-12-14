@@ -148,14 +148,14 @@ PciLinkPath primary_pair_path(const DeviceContext& device,
     std::array<char, 16> pci{};
     CUDA_CHECK(cudaDeviceGetPCIBusId(pci.data(), static_cast<int>(pci.size()), device.device));
     PciLinkPath primary = read_pci_link_path("/sys", normalize_helper_pci(pci.data()));
-    constexpr std::int32_t kGen5Speed = 320;
+    constexpr std::int32_t kGen4Speed = 160;
     constexpr std::int32_t kLanes     = 8;
     const auto& root                  = primary.devices.back();
-    if (root.max_speed_dgts < kGen5Speed || root.trained_width < kLanes ||
-        primary.capacity() < kGen5Speed * kLanes || paths_share_uplink(primary, helpers.paths[0]) ||
+    if (root.max_speed_dgts < kGen4Speed || root.trained_width < kLanes ||
+        primary.capacity() < kGen4Speed * kLanes || paths_share_uplink(primary, helpers.paths[0]) ||
         paths_share_uplink(primary, helpers.paths[1])) {
         throw std::invalid_argument(
-            "DeepSeek two-helper placement needs an independent Gen5 x8 primary path: " +
+            "DeepSeek two-helper placement needs an independent Gen4 x8 primary path: " +
             std::string(pci.data()));
     }
     return primary;

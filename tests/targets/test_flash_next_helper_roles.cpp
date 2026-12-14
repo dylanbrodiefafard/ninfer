@@ -51,7 +51,7 @@ void add_chain(const fs::path& root, const std::vector<FakeDevice>& chain) {
 }
 
 constexpr const char kGen5[] = "32.0 GT/s PCIe", kGen4[] = "16.0 GT/s PCIe",
-                     kIdle[] = "2.5 GT/s PCIe";
+                     kGen3[] = "8.0 GT/s PCIe", kIdle[] = "2.5 GT/s PCIe";
 
 // R9700 #1 on this host: root port 00:02.1, the chipset's two switches, the card's own switch.
 std::vector<FakeDevice> chipset_chain(const std::string& card_port, const std::string& upstream,
@@ -188,13 +188,23 @@ int main() {
                   "DeepSeek one-helper startup unexpectedly resolved roles");
             check(reject_deepseek(tree.path(), {chipset, chipset}, {}, "given twice"),
                   "DeepSeek did not validate duplicates before topology discovery");
+            // Gen3 x16 has the capacity of the Gen4 x8 minimum but not its link class.
             auto same_capacity         = cpu_chain("0000:00:01.4", "16", 0x30);
-            same_capacity[0].max_speed = kGen4;
-            same_capacity[1].max_speed = kGen4;
+            same_capacity[0].max_speed = kGen3;
+            same_capacity[1].max_speed = kGen3;
             add_chain(tree.path(), same_capacity);
             check(
-                reject_deepseek(tree.path(), {"0000:32:00.0", chipset}, {}, "at least Gen5 x8 hot"),
+                reject_deepseek(tree.path(), {"0000:32:00.0", chipset}, {}, "at least Gen4 x8 hot"),
                 "DeepSeek accepted equal path capacity despite the wrong link class");
+            // The deployed bifurcated slot, limited to Gen4 in firmware, is admitted.
+            auto gen4_half         = cpu_chain("0000:00:01.7", "8", 0x70);
+            gen4_half[0].max_speed = kGen4;
+            gen4_half[1].max_speed = kGen4;
+            add_chain(tree.path(), gen4_half);
+            const std::vector<std::string> gen4_pair{"0000:72:00.0", chipset};
+            check(validate_expert_helper_option(gen4_pair, {}, "deepseek-v4.1-flash", tree.path())
+                      .has_value(),
+                  "DeepSeek refused a Gen4 x8 hot helper");
             add_chain(tree.path(), cpu_chain("0000:00:01.5", "16", 0x40));
             add_chain(tree.path(), cpu_chain("0000:00:01.6", "8", 0x50));
             const std::vector<std::string> fast{"0000:42:00.0", "0000:52:00.0"};

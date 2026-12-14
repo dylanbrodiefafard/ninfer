@@ -76,9 +76,10 @@ validate_expert_helper_option(std::span<const std::string> pcis,
         auto assignment =
             resolve_expert_helper_roles(sysfs_root, pcis, roles.value_or(ExpertHelperRoles::Auto));
         if (deepseek) {
-            // Minimum classes, including a Gen5 x8 or wider hot root port. A throughput product
-            // alone (such as Gen4 x16 for the hot root port) does not establish that class.
-            constexpr std::int32_t hot_speed_dgts  = 320;
+            // Minimum classes, including a Gen4 x8 or wider hot root port. A throughput product
+            // alone (such as Gen3 x16 for the hot root port) does not establish that class. The
+            // floor is Gen4 because the bifurcated x8/x8 CPU slot does not train reliably at Gen5.
+            constexpr std::int32_t hot_speed_dgts  = 160;
             constexpr std::int32_t hot_width       = 8;
             constexpr std::int32_t cold_speed_dgts = 160;
             constexpr std::int32_t cold_width      = 4;
@@ -92,7 +93,7 @@ validate_expert_helper_option(std::span<const std::string> pcis,
                 cold.capacity() < cold_speed_dgts * cold_width) {
                 throw std::invalid_argument(
                     "deepseek-v4.1-flash two-helper placement needs independent paths "
-                    "with at least Gen5 x8 hot and Gen4 x4 cold capacity; " +
+                    "with at least Gen4 x8 hot and Gen4 x4 cold capacity; " +
                     describe(assignment, pcis));
             }
         }

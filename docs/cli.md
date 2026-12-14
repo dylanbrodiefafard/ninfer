@@ -306,7 +306,7 @@ resolves the helpers' roles from sysfs before loading the model or allocating an
 the faster slowest link (maximum speed × trained width) hot and, on a tie, the first address;
 `ordered` makes the first address hot and fails startup if its path is slower. Flash-Next then
 places and uploads both banks before refusing execution. DeepSeek requires independent paths
-of at least Gen5 x8 hot and Gen4 x4 cold capacity, checked before creating a device context or
+of at least Gen4 x8 hot and Gen4 x4 cold capacity (and a Gen4 x8 path for the primary), checked before creating a device context or
 uploading either bank, and then runs the pair; that execution is not yet hardware-qualified.
 `--expert-helper-roles` is rejected with fewer than two addresses, `auto` included. Only
 `qwen3.8-flash-next` and `deepseek-v4.1-flash` accept the options;
