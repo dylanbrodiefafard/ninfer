@@ -248,7 +248,7 @@ the artifact identity, or a target profile. A recognized effort-capable template
 not exposed by the loaded template returns HTTP 400 with code
 `reasoning_effort_not_supported` before prompt preparation. `deepseek-v4.1-flash/gsq-rco-coder`
 has no Jinja template: its native chat encoding exposes `low` and `medium` (the model's effort
-budget 50, the default), `high` (75) and `max` (100), and maps `xhigh` to `max`.
+budget 50, the default), `high` (75) and `max` (100), and maps `xhigh` to `high`.
 
 For Chat Completions, `reasoning_effort: "none"` disables thinking. `low`, `medium`, and `xhigh`
 select the corresponding template effort when available. The other OpenAI protocol values
@@ -469,7 +469,7 @@ wire response contains typed `output` Items.
 | `temperature` | finite number in `[0,2]` |
 | `top_p` | finite number in `[0,1]` |
 | `metadata` | at most 16 string pairs; keys at most 64 characters and values at most 512 |
-| `reasoning.effort` | `none` disables thinking; another value selects an effort the loaded model exposes (Qwen3.6-family templates: `low`, `medium`, `xhigh`; DeepSeek-V4.1-Flash: `low`, `medium`, `high`, `max`, with `xhigh` mapped to `max`); any other value returns `reasoning_effort_not_supported` |
+| `reasoning.effort` | `none` disables thinking; another value selects an effort the loaded model exposes (Qwen3.6-family templates: `low`, `medium`, `xhigh`; DeepSeek-V4.1-Flash: `low`, `medium`, `high`, `max`, with `xhigh` mapped to `high`); any other value returns `reasoning_effort_not_supported` |
 | `chat_template_kwargs.preserve_thinking` | optional boolean controlling whether closed-turn reasoning remains in reconstructed prompts |
 | `preserve_thinking` | top-level alias for the same option; conflicting values are rejected |
 | `ninfer.thinking_token_budget` | positive uint32 reasoning-body cap; omitted inherits the server default, explicit null disables it |
@@ -616,26 +616,28 @@ allowed. The engine never promotes reasoning markup into executable calls. Liter
 tool-enabled answer prose must use an escaped representation rather than the exact strings.
 Likewise, literal discussion of the tool opener inside reasoning must escape that opener.
 
-For default p-less sampling, Engine can withhold an unproductive repeated call and
-retry internally before publishing it. The detector requires two consecutive previous
-single-call rounds with the same parsed arguments, unchanged associated text results,
-and an identical 64-word reasoning passage; the new proposal must repeat the call and
-reasoning as well. Different results, changed arguments, an intervening user turn,
-media, or ordinary short polling do not meet that evidence. This conservative detector
-does not recognize every multi-tool cycle or infer arbitrary external state changes.
+With generation recovery enabled, Engine can withhold an unproductive tool batch and
+retry before publishing it. The proof requires two consecutive cycles of one to four completed
+rounds, with the same ordered calls and parsed arguments, unchanged associated text results,
+and substantial repeated reasoning. For a single-call cycle, the reasoning must share a
+64-word passage. Multi-round cycles require a whole match of at least 64 words. A single
+multi-call round requires a whole match or one contiguous passage of at least 1,024 words covering
+at least seven eighths of both rounds. Each maximal run of ASCII digits is one placeholder.
+The new proposal must repeat the expected batch and reasoning. Changed calls or results,
+an intervening user turn, media, or ordinary short polling do not satisfy this proof.
 
-Recovery keeps the cached prompt, including historical reasoning. It closes the open
-think turn and appends feedback stating that the rejected proposal was not executed.
-Only the failed generation is omitted. A later retry appends another notice after the
-same close; the earlier notice stays in the prompt. A ready checkpoint that is a prefix
-of the spliced prompt is trimmed and the suffix is prefilled. When no complete checkpoint
-matches that prefix, the spliced prompt is prefilled from an empty KV image. It permits
+A duplicate-tool retry removes reasoning from the two proved cycles and the failed attempt,
+retains earlier reasoning as allowed by the native template, and adds feedback that the rejected
+batch was not executed. Actual tool results are unchanged. Earlier recovery notices stay in the
+prompt. Qwen and Flash-Next can save a rewrite checkpoint at the longest unchanged token prefix
+when prefill traverses it. A retry reuses only a matching complete continuation, not KV after the
+reasoning edit; without a matching image it prefills from an empty lane. Recovery permits
 at most two retries within the original completion token budget and resource reservation.
 It neither executes tools nor forces EOS. Already streamed reasoning/prose remains
 visible; rejected calls are never published. A novel valid call is not a guarantee that
 the model has made useful progress.
 
-Text-only p-less thinking requests can also retry persistent generated reasoning before
+Text-only thinking requests can also retry persistent generated reasoning before
 a tool call exists. Three non-overlapping occurrences of an identical 256-token reasoning
 passage must appear within the current generated attempt. Their separation may differ;
 this catches multi-paragraph loops whose periods change after a one-token intervention.
@@ -643,7 +645,9 @@ In addition, repeated passages must cover at least 4,096 distinct redundant toke
 overlapping windows cannot count the same tokens twice. This conservative threshold
 allows shorter loops to escape naturally without a recovery retry.
 It does not cap reasoning at 4,096 tokens.
-Hashes only locate candidates; exact generated-token comparison proves the match. Prompt
+Tokens decoding to only ASCII digits compare as one token class; other tokens must match
+exactly. Hashes only locate candidates; exact comparison of the class sequence proves the match.
+The one-token cycle exclusion still operates on literal token IDs, not classes. Prompt
 tokens and previous attempts cannot supply occurrences. Two copies alone do not trigger
 a retry. It is not a reasoning-length
 timeout. The retry keeps the cached prompt, including historical reasoning. It closes the
@@ -656,21 +660,20 @@ prefilled from an empty KV image. The failed attempt's generated tokens are not 
 the retry prompt. Already streamed reasoning remains visible, separated from
 the retry by a blank line, and charged to
 completion usage. Both recovery causes share the same maximum of two retries. Requests
-with media, raw output, disabled thinking, or non-p-less sampling do not use reasoning retries.
-Temperature-zero generation does not trigger the reasoning detector.
+with media, raw output or disabled thinking do not use reasoning retries.
 
 `deepseek-v4.1-flash/gsq-rco-coder` runs the same recovery in its native chat format. A retry
 closes the open turn as an assistant turn with empty reasoning and content (`</think>` and the
 end-of-sentence token); a duplicate-tool retry closes it with the rejected DSML call batch, each
 call answered by a `<tool_result>` feedback block in the following user turn, and a reasoning
 retry appends the engine notice as a mid-conversation system turn. The generation header
-follows. Each splice equals the native render of the conversation with those turns added: without
-tools or preserved reasoning, the failed turn's header becomes the closed
-`<｜Assistant｜></think>` the encoder gives an assistant turn before the notice (a conversation
-that ends with tool results keeps the reasoning-kept splice instead). The retry resumes the
-retained lane at its turn checkpoint (the prompt's last position minus one), so it prefills only
-the closing turn, the feedback and the header, and keeps that checkpoint, so the client's next
-turn, which re-renders the original conversation, reuses it. The cycle
+follows. A duplicate-tool retry re-renders the edited conversation in the native DSML format.
+A notice-only retry can keep its source prompt: without tools or preserved reasoning, the failed
+turn's header becomes the closed `<｜Assistant｜></think>` the encoder gives an assistant turn
+before the notice (a conversation ending with tool results keeps the reasoning-kept splice).
+A notice-only retry normally resumes at the turn checkpoint (the prompt's last position minus one).
+Cycle removal changes earlier tokens, so that checkpoint and the retained frontier cannot be
+used; an older matching RAM or SSD image can supply the unchanged prefix if available. The cycle
 exit never excludes the dedicated `</think>` token or a stop token. DeepSeek has no reasoning
 replay, so framing repair never triggers.
 
@@ -879,7 +882,7 @@ uses the server default.
 Anthropic `output_config.effort` accepts the protocol values `low`, `medium`, `high`, `xhigh`, and
 `max`. The value is then checked against the loaded chat template in the same way as the OpenAI
 endpoints; the registered effort-capable template exposes `low`, `medium`, and `xhigh`, and
-DeepSeek-V4.1-Flash exposes `low`, `medium`, `high`, `xhigh` (mapped to `max`), and `max`. Combining
+DeepSeek-V4.1-Flash exposes `low`, `medium`, `high`, `xhigh` (mapped to `high`), and `max`. Combining
 an effort with `thinking.type: "disabled"` is rejected as contradictory.
 
 Anthropic's `model` field is treated as a response label and does not select the loaded artifact.
@@ -902,17 +905,19 @@ A positive uint32 cap is accepted through Chat Completions `thinking_token_budge
 
 The cap resolves after final thinking and reasoning effort. An inherited cap is inactive when thinking is disabled, while an explicit positive cap with disabled thinking is a 400 error. A positive supported effort can enable thinking and inherit the cap even when the server defaults thinking off. Anthropic adaptive thinking without a budget inherits the server cap. Reasoning effort itself is unchanged. The resolved effective cap is passed to the Engine and request log; server-start logs record the configured default. The deployment Compose command sets this default to `16384`. No public strategy selector is provided.
 
-The policy charges newly committed reasoning body token IDs, excluding historical input and framing, cumulatively across retries. Caller stops, cancellation and total output/context ceilings retain precedence. A policy-forced native close consumes completion/context room and carries intervention provenance; it is not a naturally sampled close. A reasoning cap bounds analysis; it does not guarantee that every continuation completes a useful answer or tool call.
+The policy charges newly committed reasoning body token IDs in the current attempt, excluding
+historical input and framing. KV suspension preserves that count. Clean retries are allowed until
+the cap forces a native close; after that, analysis is preserved and no clean retry is allowed.
+Cycle escape and framing repair remain active. A discarded attempt's reasoning allowance is
+refunded, but all generated tokens still count toward total completion usage and the original
+output limit, and the shared two-retry maximum still applies. Caller stops, cancellation and total
+output/context ceilings retain precedence. A policy-forced close consumes completion/context room
+and carries intervention provenance; it is not a naturally sampled close. The private Retry
+comparator remains separate and bounded.
 
-For a request with a reasoning cap in the ordinary Close configuration, automatic clean retries
-are disabled. Confirmed reasoning repetition keeps its analysis and continues toward natural or
-capped close; cycle escape and framing repair remain active. Invalid replay continuations,
-persistent answer repetition and proved duplicate-tool cycles fail explicitly rather than discard
-the attempt and retry. The private Retry comparator remains separate and bounded.
+Final usage adds `ninfer.reasoning_limit` when a cap is active on all three protocols, including final streaming usage: `budget_tokens`, `used_tokens` (the final attempt), `forced_closes`, `budget_retries`, and `limit_reached` (request-wide intervention data). This policy count is distinct from standard reasoning-token usage. Request logs record the resolved cap (null for unlimited) and source parameter; completion logs and process metrics expose intervention accounting. Proxies may discard vendor usage fields, so resolved request diagnostics establish whether forwarding worked.
 
-Final usage adds `ninfer.reasoning_limit` when a cap is active on all three protocols, including final streaming usage: `budget_tokens`, `used_tokens`, `forced_closes`, `budget_retries`, and `limit_reached`. This policy count is distinct from standard reasoning-token usage. Request logs record the resolved cap (null for unlimited) and source parameter; completion logs and process metrics expose intervention accounting. Proxies may discard vendor usage fields, so resolved request diagnostics establish whether forwarding worked.
-
-Reasoning-limit diagnostics also include `forced_tokens`, a separate framing provenance list with `generated_token_index`, `token`, `policy_forced=true`, and `target_logprob`. The index refers to the request's cumulative generated-token sequence, including discarded attempts. The logprob is the original unmasked target value when requested and available; otherwise it is null. These framing records do not appear as answer/reasoning channel logprobs and never report masked probability one as model confidence. Errors ending admitted requests retain the cumulative reasoning-limit ledger under `error.ninfer.reasoning_limit`, in request-error logs, and in process counters, so a failed replacement does not erase consumed reasoning or interventions.
+Reasoning-limit diagnostics also include `forced_tokens`, a separate framing provenance list with `generated_token_index`, `token`, `policy_forced=true`, and `target_logprob`. The index refers to the request's cumulative generated-token sequence, including discarded attempts. The logprob is the original unmasked target value when requested and available; otherwise it is null. These framing records do not appear as answer/reasoning channel logprobs and never report masked probability one as model confidence. Errors ending admitted requests retain the current attempt's policy count and request-wide intervention data under `error.ninfer.reasoning_limit`, in request-error logs, and in process counters.
 
 ## Authentication and CORS
 

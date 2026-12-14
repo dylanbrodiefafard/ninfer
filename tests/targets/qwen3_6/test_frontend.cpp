@@ -1952,7 +1952,7 @@ int test_reasoning_token_limit(const Frontend& frontend) {
                                                     ReasoningLimitAction::Retry);
     failures +=
         check(!replacement.in_reasoning() && !replacement.reasoning_limit_retry_required() &&
-                  replacement.reasoning_limit_stats().used_tokens == 1 &&
+                  replacement.reasoning_limit_stats().used_tokens == 0 &&
                   replacement.reasoning_limit_stats().retries == 1,
               "budget retry lost cumulative usage or retained a pending retry");
     (void)replacement.preview(std::array<TokenId, 1>{15}, 1, FinishReason::OutputLimit);
@@ -3774,6 +3774,61 @@ int test_official_recovery_splice() {
         if (!spliced) { return failures; }
         prefix = FrontendFactory::inspect(*spliced).token_ids;
         failures += check(prefix.size() <= bound, "native retry exceeded its completion envelope");
+    }
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"inspect","parameters":{"type":"object"}}})"};
+    for (int round = 0; round < 2; ++round) {
+        const std::string id = std::to_string(round);
+        ninfer::ChatMessage call{.role = ninfer::ChatRole::Assistant};
+        for (int word = 0; word < 70; ++word) {
+            call.reasoning_content += "Inspect line " + std::to_string(700 + word + round) + ". ";
+        }
+        call.tool_calls.push_back({.id = id, .name = "inspect", .arguments_json = "{}"});
+        input.messages.push_back(std::move(call));
+        input.messages.push_back(ninfer::ChatMessage{
+            .role         = ninfer::ChatRole::Tool,
+            .parts        = {{.kind = ninfer::MessagePartKind::Text, .text = "Unchanged."}},
+            .tool_call_id = id});
+    }
+    const auto cycle = ninfer::runtime::GenerationRecoveryContext::analyze(input);
+    if (!cycle || !cycle->has_repeated_tool_history()) {
+        return failures + check(false, "cycle proof did not normalize digits");
+    }
+    for (const auto* source : {&reasoning_effort_template_source(),
+                               &thinking_toggle_template_source(), &flash_next_template_source()}) {
+        owned.chat_template_jinja   = *source;
+        config["chat_template"]     = *source;
+        owned.tokenizer_config_json = config.dump();
+        const auto cycle_frontend   = FrontendFactory::create_component(owned, false);
+        const auto cyclic_prompt    = cycle_frontend.prepare(input);
+        const auto& cyclic_data     = FrontendFactory::inspect(cyclic_prompt);
+        const auto rejected         = cycle->recovery_insert(input.messages[4].tool_calls, 1);
+        const auto spliced = cycle_frontend.splice_recovery_prompt(cyclic_data.token_ids, input,
+                                                                   rejected, cycle, true);
+        auto edited        = input;
+        edited.messages[2].reasoning_content.clear();
+        edited.messages[4].reasoning_content.clear();
+        edited.messages.insert(edited.messages.end(), rejected.begin(), rejected.end());
+        const auto native = cycle_frontend.prepare(edited);
+        const auto [divergence, unused] =
+            std::ranges::mismatch(cyclic_prompt.token_ids(), native.token_ids());
+        failures +=
+            check(spliced && std::ranges::equal(spliced->token_ids(), native.token_ids()) &&
+                      cyclic_data.identity.rewrite_checkpoint &&
+                      cyclic_data.identity.rewrite_checkpoint->frontier ==
+                          divergence - cyclic_prompt.token_ids().begin(),
+                  "cycle surgery differed from the native render or captured the wrong prefix");
+        const auto next_notice = cycle->recovery_insert({}, 2);
+        const auto stacked =
+            cycle_frontend.splice_recovery_prompt({}, input, next_notice, cycle, true, rejected);
+        edited.messages.push_back(ninfer::ChatMessage{.role = ninfer::ChatRole::Assistant});
+        edited.messages.insert(edited.messages.end(), next_notice.begin(), next_notice.end());
+        const auto native_stacked = cycle_frontend.prepare(edited);
+        failures +=
+            check(stacked && std::ranges::equal(stacked->token_ids(), native_stacked.token_ids()) &&
+                      stacked->token_ids().size() <=
+                          cycle_frontend.recovery_prompt_token_bound(cyclic_prompt, *cycle),
+                  "a notice after cycle surgery lost feedback or exceeded its envelope");
     }
     return failures;
 }

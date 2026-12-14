@@ -16,6 +16,11 @@
 
 namespace ninfer::runtime {
 
+// Closes a failed turn and appends its feedback in conversation form, for native re-rendering.
+// Tool feedback already starts with the failed assistant's rejected batch.
+void append_recovery_feedback(std::vector<ChatMessage>& messages,
+                              std::span<const ChatMessage> insert);
+
 enum class GenerationRecoveryNotice : std::uint8_t {
     ReasoningLimit,
     RepeatedReasoning,
@@ -26,8 +31,9 @@ enum class GenerationRecoveryNotice : std::uint8_t {
 // Captures text-only thinking input for bounded internal regeneration.
 // Tool evidence: two consecutive identical cycles of one to four complete
 // rounds, identical ordered call batches and associated results, and substantial
-// repeated reasoning in each phase (whole normalized reasoning for multi-round
-// or multi-call cycles). The next proposal must repeat the whole
+// repeated reasoning in each phase. Multi-round cycles require whole reasoning;
+// a single multi-call round may instead share a long, near-total passage. The next proposal
+// must repeat the whole
 // expected batch and reasoning. An intervening user turn, changed cycle or media
 // disables this proof.
 // It is not a claim to infer arbitrary external tool side effects.
@@ -46,6 +52,15 @@ public:
 
     [[nodiscard]] const PromptInput& input() const noexcept { return input_; }
 
+    // Returns the original chat with reasoning removed from the two proved cycles only.
+    [[nodiscard]] PromptInput without_cycle_reasoning() const;
+
+    // A duplicate-tool retry (including a subsequent retry of that rewritten chat) must
+    // re-render the edited conversation. Prior feedback includes its closed assistant turns.
+    [[nodiscard]] std::optional<PromptInput>
+    rewrite_recovery_chat(std::span<const ChatMessage> prior_feedback,
+                          std::span<const ChatMessage> insert) const;
+
     // All supported feedback variants at this attempt, including the known
     // repeated-call batch when proof context exists. Used to bound suffix growth.
     [[nodiscard]] std::vector<std::vector<ChatMessage>>
@@ -63,7 +78,11 @@ private:
     PromptInput input_;
     std::vector<ToolCall> repeated_calls_;
     std::string repeated_reasoning_;
-    bool exact_reasoning_ = false;
+    std::vector<std::size_t> cycle_assistants_;
+    enum class ReasoningMatch : std::uint8_t { Passage, Whole, WholeOrLongPassage };
+    [[nodiscard]] static bool repeated_reasoning(std::string_view a, std::string_view b,
+                                                 ReasoningMatch match);
+    ReasoningMatch reasoning_match_ = ReasoningMatch::Passage;
 };
 
 } // namespace ninfer::runtime

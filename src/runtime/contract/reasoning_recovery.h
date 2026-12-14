@@ -6,8 +6,9 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
-#include <vector>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace ninfer::runtime {
 
@@ -33,12 +34,33 @@ namespace ninfer::runtime {
     return false;
 }
 
+// A replacement gets a fresh reasoning allowance; intervention provenance is request-wide.
+// The executor separately retains discarded tokens in standard completion usage.
+inline void refund_reasoning_attempt(ReasoningLimitStats& stats, bool limit_retry) noexcept {
+    stats.used_tokens = 0;
+    if (limit_retry) { ++stats.retries; }
+}
+
+[[nodiscard]] constexpr bool ascii_digit(char byte) noexcept { return byte >= '0' && byte <= '9'; }
+
+// One entry per vocabulary ID. A missing ID is represented by an empty byte string.
+template <typename TokenBytes>
+[[nodiscard]] std::vector<std::uint8_t> make_digit_token_table(std::size_t domain,
+                                                               TokenBytes token_bytes) {
+    std::vector<std::uint8_t> digits(domain);
+    for (std::size_t i = 0; i < domain; ++i) {
+        const std::string_view bytes = token_bytes(static_cast<TokenId>(i));
+        digits[i] = !bytes.empty() && std::all_of(bytes.begin(), bytes.end(), ascii_digit);
+    }
+    return digits;
+}
+
 // Three non-overlapping occurrences of the same 256-token passage,
 // plus >=4096 distinct generated tokens covered by repeat passages. Overlapping
 // windows count their covered tokens only once. This leaves room for shorter
 // loops to escape naturally without paying for a full-context retry.
 // Unlike a fixed-period square, this survives small insertions/deletions elsewhere
-// in a multi-paragraph loop. Hashes only locate candidates; exact IDs prove identity.
+// in a multi-paragraph loop. Hashes only locate candidates; exact class IDs prove identity.
 // Callers supply one current generated span, never prompt tokens.
 class RepeatedTokenSpan {
 public:
@@ -105,7 +127,8 @@ private:
 class RepeatedChannelSpan {
 public:
     void observe(std::span<const TokenId> tokens,
-                 std::span<const std::optional<OutputChannel>> channels, OutputChannel channel) {
+                 std::span<const std::optional<OutputChannel>> channels, OutputChannel channel,
+                 std::span<const std::uint8_t> digit_tokens = {}) {
         if (tokens.size() != channels.size()) {
             throw std::logic_error("repetition attribution size mismatch");
         }
@@ -115,7 +138,9 @@ public:
                 detector_ = {};
                 continue;
             }
-            tokens_.push_back(tokens[i]);
+            const auto token = static_cast<std::size_t>(tokens[i]);
+            // The synthetic ID is outside the model vocabulary. Non-digit IDs stay exact.
+            tokens_.push_back(token < digit_tokens.size() && digit_tokens[token] ? -1 : tokens[i]);
             detected_ = detector_.observe(tokens_);
         }
     }

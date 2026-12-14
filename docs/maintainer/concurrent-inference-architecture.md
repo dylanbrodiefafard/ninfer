@@ -183,10 +183,11 @@ lists the mapping) with completion reservation and chunked execution off:
   nothing.
 - **Generation recovery.** The DeepSeek frontend supplies `runtime::GenerationRecoveryContext`
   and a native-format splice (the failed turn closed with empty reasoning and content, the
-  rejected DSML batch or a system notice, the generation header). A retry retains its lane and
-  `copy_reusable_prompt` returns the prompt, so the spliced plan resumes at the turn checkpoint;
-  a splice that rewound its lane there keeps that checkpoint in its completing step
-  (`TurnCheckpoint::KeepExisting`), since the client's next turn extends it.
+  rejected DSML batch or a system notice, the generation header). A notice-only retry can resume at
+  the matching turn checkpoint and keep it in its completing step (`TurnCheckpoint::KeepExisting`).
+  A duplicate-tool retry re-renders the chat without the proved cycles' reasoning. Neither the
+  original turn checkpoint nor the retained frontier can resume a prefix changed by that edit;
+  the retry probes the host tiers before cold prefill.
   `decode_batch` arms the cycle exit of reasoning p-less rows and reports it in
   `cycle_exclusions`.
 - **Host tiers.** With the opt-in RAM tier (owned by `runtime::kv_tiers::HostTiers`, to which the
@@ -369,27 +370,26 @@ committed decode round, and rebuild that request on its existing
 lane. This is neither preemption nor another admission. The conservative family detector
 requires unchanged associated results and repeated reasoning in text-only history.
 Reasoning-only retries require three non-overlapping occurrences of the same exact 256-token
-passage within the current generated attempt. A rolling hash locates candidates, which
-must pass exact token comparison; only disjoint occurrences increment the count. Different
+passage within the current generated attempt. The frontend's tokenizer maps tokens made entirely
+of ASCII digits to one class for this proof. A rolling hash locates candidates, which must pass an
+exact class-sequence comparison; only disjoint occurrences increment the count. Different
 separations are allowed, so changing a loop's period does not hide persistent repetition.
 Repeated passage coverage must also contain at least 4,096 distinct redundant tokens;
 the incremental interval union counts overlapping windows only once. This is evidence
 of repeated work, not a generated-reasoning length limit.
 The state resets on retry and cannot use original prompt tokens or another attempt.
-There is no reasoning length limit. Runtime enables recovery for p-less, non-raw text-only
-thinking input; reasoning retries additionally require positive temperature. The family
-retains the owning original input. The retry splices onto the resident prompt, keeps
-historical reasoning, closes the open think turn, and supplies an explicitly labeled
-system notice or rejected-call feedback. It does not invent a call, result, or user turn.
+The frontend retains the owning original text-only thinking chat. A notice-only retry splices
+onto the resident prompt and closes the open think turn. A duplicate-tool retry re-renders
+history after removing the reasoning from the two proved cycles. Qwen and Flash-Next request a
+rewrite image at the exact last matching token before that edit, if reached during prefill.
 Planning reserves service work for up to two retries, each within the original
 context entitlement (consumed completion space can accommodate the notice). A
 repair must fit the original resource commitment and preserve the remaining
 output budget; otherwise recovery fails explicitly for that request.
 
 At the committed round boundary the retry leaves the decode-ready set. It stays on its
-admitted lane, closes the open think turn, and splices the notice or rejected-call
-feedback onto the resident prompt, including historical reasoning. Only the failed
-generation is omitted. A ready checkpoint that is a prefix is restored and the suffix is
+admitted lane and keeps earlier feedback in the replacement prompt. A ready checkpoint whose
+tokens match that prompt's prefix is restored and the suffix is
 prefilled. The retry does not take a new admission and does not trim at an arbitrary
 token. Retry queue entries are bounded by admitted slots and checked against current lane
 ownership. Other lanes still decode outside the exclusive retry prefill; a resident-miss
@@ -407,13 +407,14 @@ progress. Cancellation uses the normal boundary-owned lane cleanup.
 
 #### Reasoning-budget ownership
 
-OutputSession owns the cumulative reasoning-body token ledger and transactional preview masks.
+OutputSession owns the attempt-local reasoning-body token ledger and transactional preview masks.
 A speculative path charges only accepted IDs, and mask construction forks each hypothesis from
 the committed phase. At exhaustion the canonical close is an explicit token-domain policy;
 its unmasked target logprob is retained separately from channel confidence records. Runtime
 preserves this OutputSession through KV suspension and records the forced token against the
-cumulative generated-token index. The production policy closes thinking without a clean retry;
-explicit stops, cancellation and output/context ceilings remain authoritative. The internal
+cumulative generated-token index. A discarded attempt's allowance is refunded, without refunding
+completion tokens. After a forced close the production policy forbids clean retries; explicit stops,
+cancellation and output/context ceilings remain authoritative. The internal
 Retry comparator is available to focused policy qualification and has no request-visible selector.
 
 Replay recovery withholds a proved initial answer replay and keeps generated IDs charged.

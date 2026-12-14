@@ -1,5 +1,6 @@
 #include <ninfer/targets/deepseek_v4_1_flash/frontend.h>
 
+#include "runtime/contract/reasoning_recovery.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/output_parser.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/token_grammar.h"
@@ -88,11 +89,10 @@ std::uint32_t effort_budget(const std::optional<ReasoningEffort>& effort) {
         return fi::reasoning_budget(fi::ReasoningEffortLevel::Low);
     case ReasoningEffort::Medium:
         return fi::reasoning_budget(fi::ReasoningEffortLevel::Medium);
+    // The client alias selects high; the model's maximum requires an explicit max.
+    case ReasoningEffort::XHigh:
     case ReasoningEffort::High:
         return fi::reasoning_budget(fi::ReasoningEffortLevel::High);
-    // `xhigh` is not one of the encoder's levels; agent clients send it for their deepest setting,
-    // so it selects the model's deepest budget rather than failing the request.
-    case ReasoningEffort::XHigh:
     case ReasoningEffort::Max:
         return fi::reasoning_budget(fi::ReasoningEffortLevel::Max);
     }
@@ -736,7 +736,9 @@ std::vector<std::string> Frontend::unconstrained_tool_call_names(std::string_vie
 Frontend::Frontend(std::string_view bpe_vocabulary_json)
     : tokenizer_(std::make_shared<const fi::Tokenizer>(
           fi::TokenizerResources{.bpe_vocabulary_json = bpe_vocabulary_json})),
-      grammar_(std::make_shared<fi::TokenGrammarCompiler>(tokenizer_)) {
+      grammar_(std::make_shared<fi::TokenGrammarCompiler>(tokenizer_)),
+      digit_tokens_(runtime::make_digit_token_table(
+          kFrontendTokenDomain, [&](TokenId token) { return tokenizer_->token_bytes(token); })) {
     default_stop_.token_ids = {fi::kEosToken};
 }
 
@@ -757,7 +759,28 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
 
 std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
-    std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking) const {
+    std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
+    std::span<const ChatMessage> prior_feedback) const {
+    if (recovery) {
+        if (auto rewritten = recovery->rewrite_recovery_chat(prior_feedback, insert)) {
+            const auto start = std::chrono::steady_clock::now();
+            auto data        = std::make_unique<PreparedPromptData>(
+                encode_chat(*tokenizer_, std::move(*rewritten)));
+            if (!data->starts_in_reasoning) {
+                throw std::logic_error("rewritten DeepSeek recovery chat has no reasoning opener");
+            }
+            if (!enable_thinking) { data->token_ids.back() = fi::kThinkCloseToken; }
+            data->starts_in_reasoning = enable_thinking;
+            data->grammar =
+                grammar_->compile(data->tools, enable_thinking, source.options.output_constraint);
+            data->recovery        = std::move(recovery);
+            data->recovery_splice = true;
+            static_cast<void>(checked_token_count(data->token_ids.size()));
+            data->prepare_seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            return PreparedPrompt(std::move(data));
+        }
+    }
     std::optional<bool> reasoning_open = open_generation_header(prefix);
     if (!reasoning_open || insert.empty()) { return std::nullopt; }
     // Without declared tools and preserved reasoning, the encoder drops the reasoning of every
@@ -809,6 +832,10 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
     // Each attempt appends one suffix; closing an open reasoning header takes the most tokens,
     // and either generation header takes two.
     std::uint64_t bound = prompt.token_ids().size();
+    if (maximum_attempts != 0 && context.has_repeated_tool_history()) {
+        bound = std::max(
+            bound, static_cast<std::uint64_t>(count_tokens(context.without_cycle_reasoning())));
+    }
     for (std::uint32_t attempt = 1; attempt <= maximum_attempts; ++attempt) {
         std::size_t longest = 0;
         for (const std::vector<ChatMessage>& insert : context.recovery_insert_variants(attempt)) {
@@ -898,11 +925,11 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         .has_content      = false,
         .terminal         = false,
     };
-    // A retry continues its failed attempt's budget ledger; a requested limit retry is spent.
+    // A replacement refunds the body tokens but retains budget intervention provenance.
     if (continued) {
         const OutputSession::Impl::State& source = recovery_source->impl_->state;
         initial.limit                            = source.limit;
-        if (source.limit_retry_pending) { ++initial.limit.retries; }
+        runtime::refund_reasoning_attempt(initial.limit, source.limit_retry_pending);
     }
     return OutputSession(std::make_unique<OutputSession::Impl>(
         tokenizer_, std::move(policy), output.raw, std::move(initial), data.grammar, data.recovery,

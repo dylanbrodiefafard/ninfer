@@ -222,7 +222,7 @@ public:
     /**
      * Renders and tokenizes a chat (render_chat_prompt, client text as literal spans): thinking
      * follows enable_thinking with the budget of reasoning_effort (low and medium 50, high 75,
-     * xhigh and max 100, default 50), preserve_thinking keeps earlier turns' reasoning, tool_jsons
+     * xhigh 75, max 100, default 50), preserve_thinking keeps earlier turns' reasoning, tool_jsons
      * are the declared tools, whose DSML calls a tool grammar constrains, and an output
      * constraint's schema is rendered as the response format (a JSON-object constraint as {"type":
      * "object"}, an EBNF grammar not at all) and constrains the answer after reasoning. Throws
@@ -246,11 +246,14 @@ public:
      * the resident prefix: it keeps the reasoning-kept splice. The prompt keeps `source`'s
      * tools and output constraint, carries `recovery` and is a recovery_splice(). nullopt when the
      * prefix does not end with a generation header, the insert is not of that shape, or it does
-     * not render.
+     * not render. Rejected tool batches instead re-render the edited chat, with `prior_feedback`
+     * holding complete closed turns from accepted retries.
      */
-    [[nodiscard]] std::optional<PreparedPrompt> splice_recovery_prompt(
-        std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
-        std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking) const;
+    [[nodiscard]] std::optional<PreparedPrompt>
+    splice_recovery_prompt(std::vector<TokenId> prefix, const PromptInput& source,
+                           std::span<const ChatMessage> insert,
+                           std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
+                           std::span<const ChatMessage> prior_feedback = {}) const;
     // An upper bound of the prompt tokens of `prompt` after `maximum_attempts` splices with the
     // context's feedback variants (the generated tokens a splice drops are not counted).
     // std::invalid_argument for more attempts than the context allows or a prompt without an open
@@ -263,9 +266,9 @@ public:
     // std::invalid_argument for an empty prompt or a token outside the vocabulary.
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
-    // `recovery_source`: the failed attempt's session, whose reasoning-limit ledger a retry's
-    // session continues (a budget then needs no thinking prompt: a limit retry runs without
-    // reasoning). The generation-recovery flag has no session policy in this identity (it has no
+    // `recovery_source`: the failed attempt's session. A replacement retains its reasoning-limit
+    // intervention provenance but refunds its reasoning allowance. A limit retry runs without
+    // reasoning. The generation-recovery flag has no session policy in this identity (it has no
     // reasoning replay). std::invalid_argument for a thinking budget without a thinking prompt or
     // a source, and for raw output of a constrained prompt.
     [[nodiscard]] OutputSession make_output_session(
@@ -278,10 +281,16 @@ public:
     // The exact bytes of one token; std::out_of_range outside the vocabulary.
     [[nodiscard]] std::string_view token_bytes(TokenId token) const;
 
+    // Borrowed tokenizer table: nonzero for tokens containing only ASCII digits.
+    [[nodiscard]] std::span<const std::uint8_t> digit_tokens() const noexcept {
+        return digit_tokens_;
+    }
+
 private:
     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer_;
     // Shared by copies; compilation is serialized inside it.
     std::shared_ptr<frontend_internal::TokenGrammarCompiler> grammar_;
+    std::vector<std::uint8_t> digit_tokens_;
     StopPolicy default_stop_;
 };
 

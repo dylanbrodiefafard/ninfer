@@ -89,6 +89,8 @@ struct PreparedPromptData {
     bool tool_output_enabled = false;
     std::shared_ptr<const TokenGrammarData> token_grammar;
     std::shared_ptr<const runtime::GenerationRecoveryContext> generation_recovery;
+    // Token count of the native base after removing the proved cycle's reasoning.
+    std::optional<std::uint32_t> recovery_rewritten_base_tokens;
     PrepareStats prepare;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;

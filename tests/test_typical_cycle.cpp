@@ -318,6 +318,38 @@ int persistent_recovery_evidence() {
     const std::vector<std::optional<ninfer::OutputChannel>> silent{std::nullopt};
     content.observe(eos, silent, ninfer::OutputChannel::Content);
     failures += check(content.detected(), "EOS forgot repetition proved earlier in the round");
+
+    // Each line has the same words and a different digit token; changing the surrounding
+    // code context prevents the same normalized window from repeating.
+    const auto digits =
+        ninfer::runtime::make_digit_token_table(600, [](TokenId id) -> std::string_view {
+            if (id >= 100) { return "785"; }
+            return id == 0 ? " 785" : id == 1 ? "line785" : "";
+        });
+    failures += check(!digits[0] && !digits[1] && !digits[2] && digits[100],
+                      "the digit-token class included mixed or empty bytes");
+    std::vector<TokenId> enumeration, code;
+    for (TokenId id = 100; id < 600; ++id) {
+        const std::array<TokenId, 10> line{2, 3, 4, 5, id, 6, 7, 8, 9, 10};
+        enumeration.insert(enumeration.end(), line.begin(), line.end());
+        code.insert(code.end(), line.begin(), line.end());
+        code.back() = 1000 + id;
+    }
+    channels.assign(enumeration.size(), ninfer::OutputChannel::Reasoning);
+    ninfer::runtime::RepeatedChannelSpan reasoning;
+    reasoning.observe(enumeration, channels, ninfer::OutputChannel::Reasoning);
+    failures += check(!reasoning.detected(), "distinct IDs proved an exact enumeration loop");
+    reasoning = {};
+    reasoning.observe(std::span(enumeration).first(4096), std::span(channels).first(4096),
+                      ninfer::OutputChannel::Reasoning, digits);
+    failures +=
+        check(!reasoning.detected(), "digit matching lowered the redundant-token threshold");
+    reasoning.observe(std::span(enumeration).subspan(4096), std::span(channels).subspan(4096),
+                      ninfer::OutputChannel::Reasoning, digits);
+    failures += check(reasoning.detected(), "digit-normalized enumeration escaped recovery");
+    reasoning = {};
+    reasoning.observe(code, channels, ninfer::OutputChannel::Reasoning, digits);
+    failures += check(!reasoning.detected(), "different numeric code contexts proved a loop");
     return failures;
 }
 

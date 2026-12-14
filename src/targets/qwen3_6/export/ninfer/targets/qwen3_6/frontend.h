@@ -153,15 +153,15 @@ public:
     ~Frontend();
 
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
-    // Resident prompt prefix plus its matching turn close, the insert fragment, and
-    // the selected native generation prologue. Empty if the suffix cannot round-trip.
-    [[nodiscard]] std::optional<PreparedPrompt>
-    splice_recovery_prompt(std::vector<TokenId> prefix, const PromptInput& source,
-                           std::span<const ChatMessage> insert,
-                           std::shared_ptr<const runtime::GenerationRecoveryContext> recovery,
-                           bool enable_thinking) const;
-    // Absolute original prompt plus native suffix growth only. Generated IDs
-    // consume the existing output allowance and must not be charged twice.
+    // A notice appends to the resident prompt. A duplicate-tool retry re-renders the edited
+    // native chat, with `prior_feedback` holding complete closed turns from accepted retries.
+    // Empty if a required suffix cannot round-trip.
+    [[nodiscard]] std::optional<PreparedPrompt> splice_recovery_prompt(
+        std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
+        std::shared_ptr<const runtime::GenerationRecoveryContext> recovery, bool enable_thinking,
+        std::span<const ChatMessage> prior_feedback = {}) const;
+    // Bounds both the original and cycle-edited prompt plus native feedback growth.
+    // Generated IDs consume the existing output allowance and are not charged twice.
     [[nodiscard]] std::uint32_t
     recovery_prompt_token_bound(const PreparedPrompt& prompt,
                                 const runtime::GenerationRecoveryContext& context,
@@ -171,6 +171,8 @@ public:
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
+    // A replacement retains the source's intervention provenance but refunds its reasoning
+    // allowance; KV suspension instead keeps the original session and its committed count.
     [[nodiscard]] OutputSession make_output_session(
         const PreparedPrompt& prompt, const StopPolicy& caller_stop,
         const OutputOptions& output = {}, bool generation_recovery = false,
@@ -180,6 +182,8 @@ public:
     // The exact bytes of one vocabulary token, special tokens included; valid while a copy of
     // this Frontend lives. Throws std::out_of_range for an id outside the vocabulary.
     [[nodiscard]] std::string_view token_bytes(TokenId token) const;
+    // Borrowed tokenizer table: nonzero for tokens containing only ASCII digits.
+    [[nodiscard]] std::span<const std::uint8_t> digit_tokens() const noexcept;
 
 private:
     class Impl;

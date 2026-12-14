@@ -201,7 +201,9 @@ that continued a retained lane or tier entry returns the lane to retention at th
 which the continuation made its turn checkpoint. Generation recovery (cycle exit and the
 repeated-reasoning, duplicate-tool and reasoning-limit retries) runs in the native format: the
 failed turn closes empty or with the rejected DSML batch, feedback follows as `<tool_result>` or
-system turns, and a retry resumed at its lane's turn checkpoint keeps it. Chunked execution stays
+system turns, and a retry resumed at its lane's turn checkpoint keeps it. A proved duplicate-tool
+cycle also loses its two cycles' historical reasoning; the edited prompt can reuse only a complete
+matching continuation, not an arbitrary prefix of a retained lane. Chunked execution stays
 off; it has no idle eviction, suspension or context-checkpoint ladder. Its DSpark
 companion supports fixed K1–5 or adaptive speculation. With two helpers the adaptive defaults
 are K5 at batch size 1, K3 at 2–3 and K0 at 4–16; otherwise unmeasured batches of 13–16 run K0.
@@ -221,10 +223,11 @@ active continuations may suspend to secured RAM under actual KV pressure and res
 request output limits and logical identities remain unchanged. RAM-off uses completion reservation.
 General preemptive continuous batching, priority/QoS scheduling, additional
 checkpoint targets, and retargeting to another execution platform are outside the current
-product. Optional reasoning-token budgets count newly committed reasoning body IDs across attempts and
-KV suspension. At the cap, sampling forces the native reasoning close; total output/context
-limits and caller stops retain precedence. Capped requests preserve analysis and disable clean
-retries, while cycle escape and framing repair remain active. Per-request `cache_write: false` supports disposable turns that fork coherent cached
+product. Optional reasoning-token budgets count newly committed reasoning body IDs in the current attempt and survive KV suspension.
+A clean retry refunds discarded reasoning against that allowance, not against completion usage or
+the output limit. At the cap, sampling forces the native reasoning close; total output/context
+limits and caller stops retain precedence. After a forced close the attempt preserves analysis and
+disables clean retries, while cycle escape and framing repair remain active. Per-request `cache_write: false` supports disposable turns that fork coherent cached
 state into independent allocations, preserve the original through initialization, suppress reuse
 checkpoint captures and RAM/disk writes for the branch, and prioritize disposable idle state for
 eviction. An ordinary original may migrate to full-state RAM storage to free a lane; this is not

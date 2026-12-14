@@ -201,7 +201,7 @@ The RTX 5090 tree investigation is in
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. Other targets reject it | `a8` |
 | `--capture-context-checkpoint` | pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
 | `--no-thinking` | disable thinking in prompt rendering | thinking on |
-| `--reasoning-effort low\|medium\|high\|xhigh\|max` | select an effort the loaded model exposes (Qwen3.6-family templates: low, medium, xhigh; DeepSeek-V4.1-Flash: low and medium map to budget 50, high to 75, xhigh and max to 100) | template default |
+| `--reasoning-effort low\|medium\|high\|xhigh\|max` | select an effort the loaded model exposes (Qwen3.6-family templates: low, medium, xhigh; DeepSeek-V4.1-Flash: low and medium map to budget 50, high and xhigh to 75, max to 100) | template default |
 | `--greedy` | exact argmax decoding | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
 | `--temperature F` | sampling temperature override | `1.5` with p-less; otherwise registered model/mode default |
@@ -263,24 +263,23 @@ distinct redundant tokens. Overlapping windows count those tokens only once. Thi
 repetition-evidence threshold, not a 4,096-token reasoning limit. The occurrences need not
 have a fixed separation,
 so changing words elsewhere in a multi-paragraph loop does not hide the repeated passage.
-Hashes locate candidates; exact token comparison confirms them. Two copies alone do not
-trigger a retry. Long reasoning without that repetition is not limited. The retry keeps
-the cached prompt, including historical reasoning. It closes the open think turn and
-appends the notice or rejected-call feedback. Only the failed generation is omitted. A
-later retry appends another notice after the same close; the earlier notice stays. A
-ready checkpoint that is a prefix is trimmed and the suffix is prefilled. Original user
-content and actual tool results stay in that prompt, and an explicitly labeled engine
-system notice asks for concrete progress. No call or tool result is invented. Reasoning
-and duplicate-tool recovery share the two-retry budget.
+Tokens containing only ASCII digits compare as one class; hashes locate candidates and exact
+comparison of the resulting token classes confirms them. Two copies alone do not trigger a retry.
+The retry omits the failed generation and adds an engine notice or rejected-call feedback. A
+duplicate-tool retry also removes the reasoning of the two proved cycles from the prompt, leaving
+earlier reasoning, original user content and actual tool results subject to the native render.
+The prefill resumes only from a complete matching prefix if one is available. Reasoning and
+duplicate-tool recovery share the two-retry budget.
 Raw output and media inputs do not use these internal retries. See the serving reference
 for the detector's conservative scope and recovery usage fields.
 
 `--thinking-token-budget N` sets an optional positive uint32 cap on newly committed reasoning
-body tokens. Historical input and framing do not count. The cap remains cumulative across
-attempts and KV suspension, and requires thinking with parsed output. At the cap, the sampler
-permits the native reasoning close, which consumes total output/context space. Caller stops,
-cancellation and total output/context limits retain precedence. A capped request preserves its
-analysis and disables automatic clean retries; cycle escape and framing repair remain active.
+body tokens in the current attempt. Historical input and framing do not count. KV suspension
+preserves the count. A clean retry refunds the discarded reasoning allowance but does not refund
+total output tokens or completion usage. Parsed thinking output is required. Caller stops,
+cancellation and total output/context limits retain precedence. Once the cap forces the native
+reasoning close, the request preserves that analysis and disables clean retries. Cycle escape and
+framing repair remain active.
 Omitting the option leaves reasoning unlimited within the total output/context budget.
 
 Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions. Use

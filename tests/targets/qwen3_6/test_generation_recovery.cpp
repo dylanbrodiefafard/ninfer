@@ -116,9 +116,10 @@ int main() {
     cycle.messages.resize(1);
     for (int repeat = 0; repeat < 2; ++repeat) {
         for (int phase = 0; phase < 4; ++phase) {
-            auto assistant              = input.messages[1];
-            assistant.reasoning_content = "Phase " + std::to_string(phase) + " " + reasoning;
-            assistant.tool_calls[0].id  = "cycle_" + std::to_string(repeat * 4 + phase);
+            auto assistant = input.messages[1];
+            assistant.reasoning_content =
+                "Line" + std::to_string(repeat * 100 + phase) + ": " + reasoning;
+            assistant.tool_calls[0].id = "cycle_" + std::to_string(repeat * 4 + phase);
             assistant.tool_calls[0].arguments_json =
                 "{\"filePath\":\"registry.cpp\",\"offset\":" + std::to_string(phase * 100) + "}";
             auto result          = input.messages[2];
@@ -131,8 +132,8 @@ int main() {
     const auto cycle_context = GenerationRecoveryContext::analyze(cycle);
     const auto next_calls    = cycle.messages[1].tool_calls;
     check(cycle_context->has_repeated_tool_history() &&
-              cycle_context->repeats(next_calls, cycle.messages[1].reasoning_content),
-          "four-read unchanged cycle escaped recovery");
+              cycle_context->repeats(next_calls, "Line7271: " + reasoning),
+          "four-read unchanged cycle with different numbers escaped recovery");
     check(!cycle_context->repeats(next_calls, cycle.messages[1].reasoning_content +
                                                   " New evidence changes this decision."),
           "new substantive reasoning was ignored by the multi-round proof");
@@ -178,6 +179,23 @@ int main() {
     auto batch_context = GenerationRecoveryContext::analyze(batch);
     check(batch_context->repeats(batch.messages[1].tool_calls, reasoning),
           "completed multi-call round or reordered associated results escaped recovery");
+    auto counted_batch     = batch;
+    const auto enumeration = [](int first) {
+        std::string text;
+        for (int i = 0; i < 360; ++i) {
+            text += "Inspect line " + std::to_string(first + i) + " again. ";
+        }
+        return text;
+    };
+    counted_batch.messages[1].reasoning_content = "An initial inspection. " + enumeration(700);
+    counted_batch.messages[4].reasoning_content = "Return to prior output. " + enumeration(1000);
+    const auto counted                          = GenerationRecoveryContext::analyze(counted_batch);
+    check(counted->repeats(counted_batch.messages[4].tool_calls,
+                           "A third introduction. " + enumeration(1500)),
+          "a near-total repeated passage with changing line numbers failed the batch proof");
+    check(!counted->repeats(counted_batch.messages[4].tool_calls,
+                            std::string(300, 'x') + " " + reasoning + reasoning),
+          "otherwise new analysis satisfied the near-total batch proof");
     batch.messages.back().tool_call_id = "missing";
     check(!GenerationRecoveryContext::analyze(batch)->has_repeated_tool_history(),
           "an incomplete multi-call round established repetition");

@@ -562,6 +562,9 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
         auto submission = executor.submit(std::move(prompt), summary, 0.0, std::move(request),
                                           ninfer::OutputDelivery::TerminalOnly);
         outcome.result  = submission.wait(nullptr, cancel);
+    } catch (const ninfer::RequestError& error) {
+        outcome.error                  = error.what();
+        outcome.result.reasoning_limit = error.reasoning_limit();
     } catch (const std::exception& error) { outcome.error = error.what(); }
     return outcome;
 }
@@ -579,13 +582,15 @@ Tokens expected_retry(const ds::Frontend& frontend, const ninfer::PromptInput& i
     return Tokens(spliced->token_ids().begin(), spliced->token_ids().end());
 }
 
-void require_retry(const ScriptProgram& program, const Tokens& expected, const std::string& label) {
+void require_retry(const ScriptProgram& program, const Tokens& expected, const std::string& label,
+                   bool rewrote_history = false) {
     check(program.prefilled.size() == 2, label + ": one retry prefill");
     if (program.prefilled.size() != 2) { return; }
     check(program.prefilled[1] == expected,
           label + ": the retry prompt is the original spliced with the feedback");
-    check(program.reused[1] + 1 == program.prefilled[0].size(),
-          label + ": the retry resumes at the turn checkpoint (reused " +
+    const auto expected_reuse = rewrote_history ? 0 : program.prefilled[0].size() - 1;
+    check(program.reused[1] == expected_reuse,
+          label + ": the retry resumes only at a matching checkpoint (reused " +
               std::to_string(program.reused[1]) + " of " +
               std::to_string(program.prefilled[0].size()) + ")");
 }
@@ -622,7 +627,10 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                 tokenizer.encode_trusted(call), Tokens{fi::kEosToken}}),
         concat({tokenizer.encode_trusted("Use the result."), Tokens{fi::kThinkCloseToken},
                 tokenizer.encode_trusted("Done."), Tokens{fi::kEosToken}})};
-    const Outcome outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close);
+    const auto thought_tokens =
+        static_cast<std::uint32_t>(tokenizer.encode_trusted(thought).size());
+    const Outcome outcome =
+        run(frontend, program, input, rt::ReasoningLimitAction::Close, thought_tokens + 1);
     const ninfer::GenerationResult& result = outcome.result;
     check(outcome.error.empty(), "duplicate tool call: request failed: " + outcome.error);
     check(result.finish_reason == ninfer::FinishReason::StopToken && result.content == "Done." &&
@@ -635,7 +643,16 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                   expected_retry(frontend, input, std::span(&repeated, 1),
                                  ninfer::runtime::GenerationRecoveryNotice::RepeatedReasoning,
                                  true),
-                  "duplicate tool call");
+                  "duplicate tool call", true);
+
+    ScriptProgram capped;
+    capped.attempts = program.attempts;
+    const auto rejected =
+        run(frontend, capped, input, rt::ReasoningLimitAction::Close, thought_tokens);
+    check(rejected.error.find("clean retry is disabled by the reasoning limit") !=
+                  std::string::npos &&
+              rejected.result.reasoning_limit.forced_closes == 1 && capped.prefilled.size() == 1,
+          "duplicate tool call after a forced close is rejected without another prefill");
 }
 
 ninfer::PromptInput thinking_question() {
@@ -658,12 +675,15 @@ void repeated_reasoning(const ds::Frontend& frontend, const fi::Tokenizer& token
                         concat({tokenizer.encode_trusted("Four."), Tokens{fi::kThinkCloseToken},
                                 tokenizer.encode_trusted("4"), Tokens{fi::kEosToken}})};
     const ninfer::PromptInput input = thinking_question();
-    const Outcome outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close);
+    const Outcome outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close, 8192);
     const ninfer::GenerationResult& result = outcome.result;
     check(outcome.error.empty(), "repeated reasoning: request failed: " + outcome.error);
     check(result.finish_reason == ninfer::FinishReason::StopToken && result.content == "4" &&
               result.recovery.attempts == 1 && result.recovery.discarded_reasoning_tokens >= 4096 &&
-              result.recovery.discarded_reasoning_tokens < loop.size(),
+              result.recovery.discarded_reasoning_tokens < loop.size() &&
+              result.reasoning_limit.used_tokens == tokenizer.encode_trusted("Four.").size() &&
+              result.reasoning_tokens >=
+                  result.reasoning_limit.used_tokens + result.recovery.discarded_reasoning_tokens,
           "repeated reasoning: the proven loop is retried and the retry answers (discarded " +
               std::to_string(result.recovery.discarded_reasoning_tokens) + ")");
     require_retry(program,
@@ -688,7 +708,8 @@ void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenize
     check(outcome.error.empty(), "reasoning limit: request failed: " + outcome.error);
     check(result.finish_reason == ninfer::FinishReason::StopToken && result.content == "Four." &&
               result.recovery.attempts == 1 && result.reasoning_limit.retries == 1 &&
-              result.reasoning_limit.used_tokens == 3,
+              result.reasoning_limit.used_tokens == 0 && result.reasoning_limit.limit_reached &&
+              result.reasoning_tokens == 3,
           "reasoning limit: the budget retries once without reasoning ('" + result.content +
               "', used " + std::to_string(result.reasoning_limit.used_tokens) + ")");
     require_retry(program,

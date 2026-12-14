@@ -147,7 +147,7 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > the base checkpoint's `mtp.*` tensors, enables chain-only K1–5 speculation with block
 > verification of its recorded 16-candidate proposal law under the running placement's measured
 > per-batch table; without it the identity runs without speculation. Reasoning effort is the
-> model's numeric budget (`low` and `medium` 50, the default; `high` 75; `xhigh` and `max` 100;
+> model's numeric budget (`low` and `medium` 50, the default; `high` and `xhigh` 75; `max` 100;
 > `none` disables thinking). Reasoning-token budgets, cycle escape and the shared generation
 > recovery apply; framing repair does not exist for this identity. JSON-schema, `json_object` and grammar output constraints and declared
 > tool schemas constrain decoding through the shared token-grammar owner over the identity's
@@ -157,9 +157,9 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 
 In "The workload is one NVIDIA primary, at most that one startup-selected helper, ...", replace
 "at most that one startup-selected helper" with "the startup-selected helpers (up to one for
-Flash-Next and exactly two for DeepSeek-V4.1-Flash)". In the reasoning-budget sentence ("Capped
-requests preserve analysis and disable clean retries, while cycle escape and framing repair remain
-active"), add "for the Qwen3.6-frontend identities" after "remain active".
+Flash-Next and exactly two for DeepSeek-V4.1-Flash)". For reasoning budgets, a discarded attempt
+refunds its allowance. A policy-forced close preserves analysis and forbids clean retries. Cycle
+escape remains active; DeepSeek has no framing replay repair.
 
 The DSpark format clause is added when M0 settles §3.2: "(MXFP8 matrices, MXFP4 experts, BF16
 Markov and confidence heads)" for exact ingest, or the registered formats otherwise.
@@ -204,7 +204,7 @@ Change these rows:
 | `README.md`, executable `--help` | the third identity, its artifact and companion sources, the helpers and the Engram table |
 | `docs/README.md` | links to the two new maintainer references |
 | `docs/cli.md` | per-identity option tables (§1.4); repeatable `--expert-helper-pci`; `--spec dspark`; the identity's `--reasoning-effort` values and default |
-| `docs/serving.md` | identity-dependent rejections (images), the identity's constrained-output and DSML tool-grammar behavior (§4.7), `reasoning_effort` values `none`/`low`/`medium`/`high`/`xhigh`/`max` with `medium` mapped to 50 and `xhigh` to 100, DSML tool calls mapped onto the existing OpenAI and Anthropic tool-call schema |
+| `docs/serving.md` | identity-dependent rejections (images), the identity's constrained-output and DSML tool-grammar behavior (§4.7), `reasoning_effort` values `none`/`low`/`medium`/`high`/`xhigh`/`max` with `medium` mapped to 50 and `xhigh` to 75, DSML tool calls mapped onto the existing OpenAI and Anthropic tool-call schema |
 | `docs/performance.md` | the methodology and results once S11 measures them |
 | `docs/maintainer/concurrent-inference-architecture.md` | frontend types taken from the instance; DSpark chain rounds; lanes with model-defined state; the shared speculative policy owner |
 | `docs/maintainer/paged-kv-cache.md` | the DeepSeek pool planes, per-lane fixed slots and verify and prefill transactions (§4.2) |
@@ -228,7 +228,7 @@ Change these rows:
 | `--spec none\|dspark`, `--draft-tokens 1..5`, `--adaptive-draft` | DSpark when the companion is present, otherwise off |
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
 | `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
-| `--reasoning-effort none\|low\|medium\|high\|xhigh\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` to 75, `xhigh` and `max` to 100 (S34) |
+| `--reasoning-effort none\|low\|medium\|high\|xhigh\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` and `xhigh` to 75, `max` to 100 (S34) |
 | `--speculation-log` (with `--spec dspark`), `--expert-route-profile` | telemetry in the Flash-Next formats (S25): DeepSeek's timing record carries the round's wall time only, its route snapshots are `[40][192]` with one `iq` codec |
 | `--kv-ram-capacity` (at most 16 GiB), `--kv-disk-*`, `--kv-ram-system-prompts` | the opt-in host tiers (S21b) and RAM-only system-prompt entries (S25) |
 
@@ -378,13 +378,12 @@ The DSpark formats are in §3.2.
   the user decides otherwise.
 - **Reasoning effort.** The default is 50 (D2), the effort of the published Coder figures; `low`
   and `medium` render 50, `high` 75 and `max` 100 ([MODEL] §9 item 48). `medium` is mapped rather
-  than rejected because it is the most common client default; `xhigh` renders `max` because agent
-  clients send it for their deepest setting (S34).
+  than rejected because it is the most common client default; `xhigh` renders `high`. Only explicit
+  `max` selects 100 (S34).
 - **Output semantics.** Reasoning runs between `<think>` and `</think>`. DSML tool calls become the
   existing `OutputDelta` tool-call values, so the serving schemas stay unchanged. EOS ends the turn.
-  A reasoning-budget cap emits 128822. Cycle escape and framing repair of the Qwen frontend do not
-  exist for this identity: they depend on Qwen's template recovery, and the contract text says so
-  (§1.1).
+  A policy-forced reasoning close emits 128822. Reasoning cycle escape uses native token IDs;
+  DeepSeek does not run the Qwen frontend's framing replay repair.
 - **BPE engine.** The merge engine is shared with `qwen3_6` only if the merge loop is identical: it
   moves to a frontend-neutral owner in the same change. The DeepSeek pre-tokenizer and specials
   stay target-owned.
@@ -5116,7 +5115,7 @@ Status at deployment, 2026-12-14 09:29:
 The duplicate-tool proof (`GenerationRecoveryContext::analyze`) needs a repeated 64-word reasoning passage in each round's client-echoed `reasoning_content`. DeepSeek reasons briefly before a call, and clients often drop `reasoning_content` (`preserve_thinking` is off in production), so the proof can never form.
 
 Scope:
-1. **`xhigh` maps to `max` (done 2026-12-14, deployed).** The frontend maps `xhigh` to `max` (effort 100) instead of rejecting it. Update the capabilities, the docs (`docs/serving.md`, `docs/cli.md`) and the schema tests.
+1. **`xhigh` maps to `high`.** The frontend renders `xhigh` at effort 75; the cap on output reasoning tokens is a separate policy. See `docs/serving.md` and `docs/cli.md`.
 2. **A reasoning-free tool proof.** When a round's reasoning is shorter than the 64-word window or absent, three consecutive identical rounds stand as proof. Each round has the same ordered call batch and the same associated results, with no intervening user turn or media. Long-reasoning rounds keep the existing two-round reasoning proof. The rule lives in the shared contract, so Flash-Next and Qwen4-35B-A3B get it too.
 3. **A nudge, not a block, for polling.** On the reasoning-free proof, the first retry's feedback states that the call returned the identical result N times. It asks the model to repeat the call only when polling for a result that is expected to change, and otherwise to use the result or take a different step. If the retry still proposes the same call, the engine publishes it and does not fail the request: the model has affirmed the poll. That proof then stays disarmed for this request, so a patient poller is delayed by one retry, never stopped. The reasoning-backed proof keeps its current two-retry bound.
 

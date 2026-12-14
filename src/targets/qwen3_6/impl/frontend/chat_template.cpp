@@ -886,7 +886,9 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                                           .offset            = rendered.size(),
                                           .generation_opener = true};
         }
-        if (options.enable_thinking) {
+        const bool generation_thinking =
+            options.generation_thinking.value_or(options.enable_thinking);
+        if (generation_thinking) {
             rendered.markup("<think>\n");
         } else {
             rendered.markup("<think>\n\n</think>\n\n");
@@ -901,7 +903,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             // extra short prefill unit). A first turn keeps the prompt frontier, which exact
             // replays and recovery retries resume from.
             // The complete rendered prefix is tokenized independently below.
-            const bool replay_at_opener = options.enable_thinking &&
+            const bool replay_at_opener = generation_thinking &&
                                           latest_assistant_has_reasoning.has_value() &&
                                           !*latest_assistant_has_reasoning;
             rewrite_checkpoint          = RewriteCheckpointByteSpec{

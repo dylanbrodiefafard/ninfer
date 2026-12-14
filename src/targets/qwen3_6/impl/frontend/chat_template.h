@@ -86,6 +86,8 @@ struct ChatRenderOptions {
     std::optional<bool> preserve_thinking;
     bool add_vision_id = false;
     std::vector<std::string> tool_jsons;
+    // An internal replacement can change its opener without changing prompt instructions.
+    std::optional<bool> generation_thinking;
 };
 
 struct RewriteCheckpointByteSpec {

@@ -3,13 +3,14 @@
 // Small fixed-capacity request scheduling and batched decode execution for every backend.
 
 #include "ninfer/types.h"
+#include "runtime/contract/generation_recovery.h"
+#include "runtime/contract/published_output.h"
+#include "runtime/contract/reasoning_recovery.h"
 #include "runtime/contract/types.h"
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/kv_pressure_policy.h"
-#include "runtime/engine/request_memory.h"
-#include "runtime/contract/published_output.h"
-#include "runtime/contract/reasoning_recovery.h"
 #include "runtime/engine/recovery_prefill.h"
+#include "runtime/engine/request_memory.h"
 #include "runtime/generation/generation_budget.h"
 
 #include <cuda_runtime.h>
@@ -274,7 +275,6 @@ public:
                 auto prompt_bound = request->base_plan->summary().prompt_tokens;
                 const bool retry_enabled =
                     !request->options.output.raw && request->recovery_context &&
-                    !clean_retries_forbidden(*request) &&
                     (generation_recovery_ ||
                      (request->options.output.thinking_token_budget &&
                       reasoning_limit_action_ == ReasoningLimitAction::Retry));
@@ -655,6 +655,7 @@ private:
         PublishedOutput withheld_replacement;
         std::uint32_t withheld_content_tokens = 0;
         std::size_t recovery_reasoning_begin  = 0;
+        std::vector<ChatMessage> prior_recovery_feedback;
         RepeatedChannelSpan reasoning_cycle;
         RepeatedChannelSpan content_cycle;
         bool guard_repeated_reasoning           = false;
@@ -1423,7 +1424,8 @@ private:
                                                             : RecoveryNotice::RepeatedReasoning);
         auto spliced = instance_.loaded->frontend.splice_recovery_prompt(
             std::move(prefix), request->recovery_context->input(), insert,
-            request->recovery_context, !request->nonthinking_recovery);
+            request->recovery_context, !request->nonthinking_recovery,
+            request->prior_recovery_feedback);
         request->recovery.prepare_seconds +=
             std::chrono::duration<double>(Clock::now() - started).count();
 
@@ -1564,6 +1566,10 @@ private:
         add_speculative(request->previous_speculative,
                         instance_.program->speculative_stats_lane(lane));
         request->previous_reasoning_tokens += request->output.reasoning_tokens();
+        if (request->recovery_context->has_repeated_tool_history() &&
+            attempt < maximum_recovery_attempts()) {
+            append_recovery_feedback(request->prior_recovery_feedback, insert);
+        }
         request->prompt                 = std::move(*spliced);
         request->output                 = std::move(session);
         request->resident_prompt_tokens = spliced_tokens;
@@ -1611,16 +1617,15 @@ private:
     }
 
     [[nodiscard]] bool clean_retries_forbidden(const Request& request) const noexcept {
-        return request.options.output.thinking_token_budget.has_value() &&
-               reasoning_limit_action_ == ReasoningLimitAction::Close;
+        return reasoning_limit_action_ == ReasoningLimitAction::Close &&
+               request.output.reasoning_limit_stats().forced_closes != 0;
     }
 
     bool recover_persistent_reasoning(const std::shared_ptr<Request>& request,
                                       PublishedOutput& published, FinishReason reason) {
-        // A capped Close request preserves this attempt's analysis until its
-        // natural or policy close. Observation/cycle escape remain enabled.
-        if (clean_retries_forbidden(*request) || !request->guard_repeated_reasoning ||
-            !request->reasoning_cycle.detected() ||
+        // Once the policy has forced a Close, keep that attempt's analysis.
+        if (!request->guard_repeated_reasoning || !request->reasoning_cycle.detected() ||
+            clean_retries_forbidden(*request) ||
             (reason != FinishReason::None &&
              !generation_recovery_allowed_at_finish(reason, request->generated,
                                                     request->options.stop))) {
@@ -1713,15 +1718,18 @@ private:
         return recover_unpublished_attempt(request, published, "reasoning_replay");
     }
 
-    static void observe_repetition(const std::shared_ptr<Request>& request,
-                                   std::span<const TokenId> tokens) {
+    void observe_repetition(const std::shared_ptr<Request>& request,
+                            std::span<const TokenId> tokens) {
         const auto channels = request->output.preview_token_channels();
         if (request->nonthinking_recovery && request->recovery.attempts != 0) {
             request->withheld_content_tokens += static_cast<std::uint32_t>(
                 std::count(channels.begin(), channels.end(), OutputChannel::Content));
         }
-        if (request->guard_repeated_reasoning) {
-            request->reasoning_cycle.observe(tokens, channels, OutputChannel::Reasoning);
+        if constexpr (kGenerationRecovery) {
+            if (request->guard_repeated_reasoning) {
+                request->reasoning_cycle.observe(tokens, channels, OutputChannel::Reasoning,
+                                                 instance_.loaded->frontend.digit_tokens());
+            }
         }
         if (!request->guard_repeated_content) { return; }
         if (!request->output.preview_free_text_content()) {

@@ -883,6 +883,7 @@ struct ReasoningLimitForcedToken {
     std::optional<float> target_logprob{};
 };
 
+// Used tokens belong to the current attempt. Interventions and their provenance are request-wide.
 struct ReasoningLimitStats {
     std::uint32_t budget_tokens = 0;
     std::uint32_t used_tokens   = 0;

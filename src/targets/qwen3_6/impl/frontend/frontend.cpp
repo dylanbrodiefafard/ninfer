@@ -4,6 +4,7 @@
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 #include <ninfer/targets/qwen3_6/generation_recovery.h>
 
+#include "runtime/contract/reasoning_recovery.h"
 #include "targets/qwen3_6/impl/frontend/chat_template.h"
 #include "targets/qwen3_6/impl/frontend/encoded_history_cache.h"
 #include "targets/qwen3_6/impl/frontend/processor.h"
@@ -346,6 +347,25 @@ std::unique_ptr<PreparedPromptData> make_text_prompt_data(fi::EncodedChat encode
     result.tool_output_enabled = tool_output_enabled;
     result.prepare.seconds     = std::chrono::duration<double>(Clock::now() - start).count();
     return prepared;
+}
+
+// Use the lane's rewrite image for the last token that will survive cycle removal.
+// Comparing token IDs (not text offsets) accounts for BPE merges at the edit.
+void plan_cycle_rewrite(PreparedPromptData& data, const fi::Tokenizer& tokenizer,
+                        const fi::CompiledChatTemplate& chat_template,
+                        const runtime::GenerationRecoveryContext& context) {
+    if (!context.has_repeated_tool_history()) { return; }
+    auto input           = context.without_cycle_reasoning();
+    const auto rendered  = chat_template.render(convert_messages(std::move(input.messages)),
+                                                render_options(input.options));
+    const auto rewritten = tokenizer.encode(rendered.text, {}, rendered.literal_spans);
+    data.recovery_rewritten_base_tokens      = checked_token_count(rewritten.size());
+    const auto [original_end, rewritten_end] = std::ranges::mismatch(data.token_ids, rewritten);
+    const auto frontier = static_cast<std::uint32_t>(original_end - data.token_ids.begin());
+    if (frontier != 0 && rewritten_end != rewritten.end()) {
+        data.identity.rewrite_checkpoint =
+            RewriteCheckpointSpec{.kind = RewriteCheckpointKind::TurnClosure, .frontier = frontier};
+    }
 }
 
 VisionItem convert_vision_item(fi::VisionItem item);
@@ -874,6 +894,12 @@ public:
               fi::TokenizerResources{.tokenizer_json         = resources.tokenizer_json,
                                      .tokenizer_config_json  = resources.tokenizer_config_json,
                                      .generation_config_json = resources.generation_config_json})),
+          digit_tokens(runtime::make_digit_token_table(
+              tokenizer->token_domain_size(),
+              [&](TokenId token) {
+                  return tokenizer->is_valid_token(token) ? tokenizer->decode_token_bytes(token)
+                                                          : std::string_view{};
+              })),
           token_grammar(tokenizer), processor(processor_options(resources)),
           vision_enabled(vision_enabled_) {
         if (registered_checkpoint) { validate_registered_tokenizer(*tokenizer); }
@@ -893,6 +919,7 @@ public:
 
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
+    std::vector<std::uint8_t> digit_tokens;
     mutable fi::TokenGrammarCompiler token_grammar;
     fi::ProcessorOptions processor;
     StopPolicy defaults;
@@ -1790,7 +1817,9 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
     const fi::RenderedChat rendered =
         impl_->chat_template.render(messages, render_options(options));
     fi::EncodedChat encoded = fi::encode_rendered_chat(*impl_->tokenizer, rendered);
-    return finish(make_text_prompt_data(std::move(encoded), options, tool_output_enabled, start));
+    auto data = make_text_prompt_data(std::move(encoded), options, tool_output_enabled, start);
+    if (recovery) { plan_cycle_rewrite(*data, *impl_->tokenizer, impl_->chat_template, *recovery); }
+    return finish(std::move(data));
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input) const {
@@ -1945,21 +1974,42 @@ Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt,
         }
         growth = next;
     }
-    const auto bound = static_cast<std::uint64_t>(original) +
-                       std::max(growth[0].value_or(0), growth[1].value_or(0));
+    // Removing text can change the adjacent BPE merges. Bound both native bases,
+    // then charge the full feedback envelope (including a closed assistant for each insert).
+    const auto base =
+        std::max(original, prompt.data_->recovery_rewritten_base_tokens.value_or(original));
+    const auto bound =
+        static_cast<std::uint64_t>(base) + std::max(growth[0].value_or(0), growth[1].value_or(0));
     if (bound > std::numeric_limits<std::uint32_t>::max()) {
         throw std::invalid_argument("recovery envelope exceeds the target token domain");
     }
     return static_cast<std::uint32_t>(bound);
 }
 
-std::optional<PreparedPrompt>
-Frontend::splice_recovery_prompt(std::vector<TokenId> prefix, const PromptInput& source,
-                                 std::span<const ChatMessage> insert,
-                                 std::shared_ptr<const runtime::GenerationRecoveryContext> recovery,
-                                 bool enable_thinking) const {
-    if (impl_ == nullptr || prefix.empty() || insert.empty()) { return std::nullopt; }
+std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
+    std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
+    std::shared_ptr<const runtime::GenerationRecoveryContext> recovery, bool enable_thinking,
+    std::span<const ChatMessage> prior_feedback) const {
+    if (impl_ == nullptr || insert.empty()) { return std::nullopt; }
     try {
+        if (recovery) {
+            if (auto rewritten = recovery->rewrite_recovery_chat(prior_feedback, insert)) {
+                const auto start            = Clock::now();
+                auto options                = render_options(rewritten->options);
+                options.generation_thinking = enable_thinking;
+                const bool tool_output      = enables_tool_output(*rewritten);
+                const auto rendered         = impl_->chat_template.render(
+                    convert_messages(std::move(rewritten->messages)), options);
+                rewritten->options.enable_thinking = enable_thinking;
+                auto data =
+                    make_text_prompt_data(fi::encode_rendered_chat(*impl_->tokenizer, rendered),
+                                          rewritten->options, tool_output, start);
+                data->token_grammar = impl_->token_grammar.compile(
+                    options.tool_jsons, enable_thinking, rewritten->options.output_constraint);
+                data->generation_recovery = std::move(recovery);
+                return PreparedPrompt(std::move(data));
+            }
+        }
         std::string thinking_decoded;
         std::string content_decoded;
         const auto thinking_ids =
@@ -2015,6 +2065,9 @@ Frontend::splice_recovery_prompt(std::vector<TokenId> prefix, const PromptInput&
             !source.options.output_constraint && insert_enables_tool_output(source, insert);
         data->token_grammar = impl_->token_grammar.compile(
             source.options.tool_jsons, enable_thinking, source.options.output_constraint);
+        if (recovery) {
+            plan_cycle_rewrite(*data, *impl_->tokenizer, impl_->chat_template, *recovery);
+        }
         data->generation_recovery = std::move(recovery);
         data->prepare.seconds     = std::chrono::duration<double>(Clock::now() - start).count();
         return PreparedPrompt(std::move(data));
@@ -2044,9 +2097,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     session.impl_->limit_action = action;
     if (recovery_source && recovery_source->impl_) {
         session.impl_->state.reasoning_limit = recovery_source->impl_->state.reasoning_limit;
-        if (recovery_source->impl_->state.reasoning_limit_retry_pending) {
-            ++session.impl_->state.reasoning_limit.retries;
-        }
+        runtime::refund_reasoning_attempt(
+            session.impl_->state.reasoning_limit,
+            recovery_source->impl_->state.reasoning_limit_retry_pending);
     }
     if (generation_recovery && recovery_source && recovery_source->impl_ &&
         recovery_source->impl_->replay.repaired && recovery_source->impl_->replay.reference &&
@@ -2067,6 +2120,10 @@ std::string_view Frontend::token_bytes(TokenId token) const {
                                 std::to_string(token));
     }
     return impl_->tokenizer->decode_token_bytes(token);
+}
+
+std::span<const std::uint8_t> Frontend::digit_tokens() const noexcept {
+    return impl_->digit_tokens;
 }
 
 PreparedPrompt EncodedHistoryPrepare::prepare(const Frontend& frontend, PromptInput input,
@@ -2112,7 +2169,12 @@ PreparedPrompt EncodedHistoryPrepare::prepare(const Frontend& frontend, PromptIn
     }
     fi::EncodedChat encoded = fi::encode_chat_with_cache(
         *frontend.impl_->tokenizer, frontend.impl_->chat_template, messages, rendering, cache);
-    return finish(make_text_prompt_data(std::move(encoded), options, tool_output_enabled, start));
+    auto data = make_text_prompt_data(std::move(encoded), options, tool_output_enabled, start);
+    if (recovery) {
+        plan_cycle_rewrite(*data, *frontend.impl_->tokenizer, frontend.impl_->chat_template,
+                           *recovery);
+    }
+    return finish(std::move(data));
 }
 
 std::uint32_t EncodedHistoryPrepare::count_tokens(const Frontend& frontend, PromptInput input,

@@ -144,6 +144,9 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
     const std::string arguments = R"({"limit": 40, "path": "src/main.cpp"})";
     ninfer::PromptInput input;
     input.messages.push_back(text_message(ninfer::ChatRole::User, "Fix the build."));
+    auto earlier = text_message(ninfer::ChatRole::Assistant, "I checked the compiler.");
+    earlier.reasoning_content = "The original investigation stays.";
+    input.messages.push_back(std::move(earlier));
     for (const char* id : {"c1", "c2"}) {
         ninfer::ChatMessage turn;
         turn.role              = ninfer::ChatRole::Assistant;
@@ -185,12 +188,14 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
     const std::optional<ds::PreparedPrompt> spliced =
         frontend.splice_recovery_prompt(prompt_ids, input, rejected, context, true);
     ninfer::PromptInput with_rejected = input;
+    with_rejected.messages[2].reasoning_content.clear();
+    with_rejected.messages[4].reasoning_content.clear();
     with_rejected.messages.insert(with_rejected.messages.end(), rejected.begin(), rejected.end());
     check(spliced && Tokens(spliced->token_ids().begin(), spliced->token_ids().end()) ==
                          prepared_tokens(frontend, with_rejected),
           "a rejected-call splice is the native conversation with the batch and its feedback");
-    check(spliced && std::equal(prompt_ids.begin(), prompt_ids.end(), spliced->token_ids().begin()),
-          "a splice keeps the resident prompt as its prefix");
+    check(spliced && !std::ranges::equal(prompt_ids, spliced->token_ids()),
+          "cycle surgery changes the resident history");
 
     // A notice splice closes an empty turn; a second attempt splices onto the first.
     const std::vector<ninfer::ChatMessage> notice = context->recovery_insert(
@@ -217,6 +222,19 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
                         prepared_tokens(frontend, with_two),
           "a second splice appends after the first");
     const std::uint32_t bound = frontend.recovery_prompt_token_bound(prompt, *context);
+    const auto after_cycle =
+        spliced ? frontend.splice_recovery_prompt(
+                      Tokens(spliced->token_ids().begin(), spliced->token_ids().end()), input,
+                      second_notice, context, true, rejected)
+                : std::nullopt;
+    with_rejected.messages.push_back(ninfer::ChatMessage{.role = ninfer::ChatRole::Assistant});
+    with_rejected.messages.insert(with_rejected.messages.end(), second_notice.begin(),
+                                  second_notice.end());
+    check(after_cycle &&
+              std::ranges::equal(after_cycle->token_ids(),
+                                 prepared_tokens(frontend, with_rejected)) &&
+              bound >= after_cycle->token_ids().size(),
+          "a notice after cycle surgery keeps the edited history and fits the envelope");
     check(second && bound >= second->token_ids().size() && bound > prompt_ids.size(),
           "the recovery envelope bounds two splices");
 
@@ -318,7 +336,8 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
                 *retry, {}, budget, true, &capped, ninfer::runtime::ReasoningLimitAction::Retry);
             const ninfer::ReasoningLimitStats stats = replacement.reasoning_limit_stats();
             continued = !replacement.in_reasoning() && stats.retries == 1 &&
-                        stats.used_tokens == 3 && !replacement.reasoning_limit_retry_required();
+                        stats.used_tokens == 0 && stats.limit_reached &&
+                        !replacement.reasoning_limit_retry_required();
         }
         check(continued, "the retry's session continues the ledger without reasoning");
         auto closing = frontend.make_output_session(prompt, {}, budget, true);
@@ -329,8 +348,7 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
     }
 }
 
-// `xhigh`, which agent clients send for their deepest setting, is advertised and renders exactly
-// the `max` prompt (budget 100); `high` renders a different budget.
+// The xhigh client alias renders high (75); max (100) remains explicit.
 void xhigh_effort(const ds::Frontend& frontend) {
     check(frontend.prompt_capabilities().reasoning_effort.xhigh, "xhigh is advertised");
     const auto with_effort = [](ninfer::ReasoningEffort effort) {
@@ -339,10 +357,10 @@ void xhigh_effort(const ds::Frontend& frontend) {
         return input;
     };
     const Tokens xhigh = prepared_tokens(frontend, with_effort(ninfer::ReasoningEffort::XHigh));
-    check(xhigh == prepared_tokens(frontend, with_effort(ninfer::ReasoningEffort::Max)),
-          "xhigh renders the max prompt");
-    check(xhigh != prepared_tokens(frontend, with_effort(ninfer::ReasoningEffort::High)),
-          "xhigh differs from high");
+    check(xhigh == prepared_tokens(frontend, with_effort(ninfer::ReasoningEffort::High)),
+          "xhigh renders the high prompt");
+    check(xhigh != prepared_tokens(frontend, with_effort(ninfer::ReasoningEffort::Max)),
+          "xhigh differs from max");
 }
 
 // The system prefix of a chat that opens with a system turn and a user turn: it ends before the

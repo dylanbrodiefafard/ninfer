@@ -1,4 +1,5 @@
 #include "runtime/contract/generation_recovery.h"
+#include "runtime/contract/reasoning_recovery.h"
 
 #include <nlohmann/json.hpp>
 
@@ -30,6 +31,18 @@ bool same_result(const ChatMessage& a, const ChatMessage& b) {
     return true;
 }
 
+std::string normalize_digits(std::string_view text) {
+    std::string normalized;
+    normalized.reserve(text.size());
+    bool in_digits = false;
+    for (const char byte : text) {
+        const bool digit = ascii_digit(byte);
+        if (!digit || !in_digits) { normalized.push_back(digit ? '0' : byte); }
+        in_digits = digit;
+    }
+    return normalized;
+}
+
 std::vector<std::string_view> words(std::string_view text) {
     std::vector<std::string_view> result;
     std::size_t begin = 0;
@@ -45,24 +58,32 @@ std::vector<std::string_view> words(std::string_view text) {
     return result;
 }
 
-bool same_reasoning(std::string_view a, std::string_view b) {
-    const auto x = words(a), y = words(b);
-    return x.size() >= 64 && x == y;
-}
-
-bool repeated_reasoning(std::string_view a, std::string_view b) {
-    constexpr std::size_t window = 64;
-    const auto x = words(a), y = words(b);
-    if (x.size() < window || y.size() < window) { return false; }
-    // Hashes locate candidates only; exact words establish the match.
-    std::unordered_multimap<std::size_t, std::size_t> starts;
-    for (std::size_t i = 0; i + window <= x.size(); ++i) {
-        starts.emplace(std::hash<std::string_view>{}(x[i]), i);
-    }
-    for (std::size_t i = 0; i + window <= y.size(); ++i) {
-        const auto [begin, end] = starts.equal_range(std::hash<std::string_view>{}(y[i]));
+bool shared_passage(std::span<const std::string_view> a, std::span<const std::string_view> b,
+                    std::size_t window) {
+    if (a.size() < window || b.size() < window) { return false; }
+    constexpr std::uint64_t base = 0x100000001b3ULL;
+    std::uint64_t power          = 1;
+    for (std::size_t i = 0; i < window; ++i) { power *= base; }
+    const auto hashes = [=](std::span<const std::string_view> text) {
+        std::vector<std::uint64_t> prefix(text.size() + 1);
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            prefix[i + 1] = prefix[i] * base + std::hash<std::string_view>{}(text[i]);
+        }
+        for (std::size_t i = 0; i + window <= text.size(); ++i) {
+            prefix[i] = prefix[i + window] - prefix[i] * power;
+        }
+        prefix.resize(text.size() - window + 1);
+        return prefix;
+    };
+    // Hashes locate candidates only; exact normalized words establish the match.
+    const auto a_hashes = hashes(a), b_hashes = hashes(b);
+    std::unordered_multimap<std::uint64_t, std::size_t> starts;
+    starts.reserve(a_hashes.size());
+    for (std::size_t i = 0; i < a_hashes.size(); ++i) { starts.emplace(a_hashes[i], i); }
+    for (std::size_t i = 0; i < b_hashes.size(); ++i) {
+        const auto [begin, end] = starts.equal_range(b_hashes[i]);
         for (auto match = begin; match != end; ++match) {
-            if (std::equal(y.begin() + i, y.begin() + i + window, x.begin() + match->second)) {
+            if (std::ranges::equal(b.subspan(i, window), a.subspan(match->second, window))) {
                 return true;
             }
         }
@@ -71,6 +92,22 @@ bool repeated_reasoning(std::string_view a, std::string_view b) {
 }
 
 } // namespace
+
+bool GenerationRecoveryContext::repeated_reasoning(std::string_view a, std::string_view b,
+                                                   ReasoningMatch match) {
+    constexpr std::size_t minimum_words = 64;
+    const auto normalized_a = normalize_digits(a), normalized_b = normalize_digits(b);
+    const auto x = words(normalized_a), y = words(normalized_b);
+    if (match == ReasoningMatch::Passage) { return shared_passage(x, y, minimum_words); }
+    if (x.size() >= minimum_words && x == y) { return true; }
+    if (match == ReasoningMatch::Whole) { return false; }
+    // A repeated ordered batch with identical results may have a different lead-in to the
+    // same long loop. Require one contiguous passage covering at least seven eighths of
+    // both attempts; short shared boilerplate in otherwise changed reasoning is not proof.
+    constexpr std::size_t minimum_long_passage = 1024;
+    const auto longer                          = std::max(x.size(), y.size());
+    return shared_passage(x, y, std::max(minimum_long_passage, longer - longer / 8));
+}
 
 std::shared_ptr<const GenerationRecoveryContext>
 GenerationRecoveryContext::analyze(const PromptInput& input) {
@@ -126,26 +163,29 @@ GenerationRecoveryContext::analyze(const PromptInput& input) {
     for (std::size_t period = 1; 2 * period <= rounds.size(); ++period) {
         bool repeated = true;
         for (std::size_t phase = 0; phase < period && repeated; ++phase) {
-            const auto& first          = rounds[phase + period];
-            const auto& second         = rounds[phase];
-            const auto& x              = first.assistant->tool_calls;
-            const auto& y              = second.assistant->tool_calls;
-            const bool exact_reasoning = period > 1 || x.size() > 1;
-            repeated = x.size() == y.size() &&
-                       (exact_reasoning ? same_reasoning(first.assistant->reasoning_content,
-                                                         second.assistant->reasoning_content)
-                                        : repeated_reasoning(first.assistant->reasoning_content,
-                                                             second.assistant->reasoning_content));
+            const auto& first  = rounds[phase + period];
+            const auto& second = rounds[phase];
+            const auto& x      = first.assistant->tool_calls;
+            const auto& y      = second.assistant->tool_calls;
+            const auto match   = period > 1     ? ReasoningMatch::Whole
+                                 : x.size() > 1 ? ReasoningMatch::WholeOrLongPassage
+                                                : ReasoningMatch::Passage;
+            repeated           = x.size() == y.size();
             for (std::size_t call = 0; call < x.size() && repeated; ++call) {
                 repeated = same_call(x[call], y[call]) &&
                            same_result(*first.results[call], *second.results[call]);
             }
+            repeated = repeated && repeated_reasoning(first.assistant->reasoning_content,
+                                                      second.assistant->reasoning_content, match);
+            if (repeated) { result->reasoning_match_ = match; }
         }
         if (repeated) {
             const auto& next            = *rounds[period - 1].assistant;
-            result->exact_reasoning_    = period > 1 || next.tool_calls.size() > 1;
             result->repeated_calls_     = next.tool_calls;
             result->repeated_reasoning_ = next.reasoning_content;
+            for (const Round& round : std::span(rounds).first(2 * period)) {
+                result->cycle_assistants_.push_back(round.assistant - input.messages.data());
+            }
             break;
         }
     }
@@ -156,8 +196,38 @@ bool GenerationRecoveryContext::repeats(std::span<const ToolCall> calls,
                                         std::string_view reasoning) const {
     return has_repeated_tool_history() && calls.size() == repeated_calls_.size() &&
            std::equal(calls.begin(), calls.end(), repeated_calls_.begin(), same_call) &&
-           (exact_reasoning_ ? same_reasoning(reasoning, repeated_reasoning_)
-                             : repeated_reasoning(reasoning, repeated_reasoning_));
+           repeated_reasoning(reasoning, repeated_reasoning_, reasoning_match_);
+}
+
+void append_recovery_feedback(std::vector<ChatMessage>& messages,
+                              std::span<const ChatMessage> insert) {
+    if (insert.empty()) { throw std::invalid_argument("a recovery insert needs feedback"); }
+    if (insert.front().role != ChatRole::Assistant) {
+        messages.push_back(ChatMessage{.role = ChatRole::Assistant});
+    }
+    messages.insert(messages.end(), insert.begin(), insert.end());
+}
+
+PromptInput GenerationRecoveryContext::without_cycle_reasoning() const {
+    PromptInput input = input_;
+    for (const auto index : cycle_assistants_) { input.messages[index].reasoning_content.clear(); }
+    return input;
+}
+
+std::optional<PromptInput>
+GenerationRecoveryContext::rewrite_recovery_chat(std::span<const ChatMessage> prior_feedback,
+                                                 std::span<const ChatMessage> insert) const {
+    if (!has_repeated_tool_history() || insert.empty()) { return std::nullopt; }
+    const auto rejected_batch = [](const ChatMessage& message) {
+        return message.role == ChatRole::Assistant && !message.tool_calls.empty();
+    };
+    if (!rejected_batch(insert.front()) && !std::ranges::any_of(prior_feedback, rejected_batch)) {
+        return std::nullopt;
+    }
+    auto input = without_cycle_reasoning();
+    input.messages.insert(input.messages.end(), prior_feedback.begin(), prior_feedback.end());
+    append_recovery_feedback(input.messages, insert);
+    return input;
 }
 
 std::vector<ChatMessage>

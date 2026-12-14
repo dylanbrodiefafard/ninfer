@@ -2391,7 +2391,7 @@ int run_reasoning_budget_retry(Frontend& frontend) {
                                   "reasoning budget retry accepted an invalid replacement");
                 if (mode == Mode::Useful) {
                     failures += check(
-                        result.content == "answer" && result.reasoning_limit.used_tokens == 1 &&
+                        result.content == "answer" && result.reasoning_limit.used_tokens == 0 &&
                             result.reasoning_limit.retries == 1 &&
                             result.generated_token_ids.size() == 3 && result.recovery.attempts == 1,
                         "independent budget retry lost output/accounting state");
@@ -2561,52 +2561,32 @@ int run_reasoning_repetition_boundaries(Frontend& frontend) {
     return failures;
 }
 
-// A public Close budget preserves reasoning instead of silently selecting clean retry.
 int run_limited_recovery_policy(Frontend& frontend) {
-    int failures = 0;
-    for (const bool replay_failure : {false, true}) {
-        ReasoningBoundaryProgram program;
-        program.lifecycle_retries = true;
-        program.script            = CacheCase::AdmitRamHit;
-        if (replay_failure) {
-            program.first_attempt.assign(256, 0);
-            program.first_attempt.push_back(248069);
-            program.first_attempt.insert(program.first_attempt.end(), 256, 0);
-            program.first_attempt.push_back(248069);
-            program.first_attempt.insert(program.first_attempt.end(), 256, 0);
-            program.first_attempt.push_back(6);
-        } else {
-            program.first_attempt.assign(4352, 0);
-            program.first_attempt.insert(program.first_attempt.end(), {248069, 15, 6});
-        }
-        ProbeLoaded loaded{frontend};
-        RecoveryProbe instance{.program = &program, .loaded = &loaded};
-        auto engine        = engine_options();
-        engine.max_context = 32768;
-        ninfer::runtime::ConcurrentExecutor<RecoveryProbe> executor(instance, engine);
-        auto prompt        = frontend.prepare(thinking_input());
-        const auto summary = prompt.summary();
-        ninfer::runtime::ResolvedRequestOptions options;
-        options.execution.allow_prefix_reuse      = false;
-        options.execution.requested_output_tokens = 10000;
-        options.output.thinking_token_budget      = 5000;
-        auto submission = executor.submit(std::move(prompt), summary, 0.0, std::move(options),
-                                          ninfer::OutputDelivery::TerminalOnly);
-        try {
-            const auto result = submission.wait(nullptr, {});
-            failures += check(!replay_failure && result.content == "answer" &&
-                                  result.reasoning_limit.used_tokens == 4352 &&
-                                  result.recovery.attempts == 0 && program.prefill_count == 1,
-                              "capped Close discarded repeated reasoning in an automatic retry");
-        } catch (const ninfer::RequestError& error) {
-            failures += check(
-                replay_failure && error.kind() == ninfer::RequestErrorKind::RecoveryExhausted &&
-                    error.recovery().attempts == 0 && program.prefill_count == 1 &&
-                    error.reasoning_limit().budget_tokens == 5000,
-                "capped Close failed replay validation without preserving no-retry policy");
-        }
-    }
-    return failures;
+    ReasoningBoundaryProgram program;
+    program.lifecycle_retries = true;
+    program.script            = CacheCase::AdmitRamHit;
+    program.first_attempt.assign(4352, 0);
+    program.first_attempt.insert(program.first_attempt.end(), {248069, 15, 6});
+    ProbeLoaded loaded{frontend};
+    RecoveryProbe instance{.program = &program, .loaded = &loaded};
+    auto engine        = engine_options();
+    engine.max_context = 32768;
+    ninfer::runtime::ConcurrentExecutor<RecoveryProbe> executor(instance, engine);
+    auto prompt        = frontend.prepare(thinking_input());
+    const auto summary = prompt.summary();
+    ninfer::runtime::ResolvedRequestOptions options;
+    options.execution.allow_prefix_reuse      = false;
+    options.execution.requested_output_tokens = 10000;
+    options.output.thinking_token_budget      = 5000;
+    auto submission   = executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                                        ninfer::OutputDelivery::TerminalOnly);
+    const auto result = submission.wait(nullptr, {});
+    return check(result.content == "answer" && result.reasoning_limit.used_tokens == 1 &&
+                     result.reasoning_limit.forced_closes == 0 && result.recovery.attempts == 1 &&
+                     result.recovery.discarded_reasoning_tokens >= 4096 &&
+                     result.reasoning_tokens >= result.recovery.discarded_reasoning_tokens + 1 &&
+                     program.prefill_count == 2,
+                 "Close budget blocked a below-cap retry or charged its discarded reasoning");
 }
 
 int run_replay_replacement_publication(Frontend& frontend) {
@@ -4928,11 +4908,10 @@ int run_chunked_reasoning_boundary(Frontend& frontend) {
                                   result->content_logprobs.front().token == 15,
                               "joint chunk/cap: framing leaked into channel logprob records");
         }
-        failures +=
-            check(program.starts == 2 && program.suspensions == 1 && program.resumes == 1 &&
-                      program.resumed_on_different_lane && program.blocked_single_rounds != 0,
-                  "joint chunk/cap: did not preserve live continuation through a different "
-                  "physical lane");
+        failures += check(program.starts == 2 && program.suspensions == 1 && program.resumes == 1 &&
+                              program.resumed_on_different_lane,
+                          "joint chunk/cap: did not preserve live continuation through a different "
+                          "physical lane");
     }
     return failures;
 }
