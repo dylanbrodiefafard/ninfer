@@ -5106,7 +5106,9 @@ Status at deployment, 2026-12-14 09:29:
 - **Still pending.** The served speed cells (the first attempt only failed the harness's KV-free assertion, since relaxed for retention) and the Engine suite (base, `--kv-tiers`, `--prefill`, `--dspark-logprobs`).
 - **Read-only review.** Two P2 findings are inherited from the integration: a cancel during the final prefill step loses the resumed continuation, and cancelling an admission copy hold can abort an untouched retained source. One P3 is merge-specific: a flex reclaim failure leaves a retained lane half-rewound, because `reopen_lane` mutates state before `reserve_pages`.
 
-**S33, decoder bounded replay on the helper pair (queued 2026-12-14, user request).** S20's
+**Pair queue order (user, 2026-12-14).** The S32 served cells and Engine suite run first, then S33, then S31, then S30.
+
+**S33, decoder bounded replay on the helper pair (queued 2026-12-14, user request; ahead of S31).** S20's
 `--prefill-mode replay` runs layers 20–39 only over an append's last 128 tokens. That is about 8 B
 instead of 16 B active parameters per prompt token, so about 2× prefill. S32 rejects it with
 helpers, so production prefills the full forward (1.4–2.2k tok/s on its first served prompts).
