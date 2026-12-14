@@ -376,6 +376,11 @@ nlohmann::json speed_table(ds::Program& program,
             }
         }
         close_rows(program, rows);
+        // Free device memory after this batch size's graphs exist: the graph cache's growth.
+        std::size_t free_bytes = 0, total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        out["B" + std::to_string(b) + "_free_mib"] = free_bytes >> 20;
+        std::cerr << "B" << b << " free MiB " << (free_bytes >> 20) << '\n';
         for (std::size_t k = 0; k < arms; ++k) {
             std::vector<double> alpha;
             alpha.reserve(k);

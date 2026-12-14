@@ -460,6 +460,8 @@ private:
     struct GraphVersion {
         DecodeGraphDefinition definition;
         DecodeGraphExecutable executable;
+        // graph_clock_ at the version's latest prepare or launch: the eviction order.
+        std::uint64_t last_use = 0;
     };
 
     // The durable-only graph omits the layer partitions. Its workspace and addresses are shared
@@ -494,6 +496,17 @@ private:
     // helper round begins.
     void prepare(Graph& graph, const std::function<void()>& enqueue);
     void run(Graph& graph, const std::function<void()>& enqueue);
+    // Instantiates and uploads `version`'s captured definition within the device reserve: the
+    // speculative graph caches (verify, draft and round graphs per shape) are bounded by
+    // memory, not by count. When instantiation or upload runs out of device memory, or leaves
+    // less than kGraphFreeFloorBytes free, the least recently used speculative executable other
+    // than `version` is destroyed (its definition is recaptured on its next use) and the step
+    // retried. Throws the CudaGraphError when no executable is left to evict.
+    void instantiate_within_reserve(GraphVersion& version);
+    // Destroys the least recently used ready speculative executable other than `keep`; false
+    // when there is none. A destroyed executable that is still in flight is released by CUDA on
+    // completion.
+    [[nodiscard]] bool evict_speculative_graph(const GraphVersion& keep) noexcept;
     // Runs `forward`, the enqueue of one decode or verification forward of rows x width columns,
     // inside the helper's round (begin_round, then finish_round, which joins the stream); without
     // a helper it only enqueues. run_prefill_round does the same for the banks' independent
@@ -569,6 +582,8 @@ private:
     std::unique_ptr<Dspark> dspark_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> draft_graphs_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> speculative_graphs_;
+    // Increments at every graph prepare and launch (GraphVersion::last_use).
+    std::uint64_t graph_clock_ = 0;
     // Round buffers use SpecLayout and SpecViews. The pinned staging holds the pending round's
     // extents and licensed counts until resolve_speculation() consumes them.
     DeviceBuffer spec_device_;

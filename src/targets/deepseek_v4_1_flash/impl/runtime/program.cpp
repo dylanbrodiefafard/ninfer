@@ -40,7 +40,11 @@ constexpr std::int32_t kInputRows = 3;
 
 // DSpark rounds: at most 5 drafts, so a speculative verify is at most 6 columns per lane.
 constexpr std::int32_t kSpecMaxWidth = kDsparkBlock + 1;
-constexpr std::int32_t kCalibration  = ops::kPLessProposalCalibrationTemperatureCount;
+// Device memory a speculative graph instantiation leaves free inside the startup reserve
+// (ProgramOptions::device_reserve_bytes): headroom for lazily loaded kernel modules and the
+// runtime's own allocations, which the graph caches must not consume.
+constexpr std::size_t kGraphFreeFloorBytes = std::size_t{256} << 20;
+constexpr std::int32_t kCalibration        = ops::kPLessProposalCalibrationTemperatureCount;
 static_assert(kMaxLanes * kSpecMaxWidth <= kFeatureColumns && kMaxLanes <= ops::kDsparkMaxBatch);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // The helper's round width covers a DSpark verify round.
@@ -665,11 +669,52 @@ Program::GraphVersion& Program::graph_version(Graph& graph) const noexcept {
 
 void Program::prepare(Graph& graph, const std::function<void()>& enqueue) {
     if (options_.execution == DecodeExecution::Eager) { return; }
-    auto& version = graph_version(graph);
+    auto& version    = graph_version(graph);
+    version.last_use = ++graph_clock_;
     if (version.executable.ready()) { return; }
     version.definition.capture(device_.stream, enqueue);
-    version.executable.instantiate(version.definition);
-    version.executable.upload(device_.stream);
+    instantiate_within_reserve(version);
+}
+
+void Program::instantiate_within_reserve(GraphVersion& version) {
+    const auto out_of_memory = [](const CudaGraphError& error) {
+        return error.status() == cudaErrorMemoryAllocation;
+    };
+    for (;;) {
+        try {
+            version.executable.instantiate(version.definition);
+            version.executable.upload(device_.stream);
+            break;
+        } catch (const CudaGraphError& error) {
+            version.executable.reset();
+            // The failed call's status is not sticky, but it stays the runtime's last error,
+            // which a later launch check would otherwise report.
+            static_cast<void>(cudaGetLastError());
+            if (!out_of_memory(error) || !evict_speculative_graph(version)) { throw; }
+        }
+    }
+    std::size_t free_bytes  = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    while (free_bytes < kGraphFreeFloorBytes && evict_speculative_graph(version)) {
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    }
+}
+
+bool Program::evict_speculative_graph(const GraphVersion& keep) noexcept {
+    GraphVersion* oldest = nullptr;
+    for (auto* cache : {&verify_graphs_, &draft_graphs_, &speculative_graphs_}) {
+        for (auto& entry : *cache) {
+            for (GraphVersion& version : entry.second) {
+                if (&version == &keep || !version.executable.ready()) { continue; }
+                if (oldest == nullptr || version.last_use < oldest->last_use) { oldest = &version; }
+            }
+        }
+    }
+    if (oldest == nullptr) { return false; }
+    oldest->executable.reset();
+    oldest->definition.reset();
+    return true;
 }
 
 bool Program::bind_masks(const RoundMasks* masks, std::size_t rows) {
