@@ -5106,7 +5106,30 @@ Status at deployment, 2026-12-14 09:29:
 - **Still pending.** The served speed cells (the first attempt only failed the harness's KV-free assertion, since relaxed for retention) and the Engine suite (base, `--kv-tiers`, `--prefill`, `--dspark-logprobs`).
 - **Read-only review.** Two P2 findings are inherited from the integration: a cancel during the final prefill step loses the resumed continuation, and cancelling an admission copy hold can abort an untouched retained source. One P3 is merge-specific: a flex reclaim failure leaves a retained lane half-rewound, because `reopen_lane` mutates state before `reserve_pages`.
 
-**Pair queue order (user, 2026-12-14).** The S32 served cells and Engine suite run first, then S33, then S31, then S30.
+**Pair queue order (user, 2026-12-14).** The S32 served cells and Engine suite run first, then S34, S33, S35, S31 and S30.
+
+**S34, `xhigh` effort and the low-reasoning tool-loop detector (queued 2026-12-14, user request).** Production evidence, 2026-12-14:
+- **`xhigh` rejections.** 167 requests from the user's agent client failed with HTTP 400 `reasoning_effort_not_supported` because they sent `xhigh`.
+- **Undetected tool loops.** Single-call tool loops repeated unchecked: runs of about 750 identical 93-token turns, about 3,000 in all, and a separate 23-turn run of a 278-token call. No recovery event fired.
+
+The duplicate-tool proof (`GenerationRecoveryContext::analyze`) needs a repeated 64-word reasoning passage in each round's client-echoed `reasoning_content`. DeepSeek reasons briefly before a call, and clients often drop `reasoning_content` (`preserve_thinking` is off in production), so the proof can never form.
+
+Scope:
+1. **`xhigh` maps to `max`.** The frontend maps `xhigh` to `max` (effort 100) instead of rejecting it. Update the capabilities, the docs (`docs/serving.md`, `docs/cli.md`) and the schema tests.
+2. **A reasoning-free tool proof.** When a round's reasoning is shorter than the 64-word window or absent, three consecutive identical rounds stand as proof. Each round has the same ordered call batch and the same associated results, with no intervening user turn or media. Long-reasoning rounds keep the existing two-round reasoning proof. The rule lives in the shared contract, so Flash-Next and Qwen4-35B-A3B get it too.
+3. **A nudge, not a block, for polling.** On the reasoning-free proof, the first retry's feedback states that the call returned the identical result N times. It asks the model to repeat the call only when polling for a result that is expected to change, and otherwise to use the result or take a different step. If the retry still proposes the same call, the engine publishes it and does not fail the request: the model has affirmed the poll. That proof then stays disarmed for this request, so a patient poller is delayed by one retry, never stopped. The reasoning-backed proof keeps its current two-retry bound.
+
+Gates:
+- Contract unit tests for the three-round proof, the disarm after an affirmed repeat, and polling with changing results (no proof).
+- The DeepSeek and Qwen frontend splice tests.
+- A served multi-turn smoke that replays a synthetic identical-result loop and a synthetic poller. Production traffic is not reused.
+- The OpenAI and Anthropic schema tests for `xhigh`.
+
+**S35, p-less temperature ladder for DeepSeek (queued 2026-12-14, user request).** Production samples p-less at temperature 1.0, borrowed from Flash-Next's ladder, where 1.5 scored 7.7 points below 1.0. DeepSeek has no ladder of its own. Run the ladder benchmark ([`docs/maintainer/ladder-benchmark.md`](../docs/maintainer/ladder-benchmark.md), `eval/README.md`) on the pair production build, served as production serves it.
+
+Temperatures: 0.6, 0.8, 1.0, 1.2 and 1.5, plus the model card's recommended preset as the reference arm. Throughput per temperature comes from the same run, since DSpark acceptance falls as temperature rises.
+
+Output: the highest temperature with no quality loss beyond the ladder's noise against the best arm, and the speed at each. If the result differs from 1.0, the production temperature changes with the user's approval. Budget: size it with the ladder's own cost estimate before launch, within the GPU-window limits, split into per-temperature steps.
 
 **S33, decoder bounded replay on the helper pair (queued 2026-12-14, user request; ahead of S31).** S20's
 `--prefill-mode replay` runs layers 20–39 only over an append's last 128 tokens. That is about 8 B
