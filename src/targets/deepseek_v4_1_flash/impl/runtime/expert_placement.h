@@ -332,6 +332,10 @@ public:
 
     [[nodiscard]] const ExpertPlacementPlan& plan() const noexcept { return plan_; }
 
+    // Whether record `record` (layer * 192 + expert) lives in the pinned host tail now: its
+    // directory location with adaptive residency, its plan tier otherwise.
+    [[nodiscard]] bool host_resident(std::int32_t record) const;
+
     // Seeded flex slots borrow physical spans of `flex_pool`, which outlives this placement.
     // With an adaptive pair, flex candidates follow the durable owner after each exchange.
     [[nodiscard]] FlexMirrors* primary_mirrors() const noexcept { return primary_mirrors_.get(); }

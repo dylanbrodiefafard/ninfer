@@ -108,7 +108,6 @@ void Package::validate_options(const EngineOptions& options) {
     reject(options.expert_residency.x4_starts.has_value() && options.expert_helper_pcis.empty(),
            "--expert-residency-x4-rate without --expert-helper-pci");
     static_cast<void>(resolve_expert_movement(options.expert_residency));
-    reject(!options.expert_route_profile_path.empty(), "--expert-route-profile yet");
     reject(!options.speculation_log_path.empty(), "--speculation-log");
     reject(!options.use_cuda_graph, "eager decode (--no-cuda-graph)");
     if (options.ngram_table_path.empty()) {

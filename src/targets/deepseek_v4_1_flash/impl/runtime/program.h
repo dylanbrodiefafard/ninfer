@@ -25,6 +25,7 @@
 #include "targets/expert_helper_roles.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -109,6 +110,9 @@ struct ProgramOptions {
     runtime::expert_offload::ExpertResidencyMode expert_residency =
         runtime::expert_offload::ExpertResidencyMode::Static;
     runtime::expert_offload::ExpertMovementParams expert_movement = expert_movement_defaults();
+    // --expert-route-profile: the stem beside which the Program reserves its per-start snapshot
+    // directory (runtime::expert_offload::reserve_expert_route_profile); empty for none.
+    std::filesystem::path expert_route_profile;
 };
 
 // A lane: one request's slot, in [0, lanes).
@@ -533,6 +537,19 @@ private:
     // decode or verification round and services movement unless held, logging each completed
     // epoch to stderr.
     bool service_expert_movement(bool counted_round);
+    // The settled boundary after a decode or committed verification round: counts the round for
+    // the route profile, writes a snapshot when one is due, and services movement.
+    void finish_counted_round();
+    // With a route profile, publishes a cumulative snapshot: always when `force`, otherwise when
+    // five minutes have passed since the last one. Requires a settled boundary.
+    void write_route_profile(bool force);
+    // Reads the lifetime route counts and attributes the lookups added since the last call to
+    // where each record lives now, adding those of host-tail records to the profile's misses.
+    // Runs at every snapshot and, with adaptive residency, at every completed movement epoch, so a
+    // record that moves is attributed by its location when the epoch is serviced, after the
+    // commits made by then; only the lookups around a move are misattributed. Requires a settled
+    // boundary.
+    [[nodiscard]] std::vector<std::int64_t> attribute_route_misses();
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     [[nodiscard]] bool service_copy_refill(FlexRefillPhase phase);
 #endif
@@ -559,8 +576,22 @@ private:
     // Owns optional stamps borrowed by Forward and captured by the graphs.
     std::unique_ptr<DecodeRoundTiming> round_timing_;
 #endif
-    // Adaptive residency or primary flex: lifetime decode/verification lookups I64 [192, 40].
+    // Adaptive residency, primary flex or a route profile: lifetime decode/verification lookups
+    // I64 [192, 40].
     DeviceBuffer route_counts_;
+    // The route profile's per-start snapshot directory (empty: off), its next snapshot's
+    // sequence, the decode and verification rounds counted since construction, and the times of
+    // the Program's start and of its last snapshot.
+    std::filesystem::path route_profile_directory_;
+    std::uint64_t route_profile_sequence_ = 0;
+    std::uint64_t route_profile_rounds_   = 0;
+    std::chrono::steady_clock::time_point route_profile_started_;
+    std::chrono::steady_clock::time_point route_profile_written_;
+    // The lookups attributed so far, I64 [192, 40] on the host, and the misses and their record
+    // bytes among them.
+    std::vector<std::int64_t> route_profile_attributed_;
+    std::uint64_t route_profile_misses_     = 0;
+    std::uint64_t route_profile_miss_bytes_ = 0;
     std::unique_ptr<Forward> forward_;
     // Per-lane penalty counts, I32 [129280, lanes].
     DeviceBuffer token_counts_;

@@ -959,7 +959,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--ngram-ram-capacity off\|N` | qwen3.8-flash-next: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. deepseek-v4.1-flash: N MiB of unlocked host RAM holding the Engram table's highest-ranked rows (`off` holds none). qwen3.8-27b rejects it | `off`; deepseek-v4.1-flash 4096 |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`. Repeatable once with a distinct address; two addresses resolve roles; Flash-Next refuses two-helper execution and DeepSeek runs it, unqualified, on qualifying links ([CLI](cli.md#experimental-flash-next-expert-helper)) | unset |
 | `--expert-helper-roles auto\|ordered` | With two `--expert-helper-pci` addresses only (rejected otherwise): the hot-helper rule ([CLI](cli.md#experimental-flash-next-expert-helper)) | `auto` with two addresses |
-| `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
+| `--expert-route-profile PATH` | Flash-Next and DeepSeek-V4.1-Flash: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
@@ -983,8 +983,14 @@ curl http://127.0.0.1:8080/v1/models \
 `--expert-route-profile PATH` records unique `(layer, expert)` jobs per packed decode or
 verification round, not token assignments; prefill is excluded and rejected proposals count.
 Its version-1 JSON contains `identity: {model_id, weights_id}`, `uptime_s`, `rounds`,
-`codecs: {nvfp4: {decode_lookups, decode_misses}, f3g32: {decode_lookups, decode_misses}}`,
-`hit_rate`, `miss_bytes`, and integer `decode_lookups[48][512]` in layer-major order.
+`codecs` (per record codec class: `{decode_lookups, decode_misses}`), `hit_rate`, `miss_bytes`, and
+integer `decode_lookups[layers][experts]` in layer-major order. The identity fixes the shape and
+codecs: Flash-Next writes `codecs: {nvfp4, f3g32}` and `decode_lookups[48][512]`;
+DeepSeek-V4.1-Flash writes `codecs: {iq}` (all IQ records, whatever each layer's codecs) and
+`decode_lookups[40][192]` over its kept experts. Its misses are lookups of records in the pinned
+host tail: exact with static residency; with adaptive residency each movement epoch's lookups are
+attributed by the record's location when the epoch is serviced, so only the lookups around a move
+are attributed approximately. The rest of this paragraph describes Flash-Next.
 `hit_rate` is the **global routed-set residency rate**: `(lookups - misses) / lookups` (zero
 before any lookup). With the expert helper enabled, lookups include every distinct helper-owned
 expert routed in that layer/round, and records resident on the helper count as hits.

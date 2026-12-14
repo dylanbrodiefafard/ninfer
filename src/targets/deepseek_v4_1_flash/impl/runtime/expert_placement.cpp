@@ -1606,6 +1606,11 @@ Tensor layer_mask(const DeviceBuffer& buffer, std::int32_t layer) {
 }
 } // namespace
 
+bool ExpertPlacement::host_resident(std::int32_t record) const {
+    if (directory_) { return directory_->location(record) == eo::ExpertLocation::Ram; }
+    return plan_.tiers.at(static_cast<std::size_t>(record)) == ExpertTier::Host;
+}
+
 Tensor ExpertPlacement::local_experts(std::int32_t layer) const {
     return layer_mask(local_experts_, layer);
 }
