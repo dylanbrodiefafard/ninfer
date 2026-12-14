@@ -5061,6 +5061,23 @@ adaptive`, whose `SymmetricMirrors` pair mode already fills each bank's residual
 peer's hottest records. Gate: placement from real traffic against the M0 prior in a served ABBA,
 code and prose, C1–C16.
 
+**S32, merge the integration branch into the pair (queued 2026-12-14).** Production DeepSeek
+needs the pair plus the integration's serving stages (S20 decoder replay, S21 retention and
+RAM/SSD tiers, S24 recovery and interruption, S25 system-prompt entries and DSpark logprobs,
+S27 fault tests, `718b72bf9` padding skip). A first merge of `origin/deepseek-v4.1-flash`
+(`33913bbe9`) conflicts in 23 files; the partial resolution is kept outside git at
+`out/worktrees/deepseek-pair/out/tmp-pair/merge-wip/partial-merge.patch`. Decided there: the
+pair's multi-bank helper paths stay, decoder replay prefill is rejected with helpers (its
+request index assumes one helper), and padding positions reach the router only without helpers,
+because the pair's fused publication and partition kernels take real expert ids only (the
+prefill-with-map kernel already takes the inactive id). Open: `State`. The pair maps KV pages
+through its own inventory with whole-extent flex lending (`--expert-flex-mirrors`), the
+integration through `PagedKVAllocation` with trim and turn checkpoints, which retention needs.
+The merge takes the integration's allocation and either ports flex lending onto it or drops the
+experimental flex mirrors (one-helper oriented; the pair holds every record). Gate: the pair
+parity and DSpark greedy checks, the integration's Engine suite on the pair, and a served
+retention check at production flags.
+
 **Widening past 128 columns (S19, C20 × 8 = 160).** The pair code is written for the C16
 width of 128 and has spots that do not conflict textually. The partition's `kPairThreads = 128`
 (one thread per column) fails `static_assert(kPairThreads >= kIqPartitionMaxTokens)`; it needs at
