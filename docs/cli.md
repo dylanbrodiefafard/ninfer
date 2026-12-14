@@ -375,8 +375,11 @@ described for Flash-Next below. A round drafts the widest extent any row's own a
 reservation allow, and every row drafts that width as far as its own limit allows: the round's drafter,
 routed experts, projections and head already cover every row's columns, and a row's unverified
 columns would save only their attention, index selection and state writes. Only a row that ran
-its own unclipped arm observes the table. Adaptive DSpark runs
-K0 at unmeasured batch sizes 13–16; an explicit fixed K1–5 is not limited by the adaptive table.
+its own unclipped arm observes the table. The table follows the helper count: with two
+`--expert-helper-pci` addresses adaptive DSpark defaults to K5 at batch size 1 and K3 at 2–3 and
+runs without drafting from 4 up, where served prose lost 10–19% to plain decode (served on the
+pair: code +42%/+30%/+18% and prose +3%/−3%/−3% at batch sizes 1/2/3); otherwise it uses the
+bring-up table and runs K0 at the unmeasured batch sizes 13–16. An explicit fixed K1–5 is not limited by the adaptive table.
 
 **qwen3.8-27b.** `--kv-capacity N` controls the shared physical Main Text KV pool independently
 and is rounded up to the 64-token page size. `--kv-capacity auto` loads the selected weights,

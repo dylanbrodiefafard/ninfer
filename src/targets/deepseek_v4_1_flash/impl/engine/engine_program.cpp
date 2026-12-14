@@ -189,6 +189,7 @@ public:
           ceiling(options.speculative.draft_tokens == 0
                       ? kDsparkBlock
                       : static_cast<std::int32_t>(options.speculative.draft_tokens)),
+          batch_policy(dspark_batch_policy(options.expert_helper_pcis.size())),
           program(model, program_options(options), device_context) {}
 
     // The row's own DSpark arm and draft limit this round (DsparkRowWidth): the arm is the
@@ -257,7 +258,7 @@ public:
                       std::span<const runtime::RoundBudget> budgets) {
         const std::size_t batch = lanes.size();
         spec_reference          = batch - 1;
-        const auto& reference   = kDsparkBatchPolicy.at(spec_reference);
+        const auto& reference   = batch_policy[spec_reference];
         runtime::BatchedGeneratedRound round;
         // Settle each constrained row's root domain first; the failures close only once the
         // round is known to draft, since a plain round re-derives them from its own masks. A
@@ -389,8 +390,8 @@ public:
         ++entry.stats.rounds_per_draft.at(extent);
         entry.stats.live_draft_tokens = extent;
         if (published == count && entry.round_arm > 0) {
-            entry.policy.observe(kDsparkBatchPolicy.at(spec_reference), entry.round_arm,
-                                 entry.round_extent, entry.round_accepted);
+            entry.policy.observe(batch_policy[spec_reference], entry.round_arm, entry.round_extent,
+                                 entry.round_accepted);
         }
         // Every published round advances the policy, so a ceiling stepped down to K0 still
         // reaches its probe.
@@ -457,6 +458,8 @@ public:
     const bool dspark;
     const bool adaptive;
     const std::int32_t ceiling;
+    // The adaptive DSpark table of the configured placement, one row per batch size.
+    const std::span<const DsparkBatchPolicy> batch_policy;
     Program program;
     // The pending round is a DSpark round of verify width spec_width.
     bool pending_speculative = false;

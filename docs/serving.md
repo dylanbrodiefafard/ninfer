@@ -1377,8 +1377,9 @@ cancelled, the next boundary rebuilds the batch without an empty row.
 DeepSeek reserves prompt and output KV to completion from a shared pool of up to 3,000,000
 positions, with up to 1,048,576 tokens per request. `--kv-capacity auto` reserves one max context
 rounded up to 64-token pages for each lane and rejects totals above 46,875 pages. With a smaller
-explicit pool, requests that cannot be funded together wait in the FIFO. Adaptive DSpark uses ordinary decode for active
-batches of 13–16; fixed K1–5 still uses block verification.
+explicit pool, requests that cannot be funded together wait in the FIFO. Adaptive DSpark uses ordinary
+decode for active batches of 4–16 with two expert helpers and of 13–16 otherwise (see [the CLI
+reference](cli.md)); fixed K1–5 still uses block verification.
 
 qwen3.8-flash-next runs the same scheduler with its own Program: an ordinary decode round replays
 one graph; DFlash2 uses two graphs around the host n-gram gather, over all decode-ready lanes
