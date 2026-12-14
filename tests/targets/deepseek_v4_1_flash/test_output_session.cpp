@@ -329,6 +329,22 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
     }
 }
 
+// `xhigh`, which agent clients send for their deepest setting, is advertised and renders exactly
+// the `max` prompt (budget 100); `high` renders a different budget.
+void xhigh_effort(const ds::Frontend& frontend) {
+    check(frontend.prompt_capabilities().reasoning_effort.xhigh, "xhigh is advertised");
+    const auto with_effort = [](ninfer::ReasoningEffort effort) {
+        auto input                     = user_prompt("Reverse a linked list.", true);
+        input.options.reasoning_effort = effort;
+        return input;
+    };
+    const Tokens xhigh = prepared_tokens(frontend, with_effort(ninfer::ReasoningEffort::XHigh));
+    check(xhigh == prepared_tokens(frontend, with_effort(ninfer::ReasoningEffort::Max)),
+          "xhigh renders the max prompt");
+    check(xhigh != prepared_tokens(frontend, with_effort(ninfer::ReasoningEffort::High)),
+          "xhigh differs from high");
+}
+
 // The system prefix of a chat that opens with a system turn and a user turn: it ends before the
 // first user token and is shared by conversations that differ only after it.
 void system_prefix(const ds::Frontend& frontend) {
@@ -669,6 +685,7 @@ int main() {
         frontend, *tokenizer,
         R"({"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["path"]}}})");
     system_prefix(frontend);
+    xhigh_effort(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
 }

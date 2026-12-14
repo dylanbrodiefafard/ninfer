@@ -90,14 +90,13 @@ std::uint32_t effort_budget(const std::optional<ReasoningEffort>& effort) {
         return fi::reasoning_budget(fi::ReasoningEffortLevel::Medium);
     case ReasoningEffort::High:
         return fi::reasoning_budget(fi::ReasoningEffortLevel::High);
+    // `xhigh` is not one of the encoder's levels; agent clients send it for their deepest setting,
+    // so it selects the model's deepest budget rather than failing the request.
+    case ReasoningEffort::XHigh:
     case ReasoningEffort::Max:
         return fi::reasoning_budget(fi::ReasoningEffortLevel::Max);
-    case ReasoningEffort::XHigh:
-        break;
     }
-    throw std::invalid_argument(
-        "reasoning_effort_not_supported: deepseek-v4.1-flash/gsq-rco-coder accepts low, medium, "
-        "high and max");
+    throw std::invalid_argument("DeepSeek frontend: unknown reasoning effort");
 }
 
 std::uint32_t checked_token_count(std::size_t count) {
@@ -848,6 +847,7 @@ PromptCapabilities Frontend::prompt_capabilities() const noexcept {
     capabilities.reasoning_effort.low            = true;
     capabilities.reasoning_effort.medium         = true;
     capabilities.reasoning_effort.high           = true;
+    capabilities.reasoning_effort.xhigh          = true;
     capabilities.reasoning_effort.max            = true;
     capabilities.reasoning_effort.default_effort = ReasoningEffort::Medium;
     return capabilities;
