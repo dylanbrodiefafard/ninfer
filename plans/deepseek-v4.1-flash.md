@@ -4980,6 +4980,27 @@ including startup and teardown. Optional ranks 4–6 add about 1 h 10 min; run t
 order while the window allows, and cut from the bottom. Record every result (pass/fail, gains
 and drifts, GPU time) under a dated night-window section here, then merge only qualified items.
 
+**Pair bring-up night (2026-12-13/14).** Topology: the 5090 (05:00.0) and R9700 #2 (03:00.0, hot)
+share the CPU x8/x8 bifurcation; R9700 #1 (16:00.0, cold) stays behind the chipset at Gen4 x4.
+At Gen5 the bifurcated link failed: the 5090 trained only to Gen1 x8 (1.6 GB/s per direction under
+load), fell off the bus once (Xid 79) and wedged on the second CUDA context of a boot (Xid 119 GSP
+timeout, then Xid 154), while R9700 #2 reached only Gen4. With both halves set to Gen4 in firmware
+and persistence mode on, the 5090 held Gen4 x8 at 13.3 GB/s per direction (both directions
+concurrently, 4.8 TB in 3 min, no errors). Startup admission therefore takes Gen4 x8 as the floor
+for the primary and hot paths (Gen3 x16 is still refused); placement already scales with path
+capacity.
+
+Results on head + that change (static pair, ranked band):
+- Step 1: both mailboxes pass (including iq T=128 Split48), 14/14 HIP op tests, partition and
+  clamped-experts ops, pair mailbox memcheck 0 errors. Open: `ninfer_iq_pair_mailbox_test` fails
+  its HotSealed (T=48) timestamp check: the sealed hot slot's `publish_end` is 0 in the first
+  round and stamped in the second (3a9716596 stamps sealed publishes). This affects adaptive
+  timing samples only; resolve before the S12o ABBA.
+- Step 2: static code and prose P5 correctness pass; pair vs one helper (code) 3,684 rows, mean KL
+  0.00583, max 0.409, top-1 0.981.
+- Step 4, served C16 (speculation off, p-less 1.5, 512-token cap, decode width 16.00): code
+  518.1 client tok/s (one-helper S14a 483.3, +7.2%), prose 537.8 (433.3, +24.1%).
+
 **Widening past 128 columns (S19, C20 × 8 = 160).** The pair code is written for the C16
 width of 128 and has spots that do not conflict textually. The partition's `kPairThreads = 128`
 (one thread per column) fails `static_assert(kPairThreads >= kIqPartitionMaxTokens)`; it needs at
