@@ -1,14 +1,12 @@
 #include "targets/deepseek_v4_1_flash/impl/frontend/token_grammar.h"
 
 #include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
-#include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <iostream>
 #include <map>
-#include <regex>
 #include <set>
 #include <stdexcept>
 #include <syncstream>
@@ -154,17 +152,52 @@ void structural_schema(Json& schema, bool wrap_refs = false) {
     schema_children(schema, [&](Json& child) { structural_schema(child, wrap_refs); });
 }
 
-std::wstring regex_scalars(std::string_view utf8) {
-    static_assert(sizeof(wchar_t) >= 4);
-    std::wstring scalars;
-    for (const auto& cp : text::unicode_internal::utf8_codepoints(utf8, "decoded tool pattern")) {
-        scalars.push_back(static_cast<wchar_t>(cp.value));
+// XGrammar treats anchors as whole-match boundaries and ignores interior anchors. Apply
+// search padding independently to each top-level alternative, keeping that dialect for groups.
+std::string search_pattern(std::string_view pattern) {
+    constexpr std::string_view any = R"([\s\S]*)";
+    std::string result;
+    std::size_t start = 0, depth = 0;
+    bool in_class = false, end_anchor = false;
+    const auto append_branch = [&](std::size_t end) {
+        auto branch = pattern.substr(start, end - start);
+        if (branch.starts_with('^')) {
+            branch.remove_prefix(1);
+        } else {
+            result.append(any);
+        }
+        if (end_anchor) { branch.remove_suffix(1); }
+        if (!branch.empty()) { result.append("(?:").append(branch).append(")"); }
+        if (!end_anchor) { result.append(any); }
+    };
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '|' && !in_class && depth == 0) {
+            append_branch(i);
+            result.push_back('|');
+            start = i + 1;
+        }
+        end_anchor = c == '$' && !in_class && depth == 0;
+        if (c == '\\') {
+            if (++i == pattern.size()) { throw std::runtime_error("unfinished pattern escape"); }
+        } else if (in_class) {
+            in_class = c != ']';
+        } else if (c == '[') {
+            in_class = true;
+        } else if (c == '(') {
+            ++depth;
+        } else if (c == ')') {
+            if (depth == 0) { throw std::runtime_error("unmatched pattern parenthesis"); }
+            --depth;
+        }
     }
-    return scalars;
+    if (in_class || depth != 0) { throw std::runtime_error("unclosed pattern class or group"); }
+    append_branch(pattern.size());
+    return result;
 }
 
 struct Node {
-    std::optional<std::wregex> pattern;
+    std::optional<xgrammar::CompiledGrammar> pattern;
     std::optional<xgrammar::CompiledGrammar> format_matcher;
     std::string format;
     std::optional<std::size_t> min_length;
@@ -192,17 +225,8 @@ public:
             if (!current.is_object()) { return index; }
             Node node;
             if (current.contains("pattern")) {
-                // Search in one scan of the full value, so anchors see its actual boundaries.
-                // libstdc++'s polynomial executor avoids recursive backtracking over long values;
-                // backreferences are outside the supported regular-language pattern subset.
-                constexpr auto flags = std::regex::ECMAScript | std::regex_constants::__polynomial;
-                const auto pattern =
-                    regex_scalars(current["pattern"].get_ref<const std::string&>());
-                // Validate the original before adding the wrapper group.
-                auto& matcher           = node.pattern.emplace(pattern, flags);
-                std::wstring expression = LR"re([\s\S]*(?:)re";
-                expression.append(pattern).append(LR"re()[\s\S]*)re");
-                matcher.assign(expression, flags);
+                node.pattern = compiler.CompileGrammar(xgrammar::Grammar::FromRegex(
+                    search_pattern(current["pattern"].get_ref<const std::string&>())));
             } else if (current.contains("format")) {
                 node.format         = current["format"].get<std::string>();
                 node.format_matcher = compiler.CompileGrammar(xgrammar::Grammar::FromRegex(
@@ -275,7 +299,7 @@ private:
         };
         const auto& node = nodes_[index];
         if (value.wire.front() == '"') {
-            if (node.pattern && !std::regex_match(regex_scalars(value.decoded), *node.pattern)) {
+            if (node.pattern && !matches(*node.pattern, value.decoded)) {
                 return error("decoded string fails pattern");
             }
             if (node.format_matcher && !matches(*node.format_matcher, value.decoded)) {

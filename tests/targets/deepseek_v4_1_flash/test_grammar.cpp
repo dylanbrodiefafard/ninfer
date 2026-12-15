@@ -1058,6 +1058,28 @@ void dsml_parameter_masks(const Fixture& fx) {
               accepts(*counted, R"(false">["\uff5cDSML\uff5c"])"),
           "nested JSON masks require escaped marks in keys, generic and counted strings");
 
+    const auto number = compile(R"({"type":"number"})");
+    check(accepts(*number, R"(false">1.7976931348623158e308)") &&
+              accepts(*number, R"(false">17e307)") && accepts(*number, R"(false">0.0e400)") &&
+              accepts(*number, R"(false">-4.9e-324)") &&
+              !accepts(*number, R"(false">1.7976931348623159e308)") &&
+              !accepts(*number, R"(false">18e307)") && !accepts(*number, R"(false">1e400)"),
+          "numeric masks admit finite doubles but not overflowing scientific spellings");
+    const auto nested_numbers = compile(R"({"type":"array","items":{}})");
+    check(accepts(*nested_numbers, R"(false">[18446744073709551615,-9223372036854775808,1e308])") &&
+              !accepts(*nested_numbers, R"(false">[{"n":1e400}])") &&
+              !accepts(*nested_numbers, R"(false">[18446744073709551616])") &&
+              !accepts(*nested_numbers, R"(false">[-9223372036854775809])"),
+          "untyped nested JSON applies the finite-double and native integer limits");
+    const auto bounded = compile(R"({"type":"number","minimum":1})");
+    const auto integer = compile(R"({"type":"integer","maximum":0})");
+    check(accepts(*bounded, R"(false">18446744073709551615)") &&
+              !accepts(*bounded, R"(false">18446744073709551616)") &&
+              !accepts(*bounded, R"(false">0.5)") &&
+              accepts(*integer, R"(false">-9223372036854775808)") &&
+              !accepts(*integer, R"(false">-9223372036854775809)"),
+          "one-sided schema bounds do not bypass the native numeric domain");
+
     const std::array tools{declared_tool(
         "check",
         R"({"type":"object","properties":{"action":{"type":"string","minLength":1}},"required":["action"],"additionalProperties":true})")};

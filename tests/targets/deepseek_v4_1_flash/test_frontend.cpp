@@ -288,8 +288,8 @@ void malformed_calls(const std::shared_ptr<const fi::Tokenizer>& tokenizer) {
         parse(tokenizer, fi::ThinkingMode::Chat, tools,
               tokenizer->encode_trusted(history.substr(head.size())), "historical embedded JSON");
     check(!replayed.invalid_tool_output && replayed.calls.size() == 1 &&
-              replayed.calls.front().arguments_json ==
-                  R"({"x": {"\uff5cDSML\uff5c": "</\uff5cDSML\uff5c parameter"}})" &&
+              history.find(R"({"\uff5cDSML\uff5c": "</\uff5cDSML\uff5c parameter"})") !=
+                  std::string::npos &&
               Json::parse(replayed.calls.front().arguments_json) == Json::parse(args),
           "re-rendering a historical call preserves its value without reviving a parameter stop");
 

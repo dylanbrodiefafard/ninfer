@@ -1,0 +1,304 @@
+--- a/json_schema_converter.cc
++++ b/json_schema_converter.cc
+@@ -2256,6 +2256,9 @@
+     return GenerateIntegerMultipleOfDFA(*spec.multiple_of, rule_name);
+   }
+
++  if (dsml_numbers_) {
++    return RegexToEBNF(GenerateDSMLIntegerRangeRegex(start, end), false);
++  }
+   if (start.has_value() || end.has_value()) {
+     std::string range_regex = GenerateRangeRegex(start, end);
+     XGRAMMAR_CHECK(range_regex != "^()$")
+@@ -2329,11 +2332,14 @@
+
+   if (start.has_value() || end.has_value()) {
+     std::string range_regex =
+-        GenerateFloatRangeRegex(start, end, 6, exclusive_start, exclusive_end);
++        GenerateFloatRangeRegex(start, end, 6, exclusive_start, exclusive_end, dsml_numbers_);
+     XGRAMMAR_CHECK(range_regex != "^()$")
+         << "Number bounds have no representable value at six fractional digits";
+     return RegexToEBNF(range_regex, false);
+   }
++  if (dsml_numbers_) {
++    return kBasicInteger + " | \"-0\" | \"-\"? (" + RegexToEBNF(GenerateDSMLFloatRegex(), false) + ")";
++  }
+   // Note: The format must be "-"? ("0" | ...) not ("0" | "-"? ...)
+   // The first allows -0, -123, 0, 123
+   // The second allows 0, -123, 123 but not -0
+@@ -3462,6 +3468,8 @@
+   // may be std::nullopt for an open side; an empty range yields "^()$". Bounds
+   // span the whole int64 range (|INT64_MIN| is handled without negation overflow).
+   static std::string IntegerRangeRegex(std::optional<int64_t> start, std::optional<int64_t> end);
++  static std::string DSMLIntegerRangeRegex(std::optional<int64_t> start, std::optional<int64_t> end);
++  static std::string DSMLFloatRegex();
+
+   // Anchored regex matching every number in the range, written with up to
+   // `precision` fraction digits. `exclusive_start` / `exclusive_end` exclude the
+@@ -3472,10 +3480,15 @@
+       std::optional<double> end,
+       int precision,
+       bool exclusive_start,
+-      bool exclusive_end
++      bool exclusive_end,
++      bool dsml
+   );
+
+  private:
++  static constexpr const char* kNegativeMagnitude = "9223372036854775808";
++  static constexpr const char* kPositiveMagnitude = "18446744073709551615";
++  static std::string EdgeFloatMantissa(int integral_digits);
++  static std::string EdgeFloatFraction(std::string_view limit);
+   // Regex alternatives for the fraction digits following a decimal point.
+   struct FracPatternSet {
+     // Each pattern matches a non-empty fraction digit string.
+@@ -3520,7 +3533,6 @@
+       const std::string& frac_b
+   );
+   static std::string StripAnchors(const std::string& regex);
+-  static int64_t ParseIntCapped(const std::string& digits);
+   static FracPatternSet FracGreaterPatterns(const std::string& s, bool strict, int max_len);
+   static FracPatternSet FracLessPatterns(const std::string& s, bool strict, int max_len);
+   static FracPatternSet FracBetweenPatterns(
+@@ -3533,8 +3545,84 @@
+       bool strict_high,
+       int precision
+   );
++  static void CapDSMLDecimal(std::optional<std::string>* high, bool* strict_high, const char* cap);
+ };
+
++// Keep plain integers in the types used by both HTTP serializers. XGrammar's
++// schema integer bounds are signed; an open upper bound also admits uint64's tail.
++std::string NumberGenerator::DSMLIntegerRangeRegex(
++    std::optional<int64_t> start, std::optional<int64_t> end
++) {
++  auto signed_range = IntegerRangeRegex(
++      start.value_or(std::numeric_limits<int64_t>::min()),
++      end.value_or(std::numeric_limits<int64_t>::max())
++  );
++  if (end) { return signed_range; }
++  return "^(" + StripAnchors(signed_range) + "|" +
++         SubRangeRegexStr(kNegativeMagnitude, kPositiveMagnitude) + ")$";
++}
++
++// At exponent 308, admit normalized mantissas up to 1.7976931348623158,
++// which still rounds to DBL_MAX. Shorter prefixes and redundant zeros are legal.
++std::string NumberGenerator::EdgeFloatMantissa(int integral_digits) {
++  constexpr std::string_view limit = "17976931348623158";
++  std::string whole(limit.substr(0, integral_digits));
++  whole.resize(integral_digits, '0');
++  const auto fraction = static_cast<size_t>(integral_digits) < limit.size()
++                            ? EdgeFloatFraction(limit.substr(integral_digits)) : "0+";
++  std::string result = "(?:" + whole + "(\\." + fraction + ")?";
++  if (integral_digits > 1) {
++    const auto first = "1" + std::string(integral_digits - 1, '0');
++    result += "|" + SubRangeRegexStr(first, AdjustGrid(whole, 0, false)) + R"((\.\d+)?)";
++  }
++  return result + ")";
++}
++
++std::string NumberGenerator::EdgeFloatFraction(std::string_view limit) {
++  std::string suffix = "0*";
++  for (size_t i = limit.size(); i-- > 0;) {
++    const char digit = limit[i];
++    std::string next = "(?:";
++    if (digit != '0') { next += DigitClass('0', digit - 1) + "\\d*|"; }
++    next += digit + suffix + ")";
++    if (i != 0) { next += '?'; }
++    suffix = std::move(next);
++  }
++  return suffix;
++}
++
++std::string NumberGenerator::DSMLFloatRegex() {
++  // Fixed-point and negative exponents cannot overflow with at most 308 integral
++  // digits. For positive exponents, bound the sum of the exponent and the count
++  // of integral digits. Every finite binary64 value has a scientific spelling
++  // in this grammar; bounding mantissa width keeps the mask independent of context.
++  constexpr std::string_view whole = R"((0|[1-9]\d{0,307}))";
++  constexpr std::string_view fraction = R"((\.\d+)?)";
++  constexpr std::string_view exponent = R"([eE]\+?0*)";
++  std::string result = "^(";
++  result += std::string(whole) + R"(\.\d+|)" + std::string(whole) +
++            std::string(fraction) + R"([eE]-\d+|0)" + std::string(fraction) +
++            std::string(exponent) + SubRangeRegexStr("0", "308") + R"(|0(\.0+)?[eE]\+?\d+)";
++  for (int digits = 1; digits <= 20; ++digits) {
++    result += "|[1-9]" + ExactDigits(digits - 1) + std::string(fraction) +
++              std::string(exponent) + SubRangeRegexStr("0", std::to_string(308 - digits));
++    result += "|" + EdgeFloatMantissa(digits) + std::string(exponent) + std::to_string(309 - digits);
++  }
++  return result + ")$";
++}
++
++void NumberGenerator::CapDSMLDecimal(
++    std::optional<std::string>* high, bool* strict_high, const char* cap
++) {
++  if (*high) {
++    std::string whole, fraction;
++    SplitDecimal(**high, &whole, &fraction);
++    if (CompareDecimal(whole, fraction, cap, {}) <= 0) { return; }
++  }
++  *high = cap;
++  *strict_high = false;
++}
++
+ // Helpers for integer range regex generation. They operate purely on
+ // fixed-length decimal digit strings (suffixes may carry leading zeros), so the
+ // patterns are correct by construction regardless of digit position.
+@@ -4065,18 +4153,6 @@
+   return regex.substr(1, regex.size() - 2);
+ }
+
+-int64_t NumberGenerator::ParseIntCapped(const std::string& digits) {
+-  // `digits` is a canonical non-negative integer string (no leading zeros).
+-  // Parse it exactly when it fits in int64; clamp to INT64_MAX otherwise (such
+-  // magnitudes are beyond practical float bounds and double integer precision).
+-  static const std::string kMaxInt64 = std::to_string(std::numeric_limits<int64_t>::max());
+-  if (digits.size() > kMaxInt64.size() ||
+-      (digits.size() == kMaxInt64.size() && digits > kMaxInt64)) {
+-    return std::numeric_limits<int64_t>::max();
+-  }
+-  return std::stoll(digits);
+-}
+-
+ // Patterns for unsigned decimals (integer part plus optional fraction of up
+ // to `precision` digits) within the given bounds. `low` is required and
+ // non-negative; `high` is optional. Patterns for the value 0 are never
+@@ -4095,7 +4171,6 @@
+   if (int_low == "0" && frac_low.empty()) {
+     strict_low = true;
+   }
+-  int64_t int_low_value = ParseIntCapped(int_low);
+   std::string opt_any_frac = "(\\.\\d{1," + std::to_string(precision) + "})?";
+
+   auto add_with_int_part = [&](const std::string& int_part, const FracPatternSet& set) {
+@@ -4109,19 +4184,14 @@
+
+   if (!high.has_value()) {
+     add_with_int_part(int_low, FracGreaterPatterns(frac_low, strict_low, precision));
+-    // Guard the +1 against int64 overflow (int_low_value may be clamped to
+-    // INT64_MAX for very large bounds).
+-    if (int_low_value < std::numeric_limits<int64_t>::max()) {
+-      parts.push_back(
+-          StripAnchors(IntegerRangeRegex(int_low_value + 1, std::nullopt)) + opt_any_frac
+-      );
++    for (const auto& part : AtLeastPositivePatternsStr(AdjustGrid(int_low, 0, true))) {
++      parts.push_back(part + opt_any_frac);
+     }
+     return parts;
+   }
+
+   std::string int_high, frac_high;
+   SplitDecimal(*high, &int_high, &frac_high);
+-  int64_t int_high_value = ParseIntCapped(int_high);
+   int cmp = CompareDecimal(int_low, frac_low, int_high, frac_high);
+   if (cmp > 0 || (cmp == 0 && (strict_low || strict_high))) {
+     return parts;
+@@ -4143,10 +4213,10 @@
+     );
+   } else {
+     add_with_int_part(int_low, FracGreaterPatterns(frac_low, strict_low, precision));
+-    if (int_high_value - int_low_value >= 2) {
+-      parts.push_back(
+-          StripAnchors(IntegerRangeRegex(int_low_value + 1, int_high_value - 1)) + opt_any_frac
+-      );
++    const auto first = AdjustGrid(int_low, 0, true);
++    const auto last = AdjustGrid(int_high, 0, false);
++    if (CompareDigitStr(first, last) <= 0) {
++      parts.push_back(SubRangeRegexStr(first, last) + opt_any_frac);
+     }
+     add_with_int_part(int_high, FracLessPatterns(frac_high, strict_high, precision));
+   }
+@@ -4158,7 +4228,8 @@
+     std::optional<double> end,
+     int precision,
+     bool exclusive_start,
+-    bool exclusive_end
++    bool exclusive_end,
++    bool dsml
+ ) {
+   if (start && end) {
+     if (start.value() > end.value() ||
+@@ -4191,6 +4262,7 @@
+           -start.value(), precision, /*is_lower=*/false, exclusive_start, &strict_high
+       );
+     }
++    if (dsml) { CapDSMLDecimal(&high, &strict_high, kNegativeMagnitude); }
+     for (auto& part : PositiveRangeParts(low, strict_low, high, strict_high, precision)) {
+       parts.push_back("-" + std::move(part));
+     }
+@@ -4224,6 +4296,7 @@
+       high =
+           RoundBoundToGrid(end.value(), precision, /*is_lower=*/false, exclusive_end, &strict_high);
+     }
++    if (dsml) { CapDSMLDecimal(&high, &strict_high, kPositiveMagnitude); }
+     for (auto& part : PositiveRangeParts(low, strict_low, high, strict_high, precision)) {
+       parts.push_back(std::move(part));
+     }
+@@ -4248,14 +4321,25 @@
+   return NumberGenerator::IntegerRangeRegex(start, end);
+ }
+
++std::string JSONSchemaConverter::GenerateDSMLIntegerRangeRegex(
++    std::optional<int64_t> start, std::optional<int64_t> end
++) {
++  return NumberGenerator::DSMLIntegerRangeRegex(start, end);
++}
++
++std::string JSONSchemaConverter::GenerateDSMLFloatRegex() {
++  return NumberGenerator::DSMLFloatRegex();
++}
++
+ std::string JSONSchemaConverter::GenerateFloatRangeRegex(
+     std::optional<double> start,
+     std::optional<double> end,
+     int precision,
+     bool exclusive_start,
+-    bool exclusive_end
++    bool exclusive_end,
++    bool dsml
+ ) {
+-  return NumberGenerator::FloatRangeRegex(start, end, precision, exclusive_start, exclusive_end);
++  return NumberGenerator::FloatRangeRegex(start, end, precision, exclusive_start, exclusive_end, dsml);
+ }
+
+ // ==================== Public API Functions ====================
+--- a/json_schema_converter.h
++++ b/json_schema_converter.h
+@@ -417,6 +417,7 @@
+   std::string counted_scalar_rule_;
+   // DSML embeds JSON in an unescaped markup envelope. U+FF5C is written as a JSON escape.
+   bool escape_dsml_bar_ = false;
++  bool dsml_numbers_ = false;
+   bool decoded_keys_ = false;
+   IndentManager indent_manager_;
+   std::string colon_pattern_;
+@@ -466,12 +467,17 @@
+   // Helper for integer/number range regex generation
+   static std::string GenerateRangeRegex(std::optional<int64_t> start, std::optional<int64_t> end);
+   std::string GenerateIntegerMultipleOfDFA(int64_t multiple_of, const std::string& rule_name);
++  static std::string GenerateDSMLIntegerRangeRegex(
++      std::optional<int64_t> start, std::optional<int64_t> end
++  );
++  static std::string GenerateDSMLFloatRegex();
+   static std::string GenerateFloatRangeRegex(
+       std::optional<double> start,
+       std::optional<double> end,
+       int precision = 6,
+       bool exclusive_start = false,
+-      bool exclusive_end = false
++      bool exclusive_end = false,
++      bool dsml = false
+   );
+
+   // JSON string helpers
+--- a/json_schema_converter_ext.cc
++++ b/json_schema_converter_ext.cc
+@@ -65,6 +65,7 @@
+       dsml_(json_format == JSONFormat::kDeepSeekXML),
+       dsml_ref_resolver_(ref_resolver) {
+   escape_dsml_bar_ = dsml_;
++  dsml_numbers_ = dsml_;
+ }
+
+ // DeepSeek-V4.1 writes a string value raw after string="true" and every other value as JSON
