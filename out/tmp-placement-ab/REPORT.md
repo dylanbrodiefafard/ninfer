@@ -72,3 +72,27 @@ also covered the generator's three tests and exact header regeneration, harness 
 decode accounting, stub quality gates (positional inputs and failure propagation), and a Docker
 lock handoff with temporary locks (both survived client termination and released on workload exit).
 No actual GPU gates or serving runs were performed.
+
+## GPU result (2026-12-15 02:25–03:35 CST, pair 5090 + 03:00.0 + 16:00.0, production serving configuration)
+
+ABBA (a1, b1, b2, a2) on `/build/deepseek-placement/{A,B}` at 0602f8329; B = `same_layer-be5b9edda07bdaee`, A =
+ranked M0. Both arms started with identical per-layer inventories (2054 / 1855 / 3771 records). Matched decode round
+p50 (both runs of each arm agree within ~1%):
+
+| Cell | A round p50 | B round p50 | Change |
+|---|---|---|---|
+| code C1 K5 | 14.0 ms | 13.0 ms | −7% |
+| code C2 K3 | 15.7 ms | 15.3 ms | −2% |
+| code C3 K3 | 19.8 ms | 19.5 ms | −1.5% |
+| code C4 K0 | 11.2 ms | 11.3 ms | 0% |
+| prose C1 K5 | 15.3 ms | 13.9 ms | −9% |
+| prose C2 K3 | 17.3 ms | 15.8 ms | −9% |
+| prose C3 K3 | 21.8 ms | 19.6 ms | −10% |
+| prose C4 K0 | 11.9 ms | 11.3 ms | −5% |
+
+Prefill (75k warm, 4k/16k appends, 140k): A 2,220–2,416 tok/s, B 2,160–2,210 tok/s (−2% to −9%, largest on code).
+Burst throughput moves with the adaptive K and sampled text (tokens/round differ by run), so round time is the
+placement signal. Quality gates (P5 code and prose, 12 panels; DSpark greedy 128 steps) pass on both arms with the
+same KL range (max 1.6e-3 B vs 1.3e-3 A on prose, top-1 1.0). Instrumented diag starts had 2–4 samples per shape:
+not usable for per-card attribution. Verdict: B is a real but smaller decode win (0–10%, larger on prose) than the
+model's +15–22% projection, at a small prefill cost; adoptable under the decode-first policy.

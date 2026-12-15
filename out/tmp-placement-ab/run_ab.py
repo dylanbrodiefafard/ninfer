@@ -323,6 +323,9 @@ def summarize(work, arm):
             "speculation log needs one complete, drop-free session; stop cleanly first"
         )
     engine = [r for r in spec if r["type"] == "request"]
+    # ninfer-serve's startup warmup is Engine request 1 with a tiny prompt; it is not a cell.
+    if engine and engine[0]["id"] == 1 and engine[0]["prompt_tokens"] < 64:
+        engine = engine[1:]
     if any(r["outcome"] != 0 for r in engine) or len(engine) != sum(c["c"] for c in cells):
         raise RuntimeError("Engine request completions do not match the cell manifest")
     done = {
