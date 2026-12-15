@@ -662,6 +662,12 @@ bool KVRamCache::copies_ready_locked(std::uint64_t entry_id) const {
     return true;
 }
 
+bool KVRamCache::contains(std::uint64_t entry_id) const {
+    std::lock_guard lock(io_mutex_);
+    const auto entry = records_.find(entry_id);
+    return entry != records_.end() && !entry->second.retired;
+}
+
 bool KVRamCache::copies_ready(std::uint64_t entry_id) const {
     std::lock_guard lock(io_mutex_);
     return copies_ready_locked(entry_id);

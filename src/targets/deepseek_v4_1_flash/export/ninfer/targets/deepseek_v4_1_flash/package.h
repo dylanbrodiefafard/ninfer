@@ -370,7 +370,8 @@ public:
     // is a broken invariant.
     void retarget_plan_to_ram(RequestPlan&, std::uint64_t) { unsupported("the KV RAM tier"); }
 
-    [[nodiscard]] bool preserve_retained_lane(std::uint32_t, std::uint64_t&, bool, bool&) {
+    [[nodiscard]] bool preserve_retained_lane(std::uint32_t, std::uint64_t&, bool, bool&,
+                                              std::span<const std::uint64_t>) {
         unsupported("the KV RAM tier");
     }
 
@@ -397,6 +398,7 @@ public:
     void restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id, const RequestPlan& plan);
     void restore_disk_entry(std::uint32_t lane, std::uint64_t entry_id, const RequestPlan& plan);
 
+    [[nodiscard]] bool has_ram_entry(std::uint64_t entry_id) const;
     [[nodiscard]] bool ram_restore_ready(std::uint64_t entry_id) const;
     [[nodiscard]] bool disk_restore_ready(std::uint64_t entry_id) const;
     [[nodiscard]] bool kv_ram_reclaim_pending() const;

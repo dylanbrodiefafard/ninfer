@@ -400,8 +400,9 @@ void Program<Variant>::retarget_plan_to_ram(RequestPlan<Variant>& plan, std::uin
 
 template <>
 bool Program<Variant>::preserve_retained_lane(std::uint32_t lane, std::uint64_t& entry_id,
-                                              bool may_block, bool& deferred) {
-    return impl_->preserve_retained_lane(lane, entry_id, may_block, deferred);
+                                              bool may_block, bool& deferred,
+                                              std::span<const std::uint64_t> keep) {
+    return impl_->preserve_retained_lane(lane, entry_id, may_block, deferred, keep);
 }
 
 template <>
@@ -431,6 +432,11 @@ template <>
 void Program<Variant>::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_id,
                                           const RequestPlan<Variant>& plan) {
     impl_->restore_disk_entry(lane, entry_id, plan);
+}
+
+template <>
+bool Program<Variant>::has_ram_entry(std::uint64_t entry_id) const {
+    return impl_->has_ram_entry(entry_id);
 }
 
 template <>

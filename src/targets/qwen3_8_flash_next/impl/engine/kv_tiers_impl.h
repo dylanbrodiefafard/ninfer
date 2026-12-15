@@ -10,11 +10,13 @@ void EngineProgram::retarget_plan_to_ram(RequestPlan& plan, std::uint64_t entry_
 }
 
 bool EngineProgram::preserve_retained_lane(std::uint32_t lane, std::uint64_t& entry_id,
-                                           bool may_block, bool& deferred) {
+                                           bool may_block, bool& deferred,
+                                           std::span<const std::uint64_t> keep) {
     // A disposable turn restores its preserved source from RAM, so an oversize source is not
     // written to disk here.
-    const auto outcome = impl_->capture(impl_->record(lane), &entry_id, may_block, {}, false, true);
-    deferred           = outcome == Impl::CaptureOutcome::Deferred;
+    const auto outcome =
+        impl_->capture(impl_->record(lane), &entry_id, may_block, keep, false, true);
+    deferred = outcome == Impl::CaptureOutcome::Deferred;
     return outcome == Impl::CaptureOutcome::Ram;
 }
 
@@ -177,6 +179,10 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
         impl_->close(entry);
         throw;
     }
+}
+
+bool EngineProgram::has_ram_entry(std::uint64_t entry_id) const {
+    return impl_->ram && impl_->ram->contains(entry_id);
 }
 
 bool EngineProgram::ram_restore_ready(std::uint64_t entry_id) const {

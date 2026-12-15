@@ -1404,8 +1404,7 @@ private:
     // in stages, so any exception leaves cleanup to the caller's per-request boundary.
     void start_recovery_attempt(const std::shared_ptr<Request>& request, std::uint32_t lane) {
         // Do not re-render a long retry prompt every decode round while its source is in flight.
-        if (request->recovery_source_retained && reclaim_saved(lane) &&
-            !instance_.program->kv_ram_copies_ready()) {
+        if (request->recovery_source_retained && !instance_.program->kv_ram_copies_ready()) {
             if (!nothing_else_runnable()) { return; }
             instance_.program->wait_kv_ram_copies();
         }
@@ -2327,10 +2326,15 @@ private:
         return !prefill_lane_ && build_round_membership().empty();
     }
 
-    // A retained lane whose current continuation a reclaim has already saved. Its plan version
-    // changes whenever the lane is reused, released or restored into, which voids the mark.
-    [[nodiscard]] bool reclaim_saved(std::uint32_t lane) const noexcept {
-        return reclaim_captures_[lane].version == lane_plan_versions_[lane] + 1;
+    // A settled capture attempt for this lane version. Zero means it completed without a
+    // RAM entry; a nonzero ID must still be indexed or the source needs another save.
+    [[nodiscard]] std::optional<std::uint64_t> reclaim_capture(std::uint32_t lane) const {
+        const auto& capture = reclaim_captures_[lane];
+        if (capture.version != lane_plan_versions_[lane] + 1 ||
+            (capture.ram_id != 0 && !instance_.program->has_ram_entry(capture.ram_id))) {
+            return std::nullopt;
+        }
+        return capture.ram_id;
     }
 
     // Funds `resources` on `lane` (its own reservation counts, and with `vacate` its retained
@@ -2366,18 +2370,19 @@ private:
         }
         std::array<std::uint64_t, kMaximumConcurrency> saved_ids{};
         std::size_t saved_count = 0;
-        // Saves `victim` unless a reclaim already did; false while its save is in flight.
+        // Saves `victim` unless a reclaim already did; false when the store is deferred.
         const auto save = [&](std::uint32_t victim) {
-            auto& capture = reclaim_captures_[victim];
-            if (!reclaim_saved(victim)) {
-                std::uint64_t ram_id = 0;
-                bool deferred        = false;
+            const auto existing  = reclaim_capture(victim);
+            std::uint64_t ram_id = existing.value_or(0);
+            if (!existing) {
+                bool deferred = false;
                 (void)instance_.program->capture_retained_lane(
                     victim, &ram_id, may_block, &deferred, std::span(saved_ids).first(saved_count));
                 if (deferred) return false;
-                capture = {.version = lane_plan_versions_[victim] + 1, .ram_id = ram_id};
+                reclaim_captures_[victim] = {.version = lane_plan_versions_[victim] + 1,
+                                             .ram_id  = ram_id};
             }
-            if (capture.ram_id != 0) saved_ids[saved_count++] = capture.ram_id;
+            if (ram_id != 0) saved_ids[saved_count++] = ram_id;
             return true;
         };
         if (vacates && !save(lane)) return RetainedReclaim::Pending;
@@ -3952,9 +3957,13 @@ private:
 
         bool ram_claimed  = false;
         bool disk_claimed = false;
-        std::array<std::uint64_t, kMaximumConcurrency> captured_ram_ids{};
-        std::size_t captured_ram_count = 0;
-        auto release_host_if_needed    = [&]() {
+        // Keep previously saved victims and new captures together for RAM eviction, but only
+        // the latter belong to this admission and can be rolled back.
+        std::array<std::uint64_t, kMaximumConcurrency> kept_ram_ids{};
+        std::size_t kept_ram_count  = 0;
+        std::size_t prior_ram_count = 0;
+        const auto kept_ids         = [&] { return std::span(kept_ram_ids).first(kept_ram_count); };
+        auto release_host_if_needed = [&]() {
             if (ram_claimed) {
                 detail::run_secondary_cleanup(
                     [&] { instance_.program->release_ram_entry(choice.ram_entry_id); });
@@ -3967,10 +3976,10 @@ private:
             }
         };
         auto rollback_ram_captures = [&]() {
-            for (const std::uint64_t id : std::span(captured_ram_ids).first(captured_ram_count)) {
+            for (const std::uint64_t id : kept_ids().subspan(prior_ram_count)) {
                 detail::run_secondary_cleanup([&] { instance_.program->discard_ram_capture(id); });
             }
-            captured_ram_count = 0;
+            kept_ram_count = prior_ram_count;
         };
 
         // While other lanes decode, freeing host RAM for these captures must
@@ -3998,13 +4007,53 @@ private:
         };
 
         try {
+            std::array<std::uint32_t, kMaximumConcurrency> victims{};
+            std::size_t victim_count    = 0;
+            const auto selected_victims = [&] { return std::span(victims).first(victim_count); };
+            if (choice.evict_retained) {
+                while (!instance_.program->can_admit_lane_after_releasing(lane, winning_plan,
+                                                                          selected_victims())) {
+                    std::optional<std::uint32_t> victim;
+                    for (std::uint32_t other = 0; other < max_concurrency_; ++other) {
+                        if (other == lane || choice.protected_lanes[other] || slots_[other] ||
+                            !instance_.program->has_retained_lane(other) ||
+                            std::ranges::find(selected_victims(), other) !=
+                                selected_victims().end()) {
+                            continue;
+                        }
+                        if (!victim || instance_.program->retained_lane_precedes(other, *victim)) {
+                            victim = other;
+                        }
+                    }
+                    if (!victim) {
+                        throw std::logic_error(
+                            "selected admission cannot reclaim enough retained KV");
+                    }
+                    victims[victim_count++] = *victim;
+                }
+            }
+            const bool saves_destination = captures_lane && !choice.preserve_source;
+            if (saves_destination) { victims[victim_count++] = lane; }
+
+            // Protect all selected saves before the first store, even when the old capture is
+            // for the destination and its lane will be processed last.
+            std::array<bool, kMaximumConcurrency> already_captured{};
+            for (const auto victim : selected_victims()) {
+                if (const auto existing = reclaim_capture(victim)) {
+                    already_captured[victim] = true;
+                    if (*existing != 0) {
+                        kept_ram_ids[kept_ram_count++] = *existing;
+                        prior_ram_count                = kept_ram_count;
+                    }
+                }
+            }
             if (choice.preserve_source) {
                 const auto source_lane        = choice.fork_source.value();
                 bool deferred                 = false;
                 std::uint64_t preserved_id    = 0;
                 const auto ram_version_before = instance_.program->kv_ram_index_version();
                 const bool preserved          = instance_.program->preserve_retained_lane(
-                    source_lane, preserved_id, !others_decoding, deferred);
+                    source_lane, preserved_id, !others_decoding, deferred, kept_ids());
                 if (deferred) { return AdmissionProgress::None; }
                 if (!preserved || preserved_id == 0) {
                     const auto ram_version_after = instance_.program->kv_ram_index_version();
@@ -4022,9 +4071,9 @@ private:
                         lane_plan_versions_[source_lane];
                     return AdmissionProgress::ControlProgress;
                 }
-                captured_ram_ids[captured_ram_count++] = preserved_id;
-                choice.ram_entry_id                    = preserved_id;
-                ram_hit                                = true;
+                kept_ram_ids[kept_ram_count++] = preserved_id;
+                choice.ram_entry_id            = preserved_id;
+                ram_hit                        = true;
             }
             if (disk_hit) {
                 const auto disk_summary = winning_plan.summary();
@@ -4044,71 +4093,22 @@ private:
                 instance_.program->claim_ram_entry(choice.ram_entry_id);
                 ram_claimed = true;
             }
-            std::array<std::uint32_t, kMaximumConcurrency> victims{};
-            std::size_t victim_count = 0;
-            if (choice.evict_retained) {
-                while (!instance_.program->can_admit_lane_after_releasing(
-                    lane, winning_plan, std::span(victims).first(victim_count))) {
-                    std::optional<std::uint32_t> victim;
-
-                    for (std::uint32_t retained_lane = 0; retained_lane < max_concurrency_;
-                         ++retained_lane) {
-                        if (retained_lane == lane || choice.protected_lanes[retained_lane] ||
-                            slots_[retained_lane] != nullptr ||
-                            !instance_.program->has_retained_lane(retained_lane)) {
-                            continue;
-                        }
-                        if (std::find(victims.begin(), victims.begin() + victim_count,
-                                      retained_lane) != victims.begin() + victim_count) {
-                            continue;
-                        }
-                        if (!victim ||
-                            instance_.program->retained_lane_precedes(retained_lane, *victim)) {
-                            victim = retained_lane;
-                        }
-                    }
-                    if (!victim) {
-                        throw std::logic_error(
-                            "selected admission cannot reclaim enough retained KV");
-                    }
-                    std::uint64_t ram_id = 0;
-                    // Saving a completed prefix is optional. Even if its host
-                    // image is dropped, this free lane can release its GPU pages.
-                    // A capture held back by a pending disk spill is retried
-                    // instead, keeping the victim's GPU pages until it lands.
-                    // A pending window reclaim may already have saved this continuation.
-                    bool deferred = false;
-                    if (!reclaim_saved(*victim)) {
-                        (void)instance_.program->capture_retained_lane(
-                            *victim, &ram_id, !others_decoding, &deferred,
-                            std::span(captured_ram_ids).first(captured_ram_count));
-                    }
-                    if (deferred) { return defer_for_reclaim(); }
-                    if (ram_id != 0) { captured_ram_ids[captured_ram_count++] = ram_id; }
-                    victims[victim_count++] = *victim;
-                }
-            }
-
-            if (captures_lane && !choice.preserve_source) {
+            for (const auto victim : selected_victims()) {
+                if (already_captured[victim]) { continue; }
                 std::uint64_t ram_id = 0;
                 bool deferred        = false;
-                if (!reclaim_saved(lane)) {
-                    (void)instance_.program->capture_retained_lane(
-                        lane, &ram_id, !others_decoding, &deferred,
-                        std::span(captured_ram_ids).first(captured_ram_count));
-                }
+                // A dropped save doesn't bar eviction, but a deferred save keeps the lane
+                // until the tier can settle the store.
+                (void)instance_.program->capture_retained_lane(victim, &ram_id, !others_decoding,
+                                                               &deferred, kept_ids());
                 if (deferred) { return defer_for_reclaim(); }
-                if (ram_id != 0) { captured_ram_ids[captured_ram_count++] = ram_id; }
-                // A partial reuse in place keeps the lane: only its saved continuation (a turn
-                // this prompt does not extend) leaves VRAM.
-                const bool reuses_lane = !ram_hit && !disk_hit && !choice.fork_source &&
-                                         winning_plan.summary().reusable_prompt_tokens != 0;
-                if (!reuses_lane && std::find(victims.begin(), victims.begin() + victim_count,
-                                              lane) == victims.begin() + victim_count) {
-                    victims[victim_count++] = lane;
-                }
+                if (ram_id != 0) { kept_ram_ids[kept_ram_count++] = ram_id; }
             }
-
+            // A partial reuse saves the old continuation without evicting the destination.
+            if (saves_destination && !ram_hit && !disk_hit && !choice.fork_source &&
+                winning_plan.summary().reusable_prompt_tokens != 0) {
+                --victim_count;
+            }
             if (choice.preserve_source) {
                 victims[victim_count++] = lane;
                 instance_.program->retarget_plan_to_ram(winning_plan, choice.ram_entry_id);
