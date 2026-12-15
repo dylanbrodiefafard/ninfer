@@ -152,9 +152,9 @@ void structural_schema(Json& schema, bool wrap_refs = false) {
     schema_children(schema, [&](Json& child) { structural_schema(child, wrap_refs); });
 }
 
-// XGrammar treats anchors as whole-match boundaries and ignores interior anchors. Apply
-// search padding independently to each top-level alternative, keeping that dialect for groups.
-std::string search_pattern(std::string_view pattern) {
+// Search padding is safe only when every anchor is at a boundary of a top-level
+// alternative. Otherwise use XGrammar's whole-value match without adding padding.
+std::string decoded_pattern(std::string_view pattern) {
     constexpr std::string_view any = R"([\s\S]*)";
     std::string result;
     std::size_t start = 0, depth = 0;
@@ -177,7 +177,11 @@ std::string search_pattern(std::string_view pattern) {
             result.push_back('|');
             start = i + 1;
         }
-        end_anchor = c == '$' && !in_class && depth == 0;
+        end_anchor = c == '$' && !in_class;
+        if ((end_anchor && (depth != 0 || (i + 1 != pattern.size() && pattern[i + 1] != '|'))) ||
+            (c == '^' && !in_class && (depth != 0 || i != start))) {
+            return std::string(pattern);
+        }
         if (c == '\\') {
             if (++i == pattern.size()) { throw std::runtime_error("unfinished pattern escape"); }
         } else if (in_class) {
@@ -226,7 +230,7 @@ public:
             Node node;
             if (current.contains("pattern")) {
                 node.pattern = compiler.CompileGrammar(xgrammar::Grammar::FromRegex(
-                    search_pattern(current["pattern"].get_ref<const std::string&>())));
+                    decoded_pattern(current["pattern"].get_ref<const std::string&>())));
             } else if (current.contains("format")) {
                 node.format         = current["format"].get<std::string>();
                 node.format_matcher = compiler.CompileGrammar(xgrammar::Grammar::FromRegex(

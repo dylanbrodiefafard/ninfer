@@ -213,9 +213,11 @@ of a declared name cannot take the additional-property transition. Objects admit
 names and nested JSON keys must be unique within their object. The parser rejects mask-admitted
 duplicates before publication, including keys written with different JSON escapes.
 Completed-argument validation checks the remaining raw Unicode-scalar length bounds. `pattern`
-searches the decoded string using XGrammar's regex dialect. Each top-level alternative is
-independently anchored at its leading `^` or trailing unescaped `$`, if present; interior
-anchors are not supported by the dialect. Recognized `format` assertions (such as `email`,
+uses XGrammar's regex dialect on the decoded string. Search padding applies only when all
+anchors are at top-level alternative boundaries (a leading `^` or trailing unescaped `$`);
+each such alternative is padded independently on its unanchored sides. A pattern with an
+anchor elsewhere, including inside a group, uses a whole-value match without search padding.
+Recognized `format` assertions (such as `email`,
 `date-time`, and `uuid`) match the whole decoded string, including inside JSON, and cannot be
 combined with a string pattern or length bound. DeepSeek relaxes unknown format names before
 checking schema combinations. Nested string length bounds also apply in the live mask.

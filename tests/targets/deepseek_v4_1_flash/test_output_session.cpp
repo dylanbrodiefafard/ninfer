@@ -23,6 +23,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -842,6 +843,26 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
         check(anchored_result.tool_issue &&
                   anchored_result.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid,
               "search does not strip the anchors of individual regex alternatives");
+        constexpr std::string_view grouped = R"json({"type":"string","pattern":"(?:^ready$)"})json";
+        const auto grouped_array = std::string(R"({"type":"array","items":)").append(grouped) + '}';
+        for (const auto& [pattern_schema, rejected, accepted] :
+             {std::tuple{
+                  grouped,
+                  tokenizer.encode_trusted(std::string(head).append("true\">already").append(tail)),
+                  tokenizer.encode_trusted(std::string(head).append("true\">ready").append(tail))},
+              std::tuple{std::string_view(grouped_array), nested_wire(R"(["al\u0072eady"])"),
+                         nested_wire(R"(["\u0072eady"])")}}) {
+            auto invalid   = make_session(pattern_schema);
+            const auto bad = run_masked(invalid, rejected);
+            check(bad.tool_issue &&
+                      bad.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+                      bad.tool_issue->mask_admitted == true && invalid.tool_calls().empty(),
+                  "grouped anchors do not add search padding to raw or decoded strings");
+            auto exact      = make_session(pattern_schema);
+            const auto good = run_masked(exact, concat({accepted, Tokens{fi::kEosToken}}));
+            check(good.finish == ninfer::FinishReason::StopToken && exact.tool_calls().size() == 1,
+                  "grouped anchors still admit a whole-value match");
+        }
         auto long_search      = make_session(R"({"type":"string","pattern":"^x+ready$"})");
         const auto long_value = std::string(65536, 'x') + "ready";
         const auto long_tokens =
