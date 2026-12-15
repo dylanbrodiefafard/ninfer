@@ -187,9 +187,18 @@ int main() {
             check(selected.action == action && selected.count == count &&
                       selected.period == (count == 0 ? 0U : static_cast<unsigned>(period)),
                   "reasoning-free proof chose the wrong action, period or count");
+            if (repeat >= 3 && repeat <= 5) {
+                const auto last_ordinary  = proof->tool_cycle_action(proposal, "", 1, {});
+                const auto after_ordinary = proof->tool_cycle_action(proposal, "", 2, {});
+                check(last_ordinary.action == ToolCycleAction::Nudge &&
+                          after_ordinary.action == ToolCycleAction::Escalate &&
+                          after_ordinary.period == static_cast<unsigned>(period) &&
+                          after_ordinary.count == count,
+                      "unrelated retries must reserve the last replacement for escalation");
+            }
             if (repeat == 3) {
                 const auto nudged = ToolCycleMask{1} << (period - 1);
-                check(proof->tool_cycle_action(proposal, "", 1, nudged).action ==
+                check(proof->tool_cycle_action(proposal, "", 2, nudged).action ==
                           ToolCycleAction::Affirm,
                       "an affirmed poll did not disarm the proof");
                 auto broken = history;
