@@ -5144,6 +5144,26 @@ Temperatures: 0.6, 0.8, 1.0, 1.2 and 1.5 under p-less, plus a plain-sampling arm
 
 Output: the highest temperature with no quality loss beyond the ladder's noise against the best arm, and the speed at each. If the result differs from 1.0, the production temperature changes with the user's approval. Budget: size it with the ladder's own cost estimate before launch, within the GPU-window limits, split into per-temperature steps.
 
+Result (2026-12-15, `/build/deepseek-loops` 1c9cf6dd8, production pair launcher on port 8012, static residency,
+adaptive DSpark, C16, 220 matched items per arm over five families at LAD1 levels, `thinking_token_budget` 4096,
+`max_tokens` 5120, no request errors):
+
+| Arm | Accuracy [95% CI] | Δ vs best [95% CI], pp | Requests with any recovery event | Decode tok/s C16 | Solved/h |
+|---|---|---|---:|---:|---:|
+| p-less T=0.6 | 56.4% [50.9, 62.7] | best | 0.9% | 716 | 395 |
+| p-less T=0.8 | 53.2% [46.8, 60.0] | −3.2 [−10.9, +5.0] | 1.4% | 715 | 366 |
+| p-less T=1.0 (production) | 53.6% [47.3, 60.0] | −2.7 [−10.0, +4.5] | 0.5% | 698 | 365 |
+| p-less T=1.2 | 55.5% [49.1, 61.8] | −0.9 [−8.6, +6.8] | 0.5% | 717 | 373 |
+| p-less T=1.5 | 54.5% [48.2, 60.9] | −1.8 [−8.6, +5.0] | 0.5% | 713 | 370 |
+| plain (model card) | 54.1% [48.2, 60.0] | −2.3 [−10.0, +5.0] | 0.0% | 686 | 344 |
+
+Every arm is on the plateau (paired CI half-widths up to 8 pp); the run resolves no quality loss from 0.6 to 1.5 or
+from plain sampling, and no arm exhausted recovery. Under this 4,096-token reasoning cap, loop recovery is rare at
+every temperature, so the S34 incidents (8,192-token cap, long agent contexts, tool calls) are not reproduced by
+short-context reasoning at T=1.0. The rule's highest plateau temperature is 1.5, but the data cannot distinguish the
+arms; production stays at 1.0 unless the user chooses otherwise. Artifacts: `out/tmp-s35/results/` in the
+`deepseek-loops` worktree.
+
 **S33, decoder bounded replay on the helper pair (queued 2026-12-14, user request; ahead of S31).** S20's
 `--prefill-mode replay` runs layers 20–39 only over an append's last 128 tokens. That is about 8 B
 instead of 16 B active parameters per prompt token, so about 2× prefill. S32 rejects it with
