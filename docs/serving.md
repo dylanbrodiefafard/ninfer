@@ -739,11 +739,12 @@ earlier notice stays. It creates no assistant tool call, tool result, or user me
 A ready checkpoint that is a prefix of the spliced prompt is trimmed and the suffix is
 prefilled. When no complete checkpoint matches that prefix, the spliced prompt is
 prefilled from an empty KV image. The failed attempt's generated tokens are not part of
-the retry prompt. Already streamed reasoning remains visible, separated from
-the retry by a blank line, and charged to
-completion usage. The ordinary retry budget is two attempts. A capped tool-cycle nudge and the
-terminal tool-free attempt can each run once beyond that budget. Requests with media, raw output or disabled thinking do not
-use reasoning retries; parsed thinking with media can still use one-token cycle escape.
+the retry prompt. Already streamed reasoning remains visible and counts toward completion usage.
+When the retry resumes reasoning, a blank line separates the two attempts. A capped tool-cycle
+nudge or terminal tool-free attempt emits no separator. The ordinary retry budget is two attempts,
+and the capped nudge and terminal attempt can each run once beyond it. Requests with media, raw
+output or disabled thinking do not use reasoning retries; parsed thinking with media can still use
+one-token cycle escape.
 
 `deepseek-v4.1-flash/gsq-rco-coder` runs the same recovery in its native chat format. A retry
 closes the open turn as an assistant turn with empty reasoning and content (`</think>` and the
