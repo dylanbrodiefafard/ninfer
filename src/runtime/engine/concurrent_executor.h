@@ -2085,7 +2085,13 @@ private:
         const auto calls = request->output.tool_calls();
         const auto reasoning =
             std::string_view(request->reasoning).substr(request->recovery_reasoning_begin);
-        const auto proof  = tool_cycle_action(*request, calls, reasoning);
+        auto proof = tool_cycle_action(*request, calls, reasoning);
+        // After a forced close, an intervention can only use the terminal text-only attempt.
+        // Apply that limit after selecting the proof so an affirmed poll still publishes.
+        if ((proof.action == ToolCycleAction::Nudge || proof.action == ToolCycleAction::Retry) &&
+            clean_retries_forbidden(*request)) {
+            proof.action = ToolCycleAction::Escalate;
+        }
         const auto action = proof.action;
         if (action == ToolCycleAction::Affirm) {
             set_recovery_outcome(*request, RecoveryOutcome::AffirmedRepeat, "tool_loop_nudge",
@@ -2098,13 +2104,6 @@ private:
             request->recovery_cause = action == ToolCycleAction::Escalate ? "tool_loop_escalation"
                                       : action == ToolCycleAction::Nudge  ? "tool_loop_nudge"
                                                                           : "duplicate_tool_call";
-            // The terminal text-only attempt is the only retry allowed after a forced close.
-            if (action != ToolCycleAction::Escalate && clean_retries_forbidden(*request)) {
-                recovery_exhausted(
-                    request, "repeated tool cycle; clean retry is disabled by the reasoning limit",
-                    request->recovery_cause);
-                return;
-            }
             publish_recovery(request, RecoveryEventKind::RetryTriggered, request->recovery_cause);
             if (request->budget->remaining() == 0) {
                 recovery_exhausted(request, "no retry or output-token budget remains");

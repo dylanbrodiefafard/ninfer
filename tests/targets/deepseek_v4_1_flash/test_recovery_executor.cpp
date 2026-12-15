@@ -1125,15 +1125,6 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                                  true),
                   "duplicate tool call", true);
 
-    ScriptProgram capped;
-    capped.attempts = program.attempts;
-    const auto rejected =
-        run(frontend, capped, input, rt::ReasoningLimitAction::Close, thought_tokens);
-    check(rejected.error.find("clean retry is disabled by the reasoning limit") !=
-                  std::string::npos &&
-              rejected.result.reasoning_limit.forced_closes == 1 && capped.prefilled.size() == 1,
-          "duplicate tool call after a forced close is rejected without another prefill");
-
     const auto answer =
         concat({tokenizer.encode_trusted("Result pending."), Tokens{fi::kEosToken}});
     const auto trigger_count = [](const Outcome& response, std::string_view cause) {
@@ -1141,6 +1132,40 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
             return event.kind == ninfer::RecoveryEventKind::RetryTriggered && event.cause == cause;
         });
     };
+    ScriptProgram capped;
+    capped.attempts                 = {program.attempts.front(), answer};
+    const auto first_attempt_tokens = static_cast<std::uint32_t>(capped.attempts.front().size());
+    constexpr std::uint32_t remaining_tokens = 32;
+    const auto recovered =
+        run(frontend, capped, input, rt::ReasoningLimitAction::Close, thought_tokens, nullptr, {},
+            first_attempt_tokens + remaining_tokens);
+    const auto& recovery = recovered.result.recovery;
+    check(recovered.error.empty() &&
+              recovered.result.finish_reason == ninfer::FinishReason::StopToken &&
+              recovered.result.content == "Result pending." &&
+              recovered.result.tool_calls.empty() &&
+              recovered.result.reasoning.starts_with(thought) &&
+              recovered.result.reasoning_limit.forced_closes == 1 && recovery.attempts == 1 &&
+              recovery.discarded_tool_calls == 1 && recovery.tool_free_retry &&
+              recovery.outcome == ninfer::RecoveryOutcome::ToolFreeAnswer &&
+              recovery.cause == "tool_loop_escalation" && recovery.period == 1 &&
+              recovery.count == 2 && trigger_count(recovered, "tool_loop_escalation") == 1 &&
+              trigger_count(recovered, "duplicate_tool_call") == 0,
+          "a reasoning-backed duplicate after a forced close must escalate to a text answer: " +
+              recovered.error);
+    check(capped.prefill_output_tokens ==
+              std::vector{first_attempt_tokens + remaining_tokens, remaining_tokens},
+          "the tool-free attempt must use exactly the original remaining output budget");
+
+    ScriptProgram unfunded;
+    unfunded.attempts    = {program.attempts.front()};
+    const auto no_budget = run(frontend, unfunded, input, rt::ReasoningLimitAction::Close,
+                               thought_tokens, nullptr, {}, first_attempt_tokens);
+    check(no_budget.error.find("no retry or output-token budget remains") != std::string::npos &&
+              no_budget.result.recovery.outcome == ninfer::RecoveryOutcome::Exhausted &&
+              no_budget.result.recovery.cause == "tool_loop_escalation" &&
+              no_budget.result.recovery.attempts == 0 && unfunded.prefilled.size() == 1,
+          "an unfunded escalation must exhaust without starting a replacement: " + no_budget.error);
     ScriptProgram exhausted;
     exhausted.attempts = {program.attempts[0], program.attempts[0], program.attempts[0], answer};
     const auto backed  = run(frontend, exhausted, input, rt::ReasoningLimitAction::Close);
@@ -1190,14 +1215,23 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                   "explicit exhaustion must emit exactly one terminal recovery event");
 
             ScriptProgram capped_nudge;
-            capped_nudge.attempts = {program.attempts.front()};
+            capped_nudge.attempts = {program.attempts.front(), Tokens{fi::kEosToken}};
             const auto weak =
                 run(frontend, capped_nudge, poll, rt::ReasoningLimitAction::Close, thought_tokens);
-            check(weak.result.recovery.outcome == ninfer::RecoveryOutcome::Exhausted &&
-                      weak.result.recovery.cause == "tool_loop_nudge" &&
+            const auto& stats_after_close = weak.result.recovery;
+            check(weak.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+                      weak.error.find("tool-free replacement did not complete a text answer") !=
+                          std::string::npos &&
+                      stats_after_close.outcome == ninfer::RecoveryOutcome::Exhausted &&
+                      stats_after_close.cause == "tool_loop_escalation" &&
+                      stats_after_close.period == 1 && stats_after_close.count == 3 &&
+                      stats_after_close.attempts == 1 && stats_after_close.tool_free_retry &&
                       weak.result.reasoning_limit.forced_closes == 1 &&
-                      capped_nudge.prefilled.size() == 1,
-                  "a forced close still forbids the weak-evidence polling nudge");
+                      trigger_count(weak, "tool_loop_escalation") == 1 &&
+                      trigger_count(weak, "tool_loop_nudge") == 0 &&
+                      capped_nudge.prefilled.size() == 2,
+                  "a capped poll must escalate and exhaust only if the text-only attempt fails: " +
+                      weak.error);
             auto next = poll;
             next.messages.push_back(text_message(ninfer::ChatRole::Assistant, "Result pending."));
             next.messages.push_back(
