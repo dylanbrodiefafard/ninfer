@@ -82,7 +82,13 @@ __global__ void __launch_bounds__(kCopyThreads)
         }
     }
     __syncthreads();
-    if (!writable) { return; }
+    auto* const times = threadIdx.x == 0 && view.cuda_times != nullptr
+                            ? &view.cuda_times->cuda[static_cast<std::uint32_t>(view.ring)][layer]
+                            : nullptr;
+    if (!writable) {
+        if (times != nullptr) { times->publish_end = 0; }
+        return;
+    }
     const auto n           = *count;
     const auto rows        = min(n, min(tokens, view.capacity));
     const auto route_bytes = 4 * view.geometry.routes;
@@ -101,10 +107,7 @@ __global__ void __launch_bounds__(kCopyThreads)
         expert_wire_cuda::Sequence(view.slots[layer].request->copy_guard)
             .store(0, cuda::memory_order_release);
     }
-    if (view.cuda_times != nullptr) {
-        view.cuda_times->cuda[static_cast<std::uint32_t>(view.ring)][layer].publish_end =
-            expert_wire_cuda::now_ns();
-    }
+    if (times != nullptr) { times->publish_end = expert_wire_cuda::now_ns(); }
 }
 
 // Grid ceil(capacity / kAcquireColumns), block kCopyThreads, kUnitsPerLane =
