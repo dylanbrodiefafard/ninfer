@@ -6,7 +6,9 @@
 
 #include "runtime/contract/generation_recovery.h"
 #include "serve/anthropic_schema.h"
+#include "serve/generation_service.h"
 #include "serve/openai_schema.h"
+#include "serve/responses_schema.h"
 #include "serve/translate.h"
 #include "vocabulary.h"
 
@@ -114,6 +116,50 @@ Published run_masked(ds::OutputSession& session, const Tokens& tokens) {
         }
     }
     return out;
+}
+
+void check_grouped_anchor_admission(const ds::Frontend& frontend) {
+    using namespace ninfer::serve;
+    const Json parameters = Json::parse(
+        R"json({"type":"object","properties":{"action":{"type":"string","pattern":"(?:^ready$)+"}},"required":["action"],"additionalProperties":false})json");
+    const Json messages      = Json::array({Json{{"role", "user"}, {"content", "Check status."}}});
+    const auto check_request = [&](const GenerationRequest& request, std::string_view surface) {
+        try {
+            const auto prompt = frontend.prepare(to_prompt_input(request, {}, {}));
+            (void)frontend.make_output_session(prompt, {}, {});
+            check(false, std::string(surface) + " accepted a quantified anchored group");
+        } catch (const ninfer::RequestError& failure) {
+            const auto error = request_error_to_api_error(failure);
+            check(error.status == 400 && error.code == "invalid_tool_schema" &&
+                      error.param == "tools" &&
+                      error.message.find("tool 'check' parameter 'action'") != std::string::npos &&
+                      error.message.find("unsupported pattern anchor") != std::string::npos,
+                  std::string(surface) + " rejects the tool and parameter at grammar admission");
+        }
+    };
+    const Json function{{"name", "check"}, {"parameters", parameters}};
+    const Json chat_tool{{"type", "function"}, {"function", function}};
+    check_request(parse_chat_completion_request(Json{{"model", "deepseek"},
+                                                     {"messages", messages},
+                                                     {"tools", Json::array({chat_tool})}},
+                                                {}),
+                  "Chat Completions");
+    check_request(
+        parse_messages_request(
+            Json{{"model", "deepseek"},
+                 {"max_tokens", 32},
+                 {"messages", messages},
+                 {"tools", Json::array({Json{{"name", "check"}, {"input_schema", parameters}}})}},
+            {}),
+        "Messages");
+    auto responses_tool    = function;
+    responses_tool["type"] = "function";
+    check_request(parse_responses_request(Json{{"model", "deepseek"},
+                                               {"input", "Check status."},
+                                               {"tools", Json::array({responses_tool})}},
+                                          {})
+                      .generation,
+                  "Responses");
 }
 
 void check_numeric_echo(const ds::Frontend& frontend, const ninfer::ToolCall& generated,
@@ -827,7 +873,9 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
              {std::pair{R"({"type":"string","pattern":"^\\u{1F600}$"})", "😀"},
               std::pair{R"json({"type":"string","pattern":"(?<part>ready)"})json", "already!"},
               std::pair{R"({"type":"string","pattern":"^\\s$"})", "\u00a0"},
-              std::pair{R"({"type":"string","pattern":"price\\$"})", "price$ confirmed"},
+              std::pair{R"json({"type":"string","pattern":"(?:\\^ready\\$)"})json",
+                        "say ^ready$ now"},
+              std::pair{R"json({"type":"string","pattern":"(?:[a^][$])"})json", "say ^$ now"},
               std::pair{R"({"type":"string","pattern":"^ready|set$"})", "almost set"}}) {
             auto dialect        = make_session(pattern_schema);
             const auto wire     = std::string(head).append("true\">").append(text).append(tail);
@@ -843,6 +891,30 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
         check(anchored_result.tool_issue &&
                   anchored_result.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid,
               "search does not strip the anchors of individual regex alternatives");
+        check_grouped_anchor_admission(frontend);
+        const auto reject_schema = [&](const Json& argument_schema) {
+            try {
+                (void)make_session(argument_schema.dump());
+                check(false, "admitted unsupported anchor in " + argument_schema.dump());
+            } catch (const ninfer::RequestError& failure) {
+                check(failure.kind() == ninfer::RequestErrorKind::InvalidToolSchema &&
+                          std::string_view(failure.what())
+                                  .find("tool 'check' parameter 'action': unsupported pattern "
+                                        "anchor") != std::string_view::npos,
+                      "unsupported nested pattern reports the owning parameter");
+            }
+        };
+        for (const std::string_view pattern :
+             {R"((?=^ready$))", R"((^ready$)|set)", R"((?:(^ready$)))", R"((^ready\$))",
+              R"((ready$))", R"(re^ady)", R"(re$ady)"}) {
+            reject_schema(
+                Json{{"type", "array"}, {"items", {{"type", "string"}, {"pattern", pattern}}}});
+        }
+        auto defined = Json::parse(
+            R"json({"type":"array","items":{"$ref":"#/properties/action/$defs/word"},"$defs":{"word":{"type":"string","pattern":"(?:^ready$)+"}}})json");
+        reject_schema(defined);
+        defined.erase("items");
+        reject_schema(defined);
         constexpr std::string_view grouped = R"json({"type":"string","pattern":"(?:^ready$)"})json";
         const auto grouped_array = std::string(R"({"type":"array","items":)").append(grouped) + '}';
         for (const auto& [pattern_schema, rejected, accepted] :

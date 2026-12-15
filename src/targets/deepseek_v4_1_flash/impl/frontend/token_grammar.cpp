@@ -152,13 +152,29 @@ void structural_schema(Json& schema, bool wrap_refs = false) {
     schema_children(schema, [&](Json& child) { structural_schema(child, wrap_refs); });
 }
 
-// Search padding is safe only when every anchor is at a boundary of a top-level
-// alternative. Otherwise use XGrammar's whole-value match without adding padding.
+// XGrammar drops regex anchors. Lower top-level alternatives to whole-value matches
+// with explicit search padding, or strip the boundary anchors of one enclosing group.
+// Reject any assertion that neither transformation can account for.
 std::string decoded_pattern(std::string_view pattern) {
     constexpr std::string_view any = R"([\s\S]*)";
     std::string result;
     std::size_t start = 0, depth = 0;
     bool in_class = false, end_anchor = false;
+    std::size_t group_body = 1;
+    if (pattern.starts_with("(?:")) {
+        group_body = 3;
+    } else if (pattern.starts_with("(?<") && !pattern.starts_with("(?<=") &&
+               !pattern.starts_with("(?<!")) {
+        const auto name_end = pattern.find('>', 3);
+        if (name_end != std::string_view::npos) { group_body = name_end + 1; }
+    }
+    const bool grouped =
+        pattern.starts_with('(') && group_body < pattern.size() && pattern[group_body] == '^';
+    const auto reject_anchor = [] {
+        throw std::runtime_error(
+            "unsupported pattern anchor: expected a top-level alternative boundary or "
+            "the opening ^ and closing $ of a single unquantified group");
+    };
     const auto append_branch = [&](std::size_t end) {
         auto branch = pattern.substr(start, end - start);
         if (branch.starts_with('^')) {
@@ -177,10 +193,20 @@ std::string decoded_pattern(std::string_view pattern) {
             result.push_back('|');
             start = i + 1;
         }
+        if (grouped && !in_class && c == ')' && depth == 1 &&
+            (!end_anchor || i + 1 != pattern.size())) {
+            reject_anchor();
+        }
         end_anchor = c == '$' && !in_class;
-        if ((end_anchor && (depth != 0 || (i + 1 != pattern.size() && pattern[i + 1] != '|'))) ||
-            (c == '^' && !in_class && (depth != 0 || i != start))) {
-            return std::string(pattern);
+        if (end_anchor) {
+            const auto suffix = pattern.substr(i + 1);
+            if (grouped ? depth != 1 || suffix != ")"
+                        : depth != 0 || (!suffix.empty() && !suffix.starts_with('|'))) {
+                reject_anchor();
+            }
+        } else if (c == '^' && !in_class &&
+                   (grouped ? depth != 1 || i != group_body : depth != 0 || i != start)) {
+            reject_anchor();
         }
         if (c == '\\') {
             if (++i == pattern.size()) { throw std::runtime_error("unfinished pattern escape"); }
@@ -196,6 +222,10 @@ std::string decoded_pattern(std::string_view pattern) {
         }
     }
     if (in_class || depth != 0) { throw std::runtime_error("unclosed pattern class or group"); }
+    if (grouped) {
+        const auto body = pattern.substr(group_body + 1, pattern.size() - group_body - 3);
+        return std::string(pattern.substr(0, group_body)).append(body).append(")");
+    }
     append_branch(pattern.size());
     return result;
 }
@@ -216,21 +246,40 @@ struct Node {
 
 class Assertions {
 public:
-    Assertions(const Json& schema, xgrammar::GrammarCompiler& compiler) {
+    Assertions(const runtime::grammar::ToolDefinition& definition,
+               xgrammar::GrammarCompiler& compiler) {
+        const auto& schema = definition.parameters;
         if (!has_assertions(schema)) { return; }
         auto wrapped = schema;
         structural_schema(wrapped, true);
         std::map<const Json*, std::size_t> seen;
-        const auto compile = [&](auto&& self, const Json& current) -> std::size_t {
+        std::vector<std::pair<const Json*, std::string_view>> definitions;
+        const auto regex = [&](const Json& pattern, std::string_view parameter) {
+            try {
+                return decoded_pattern(pattern.get_ref<const std::string&>());
+            } catch (const std::runtime_error& error) {
+                throw std::runtime_error(
+                    "tool '" + definition.name + "' parameter '" +
+                    std::string(parameter.empty() ? "<arguments>" : parameter) +
+                    "': " + error.what());
+            }
+        };
+        const auto compile = [&](auto&& self, const Json& current,
+                                 std::string_view parameter) -> std::size_t {
             if (const auto it = seen.find(&current); it != seen.end()) { return it->second; }
             const auto index = nodes_.size();
             seen.emplace(&current, index);
             nodes_.emplace_back();
             if (!current.is_object()) { return index; }
+            for (const char* key : {"$defs", "definitions"}) {
+                if (const auto defs = current.find(key); defs != current.end()) {
+                    for (const auto& child : *defs) { definitions.emplace_back(&child, parameter); }
+                }
+            }
             Node node;
             if (current.contains("pattern")) {
-                node.pattern = compiler.CompileGrammar(xgrammar::Grammar::FromRegex(
-                    decoded_pattern(current["pattern"].get_ref<const std::string&>())));
+                node.pattern = compiler.CompileGrammar(
+                    xgrammar::Grammar::FromRegex(regex(current["pattern"], parameter)));
             } else if (current.contains("format")) {
                 node.format         = current["format"].get<std::string>();
                 node.format_matcher = compiler.CompileGrammar(xgrammar::Grammar::FromRegex(
@@ -244,22 +293,24 @@ public:
             }
             if (current.contains("$ref")) {
                 const auto ref = current["$ref"].get<std::string>();
-                node.ref       = self(self, schema.at(Json::json_pointer(ref.substr(1))));
+                node.ref = self(self, schema.at(Json::json_pointer(ref.substr(1))), parameter);
             }
             if (current.contains("properties")) {
                 for (const auto& [key, child] : current["properties"].items()) {
-                    node.properties.emplace(key, self(self, child));
+                    node.properties.emplace(key,
+                                            self(self, child, parameter.empty() ? key : parameter));
                 }
             }
             if (current.contains("additionalProperties")) {
-                node.additional = self(self, current["additionalProperties"]);
+                node.additional = self(self, current["additionalProperties"],
+                                       parameter.empty() ? "*" : parameter);
             }
             if (current.contains("prefixItems")) {
                 for (const auto& child : current["prefixItems"]) {
-                    node.prefix_items.push_back(self(self, child));
+                    node.prefix_items.push_back(self(self, child, parameter));
                 }
             }
-            if (current.contains("items")) { node.items = self(self, current["items"]); }
+            if (current.contains("items")) { node.items = self(self, current["items"], parameter); }
             if (current.contains("anyOf")) {
                 for (const auto& branch : current["anyOf"]) {
                     auto shape = branch;
@@ -275,13 +326,26 @@ public:
                         compiler.CompileGrammar(xgrammar::Grammar::FromJSONSchema(
                             shape.dump(), true, std::nullopt, std::nullopt, false, std::nullopt,
                             false, true, true)),
-                        self(self, branch));
+                        self(self, branch, parameter));
                 }
             }
             nodes_[index] = std::move(node);
             return index;
         };
-        (void)compile(compile, schema);
+        (void)compile(compile, schema, {});
+        // Check anchors in unused definitions too, without compiling their matchers.
+        // Referenced definitions were checked above in the context of their owning parameter.
+        const auto check_unused = [&](auto&& self, const Json& current,
+                                      std::string_view parameter) -> void {
+            if (!current.is_object() || seen.contains(&current)) { return; }
+            if (const auto pattern = current.find("pattern"); pattern != current.end()) {
+                (void)regex(*pattern, parameter);
+            }
+            schema_children(current, [&](const Json& child) { self(self, child, parameter); });
+        };
+        for (const auto& [schema_node, parameter] : definitions) {
+            check_unused(check_unused, *schema_node, parameter);
+        }
     }
 
     [[nodiscard]] std::optional<ArgumentError> check(std::string_view wire) const {
@@ -496,7 +560,7 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
                                         false);
         try {
             for (const auto& definition : definitions) {
-                plan->assertions.emplace_back(definition.parameters, bytes);
+                plan->assertions.emplace_back(definition, bytes);
                 describe_schema(description[definition.name], definition.parameters,
                                 definition.parameters, {}, false, {});
             }
