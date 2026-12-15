@@ -1164,6 +1164,16 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         throw std::invalid_argument("generated-token budget has an invalid limit reason");
     }
 
+    if (impl_->score_reasoning) {
+        return preview_round<true>(tokens, budget_remaining, limit_reason);
+    }
+    return preview_round<false>(tokens, budget_remaining, limit_reason);
+}
+
+template <bool ScoreReasoning>
+runtime::OutputDecision OutputSession::preview_round(std::span<const TokenId> tokens,
+                                                     std::uint32_t budget_remaining,
+                                                     FinishReason limit_reason) {
     impl_->preview_state  = impl_->state;
     impl_->preview_replay = impl_->replay;
     impl_->reasoning_history.resize(impl_->committed_reasoning_size);
@@ -1178,11 +1188,11 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
     bool saw_tool_region = in_tool_region(impl_->state, impl_->tool_output_enabled);
 
     impl_->preview_channels.clear();
-    if (impl_->score_reasoning) { impl_->preview_marker_steps.clear(); }
+    if constexpr (ScoreReasoning) { impl_->preview_marker_steps.clear(); }
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               bool reject_generated_round = false) {
         impl_->preview_channels.resize(count);
-        if (impl_->score_reasoning) {
+        if constexpr (ScoreReasoning) {
             impl_->preview_flush_marker_scores = reason != FinishReason::StopString;
         }
         impl_->preview_ignored_framing.resize(count);
@@ -1283,11 +1293,14 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                                     token == impl_->reasoning_end_token;
         const bool forced_close   = semantic_close && !stop_token;
         if (semantic_close) { impl_->preview_reasoning_closes.back() = 1; }
-        const auto previous_marker_bytes = impl_->score_reasoning && was_reasoning
-                                               ? impl_->preview_state.think_marker_pending.size()
-                                               : 0;
-        const bool flush_before_close    = was_reasoning && token == impl_->reasoning_end_token &&
-                                           impl_->preview_state.reasoning_limit.budget_tokens != 0;
+        std::size_t previous_marker_bytes = 0;
+        if constexpr (ScoreReasoning) {
+            if (was_reasoning) {
+                previous_marker_bytes = impl_->preview_state.think_marker_pending.size();
+            }
+        }
+        const bool flush_before_close = was_reasoning && token == impl_->reasoning_end_token &&
+                                        impl_->preview_state.reasoning_limit.budget_tokens != 0;
         if (flush_before_close) {
             flush_reasoning_fragments(impl_->preview_state, impl_->policy, impl_->preview_output,
                                       count, &match, impl_->tool_output_enabled);
@@ -1315,26 +1328,27 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                                stop_token && !impl_->policy.publish_stop_token, impl_->raw,
                                impl_->tool_output_enabled);
         impl_->preview_channels.push_back(channel);
-        if (impl_->score_reasoning && was_reasoning &&
-            (!stop_token || impl_->policy.publish_stop_token || match.found)) {
-            using MarkerScores   = Impl::MarkerScores;
-            const auto remainder = kThinkClose.substr(previous_marker_bytes);
-            // The marker has no interior '<', so a carried prefix either survives
-            // whole, completes, or is released whole (possibly starting a fresh prefix).
-            // Non-ASCII bytes, even if UTF-8 buffering hides them, cannot extend it.
-            auto previous = MarkerScores::Keep;
-            if (previous_marker_bytes != 0) {
-                if (!flush_before_close && bytes.starts_with(remainder)) {
-                    previous = MarkerScores::Drop;
-                } else if (flush_before_close || at_reasoning_limit ||
-                           !remainder.starts_with(bytes)) {
-                    previous = MarkerScores::Release;
+        if constexpr (ScoreReasoning) {
+            if (was_reasoning && (!stop_token || impl_->policy.publish_stop_token || match.found)) {
+                using MarkerScores   = Impl::MarkerScores;
+                const auto remainder = kThinkClose.substr(previous_marker_bytes);
+                // The marker has no interior '<', so a carried prefix either survives
+                // whole, completes, or is released whole (possibly starting a fresh prefix).
+                // Non-ASCII bytes, even if UTF-8 buffering hides them, cannot extend it.
+                auto previous = MarkerScores::Keep;
+                if (previous_marker_bytes != 0) {
+                    if (!flush_before_close && bytes.starts_with(remainder)) {
+                        previous = MarkerScores::Drop;
+                    } else if (flush_before_close || at_reasoning_limit ||
+                               !remainder.starts_with(bytes)) {
+                        previous = MarkerScores::Release;
+                    }
                 }
-            }
-            const bool defer = channel == OutputChannel::Reasoning &&
-                               impl_->preview_state.think_marker_pending.ends_with(bytes);
-            if (defer || previous != MarkerScores::Keep) {
-                impl_->preview_marker_steps.push_back({index, previous, defer});
+                const bool defer = channel == OutputChannel::Reasoning &&
+                                   impl_->preview_state.think_marker_pending.ends_with(bytes);
+                if (defer || previous != MarkerScores::Keep) {
+                    impl_->preview_marker_steps.push_back({index, previous, defer});
+                }
             }
         }
         if (impl_->preview_replay.enabled && !impl_->preview_replay.reference) {
@@ -1505,17 +1519,6 @@ void OutputSession::settle_reasoning_logprobs(std::vector<TokenLogprob>& records
         if (impl_->preview_flush_marker_scores) { release(); }
         pending.clear();
     }
-}
-
-runtime::PublishedOutput OutputSession::flush_retry_reasoning() {
-    runtime::PublishedOutput tail;
-    if (!in_reasoning() || impl_->state.terminal) { return tail; }
-    terminalize(impl_->state, impl_->policy, tail, 0, impl_->tool_output_enabled);
-    if (!impl_->pending_marker_scores.empty()) {
-        if (tail.empty()) { throw std::logic_error("held marker scores have no reasoning text"); }
-        tail.back().logprobs = std::move(impl_->pending_marker_scores);
-    }
-    return tail;
 }
 
 ReasoningReplayPublication OutputSession::filter_reasoning_replay(runtime::PublishedOutput output,

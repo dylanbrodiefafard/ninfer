@@ -1213,7 +1213,8 @@ void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tok
     check(outcome.error.empty() && outcome.result.recovery.attempts == 1 &&
               outcome.result.recovery.cycle_exclusions == 2 * threshold - 1 &&
               outcome.result.recovery.discarded_reasoning_tokens == threshold + 1 &&
-              outcome.result.reasoning.find("\ufffd\n\n") != std::string::npos &&
+              outcome.result.reasoning.find("\n\n") != std::string::npos &&
+              outcome.result.reasoning.find("\ufffd\n\n") == std::string::npos &&
               outcome.result.content == "4",
           "sustained cycle exclusions must retry before the cap, and the next attempt starts at "
           "zero");
