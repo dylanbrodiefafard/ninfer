@@ -1834,9 +1834,9 @@ private:
         request->attempt_cycle_exclusions = 0;
         request->exclusion_positions      = {};
         publish_recovery(request, RecoveryEventKind::RetryStarted, request->recovery_cause);
-        // The failed attempt may end mid-word. Keep it visible, but do not
-        // concatenate the new attempt onto that unfinished word in SSE/JSON.
-        if (!request->reasoning.empty()) {
+        // Separate reasoning attempts without resuming the reasoning channel for the terminal
+        // text-only attempt: already published prose may have closed the reasoning item.
+        if (!request->tool_escalation && !request->reasoning.empty()) {
             PublishedOutput separator;
             separator.push_back(OutputDelta{OutputChannel::Reasoning, "\n\n"});
             append_output(request, std::move(separator));

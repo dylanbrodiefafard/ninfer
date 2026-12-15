@@ -783,18 +783,23 @@ struct Outcome {
     std::string error;
     std::optional<ninfer::RequestErrorKind> error_kind;
     std::vector<ninfer::RecoveryEvent> events;
+    std::vector<ninfer::OutputDelta> deltas;
 };
 
 class RecoverySink final : public ninfer::OutputSink {
 public:
-    explicit RecoverySink(std::vector<ninfer::RecoveryEvent>& events) : events_(events) {}
+    explicit RecoverySink(Outcome& outcome) : outcome_(outcome) {}
 
-    void publish(ninfer::OutputDelta) override {}
+    void publish(ninfer::OutputDelta delta) override {
+        outcome_.deltas.push_back(std::move(delta));
+    }
 
-    void recovery_event(const ninfer::RecoveryEvent& event) override { events_.push_back(event); }
+    void recovery_event(const ninfer::RecoveryEvent& event) override {
+        outcome_.events.push_back(event);
+    }
 
 private:
-    std::vector<ninfer::RecoveryEvent>& events_;
+    Outcome& outcome_;
 };
 
 enum class CancelRetry { No, Prefill, Settlement };
@@ -802,7 +807,8 @@ enum class CancelRetry { No, Prefill, Settlement };
 Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::PromptInput& input,
             rt::ReasoningLimitAction action, std::optional<std::uint32_t> thinking_budget = {},
             const ninfer::PromptInput* follow_up = nullptr, const ninfer::StopPolicy& stop = {},
-            std::uint32_t output_tokens = 20000, CancelRetry cancel_retry = CancelRetry::No) {
+            std::uint32_t output_tokens = 20000, CancelRetry cancel_retry = CancelRetry::No,
+            ninfer::OutputDelivery delivery = ninfer::OutputDelivery::TerminalOnly) {
     std::latch retry_gate(1);
     if (cancel_retry == CancelRetry::Prefill) { program.retry_prefill_gate = &retry_gate; }
     if (cancel_retry == CancelRetry::Settlement) { program.rejected_retry_gate = &retry_gate; }
@@ -844,13 +850,14 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
         return requested;
     });
 
-    RecoverySink sink(outcome.events);
+    RecoverySink sink(outcome);
 
     const auto submit = [&](const ninfer::PromptInput& chat, ninfer::OutputSink* output) {
         auto prompt        = frontend.prepare(chat);
         const auto summary = prompt.summary();
         return executor
-            .submit(std::move(prompt), summary, 0.0, request, ninfer::OutputDelivery::TerminalOnly)
+            .submit(std::move(prompt), summary, 0.0, request,
+                    output ? delivery : ninfer::OutputDelivery::TerminalOnly)
             .wait(output, cancel);
     };
     try {
@@ -1232,6 +1239,35 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                       capped_nudge.prefilled.size() == 2,
                   "a capped poll must escalate and exhaust only if the text-only attempt fails: " +
                       weak.error);
+
+            const auto first_thought = tokenizer.encode_trusted("Check once.");
+            ScriptProgram affirmed_after_close;
+            affirmed_after_close.attempts = {concat({first_thought, candidate}),
+                                             program.attempts.front()};
+            const auto affirmed           = run(frontend, affirmed_after_close, poll,
+                                                rt::ReasoningLimitAction::Close, thought_tokens);
+            const auto& affirmed_result   = affirmed.result;
+            const auto& affirmed_stats    = affirmed_result.reasoning_limit;
+            check(affirmed.error.empty() && affirmed_result.tool_calls.size() == 1 &&
+                      affirmed_result.tool_calls.front().name == repeated.name &&
+                      affirmed_result.tool_calls.front().arguments_json ==
+                          repeated.arguments_json &&
+                      affirmed_result.recovery.outcome == ninfer::RecoveryOutcome::AffirmedRepeat &&
+                      affirmed_result.recovery.attempts == 1 &&
+                      affirmed_result.recovery.discarded_tool_calls == 1 &&
+                      trigger_count(affirmed, "tool_loop_nudge") == 1 &&
+                      trigger_count(affirmed, "tool_loop_escalation") == 0 &&
+                      affirmed_after_close.prefilled.size() == 2,
+                  "a nudge that reaches its reasoning cap must still publish the affirmed poll: " +
+                      affirmed.error);
+            check(affirmed_stats.forced_closes == 1 &&
+                      affirmed_stats.used_tokens == thought_tokens &&
+                      affirmed_stats.prior_attempt_tokens == first_thought.size() &&
+                      affirmed_stats.total_used_tokens() == first_thought.size() + thought_tokens &&
+                      affirmed_result.reasoning_tokens == affirmed_stats.total_used_tokens() &&
+                      affirmed_result.recovery.discarded_reasoning_tokens == first_thought.size() &&
+                      affirmed_result.reasoning == "Check once.\n\n" + thought,
+                  "the nudged attempt must get a fresh allowance and account for both attempts");
             auto next = poll;
             next.messages.push_back(text_message(ninfer::ChatRole::Assistant, "Result pending."));
             next.messages.push_back(
@@ -1285,6 +1321,38 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
     }
     const auto candidate = concat(
         {Tokens{fi::kThinkCloseToken}, tokenizer.encode_trusted(call), Tokens{fi::kEosToken}});
+    // Prose before the rejected DSML batch closes the reasoning item in streaming clients.
+    const auto prose_before_call =
+        concat({tokenizer.encode_trusted(thought), Tokens{fi::kThinkCloseToken},
+                tokenizer.encode_trusted("I'll check again."), tokenizer.encode_trusted(call),
+                Tokens{fi::kEosToken}});
+    for (const auto cap : {std::optional<std::uint32_t>{}, std::optional{thought_tokens}}) {
+        ScriptProgram streaming;
+        streaming.attempts = {prose_before_call, answer};
+        const auto streamed =
+            run(frontend, streaming, poll, rt::ReasoningLimitAction::Close, cap, nullptr, {}, 20000,
+                CancelRetry::No, ninfer::OutputDelivery::Streaming);
+        std::string reasoning;
+        std::string content;
+        bool reasoning_after_prose = false;
+        for (const auto& delta : streamed.deltas) {
+            if (delta.channel == ninfer::OutputChannel::Reasoning) {
+                reasoning_after_prose |= !content.empty();
+                reasoning += delta.text;
+            } else {
+                content += delta.text;
+            }
+        }
+        check(streamed.error.empty() && streamed.result.tool_calls.empty() &&
+                  streamed.result.recovery.outcome == ninfer::RecoveryOutcome::ToolFreeAnswer &&
+                  streamed.result.reasoning_limit.forced_closes == (cap ? 1U : 0U) &&
+                  content.starts_with("I'll check again.") &&
+                  content.ends_with("Result pending.") && !reasoning_after_prose &&
+                  reasoning == thought && streamed.result.reasoning == reasoning &&
+                  streamed.result.content == content,
+              "tool-free escalation must continue streamed prose without resuming reasoning: " +
+                  streamed.error);
+    }
     const auto escalated_prompt =
         expected_retry(frontend, poll, poll.messages[1].tool_calls,
                        rt::GenerationRecoveryNotice::ToolLoopEscalation, false);
@@ -1735,7 +1803,7 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
     auto peer         = submit(peer_input, false);
     release.reset();
     Outcome verified;
-    RecoverySink sink(verified.events);
+    RecoverySink sink(verified);
     verified.result                = branch.wait(&sink, {});
     const auto other               = peer.wait(nullptr, {});
     const auto* verification_issue = get_issue(verified);

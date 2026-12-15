@@ -575,12 +575,12 @@ ninfer_add_test(ninfer_json_input_test
 ninfer_add_test(ninfer_openai_schema_test
   SOURCES test_openai_schema.cpp
   LIBRARIES ninfer_serve)
-ninfer_add_test(ninfer_chat_logprobs_http_test
-  SOURCES test_chat_logprobs_http.cpp
+ninfer_add_test(ninfer_serve_stream_http_test
+  SOURCES test_serve_stream_http.cpp
   LIBRARIES ninfer_serve CUDA::cudart)
-target_include_directories(ninfer_chat_logprobs_http_test PRIVATE
+target_include_directories(ninfer_serve_stream_http_test PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
-set_tests_properties(ninfer_chat_logprobs_http_test PROPERTIES LABELS cpu TIMEOUT 20)
+set_tests_properties(ninfer_serve_stream_http_test PROPERTIES LABELS cpu TIMEOUT 20)
 ninfer_add_test(ninfer_responses_schema_test
   SOURCES test_responses_schema.cpp
   LIBRARIES ninfer_serve)
