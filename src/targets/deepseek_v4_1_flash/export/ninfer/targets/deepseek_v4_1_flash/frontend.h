@@ -132,6 +132,8 @@ public:
     [[nodiscard]] std::span<const std::optional<OutputChannel>>
     preview_token_channels() const noexcept;
     [[nodiscard]] runtime::PublishedOutput commit_preview() noexcept;
+    // Retires only the committed reasoning tail of an attempt being abandoned.
+    [[nodiscard]] runtime::PublishedOutput flush_retry_reasoning();
     [[nodiscard]] ReasoningReplayPublication
     filter_reasoning_replay(runtime::PublishedOutput output, FinishReason reason,
                             bool caller_terminated);

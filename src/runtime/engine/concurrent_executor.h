@@ -887,6 +887,19 @@ private:
         attach(OutputChannel::Content, records.content);
     }
 
+    [[nodiscard]] PublishedOutput commit_output_preview(const std::shared_ptr<Request>& request,
+                                                        ChannelLogprobs records = {}) {
+        if constexpr (requires { request->output.settle_reasoning_logprobs(records.reasoning); }) {
+            if (request->options.output.top_logprobs) {
+                request->output.settle_reasoning_logprobs(records.reasoning);
+            }
+        }
+        auto published = request->output.commit_preview();
+        commit_reasoning_limit_provenance(request, records);
+        attach_token_logprobs(published, std::move(records));
+        return published;
+    }
+
     void append_output(const std::shared_ptr<Request>& request, PublishedOutput output,
                        bool notify = true, bool release_replacement = false) {
         if (request->nonthinking_recovery && request->recovery.attempts != 0 &&
@@ -1239,7 +1252,7 @@ private:
         if (!request->output.terminal()) {
             (void)request->output.preview_terminal(FinishReason::Cancelled);
             record_tool_truncation(request);
-            auto published = request->output.commit_preview();
+            auto published = commit_output_preview(request);
             (void)filter_reasoning_replay(request, published, FinishReason::Cancelled);
             append_output(request, std::move(published), false);
         }
@@ -1824,6 +1837,7 @@ private:
         }
         published = std::move(reasoning);
         append_output(request, std::move(published));
+        append_output(request, request->output.flush_retry_reasoning());
         request->recovery.discarded_tool_calls +=
             static_cast<std::uint32_t>(request->output.tool_calls().size());
         request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
@@ -2132,7 +2146,7 @@ private:
             (void)request->output.preview_terminal(FinishReason::Cancelled);
             record_tool_truncation(request);
             instance_.program->resolve_prefill_lane(lane, true);
-            auto published = request->output.commit_preview();
+            auto published = commit_output_preview(request);
             (void)filter_reasoning_replay(request, published, FinishReason::Cancelled);
             append_output(request, std::move(published), false);
             complete_success(request, FinishReason::Cancelled);
@@ -2162,9 +2176,7 @@ private:
         ChannelLogprobs token_logprobs =
             collect_token_logprobs(*request, round.logprobs, 0, tokens);
         observe_repetition(request, tokens);
-        auto published = request->output.commit_preview();
-        commit_reasoning_limit_provenance(request, token_logprobs);
-        attach_token_logprobs(published, std::move(token_logprobs));
+        auto published = commit_output_preview(request, std::move(token_logprobs));
         if (!decision.finished()) { synchronize_stop_suppression(request, lane); }
         if (!request->first_token) { request->first_token = Clock::now(); }
         if (recover_reasoning_limit(request, published, decision.finish_reason)) { return true; }
@@ -4841,9 +4853,7 @@ private:
                 }
                 observe_repetition(request, row_tokens);
             }
-            auto published = request->output.commit_preview();
-            commit_reasoning_limit_provenance(request, token_logprobs);
-            attach_token_logprobs(published, std::move(token_logprobs));
+            auto published = commit_output_preview(request, std::move(token_logprobs));
             if (!terminal[row]) { synchronize_stop_suppression(request, lane); }
             if (!request->first_token && accepted[row] != 0) {
                 request->first_token = Clock::now();

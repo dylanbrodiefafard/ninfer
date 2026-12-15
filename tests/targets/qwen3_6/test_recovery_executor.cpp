@@ -146,6 +146,7 @@ FrontendResources resources() {
                                                         added(22, "preface"),
                                                         added(23, "call"),
                                                         added(24, "a <"),
+                                                        added(26, "think"),
                                                         added(30, "user\n"),
                                                         added(31, "assistant\n"),
                                                         added(32, "\n"),
@@ -2274,8 +2275,10 @@ int run_repeated_answer(Frontend& frontend) {
 class ReasoningBoundaryProgram final : public ProbeProgram {
 public:
     std::vector<TokenId> first_attempt;
-    bool pause_for_cancel = false;
-    bool repeat_on_retry  = false;
+    bool pause_for_cancel     = false;
+    bool repeat_on_retry      = false;
+    bool capture_logprobs     = false;
+    std::uint32_t batch_limit = 192;
     std::vector<std::vector<TokenId>> retry_attempts;
     std::vector<ninfer::ResolvedSamplingParameters> attempt_sampling;
     std::atomic<std::uint32_t> active_attempt{0};
@@ -2309,6 +2312,7 @@ public:
         result.complete                = true;
         result.processed_prompt_tokens = 1;
         result.round.tokens            = std::span<const TokenId>(tokens_.data(), 1);
+        result.round.logprobs          = logprobs();
         result.summary.prompt_tokens   = prompt.summary().prompt_tokens;
         return result;
     }
@@ -2319,8 +2323,9 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
         }
         const auto remaining = current_.size() - emitted_;
-        auto batch           = remaining <= 192 ? remaining : 64;
-        const bool excluded  = cycle_escape_enabled_ && emitted_ <= scripted_cycle_exclusions;
+        auto batch = std::min<std::size_t>(remaining <= 192 ? remaining : 64, batch_limit);
+        const bool excluded =
+            cycle_escape_enabled_ && prefill_count == 1 && emitted_ <= scripted_cycle_exclusions;
         if (excluded) { batch = 1; }
         if (retry_batch_limit != 0 && prefill_count > 1) {
             batch = std::min<std::size_t>(batch, retry_batch_limit);
@@ -2329,6 +2334,7 @@ public:
             std::min<std::size_t>(batch, budgets.front().generated_tokens_remaining));
         std::copy_n(current_.begin() + emitted_, count_, tokens_.begin());
         return {.tokens           = std::span<const TokenId>(tokens_.data(), count_),
+                .logprobs         = logprobs(),
                 .row_counts       = std::span<const std::int32_t>(&count_, 1),
                 .row_stride       = static_cast<std::uint32_t>(count_),
                 .cycle_exclusions = {excluded}};
@@ -2341,13 +2347,89 @@ public:
         emitted_ += accepted.front();
         committed_tokens.store(emitted_);
     }
+
 private:
+    ninfer::runtime::RoundLogprobs logprobs() {
+        return capture_logprobs
+                   ? ninfer::runtime::RoundLogprobs{logprob_values_, top_ids_, top_values_}
+                   : ninfer::runtime::RoundLogprobs{};
+    }
+
+    std::array<float, 192> logprob_values_ = [] {
+        std::array<float, 192> values;
+        values.fill(-0.25F);
+        return values;
+    }();
+    std::array<TokenId, std::size_t{192} * ninfer::kMaximumTopLogprobs> top_ids_{};
+    std::array<float, std::size_t{192} * ninfer::kMaximumTopLogprobs> top_values_{};
     std::vector<TokenId> current_;
     bool cycle_escape_enabled_ = false;
     std::size_t emitted_       = 0;
     std::array<TokenId, 192> tokens_{};
     std::int32_t count_ = 0;
 };
+
+int run_split_reasoning_marker_scores(Frontend& frontend) {
+    class Sink final : public ninfer::OutputSink {
+    public:
+        std::vector<ninfer::OutputDelta> reasoning;
+
+        void publish(ninfer::OutputDelta delta) override {
+            if (delta.channel == ninfer::OutputChannel::Reasoning) {
+                reasoning.push_back(std::move(delta));
+            }
+        }
+    };
+
+    struct Case {
+        std::vector<TokenId> script;
+        std::vector<TokenId> expected;
+        std::string_view released_text;
+    };
+
+    const std::array cases{
+        Case{{0, 1000 + '<', 1000 + '/', 26, 1000 + '>', 15, 6}, {0}, ""},
+        Case{{0, 1000 + '<', 1000 + '/', 26, 0, 248069, 15, 6},
+             {0, 1000 + '<', 1000 + '/', 26, 0},
+             "</thinkx"},
+        Case{{0, 1000 + '<', 1000 + '/', 26}, {0, 1000 + '<', 1000 + '/', 26}, "</think"},
+    };
+    int failures = 0;
+    for (const auto& test : cases) {
+        ReasoningBoundaryProgram program;
+        program.lifecycle_retries = true;
+        program.script            = CacheCase::AdmitRamHit;
+        program.first_attempt     = test.script;
+        program.batch_limit       = 1;
+        program.capture_logprobs  = true;
+        ProbeLoaded loaded{frontend};
+        RecoveryProbe instance{.program = &program, .loaded = &loaded};
+        auto engine                = engine_options();
+        engine.generation_recovery = false;
+        ninfer::runtime::ConcurrentExecutor<RecoveryProbe> executor(instance, engine);
+        auto prompt        = frontend.prepare(thinking_input());
+        const auto summary = prompt.summary();
+        ninfer::runtime::ResolvedRequestOptions options;
+        options.execution.allow_prefix_reuse      = false;
+        options.execution.requested_output_tokens = static_cast<std::uint32_t>(test.script.size());
+        options.output.top_logprobs               = 0;
+        auto submission = executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                                          ninfer::OutputDelivery::Streaming);
+        Sink sink;
+        const auto result = submission.wait(&sink, {});
+        std::vector<TokenId> scores;
+        scores.reserve(result.reasoning_logprobs.size());
+        for (const auto& record : result.reasoning_logprobs) { scores.push_back(record.token); }
+        failures += check(scores == test.expected &&
+                              sink.reasoning.size() == (test.released_text.empty() ? 1U : 2U) &&
+                              sink.reasoning.back().text ==
+                                  (test.released_text.empty() ? "x" : test.released_text) &&
+                              sink.reasoning.back().logprobs.size() ==
+                                  (test.released_text.empty() ? 1U : test.expected.size() - 1),
+                          "split marker scores did not wait for the commit that resolved them");
+    }
+    return failures;
+}
 
 int run_reasoning_budget_retry(Frontend& frontend) {
     enum class Mode { Useful, CappedNonempty, EmptyReplacement, NaturalClose, CallerStop };
@@ -5496,6 +5578,7 @@ int main(int argc, char** argv) {
         failures += run_retained_reclaim(frontend, RetainedReclaimProgram::Case::PartialReuse);
         failures += run_admission_credit_eviction(frontend);
         failures += run_reasoning_budget_close(frontend);
+        failures += run_split_reasoning_marker_scores(frontend);
         failures += run_limited_recovery_policy(frontend);
         failures += run_reasoning_budget_retry(frontend);
         failures += run_repeated_answer(frontend);
