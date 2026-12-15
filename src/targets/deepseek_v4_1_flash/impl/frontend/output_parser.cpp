@@ -105,7 +105,7 @@ std::optional<Parameter> parameter(std::string_view segment) {
 struct JsonIssue {
     std::string_view reason;
     std::size_t offset;
-    bool duplicate = false;
+    ToolGrammarIssue cause;
 };
 
 // SAX supplies decoded strings but no key position. Resolve the offending string ordinal
@@ -121,7 +121,7 @@ std::size_t string_offset(std::string_view wire, std::size_t ordinal) {
     throw std::logic_error("JSON SAX string position is outside its input");
 }
 
-class ArgumentJsonSyntax {
+class ArgumentJsonValidator {
 public:
     using Json = nlohmann::json;
 
@@ -135,8 +135,9 @@ public:
 
     bool number_float(Json::number_float_t /*value*/, const Json::string_t& literal) {
         // A plain integer classified as a double overflowed the native JSON integer range.
-        oversized_integer_ = literal.find_first_of(".eE") == std::string::npos;
-        return !oversized_integer_;
+        if (literal.find_first_of(".eE") != std::string::npos) { return true; }
+        issue_ = JsonIssue{"JSON integer outside native range", 0, ToolGrammarIssue::SchemaInvalid};
+        return false;
     }
 
     bool string(Json::string_t& /*value*/) {
@@ -169,22 +170,27 @@ public:
     }
 
     bool parse_error(std::size_t position, const std::string& /*token*/,
-                     const nlohmann::detail::exception& /*error*/) {
-        error_offset_ = position - 1;
+                     const nlohmann::detail::exception& error) {
+        // nlohmann reports non-finite JSON numbers as out_of_range.406, not a syntax error.
+        constexpr int number_overflow = 406;
+        issue_ = error.id == number_overflow
+                     ? JsonIssue{"JSON number outside finite binary64 range", position - 1,
+                                 ToolGrammarIssue::SchemaInvalid}
+                     : JsonIssue{"invalid embedded JSON syntax", position - 1,
+                                 ToolGrammarIssue::FramingMismatch};
         return false;
     }
 
     [[nodiscard]] static std::optional<JsonIssue> check(std::string_view value) {
-        ArgumentJsonSyntax parser;
+        ArgumentJsonValidator parser;
         if (!Json::sax_parse(value, &parser)) {
-            if (parser.oversized_integer_) {
-                return JsonIssue{"JSON integer outside native range", 0};
-            }
-            return JsonIssue{"invalid embedded JSON syntax or number", parser.error_offset_};
+            if (!parser.issue_) { throw std::logic_error("missing JSON validation issue"); }
+            return parser.issue_;
         }
         if (parser.duplicate_ordinal_) {
             return JsonIssue{"duplicate nested JSON member",
-                             string_offset(value, *parser.duplicate_ordinal_), true};
+                             string_offset(value, *parser.duplicate_ordinal_),
+                             ToolGrammarIssue::SchemaInvalid};
         }
         return {};
     }
@@ -192,9 +198,8 @@ public:
 private:
     std::vector<std::set<std::string>> objects_;
     std::optional<std::size_t> duplicate_ordinal_;
-    std::size_t error_offset_ = 0;
-    std::size_t strings_      = 0;
-    bool oversized_integer_   = false;
+    std::optional<JsonIssue> issue_;
+    std::size_t strings_ = 0;
 };
 
 bool valid_utf8(std::string_view bytes) {
@@ -577,10 +582,9 @@ OutputParser::Scan OutputParser::scan_block(OutputPublication& out) {
                 return fail(out, "invalid UTF-8 in DSML argument", segment_, parsed->name);
             }
             if (!parsed->is_string) {
-                if (const auto issue = ArgumentJsonSyntax::check(parsed->value)) {
+                if (const auto issue = ArgumentJsonValidator::check(parsed->value)) {
                     return fail(out, issue->reason, value_at + issue->offset, parsed->name,
-                                issue->duplicate ? ToolGrammarIssue::SchemaInvalid
-                                                 : ToolGrammarIssue::FramingMismatch);
+                                issue->cause);
                 }
             }
             call_arguments_.push_back(

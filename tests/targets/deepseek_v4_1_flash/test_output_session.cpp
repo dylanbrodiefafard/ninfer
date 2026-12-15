@@ -173,17 +173,18 @@ void check_numeric_echo(const ds::Frontend& frontend, const ninfer::ToolCall& ge
     const auto context = ninfer::runtime::GenerationRecoveryContext::analyze(repeated);
     auto proposal      = generated;
     proposal.arguments_json =
-        R"({"action":[1,18446744073709551615,-9223372036854775808,1.7976931348623157e308]})";
+        R"({"action":[1,18446744073709551615,-9223372036854775808,1.7976931348623157e308,1e308]})";
     using Action      = ninfer::runtime::ToolCycleAction;
     const auto action = [&] {
         return context ? context->tool_cycle_action(std::span(&proposal, 1), {}, 0, {}).action
                        : Action::Publish;
     };
     check(action() == Action::Nudge, "equal numeric values match despite different JSON spellings");
-    proposal.arguments_json = R"({"action":[1,-1,-9223372036854775808,1.7976931348623157e308]})";
+    proposal.arguments_json =
+        R"({"action":[1,-1,-9223372036854775808,1.7976931348623157e308,1e308]})";
     check(action() == Action::Publish, "an unsigned integer does not match signed wraparound");
     proposal.arguments_json =
-        R"({"action":[1,18446744073709551615.0,-9223372036854775808,1.7976931348623157e308]})";
+        R"({"action":[1,18446744073709551615.0,-9223372036854775808,1.7976931348623157e308,1e308]})";
     check(action() == Action::Publish, "a rounded float does not match a different exact integer");
 }
 
@@ -777,10 +778,12 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
             return tokenizer.encode_trusted(head + "false\">" + std::string(wire) + tail);
         };
         for (const auto& [number_schema, wire] :
-             {std::pair{R"({"type":"number"})", "1.7976931348623158e308"},
-              std::pair{
-                  R"({"type":"array","items":{"type":"number"}})",
-                  "[100e-2,18446744073709551615,-9223372036854775808,1.7976931348623158e308]"}}) {
+             {std::pair{R"({"type":"number"})", "0.1e309"},
+              std::pair{R"({"type":"number"})", "1.797693134862315807e308"},
+              std::pair{R"({"type":"number","minimum":1e20})", "100000000000000000000.0"},
+              std::pair{R"({"type":"array","items":{"type":"number"}})",
+                        "[100e-2,18446744073709551615,-9223372036854775808,"
+                        "1.797693134862315807e308,0.1e309]"}}) {
             auto numbers = make_session(number_schema);
             const auto result =
                 run_masked(numbers, concat({nested_wire(wire), Tokens{fi::kEosToken}}));
@@ -792,6 +795,18 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
             if (numbers.tool_calls().size() == 1 && expected.at("action").is_array()) {
                 check_numeric_echo(frontend, numbers.tool_calls().front(), expected);
             }
+        }
+
+        for (const auto& [integer_schema, wire] :
+             {std::pair{R"({"type":"integer"})", "18446744073709551616"},
+              std::pair{R"({"type":"array","items":{}})", "[-9223372036854775809]"}}) {
+            auto integers     = make_session(integer_schema);
+            const auto result = run_masked(integers, nested_wire(wire));
+            check(result.tool_issue &&
+                      result.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+                      result.tool_issue->detail == "JSON integer outside native range" &&
+                      result.tool_issue->mask_admitted == true && integers.tool_calls().empty(),
+                  "plain integer overflow is a deferred rejection and never publishes");
         }
 
         auto search = make_session(R"({"type":"string","pattern":"ready"})");
@@ -964,7 +979,7 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                                 ninfer::FinishReason::OutputLimit);
         const auto large_issue = malformed.take_tool_grammar_diagnostic();
         check(large_issue && large_issue->cause == ninfer::ToolGrammarIssue::FramingMismatch &&
-                  large_issue->detail == "invalid embedded JSON syntax or number" &&
+                  large_issue->detail == "invalid embedded JSON syntax" &&
                   large_issue->excerpt.size() <= 2048 &&
                   large_issue->byte_offset == head.size() + std::string_view("false\">").size() +
                                                   malformed_json.find("0x") + 1,

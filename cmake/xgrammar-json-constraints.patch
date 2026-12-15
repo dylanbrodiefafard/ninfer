@@ -93,6 +93,84 @@
      return RegexToEBNF(range_regex, false);
    }
    // Note: The format must be "-"? ("0" | ...) not ("0" | "-"? ...)
+@@ -3253,7 +3261,5 @@
+       const std::string& frac_b
+   );
+-  static std::string StripAnchors(const std::string& regex);
+-  static int64_t ParseIntCapped(const std::string& digits);
+   static FracPatternSet FracGreaterPatterns(const std::string& s, bool strict, int max_len);
+   static FracPatternSet FracLessPatterns(const std::string& s, bool strict, int max_len);
+   static FracPatternSet FracBetweenPatterns(
+@@ -3793,23 +3799,6 @@
+   return 0;
+ }
+
+-// Strips the ^( )$ anchors added by IntegerRangeRegex, keeping the group.
+-std::string NumberGenerator::StripAnchors(const std::string& regex) {
+-  return regex.substr(1, regex.size() - 2);
+-}
+-
+-int64_t NumberGenerator::ParseIntCapped(const std::string& digits) {
+-  // `digits` is a canonical non-negative integer string (no leading zeros).
+-  // Parse it exactly when it fits in int64; clamp to INT64_MAX otherwise (such
+-  // magnitudes are beyond practical float bounds and double integer precision).
+-  static const std::string kMaxInt64 = std::to_string(std::numeric_limits<int64_t>::max());
+-  if (digits.size() > kMaxInt64.size() ||
+-      (digits.size() == kMaxInt64.size() && digits > kMaxInt64)) {
+-    return std::numeric_limits<int64_t>::max();
+-  }
+-  return std::stoll(digits);
+-}
+-
+ // Patterns for unsigned decimals (integer part plus optional fraction of up
+ // to `precision` digits) within the given bounds. `low` is required and
+ // non-negative; `high` is optional. Patterns for the value 0 are never
+@@ -3828,7 +3818,6 @@
+   if (int_low == "0" && frac_low.empty()) {
+     strict_low = true;
+   }
+-  int64_t int_low_value = ParseIntCapped(int_low);
+   std::string opt_any_frac = "(\\.\\d{1," + std::to_string(precision) + "})?";
+
+   auto add_with_int_part = [&](const std::string& int_part, const FracPatternSet& set) {
+@@ -3842,19 +3831,15 @@
+
+   if (!high.has_value()) {
+     add_with_int_part(int_low, FracGreaterPatterns(frac_low, strict_low, precision));
+-    // Guard the +1 against int64 overflow (int_low_value may be clamped to
+-    // INT64_MAX for very large bounds).
+-    if (int_low_value < std::numeric_limits<int64_t>::max()) {
+-      parts.push_back(
+-          StripAnchors(IntegerRangeRegex(int_low_value + 1, std::nullopt)) + opt_any_frac
+-      );
++    // Decimal integer parts can exceed int64, even with a finite schema bound.
++    for (const auto& part : AtLeastPositivePatternsStr(AdjustGrid(int_low, 0, true))) {
++      parts.push_back(part + opt_any_frac);
+     }
+     return parts;
+   }
+
+   std::string int_high, frac_high;
+   SplitDecimal(*high, &int_high, &frac_high);
+-  int64_t int_high_value = ParseIntCapped(int_high);
+   int cmp = CompareDecimal(int_low, frac_low, int_high, frac_high);
+   if (cmp > 0 || (cmp == 0 && (strict_low || strict_high))) {
+     return parts;
+@@ -3876,10 +3861,10 @@
+     );
+   } else {
+     add_with_int_part(int_low, FracGreaterPatterns(frac_low, strict_low, precision));
+-    if (int_high_value - int_low_value >= 2) {
+-      parts.push_back(
+-          StripAnchors(IntegerRangeRegex(int_low_value + 1, int_high_value - 1)) + opt_any_frac
+-      );
++    const auto first = AdjustGrid(int_low, 0, true);
++    const auto last = AdjustGrid(int_high, 0, false);
++    if (CompareDigitStr(first, last) <= 0) {
++      parts.push_back(SubRangeRegexStr(first, last) + opt_any_frac);
+     }
+     add_with_int_part(int_high, FracLessPatterns(frac_high, strict_high, precision));
+   }
 --- a/support/encoding.h
 +++ b/support/encoding.h
 @@ -181,10 +181,10 @@

@@ -1339,11 +1339,11 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
     input.options.enable_thinking = true;
     input.options.tool_jsons      = {
         R"({"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{"action":{"type":"string","pattern":"^ready$"}},"required":["action"],"additionalProperties":false}}})"};
-    const auto call = [&](std::string_view action) {
+    const auto call = [&](std::string_view action, bool is_string = true) {
         return concat({tokenizer.encode_trusted(
                            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"check\">\n"
-                           "<｜DSML｜ parameter name=\"action\" string=\"true\">" +
-                           std::string(action) +
+                           "<｜DSML｜ parameter name=\"action\" string=\"" +
+                           std::string(is_string ? "true" : "false") + "\">" + std::string(action) +
                            "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
                        Tokens{fi::kEosToken}});
     };
@@ -1407,6 +1407,58 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
                                                    ninfer::ToolRetryDisposition::Exhausted;
                                     }) == 2,
           "deferred argument exhaustion returns typed metadata and one record per failed attempt");
+
+    auto numeric_input               = input;
+    numeric_input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{"action":{"anyOf":[{"type":"number"},{"type":"array","items":{"type":"number"}}]}},"required":["action"],"additionalProperties":false}}})"};
+    const auto raw_overflow    = concat({Tokens{fi::kThinkCloseToken}, call("1e400", false)});
+    const auto nested_overflow = concat({Tokens{fi::kThinkCloseToken}, call("[1e400]", false)});
+    const auto corrected       = concat({Tokens{fi::kThinkCloseToken}, call("0.1e309", false)});
+    const auto is_overflow     = [](const ninfer::ToolGrammarDiagnostic* diagnostic) {
+        return diagnostic && diagnostic->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+               diagnostic->tool == "check" && diagnostic->parameter == "action" &&
+               diagnostic->detail == "JSON number outside finite binary64 range" &&
+               diagnostic->mask_admitted == true;
+    };
+    ScriptProgram numeric;
+    numeric.attempts = {raw_overflow, nested_overflow, corrected};
+    const auto numeric_result =
+        run(frontend, numeric, numeric_input, rt::ReasoningLimitAction::Close);
+    check(numeric_result.error.empty() && numeric_result.result.recovery.attempts == 2 &&
+              numeric_result.result.recovery.cause == "tool_schema_invalid" &&
+              numeric_result.result.content.empty() &&
+              numeric_result.result.tool_calls.size() == 1 &&
+              numeric_result.result.tool_calls.front().arguments_json == R"({"action": 1e+308})" &&
+              std::ranges::count_if(numeric_result.events,
+                                    [&](const auto& event) {
+                                        return event.tool_grammar &&
+                                               is_overflow(&*event.tool_grammar) &&
+                                               event.tool_grammar->outcome == "retried" &&
+                                               event.tool_grammar->retry_disposition ==
+                                                   ninfer::ToolRetryDisposition::Replaced;
+                                    }) == 2,
+          "raw and nested overflow take bounded retries and only the representable call publishes");
+
+    ScriptProgram numeric_exhausted;
+    numeric_exhausted.attempts = {raw_overflow, nested_overflow, nested_overflow};
+    const auto numeric_failure =
+        run(frontend, numeric_exhausted, numeric_input, rt::ReasoningLimitAction::Close);
+    const auto* numeric_issue = get_issue(numeric_failure);
+    check(numeric_failure.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+              numeric_failure.result.recovery.outcome == ninfer::RecoveryOutcome::Exhausted &&
+              numeric_failure.result.recovery.cause == "tool_schema_invalid" &&
+              numeric_failure.result.recovery.attempts == 2 &&
+              numeric_failure.result.content.empty() && numeric_failure.result.tool_calls.empty() &&
+              is_overflow(numeric_issue) && numeric_issue->outcome == "exhausted" &&
+              numeric_issue->attempt == 3 &&
+              std::ranges::count_if(numeric_failure.events,
+                                    [&](const auto& event) {
+                                        return event.tool_grammar &&
+                                               is_overflow(&*event.tool_grammar) &&
+                                               event.tool_grammar->retry_disposition ==
+                                                   ninfer::ToolRetryDisposition::Exhausted;
+                                    }) == 2,
+          "persistent overflow exhausts the schema retry budget without publishing rejected calls");
 
     if (trigger != recovered.events.end()) {
         ScriptProgram limited;
