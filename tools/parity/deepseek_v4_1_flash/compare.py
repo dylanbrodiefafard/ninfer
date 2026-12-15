@@ -171,6 +171,142 @@ def pair(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=1))
 
 
+S33_TAGS = ("step-full", "step-replay")
+
+
+def s33_pair_reports(directory: Path) -> tuple[dict, dict]:
+    full, replay = [json.loads((directory / f"summary.{tag}.json").read_text()) for tag in S33_TAGS]
+    placement = ("helper_pcis", "owner_digest", "hot_bytes", "cold_bytes", "chunk")
+    if (
+        len(set(full["helper_pcis"])) != 2
+        or not full["hot_bytes"]
+        or not full["cold_bytes"]
+        or not full["static_residency"]
+        or not replay["static_residency"]
+        or any(full[key] != replay[key] for key in placement)
+    ):
+        raise SystemExit("S33 needs the same actual static helper pair and ownership in both arms")
+    return full, replay
+
+
+def s33_quality(args: argparse.Namespace) -> None:
+    full, replay = s33_pair_reports(args.engine_dir)
+    expected_lengths = {2048, 4096, 8192, 32768, 102400}
+    records = [{panel["panel"]: panel for panel in run["panels"]} for run in (full, replay)]
+    if any(not set(args.stems) <= set(run) for run in records) or len(set(args.stems)) != 5:
+        raise SystemExit("S33 needs exactly five matched panels")
+    report = {}
+    for stem in args.stems:
+        paths = [args.engine_dir / f"{stem}.{tag}" for tag in S33_TAGS]
+        lengths = [run[stem]["prompt_tokens"] for run in records]
+        if lengths[0] != lengths[1] or lengths[0] not in expected_lengths:
+            raise SystemExit(f"{stem}: incorrect or repeated prompt length {lengths}")
+        prompt = lengths[0]
+        expected_lengths.remove(prompt)
+        tokens = json.loads((args.panel_dir / f"{stem}.json").read_text())
+        inputs = [json.loads(Path(f"{p}.inputs.json").read_text()) for p in paths]
+        greedy = json.loads(Path(f"{paths[0]}.tokens.json").read_text())
+        if (
+            len(tokens) != prompt
+            or len(greedy) != 32
+            or any(seq != tokens + greedy[:-1] for seq in inputs)
+        ):
+            raise SystemExit(f"{stem}: not teacher-forced on the full arm's token chain")
+        for p in paths:
+            if not np.array_equal(
+                np.load(f"{p}.positions.npy"), np.arange(prompt - 1, prompt + 31)
+            ):
+                raise SystemExit(f"{p}: incomplete or misaligned positions")
+        a, b = (np.load(f"{p}.logits.npy", mmap_mode="r") for p in paths)
+        if any(x.shape != (32, 129280) or not np.isfinite(x).all() for x in (a, b)):
+            raise SystemExit(f"{stem}: missing or invalid logits")
+        if not np.array_equal(greedy, a.argmax(axis=1)):
+            raise SystemExit(f"{stem}: the full arm was not greedy")
+        divergence = kl_rows(a, b)
+        agree = a.argmax(axis=1) == b.argmax(axis=1)
+        report[stem] = {
+            **stats(divergence, agree),
+            "first_kl": float(divergence[0]),
+            "first_top1": bool(agree[0]),
+        }
+    print(json.dumps({"positions": 160, "panels": report}, indent=1))
+    if any(row["kl_mean"] > 0.025 or row["top1"] < 0.95 for row in report.values()):
+        raise SystemExit("S33 per-length quality threshold failed")
+
+
+def s33_state(args: argparse.Namespace) -> None:
+    from tools.artifact.numeric import decode_e2m1_word, decode_e4m3fn_word
+
+    e2m1 = np.array([decode_e2m1_word(i) for i in range(16)])
+    e4m3 = np.array([decode_e4m3fn_word(i) for i in range(256)])
+
+    def unpack(x):
+        return e2m1[np.stack((x & 15, x >> 4), axis=-1)].reshape(*x.shape[:-1], -1)
+
+    def rings(x):
+        return e4m3[x[..., :512]] * np.repeat(np.exp2(x[..., 512:].astype(int) - 127), 32, axis=-1)
+
+    def load(prefix, name):
+        return np.load(f"{prefix}.{name}.npy")
+
+    reports = s33_pair_reports(args.engine_dir)
+    full, replay = [args.engine_dir / f"{args.stem}.{tag}" for tag in S33_TAGS]
+    main, keys, scales = [load(replay, name) for name in ("main", "keys", "key_scales")]
+    prompt = len(main)
+    if any(
+        not any(
+            panel["panel"] == args.stem and panel["prompt_tokens"] == prompt
+            for panel in run["panels"]
+        )
+        for run in reports
+    ):
+        raise SystemExit("state readback does not cover the complete append")
+    for name, value in zip(("main", "keys", "key_scales"), (main, keys, scales), strict=True):
+        if not np.array_equal(value, load(full, name)):
+            raise SystemExit(f"layer-20 {name} differs at the same ownership and chunking")
+    exact, fp8 = (
+        np.load(args.ref_dir / f"{args.stem}.{profile}.npz") for profile in ("exact", "ref_fp8")
+    )
+    inputs = json.loads(Path(f"{replay}.inputs.json").read_text())[:prompt]
+    if inputs != json.loads(Path(f"{full}.inputs.json").read_text())[:prompt]:
+        raise SystemExit("state taps are from different prompts")
+    for ref in (exact, fp8):
+        if (
+            ref["replay_prompt"] != prompt
+            or not np.array_equal(ref["token_ids"], inputs)
+            or not np.array_equal(ref["logit_positions"], np.arange(max(0, prompt - 128), prompt))
+        ):
+            raise SystemExit("state reference is not the same complete replay append")
+    represented = {
+        "main": unpack(main[:, :256]) * np.repeat(e4m3[main[:, 256:]], 16, axis=-1),
+        "keys": unpack(keys) * np.repeat(np.exp2(scales.astype(int) - 127), 32, axis=-1),
+        "decoder": rings(load(replay, "decoder")),
+        "dspark": rings(load(replay, "dspark")),
+    }
+    for name, actual in represented.items():
+        expected = exact[name]
+        alternate = fp8[name]
+        if (
+            actual.shape != expected.shape
+            or actual.shape != alternate.shape
+            or not all(np.isfinite(x).all() for x in (actual, expected, alternate))
+        ):
+            raise SystemExit(f"{name}: incomplete or invalid state")
+        rms = np.linalg.norm(expected, axis=-1)
+        if np.any(rms == 0) or np.any(np.linalg.norm(actual, axis=-1) == 0):
+            raise SystemExit(f"{name}: empty row in live state")
+        delta = np.linalg.norm(actual - expected, axis=-1) / rms
+        envelope = np.linalg.norm(alternate - expected, axis=-1) / rms
+        # Allow for A8 and BF16 pair reduction outside the independent FP8 envelope. Check
+        # every row (not just selected keys) as well as the aggregate trajectory error.
+        print(
+            f"{name}: relative L2 mean/max {delta.mean():.4f}/{delta.max():.4f} "
+            f"(FP8 envelope {envelope.mean():.4f}/{envelope.max():.4f})"
+        )
+        if delta.mean() > 1.25 * envelope.mean() + 0.08 or np.any(delta > 2 * envelope + 0.30):
+            raise SystemExit(f"{name}: state error exceeds codec/trajectory envelope")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -184,8 +320,18 @@ def main() -> None:
     p.add_argument("--engine-dir", type=Path, required=True)
     p.add_argument("--tags", nargs=2, required=True)
     p.add_argument("stems", nargs="+")
+    q = sub.add_parser("s33-quality")
+    q.add_argument("--engine-dir", type=Path, required=True)
+    q.add_argument("--panel-dir", type=Path, required=True)
+    q.add_argument("stems", nargs=5)
+    s = sub.add_parser("s33-state")
+    s.add_argument("--engine-dir", type=Path, required=True)
+    s.add_argument("--ref-dir", type=Path, required=True)
+    s.add_argument("stem")
     args = parser.parse_args()
-    gate(args) if args.command == "gate" else pair(args)
+    {"gate": gate, "pair": pair, "s33-quality": s33_quality, "s33-state": s33_state}[args.command](
+        args
+    )
 
 
 if __name__ == "__main__":
