@@ -446,7 +446,6 @@ int main() {
     resident.resident_reusable_tokens = 1000;
     resident.can_admit_lane           = true;
     resident.output_budget_preserved  = true;
-    resident.pages_fit                = true;
     resident.ram_reusable_tokens      = 5000;
     resident.disk_reusable_tokens     = 9000;
     const auto route = [](RecoveryPrefillInput query) { return route_recovery_prefill(query); };
@@ -458,13 +457,9 @@ int main() {
           "a refused splice did not exhaust as a missing thinking prologue");
     auto over_budget                    = resident;
     over_budget.output_budget_preserved = false;
-    auto over_pages                     = resident;
-    over_pages.pages_fit                = false;
     check(route(over_budget).route == RecoveryPrefillRoute::Exhaust &&
-              route(over_budget).detail == kRecoveryBudgetExhausted &&
-              route(over_pages).route == RecoveryPrefillRoute::Exhaust &&
-              route(over_pages).detail == kRecoveryBudgetExhausted,
-          "a lost output budget or page reservation did not exhaust");
+              route(over_budget).detail == kRecoveryBudgetExhausted,
+          "a lost output budget did not exhaust");
     auto blocked           = resident;
     blocked.can_admit_lane = false;
     check(route(blocked).route == RecoveryPrefillRoute::Exhaust &&

@@ -755,7 +755,8 @@ image if available, or prefills cold. It runs on a disposable branch, keeping th
 its turn checkpoint for the client's unedited next turn when a spare lane and enough KV pages are
 available. Otherwise it attempts to save the original complete continuation to RAM before replacing
 the lane. If neither can hold the original, the retry can proceed but the next turn must recompute
-from the newest matching continuation still available. The cycle exit never excludes `</think>`
+from the newest matching continuation still available. If funding is rejected instead, the
+original stays available for the unedited next turn. The cycle exit never excludes `</think>`
 or a stop token. DeepSeek has no reasoning replay, so framing repair never triggers.
 
 Explicit caller string/token stops and cancellation terminate without a recovery retry.
@@ -763,12 +764,18 @@ A natural model end-of-turn can still expose a confirmed duplicate call and trig
 
 If a repeated-reasoning or framing retry cannot recover, or the final tool-free attempt fails to
 complete a text answer, the request fails with `generation_recovery_exhausted` (`server_error`,
-HTTP 500 before streaming headers, or the protocol's stream error after headers). A retry that
-cannot preserve the remaining output budget or fit the reserved resources also fails. A forced
-reasoning close preserves published analysis and prevents ordinary clean retries and the polling
-nudge. The only exception is terminal tool-free escalation, which proceeds directly to text but
-keeps the request-wide forced-close record and still needs the remaining original budget. The
-engine remains available. Resending the same input blindly after exhaustion may hit the same proof.
+HTTP 500 before streaming headers, or the protocol's stream error after headers). A retry must
+preserve the exact remaining output budget within the context limit. DeepSeek re-funds the
+replacement completion reservation from the shared KV pool at a settled round boundary. It can
+use the destination lane's own pages and reclaim idle retained lanes, but cannot take pages
+reserved by active peers, including queued retries that have trimmed their physical pages, or
+spend the protected head's shadow budget. If the pool cannot fund the replacement, recovery
+fails with a distinct KV shortage; neither the prompt nor the output allowance is cut to fit. A
+forced reasoning close preserves published analysis and prevents ordinary clean retries and the
+polling nudge. The only exception is terminal tool-free escalation, which proceeds directly to text
+but keeps the request-wide forced-close record and still needs the remaining original budget. The
+engine remains available.
+Resending the same input blindly after exhaustion may hit the same proof.
 
 Recovery augments terminal metadata without changing standard stop reasons or usage counts:
 `usage.prompt_tokens_details.ninfer.recovery` in Chat Completions (including final streamed
@@ -1421,9 +1428,14 @@ rate(ninfer_speculative_accepted_tokens_total[5m])
 `ninfer_recovery_events_total{kind="retry_triggered",cause="tool_loop_escalation"}` counts
 escalation triggers; `cause="tool_loop_nudge"` counts polling nudges.
 `ninfer_recovery_events_total{kind="cycle_exclusion"}` counts published events. The true exclusion
-count is `ninfer_recovery_cycle_exclusions_total`. An `exhausted` event's `cause` is its decision:
-`retry_budget`, `output_budget` (the repaired request cannot keep its admitted output budget or
-pages), `prologue`, or `lane_rebuild`; the JSONL `recovery` event keeps the raw detail.
+count is `ninfer_recovery_cycle_exclusions_total`. Exhaustion labels include `retry_budget`,
+`output_budget` (the replacement cannot preserve the unspent allowance within its context or
+admitted budget, or a reasoning-limit retry or an incomplete nonthinking replacement reaches the
+output or context limit), `kv_shortage` (DeepSeek cannot fund the retry without exceeding the
+pool or the protected head's shadow budget),
+`prologue`, and `lane_rebuild`. A tool-free escalation that exhausts its output or context limit
+emits `tool_loop_escalation`. The JSONL `recovery` event records the symbolic cause when supplied,
+otherwise the raw exhaustion detail.
 `ninfer_generation_media_requests_total` counts every generation attempt whose prompt had media,
 whatever its result.
 

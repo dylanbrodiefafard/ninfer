@@ -1,6 +1,7 @@
 #include "serve/metrics.h"
 
 #include "product/speculative_options.h"
+#include "runtime/engine/recovery_prefill.h"
 #include "serve/request_log.h"
 
 #include <httplib.h>
@@ -190,6 +191,7 @@ constexpr const char* kRecoveryCauses[] = {
     "engine_error",
     "retry_budget",
     "output_budget",
+    "kv_shortage",
     "prologue",
     "lane_rebuild",
     "other",
@@ -1396,9 +1398,13 @@ const char* prometheus_recovery_cause(std::string_view kind, std::string_view ca
             return cause.find(needle) != std::string_view::npos;
         };
         if (has("retry or output-token budget")) { return "retry_budget"; }
-        if (has("cannot preserve its admitted output budget")) { return "output_budget"; }
-        if (has("not the thinking prologue")) { return "prologue"; }
-        if (has("cannot be rebuilt safely")) { return "lane_rebuild"; }
+        if (cause == "output_budget" || cause == runtime::kRecoveryBudgetExhausted ||
+            cause == runtime::kRecoveryAdmittedBudgetExhausted) {
+            return "output_budget";
+        }
+        if (cause == runtime::kRecoveryKvExhausted) { return "kv_shortage"; }
+        if (cause == runtime::kRecoveryPrologueExhausted) { return "prologue"; }
+        if (cause == runtime::kRecoveryLaneExhausted) { return "lane_rebuild"; }
     }
     return "other";
 }

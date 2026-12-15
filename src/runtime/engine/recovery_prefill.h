@@ -15,8 +15,12 @@ namespace ninfer::runtime {
 // The exhaustion details route_recovery_prefill() publishes; serving maps them to metric causes.
 inline constexpr std::string_view kRecoveryPrologueExhausted =
     "open generation is not the thinking prologue";
-inline constexpr std::string_view kRecoveryBudgetExhausted =
+inline constexpr std::string_view kRecoveryAdmittedBudgetExhausted =
     "repaired request cannot preserve its admitted output budget";
+inline constexpr std::string_view kRecoveryBudgetExhausted =
+    "repaired request cannot preserve its remaining output budget within the context limit";
+inline constexpr std::string_view kRecoveryKvExhausted =
+    "insufficient KV pool pages for the repaired request's remaining output";
 inline constexpr std::string_view kRecoveryLaneExhausted = "reserved lane cannot be rebuilt safely";
 
 // False when the spliced prompt cannot keep `remaining` output tokens inside `capacity`.
@@ -44,7 +48,6 @@ struct RecoveryPrefillInput {
     std::uint32_t resident_reusable_tokens = 0;
     bool can_admit_lane                    = false;
     bool output_budget_preserved           = false;
-    bool pages_fit                         = false;
     std::uint32_t ram_reusable_tokens      = 0;
     std::uint32_t disk_reusable_tokens     = 0;
 };
