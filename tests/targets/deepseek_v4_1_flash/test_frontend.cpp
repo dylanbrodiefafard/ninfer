@@ -125,6 +125,7 @@ struct Parsed {
     std::string reasoning;
     std::string content;
     std::vector<ToolCall> calls;
+    bool invalid_tool_output = false;
 };
 
 void collect(const fi::OutputPublication& publication, Parsed& parsed) {
@@ -134,6 +135,7 @@ void collect(const fi::OutputPublication& publication, Parsed& parsed) {
     }
     parsed.calls.insert(parsed.calls.end(), publication.tool_calls.begin(),
                         publication.tool_calls.end());
+    parsed.invalid_tool_output |= publication.invalid_tool_output;
 }
 
 // Parses `ids` once whole and once token by token; both must publish the same output.
@@ -155,13 +157,15 @@ Parsed parse(const std::shared_ptr<const fi::Tokenizer>& tokenizer, fi::Thinking
             fi::OutputPublication out;
             parser.push(std::span(&id, 1), out);
             collect(out, streamed);
+            if (streamed.invalid_tool_output) { break; }
         }
         fi::OutputPublication out;
         parser.finish(out);
         collect(out, streamed);
     }
     check(whole.reasoning == streamed.reasoning && whole.content == streamed.content &&
-              whole.calls.size() == streamed.calls.size(),
+              whole.calls.size() == streamed.calls.size() &&
+              whole.invalid_tool_output == streamed.invalid_tool_output,
           "streamed parse equals whole parse: " + what);
     for (std::size_t i = 0; i < std::min(whole.calls.size(), streamed.calls.size()); ++i) {
         check(whole.calls[i].name == streamed.calls[i].name &&
@@ -224,7 +228,7 @@ void chat_cases(const std::shared_ptr<const fi::Tokenizer>& tokenizer) {
     }
 }
 
-// Output that is not a well-formed call of a declared tool publishes its text as content.
+// Malformed markup is never published as answer text.
 void malformed_calls(const std::shared_ptr<const fi::Tokenizer>& tokenizer) {
     const std::vector<std::string> tools{
         R"({"type":"function","function":{"name":"f","parameters":{"type":"object"}}})"};
@@ -241,14 +245,19 @@ void malformed_calls(const std::shared_ptr<const fi::Tokenizer>& tokenizer) {
             "<｜DSML｜ parameter name=\"x\" string=\"true\">2</｜DSML｜ parameter>\n" +
             block_tail,
         "\n\n<｜DSML｜ callsign is ready",
-        block_open + "f\">\n<｜DSML｜ parameter name=\"x\" string=\"true\">unterminated",
     };
     for (const auto& text : bad) {
         const Parsed parsed = parse(tokenizer, fi::ThinkingMode::Chat, tools,
                                     tokenizer->encode_trusted("ok" + text), text);
-        check(parsed.calls.empty() && parsed.content == "ok" + text,
-              "malformed call publishes as content: " + text);
+        check(parsed.invalid_tool_output && parsed.calls.empty() && parsed.content == "ok",
+              "malformed call fails without publishing markup: " + text);
     }
+    const std::string cut =
+        "ok" + block_open + "f\">\n<｜DSML｜ parameter name=\"x\" string=\"true\">unterminated";
+    const auto truncated = parse(tokenizer, fi::ThinkingMode::Chat, tools,
+                                 tokenizer->encode_trusted(cut), "truncated block");
+    check(!truncated.invalid_tool_output && truncated.calls.empty() && truncated.content == "ok",
+          "a stop withholds a viable unfinished block");
     // A well-formed call after prose, a value containing DSML-looking text, and a tail.
     const std::string good =
         block_open +
@@ -263,8 +272,28 @@ void malformed_calls(const std::shared_ptr<const fi::Tokenizer>& tokenizer) {
               parsed.calls.front().arguments_json ==
                   R"({"x": "a</｜DSML｜ calls>b", "n": [1, 2.5]})",
           "well-formed call with DSML-looking value");
-    // Byte tokens: an invalid UTF-8 byte inside a value makes the call malformed (published as
-    // sanitized content), and a Python whitespace character split across byte tokens before
+
+    const std::string args = R"({"x": {"｜DSML｜": "</｜DSML｜ parameter"}})";
+    const std::array conversation{
+        fi::EncoderMessage{.role = fi::MessageRole::User, .content = "Call f."},
+        fi::EncoderMessage{.role       = fi::MessageRole::Assistant,
+                           .tool_calls = {{.id = "call_f", .name = "f", .arguments_json = args}}},
+    };
+    const fi::ChatEncodingOptions options{.thinking_mode = fi::ThinkingMode::Chat, .tools = tools};
+    const auto head    = fi::render_chat_prompt(std::span(conversation).first(1), options).text;
+    const auto history = fi::render_chat_prompt(conversation, options).text;
+    check(history.starts_with(head), "the historical call follows the same prompt");
+    const Parsed replayed =
+        parse(tokenizer, fi::ThinkingMode::Chat, tools,
+              tokenizer->encode_trusted(history.substr(head.size())), "historical embedded JSON");
+    check(!replayed.invalid_tool_output && replayed.calls.size() == 1 &&
+              replayed.calls.front().arguments_json ==
+                  R"({"x": {"\uff5cDSML\uff5c": "</\uff5cDSML\uff5c parameter"}})" &&
+              Json::parse(replayed.calls.front().arguments_json) == Json::parse(args),
+          "re-rendering a historical call preserves its value without reviving a parameter stop");
+
+    // An invalid UTF-8 byte inside a value makes the call malformed. A Python whitespace
+    // character split across byte tokens before
     // `name=` still opens a call.
     const auto byte_token = [&](unsigned char byte) {
         for (TokenId id = 0; id < static_cast<TokenId>(fi::kTokenDomain); ++id) {
@@ -281,8 +310,8 @@ void malformed_calls(const std::shared_ptr<const fi::Tokenizer>& tokenizer) {
         const auto tail = tokenizer->encode_trusted("</｜DSML｜ parameter>\n" + block_tail);
         ids.insert(ids.end(), tail.begin(), tail.end());
         const Parsed invalid = parse(tokenizer, fi::ThinkingMode::Chat, tools, ids, "invalid byte");
-        check(invalid.calls.empty() && invalid.content.find("a\xEF\xBF\xBD</") != std::string::npos,
-              "a call with invalid UTF-8 publishes as sanitized content");
+        check(invalid.invalid_tool_output && invalid.calls.empty() && invalid.content.empty(),
+              "a call with invalid UTF-8 fails without publishing its markup");
     }
     {
         auto ids = tokenizer->encode_trusted("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke");

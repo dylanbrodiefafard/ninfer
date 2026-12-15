@@ -31,6 +31,31 @@ runtime::grammar::ReasoningPrologue reasoning_prologue(std::uint32_t framing_lin
             .framing_line_feeds = framing_line_feeds};
 }
 
+// The wire grammar escapes U+FF5C even in JSON keys and literals. Restore that single
+// spelling for the existing JSON validator without rewriting number lexemes or confusing
+// a literal backslash followed by "uff5c" with a Unicode escape.
+std::string restore_dsml_bars(std::string_view json) {
+    std::string result;
+    result.reserve(json.size());
+    while (!json.empty()) {
+        const std::size_t escape = json.find('\\');
+        result.append(json.substr(0, escape));
+        if (escape == std::string_view::npos) { break; }
+        json.remove_prefix(escape);
+        if (json.size() >= 6 && json.starts_with("\\u") && (json[2] == 'f' || json[2] == 'F') &&
+            (json[3] == 'f' || json[3] == 'F') && json[4] == '5' &&
+            (json[5] == 'c' || json[5] == 'C')) {
+            result.append("｜");
+            json.remove_prefix(6);
+        } else {
+            const auto length = std::min<std::size_t>(2, json.size());
+            result.append(json.substr(0, length));
+            json.remove_prefix(length);
+        }
+    }
+    return result;
+}
+
 } // namespace
 
 TokenGrammarCompiler::TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer)
@@ -56,8 +81,8 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
     auto invokes = Json::array();
     std::set<std::string> names;
     for (const std::string& text : tools) {
-        runtime::grammar::ToolDefinition definition =
-            runtime::grammar::parse_tool_declaration(text);
+        runtime::grammar::ToolDefinition definition = runtime::grammar::parse_tool_declaration(
+            text, runtime::grammar::ToolFormatAssertions::ValidateOnCompletion);
         // Calls carry the name the prompt declares, qualified by the declaration's namespace.
         try {
             definition.name = declared_tool_name(text);
@@ -67,7 +92,7 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
         const std::string& name = definition.name;
         // The parser reads a name up to its closing quote and the line feed after it.
         if (name.empty() || name.find_first_of("\"\r\n") != std::string::npos ||
-            !names.insert(name).second) {
+            name.find("｜DSML｜") != std::string::npos || !names.insert(name).second) {
             throw RequestError(RequestErrorKind::InvalidToolSchema,
                                "invalid or duplicate tool name: " + name);
         }
@@ -112,7 +137,7 @@ bool valid_tool_arguments(const TokenGrammarData& grammar, std::string_view name
         return false;
     }
     xgrammar::GrammarMatcher validator(*definition->arguments_validator, std::nullopt, true);
-    return validator.AcceptString(std::string(arguments_json)) && validator.IsCompleted();
+    return validator.AcceptString(restore_dsml_bars(arguments_json)) && validator.IsCompleted();
 }
 
 } // namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal

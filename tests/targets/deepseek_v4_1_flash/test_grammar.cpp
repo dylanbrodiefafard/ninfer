@@ -24,6 +24,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -849,13 +850,32 @@ private:
 
     Verdict raw(std::size_t i, const K& k) const {
         Verdict v;
-        for (std::size_t j = i;; ++j) {
+        for (std::size_t j = i;;) {
             v |= k(j);
             if (j == s_.size()) {
                 v.viable = true;
                 return v;
             }
             if (s_.substr(j).starts_with(kRawStop)) { return v; }
+            const auto lead = static_cast<unsigned char>(s_[j++]);
+            if (lead < 0x80) { continue; }
+            const std::size_t rest = lead >= 0xC2 && lead <= 0xDF   ? 1
+                                     : lead >= 0xE0 && lead <= 0xEF ? 2
+                                     : lead >= 0xF0 && lead <= 0xF4 ? 3
+                                                                    : 0;
+            if (rest == 0) { return v; }
+            for (std::size_t c = 0; c < rest; ++c) {
+                if (j == s_.size()) {
+                    v.viable = true;
+                    return v;
+                }
+                const auto byte = static_cast<unsigned char>(s_[j++]);
+                if (byte < 0x80 || byte > 0xBF ||
+                    (c == 0 && ((lead == 0xE0 && byte < 0xA0) || (lead == 0xED && byte > 0x9F) ||
+                                (lead == 0xF0 && byte < 0x90) || (lead == 0xF4 && byte > 0x8F)))) {
+                    return v;
+                }
+            }
         }
     }
 
@@ -926,7 +946,9 @@ void dsml_tool_masks(const Fixture& fx) {
             }
             if (allowed(mask, token) != expected && ++mismatches <= 3) {
                 std::cerr << "dsml mismatch at " << pos << " token " << id << " ("
-                          << nlohmann::json(bytes).dump() << ") expected=" << expected << '\n';
+                          << nlohmann::json(bytes).dump(-1, ' ', false,
+                                                        nlohmann::json::error_handler_t::replace)
+                          << ") expected=" << expected << '\n';
             }
         }
         check(mismatches == 0, "DSML mask equals the oracle at " + std::to_string(pos) + " after " +
@@ -955,6 +977,85 @@ void dsml_tool_masks(const Fixture& fx) {
             .count();
     std::cout << "dsml tool grammar recompile_ms=" << again_ms << '\n';
     check(again_ms < 50.0, "a repeated tool declaration set compiles from the cache");
+}
+
+// Content-mode DSML rules are byte grammars. All segmentations at a reachable offset have
+// the same matcher state, so token-prefix reachability covers the special DSML token, ordinary
+// BPE, byte splits, and tokens straddling syntax boundaries without enumerating duplicate paths.
+using ByteTokenIndex = std::array<std::vector<TokenId>, 256>;
+
+bool has_accepted_encoding(const Fixture& fx, const ByteTokenIndex& by_first_byte,
+                           const fi::TokenGrammarData& grammar_data, const std::string& text) {
+    xgrammar::GrammarMatcher matcher(grammar_data.compiled);
+    std::vector<bool> reachable(text.size() + 1);
+    reachable.front()   = true;
+    std::size_t current = 0;
+    for (std::size_t pos = 0; pos <= text.size(); ++pos) {
+        if (!reachable[pos]) { continue; }
+        if (pos != current && !matcher.AcceptString(text.substr(current, pos - current))) {
+            throw std::logic_error("token and byte DSML matchers disagree");
+        }
+        current = pos;
+        if (pos == text.size()) { return matcher.AcceptToken(fi::kEosToken); }
+        for (const TokenId token : by_first_byte[static_cast<unsigned char>(text[pos])]) {
+            const auto& bytes     = fx.vocabulary.token_bytes.at(static_cast<std::size_t>(token));
+            const std::size_t end = pos + bytes.size();
+            if (end <= text.size() && !reachable[end] &&
+                std::string_view(text).substr(pos).starts_with(bytes) &&
+                matcher.AcceptToken(token)) {
+                reachable[end] = true;
+                matcher.Rollback(1);
+            }
+        }
+    }
+    return false;
+}
+
+void dsml_parameter_masks(const Fixture& fx) {
+    fi::TokenGrammarCompiler compiler(fx.tokenizer);
+    const auto compile = [&](std::string_view value) {
+        const std::array tools{declared_tool(
+            "check", R"({"type":"object","properties":{"action":)" + std::string(value) +
+                         R"(},"required":["action"],"additionalProperties":false})")};
+        return compiler.compile(tools, false, std::nullopt);
+    };
+    const auto raw     = compile(R"({"type":"string","minLength":1})");
+    const auto small   = compile(R"({"type":"string","minLength":2,"maxLength":3})");
+    const auto json    = compile(R"({"type":"array","items":{"type":"object"}})");
+    const auto counted = compile(R"({"type":"array","items":{"type":"string","minLength":1}})");
+    ByteTokenIndex by_first_byte;
+    for (std::size_t id = 0; id < fi::kTokenDomain; ++id) {
+        const auto& bytes = fx.vocabulary.token_bytes[id];
+        if (!bytes.empty() && static_cast<TokenId>(id) != fi::kEosToken) {
+            by_first_byte[static_cast<unsigned char>(bytes.front())].push_back(
+                static_cast<TokenId>(id));
+        }
+    }
+    const auto block = [](std::string_view flag_and_body) {
+        return "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"check\">\n"
+               "<｜DSML｜ parameter name=\"action\" string=\"" +
+               std::string(flag_and_body) +
+               "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    };
+    const auto accepts = [&](const fi::TokenGrammarData& data, std::string_view flag_and_body) {
+        return has_accepted_encoding(fx, by_first_byte, data, block(flag_and_body));
+    };
+    std::string almost_stop = R"(true">/｜DSML｜ parameter)";
+    almost_stop.pop_back();
+    check(accepts(*raw, R"(true">status)") && accepts(*raw, almost_stop) &&
+              !accepts(*raw, R"(true">)") && !accepts(*raw, R"(true">/｜DSML｜ parameter)") &&
+              !accepts(*raw, R"(false">"">status</｜DSML｜ parameter id=")"),
+          "raw minLength masks admit native text and reject an empty value, a stop, and the "
+          "malformed JSON spelling");
+    check(accepts(*small, R"(true">😀x)") && !accepts(*small, R"(true">😀)") &&
+              !accepts(*small, R"(true">😀xyz)"),
+          "small raw length bounds count Unicode scalars");
+    check(!accepts(*json, R"(false">[{"text":"</｜DSML｜ parameter"}])") &&
+              !accepts(*json, R"(false">[{"｜DSML｜":"text"}])") &&
+              accepts(*json, R"(false">[{"\uFF5CDSML\uff5c":"，</\uFF5CDSML\uff5c parameter"}])") &&
+              !accepts(*counted, R"(false">["｜DSML｜"])") &&
+              accepts(*counted, R"(false">["\uff5cDSML\uff5c"])"),
+          "nested JSON masks require escaped marks in keys, generic and counted strings");
 }
 
 // Per-round CPU fill time of four lanes of K5 chains (root plus five drafts each) walking a
@@ -1039,6 +1140,7 @@ int main(int argc, char** argv) {
         mask_oracle(fx);
         reasoning_prologue(fx);
         dsml_tool_masks(fx);
+        dsml_parameter_masks(fx);
     }
     benches(fx, bench_only);
     std::cout << "deepseek grammar failures=" << failures << '\n';

@@ -213,8 +213,9 @@ are K5 at batch size 1, K3 at 2–3 and K0 at 4–16; otherwise unmeasured batch
 DSpark reports published tokens' log probabilities from their live verify columns. The router
 skips padding routes only without helpers.
 `--speculation-log` (DSpark) and `--expert-route-profile` write the Flash-Next formats. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
-constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse
-or Sage attention.
+constrain decoding with masks built during the forward. DSML string arguments use the native raw
+form, embedded JSON escapes the fullwidth DSML bar, and invalid constrained tool blocks fail the
+request without becoming answer text. It rejects Vision, DFlash2, MTP and sparse or Sage attention.
 The workload is one NVIDIA primary, at most the target's startup-selected helpers, one resident
 model instance, and a startup-fixed one to twelve active requests on Qwen or one to sixteen on
 DeepSeek.

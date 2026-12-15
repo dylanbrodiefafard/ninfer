@@ -196,7 +196,16 @@ void render_arguments(PromptBuilder& out, const std::string& arguments_json) {
         if (is_string) {
             out.literal(value.string_value());
         } else {
-            out.literal_json(value);
+            // Re-render the same JSON value without reintroducing a DSML delimiter into
+            // historical calls or native recovery prompts.
+            constexpr std::string_view bar     = "｜";
+            constexpr std::string_view escaped = "\\uff5c";
+            std::string json                   = dump_python_json(value);
+            for (std::size_t at = 0; (at = json.find(bar, at)) != std::string::npos;
+                 at += escaped.size()) {
+                json.replace(at, bar.size(), escaped);
+            }
+            out.literal(json);
         }
         out.framing("</").framing(kDsml).framing(" parameter>");
     }

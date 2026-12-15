@@ -112,14 +112,16 @@ public:
     OutputSession& operator=(const OutputSession&) = delete;
 
     // `tokens` is a non-empty generated round of at most budget_remaining tokens; limit_reason
-    // (OutputLimit or ContextCapacity) finishes the round that exhausts the budget.
+    // (OutputLimit or ContextCapacity) finishes the round that exhausts the budget. On
+    // invalid_tool_output the caller settles the licensed prefix, discards the preview, and
+    // fails the request without publishing it.
     // std::invalid_argument for invalid arguments, std::logic_error on a terminal session or a
     // pending preview, std::out_of_range for a token outside the vocabulary.
     [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
                                                   std::uint32_t budget_remaining,
                                                   FinishReason limit_reason);
     // Finishes the session for `reason` (OutputLimit, ContextCapacity or Cancelled), publishing
-    // held-back text.
+    // held-back text but not an unfinished tool block.
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
     // The channel each token of the pending preview publishes to (nullopt for framing: the
     // reasoning close, DSML block markup and arguments, stop tokens whose text is not published,

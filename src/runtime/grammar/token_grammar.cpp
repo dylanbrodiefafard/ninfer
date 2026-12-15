@@ -27,11 +27,11 @@ bool annotation(std::string_view key) {
 
 // Rewrites a client schema into one the grammar compiler enforces, accepting a superset of the
 // client's instances so a valid call is never masked out; the client still validates the
-// arguments it receives. `format` and the content keywords are annotations in JSON Schema 2020-12.
-// Assertions that only narrow the instance set are dropped, `oneOf` widens to `anyOf`, and a
-// single-branch `allOf` with annotation-only siblings is inlined. Keywords that grant instances
+// arguments it receives. The DSML frontend opts into completed-call format assertions.
+// Other narrowing assertions are dropped, `oneOf` widens to `anyOf`, and a single-branch
+// `allOf` with annotation-only siblings is inlined. Keywords that grant instances
 // (`patternProperties`, a multi-branch `allOf`) stay and are rejected by check_schema.
-void relax_schema(Json& schema) {
+void relax_schema(Json& schema, ToolFormatAssertions formats) {
     if (!schema.is_object()) { return; }
     // Inline first so the inlined keywords are relaxed below.
     if (schema.contains("allOf") && schema["allOf"].is_array() && schema["allOf"].size() == 1 &&
@@ -48,10 +48,11 @@ void relax_schema(Json& schema) {
             }
         }
     }
-    for (const char* key : {"format", "contentEncoding", "contentMediaType", "contentSchema",
-                            "uniqueItems", "multipleOf", "propertyNames", "not", "contains",
-                            "minContains", "maxContains", "dependentRequired", "dependentSchemas",
-                            "if", "then", "else", "unevaluatedProperties", "unevaluatedItems"}) {
+    if (formats == ToolFormatAssertions::Annotations) { schema.erase("format"); }
+    for (const char* key :
+         {"contentEncoding", "contentMediaType", "contentSchema", "uniqueItems", "multipleOf",
+          "propertyNames", "not", "contains", "minContains", "maxContains", "dependentRequired",
+          "dependentSchemas", "if", "then", "else", "unevaluatedProperties", "unevaluatedItems"}) {
         schema.erase(key);
     }
     if (schema.contains("oneOf") && !schema.contains("anyOf")) {
@@ -60,15 +61,15 @@ void relax_schema(Json& schema) {
     }
     for (const char* map : {"properties", "$defs", "definitions"}) {
         if (schema.contains(map) && schema[map].is_object()) {
-            for (auto& child : schema[map]) { relax_schema(child); }
+            for (auto& child : schema[map]) { relax_schema(child, formats); }
         }
     }
     for (const char* child : {"items", "additionalProperties"}) {
-        if (schema.contains(child)) { relax_schema(schema[child]); }
+        if (schema.contains(child)) { relax_schema(schema[child], formats); }
     }
     for (const char* list : {"prefixItems", "anyOf", "allOf"}) {
         if (schema.contains(list) && schema[list].is_array()) {
-            for (auto& child : schema[list]) { relax_schema(child); }
+            for (auto& child : schema[list]) { relax_schema(child, formats); }
         }
     }
 }
@@ -97,6 +98,7 @@ void check_schema(const Json& schema) {
                                                       "minLength",
                                                       "maxLength",
                                                       "pattern",
+                                                      "format",
                                                       "enum",
                                                       "const",
                                                       "$ref",
@@ -107,6 +109,12 @@ void check_schema(const Json& schema) {
         if (!annotation(it.key()) && !supported.contains(it.key())) {
             throw std::invalid_argument("unsupported tool schema assertion: " + it.key());
         }
+    }
+    if (schema.contains("format") &&
+        (!schema["format"].is_string() || schema.contains("pattern") ||
+         schema.contains("minLength") || schema.contains("maxLength"))) {
+        throw std::invalid_argument(
+            "unsupported tool schema format: expected a string without pattern or length bounds");
     }
     if (schema.contains("pattern") &&
         (schema.contains("minLength") || schema.contains("maxLength"))) {
@@ -335,7 +343,7 @@ Json reasoning_tag(const ReasoningPrologue& prologue, ReasoningRole role) {
 
 } // namespace
 
-ToolDefinition parse_tool_declaration(std::string_view json) {
+ToolDefinition parse_tool_declaration(std::string_view json, ToolFormatAssertions formats) {
     try {
         const auto parsed = text::parse_json_numbers(json);
         if (const auto location = text::inexact_schema_number(parsed, "/function/parameters")) {
@@ -344,7 +352,7 @@ ToolDefinition parse_tool_declaration(std::string_view json) {
         const auto& function = parsed.value.at("function");
         auto name            = function.at("name").get<std::string>();
         Json schema          = function.value("parameters", Json{{"type", "object"}});
-        relax_schema(schema);
+        relax_schema(schema, formats);
         check_schema(schema);
         name_required_properties(schema);
         return ToolDefinition{std::move(name), std::move(schema), std::nullopt};

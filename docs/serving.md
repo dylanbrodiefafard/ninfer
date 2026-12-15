@@ -195,12 +195,26 @@ dedicated `</think>` token, in the grammar as in the output parser: text that sp
 with ordinary tokens stays reasoning. Declared tools always constrain the answer to free text
 followed by at most one DSML block (`\n\n<｜DSML｜ calls>`, one or more `invoke` elements,
 `</｜DSML｜ calls>`) and then the end of the turn; each invoke names a declared tool, its
-parameters appear in any order with every required one present and no undeclared key, a string
-parameter without length or pattern bounds is raw text after `string="true"`, and every other
-value, a bounded string included, is JSON after `string="false"`. A completed call publishes only
-when its arguments validate against the declared schema. Free text outside the block cannot
-contain `<｜DSML｜`, `</｜DSML｜` or `</think>`, and reasoning cannot use the DSML token, so no
-call is rehearsed in reasoning or published as prose. Masks of decode and the last prefill step
+parameters appear in any order with every required one present and only keys the schema permits.
+String parameters are raw text after `string="true"`, including when constrained; other values
+are JSON after `string="false"`. Raw values cannot contain `/｜DSML｜ parameter`. The mask
+counts both raw Unicode-scalar bounds when `maxLength` is at most 16 (too short to contain the
+stop). Otherwise a positive `minLength` requires at least one scalar in the mask. Embedded JSON
+uses a `\uff5c` escape for U+FF5C (`｜`) in strings and keys, so no tokenization can put the DSML
+marker or a parameter stop inside JSON. The escape does not change the JSON value and is
+preserved when historical calls are rendered into a later prompt.
+
+Completed-call validation checks the full supported argument schema, including the remaining raw
+length bounds, string patterns and recognized formats. The DSML mask defers patterns and formats
+for both raw strings and strings inside JSON; it still checks nested JSON string length bounds.
+DSML supports the argument validator's string formats (such as `email`, `date-time`, and `uuid`);
+unknown formats are annotations. DSML rejects `format` combined with a string pattern or length
+bound rather than silently ignoring an assertion. An invalid argument or malformed DSML block
+fails the request with `generation_recovery_exhausted`; it is never returned as prose with a
+`stop` finish.
+A caller limit or stop that truncates a viable block withholds the unfinished calls and preserves
+that termination reason. Free text outside the block cannot contain `<｜DSML｜`, `</｜DSML｜` or
+`</think>`, and reasoning cannot use the DSML token. Masks of decode and the last prefill step
 are filled on the host while the forward runs; rounds without constrained rows skip the exchange.
 
 The request `model` is informational: NInfer runs one resident model, so it serves that model
@@ -556,7 +570,8 @@ supported: the compiler would otherwise ignore the length bound. Other unsupport
 rejected during preparation, with HTTP 400, `code: invalid_tool_schema`, and
 `param: tools` on the OpenAI error surface. Malformed schemas, patterns and unresolved
 references use the same classification and retain the compiler diagnostic.
-This is not full JSON Schema or OpenAI strict-tool parity:
+DeepSeek uses the native [DSML tool envelope](#constrained-output) and validates supported DSML
+formats at completion. This is not full JSON Schema or OpenAI strict-tool parity:
 `strict:true`, `tool_choice:required`, named tool choice,
 hosted tools, MCP tools, and custom free-form tools are rejected.
 

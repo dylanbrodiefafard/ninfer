@@ -83,10 +83,10 @@ struct ChatEncodingOptions {
 // A rendered prompt: its text and the spans of client-supplied text, for Tokenizer::encode.
 // Message content, reasoning, tool results, call names, argument keys and values, tool schemas
 // and the response format are literal; added tokens come only from the encoder's own framing.
-// `encoding.py` renders the same text, but its prompts are tokenized with added-token matching
-// everywhere, so client text such as "<think>" or "<｜end▁of▁sentence｜>" becomes a control
-// token there and ordinary byte-level BPE here: coding agents routinely pass source and documents
-// that contain those spellings, and they must not change the conversation's structure.
+// Unlike `encoding.py`, embedded DSML JSON escapes U+FF5C to keep parameter delimiters out of
+// argument values. Added-token matching is also restricted to framing: client text such as
+// "<think>" or "<｜end▁of▁sentence｜>" remains ordinary byte-level BPE and cannot change the
+// conversation's structure.
 struct RenderedPrompt {
     std::string text;
     std::vector<ByteSpan> literal_spans;
