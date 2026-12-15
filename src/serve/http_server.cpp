@@ -614,13 +614,15 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             GenerationOutcome outcome = service_->run(
                 prepared, log_context.id, nullptr,
                 [&req] { return req.is_connection_alive && !req.is_connection_alive(); },
-                recovery_callback(log_context.id));
+                recovery_callback(log_context.id), ReasoningLogprobs::Report);
             const CompletionUsage usage{outcome.prompt_tokens, outcome.completion_tokens,
                                         outcome.metrics.reasoning_limit};
             const CompletionTimings timings = completion_timings_from_outcome(outcome);
             std::string response_body;
-            const std::vector<TokenLogprobEntry>* logprobs =
-                request.top_logprobs ? &outcome.content_logprobs : nullptr;
+            const auto logprobs = request.top_logprobs
+                                      ? std::optional{ChatLogprobs{outcome.content_logprobs,
+                                                                   outcome.reasoning_logprobs}}
+                                      : std::nullopt;
             if (!outcome.tool_calls.empty()) {
                 response_body = make_chat_completion_tool_response(
                     id, model, created, outcome.text, outcome.reasoning, outcome.tool_calls, usage,
@@ -668,32 +670,33 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             try {
                 write_stream_item(sink, *stream,
                                   make_chat_chunk_role(id, model, created, include_usage));
-                // Every content chunk of a logprobs request carries its token list, which is
-                // empty for text released without a newly committed content token.
+                // A text delta with no newly committed tokens still carries an empty list when
+                // logprobs are requested.
                 const auto content_chunk = [&](const std::string& text,
                                                std::span<const TokenLogprobEntry> tokens) {
-                    return logprobs
-                               ? make_chat_chunk_content_logprobs(id, model, created, text, tokens,
-                                                                  include_usage)
-                               : make_chat_chunk_content(id, model, created, text, include_usage);
+                    return make_chat_chunk_content(id, model, created, text, include_usage,
+                                                   logprobs ? std::optional{tokens} : std::nullopt);
                 };
                 StreamSink output;
                 output.on_content = [&](const std::string& text,
                                         std::span<const TokenLogprobEntry> tokens) {
                     write_stream_item(sink, *stream, content_chunk(text, tokens));
                 };
-                output.on_reasoning = [&](const std::string& text) {
+                output.on_reasoning = [&](const std::string& text,
+                                          std::span<const TokenLogprobEntry> tokens) {
                     write_stream_item(
                         sink, *stream,
-                        make_chat_chunk_reasoning(id, model, created, text, include_usage));
+                        make_chat_chunk_reasoning(id, model, created, text, include_usage,
+                                                  logprobs ? std::optional{tokens} : std::nullopt));
                 };
                 output.is_cancelled = [&] {
                     return stream->cancelled.load(std::memory_order_acquire) ||
                            (sink.is_writable && !sink.is_writable());
                 };
 
-                GenerationOutcome outcome = service_->run(stream->prepared, log_context.id, &output,
-                                                          {}, recovery_callback(log_context.id));
+                GenerationOutcome outcome =
+                    service_->run(stream->prepared, log_context.id, &output, {},
+                                  recovery_callback(log_context.id), ReasoningLogprobs::Report);
                 const CompletionTimings timings  = completion_timings_from_outcome(outcome);
                 const std::string_view remaining = unstreamed_content(outcome);
                 if (!outcome.tool_calls.empty()) {
@@ -932,7 +935,8 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 write_stream_item(sink, *stream, make_message_start(id, model, input_tokens));
 
                 StreamSink output;
-                output.on_reasoning = [&](const std::string& text) {
+                output.on_reasoning = [&](const std::string& text,
+                                          std::span<const TokenLogprobEntry>) {
                     if (!thinking_open) {
                         thinking_index = next_index++;
                         thinking_open  = true;

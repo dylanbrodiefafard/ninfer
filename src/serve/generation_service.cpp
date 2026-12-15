@@ -275,9 +275,10 @@ class ServiceOutputSink final : public ninfer::OutputSink {
 public:
     ServiceOutputSink(const ninfer::Engine& engine, const StreamSink* sink,
                       std::uint64_t request_id,
-                      std::function<void(const ninfer::RecoveryEvent&)> on_recovery)
+                      std::function<void(const ninfer::RecoveryEvent&)> on_recovery,
+                      ReasoningLogprobs reasoning_logprobs)
         : engine_(engine), sink_(sink), request_id_(request_id),
-          on_recovery_(std::move(on_recovery)) {}
+          on_recovery_(std::move(on_recovery)), reasoning_logprobs_(reasoning_logprobs) {}
 
     void recovery_event(const ninfer::RecoveryEvent& event) override {
         write_console_log(event.kind == ninfer::RecoveryEventKind::Exhausted ||
@@ -288,30 +289,29 @@ public:
         if (on_recovery_) { on_recovery_(event); }
     }
 
-    // The wire formats report logprobs for content only, so reasoning records stop here.
     void publish(ninfer::OutputDelta delta) override {
         if (sink_ == nullptr) { return; }
-        if (delta.channel == ninfer::OutputChannel::Reasoning) {
-            if (!delta.text.empty() && sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
-        } else if (!delta.text.empty() || !delta.logprobs.empty()) {
-            publish_content(delta.text, to_logprob_entries(engine_, delta.logprobs));
+        const bool reasoning = delta.channel == ninfer::OutputChannel::Reasoning;
+        const auto& callback = reasoning ? sink_->on_reasoning : sink_->on_content;
+        if (!callback) { return; }
+        if (!delta.logprobs.empty() &&
+            (!reasoning || reasoning_logprobs_ == ReasoningLogprobs::Report)) {
+            callback(delta.text, to_logprob_entries(engine_, delta.logprobs));
+        } else if (!delta.text.empty()) {
+            callback(delta.text, {});
         }
+        if (!reasoning) { content_bytes_ += delta.text.size(); }
     }
 
     std::size_t content_bytes() const noexcept { return content_bytes_; }
 
 private:
-    void publish_content(const std::string& text, std::span<const TokenLogprobEntry> logprobs) {
-        if (!sink_->on_content) { return; }
-        sink_->on_content(text, logprobs);
-        content_bytes_ += text.size();
-    }
-
     const ninfer::Engine& engine_;
     const StreamSink* sink_    = nullptr;
     std::uint64_t request_id_  = 0;
     std::size_t content_bytes_ = 0;
     std::function<void(const ninfer::RecoveryEvent&)> on_recovery_;
+    ReasoningLogprobs reasoning_logprobs_;
 };
 
 } // namespace
@@ -542,8 +542,10 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
 GenerationOutcome
 GenerationService::run(PreparedRequest& prepared, std::uint64_t request_id, const StreamSink* sink,
                        std::function<bool()> is_cancelled,
-                       std::function<void(const ninfer::RecoveryEvent&)> on_recovery) {
-    ServiceOutputSink output_sink(*engine_, sink, request_id, std::move(on_recovery));
+                       std::function<void(const ninfer::RecoveryEvent&)> on_recovery,
+                       ReasoningLogprobs reasoning_logprobs) {
+    ServiceOutputSink output_sink(*engine_, sink, request_id, std::move(on_recovery),
+                                  reasoning_logprobs);
     ninfer::OutputSink* public_sink = &output_sink;
     ninfer::CancellationView cancellation;
     if (is_cancelled || (sink != nullptr && sink->is_cancelled)) {
@@ -558,9 +560,14 @@ GenerationService::run(PreparedRequest& prepared, std::uint64_t request_id, cons
         result = prepared.generation.wait(public_sink, cancellation);
     } catch (const ninfer::RequestError& exception) { throw_request_error(exception); }
     GenerationOutcome outcome;
-    outcome.text                    = std::move(result.content);
-    outcome.reasoning               = std::move(result.reasoning);
-    outcome.content_logprobs        = to_logprob_entries(*engine_, result.content_logprobs);
+    outcome.text      = std::move(result.content);
+    outcome.reasoning = std::move(result.reasoning);
+    if (!result.content_logprobs.empty()) {
+        outcome.content_logprobs = to_logprob_entries(*engine_, result.content_logprobs);
+    }
+    if (reasoning_logprobs == ReasoningLogprobs::Report && !result.reasoning_logprobs.empty()) {
+        outcome.reasoning_logprobs = to_logprob_entries(*engine_, result.reasoning_logprobs);
+    }
     outcome.prompt_tokens           = static_cast<int>(result.prompt.prompt_tokens);
     outcome.completion_tokens       = static_cast<int>(result.generated_token_ids.size());
     outcome.reasoning_tokens        = static_cast<int>(result.reasoning_tokens);

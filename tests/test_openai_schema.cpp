@@ -1236,7 +1236,7 @@ int test_tool_response_serialization() {
     return failures;
 }
 
-// Two content tokens: "Hi" with two alternatives, and the first two bytes of a four-byte UTF-8
+// Two scored tokens: "Hi" with two alternatives, and the first two bytes of a four-byte UTF-8
 // sequence, which is not valid text on its own.
 std::vector<TokenLogprobEntry> sample_logprobs() {
     return {
@@ -1306,35 +1306,65 @@ int test_logprobs() {
     const std::vector<TokenLogprobEntry> entries = sample_logprobs();
     const CompletionUsage usage{3, 2};
     const Json plain =
-        Json::parse(make_chat_completion_response("id", "m", 1, "Hi", "", "stop", usage));
+        Json::parse(make_chat_completion_response("id", "m", 1, "Yes", "Hi", "stop", usage));
     failures += check(!plain.at("choices").at(0).contains("logprobs"),
-                      "no logprobs object unless requested");
-    const Json reported = Json::parse(
-        make_chat_completion_response("id", "m", 1, "Hi", "", "stop", usage, nullptr, &entries));
-    const Json& choice = reported.at("choices").at(0);
-    failures += check(choice.at("logprobs").at("refusal").is_null(), "logprobs.refusal is null");
-    failures += check_logprob_entries(choice.at("logprobs").at("content"), "chat response");
+                      "no logprobs object unless requested, even with reasoning text");
+    const std::array answer{TokenLogprobEntry{.bytes = "Yes", .logprob = -0.125, .top = {}}};
+    const Json reported = Json::parse(make_chat_completion_response(
+        "id", "m", 1, "Yes", "Hi", "stop", usage, nullptr, ChatLogprobs{answer, entries}));
+    const Json& scored  = reported.at("choices").at(0).at("logprobs");
+    failures += check(scored.at("refusal").is_null(), "logprobs.refusal is null");
+    failures +=
+        check(scored.at("content").size() == 1 && scored.at("content").at(0).at("token") == "Yes",
+              "chat response keeps answer tokens separate from reasoning");
+    failures += check_logprob_entries(scored.at("reasoning_content"), "chat response reasoning");
 
-    const std::vector<TokenLogprobEntry> none;
-    const Json tool = Json::parse(make_chat_completion_tool_response(
-        "id", "m", 1, "", "", {ToolCall{"call_1", "weather", "{}"}}, usage, nullptr, &none));
-    failures += check(tool.at("choices").at(0).at("logprobs").at("content").empty(),
+    const Json tool         = Json::parse(make_chat_completion_tool_response(
+        "id", "m", 1, "", "Hi", {ToolCall{"call_1", "weather", "{}"}}, usage, nullptr,
+        ChatLogprobs{{}, entries}));
+    const Json& tool_scored = tool.at("choices").at(0).at("logprobs");
+    failures += check(tool_scored.at("content") == Json::array(),
                       "tool-call response without content tokens reports an empty list");
+    failures +=
+        check_logprob_entries(tool_scored.at("reasoning_content"), "tool response reasoning");
 
     const Json chunk =
-        parse_sse(make_chat_chunk_content_logprobs("id", "m", 1, "Hi", entries, true));
+        parse_sse(make_chat_chunk_content("id", "m", 1, "Hi", true, std::span(entries)));
     failures += check(chunk.at("choices").at(0).at("delta").at("content") == "Hi" &&
                           chunk.at("choices").at(0).at("finish_reason").is_null() &&
                           chunk.at("usage").is_null(),
                       "logprobs chunk keeps the content chunk shape");
     failures +=
         check_logprob_entries(chunk.at("choices").at(0).at("logprobs").at("content"), "chat chunk");
-    const Json held = parse_sse(
-        make_chat_chunk_content_logprobs("id", "m", 1, "", std::span(entries).first(1), false));
+    const Json held =
+        parse_sse(make_chat_chunk_content("id", "m", 1, "", false, std::span(entries).first(1)));
     failures +=
         check(held.at("choices").at(0).at("delta").at("content").get<std::string>().empty() &&
                   held.at("choices").at(0).at("logprobs").at("content").size() == 1,
               "a chunk may carry committed tokens before their text is released");
+
+    const Json reasoning_chunk =
+        parse_sse(make_chat_chunk_reasoning("id", "m", 1, "Hi", true, std::span(entries)));
+    const Json& reasoning_choice = reasoning_chunk.at("choices").at(0);
+    failures += check(reasoning_choice.at("delta") == Json{{"reasoning_content", "Hi"}} &&
+                          reasoning_choice.at("finish_reason").is_null() &&
+                          reasoning_chunk.at("usage").is_null() &&
+                          reasoning_choice.at("logprobs").at("content").is_null(),
+                      "scored reasoning chunk has no answer delta or answer tokens");
+    failures += check_logprob_entries(reasoning_choice.at("logprobs").at("reasoning_content"),
+                                      "chat reasoning chunk");
+    const Json reasoning_held =
+        parse_sse(make_chat_chunk_reasoning("id", "m", 1, "", false, std::span(entries).last(1)));
+    const Json& held_choice = reasoning_held.at("choices").at(0);
+    const Json& held_scores = held_choice.at("logprobs").at("reasoning_content");
+    failures += check(held_choice.at("delta").at("reasoning_content").get<std::string>().empty() &&
+                          held_scores.size() == 1 && held_scores.at(0).at("logprob") == -2.0,
+                      "reasoning chunk reports committed tokens even without released text");
+    const Json released = parse_sse(
+        make_chat_chunk_reasoning("id", "m", 1, "Hi", false, std::span<const TokenLogprobEntry>{}));
+    failures +=
+        check(released.at("choices").at(0).at("logprobs").at("reasoning_content") == Json::array(),
+              "reasoning text released later carries an empty token list");
     return failures;
 }
 
@@ -1356,6 +1386,8 @@ int test_chunk_serialization() {
                       "reasoning delta");
     failures += check(!reasoning.at("choices").at(0).at("delta").contains("content"),
                       "reasoning delta has no content key");
+    failures += check(!reasoning.at("choices").at(0).contains("logprobs"),
+                      "reasoning chunk omits logprobs unless requested");
 
     // When usage reporting is on, content-bearing chunks carry usage: null.
     const Json role_usage = parse_sse(make_chat_chunk_role("id", "m", 1, true));

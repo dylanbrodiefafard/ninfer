@@ -510,8 +510,10 @@ Json token_bytes_json(std::string_view bytes) {
     return out;
 }
 
-Json choice_logprobs_json(std::span<const TokenLogprobEntry> entries) {
-    return Json{{"content", token_logprobs_json(entries)}, {"refusal", nullptr}};
+Json choice_logprobs_json(ChatLogprobs logprobs) {
+    return Json{{"content", token_logprobs_json(logprobs.content)},
+                {"reasoning_content", token_logprobs_json(logprobs.reasoning)},
+                {"refusal", nullptr}};
 }
 
 void reject_unsupported_features(const Json& body) {
@@ -585,7 +587,19 @@ void append_json_string(std::string& out, std::string_view text) {
 
 std::string make_delta_chunk(const std::string& id, const std::string& model, std::int64_t created,
                              std::string_view delta_key, const std::string& delta_text,
-                             bool include_usage) {
+                             bool include_usage,
+                             std::optional<std::span<const TokenLogprobEntry>> logprobs) {
+    if (logprobs) {
+        Json reported       = {{"content", nullptr}, {"refusal", nullptr}};
+        reported[delta_key] = token_logprobs_json(*logprobs);
+        Json payload        = base_chunk(id, model, created);
+        payload["choices"]  = Json::array({Json{{"index", 0},
+                                                {"delta", Json{{delta_key, delta_text}}},
+                                                {"logprobs", std::move(reported)},
+                                                {"finish_reason", nullptr}}});
+        if (include_usage) { payload["usage"] = nullptr; }
+        return sse_event(payload);
+    }
     std::string out;
     out.reserve(128 + id.size() + model.size() + delta_text.size() * 2);
     out += "data: {\"id\":\"";
@@ -1077,11 +1091,11 @@ std::string make_chat_completion_response(const std::string& id, const std::stri
                                           const std::string& reasoning, const char* finish_reason,
                                           const CompletionUsage& usage,
                                           const CompletionTimings* timings,
-                                          const std::vector<TokenLogprobEntry>* logprobs) {
+                                          std::optional<ChatLogprobs> logprobs) {
     Json message = {{"role", "assistant"}, {"content", content}};
     if (!reasoning.empty()) { message["reasoning_content"] = reasoning; }
     Json choice = {{"index", 0}, {"message", std::move(message)}, {"finish_reason", finish_reason}};
-    if (logprobs != nullptr) { choice["logprobs"] = choice_logprobs_json(*logprobs); }
+    if (logprobs) { choice["logprobs"] = choice_logprobs_json(*logprobs); }
     Json payload = {{"id", id},
                     {"object", "chat.completion"},
                     {"created", created},
@@ -1097,13 +1111,13 @@ std::string make_chat_completion_tool_response(const std::string& id, const std:
                                                const std::vector<ToolCall>& tool_calls,
                                                const CompletionUsage& usage,
                                                const CompletionTimings* timings,
-                                               const std::vector<TokenLogprobEntry>* logprobs) {
+                                               std::optional<ChatLogprobs> logprobs) {
     Json message = {{"role", "assistant"},
                     {"content", content.empty() ? Json(nullptr) : Json(content)},
                     {"tool_calls", tool_calls_json(tool_calls, false)}};
     if (!reasoning.empty()) { message["reasoning_content"] = reasoning; }
     Json choice = {{"index", 0}, {"message", std::move(message)}, {"finish_reason", "tool_calls"}};
-    if (logprobs != nullptr) { choice["logprobs"] = choice_logprobs_json(*logprobs); }
+    if (logprobs) { choice["logprobs"] = choice_logprobs_json(*logprobs); }
     Json payload = {{"id", id},
                     {"object", "chat.completion"},
                     {"created", created},
@@ -1125,27 +1139,17 @@ std::string make_chat_chunk_role(const std::string& id, const std::string& model
 
 std::string make_chat_chunk_reasoning(const std::string& id, const std::string& model,
                                       std::int64_t created, const std::string& delta_text,
-                                      bool include_usage) {
-    return make_delta_chunk(id, model, created, "reasoning_content", delta_text, include_usage);
+                                      bool include_usage,
+                                      std::optional<std::span<const TokenLogprobEntry>> logprobs) {
+    return make_delta_chunk(id, model, created, "reasoning_content", delta_text, include_usage,
+                            logprobs);
 }
 
 std::string make_chat_chunk_content(const std::string& id, const std::string& model,
                                     std::int64_t created, const std::string& delta_text,
-                                    bool include_usage) {
-    return make_delta_chunk(id, model, created, "content", delta_text, include_usage);
-}
-
-std::string make_chat_chunk_content_logprobs(const std::string& id, const std::string& model,
-                                             std::int64_t created, const std::string& delta_text,
-                                             std::span<const TokenLogprobEntry> logprobs,
-                                             bool include_usage) {
-    Json payload       = base_chunk(id, model, created);
-    payload["choices"] = Json::array({Json{{"index", 0},
-                                           {"delta", Json{{"content", delta_text}}},
-                                           {"logprobs", choice_logprobs_json(logprobs)},
-                                           {"finish_reason", nullptr}}});
-    if (include_usage) { payload["usage"] = nullptr; }
-    return sse_event(payload);
+                                    bool include_usage,
+                                    std::optional<std::span<const TokenLogprobEntry>> logprobs) {
+    return make_delta_chunk(id, model, created, "content", delta_text, include_usage, logprobs);
 }
 
 std::string make_chat_chunk_tool_calls(const std::string& id, const std::string& model,

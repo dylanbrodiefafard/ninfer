@@ -86,7 +86,8 @@ The endpoint supports:
 - `temperature`, `top_p`, `top_k`, presence/frequency penalties, and a nonnegative `seed`
   (top-p/top-k/penalties are ignored by default p-less; `--no-p-less-sampling` opts out);
 - one stop string or an array of stop strings;
-- `logprobs` and `top_logprobs` (0 to 20, which requires `logprobs: true`); see
+- `logprobs` reports answer and reasoning token scores; `top_logprobs` (0 to 20, requires
+  `logprobs: true`) adds ranked alternatives per token. See
   [Token log probabilities](#token-log-probabilities);
 - non-streaming responses and server-sent event streams;
 - `stream_options.include_usage`;
@@ -381,13 +382,16 @@ request did not copy.
 
 ### Token log probabilities
 
-`logprobs: true` adds `choices[0].logprobs` to the response, and `top_logprobs: N` adds the `N`
-most likely alternatives at each position:
+On Chat Completions, `logprobs: true` adds `choices[0].logprobs` to the response, and
+`top_logprobs: N` adds the `N` most likely alternatives at each position:
 
 ```json
 {"content": [{"token": "42", "logprob": -0.0021, "bytes": [52, 50],
               "top_logprobs": [{"token": "42", "logprob": -0.0021, "bytes": [52, 50]},
                                {"token": "41", "logprob": -6.83, "bytes": [52, 49]}]}],
+ "reasoning_content": [{"token": "Think", "logprob": -0.35, "bytes": [84, 104, 105, 110, 107],
+                        "top_logprobs": [{"token": "Think", "logprob": -0.35, "bytes": [84, 104, 105, 110, 107]},
+                                         {"token": "First", "logprob": -2.4, "bytes": [70, 105, 114, 115, 116]}]}],
  "refusal": null}
 ```
 
@@ -398,19 +402,23 @@ most likely alternatives at each position:
   Speculative decoding does not change them: every emitted token is scored by the target model's
   verification of that position, never by the draft. Ranked alternatives are ordered by logit,
   lower token id first among equal logits.
-- **Which tokens.** `content` lists the tokens of the answer text. Reasoning tokens, reasoning
-  markers, tool-call markup of a tool-enabled request, and stop tokens are not listed.
-- **Token alignment.** Entries follow tokens, not released text. In a stream each content chunk
-  carries the tokens committed with it; a chunk may carry tokens with `content: ""` while their
-  text is held for a stop-string or UTF-8 boundary, and text released later arrives with an empty
-  list. A token trimmed from `content` by a stop string keeps its entry.
+- **Which tokens.** `content` lists answer tokens, and `reasoning_content` lists reasoning-body
+  tokens, in order. Reasoning markers (including forced reasoning-close framing tokens),
+  tool-call markup of a tool-enabled request, and stop tokens are not listed.
+- **Token alignment.** Entries follow tokens, not released text. In a stream each answer or
+  reasoning chunk lists the tokens committed with its delta under `logprobs.content` or
+  `logprobs.reasoning_content`, respectively. A reasoning chunk sets `logprobs.content` to `null`.
+  A chunk may carry tokens with an empty delta string while their text is held for a stop-string
+  or UTF-8 boundary, and text released later arrives with an empty list. A token trimmed from
+  `content` by a stop string keeps its entry.
 - **`token` and `bytes`.** `bytes` is the token's exact byte string. `token` is the same bytes as
   UTF-8 with each ill-formed sequence replaced by U+FFFD, because one token can hold part of a
   multi-byte character.
 
 A request that asks for logprobs adds one scoring pass per decode round (about 0.15 ms on an RTX
 5090), shared by the requests batched in that round. Requests that do not ask pay nothing
-measurable.
+measurable. The Responses API still reports only output-text logprobs, and Anthropic Messages
+still does not report logprobs.
 
 ### Multimodal request
 
