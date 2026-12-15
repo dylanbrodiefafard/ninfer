@@ -617,6 +617,9 @@ void check_device(const DeviceContext& device, const Input& in,
             CUDA_CHECK(cudaMemset(ids.data, 0xff, ids.bytes()));
             CUDA_CHECK(cudaMemset(weights.data, 0xff, weights.bytes()));
         }
+        // The nonblocking graph stream does not wait for legacy-stream fixture uploads and
+        // resets. In particular, a late poison fill can overwrite ranks the graph just wrote.
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamLegacy));
         graph.launch(stream);
         try {
             for (int bank = 0; bank < 2; ++bank) {
