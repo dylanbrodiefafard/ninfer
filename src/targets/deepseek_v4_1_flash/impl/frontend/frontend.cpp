@@ -293,7 +293,7 @@ public:
             // it as the end of the document.
             std::vector<TokenId> ignored;
             if (!stop_token(fi::kEosToken)) { ignored.push_back(fi::kEosToken); }
-            grammar_state.emplace(grammar, std::move(ignored));
+            grammar_state.emplace(grammar->mask, std::move(ignored));
         }
     }
 
@@ -365,15 +365,17 @@ public:
     // stop string.
     enum class Flush : std::uint8_t { Yes, No };
 
-    bool close(State& s, runtime::PublishedOutput& out, Flush flush) const {
+    bool close(State& s, runtime::PublishedOutput& out, Flush flush,
+               std::string_view stopped_bytes = {}) {
         bool matched = false;
         if (flush == Flush::Yes) {
             if (raw) {
                 matched = feed_text(s, OutputChannel::Content, take_raw_text(s, true), out);
             } else {
                 fi::OutputPublication tail;
-                s.parser.finish(tail);
-                matched = feed(s, std::move(tail), out);
+                s.parser.finish(tail, stopped_bytes);
+                preview_tool_issue = std::move(tail.tool_issue);
+                matched            = feed(s, std::move(tail), out);
             }
             if (!matched) {
                 for (const OutputChannel channel :
@@ -407,6 +409,7 @@ public:
     runtime::PublishedOutput preview_output;
     std::vector<std::optional<OutputChannel>> preview_channels;
     bool preview_ready = false;
+    std::unique_ptr<ToolGrammarDiagnostic> preview_tool_issue;
     std::shared_ptr<const fi::TokenGrammarData> grammar;
     // The grammar's matcher over committed tokens, with its own pending preview.
     std::optional<runtime::grammar::TokenGrammarState> grammar_state;
@@ -443,7 +446,16 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         m.preview_channels.resize(count);
         // Every accepted token was sampled under the grammar's mask; a violation is a broken
         // invariant (std::logic_error).
-        if (m.grammar_state) { m.grammar_state->preview(tokens.first(count)); }
+        if (m.grammar_state) {
+            const auto prefix = tokens.first(count);
+            if (reason != FinishReason::None && m.preview_tool_issue) {
+                m.preview_tool_issue->mask_admitted = m.grammar_state->admits_prefix(prefix);
+                m.grammar_state->preview(
+                    *m.preview_tool_issue->mask_admitted ? prefix : std::span<const TokenId>{});
+            } else {
+                m.grammar_state->preview(prefix);
+            }
+        }
         m.preview_ready = true;
         return runtime::OutputDecision{
             .accepted_tokens = count, .finish_reason = reason, .reject_generated_round = reject};
@@ -470,12 +482,13 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         if (stop) {
             // The text before the stop token publishes first; raw output and publish_stop_token
             // then add the token's own text as content.
-            const bool published = m.policy.publish_stop_token || m.raw;
+            const auto stopped_bytes =
+                token == fi::kEosToken ? std::string_view{} : m.tokenizer->token_bytes(token);
+            const bool matched_stop = m.close(s, m.preview_output, Impl::Flush::Yes, stopped_bytes);
+            const bool published = (m.policy.publish_stop_token || m.raw) && !m.preview_tool_issue;
             m.preview_channels.push_back(published ? std::optional(OutputChannel::Content)
                                                    : std::nullopt);
-            if (m.close(s, m.preview_output, Impl::Flush::Yes)) {
-                return complete(count, FinishReason::StopString);
-            }
+            if (matched_stop) { return complete(count, FinishReason::StopString); }
             if (published) {
                 std::string text;
                 fi::append_valid_utf8(text, m.tokenizer->token_bytes(token));
@@ -509,13 +522,27 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             }
             fi::OutputPublication publication;
             s.parser.push(std::span(&token, 1), publication);
-            if (publication.invalid_tool_output) {
-                m.preview_output.clear();
+            if (publication.tool_issue) {
+                m.preview_tool_issue = std::move(publication.tool_issue);
+                if (m.grammar_state) {
+                    m.preview_tool_issue->mask_admitted =
+                        m.grammar_state->admits_prefix(tokens.first(count));
+                    if (!*m.preview_tool_issue->mask_admitted) {
+                        m.preview_tool_issue->cause = ToolGrammarIssue::FramingMismatch;
+                    }
+                }
+                if (m.feed(s, std::move(publication), m.preview_output)) {
+                    m.preview_tool_issue.reset();
+                    m.close(s, m.preview_output, Impl::Flush::No);
+                    return complete(count, FinishReason::StopString);
+                }
                 s.terminal      = true;
                 m.preview_ready = true;
-                // The executor settles the licensed prefix and aborts this lane. There is no
-                // continuation to advance, even if the rejected bytes violate the mask as well.
-                return {.accepted_tokens = count, .invalid_tool_output = true};
+                // No grammar state from this rejected prefix will survive settlement.
+                return {.accepted_tokens = count,
+                        .finish_reason =
+                            count == budget_remaining ? limit_reason : FinishReason::None,
+                        .invalid_tool_output = true};
             }
             matched = m.feed(s, std::move(publication), m.preview_output);
         }
@@ -559,7 +586,10 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_channels.clear();
     // The caller's reason stands even when the flushed text completes a stop string.
     static_cast<void>(impl_->close(impl_->preview_state, impl_->preview_output, Impl::Flush::Yes));
-    if (impl_->grammar_state) { impl_->grammar_state->preview({}); }
+    if (impl_->grammar_state) {
+        if (impl_->preview_tool_issue) { impl_->preview_tool_issue->mask_admitted = true; }
+        impl_->grammar_state->preview({});
+    }
     impl_->preview_ready = true;
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
 }
@@ -568,6 +598,10 @@ std::span<const std::optional<OutputChannel>>
 OutputSession::preview_token_channels() const noexcept {
     if (impl_ == nullptr) { return {}; }
     return impl_->preview_channels;
+}
+
+std::unique_ptr<ToolGrammarDiagnostic> OutputSession::take_tool_grammar_diagnostic() noexcept {
+    return impl_ ? std::move(impl_->preview_tool_issue) : nullptr;
 }
 
 runtime::PublishedOutput OutputSession::commit_preview() noexcept {
@@ -588,6 +622,7 @@ ReasoningReplayPublication OutputSession::filter_reasoning_replay(runtime::Publi
 void OutputSession::discard_preview() noexcept {
     if (impl_ == nullptr) { return; }
     if (impl_->grammar_state) { impl_->grammar_state->discard_preview(); }
+    impl_->preview_tool_issue.reset();
     impl_->preview_ready = false;
     impl_->preview_output.clear();
     impl_->preview_channels.clear();
@@ -624,7 +659,7 @@ bool OutputSession::has_answer_content() const noexcept {
 bool OutputSession::preview_free_text_content() const noexcept {
     const bool response_grammar =
         impl_ != nullptr && impl_->grammar != nullptr &&
-        impl_->grammar->kind == runtime::grammar::TokenGrammarKind::Response;
+        impl_->grammar->mask->kind == runtime::grammar::TokenGrammarKind::Response;
     return impl_ != nullptr && impl_->preview_ready && !impl_->raw && !response_grammar &&
            impl_->preview_state.parser.channel() == OutputChannel::Content;
 }
@@ -860,6 +895,12 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
     for (std::uint32_t attempt = 1; attempt <= maximum_attempts; ++attempt) {
         std::size_t longest = 0;
         for (const std::vector<ChatMessage>& insert : context.recovery_insert_variants(attempt)) {
+            longest =
+                std::max(longest, recovery_suffix_tokens(*tokenizer_, true, insert, true).size());
+        }
+        if (!prompt.data_->tools.empty()) {
+            const auto insert = context.recovery_insert(
+                {}, attempt, runtime::GenerationRecoveryNotice::ToolSchemaRejected);
             longest =
                 std::max(longest, recovery_suffix_tokens(*tokenizer_, true, insert, true).size());
         }

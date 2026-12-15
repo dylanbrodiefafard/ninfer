@@ -201,21 +201,38 @@ are JSON after `string="false"`. Raw values cannot contain `/｜DSML｜ paramete
 counts both raw Unicode-scalar bounds when `maxLength` is at most 16 (too short to contain the
 stop). Otherwise a positive `minLength` requires at least one scalar in the mask. Embedded JSON
 uses a `\uff5c` escape for U+FF5C (`｜`) in strings and keys, so no tokenization can put the DSML
-marker or a parameter stop inside JSON. The escape does not change the JSON value and is
-preserved when historical calls are rendered into a later prompt.
+marker or a parameter stop inside JSON. Historical embedded JSON is re-rendered with the
+canonical lowercase `\uff5c` spelling; its JSON value is unchanged, not its wire text.
 
-Completed-call validation checks the full supported argument schema, including the remaining raw
-length bounds, string patterns and recognized formats. The DSML mask defers patterns and formats
-for both raw strings and strings inside JSON; it still checks nested JSON string length bounds.
-DSML supports the argument validator's string formats (such as `email`, `date-time`, and `uuid`);
-unknown formats are annotations. DSML rejects `format` combined with a string pattern or length
-bound rather than silently ignoring an assertion. An invalid argument or malformed DSML block
-fails the request with `generation_recovery_exhausted`; it is never returned as prose with a
-`stop` finish.
-A caller limit or stop that truncates a viable block withholds the unfinished calls and preserves
-that termination reason. Free text outside the block cannot contain `<｜DSML｜`, `</｜DSML｜` or
-`</think>`, and reasoning cannot use the DSML token. Masks of decode and the last prefill step
-are filled on the host while the forward runs; rounds without constrained rows skip the exchange.
+The mask excludes repeats of declared parameters, including via `additionalProperties`. For
+open schemas, arbitrary extra parameter names are checked for uniqueness on completion: the
+static grammar does not carry a per-request set of dynamically generated identifiers.
+Completed-argument validation checks the remaining raw Unicode-scalar length bounds and checks
+patterns and recognized formats on decoded strings, including inside JSON. Structural and numeric
+validation uses the JSON lexemes; nested string length bounds also apply in the live mask.
+DeepSeek asserts recognized formats (such as `email`, `date-time`, and `uuid`); it relaxes
+unknown names before checking schema combinations. A recognized `format` cannot be combined
+with a string pattern or length bound.
+
+A deferred assertion failure can use the bounded clean recovery while no answer has been
+published, with a supported recovery context and remaining budget, before a forced reasoning
+close and subject to caller stops and limits. The failed prefix consumes the original output
+budget; the retry omits the invalid block and resumes only an exact prompt continuation.
+Exhaustion is `generation_recovery_exhausted`; a grammar/parser framing mismatch instead fails
+with `tool_grammar_mismatch` and never retries. Neither becomes answer text. A caller limit or
+stop withholds an unfinished block from the complete `\n\n<｜DSML｜` trigger onward, including
+when it cuts the opener itself, and preserves its finish reason. Free text outside the block
+cannot contain `<｜DSML｜`, `</｜DSML｜` or `</think>`, and reasoning cannot use the DSML token.
+Masks of decode and the last prefill step are filled on the host while the forward runs; rounds
+without constrained rows skip the exchange.
+
+Tool grammar failures and truncations emit one `tool_grammar` console and request JSONL record
+with the cause, tool, parameter, error and block byte offset, up to 2 KiB of DSML around that point,
+and the last 32 generated token IDs and their text. Where applicable it includes the live-mask
+verdict and whether the sampled token was plain decode, a DSpark draft, a correction, or a bonus.
+The record gives the attempt and recovery outcome. These diagnostics may contain generated tool
+arguments. The frontend also logs the schema hash, tool count and assertion placement on tool-set
+compilation, not on each request that hits the compiled set.
 
 The request `model` is informational: NInfer runs one resident model, so it serves that model
 regardless of the identifier and echoes the requested value back (llama.cpp-compatible). The
@@ -558,7 +575,8 @@ warning; it does not invent a structured tool call. Each completed output has a 
 subset supports scalar/container types, properties/required/additionalProperties, array bounds,
 numeric bounds, string patterns/length bounds, enums/constants, local references, and supported
 `anyOf` forms. Keywords the grammar cannot enforce are relaxed so the grammar accepts a superset
-of the schema's instances, and the client remains the validator for them: `format` and the
+of the schema's instances, and the client remains the validator for them: `format` is an
+annotation on Qwen and Flash-Next (DeepSeek asserts recognized formats on completion), the
 `content*` keywords are annotations; `oneOf` is constrained as `anyOf`; a single-branch `allOf`
 with annotation-only siblings is inlined; and the narrowing-only assertions `not`,
 `propertyNames`, `uniqueItems`, `multipleOf`, `contains`/`minContains`/`maxContains`,
@@ -763,9 +781,10 @@ and the first, tenth and twentieth exclusions in each attempt. Recovery records 
 current `attempt_cycle_exclusions` and `exclusion_1`, `exclusion_10`, `exclusion_20` (one-based
 positions in cumulative generated tokens; zero if not yet reached). Retry-trigger and terminal
 records close out each attempt's count; `cycle_exclusions` is request-wide.
-These diagnostics contain no prompt, reasoning, tool arguments, or token text, and never
-enter HTTP model-output chunks. Tool grammar is continuously enforced rather than a
-recovery trigger; its normal operation does not emit recovery events.
+These recovery records contain no prompt, reasoning, tool arguments, or token text, and never
+enter HTTP model-output chunks. Successful grammar enforcement does not generate recovery
+records. A deferred DeepSeek argument rejection can trigger a bounded retry under the
+[tool-grammar contract](#constrained-output), with a separate diagnostic record for the failure.
 
 With `--kv-ram-system-prompts N`, the RAM cache can retain N distinct rendered system prefixes even
 when the first user message differs (DeepSeek-V4.1-Flash: see
@@ -1118,8 +1137,9 @@ lane-round records:
 - `type: "round"`, request `id`, `batch`, compact batch size `c` and the Program's `helper`
   placement flag (not the fraction of routes actually executed on the helper).
 - Executed `k`, verified `extent`, accepted draft prefix `accepted`, published total `published`,
-  and `full_walk` (the entire raw verified output was published). Truncation/cancellation must
-  not be interpreted as rejection.
+  and `full_walk` (the entire raw verified output was published). A DSpark row aborted by a
+  tool grammar failure has `published: 0` and `full_walk: false`; peers settle normally.
+  Aborts, truncation and cancellation must not be interpreted as draft rejection.
 - `sampler` (0 greedy, 1 p-less, 2 filtered) and `top1`, one maximum probability from the
   16-way Markov selector's actual proposal law per executed draft column, including columns
   clipped by extent (DeepSeek: the DSpark drafter's 16-candidate law). Greedy proposal laws are
@@ -1402,6 +1422,7 @@ that server instance.
 | `request_rejected` | parsed request shape, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `reuse_source` (`none` / `vram_resident` / `host_ram` / `host_disk`), `context_checkpoint` (`restored_tokens` / `captured_tokens`), this request's phase clocks, `recovery` (including `cycle_exclusions`), complete speculative-decoding counters, `tool_call_count`, and `ignored_qwen_tool_call_names` (empty unless a tools-off completion contained parseable Qwen `<tool_call>` markup). Process KV occupancy and lifetime counters are not on this event |
 | `recovery` | one line per published engine recovery event: `request.id`, `kind`, raw `cause` (including exhausted detail), attempts, cycle exclusions, discarded tool calls and reasoning tokens, generated tokens, remaining tokens |
+| `tool_grammar` | one line per rejected or truncated DeepSeek tool block: `request.id`, failure cause, tool and parameter, error, byte and excerpt offsets, bounded block excerpt and token window, mask verdict, token source, attempt and outcome |
 | `request_error` | the resolved request configuration and generation error message |
 | `throughput` | interval token deltas and rates, scheduler occupancy including GPU KV pages and absolute `kv_cache_fallbacks`, interval `timings_seconds` for RAM/disk copy and disk `kv_disk_h2d`, and decode-round batch statistics |
 

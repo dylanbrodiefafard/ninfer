@@ -214,8 +214,9 @@ DSpark reports published tokens' log probabilities from their live verify column
 skips padding routes only without helpers.
 `--speculation-log` (DSpark) and `--expert-route-profile` write the Flash-Next formats. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. DSML string arguments use the native raw
-form, embedded JSON escapes the fullwidth DSML bar, and invalid constrained tool blocks fail the
-request without becoming answer text. It rejects Vision, DFlash2, MTP and sparse or Sage attention.
+form; embedded JSON escapes the fullwidth DSML bar. A deferred, decoded argument assertion can
+use bounded clean recovery without reusing unmatched state or publishing the invalid block.
+Framing mismatches fail without retry; truncation withholds markup from the reserved trigger. It rejects Vision, DFlash2, MTP and sparse or Sage attention.
 The workload is one NVIDIA primary, at most the target's startup-selected helpers, one resident
 model instance, and a startup-fixed one to twelve active requests on Qwen or one to sixteen on
 DeepSeek.

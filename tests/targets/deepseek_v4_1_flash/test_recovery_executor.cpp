@@ -9,7 +9,8 @@
 //     the loop (three occurrences, 4,096 repeated tokens); the retry answers;
 //   - reasoning limit (ReasoningLimitAction::Retry): the first attempt uses up a three-token budget
 //     and the retry runs without reasoning;
-//   - invalid DSML arguments: an online-admitted but schema-invalid call fails as a typed error.
+//   - invalid DSML arguments: a deferred rejection retries from an exact continuation; repeated
+//     invalid arguments exhaust the allowance, but a framing mismatch never retries.
 //
 // Each retry prompt must equal Frontend::splice_recovery_prompt of the original prompt with the
 // cause's feedback, resume at the turn checkpoint (prompt tokens minus one), and the cycle exit
@@ -32,6 +33,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <latch>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -88,6 +90,9 @@ public:
     enum class CompletionFailure { None, Assembly, Retirement };
     CompletionFailure completion_failure = CompletionFailure::None;
     std::vector<std::uint32_t> prefill_lanes;
+    std::latch* submissions            = nullptr;
+    bool peer_settled_with_aborted_row = false;
+
     // Every prefilled prompt and the prompt tokens it reused.
     std::vector<Tokens> prefilled;
     std::vector<std::uint32_t> reused;
@@ -342,6 +347,7 @@ public:
 
     [[nodiscard]] rt::BatchedGeneratedRound decode_batch(std::span<const std::uint32_t> lanes,
                                                          std::span<const rt::RoundBudget>) {
+        if (submissions != nullptr) { submissions->wait(); }
         rt::BatchedGeneratedRound round;
         round.tokens     = std::span(sampled_).first(lanes.size());
         round.row_stride = 1;
@@ -379,6 +385,12 @@ public:
                                std::span<const std::uint32_t> accepted,
                                std::span<const std::uint8_t> terminal,
                                std::span<const std::uint8_t>, std::span<const std::uint8_t> = {}) {
+        if (lanes.size() == 2) {
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                peer_settled_with_aborted_row |=
+                    accepted[row] == 0 && terminal[row] == 0 && accepted[1 - row] > 0;
+            }
+        }
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             resolve(lanes[row], accepted[row], terminal[row] != 0);
         }
@@ -705,7 +717,8 @@ struct Outcome {
 
 Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::PromptInput& input,
             rt::ReasoningLimitAction action, std::optional<std::uint32_t> thinking_budget = {},
-            const ninfer::PromptInput* follow_up = nullptr, const ninfer::StopPolicy& stop = {}) {
+            const ninfer::PromptInput* follow_up = nullptr, const ninfer::StopPolicy& stop = {},
+            std::uint32_t output_tokens = 20000) {
     ScriptLoaded loaded{frontend};
     ScriptInstance instance;
     instance.program = &program;
@@ -721,7 +734,7 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
     rt::ResolvedRequestOptions request;
     request.execution.sampling.p_less         = true;
     request.execution.sampling.temperature    = 1.5F;
-    request.execution.requested_output_tokens = 20000;
+    request.execution.requested_output_tokens = output_tokens;
     request.output.thinking_token_budget      = thinking_budget;
     request.stop                              = stop;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
@@ -767,6 +780,7 @@ Tokens expected_retry(const ds::Frontend& frontend, const ninfer::PromptInput& i
                       ninfer::runtime::GenerationRecoveryNotice notice, bool thinking) {
     const ds::PreparedPrompt prompt = frontend.prepare(input);
     const auto context              = ninfer::runtime::GenerationRecoveryContext::analyze(input);
+    if (!context) { throw std::logic_error("expected a supported recovery context"); }
     const std::optional<ds::PreparedPrompt> spliced = frontend.splice_recovery_prompt(
         Tokens(prompt.token_ids().begin(), prompt.token_ids().end()), input,
         context->recovery_insert(calls, 1, notice, calls.empty() ? 0 : 1), context, thinking, {},
@@ -1248,21 +1262,141 @@ void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tok
 void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
     ninfer::PromptInput input;
     input.messages                = {text_message(ninfer::ChatRole::User, "Check status.")};
-    input.options.enable_thinking = false;
+    input.options.enable_thinking = true;
     input.options.tool_jsons      = {
         R"({"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{"action":{"type":"string","pattern":"^ready$"}},"required":["action"],"additionalProperties":false}}})"};
+    const auto call = [&](std::string_view action) {
+        return concat({tokenizer.encode_trusted(
+                           "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"check\">\n"
+                           "<｜DSML｜ parameter name=\"action\" string=\"true\">" +
+                           std::string(action) +
+                           "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
+                       Tokens{fi::kEosToken}});
+    };
+    const auto invalid = concat({Tokens{fi::kThinkCloseToken}, call(std::string(3000, 'x'))});
+    const auto valid   = concat({Tokens{fi::kThinkCloseToken}, call("ready")});
     ScriptProgram program;
-    program.attempts      = {concat(
-        {tokenizer.encode_trusted(
-             "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"check\">\n"
-             "<｜DSML｜ parameter name=\"action\" string=\"true\">status</｜DSML｜ parameter>\n"
-             "</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
-         Tokens{fi::kEosToken}})};
-    const Outcome outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close);
-    check(outcome.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
-              outcome.result.finish_reason == ninfer::FinishReason::None &&
-              outcome.result.content.empty() && outcome.result.tool_calls.empty(),
-          "an invalid DSML argument reaches the executor as a request-local error, not stop text");
+    program.attempts     = {invalid, valid};
+    const auto recovered = run(frontend, program, input, rt::ReasoningLimitAction::Close);
+    const auto get_issue = [](const Outcome& outcome) -> const ninfer::ToolGrammarDiagnostic* {
+        for (auto it = outcome.events.rbegin(); it != outcome.events.rend(); ++it) {
+            if (it->tool_grammar) { return &*it->tool_grammar; }
+        }
+        return nullptr;
+    };
+    const auto* issue  = get_issue(recovered);
+    const auto& result = recovered.result;
+    check(recovered.error.empty() && result.recovery.attempts == 1 &&
+              result.recovery.cause == "tool_schema_invalid" && result.content.empty() &&
+              result.tool_calls.size() == 1 &&
+              result.tool_calls.front().arguments_json == R"({"action": "ready"})",
+          "an admitted invalid argument retries and only the corrected call publishes: " +
+              recovered.error);
+    require_retry(
+        program,
+        expected_retry(frontend, input, {}, rt::GenerationRecoveryNotice::ToolSchemaRejected, true),
+        "deferred tool schema");
+    check(issue && issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+              issue->tool == "check" && issue->parameter == "action" &&
+              issue->detail.find("pattern") != std::string::npos && issue->mask_admitted == true &&
+              issue->source == ninfer::ToolTokenSource::Decode && issue->outcome == "recovered" &&
+              issue->attempt == 1 && issue->excerpt.size() == 2048 &&
+              issue->excerpt_offset <= issue->byte_offset &&
+              issue->byte_offset - issue->excerpt_offset <= issue->excerpt.size() &&
+              issue->token_text.size() == 32 && issue->token_ids.size() == 32,
+          "the failure record carries bounded parser context and token provenance");
+    const auto trigger = std::ranges::find(
+        recovered.events, ninfer::RecoveryEventKind::RetryTriggered, &ninfer::RecoveryEvent::kind);
+    check(trigger != recovered.events.end() && trigger->generated_tokens > 32 &&
+              trigger->generated_tokens + valid.size() == result.generated_token_ids.size() &&
+              trigger->generated_tokens + trigger->remaining_tokens == 20000,
+          "the full rejected sample prefix consumes the original output budget");
+
+    ScriptProgram exhausted;
+    exhausted.attempts      = {invalid, invalid, invalid};
+    const auto failure      = run(frontend, exhausted, input, rt::ReasoningLimitAction::Close);
+    const auto* final_issue = get_issue(failure);
+    check(failure.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+              failure.result.recovery.outcome == ninfer::RecoveryOutcome::Exhausted &&
+              failure.result.recovery.cause == "tool_schema_invalid" &&
+              failure.result.recovery.attempts == 2 && failure.result.content.empty() &&
+              failure.result.tool_calls.empty() && final_issue &&
+              final_issue->outcome == "exhausted" && final_issue->attempt == 3 &&
+              std::ranges::count(failure.events, ninfer::RecoveryEventKind::ToolGrammar,
+                                 &ninfer::RecoveryEvent::kind) == 3,
+          "deferred argument exhaustion returns typed metadata and one record per failed attempt");
+
+    if (trigger != recovered.events.end()) {
+        ScriptProgram limited;
+        limited.attempts = {invalid};
+        const auto limit = run(frontend, limited, input, rt::ReasoningLimitAction::Close, {},
+                               nullptr, {}, static_cast<std::uint32_t>(trigger->generated_tokens));
+        check(limit.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+                  limit.result.recovery.attempts == 0,
+              "a rejection on the last licensed output token must not retry");
+    }
+    ScriptProgram forced;
+    forced.attempts   = {concat({tokenizer.encode_trusted("Think"), invalid})};
+    const auto capped = run(frontend, forced, input, rt::ReasoningLimitAction::Close, 1);
+    check(capped.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+              capped.result.reasoning_limit.forced_closes == 1 &&
+              capped.result.recovery.attempts == 0,
+          "a forced reasoning close preserves the attempt and forbids the deferred retry");
+
+    ScriptProgram malformed;
+    malformed.attempts = {
+        concat({Tokens{fi::kThinkCloseToken},
+                tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\nnot an invoke")})};
+    const auto mismatch = run(frontend, malformed, input, rt::ReasoningLimitAction::Close);
+    const auto* framing = get_issue(mismatch);
+    check(mismatch.error_kind == ninfer::RequestErrorKind::ToolGrammarMismatch &&
+              mismatch.result.recovery.attempts == 0 && framing &&
+              framing->cause == ninfer::ToolGrammarIssue::FramingMismatch &&
+              framing->mask_admitted == false && framing->outcome == "not_retried",
+          "a framing disagreement is a request-local internal error, never a retry");
+
+    ScriptProgram mixed;
+    std::latch submissions(1);
+    mixed.submissions = &submissions;
+    mixed.lane_count = mixed.kv_pages = 2;
+    const auto peer_token             = tokenizer.encode_trusted(" working").front();
+    Tokens peer_output(invalid.size() + 8, peer_token);
+    peer_output.push_back(fi::kEosToken);
+    mixed.attempts = {invalid, peer_output};
+    ScriptLoaded loaded{frontend};
+    ScriptInstance instance{.program = &mixed, .loaded = &loaded};
+    ninfer::EngineOptions options;
+    options.max_concurrency = options.max_pending_requests = 2;
+    options.max_context                                    = 32768;
+    options.generation_recovery                            = false;
+    rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
+    rt::ResolvedRequestOptions request;
+    request.execution.requested_output_tokens = 2048;
+    auto peer_input                           = input;
+    peer_input.options.enable_thinking        = false;
+    peer_input.options.tool_jsons.clear();
+    auto source_prompt = frontend.prepare(input);
+    auto peer_prompt   = frontend.prepare(peer_input);
+    // Even if submission fails, release the worker gate before destroying the executor.
+    const auto release_gate = [](std::latch* gate) { gate->count_down(); };
+    std::unique_ptr<std::latch, decltype(release_gate)> release(&submissions, release_gate);
+    const auto mode           = ninfer::OutputDelivery::TerminalOnly;
+    const auto source_summary = source_prompt.summary();
+    const auto peer_summary   = peer_prompt.summary();
+    auto source = executor.submit(std::move(source_prompt), source_summary, 0.0, request, mode);
+    auto peer   = executor.submit(std::move(peer_prompt), peer_summary, 0.0, request, mode);
+    release.reset();
+    bool aborted = false;
+    try {
+        static_cast<void>(source.wait(nullptr, {}));
+    } catch (const ninfer::RequestError& error) {
+        aborted = error.kind() == ninfer::RequestErrorKind::RecoveryExhausted;
+    }
+    const auto other = peer.wait(nullptr, {});
+    check(aborted && mixed.peer_settled_with_aborted_row &&
+              other.generated_token_ids == peer_output &&
+              other.finish_reason == ninfer::FinishReason::StopToken,
+          "an aborted tool row resolves with zero published tokens while its batched peer commits");
 }
 
 void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {

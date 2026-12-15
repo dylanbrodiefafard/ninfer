@@ -97,6 +97,8 @@ public:
     void preview(std::span<const TokenId> tokens,
                  std::span<const std::uint8_t> ignored_framing  = {},
                  std::span<const std::uint8_t> reasoning_closes = {});
+    // Failure-path replay of a licensed prefix, leaving the committed matcher unchanged.
+    [[nodiscard]] bool admits_prefix(std::span<const TokenId> tokens);
     void commit_preview() noexcept;
     void discard_preview() noexcept;
 

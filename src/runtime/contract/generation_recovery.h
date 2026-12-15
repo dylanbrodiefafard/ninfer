@@ -28,6 +28,7 @@ enum class GenerationRecoveryNotice : std::uint8_t {
     RepeatedReasoning,
     ReasoningReplay,
     RepeatedContent,
+    ToolSchemaRejected,
     ToolLoopNudge,
     ToolLoopEscalation
 };

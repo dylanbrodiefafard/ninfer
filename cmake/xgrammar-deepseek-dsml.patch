@@ -40,7 +40,7 @@
 +         {"<｜DSML｜ parameter name=\\\"", "\\\" string=\\\"", "", "</｜DSML｜ parameter>"}},
          {JSONFormat::kGlmXML, {"<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"}},
  };
- 
+
 @@ -44,7 +60,43 @@
            indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
        ),
@@ -83,7 +83,7 @@
 +  ebnf_script_creator_.AddRuleWithAllocatedName(name, GenerateFromSpec(resolved, name));
 +  return name;
 +}
- 
+
  Grammar XMLToolCallingConverter::Convert(const SchemaSpecPtr& spec) {
    nested_object_level_ = 0;
 @@ -64,18 +116,33 @@
@@ -128,11 +128,11 @@
 +    );
 +    AddCache(kStringCacheKey, kXMLString);
 +  }
- 
+
    // Add XML any rule
    auto any_spec = SchemaSpec::Make(AnySpec{}, "{}", kXMLAny);
 @@ -165,6 +232,8 @@
- 
+
  std::string XMLToolCallingConverter::NextSeparator(bool is_end) {
    if (nested_object_level_ <= 1) {
 +    // DSML parameters carry their own line-feed terminator (FormatProperty).
@@ -215,7 +215,7 @@
 +  auto result = JSONSchemaConverter::GenerateNull(spec, rule_name);
 +  return DSMLParameterLevel() ? DSMLValue(false, result) : result;
  }
- 
+
  std::string XMLToolCallingConverter::GenerateConst(
 @@ -237,7 +351,12 @@
  ) {
@@ -295,7 +295,7 @@
 +  }
 +  return parameter ? DSMLValue(false, result) : result;
  }
- 
+
  void XMLToolCallingConverter::AddCache(const std::string& key, const std::string& value) {
    if (key.empty()) {
      return;
@@ -303,7 +303,7 @@
 -  rule_cache_manager_.AddCache(key, nested_object_level_ > 1, value);
 +  rule_cache_manager_.AddCache(CacheKey(key), nested_object_level_ > 1, value);
  }
- 
+
  std::optional<std::string> XMLToolCallingConverter::GetCache(const std::string& key) const {
    if (key.empty()) {
      return std::nullopt;
@@ -317,7 +317,7 @@
 +std::string XMLToolCallingConverter::CacheKey(const std::string& key) const {
 +  return dsml_ && nested_object_level_ == 0 ? "dsml_root:" + key : key;
  }
- 
+
  }  // namespace xgrammar
 --- a/json_schema_converter_ext.h
 +++ b/json_schema_converter_ext.h
@@ -330,13 +330,13 @@
 +  std::string GenerateBoolean(const BooleanSpec& spec, const std::string& rule_name) override;
 +  std::string GenerateNull(const NullSpec& spec, const std::string& rule_name) override;
 +  std::string GenerateRef(const RefSpec& spec, const std::string& rule_name) override;
- 
+
    // Override format hooks
    std::string FormatPropertyKey(const std::string& key) override;
 @@ -91,9 +96,20 @@
    static const std::string kXMLObject;
    static const std::string kXMLVariableName;
- 
+
 +  // A parameter-level value rule prefixed with its DSML string flag.
 +  std::string DSMLValue(bool is_string, const std::string& body) const;
 +  // Whether rules generated now are DSML parameter values.
@@ -352,7 +352,7 @@
 +  const RefResolver dsml_ref_resolver_;
 +  std::unordered_map<std::string, std::string> dsml_parameter_refs_;
  };
- 
+
  }  // namespace xgrammar
 --- a/json_schema_converter.cc
 +++ b/json_schema_converter.cc
@@ -374,8 +374,8 @@
  ) {
 -  // Check for format
 -  if (spec.format.has_value()) {
-+  // In DSML wire JSON, regexes must not bypass the JSON lexical rules. The separate
-+  // completed-call validator applies them after decoding the wire spelling of U+FF5C.
++  // DSML defers these assertions to its decoded-value validator, so they cannot
++  // bypass the wire JSON lexical rules.
 +  if (!escape_dsml_bar_ && spec.format.has_value()) {
      const std::string& format = *spec.format;
      auto regex_pattern = JSONFormatToRegexPattern(format);
@@ -400,7 +400,27 @@
        const std::string hex = " [0-9a-fA-F]";
        const std::string hex2 = hex + hex;
        const std::string escape = std::string(R"("\\" ["\\/bfnrt] | "\\u" [0-9a-cA-Ce-fE-F])") +
-@@ -3221,11 +3223,17 @@
+@@ -3120,7 +3122,7 @@
+ // ==================== Static Helper Methods ====================
+
+-std::optional<std::string> JSONSchemaConverter::JSONFormatToRegexPattern(const std::string& format
+-) {
++std::optional<std::string> JSONSchemaConverter::JSONFormatToRegexPattern(
++    const std::string& format, bool decoded) {
+   static const auto regex_map = []() -> std::unordered_map<std::string, std::string> {
+     std::unordered_map<std::string, std::string> m;
+
+@@ -3218,14 +3220,27 @@
+   if (it == regex_map.end()) {
+     return std::nullopt;
+   }
++  if (decoded && format == "email") {
++    // The JSON-lexical form escapes the delimiting quotes in a quoted local part.
++    const auto& email = it->second;
++    const auto quote = email.find(R"(\\")");
++    return email.substr(0, quote) + R"re("(\\[\x20-\x7E]|[\x20\x21\x23-\x5B\x5D-\x7E])*"))re" +
++           email.substr(email.find('@', quote));
++  }
    return it->second;
  }
 
@@ -430,7 +450,7 @@
    IndentManager indent_manager_;
    std::string colon_pattern_;
    bool any_whitespace_;
-@@ -465,7 +467,7 @@
+@@ -465,10 +467,13 @@
    );
 
    // JSON string helpers
@@ -438,4 +458,36 @@
 +  std::string JSONStrToPrintableStr(const std::string& json_str) const;
 
   protected:
-   static std::optional<std::string> JSONFormatToRegexPattern(const std::string& format);
+-  static std::optional<std::string> JSONFormatToRegexPattern(const std::string& format);
++  static std::optional<std::string> JSONFormatToRegexPattern(
++      const std::string& format, bool decoded = false
++  );
++  friend class Grammar;
+
+   // Expose for testing
+   friend std::string GenerateRangeRegex(std::optional<int64_t> start, std::optional<int64_t> end);
+--- a/grammar.cc
++++ b/grammar.cc
+@@ -71,6 +71,10 @@
+   return grammar;
+ }
+
++std::optional<std::string> Grammar::DecodedJSONFormatPattern(const std::string& format) {
++  return JSONSchemaConverter::JSONFormatToRegexPattern(format, true);
++}
++
+ Grammar Grammar::FromRegex(const std::string& regex, bool print_converted_ebnf) {
+   auto ebnf_string = RegexToEBNF(regex);
+   if (print_converted_ebnf) {
+--- a/include/xgrammar/grammar.h
++++ b/include/xgrammar/grammar.h
+@@ -133,6 +133,9 @@
+    */
+   static Grammar FromRegex(const std::string& regex, bool print_converted_ebnf = false);
+
++  /*! \brief A recognized JSON format's pattern for a decoded string, or nullopt. */
++  static std::optional<std::string> DecodedJSONFormatPattern(const std::string& format);
++
+   /*!
+    * \brief Construct a grammar from Lark syntax.
+    * \param lark_string The Lark grammar. The root rule must be named "start".

@@ -699,6 +699,7 @@ enum class RequestErrorKind : std::uint8_t {
     QueueTimeout,
     Unavailable,
     RecoveryExhausted,
+    ToolGrammarMismatch,
 };
 
 struct PromptSummary {
@@ -764,6 +765,28 @@ enum class RecoveryEventKind : std::uint8_t {
     ReplayDiscarded,
     Finished,
     Exhausted,
+    ToolGrammar,
+};
+
+enum class ToolGrammarIssue : std::uint8_t { None, FramingMismatch, SchemaInvalid, Truncated };
+enum class ToolTokenSource : std::uint8_t { Decode, Draft, Correction, Bonus };
+
+// The excerpt refers to the original DSML bytes before UTF-8 sanitization. Offsets are from
+// the start of the reserved trigger. The recent tokens end with the token at the failure.
+struct ToolGrammarDiagnostic {
+    ToolGrammarIssue cause = ToolGrammarIssue::None;
+    std::string tool;
+    std::string parameter;
+    std::string detail;
+    std::size_t byte_offset    = 0;
+    std::size_t excerpt_offset = 0;
+    std::string excerpt;
+    std::vector<TokenId> token_ids;
+    std::vector<std::string> token_text;
+    std::optional<ToolTokenSource> source;
+    std::optional<bool> mask_admitted;
+    std::uint32_t attempt = 0;
+    std::string outcome;
 };
 
 // Host-only diagnostics, never model output. Delivered by wait() on its caller thread,
@@ -785,6 +808,7 @@ struct RecoveryEvent {
     // Present on RetryStarted: the actual complete profile for that attempt.
     std::optional<ResolvedSamplingParameters> sampling;
     std::optional<bool> enable_thinking;
+    std::optional<ToolGrammarDiagnostic> tool_grammar;
 };
 
 class OutputSink {

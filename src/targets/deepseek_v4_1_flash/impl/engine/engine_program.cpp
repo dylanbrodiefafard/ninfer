@@ -1661,7 +1661,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
         if (lanes[row] != self.pending_members.at(row) || entry.phase != Impl::Phase::Sampled ||
             accepted_tokens[row] > produced || (!rejected.empty() && rejected[row] != 0) ||
             (cancel && (accepted_tokens[row] != 0 || terminal[row] == 0)) ||
-            (!cancel && accepted_tokens[row] == 0)) {
+            (!cancel && accepted_tokens[row] == 0 && terminal[row] != 0)) {
             throw std::logic_error("deepseek-v4.1-flash publication is not a valid round prefix");
         }
     }
@@ -1700,14 +1700,24 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
         if (!speculative && accepted_tokens[row] != 0) {
             entry.generated.push_back(entry.sampled.token);
         }
-        // A cancelled row published nothing; its round appended the input (a speculative round
-        // commits its anchor), so its state ends at its last published token.
+        // An aborted or cancelled row published nothing. Its round appended only the input
+        // (the anchor in a speculative round), so its state ends at its last published token.
         if (terminal[row] != 0) {
             (void)self.retain(entry);
         } else {
             entry.phase = Impl::Phase::Ready;
         }
     }
+}
+
+ToolTokenSource EngineProgram::tool_token_source(std::uint32_t lane, std::uint32_t index,
+                                                 std::uint32_t row_stride) const {
+    if (row_stride == 1) { return ToolTokenSource::Decode; }
+    const auto& entry = impl_->record(lane);
+    if (entry.round_extent == 0) { return ToolTokenSource::Decode; }
+    if (index < static_cast<std::uint32_t>(entry.round_accepted)) { return ToolTokenSource::Draft; }
+    return entry.round_accepted == entry.round_extent ? ToolTokenSource::Bonus
+                                                      : ToolTokenSource::Correction;
 }
 
 bool EngineProgram::retain_reusable_lane(std::uint32_t lane) {

@@ -658,6 +658,7 @@ private:
         // The request still occupies the retained source while reclaim may be reading its KV.
         bool recovery_source_retained = false;
         std::string recovery_cause;
+        std::vector<ToolGrammarDiagnostic> tool_diagnostics;
         ToolCycleDecision recovery_tool_cycle;
         std::optional<ResolvedSamplingParameters> recovery_sampling;
         bool recovery_pending = false;
@@ -1012,6 +1013,7 @@ private:
         if (request_done(*request)) { return; }
         discard_replacement(request);
         request->recovery.cycle_exclusions = request->cycle_exclusions;
+        detail::run_secondary_cleanup([&] { flush_tool_diagnostics(request, false); });
         // Explicit recovery exhaustion already published its terminal event.
         if (has_recovery_activity(*request) &&
             request->recovery.outcome != RecoveryOutcome::Exhausted) {
@@ -1092,6 +1094,25 @@ private:
             request->recovery_events.push_back(std::move(event));
         }
         request->cv.notify_one();
+    }
+
+    // Delay only failed-attempt diagnostics until the retry outcome is known. The ordinary
+    // recovery events continue to report scheduling progress while the request is live.
+    void flush_tool_diagnostics(const std::shared_ptr<Request>& request, bool success) {
+        if constexpr (requires { request->output.take_tool_grammar_diagnostic(); }) {
+            if (request->tool_diagnostics.empty()) { return; }
+            std::lock_guard lock(request->mutex);
+            for (auto& diagnostic : request->tool_diagnostics) {
+                if (diagnostic.outcome == "retried" &&
+                    &diagnostic == &request->tool_diagnostics.back()) {
+                    diagnostic.outcome = success ? "recovered" : "exhausted";
+                }
+                auto event = make_recovery_event(*request, RecoveryEventKind::ToolGrammar, {});
+                event.tool_grammar.emplace(std::move(diagnostic));
+                request->recovery_events.push_back(std::move(event));
+            }
+            request->tool_diagnostics.clear();
+        }
     }
 
     // The request is taken by value for the same slot-aliasing reason as complete_error().
@@ -1191,6 +1212,7 @@ private:
                                                       : "stop";
         try {
             retire_request(request);
+            flush_tool_diagnostics(request, reason != FinishReason::Cancelled);
             std::lock_guard lock(request->mutex);
             if (request->done) { return; }
             if (has_recovery_activity(*request)) {
@@ -1216,6 +1238,7 @@ private:
     void complete_cancelled(const std::shared_ptr<Request>& request) {
         if (!request->output.terminal()) {
             (void)request->output.preview_terminal(FinishReason::Cancelled);
+            record_tool_truncation(request);
             auto published = request->output.commit_preview();
             (void)filter_reasoning_replay(request, published, FinishReason::Cancelled);
             append_output(request, std::move(published), false);
@@ -1249,13 +1272,17 @@ private:
             prefill_lane_.reset();
         }
         request->recovery_pending = false;
-        complete_error(request, std::make_exception_ptr(RequestError(
-                                    RequestErrorKind::RecoveryExhausted,
-                                    (request->reasoning_limit_recovery
-                                         ? "NInfer reasoning-limit continuation failed: "
-                                         : "NInfer detected persistent repeated generation; "
-                                           "bounded recovery exhausted: ") +
-                                        detail)));
+        complete_error(
+            request,
+            std::make_exception_ptr(RequestError(
+                RequestErrorKind::RecoveryExhausted,
+                (request->recovery.cause == "tool_schema_invalid"
+                     ? "NInfer generated invalid tool arguments; bounded recovery exhausted: "
+                 : request->reasoning_limit_recovery
+                     ? "NInfer reasoning-limit continuation failed: "
+                     : "NInfer detected persistent repeated generation; "
+                       "bounded recovery exhausted: ") +
+                    detail)));
     }
 
     static void add_speculative(SpeculativeStats& total, const SpeculativeStats& part) {
@@ -1497,12 +1524,13 @@ private:
         }
         const auto insert = request->recovery_context->recovery_insert(
             calls, attempt,
-            request->tool_escalation                        ? RecoveryNotice::ToolLoopEscalation
-            : request->recovery_cause == "tool_loop_nudge"  ? RecoveryNotice::ToolLoopNudge
-            : request->recovery_cause == "reasoning_limit"  ? RecoveryNotice::ReasoningLimit
-            : request->recovery_cause == "reasoning_replay" ? RecoveryNotice::ReasoningReplay
-            : request->recovery_cause == "repeated_content" ? RecoveryNotice::RepeatedContent
-                                                            : RecoveryNotice::RepeatedReasoning,
+            request->tool_escalation                           ? RecoveryNotice::ToolLoopEscalation
+            : request->recovery_cause == "tool_loop_nudge"     ? RecoveryNotice::ToolLoopNudge
+            : request->recovery_cause == "reasoning_limit"     ? RecoveryNotice::ReasoningLimit
+            : request->recovery_cause == "reasoning_replay"    ? RecoveryNotice::ReasoningReplay
+            : request->recovery_cause == "repeated_content"    ? RecoveryNotice::RepeatedContent
+            : request->recovery_cause == "tool_schema_invalid" ? RecoveryNotice::ToolSchemaRejected
+                                                               : RecoveryNotice::RepeatedReasoning,
             request->recovery_tool_cycle.period);
         auto spliced = instance_.loaded->frontend.splice_recovery_prompt(
             std::move(prefix), request->recovery_context->input(), insert,
@@ -2004,11 +2032,96 @@ private:
         complete_success(request, reason);
     }
 
-    void fail_invalid_tool_output(const std::shared_ptr<Request>& request, std::uint32_t lane) {
-        request->output.discard_preview();
-        const auto error = std::make_exception_ptr(RequestError(
-            RequestErrorKind::RecoveryExhausted, "NInfer generated an invalid tool block"));
-        if (!fail_admitted_request(request, lane, error)) { std::rethrow_exception(error); }
+    void record_tool_diagnostic(const std::shared_ptr<Request>& request,
+                                ToolGrammarDiagnostic diagnostic, std::span<const TokenId> tokens,
+                                ToolTokenSource source) {
+        constexpr std::size_t window = 32;
+        tokens                       = tokens.last(std::min(tokens.size(), window));
+        const auto history           = std::span<const TokenId>(request->generated);
+        const auto recent = history.last(std::min(history.size(), window - tokens.size()));
+        diagnostic.token_ids.assign(recent.begin(), recent.end());
+        diagnostic.token_ids.insert(diagnostic.token_ids.end(), tokens.begin(), tokens.end());
+        diagnostic.token_text.reserve(diagnostic.token_ids.size());
+        for (const auto id : diagnostic.token_ids) {
+            diagnostic.token_text.emplace_back(instance_.loaded->frontend.token_bytes(id));
+        }
+        if (!tokens.empty()) { diagnostic.source = source; }
+        diagnostic.attempt = request->recovery.attempts + 1;
+        request->tool_diagnostics.push_back(std::move(diagnostic));
+    }
+
+    void record_tool_truncation(const std::shared_ptr<Request>& request,
+                                std::span<const TokenId> tokens = {},
+                                std::uint32_t row_stride        = 1) {
+        if constexpr (requires { request->output.take_tool_grammar_diagnostic(); }) {
+            if (auto issue = request->output.take_tool_grammar_diagnostic()) {
+                // A cancellation can retire an already rejected attempt before the queued retry
+                // begins. Its remaining parser buffer does not represent another truncated block.
+                if (request->recovery_pending && request->recovery_cause == "tool_schema_invalid") {
+                    return;
+                }
+                const auto source =
+                    tokens.empty()
+                        ? ToolTokenSource::Decode
+                        : tool_token_source(*request->lane,
+                                            static_cast<std::uint32_t>(tokens.size() - 1),
+                                            row_stride);
+                issue->outcome = "not_retried";
+                record_tool_diagnostic(request, std::move(*issue), tokens, source);
+            }
+        }
+    }
+
+    [[nodiscard]] ToolTokenSource tool_token_source(std::uint32_t lane, std::uint32_t index,
+                                                    std::uint32_t row_stride) const {
+        if constexpr (requires { instance_.program->tool_token_source(lane, index, row_stride); }) {
+            return instance_.program->tool_token_source(lane, index, row_stride);
+        }
+        return ToolTokenSource::Decode;
+    }
+
+    void fail_invalid_tool_output(const std::shared_ptr<Request>& request,
+                                  std::span<const TokenId> tokens, FinishReason reason,
+                                  ToolTokenSource source) {
+        if constexpr (requires { request->output.take_tool_grammar_diagnostic(); }) {
+            auto issue = request->output.take_tool_grammar_diagnostic();
+            if (!issue) { throw std::logic_error("invalid tool preview has no diagnostic"); }
+            request->output.discard_preview();
+            const auto count = static_cast<std::uint32_t>(tokens.size());
+            if (issue->cause == ToolGrammarIssue::FramingMismatch) {
+                issue->outcome = "not_retried";
+                record_tool_diagnostic(request, std::move(*issue), tokens, source);
+                const auto error = std::make_exception_ptr(
+                    RequestError(RequestErrorKind::ToolGrammarMismatch,
+                                 "NInfer tool grammar/parser framing mismatch"));
+                if (!fail_admitted_request(request, *request->lane, error)) {
+                    std::rethrow_exception(error);
+                }
+                return;
+            }
+            const auto detail = issue->detail;
+            const bool retry  = generation_recovery_ && request->recovery_context &&
+                                request->content.empty() && !clean_retries_forbidden(*request) &&
+                                !request->tool_escalation && reason == FinishReason::None &&
+                                !request->cancelled.load(std::memory_order_acquire) &&
+                                request->recovery.attempts < maximum_recovery_attempts() &&
+                                request->budget->remaining() > count;
+            issue->outcome    = retry ? "retried" : "exhausted";
+            record_tool_diagnostic(request, std::move(*issue), tokens, source);
+            // Usage and service work include the licensed failed prefix; Program state and
+            // publication do not. Only exact prompt matches may resume a continuation.
+            request->generated.insert(request->generated.end(), tokens.begin(), tokens.end());
+            request->budget->commit(count);
+            consume_service_work(request, count);
+            if (retry) {
+                PublishedOutput unpublished;
+                (void)recover_unpublished_attempt(request, unpublished, "tool_schema_invalid");
+            } else {
+                recovery_exhausted(request, detail, "tool_schema_invalid");
+            }
+        } else {
+            throw std::logic_error("output session reported an unsupported tool failure");
+        }
     }
 
     bool resolve_round(const std::shared_ptr<Request>& request, const GeneratedRound& round,
@@ -2017,6 +2130,7 @@ private:
         const std::uint32_t lane = *request->lane;
         if (cancel_at_boundary) {
             (void)request->output.preview_terminal(FinishReason::Cancelled);
+            record_tool_truncation(request);
             instance_.program->resolve_prefill_lane(lane, true);
             auto published = request->output.commit_preview();
             (void)filter_reasoning_replay(request, published, FinishReason::Cancelled);
@@ -2037,9 +2151,11 @@ private:
         }
         if (decision.invalid_tool_output) {
             instance_.program->resolve_prefill_lane(lane, false);
-            fail_invalid_tool_output(request, lane);
+            fail_invalid_tool_output(request, tokens, decision.finish_reason,
+                                     ToolTokenSource::Decode);
             return true;
         }
+        if (decision.finished()) { record_tool_truncation(request, tokens); }
         request->generated.push_back(token);
         instance_.program->resolve_prefill_lane(lane, decision.finished());
         request->budget->commit(1);
@@ -4649,7 +4765,7 @@ private:
         std::array<std::uint8_t, kMaximumConcurrency> resolved_rejected{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             if (failed[row]) { continue; }
-            resolved_accepted[resolved.size]  = accepted[row];
+            resolved_accepted[resolved.size]  = invalid_tool_output[row] ? 0 : accepted[row];
             resolved_terminal[resolved.size]  = terminal[row];
             resolved_cancelled[resolved.size] = cancelled[row];
             resolved_rejected[resolved.size]  = rejected[row];
@@ -4686,8 +4802,15 @@ private:
                 continue;
             }
             if (invalid_tool_output[row]) {
-                fail_invalid_tool_output(request, lane);
+                const auto tokens = round.tokens.subspan(row * round.row_stride, accepted[row]);
+                fail_invalid_tool_output(
+                    request, tokens, finish_reasons[row],
+                    tool_token_source(lane, accepted[row] - 1, round.row_stride));
                 continue;
+            }
+            if (terminal[row]) {
+                const auto tokens = round.tokens.subspan(row * round.row_stride, accepted[row]);
+                record_tool_truncation(request, tokens, round.row_stride);
             }
             ChannelLogprobs token_logprobs;
             if (!cancelled[row]) {

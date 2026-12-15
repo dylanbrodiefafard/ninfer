@@ -401,13 +401,66 @@ const char* recovery_stage_name(ninfer::RecoveryEventKind kind) noexcept {
         return "finished";
     case ninfer::RecoveryEventKind::Exhausted:
         return "exhausted";
+    case ninfer::RecoveryEventKind::ToolGrammar:
+        return "tool_grammar";
     }
     return "unknown";
+}
+
+std::string_view tool_grammar_cause(ninfer::ToolGrammarIssue cause) noexcept {
+    switch (cause) {
+    case ninfer::ToolGrammarIssue::FramingMismatch:
+        return "framing_mismatch";
+    case ninfer::ToolGrammarIssue::SchemaInvalid:
+        return "schema_invalid";
+    case ninfer::ToolGrammarIssue::Truncated:
+        return "truncated";
+    case ninfer::ToolGrammarIssue::None:
+        return "unknown";
+    }
+    return "unknown";
+}
+
+std::string_view tool_token_source(ninfer::ToolTokenSource source) noexcept {
+    switch (source) {
+    case ninfer::ToolTokenSource::Decode:
+        return "plain_decode";
+    case ninfer::ToolTokenSource::Draft:
+        return "dspark_draft";
+    case ninfer::ToolTokenSource::Correction:
+        return "dspark_correction";
+    case ninfer::ToolTokenSource::Bonus:
+        return "dspark_bonus";
+    }
+    return "unknown";
+}
+
+Json tool_grammar_json(const ninfer::ToolGrammarDiagnostic& diagnostic) {
+    return Json{
+        {"cause", tool_grammar_cause(diagnostic.cause)},
+        {"tool", diagnostic.tool},
+        {"parameter", diagnostic.parameter},
+        {"error", diagnostic.detail},
+        {"byte_offset", diagnostic.byte_offset},
+        {"excerpt_offset", diagnostic.excerpt_offset},
+        {"excerpt", diagnostic.excerpt},
+        {"token_ids", diagnostic.token_ids},
+        {"token_text", diagnostic.token_text},
+        {"source", diagnostic.source ? Json(tool_token_source(*diagnostic.source)) : Json(nullptr)},
+        {"mask_admitted",
+         diagnostic.mask_admitted ? Json(*diagnostic.mask_admitted) : Json(nullptr)},
+        {"attempt", diagnostic.attempt},
+        {"outcome", diagnostic.outcome}};
 }
 
 } // namespace
 
 std::string format_recovery_event(std::uint64_t request_id, const ninfer::RecoveryEvent& event) {
+    if (event.tool_grammar) {
+        return "[req " + std::to_string(request_id) + "] tool_grammar " +
+               tool_grammar_json(*event.tool_grammar)
+                   .dump(-1, ' ', false, Json::error_handler_t::replace);
+    }
     const char* const stage = recovery_stage_name(event.kind);
     std::ostringstream out;
     out << "[req " << request_id << "] recovery event=" << stage << " cause=" << event.cause
@@ -826,32 +879,18 @@ std::string format_request_done_json(const std::string& server_instance_id,
     return record.dump();
 }
 
-const char* recovery_event_kind_name(ninfer::RecoveryEventKind kind) {
-    switch (kind) {
-    case ninfer::RecoveryEventKind::CycleExclusion:
-        return "cycle_exclusion";
-    case ninfer::RecoveryEventKind::RetryTriggered:
-        return "retry_triggered";
-    case ninfer::RecoveryEventKind::RetryStarted:
-        return "retry_started";
-    case ninfer::RecoveryEventKind::RetryPrefillComplete:
-        return "retry_prefill_complete";
-    case ninfer::RecoveryEventKind::ReplayDiscarded:
-        return "replay_discarded";
-    case ninfer::RecoveryEventKind::Finished:
-        return "finished";
-    case ninfer::RecoveryEventKind::Exhausted:
-        return "exhausted";
-    }
-    return "unknown";
-}
-
 std::string format_recovery_event_json(const std::string& server_instance_id,
                                        std::uint64_t timestamp_unix_ms, std::uint64_t request_id,
                                        const ninfer::RecoveryEvent& event) {
+    if (event.tool_grammar) {
+        auto record       = event_base(server_instance_id, timestamp_unix_ms, "tool_grammar");
+        record["request"] = Json{{"id", request_id}};
+        record.update(tool_grammar_json(*event.tool_grammar));
+        return record.dump(-1, ' ', false, Json::error_handler_t::replace);
+    }
     Json record                = event_base(server_instance_id, timestamp_unix_ms, "recovery");
     record["request"]          = Json{{"id", request_id}};
-    record["kind"]             = recovery_event_kind_name(event.kind);
+    record["kind"]             = recovery_stage_name(event.kind);
     record["cause"]            = event.cause;
     record["attempts"]         = event.attempts;
     record["cycle_exclusions"] = event.cycle_exclusions;

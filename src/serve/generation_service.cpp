@@ -121,6 +121,12 @@ ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
         error.type   = "server_error";
         error.code   = "service_unavailable";
         break;
+    case ninfer::RequestErrorKind::ToolGrammarMismatch:
+        error.param.clear();
+        error.status = 500;
+        error.type   = "server_error";
+        error.code   = "tool_grammar_mismatch";
+        break;
     case ninfer::RequestErrorKind::RecoveryExhausted:
         error.param.clear();
         error.status = 500;
@@ -274,7 +280,8 @@ public:
           on_recovery_(std::move(on_recovery)) {}
 
     void recovery_event(const ninfer::RecoveryEvent& event) override {
-        write_console_log(event.kind == ninfer::RecoveryEventKind::Exhausted
+        write_console_log(event.kind == ninfer::RecoveryEventKind::Exhausted ||
+                                  event.kind == ninfer::RecoveryEventKind::ToolGrammar
                               ? ConsoleLogLevel::Warning
                               : ConsoleLogLevel::Info,
                           format_recovery_event(request_id_, event));

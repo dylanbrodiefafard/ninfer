@@ -745,9 +745,12 @@ void constrained(ninfer::Engine& engine) {
     ninfer::PromptInput direct            = user(task, false);
     direct.options.output_constraint =
         ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonSchema, kStorySchema};
-    ninfer::PromptInput tool = user("Show me the first 40 lines of src/main.cpp.", false);
-    tool.options.tool_jsons  = {
-        R"({"type":"function","function":{"name":"read_file","description":"Read a text file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["path"]}}})"};
+    ninfer::PromptInput tool =
+        user("Do not answer in prose. Call inspect_file now with action 'read' and "
+             "details {\"path\":\"src/main.cpp\",\"lines\":40} to show me the first 40 lines.",
+             false);
+    tool.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"inspect_file","description":"Read a text file. Set action to read and put the path and line count in details.","parameters":{"type":"object","properties":{"action":{"type":"string","minLength":1},"details":{"type":"object","properties":{"path":{"const":"src/main.cpp"},"lines":{"const":40}},"required":["path","lines"],"additionalProperties":false}},"required":["action","details"],"additionalProperties":false}}})"};
     std::vector<ninfer::GenerationHandle> handles;
     handles.push_back(engine.submit(engine.prepare(thinking), std::move(budgeted)));
     handles.push_back(engine.submit(engine.prepare(direct), p_less(1024, 12)));
@@ -760,16 +763,21 @@ void constrained(ninfer::Engine& engine) {
     require_story(story_thinking, "thinking JSON");
     require_story(handles[1].wait(), "direct JSON");
     const ninfer::GenerationResult call = handles[2].wait();
+    require(!call.tool_calls.empty() && call.content.find("｜DSML｜") == std::string::npos,
+            "the tool request must publish a parsed call, not DSML markup");
     for (const ninfer::ToolCall& made : call.tool_calls) {
         const auto arguments = nlohmann::json::parse(made.arguments_json);
-        require(
-            made.name == "read_file" && arguments.at("path").is_string() &&
-                (!arguments.contains("limit") || arguments.at("limit").get<std::int64_t>() >= 1),
-            "the tool call violates its schema: " + made.arguments_json);
+        require(made.name == "inspect_file" && arguments.at("action") == "read" &&
+                    arguments.at("details") ==
+                        nlohmann::json{{"path", "src/main.cpp"}, {"lines", 40}},
+                "the tool call lost the nonempty action or nested JSON argument: " +
+                    made.arguments_json);
     }
     require(call.finish_reason == ninfer::FinishReason::StopToken,
             "the tool request did not end its turn");
-    static_cast<void>(handles[3].wait());
+    const auto peer = handles[3].wait();
+    require(peer.finish_reason == ninfer::FinishReason::StopToken && !peer.content.empty(),
+            "the unconstrained peer did not complete");
     std::cout << "constrained: thinking JSON " << story_thinking.content
               << "\nconstrained: " << call.tool_calls.size() << " tool call(s)"
               << (call.tool_calls.empty() ? "" : ": " + call.tool_calls[0].arguments_json) << '\n';
