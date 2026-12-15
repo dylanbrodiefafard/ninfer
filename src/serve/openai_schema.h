@@ -48,12 +48,17 @@ make_completion_timings(int prompt_tokens, int completion_tokens, double prefill
                         int prompt_reused                               = 0,
                         const ninfer::GenerationRecoveryStats& recovery = {});
 
-// The OpenAI token-logprob array shared by Chat Completions (`choices[].logprobs.content`) and
-// Responses (`output_text.logprobs`): one {token, logprob, bytes, top_logprobs} object per entry.
+// The token-logprob array shared by Chat Completions and Responses: one
+// {token, logprob, bytes, top_logprobs} object per entry.
 // `token` is the entry's bytes as UTF-8 with each ill-formed sequence replaced by U+FFFD; `bytes`
 // is the exact byte list.
 [[nodiscard]] nlohmann::ordered_json
 token_logprobs_json(std::span<const TokenLogprobEntry> entries);
+
+struct ChatLogprobs {
+    std::span<const TokenLogprobEntry> content;
+    std::span<const TokenLogprobEntry> reasoning;
+};
 
 // Non-streaming chat completion response body (JSON string). When `reasoning` is
 // non-empty it is attached as `message.reasoning_content` (the DeepSeek/vLLM-style
@@ -62,19 +67,20 @@ token_logprobs_json(std::span<const TokenLogprobEntry> entries);
 // engine stats under the `ninfer` namespace in `prompt_tokens_details` (prefill /
 // decode rates, KV-RAM tier stats, context checkpoint), and reasoning / speculative-decoding token
 // counts in `completion_tokens_details`. Each stat is stored exactly once.
-// A non-null `logprobs` adds `choices[0].logprobs` with one entry per content token.
+// An engaged `logprobs` adds `choices[0].logprobs` with one entry per token in each channel.
 std::string make_chat_completion_response(const std::string& id, const std::string& model,
                                           std::int64_t created, const std::string& content,
                                           const std::string& reasoning, const char* finish_reason,
                                           const CompletionUsage& usage,
-                                          const CompletionTimings* timings               = nullptr,
-                                          const std::vector<TokenLogprobEntry>* logprobs = nullptr);
-std::string make_chat_completion_tool_response(
-    const std::string& id, const std::string& model, std::int64_t created,
-    const std::string& content, const std::string& reasoning,
-    const std::vector<ToolCall>& tool_calls, const CompletionUsage& usage,
-    const CompletionTimings* timings               = nullptr,
-    const std::vector<TokenLogprobEntry>* logprobs = nullptr);
+                                          const CompletionTimings* timings     = nullptr,
+                                          std::optional<ChatLogprobs> logprobs = std::nullopt);
+std::string make_chat_completion_tool_response(const std::string& id, const std::string& model,
+                                               std::int64_t created, const std::string& content,
+                                               const std::string& reasoning,
+                                               const std::vector<ToolCall>& tool_calls,
+                                               const CompletionUsage& usage,
+                                               const CompletionTimings* timings     = nullptr,
+                                               std::optional<ChatLogprobs> logprobs = std::nullopt);
 
 // Streaming SSE event strings ("data: {...}\n\n"). The first chunk carries the
 // assistant role; reasoning chunks carry `reasoning_content` deltas (the <think>
@@ -85,18 +91,16 @@ std::string make_chat_completion_tool_response(
 // pass include_usage accordingly.
 std::string make_chat_chunk_role(const std::string& id, const std::string& model,
                                  std::int64_t created, bool include_usage);
-std::string make_chat_chunk_reasoning(const std::string& id, const std::string& model,
-                                      std::int64_t created, const std::string& delta_text,
-                                      bool include_usage);
-std::string make_chat_chunk_content(const std::string& id, const std::string& model,
-                                    std::int64_t created, const std::string& delta_text,
-                                    bool include_usage);
-// Content chunk of a request that asked for logprobs: `choices[0].logprobs.content` carries the
-// tokens committed with this delta, which may be empty.
-std::string make_chat_chunk_content_logprobs(const std::string& id, const std::string& model,
-                                             std::int64_t created, const std::string& delta_text,
-                                             std::span<const TokenLogprobEntry> logprobs,
-                                             bool include_usage);
+// An engaged `logprobs` reports the tokens committed with this delta, even if the delta text
+// or token list is empty. Reasoning chunks report `logprobs.content` as null.
+std::string make_chat_chunk_reasoning(
+    const std::string& id, const std::string& model, std::int64_t created,
+    const std::string& delta_text, bool include_usage,
+    std::optional<std::span<const TokenLogprobEntry>> logprobs = std::nullopt);
+std::string
+make_chat_chunk_content(const std::string& id, const std::string& model, std::int64_t created,
+                        const std::string& delta_text, bool include_usage,
+                        std::optional<std::span<const TokenLogprobEntry>> logprobs = std::nullopt);
 std::string make_chat_chunk_tool_calls(const std::string& id, const std::string& model,
                                        std::int64_t created,
                                        const std::vector<ToolCall>& tool_calls, bool include_usage);

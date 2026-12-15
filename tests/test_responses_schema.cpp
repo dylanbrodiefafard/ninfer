@@ -535,6 +535,8 @@ int test_logprobs() {
                           .top     = {TokenLogprobAlternative{.bytes = "ans", .logprob = -0.5}}},
         TokenLogprobEntry{.bytes = "wer", .logprob = -0.125, .top = {}},
     };
+    outcome.reasoning_logprobs = {
+        TokenLogprobEntry{.bytes = "thought", .logprob = -1.0, .top = {}}};
     const Json plain_part = make_response_object("resp_plain", 123, off, {}, outcome)
                                 .body.at("output")
                                 .back()
@@ -545,6 +547,9 @@ int test_logprobs() {
     const Json body  = make_response_object("resp_logprobs", 123, ranked, {}, outcome).body;
     const Json& part = body.at("output").back().at("content").at(0);
     failures += check(body.at("top_logprobs") == 3, "response echoes top_logprobs");
+    failures += check(!body.at("output").front().contains("logprobs") &&
+                          !body.at("output").front().at("content").at(0).contains("logprobs"),
+                      "Responses reasoning item does not report reasoning logprobs");
     failures +=
         check(part.at("logprobs").size() == 2 && part.at("logprobs").at(0).at("token") == "ans" &&
                   part.at("logprobs").at(0).at("logprob") == -0.5 &&
@@ -561,6 +566,7 @@ int test_logprobs() {
         wire.insert(wire.end(), std::make_move_iterator(events.begin()),
                     std::make_move_iterator(events.end()));
     };
+    extend(encoder.reasoning_delta(outcome.reasoning));
     const std::span<const TokenLogprobEntry> tokens(outcome.content_logprobs);
     // The first token is committed while its text is still held back.
     extend(encoder.content_delta("", tokens.first(1)));
@@ -572,8 +578,12 @@ int test_logprobs() {
     std::string delta_text;
     std::size_t done_tokens = 0;
     Json done_part;
+    bool unscored_reasoning_delta = false;
     for (const std::string& event : wire) {
         const Json payload = parse_event(event);
+        if (payload.at("type") == "response.reasoning_text.delta") {
+            unscored_reasoning_delta = !payload.contains("logprobs");
+        }
         if (payload.at("type") == "response.output_text.delta") {
             delta_tokens.push_back(payload.at("logprobs").size());
             delta_text += payload.at("delta").get<std::string>();
@@ -587,6 +597,7 @@ int test_logprobs() {
                       "stream deltas carry their committed tokens, including a textless delta");
     failures += check(done_tokens == 2 && done_part.at("logprobs").size() == 2,
                       "terminal text events carry every content token");
+    failures += check(unscored_reasoning_delta, "Responses reasoning delta remains unscored");
     return failures;
 }
 

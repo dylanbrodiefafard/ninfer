@@ -309,7 +309,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             try {
                 write_stream_items(sink, *stream, stream->encoder->start());
                 StreamSink output;
-                output.on_reasoning = [&](const std::string& text) {
+                output.on_reasoning = [&](const std::string& text,
+                                          std::span<const TokenLogprobEntry>) {
                     write_stream_items(sink, *stream, stream->encoder->reasoning_delta(text));
                 };
                 output.on_content = [&](const std::string& text,

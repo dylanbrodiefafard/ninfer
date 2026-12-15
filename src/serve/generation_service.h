@@ -75,6 +75,8 @@ struct GenerationOutcome {
     // One entry per content token, in order, when the request asked for logprobs. Entries are
     // token-aligned: a token trimmed from `text` by a stop string still has its entry.
     std::vector<TokenLogprobEntry> content_logprobs;
+    // One entry per reasoning-body token, in order, for protocols that report it on request.
+    std::vector<TokenLogprobEntry> reasoning_logprobs;
     int prompt_tokens                  = 0;
     int completion_tokens              = 0;
     int reasoning_tokens               = 0;
@@ -84,13 +86,16 @@ struct GenerationOutcome {
 };
 
 struct StreamSink {
-    // `logprobs` holds the content tokens committed with this delta when the request asked for
-    // them; such a delta may carry tokens and no text while text is held back.
-    std::function<void(const std::string& delta_text, std::span<const TokenLogprobEntry> logprobs)>
-        on_content;
-    std::function<void(const std::string& delta_text)> on_reasoning;
+    // `logprobs` holds the channel tokens committed with this delta when requested and reported
+    // by the protocol. The span is valid during the call; text may still be held back.
+    using OnDelta = std::function<void(const std::string& delta_text,
+                                       std::span<const TokenLogprobEntry> logprobs)>;
+    OnDelta on_content;
+    OnDelta on_reasoning;
     std::function<bool()> is_cancelled;
 };
+
+enum class ReasoningLogprobs : std::uint8_t { Omit, Report };
 
 // Translate Engine request failures into the shared protocol-neutral HTTP error contract.
 ApiError request_error_to_api_error(const ninfer::RequestError& exception);
@@ -146,10 +151,12 @@ public:
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& request,
                                           std::function<bool()> is_cancelled = {}) const;
 
-    // Consumes prepared.generation. A PreparedRequest is single-use.
+    // Consumes prepared.generation. A PreparedRequest is single-use. Report reasoning logprobs
+    // only for protocols that expose them, and only when the Engine provides records.
     GenerationOutcome run(PreparedRequest& prepared, std::uint64_t request_id,
                           const StreamSink* sink, std::function<bool()> is_cancelled = {},
-                          std::function<void(const ninfer::RecoveryEvent&)> on_recovery = {});
+                          std::function<void(const ninfer::RecoveryEvent&)> on_recovery = {},
+                          ReasoningLogprobs reasoning_logprobs = ReasoningLogprobs::Omit);
 
     void warmup();
 
