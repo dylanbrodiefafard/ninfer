@@ -373,7 +373,7 @@ int main() {
         } catch (const std::invalid_argument&) { return true; }
         return false;
     };
-    check(throws_attempt(0) && throws_attempt(4),
+    check(throws_attempt(0) && throws_attempt(5),
           "attempt outside the tool recovery bound was accepted");
     check(stored.messages[1].reasoning_content == reasoning &&
               stored.messages[0].parts[0].text == "Preserve my task." &&

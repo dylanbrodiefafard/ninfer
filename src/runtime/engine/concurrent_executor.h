@@ -287,10 +287,15 @@ public:
                       reasoning_limit_action_ == ReasoningLimitAction::Retry));
                 if constexpr (kGenerationRecovery) {
                     if (retry_enabled) {
+                        const bool may_force_close =
+                            request->options.output.thinking_token_budget &&
+                            reasoning_limit_action_ == ReasoningLimitAction::Close;
+                        const auto attempts =
+                            !generation_recovery_ ? maximum_recovery_attempts()
+                            : may_force_close ? request->recovery_context->attempt_bound()
+                                              : request->recovery_context->uncapped_attempt_bound();
                         prompt_bound = instance_.loaded->frontend.recovery_prompt_token_bound(
-                            request->prompt, *request->recovery_context,
-                            generation_recovery_ ? request->recovery_context->attempt_bound()
-                                                 : maximum_recovery_attempts());
+                            request->prompt, *request->recovery_context, attempts);
                     }
                 }
                 request->completion_resources =
@@ -658,6 +663,7 @@ private:
         std::uint32_t attempt_cycle_exclusions = 0;
         std::array<std::size_t, 3> exclusion_positions{};
         ToolCycleMask nudged_tool_proofs;
+        std::uint32_t capped_nudge_period = 0;
         ToolCycleMask tool_history_edits;
         bool tool_escalation   = false;
         bool edited_tool_retry = false;
@@ -676,7 +682,8 @@ private:
         bool tool_turn_truncated = false;
         ToolCycleDecision recovery_tool_cycle;
         std::optional<ResolvedSamplingParameters> recovery_sampling;
-        bool recovery_pending = false;
+        bool recovery_pending          = false;
+        bool retry_before_forced_close = false;
         // Retry strategy only. Corroborated replay evidence belongs to OutputSession.
         bool nonthinking_recovery     = false;
         bool reasoning_limit_recovery = false;
@@ -1437,7 +1444,8 @@ private:
         if constexpr (kGenerationRecovery) {
             if (generation_recovery_ && request.recovery_context) {
                 return request.recovery_context->tool_cycle_action(
-                    calls, reasoning, request.recovery.attempts, request.nudged_tool_proofs);
+                    calls, reasoning, request.recovery.attempts, request.nudged_tool_proofs,
+                    request.capped_nudge_period);
             }
         }
         return {};
@@ -1509,7 +1517,22 @@ private:
             if (!nothing_else_runnable()) { return; }
             instance_.program->wait_kv_ram_copies();
         }
-        const auto attempt                  = request->recovery.attempts + 1;
+        const auto attempt      = request->recovery.attempts + 1;
+        const bool before_close = request->retry_before_forced_close;
+        const auto cause        = before_close ? std::string_view{"repeated_reasoning"}
+                                               : std::string_view{request->recovery_cause};
+        const auto reject_retry = [&](std::string_view detail) {
+            if (before_close) {
+                // No retry was funded. The still-active lane samples its forced close next.
+                request->retry_before_forced_close  = false;
+                request->recovery_pending           = false;
+                request->recovery_waiting_resources = false;
+                request->pending_recovery_claim.reset();
+                request->decode_ready = true;
+            } else {
+                recovery_exhausted(request, std::string(detail));
+            }
+        };
         auto execution                      = request->options.execution;
         execution.requested_output_tokens   = request->budget->remaining();
         execution.reservation_window_tokens = 8192;
@@ -1518,21 +1541,20 @@ private:
         execution.capture_context_checkpoint = false;
         execution.suppressed_token_count     = 0;
         if (request->nonthinking_recovery && !request->reasoning_limit_recovery &&
-            !request->tool_escalation) {
+            !request->tool_escalation && request->capped_nudge_period == 0) {
             execution.sampling = Frontend::replay_recovery_sampling(execution.sampling);
         }
 
         const bool reuse_enabled = execution.allow_prefix_reuse && !execution.force_cold_prefill;
-        bool lane_retained =
-            !chunked_execution_ && reuse_enabled && instance_.program->retain_reusable_lane(lane);
+        bool lane_retained       = !before_close && !chunked_execution_ && reuse_enabled &&
+                                   instance_.program->retain_reusable_lane(lane);
         release_planning_state(request);
 
         const auto started = Clock::now();
-        const auto calls   = request->recovery_cause == "duplicate_tool_call" ||
-                                     request->recovery_cause == "tool_loop_nudge" ||
-                                     request->tool_escalation
-                                 ? request->output.tool_calls()
-                                 : std::span<const ToolCall>{};
+        const auto calls =
+            cause == "duplicate_tool_call" || cause == "tool_loop_nudge" || request->tool_escalation
+                ? request->output.tool_calls()
+                : std::span<const ToolCall>{};
         std::vector<TokenId> prefix;
         // The frontends re-render rejected batches in their native format. A first nudge
         // retains the original history, so the normal exact suffix path can reuse its KV.
@@ -1555,14 +1577,14 @@ private:
         }
         const auto insert = request->recovery_context->recovery_insert(
             calls, attempt,
-            request->tool_escalation                           ? RecoveryNotice::ToolLoopEscalation
-            : request->recovery_cause == "tool_loop_nudge"     ? RecoveryNotice::ToolLoopNudge
-            : request->recovery_cause == "reasoning_limit"     ? RecoveryNotice::ReasoningLimit
-            : request->recovery_cause == "reasoning_replay"    ? RecoveryNotice::ReasoningReplay
-            : request->recovery_cause == "repeated_content"    ? RecoveryNotice::RepeatedContent
-            : request->recovery_cause == "tool_schema_invalid" ? RecoveryNotice::ToolSchemaRejected
-                                                               : RecoveryNotice::RepeatedReasoning,
-            request->recovery_tool_cycle.period);
+            request->tool_escalation         ? RecoveryNotice::ToolLoopEscalation
+            : cause == "tool_loop_nudge"     ? RecoveryNotice::ToolLoopNudge
+            : cause == "reasoning_limit"     ? RecoveryNotice::ReasoningLimit
+            : cause == "reasoning_replay"    ? RecoveryNotice::ReasoningReplay
+            : cause == "repeated_content"    ? RecoveryNotice::RepeatedContent
+            : cause == "tool_schema_invalid" ? RecoveryNotice::ToolSchemaRejected
+                                             : RecoveryNotice::RepeatedReasoning,
+            before_close ? 0 : request->recovery_tool_cycle.period);
         auto spliced = instance_.loaded->frontend.splice_recovery_prompt(
             std::move(prefix), request->recovery_context->input(), insert,
             request->recovery_context,
@@ -1590,7 +1612,7 @@ private:
         };
         if (!spliced) {
             const auto decision = route_of(false, true, 0, true, 0, 0);
-            recovery_exhausted(request, std::string(decision.detail));
+            reject_retry(decision.detail);
             return;
         }
 
@@ -1599,9 +1621,7 @@ private:
                                                                 request->budget->remaining());
         if (!budget_ok) {
             const auto decision = route_of(true, false, 0, true, 0, 0);
-            recovery_exhausted(request,
-                               std::string(kPoolFundedRecovery ? decision.detail
-                                                               : kRecoveryAdmittedBudgetExhausted));
+            reject_retry(kPoolFundedRecovery ? decision.detail : kRecoveryAdmittedBudgetExhausted);
             return;
         }
 
@@ -1613,7 +1633,7 @@ private:
         bool isolate_tool_retry = false;
         std::optional<Plan> lane_plan;
         if constexpr (requires { Program::isolate_edited_tool_retries; }) {
-            if (Program::isolate_edited_tool_retries &&
+            if (Program::isolate_edited_tool_retries && !before_close &&
                 (request->edited_tool_retry || !calls.empty())) {
                 // A retry with an exact resident suffix can keep the source's turn checkpoint.
                 // Otherwise do not let the edited conversation replace the original cache entry.
@@ -1636,7 +1656,7 @@ private:
         }
         if constexpr (kPoolFundedRecovery) {
             if (base.summary().effective_output_tokens != request->budget->remaining()) {
-                recovery_exhausted(request, std::string(kRecoveryBudgetExhausted));
+                reject_retry(kRecoveryBudgetExhausted);
                 return;
             }
         }
@@ -1650,6 +1670,10 @@ private:
             request->recovery_window = {summary.admission, summary.window_output_tokens,
                                         summary.suspension_bytes};
             if (!post_release_fits(summary.admission, request.get(), {})) {
+                if (before_close) {
+                    reject_retry(kRecoveryKvExhausted);
+                    return;
+                }
                 request->recovery_waiting_resources = true;
                 request->growth_blocked             = true;
                 request->retained_reclaim_pending   = false;
@@ -1661,6 +1685,10 @@ private:
             const auto reclaim =
                 reclaim_retained_kv(lane, summary.admission, false, nothing_else_runnable());
             if (reclaim != RetainedReclaim::Fits) {
+                if (before_close) {
+                    reject_retry(kRecoveryKvExhausted);
+                    return;
+                }
                 // Recovery runs only without a copy-hold, so a Short reclaim leaves the retry an
                 // ordinary blocked lane that KV-pressure planning may fund.
                 request->recovery_waiting_resources = true;
@@ -1670,6 +1698,10 @@ private:
             }
             if (!request->completion_member && !instance_.program->reserve_suspension_credit(
                                                    request->id, summary.suspension_bytes)) {
+                if (before_close) {
+                    reject_retry(kRecoveryKvExhausted);
+                    return;
+                }
                 request->recovery_waiting_resources = true;
                 request->growth_blocked             = true;
                 request->retained_reclaim_pending   = false;
@@ -1684,12 +1716,13 @@ private:
             request->resumed_at_output    = 0;
             request->suspension_bytes     = summary.suspension_bytes;
             request->admission_resources  = summary.admission;
-            lane_retained = reuse_enabled && instance_.program->retain_reusable_lane(lane);
+            lane_retained =
+                !before_close && reuse_enabled && instance_.program->retain_reusable_lane(lane);
         }
         if constexpr (!kPoolFundedRecovery) {
             if (!admission_resources_fit(base.summary().admission, request->admission_resources) ||
                 base.summary().effective_output_tokens != request->budget->remaining()) {
-                recovery_exhausted(request, std::string(kRecoveryAdmittedBudgetExhausted));
+                reject_retry(kRecoveryAdmittedBudgetExhausted);
                 return;
             }
         }
@@ -1711,7 +1744,7 @@ private:
             // entitlements still belong to them. Check both ledgers before reclaiming any pages.
             if (!post_release_fits(resources, request.get(), {}) ||
                 !recovery_preserves_admission_frontier(*request, resources)) {
-                recovery_exhausted(request, std::string(kRecoveryKvExhausted));
+                reject_retry(kRecoveryKvExhausted);
                 return;
             }
             const auto ancestor  = protected_retry_ancestor(*request);
@@ -1746,7 +1779,7 @@ private:
                 return;
             }
             if (dest.reclaim == RetainedReclaim::Short) {
-                recovery_exhausted(request, std::string(kRecoveryKvExhausted));
+                reject_retry(kRecoveryKvExhausted);
                 return;
             }
             if (dest.lane != lane) {
@@ -1775,6 +1808,16 @@ private:
             }
         }
 
+        if (before_close) {
+            // Commit the clean retry only after its replacement has KV and output funding.
+            lane_retained = reuse_enabled && instance_.program->retain_reusable_lane(lane);
+            request->retry_before_forced_close = false;
+            discard_replacement(request);
+            request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
+            request->recovery_cause      = cause;
+            request->recovery_tool_cycle = {};
+            publish_recovery(request, RecoveryEventKind::RetryTriggered, cause);
+        }
         std::uint32_t resident = 0;
         bool can_admit         = true;
         if (lane_retained) {
@@ -1834,9 +1877,10 @@ private:
         request->attempt_cycle_exclusions = 0;
         request->exclusion_positions      = {};
         publish_recovery(request, RecoveryEventKind::RetryStarted, request->recovery_cause);
-        // Separate reasoning attempts without resuming the reasoning channel for the terminal
-        // text-only attempt: already published prose may have closed the reasoning item.
-        if (!request->tool_escalation && !request->reasoning.empty()) {
+        // Neither the capped nudge nor the terminal text-only attempt resumes analysis.
+        // Already published prose may have closed the reasoning item.
+        if (!request->tool_escalation && request->capped_nudge_period == 0 &&
+            !request->reasoning.empty()) {
             PublishedOutput separator;
             separator.push_back(OutputDelta{OutputChannel::Reasoning, "\n\n"});
             append_output(request, std::move(separator));
@@ -1881,11 +1925,26 @@ private:
 
     bool recover_persistent_reasoning(const std::shared_ptr<Request>& request,
                                       PublishedOutput& published, FinishReason reason) {
-        // Once the policy has forced a Close, keep that attempt's analysis.
-        if (!request->guard_repeated_reasoning ||
-            (!request->reasoning_cycle.detected() &&
-             request->attempt_cycle_exclusions < kReasoningCycleRetryExclusions) ||
-            clean_retries_forbidden(*request) ||
+        if (!request->guard_repeated_reasoning || clean_retries_forbidden(*request)) {
+            return false;
+        }
+        const bool detected   = request->reasoning_cycle.detected();
+        const auto exclusions = request->attempt_cycle_exclusions;
+        if (reason == FinishReason::None && request->output.reasoning_limit_forced_close_token()) {
+            // At the cap, even one committed cycle exclusion is enough to prefer a clean
+            // retry, but an unavailable retry must not prevent the forced close.
+            if ((!detected && exclusions == 0) || !request->recovery_context ||
+                !request->content.empty() || request->tool_escalation ||
+                request->recovery.attempts >= maximum_recovery_attempts() ||
+                request->budget->remaining() == 0) {
+                return false;
+            }
+            append_output(request, std::move(published));
+            request->retry_before_forced_close = true;
+            queue_recovery(request);
+            return true;
+        }
+        if ((!detected && exclusions < kReasoningCycleRetryExclusions) ||
             (reason != FinishReason::None &&
              !generation_recovery_allowed_at_finish(reason, request->generated,
                                                     request->options.stop))) {
@@ -2065,6 +2124,13 @@ private:
                                "reasoning_limit");
             return;
         }
+        if (request->capped_nudge_period != 0 && !request->output.has_answer_content() &&
+            request->content.empty() && reason == FinishReason::StopToken) {
+            discard_replacement(request);
+            recovery_exhausted(request,
+                               "capped nudge ended without an answer or complete tool call");
+            return;
+        }
         if (request->nonthinking_recovery && request->recovery.attempts != 0 &&
             (reason == FinishReason::OutputLimit || reason == FinishReason::ContextCapacity) &&
             request->output.tool_calls().empty() &&
@@ -2085,12 +2151,14 @@ private:
         const auto calls = request->output.tool_calls();
         const auto reasoning =
             std::string_view(request->reasoning).substr(request->recovery_reasoning_begin);
-        auto proof = tool_cycle_action(*request, calls, reasoning);
-        // After a forced close, an intervention can only use the terminal text-only attempt.
-        // Apply that limit after selecting the proof so an affirmed poll still publishes.
-        if ((proof.action == ToolCycleAction::Nudge || proof.action == ToolCycleAction::Retry) &&
-            clean_retries_forbidden(*request)) {
-            proof.action = ToolCycleAction::Escalate;
+        auto proof        = tool_cycle_action(*request, calls, reasoning);
+        const bool capped = clean_retries_forbidden(*request);
+        if (capped && proof.action != ToolCycleAction::Publish &&
+            proof.action != ToolCycleAction::Affirm) {
+            // Give a capped attempt one native correction, even if it used both ordinary
+            // retries. Never nudge the replacement again or disarm an affirmed poll.
+            proof.action = request->capped_nudge_period == 0 ? ToolCycleAction::Nudge
+                                                             : ToolCycleAction::Escalate;
         }
         const auto action = proof.action;
         if (action == ToolCycleAction::Affirm) {
@@ -2111,11 +2179,12 @@ private:
             }
             if (action == ToolCycleAction::Nudge) {
                 request->nudged_tool_proofs.set(proof.period - 1);
+                if (capped) { request->capped_nudge_period = proof.period; }
             } else {
                 request->tool_history_edits.set(proof.period - 1);
             }
             request->tool_escalation = action == ToolCycleAction::Escalate;
-            request->nonthinking_recovery |= request->tool_escalation;
+            request->nonthinking_recovery |= request->tool_escalation || capped;
             queue_recovery(request);
             return;
         }
