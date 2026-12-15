@@ -9,7 +9,12 @@
 #    include "runtime/expert_offload/expert_helper_placement.h"
 #endif
 
+#ifdef NINFER_DEEPSEEK_STATIC_OWNER_MAP
+#    include "targets/deepseek_v4_1_flash/impl/runtime/static_pair_owners.generated.h"
+#endif
+
 #include <algorithm>
+#include <limits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -666,6 +671,55 @@ PairExpertPlacement plan_iq_helper_pair(std::span<const std::uint64_t> counts,
     return plan;
 }
 
+PairExpertPlacement plan_static_iq_helper_pair(std::span<const StaticPairLayerOwners> layers,
+                                               const std::array<std::uint64_t, 3>& budgets) {
+    if (layers.size() != kLayers) {
+        throw std::invalid_argument("expert placement: static pair map must cover all 40 layers");
+    }
+    PairExpertPlacement plan;
+    plan.tiers.reserve(kRecords);
+    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+        const auto& entry = layers[layer];
+        const auto stride = record_bytes(static_cast<std::int32_t>(layer));
+        if (entry.record_bytes != stride) {
+            throw std::invalid_argument("expert placement: static pair record stride at layer " +
+                                        std::to_string(layer) + " does not match the IQ codecs");
+        }
+        const auto& [primary, hot, cold] = entry.owners;
+        for (std::size_t word = 0; word < primary.size(); ++word) {
+            if (((primary[word] & hot[word]) | (primary[word] & cold[word]) |
+                 (hot[word] & cold[word])) != 0) {
+                throw std::invalid_argument(
+                    "expert placement: duplicate static pair owner at layer " +
+                    std::to_string(layer));
+            }
+            if ((primary[word] | hot[word] | cold[word]) !=
+                std::numeric_limits<std::uint64_t>::max()) {
+                throw std::invalid_argument(
+                    "expert placement: missing static pair owner at layer " +
+                    std::to_string(layer));
+            }
+            for (unsigned expert = 0; expert < 64; ++expert) {
+                const auto bit  = std::uint64_t{1} << expert;
+                const auto tier = (primary[word] & bit) != 0 ? PairExpertTier::Primary
+                                  : (hot[word] & bit) != 0   ? PairExpertTier::Hot
+                                                             : PairExpertTier::Cold;
+                plan.tiers.push_back(tier);
+                plan.bytes[static_cast<std::size_t>(tier)] += stride;
+            }
+        }
+    }
+    for (std::size_t side = 0; side < budgets.size(); ++side) {
+        if (plan.bytes[side] > budgets[side]) {
+            constexpr std::array roles{"primary", "hot", "cold"};
+            throw std::invalid_argument(
+                "expert placement: static pair map needs " + std::to_string(plan.bytes[side]) +
+                " bytes on " + roles[side] + ", budget is " + std::to_string(budgets[side]));
+        }
+    }
+    return plan;
+}
+
 ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) {
     if (pair.tiers.size() != kRecords) {
         throw std::invalid_argument("expert placement: the pair must cover [40 * 192] records");
@@ -852,11 +906,31 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
         }
         return available - spare_bytes;
     };
-    return make_expert_placement_plan(
-        plan_iq_helper_pair(counts,
-                            {budget(startup.primary_budget_bytes), budget(usable_bank_bytes(hot)),
-                             budget(usable_bank_bytes(cold))},
-                            startup.pair_model, startup.mode));
+    const std::array budgets{budget(startup.primary_budget_bytes), budget(usable_bank_bytes(hot)),
+                             budget(usable_bank_bytes(cold))};
+#    ifdef NINFER_DEEPSEEK_STATIC_OWNER_MAP
+    static_cast<void>(counts);
+    if (startup.mode != ExpertPairPlacementMode::RankedBand || spare_bytes != 0) {
+        throw std::invalid_argument(
+            "expert placement: compiled pair map requires static residency");
+    }
+    const auto pair    = plan_static_iq_helper_pair(kStaticPairOwners, budgets);
+    const char* map_id = kStaticPairOwnerMapId;
+#    else
+    const auto pair    = plan_iq_helper_pair(counts, budgets, startup.pair_model, startup.mode);
+    const char* map_id = startup.mode == ExpertPairPlacementMode::RankedBand ? "ranked-m0"
+                         : startup.mode == ExpertPairPlacementMode::Interleaved
+                             ? "interleaved"
+                             : "symmetric-mirrors";
+#    endif
+    std::array<std::size_t, 3> records{};
+    for (const auto tier : pair.tiers) { ++records.at(static_cast<std::size_t>(tier)); }
+    std::fprintf(stderr,
+                 "deepseek expert owner map=%s primary=%zu/%lluB hot=%zu/%lluB cold=%zu/%lluB\n",
+                 map_id, records[0], static_cast<unsigned long long>(pair.bytes[0]), records[1],
+                 static_cast<unsigned long long>(pair.bytes[1]), records[2],
+                 static_cast<unsigned long long>(pair.bytes[2]));
+    return make_expert_placement_plan(pair);
 }
 
 ops::IqPairRoundCost pair_layer_cost(const PairExpertPlacementModel& model, std::int32_t layer,
