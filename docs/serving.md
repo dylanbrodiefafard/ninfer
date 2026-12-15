@@ -219,10 +219,11 @@ pattern consisting of one unquantified group with a leading `^` and trailing `$`
 (e.g. `(?:^ready$)`) matches the whole value, with no other anchors allowed in the group.
 Escaped `\^` and `\$` and characters inside character classes are not anchors. An unescaped
 caret at the start of a class negates it; `\^`, `\x5e`, and `\u005e` are literal members there.
-Regex `\x` escapes consume exactly two hex digits, so `[\x5ea]` matches `^` or `a`. All other
-anchor placements (e.g. `(?:^ready$)+`, nested groups, or lookarounds) are rejected when the tool
-grammar is compiled. Chat Completions, Responses, and Anthropic Messages return HTTP 400 with
-the tool, parameter, and reason, without starting generation.
+Regex `\x` escapes consume consecutive hex digits: `[\x5ea]` matches U+05EA, whereas
+`[\u005ea]` matches `^` or `a`. All other anchor placements (e.g. `(?:^ready$)+`, nested groups,
+or lookarounds) are rejected when the tool grammar is compiled. Chat Completions, Responses,
+and Anthropic Messages return HTTP 400 with the tool, parameter, and reason, without starting
+generation.
 Recognized `format` assertions (such as `email`,
 `date-time`, and `uuid`) match the whole decoded string, including inside JSON, and cannot be
 combined with a string pattern or length bound. DeepSeek relaxes unknown format names before
