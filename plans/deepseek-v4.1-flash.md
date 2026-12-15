@@ -158,8 +158,10 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 In "The workload is one NVIDIA primary, at most that one startup-selected helper, ...", replace
 "at most that one startup-selected helper" with "the startup-selected helpers (up to one for
 Flash-Next and exactly two for DeepSeek-V4.1-Flash)". For reasoning budgets, a discarded attempt
-refunds its allowance. A policy-forced close preserves analysis and forbids clean retries. Cycle
-escape remains active; DeepSeek has no framing replay repair.
+refunds its allowance. A policy-forced close preserves published analysis and forbids ordinary
+clean retries. A proved repeat that would trigger a polling nudge or duplicate-tool retry takes
+the terminal tool-free attempt instead. Cycle escape remains active; DeepSeek has no framing
+replay repair.
 
 The DSpark format clause is added when M0 settles §3.2: "(MXFP8 matrices, MXFP4 experts, BF16
 Markov and confidence heads)" for exact ingest, or the registered formats otherwise.

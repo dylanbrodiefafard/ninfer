@@ -773,9 +773,10 @@ reserved by active peers, including queued retries that have trimmed their physi
 spend the protected head's shadow budget. If the pool cannot fund the replacement, recovery
 fails with a distinct KV shortage; neither the prompt nor the output allowance is cut to fit. A
 forced reasoning close preserves published analysis and prevents ordinary clean retries and the
-polling nudge. The only exception is terminal tool-free escalation, which proceeds directly to text
-but keeps the request-wide forced-close record and still needs the remaining original budget. The
-engine remains available.
+polling nudge. A proved repeat that would trigger either instead takes the single terminal tool-free
+attempt, even if ordinary retries remain. An affirmed poll still publishes. The text-only attempt
+keeps the request-wide forced-close record and uses only the remaining original output budget.
+If no budget remains, recovery exhausts without starting the replacement. The engine remains available.
 Resending the same input blindly after exhaustion may hit the same proof.
 
 Recovery augments terminal metadata without changing standard stop reasons or usage counts:
@@ -1020,7 +1021,8 @@ The cap resolves after final thinking and reasoning effort. An inherited cap is 
 
 The policy charges newly committed reasoning body token IDs in the current attempt, excluding
 historical input and framing. KV suspension preserves that count. Clean retries are allowed until
-the cap forces a native close; after that, analysis is preserved and no clean retry is allowed.
+the cap forces a native close. After that, published analysis is preserved and ordinary clean
+retries are disabled; a proved repeated tool cycle can still take the terminal tool-free attempt.
 Cycle escape and framing repair remain active. A discarded attempt's reasoning allowance is
 refunded, but all generated tokens still count toward total completion usage and the original
 output limit, and the shared two-retry maximum still applies. Caller stops, cancellation and total
