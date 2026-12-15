@@ -388,10 +388,12 @@ funding: without RAM they keep the admitted reservation as the retry's upper bou
 keep the lifetime completion envelope and fund a replacement window. Only DeepSeek opts into
 replacing its completion reservation against the shared pool. Before reclaiming pages, it checks
 current peer entitlements and the protected head's shadow budget. A queued retry still holds its
-entitlement after trimming to its retained frontier. Physical funding credits the destination's
-own pages and can reclaim eligible idle retained state. The replacement is funded before prefill
-or a host restore hold; recovery waits for pending captures and distinguishes an unfundable KV
-reservation from loss of the remaining output allowance.
+entitlement after trimming to its retained frontier. While a capture is pending, it also claims
+any growth needed by the replacement. DeepSeek head admission, backfill, and prefill interruption
+check this same entitlement ledger before looking for a physical lane. Physical funding credits
+the destination's own pages and can reclaim eligible idle retained state. The replacement is
+funded before prefill or a host restore hold; recovery waits for pending captures and distinguishes
+an unfundable KV reservation from loss of the remaining output allowance.
 
 At the committed round boundary the retry leaves the decode-ready set and keeps earlier feedback
 in its replacement prompt. A ready checkpoint whose tokens match that prompt's prefix is restored
