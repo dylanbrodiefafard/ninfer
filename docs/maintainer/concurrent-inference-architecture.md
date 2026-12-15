@@ -400,9 +400,9 @@ RAM or disk image copies, and a failed host restore cold-prefills the same lane.
 Calls remain unpublished until recovery accepts the terminal result. Already streamed prose
 and reasoning cannot be retracted. All generated attempts consume the original token budget;
 additional prefill tokens/time are reported separately, without changing original prompt
-usage. A nudge may publish an affirmed poll, disarming the proof for the request. Six identical
-cycles or exhaustion of the reasoning-backed tool retries select a final attempt whose grammar
-only admits text. If it cannot complete an answer, exhaustion is a request error, not EOS injection
+usage. A nudge uses an ordinary retry and may publish an affirmed poll, disarming the proof for
+that request. A matching six-cycle proof, or an unnudged matching proof after both ordinary
+retries, selects a final attempt whose grammar only admits text. If it cannot complete an answer, exhaustion is a request error, not EOS injection
 or an engine shutdown. Cancellation uses the normal boundary-owned lane cleanup.
 
 ---

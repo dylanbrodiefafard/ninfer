@@ -235,10 +235,11 @@ only retry exception; cycle escape and framing repair remain active. Twenty reas
 exclusions in committed rounds of one attempt are sufficient for a repeated-reasoning retry below the
 cap when the frontend provides a text-only recovery context. On text-only parsed chats, two unchanged tool cycles with repeated reasoning or three
 unchanged tool cycles without it can prove a period of one to four rounds. At three to five cycles
-of reasoning-free proof, recovery nudges once; an affirmed poll publishes and disarms the proof
-for the request. Matching proofs are evaluated independently, and terminal escalation takes
-precedence over weaker proofs. At six cycles or after exhaustion of reasoning-backed tool retries, recovery makes
-one final attempt with a grammar that admits text but no tool block. It shares the original budget
+of reasoning-free proof, recovery nudges once if an ordinary retry remains; an affirmed poll
+publishes and disarms the proof for the request. Matching proofs are evaluated independently, and
+terminal escalation takes precedence over weaker proofs. A matching six-cycle proof, or an
+unnudged matching proof after both ordinary retries, gets one final attempt with a grammar that
+admits text but no tool block. It shares the original budget
 and returns a normal answer on completion, or an exhausted error if recovery fails. Per-request `cache_write: false` supports disposable turns that fork coherent cached
 state into independent allocations, preserve the original through initialization, suppress reuse
 checkpoint captures and RAM/disk writes for the branch, and prioritize disposable idle state for

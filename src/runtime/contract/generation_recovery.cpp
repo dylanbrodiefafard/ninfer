@@ -241,12 +241,10 @@ ToolCycleDecision GenerationRecoveryContext::tool_cycle_action(std::span<const T
         }
         const auto action = proof.count >= tool_escalation_repeat_count ? ToolCycleAction::Escalate
                             : nudged[i]                                 ? ToolCycleAction::Affirm
-                            : proof.count == 2
-                                ? (attempts >= maximum_attempts ? ToolCycleAction::Escalate
-                                                                : ToolCycleAction::Retry)
-                            : attempts < maximum_attempts ? ToolCycleAction::Nudge
-                                                          : ToolCycleAction::Publish;
-        // An affirmed poll is publishable even if the same batch matches another weak proof.
+                            : attempts >= maximum_attempts              ? ToolCycleAction::Escalate
+                            : proof.count == 2                          ? ToolCycleAction::Retry
+                                                                        : ToolCycleAction::Nudge;
+        // An affirmed poll outranks another ordinary intervention for the same proposal.
         // A six-cycle match outranks reliance on exhausted retries. Keep the shortest period
         // within each priority so an alias does not drive the edit.
         if (proof.count >= tool_escalation_repeat_count) {

@@ -628,12 +628,12 @@ at least seven eighths of both rounds. Each maximal run of ASCII digits in reaso
 placeholder; arguments and results are not normalized. Overlapping proofs are matched to the
 actual proposal; a matching escalation takes precedence over weaker evidence.
 
-At three to five identical cycles, a one-time nudge tells the model how many times the same calls
-returned identical results and asks it to take the next step. If the retry repeats the batch, the
-engine publishes it as an affirmed poll and disarms the proof for the rest of that request. Polls
-whose results change do not prove a loop. After six identical cycles, or after both ordinary
-retries have been used and the proposal still matches the reasoning-backed proof, the engine
-tries once with tools disabled. It asks for a text answer using the results already available, and
+At three to five identical cycles, if an ordinary retry remains, a one-time nudge tells the model
+how many times the same calls returned identical results and asks it to take the next step. If
+the retry repeats the batch, the engine publishes it as an affirmed poll and disarms the proof
+for the rest of that request. Polls whose results change do not prove a loop. With a matching
+six-cycle proof, or an unnudged matching proof after both ordinary retries have been used
+(including retries for unrelated reasoning loops), the engine tries once with tools disabled. It asks for a text answer using the results already available, and
 the token grammar admits no tool-call block. A completed text answer is an ordinary assistant turn
 with `finish_reason: "stop"` in Chat Completions; tools are not executed by recovery.
 

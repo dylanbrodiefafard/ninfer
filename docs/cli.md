@@ -253,8 +253,9 @@ not response-text deletion or an automatic retry.
 
 With declared tools, Engine separately withholds a batch that repeats a cycle with identical
 calls and unchanged associated results. Two cycles require repeated reasoning; three do not. A
-one-time polling nudge lets the model affirm a repeat. Six identical cycles or exhaustion of the
-reasoning-backed retries trigger one final text-only attempt with no tool calls. Rejected calls
+one-time polling nudge lets the model affirm a repeat while an ordinary retry remains. A matching
+six-cycle proof, or an unnudged matching proof after both ordinary retries, triggers one final
+text-only attempt with no tool calls. Rejected calls
 are not printed or executed, and already printed reasoning and prose are not retracted.
 For text-only thinking requests, twenty cycle exclusions in one attempt can trigger a reasoning
 retry. Alternatively, three non-overlapping occurrences of the same exact 256-token reasoning passage must

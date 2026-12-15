@@ -5114,8 +5114,8 @@ Status at deployment, 2026-12-14 09:29:
 
 The frontend maps `xhigh` to `high` (75). The shared recovery policy proves unchanged calls and
 results without requiring reasoning after three complete cycles, permits an affirmed poll after a
-nudge, and makes a final tool-free attempt at six cycles or after both reasoning-backed retries
-are used. Sustained cycle exclusions can trigger a reasoning retry, and an edited DeepSeek retry
+nudge, and makes a final tool-free attempt for a matching six-cycle proof or an unnudged matching
+proof after both ordinary retries. Sustained cycle exclusions can trigger a reasoning retry, and an edited DeepSeek retry
 preserves an independent continuation for the original conversation when cache resources permit.
 See [serving recovery](../docs/serving.md#function-tools) for the active contract.
 
