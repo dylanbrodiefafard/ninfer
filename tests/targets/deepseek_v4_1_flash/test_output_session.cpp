@@ -935,6 +935,43 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
             check(good.finish == ninfer::FinishReason::StopToken && exact.tool_calls().size() == 1,
                   "grouped anchors still admit a whole-value match");
         }
+        for (const auto& [pattern, negated] :
+             {std::pair{R"((?:^[\^a]$))", false}, std::pair{R"([\x5ea])", false},
+              std::pair{R"([\u005ea])", false}, std::pair{"[^a]", true}}) {
+            const Json string_schema   = {{"type", "string"}, {"pattern", pattern}};
+            const auto raw_schema      = string_schema.dump();
+            const auto embedded_schema = Json{{"type", "array"}, {"items", string_schema}}.dump();
+            for (const std::string_view member : {"^", "a", "b"}) {
+                const auto raw_tokens = tokenizer.encode_trusted(
+                    std::string(head).append("true\">").append(member).append(tail));
+                const auto embedded_value = Json::array({member});
+                const auto embedded_tokens =
+                    nested_wire(member == "^" ? R"(["\u005e"])" : embedded_value.dump());
+                const bool matches = negated ? member != "a" : member != "b";
+                for (const auto& [argument_schema, tokens, expected] :
+                     {std::tuple{raw_schema, raw_tokens, Json(member)},
+                      std::tuple{embedded_schema, embedded_tokens, embedded_value}}) {
+                    auto session = make_session(argument_schema);
+                    const auto result =
+                        run_masked(session, concat({tokens, Tokens{fi::kEosToken}}));
+                    const auto context = argument_schema + " with value " + std::string(member);
+                    if (matches) {
+                        check(result.finish == ninfer::FinishReason::StopToken &&
+                                  session.tool_calls().size() == 1 &&
+                                  Json::parse(session.tool_calls().front().arguments_json) ==
+                                      Json{{"action", expected}},
+                              "character class admits " + context);
+                    } else {
+                        check(result.tool_issue &&
+                                  result.tool_issue->cause ==
+                                      ninfer::ToolGrammarIssue::SchemaInvalid &&
+                                  result.tool_issue->mask_admitted == true &&
+                                  session.tool_calls().empty(),
+                              "character class rejects " + context);
+                    }
+                }
+            }
+        }
         auto long_search      = make_session(R"({"type":"string","pattern":"^x+ready$"})");
         const auto long_value = std::string(65536, 'x') + "ready";
         const auto long_tokens =

@@ -27,7 +27,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/xgrammar-counted-string.patch"
   "${CMAKE_CURRENT_LIST_DIR}/xgrammar-lark-default.patch"
   "${CMAKE_CURRENT_LIST_DIR}/xgrammar-deepseek-dsml.patch"
-  "${CMAKE_CURRENT_LIST_DIR}/xgrammar-deepseek-keys.patch")
+  "${CMAKE_CURRENT_LIST_DIR}/xgrammar-deepseek-keys.patch"
+  "${CMAKE_CURRENT_LIST_DIR}/xgrammar-regex-escapes.patch")
 set(grammar_patch_dir "${CMAKE_CURRENT_BINARY_DIR}/ninfer_xgrammar_format")
 file(MAKE_DIRECTORY "${grammar_patch_dir}")
 file(COPY "${grammar_root}/cpp/" DESTINATION "${grammar_patch_dir}")
@@ -37,6 +38,8 @@ configure_file("${grammar_root}/cpp/json_schema_converter_ext.h"
                "${grammar_patch_dir}/json_schema_converter_ext.h" COPYONLY)
 configure_file("${grammar_root}/cpp/json_schema_converter.cc"
                "${grammar_patch_dir}/json_schema_converter.cc" COPYONLY)
+configure_file("${grammar_root}/cpp/regex_converter.cc"
+               "${grammar_patch_dir}/regex_converter.cc" COPYONLY)
 configure_file("${grammar_root}/include/xgrammar/grammar.h"
                "${grammar_patch_dir}/include/xgrammar/grammar.h" COPYONLY)
 find_program(NINFER_PATCH_EXECUTABLE patch REQUIRED)
@@ -109,6 +112,13 @@ execute_process(COMMAND "${NINFER_PATCH_EXECUTABLE}" --batch --fuzz=0 -p1 -i
   ERROR_VARIABLE grammar_patch_error)
 if(NOT grammar_patch_result EQUAL 0)
   message(FATAL_ERROR "DeepSeek DSML key grammar patch failed: ${grammar_patch_error}")
+endif()
+execute_process(COMMAND "${NINFER_PATCH_EXECUTABLE}" --batch --fuzz=0 -p1 -i
+  "${CMAKE_CURRENT_LIST_DIR}/xgrammar-regex-escapes.patch"
+  WORKING_DIRECTORY "${grammar_patch_dir}" RESULT_VARIABLE grammar_patch_result
+  ERROR_VARIABLE grammar_patch_error)
+if(NOT grammar_patch_result EQUAL 0)
+  message(FATAL_ERROR "Regex escape grammar patch failed: ${grammar_patch_error}")
 endif()
 add_library(ninfer_token_grammar STATIC
   ${grammar_patch_dir}/compiled_grammar.cc
