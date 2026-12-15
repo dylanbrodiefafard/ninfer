@@ -83,6 +83,7 @@ constexpr std::string_view kUsage =
   --steps S    decode steps per stream (default 32)
   --speed-rounds R  p-less decode rounds per speed cell including one warmup (default 64; 0 skips)
   --teacher-forced-speed  feed R panel continuation tokens per lane, ignoring sampled IDs
+  --prefill-mode full|replay  run prompt steps in the selected mode (default full)
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
   --pair-placement MODE        band (default), interleaved, or symmetric-mirrors
   --expert-flex-mirrors        seed primary KV-backed mirrors of helper records
@@ -111,11 +112,12 @@ struct Options {
     fs::path tier;
     fs::path out;
     fs::path logit_output;
-    std::int32_t lanes        = kBaselineLanes;
-    std::int32_t prompt       = 1100;
-    std::int32_t steps        = 32;
-    std::int32_t speed_rounds = 64;
-    SpeedInput speed_input    = SpeedInput::Sampled;
+    std::int32_t lanes               = kBaselineLanes;
+    std::int32_t prompt              = 1100;
+    std::int32_t steps               = 32;
+    std::int32_t speed_rounds        = 64;
+    SpeedInput speed_input           = SpeedInput::Sampled;
+    ninfer::PrefillMode prefill_mode = ninfer::PrefillMode::Full;
     std::vector<std::string> helper_pcis;
     ds::ExpertPairPlacementMode pair_placement = ds::ExpertPairPlacementMode::RankedBand;
     bool adaptive                              = false;
@@ -157,6 +159,8 @@ Options parse(int argc, char** argv) {
             o.steps = std::stoi(take());
         } else if (a == "--speed-rounds") {
             o.speed_rounds = std::stoi(take());
+        } else if (a == "--prefill-mode") {
+            o.prefill_mode = ninfer::parse_prefill_mode_flag(take());
         } else if (a == "--teacher-forced-speed") {
             o.speed_input = SpeedInput::TeacherForced;
         } else if (a == "--expert-helper-pci") {
@@ -774,6 +778,7 @@ int run(const Options& o) {
                                    ds::pages_for(static_cast<std::uint64_t>(capacity))),
                                .max_context         = max_context,
                                .max_verify_width    = 8,
+                               .prefill_mode        = o.prefill_mode,
                                .expert_helper_pcis  = o.helper_pcis,
                                .expert_helper_roles = std::nullopt,
                                .pair_placement      = o.pair_placement,
