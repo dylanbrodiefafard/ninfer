@@ -174,6 +174,8 @@ constexpr const char* kDirectRecoveryCauses[] = {
     "output_limit",
     "context_capacity",
     "stop",
+    "request_error",
+    "engine_error",
 };
 constexpr const char* kRecoveryCauses[] = {
     "reasoning_limit",
@@ -190,6 +192,8 @@ constexpr const char* kRecoveryCauses[] = {
     "output_limit",
     "context_capacity",
     "stop",
+    "request_error",
+    "engine_error",
     "retry_budget",
     "output_budget",
     "prologue",
