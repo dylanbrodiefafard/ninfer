@@ -1638,10 +1638,7 @@ void EngineProgram::resolve_prefill_lane(std::uint32_t lane, bool terminal) {
     if (entry.phase != Impl::Phase::PrefillSampled || !entry.lane) {
         throw std::logic_error("deepseek-v4.1-flash prefill lane has no sampled token");
     }
-    const bool measure = impl_->program.options().measure_prefill_phases;
-    const auto started = measure ? Clock::now() : Clock::time_point{};
-    impl_->program.accept_prefill(*entry.lane);
-    if (measure) { entry.timings.prefill_seconds += seconds_since(started); }
+    entry.timings.prefill_seconds += impl_->program.accept_prefill(*entry.lane);
     entry.revert.reset();
     entry.generated.push_back(entry.sampled.token);
     entry.phase = Impl::Phase::Ready;

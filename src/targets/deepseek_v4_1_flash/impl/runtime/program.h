@@ -508,8 +508,9 @@ public:
                  PrefillCompletion completion         = PrefillCompletion::Accept);
 
     // Revocable completion must be accepted, rewound or closed before another forward of the
-    // lane. Acceptance promotes the provisional P−1 checkpoint without resolving the sample.
-    void accept_prefill(Lane lane);
+    // lane. Acceptance promotes the provisional P−1 checkpoint without resolving the sample
+    // and returns the deferred device settlement in seconds (zero without a replacement).
+    double accept_prefill(Lane lane);
 
     /**
      * One decode round: lanes[i] (distinct, open, below its reservation) appends tokens[i], and
