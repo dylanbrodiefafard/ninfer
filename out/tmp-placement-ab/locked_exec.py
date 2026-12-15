@@ -43,12 +43,15 @@ def wait_watched(client, peer, deadline):
         ) from None
 
 
-def locked_exec(command, *, container_here=CONTAINER_HERE, preflight=None, deadline=None):
+def locked_exec(
+    command, *, container_here=CONTAINER_HERE, preflight=None, deadline=None, attach_stdin=False
+):
     """With an absolute monotonic deadline, the receiver must supervise the run.
 
     It inherits NINFER_LOCK_WATCH_FD, which reaches EOF if the host launcher goes away.
     It can send b"F" to fail the launcher early while it quarantines the locks.
     If given, preflight receives both locked file descriptors before any handoff.
+    attach_stdin opts into docker exec -i; the watch socket still supervises the run.
     """
     # Use a relative bind name on the host to stay within sockaddr_un's path limit.
     os.chdir(HERE)
@@ -70,6 +73,7 @@ def locked_exec(command, *, container_here=CONTAINER_HERE, preflight=None, deadl
             [
                 "docker",
                 "exec",
+                *(["-i"] if attach_stdin else []),
                 CONTAINER,
                 "python3",
                 "-I",

@@ -27,9 +27,11 @@
 //     hold the same encoder state and global KV but different decoder rings; a replayed suffix of
 //     at least 128 tokens reads only the former, so both lanes then give bit-identical logits,
 //     decode tokens and (with the DSpark companion) speculative rounds. A third lane replays the
-//     history and suffix cold, in one prompt: equal as well, since prefill arithmetic does not
-//     depend on where sub-chunks and steps split a sequence (P5 found 4,096- and 512-column
-//     prefill bit-identical);
+//     history and suffix cold, in one prompt. On the pair the history ends at an encoder
+//     sub-chunk boundary, so the cold and held arms have the same encoder geometry and the same
+//     split decoder tail. Compare their live decoder and DSpark bytes before any decode;
+//   - replay tier transport: RAM and a reopened SSD restore both the frontier and the turn
+//     checkpoint into independent pages and a new live image, compared byte for byte;
 //   - short continuation: a suffix shorter than the tail appended to a replayed history runs the
 //     full forward over the held decoder rings, so its logits, sampled token and following decode
 //     rounds equal a full-forward append of the same suffix to the same history bit for bit.
@@ -41,28 +43,35 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
+#include "runtime/kv_tiers/host_tiers.h"
+#include "targets/deepseek_v4_1_flash/impl/engine/continuation_image.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
 
-namespace ds = ninfer::targets::deepseek_v4_1_flash;
+namespace ds   = ninfer::targets::deepseek_v4_1_flash;
+namespace tier = ninfer::runtime::kv_tiers;
 
 using Tokens = std::vector<std::int32_t>;
 using Logits = std::vector<float>;
@@ -215,6 +224,190 @@ Logits whole_tail_program(const ds::LoadedModel& model, const char* engram,
     return logits;
 }
 
+// Read back the same opaque bytes and logical pages used by EngineProgram's tier adapters. The
+// one-row final page is live at the frontier but must not be restored at the checkpoint.
+void replay_tier_bytes(ds::Program& program, ninfer::DeviceContext& device) {
+    struct Directory {
+        Directory() {
+            std::string pattern =
+                (std::filesystem::temp_directory_path() / "ninfer-ds-replay.XXXXXX").string();
+            if (::mkdtemp(pattern.data()) == nullptr) {
+                throw std::runtime_error("cannot create replay tier scratch directory");
+            }
+            path = std::move(pattern);
+        }
+
+        ~Directory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+
+        std::filesystem::path path;
+    } directory;
+
+    constexpr std::uint32_t kFrontier   = 641;
+    constexpr std::uint32_t kCheckpoint = kFrontier - 1;
+    constexpr auto kPages               = static_cast<std::uint32_t>(ds::pages_for(kFrontier));
+    constexpr auto kCheckpointPages     = static_cast<std::uint32_t>(ds::pages_for(kCheckpoint));
+    static_assert(kPages == kCheckpointPages + 1);
+    const auto source_lane      = open(program);
+    auto& pool                  = program.kv_pool();
+    auto& source_pages          = program.kv_pages(source_lane);
+    const auto page_bytes       = ninfer::paged_kv_host_image_bytes(pool, kPages);
+    const auto checkpoint_bytes = ninfer::paged_kv_host_image_bytes(pool, kCheckpointPages);
+    const auto image_bytes      = ds::continuation_image_bytes(program);
+    const auto bytes            = [](ninfer::PinnedHostBuffer& buffer) {
+        return std::span(static_cast<std::byte*>(buffer.data()), buffer.size());
+    };
+    ninfer::PinnedHostBuffer original_pages(page_bytes), checkpoint_pages(checkpoint_bytes),
+        frontier(image_bytes), checkpoint(image_bytes), restored_pages(page_bytes),
+        restored_image(image_bytes), readback_image(image_bytes);
+    // Give the unused rows of the partially filled page a defined value as well.
+    std::ranges::fill(bytes(original_pages), std::byte{0xa5});
+    ninfer::unpack_paged_kv_allocation_from_host(source_pages, pool, original_pages.data(), kPages,
+                                                 kPages, device.stream);
+    auto ledger = prompt_tokens(kFrontier, 1150U);
+    ledger.push_back(
+        prefill(program, source_lane, ledger, ds::TurnCheckpoint::Capture).first.token);
+    require(program.checkpoint(source_lane) == kCheckpoint, "expected a replay turn checkpoint");
+    ninfer::runtime::speculation::PLessRequestCalibration calibration;
+    calibration.sums.fill(3.0);
+    calibration.counts.fill(5);
+    ds::save_continuation_image(program, source_lane, ds::SlotImage::Live, calibration,
+                                bytes(frontier), device.stream);
+    ds::save_continuation_image(program, source_lane, ds::SlotImage::Checkpoint, calibration,
+                                bytes(checkpoint), device.stream);
+    ninfer::pack_paged_kv_allocation_to_host(source_pages, pool, original_pages.data(), kPages,
+                                             device.stream);
+    ninfer::pack_paged_kv_allocation_to_host(source_pages, pool, checkpoint_pages.data(),
+                                             kCheckpointPages, device.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+
+    tier::DiskOpenConfig config;
+    config.location           = directory.path;
+    config.capacity_bytes     = std::size_t{256} << 20;
+    config.max_context        = kContext;
+    config.text_pool          = &pool;
+    config.logical_page_bytes = ninfer::paged_kv_logical_page_bytes(pool);
+    config.fingerprint        = tier::make_disk_fingerprint(
+        "deepseek-v4.1-flash", "replay-test", "replay-test", ninfer::KvCacheStorage::Nvfp4,
+        ninfer::SpeculativeBackend::None, pool, nullptr, nullptr, nullptr);
+    config.fingerprint.continuation_bytes = image_bytes;
+    config.fingerprint.target_state       = ds::continuation_state_descriptor(program);
+    auto check_restores                   = [&](tier::HostTiers& tiers, bool disk) {
+        for (const auto& [path, reuse_base, pages, expected_image, expected_pages] :
+             {std::tuple{ninfer::PrefixReusePath::AppendAtFrontier, kFrontier, kPages,
+                         bytes(frontier), bytes(original_pages)},
+              std::tuple{ninfer::PrefixReusePath::RestoreTurnCheckpoint, kCheckpoint,
+                         kCheckpointPages, bytes(checkpoint), bytes(checkpoint_pages)}}) {
+            auto tokens = ledger;
+            if (reuse_base == kCheckpoint) { tokens[kCheckpoint] ^= 1; }
+            const auto hashes = tier::token_prefix_hash_chain(tokens);
+            const tier::PrefixQuery query{.tokens = tokens, .hash_chain = hashes};
+            const auto lane  = open(program);
+            auto& allocation = program.kv_pages(lane);
+            std::ranges::fill(bytes(restored_image), std::byte{0x5a});
+            std::ranges::fill(bytes(restored_pages), std::byte{0x5a});
+            ninfer::unpack_paged_kv_allocation_from_host(allocation, pool, restored_pages.data(),
+                                                         kPages, kPages, device.stream);
+            device.order_copy_after_compute();
+            const auto target = [&]<typename Target>(Target& out) {
+                out.text_dst_pages          = pages;
+                out.text                    = &allocation;
+                out.text_pool               = &pool;
+                out.continuation            = bytes(restored_image);
+                out.keep_rewrite_checkpoint = false;
+                out.reuse                   = path;
+                out.reuse_base              = reuse_base;
+                out.stream                  = device.copy_stream;
+            };
+            if (disk) {
+                const auto match = tiers.disk()->plan_match(query);
+                require(match && match->reuse == path && match->reuse_base == reuse_base,
+                        "SSD did not match the expected replay image");
+                require(tiers.claim_disk(match->entry_id, match->hash_f, match->execution_frontier,
+                                         reuse_base, path, match->committed_generation),
+                        "could not claim replay SSD entry");
+                tier::DiskRestoreTarget restore;
+                target(restore);
+                restore.committed_generation = match->committed_generation;
+                tiers.restore_disk(match->entry_id, restore);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                while (!tiers.disk_copies_ready() && !tiers.disk_restore_failed()) {
+                    require(std::chrono::steady_clock::now() < deadline, "SSD restore timed out");
+                    tiers.pump_disk_restore(device.copy_stream);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                require(!tiers.disk_restore_failed(), "SSD failed to restore the replay image");
+                tiers.wait_copies_on_compute(device.stream);
+                tiers.release_disk(match->entry_id);
+            } else {
+                const auto match = tiers.ram().plan_match(query);
+                require(match && match->reuse == path && match->reuse_base == reuse_base,
+                        "RAM did not match the expected replay image");
+                tiers.claim_ram(match->entry_id);
+                tier::RamRestoreTarget restore;
+                target(restore);
+                const auto host = tiers.ram().unpack_device(match->entry_id, restore);
+                require(host.ledger == ledger, "RAM changed the replay ledger");
+                tiers.ram().wait_entry_copies(match->entry_id);
+                tiers.release_ram(match->entry_id);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            const std::string label =
+                std::string(disk ? "SSD" : "RAM") +
+                (path == ninfer::PrefixReusePath::AppendAtFrontier ? " frontier" : " checkpoint");
+            require(std::ranges::equal(bytes(restored_image), expected_image),
+                    label + " changed the opaque continuation image");
+            const auto restored_calibration =
+                ds::load_continuation_image(program, lane, bytes(restored_image), reuse_base);
+            ds::save_continuation_image(program, lane, ds::SlotImage::Live, restored_calibration,
+                                        bytes(readback_image), device.stream);
+            ninfer::pack_paged_kv_allocation_to_host(allocation, pool, restored_pages.data(), pages,
+                                                     device.stream);
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            require(std::ranges::equal(bytes(readback_image), expected_image),
+                    label + " restored different lane state");
+            require(std::ranges::equal(bytes(restored_pages).first(expected_pages.size()),
+                                       expected_pages),
+                    label + " restored different KV pages");
+            program.close_lane(lane);
+        }
+    };
+    constexpr std::size_t kRamBytes = std::size_t{64} << 20;
+    {
+        tier::HostTiers tiers(kRamBytes, 0, config);
+        tier::RamCaptureSource source;
+        source.execution_frontier   = kFrontier;
+        source.ledger_frontier      = kFrontier + 1;
+        source.text_kv_valid        = kFrontier;
+        source.ledger               = ledger;
+        source.hash_f               = tier::token_prefix_hash_at(ledger, kFrontier);
+        source.text                 = &source_pages;
+        source.text_pool            = &pool;
+        source.text_pages           = kPages;
+        source.continuation         = bytes(frontier);
+        source.rewrite_valid        = true;
+        source.rewrite_frontier     = kCheckpoint;
+        source.hash_c_valid         = true;
+        source.hash_c               = tier::token_prefix_hash_at(ledger, kCheckpoint);
+        source.rewrite_continuation = bytes(checkpoint);
+        source.stream               = device.copy_stream;
+        device.order_copy_after_compute();
+        const auto stored = tiers.store(source, true, {});
+        require(stored.outcome == tier::RamStoreOutcome::Captured, "replay RAM capture failed");
+        tiers.ram().wait_entry_copies(stored.entry_id);
+        check_restores(tiers, false);
+        require(tiers.begin_shutdown(), "replay SSD tier was not opened");
+        tiers.finish_shutdown();
+    }
+    // Reopening removes the RAM copy as a possible source of the SSD restore.
+    tier::HostTiers reopened(kRamBytes, 0, config);
+    check_restores(reopened, true);
+    program.close_lane(source_lane);
+    std::cout << "RAM and SSD: bitwise replay frontier and checkpoint pages and images\n";
+}
+
 void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::DeviceContext& device,
                     const FullResults& full, const Logits& whole_tail) {
     ds::Program program(model, program_options(engram, model, ninfer::PrefillMode::DecoderReplay),
@@ -225,6 +418,8 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         const auto& plan = program.experts().plan();
         require(plan.helper_bytes != 0 && plan.cold_helper_bytes != 0, "not a pair placement");
     }
+
+    replay_tier_bytes(program, device);
 
     // The tail kept from two sub-chunks (4,096 + 50 columns: 78 + 50 tail rows) equals the tail
     // kept from one, since prefill arithmetic does not depend on where sub-chunks split.
@@ -458,15 +653,53 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
                 "a one-token regeneration at the turn checkpoint left the route tolerance");
     }
 
-    // The cross-shape exact oracle is helper-free; pair shapes are covered by the state gate.
-    if (!pair) {
-        const Tokens history = prompt_tokens(600, 900U);
-        const Tokens suffix  = prompt_tokens(128, 901U);
+    // Align the pair's encoder geometry at 4096 | 4096 + 50 in all three arms. The old full
+    // and replay histories have different decoder state, but both suffix appends and the cold
+    // prompt must use the same 128-position truncation (78 + 50 rows).
+    {
+        const Tokens history = prompt_tokens(pair ? program.options().prefill_chunk : 600, 900U);
+        const Tokens suffix  = prompt_tokens(pair ? kSplitTailPrompt : ds::kReplayTokens, 901U);
         Tokens whole         = history;
         whole.insert(whole.end(), suffix.begin(), suffix.end());
         const std::array<ds::Lane, 3> lanes{open(program), open(program), open(program)};
         static_cast<void>(prefill(program, lanes[0], history));
         program.append(lanes[1], history, {.route = ds::Program::AppendRoute::Prefill});
+        const auto image = [&](ds::Lane lane) {
+            std::vector<std::byte> bytes(program.lane_image_bytes());
+            static_cast<void>(
+                program.save_lane_image(lane, ds::SlotImage::Live, bytes.data(), device.stream));
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            return bytes;
+        };
+        const auto rings_equal = [](std::span<const std::byte> a, std::span<const std::byte> b,
+                                    std::size_t position, std::size_t offset, std::size_t layers) {
+            constexpr std::size_t kRowBytes = ds::kKvDim + ds::kKvDim / 32;
+            constexpr std::size_t kSlots    = ninfer::ops::kSwaRingSlots;
+            for (std::size_t layer = 0; layer < layers; ++layer) {
+                for (auto p = position - ds::kReplayTokens; p < position; ++p) {
+                    const auto row = offset + (layer * kSlots + p % kSlots) * kRowBytes;
+                    if (!std::ranges::equal(a.subspan(row, kRowBytes), b.subspan(row, kRowBytes))) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        constexpr std::size_t kDecoderOffset =
+            ds::kDecoderFirstLayer * ninfer::ops::kSwaRingSlots * (ds::kKvDim + ds::kKvDim / 32);
+        constexpr std::size_t kDecoderLayers = ds::kLayers - ds::kDecoderFirstLayer;
+        {
+            const auto replay_history = image(lanes[0]);
+            const auto full_history   = image(lanes[1]);
+            require(!rings_equal(replay_history, full_history, history.size(), kDecoderOffset,
+                                 kDecoderLayers),
+                    "same-truncation control did not start with different decoder histories");
+            if (program.dspark()) {
+                require(!rings_equal(replay_history, full_history, history.size(),
+                                     ds::State::lane_slot_bytes(), ds::kDsparkStages),
+                        "same-truncation control did not start with different DSpark histories");
+            }
+        }
         std::array<std::int32_t, 3> tokens{};
         std::array<Logits, 3> logits;
         for (std::size_t i = 0; i < 2; ++i) {
@@ -478,6 +711,17 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
             auto [next, values] = prefill(program, lanes[2], whole);
             tokens[2]           = next.token;
             logits[2]           = std::move(values);
+        }
+        const auto cold = image(lanes[2]);
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto held = image(lanes[i]);
+            require(rings_equal(held, cold, whole.size(), kDecoderOffset, kDecoderLayers),
+                    "live decoder rows differ at the same replay truncation");
+            if (program.dspark()) {
+                require(rings_equal(held, cold, whole.size(), ds::State::lane_slot_bytes(),
+                                    ds::kDsparkStages),
+                        "live DSpark rows differ at the same replay truncation");
+            }
         }
         const auto all_equal = [&](const std::string& what) {
             require(tokens[0] == tokens[1] && tokens[0] == tokens[2] &&

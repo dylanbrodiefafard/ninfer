@@ -201,7 +201,7 @@ set_tests_properties(ninfer_deepseek_v4_1_flash_engine_replay_real_test PROPERTI
 # promises it, refusal of every reader of a lane mid-replay, and continuation semantics.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_prefill_replay_real_test
   SOURCES targets/deepseek_v4_1_flash/test_prefill_replay_real.cpp
-  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact)
+  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_engine ninfer_artifact)
 set_tests_properties(ninfer_deepseek_v4_1_flash_prefill_replay_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_artifact_reader_test

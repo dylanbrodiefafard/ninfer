@@ -70,8 +70,9 @@ constexpr std::string_view kUsage =
   --continuation DIR      with --prefill-mode: teacher-force DIR/STEM.step-full.tokens.json (a
                           full-mode run's greedy tokens), so both modes' logits condition on the
                           same text
-  --state-taps           with --prefill-mode: dump logical layer-20 rows/keys and the last
-                          window of decoder and DSpark rings before any decode (DSpark required)
+  --state-taps           with --prefill-mode: dump logical layer-20 rows/keys, live SWA and
+                          DSpark rows, Engram history and live pending pairs (odd frontier)
+                          before decode (DSpark required)
 
 Writes, per panel STEM and run tag TAG (prefill<chunk>, decode, gen, or step-full / step-replay
 with --prefill-mode):
@@ -317,8 +318,11 @@ void write_state(ds::Program& program, ds::Lane lane, cudaStream_t stream, const
     constexpr std::size_t kRingBytes = kSlots * kRowBytes;
     const auto rows = std::min(positions, static_cast<std::size_t>(ds::kReplayTokens));
     ninfer::PinnedHostBuffer image(program.lane_image_bytes());
-    static_cast<void>(program.save_lane_image(lane, ds::SlotImage::Live, image.data(), stream));
+    const auto live = program.save_lane_image(lane, ds::SlotImage::Live, image.data(), stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    const std::array<std::int64_t, 1> history_shape{static_cast<std::int64_t>(live.history.size())};
+    ninfer::tools::NpyWriter(prefix.string() + ".history.npy", "<i4", history_shape)
+        .write(std::as_bytes(std::span(live.history)));
     const auto write_rings = [&](std::string_view name, std::size_t offset, std::size_t layers) {
         const std::vector<std::int64_t> shape{static_cast<std::int64_t>(layers),
                                               static_cast<std::int64_t>(rows), kRowBytes};
@@ -333,9 +337,20 @@ void write_state(ds::Program& program, ds::Lane lane, cudaStream_t stream, const
             }
         }
     };
+    write_rings("encoder", 0, ds::kDecoderFirstLayer);
     write_rings("decoder", ds::kDecoderFirstLayer * kRingBytes,
                 ds::kLayers - ds::kDecoderFirstLayer);
     write_rings("dspark", ds::State::lane_slot_bytes(), ds::kDsparkStages);
+
+    // At an odd frontier the last position opened each ratio-2 group; at an even frontier
+    // these slots no longer carry live values.
+    if (positions % 2 != 0) {
+        constexpr std::size_t kPendingOffset = ds::kLayers * kRingBytes;
+        const auto* bytes = static_cast<const std::byte*>(image.data()) + kPendingOffset;
+        const std::array<std::int64_t, 3> pending_shape{ds::kPendingSources, 2, ds::kKvDim};
+        ninfer::tools::NpyWriter(prefix.string() + ".pending.npy", "<f4", pending_shape)
+            .write(std::span(bytes, ds::State::lane_slot_bytes() - kPendingOffset));
+    }
 }
 
 // --prefill-mode: prefills the whole panel (P tokens) with prefill_step until it completes, then
@@ -433,14 +448,15 @@ int run(const Options& o) {
         .lanes            = 1,
         .kv_capacity_pages =
             static_cast<std::int32_t>(ds::pages_for(static_cast<std::uint32_t>(o.max_context))),
-        .max_context         = o.max_context,
-        .prefill_chunk       = o.chunk,
-        .head_columns        = all_logits && !o.prefill_mode ? std::min(o.chunk, 256) : 1,
-        .prefill_mode        = o.prefill_mode.value_or(ninfer::PrefillMode::Full),
-        .dspark              = o.state_taps,
-        .expert_helper_pcis  = o.helper_pcis,
-        .expert_helper_roles = std::nullopt,
-        .expert_residency    = o.residency,
+        .max_context            = o.max_context,
+        .prefill_chunk          = o.chunk,
+        .head_columns           = all_logits && !o.prefill_mode ? std::min(o.chunk, 256) : 1,
+        .prefill_mode           = o.prefill_mode.value_or(ninfer::PrefillMode::Full),
+        .measure_prefill_phases = o.state_taps,
+        .dspark                 = o.state_taps,
+        .expert_helper_pcis     = o.helper_pcis,
+        .expert_helper_roles    = std::nullopt,
+        .expert_residency       = o.residency,
     };
     ds::Program program(model, program_options, device);
     const double load_seconds        = seconds_since(load_start);

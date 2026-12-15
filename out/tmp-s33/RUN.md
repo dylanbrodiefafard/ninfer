@@ -7,7 +7,7 @@ A setup mismatch, skip, timeout, missing cell, or telemetry drop does not pass. 
 post-trained for 8B-active prefill using 128-token decoder SWA bounded replay (technical report,
 pp. 19–20); full is the reference code's path, not the quality oracle. Full remains the default
 until S33 is qualified and the user approves a change. See [REQUAL-REPORT.md](REQUAL-REPORT.md)
-for the blocking state-envelope results on the archived capture before reserving the GPUs.
+for what the archived capture establishes and which blocking state checks still need a pair run.
 
 ## CPU preparation (outside the GPU window)
 
@@ -20,7 +20,8 @@ use the separate CPU build window with all GPUs hidden, wait for no ninja/nvcc/c
 From the S33 host worktree, use public CPython 3.12 sources and a local Python with NumPy and
 `regex` for panel generation. Do not download model data. Reference generation needs NumPy and
 PyTorch (the `.ninfer` reader imports PyTorch); it does not need `regex` when fed token IDs. The
-comparator uses the existing container-visible `/ai/venv/bin/python3`.
+comparator uses the existing container-visible `/ai/venv/bin/python3`. The independent reference
+files below are for the diagnostic, not needed by the matched-state gate.
 
 ```bash
 set -euo pipefail
@@ -46,8 +47,9 @@ for profile in exact ref_fp8; do
 done
 ```
 
-Retain the same local panel files for both arms. The state tap panel straddles a 4,096-column
-encoder boundary (78 + 50 tail rows). Archive any previous `out/tmp-s33/gpu/requal/` before a
+Retain the same local panel files for both arms. The state tap panels straddle a 4,096-column
+encoder boundary: `split4146` has 78 + 50 tail rows, and its derived 4,145-token prefix has a live
+compressor half group. Archive any previous `out/tmp-s33/gpu/requal/` before a
 fresh run; the historical `gpu/run/` is not touched. From the host,
 `python3 -I out/tmp-s33/gpu_run.py --dry-run` checks the builder's loopback port, input files,
 executables, comparator imports, the 220-trial C16 ladder plan and CTest discovery with all GPUs
@@ -75,9 +77,9 @@ An occupied lock or preflight expiry aborts without handing off to Docker. The l
 at most 30 seconds for preflight, capped by the absolute monotonic deadline that starts at host
 entry. If a driver read stalls, the worker and any outstanding NVIDIA query keep the locks until
 they exit; the launcher does not wait beyond the deadline. On success the container inherits the
-**locked file descriptions**, not just lock names. The same absolute deadline bounds the lock
-handoff and Docker client wait. The container supervisor starts the
-each bounded stage in a private session and process group (`setsid`), retaining both locks
+**locked file descriptions**, not just lock names, through `docker exec -i`. The same absolute
+deadline bounds the lock handoff and Docker client wait. The container supervisor starts each
+bounded stage in a private session and process group (`setsid`), retaining both locks
 between stages. On interruption, failure, host disconnect, or 16 seconds before a stage's deadline, it
 signals the group (up to 8 seconds for TERM, then up to 7 seconds for KILL). It does not reap the
 leader before the last group signal, so the PGID cannot be reused. As a child subreaper it keeps
@@ -100,14 +102,18 @@ shuts down its own child using a pidfd.
    short held suffixes, spare-lane interruption and cancellation at prefill boundaries. The replay
    tier suite checks matched generated IDs and DSpark acceptance from the VRAM/RAM/SSD frontier
    and checkpoint, confirms reuse sources, exercises DSpark after a replayed system frontier and
-   checks full-mode SSD isolation. That suite is behavioral evidence, not bytewise tier readback.
-3. **Replay state and informational drift.** Report KL(full‖replay) and top-1 for 160 aligned
-   distributions on the full arm's token history, with separate first-position results. These
-   values have no blocking thresholds; input/history alignment and data validity are still
-   required. The state gate reads all layer-20 compressed rows and keys, plus position-ordered tail
-   rows from all decoder and DSpark rings. It requires exact full/replay global rows and keys at
-   identical geometry and ownership, and checks decoded rows against independent codec-aware
-   exact/FP8 reference envelopes.
+   checks full-mode SSD isolation. The Program test also reads back the logical pages and full
+   continuation image bytewise at both positions after restoring from RAM and reopened SSD.
+3. **Replay state and provenance.** At both split-tail frontiers, require the same prompt, encoder
+   geometry and static owner map, with the expected full and replay DMA paths. Compare layer-20
+   compressed rows, index keys and scales, layer-20 SWA, encoder SWA and Engram history bytewise;
+   at the odd frontier, also compare the live compressor pending pairs. For the deeper decoder
+   and DSpark rings, the Program test in gate 2 compares exact live rows after the same 128-token
+   truncation with a split tail, from cold, replayed and full histories with matched encoder geometry.
+   Do not compare those rows to an untruncated decoder. Report the independent codec/trajectory
+   envelopes in `envelope.log` and KL(full‖replay) and top-1 for 160 aligned distributions on the
+   full arm's token history (including first-position results) as diagnostics only. Input and
+   path provenance remain blocking; none of those numerical thresholds is a replay veto.
 4. **Uninstrumented full-path control.** Compare default full against pre-S33 default full, neither
    with request logging. At 16K measure TTFT (including acceptance and checkpoint settlement) for
    cold cache-writing prefill and the matching P−1 checkpoint rewind over five matched inputs after
