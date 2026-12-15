@@ -409,8 +409,10 @@ On Chat Completions, `logprobs: true` adds `choices[0].logprobs` to the response
   reasoning chunk lists the tokens committed with its delta under `logprobs.content` or
   `logprobs.reasoning_content`, respectively. A reasoning chunk sets `logprobs.content` to `null`.
   A chunk may carry tokens with an empty delta string while their text is held for a stop-string
-  or UTF-8 boundary, and text released later arrives with an empty list. A token trimmed from
-  `content` by a stop string keeps its entry.
+  or UTF-8 boundary. Releasing that text does not report those tokens again. Scores for tokens
+  that could be entirely part of a split reasoning-close marker wait until the parser can tell
+  whether they are framing or body text. A token trimmed from `content` by a stop string keeps
+  its entry.
 - **`token` and `bytes`.** `bytes` is the token's exact byte string. `token` is the same bytes as
   UTF-8 with each ill-formed sequence replaced by U+FFFD, because one token can hold part of a
   multi-byte character.
@@ -769,8 +771,10 @@ Omit the flag to restore the default enabled policy. Disabled recovery can allow
 to consume the entire output budget; it is not recommended as a general cure for loops.
 The startup log explicitly records when recovery is disabled.
 
-Wire captures remain accurate with recovery enabled, but streamed reasoning can contain
-multiple attempts. Correlate them with the server's request-scoped recovery logs. A missing
+Published reasoning and its Chat Completions logprobs span recovery attempts in both the
+stream and the final response. A retry flushes pending reasoning text, replacing incomplete
+UTF-8 without scoring those tokens again. The inserted blank-line separator carries no token
+scores. Correlate attempts with the server's request-scoped recovery logs. A missing
 `prompt_tokens_details.ninfer.recovery` object does not establish zero cycle exclusions:
 that object reports discarded-generation retries, whereas cycle exclusions are logged.
 

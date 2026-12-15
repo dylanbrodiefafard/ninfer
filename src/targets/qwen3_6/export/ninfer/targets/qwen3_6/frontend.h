@@ -82,7 +82,12 @@ public:
     // trimmed by a stop string. Valid from preview() until commit_preview() or discard_preview().
     [[nodiscard]] std::span<const std::optional<OutputChannel>>
     preview_token_channels() const noexcept;
+    // Immediately before committing a scored preview, reconcile its ordered reasoning
+    // records with marker-only records held from earlier rounds.
+    void settle_reasoning_logprobs(std::vector<TokenLogprob>& records);
     [[nodiscard]] runtime::PublishedOutput commit_preview() noexcept;
+    // Retires only the committed reasoning tail of an attempt being abandoned.
+    [[nodiscard]] runtime::PublishedOutput flush_retry_reasoning();
     // Once per committed round, after attaching logprobs. Holds only an exact initial
     // answer replay; caller stops/cancellation flush it. Generated tokens stay committed.
     [[nodiscard]] ReasoningReplayPublication

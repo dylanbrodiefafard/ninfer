@@ -1197,6 +1197,12 @@ void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tok
     const auto response = concat({thought, Tokens{fi::kThinkCloseToken},
                                   tokenizer.encode_trusted("4"), Tokens{fi::kEosToken}});
     program.attempts    = {response, response};
+    // Byte-level base tokens include an isolated UTF-8 lead byte. Put it on the
+    // round that proves the retry, before a normal close could flush it.
+    TokenId lead_byte = 0;
+    while (lead_byte < 256 && tokenizer.token_bytes(lead_byte) != "\xe4") { ++lead_byte; }
+    if (lead_byte == 256) { throw std::logic_error("fixture is missing the UTF-8 lead byte"); }
+    program.attempts.front()[threshold] = lead_byte;
     program.exclusions.resize(2);
     for (std::size_t token = 2; token <= threshold + 1; ++token) {
         program.exclusions[0].push_back(token);
@@ -1207,6 +1213,7 @@ void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tok
     check(outcome.error.empty() && outcome.result.recovery.attempts == 1 &&
               outcome.result.recovery.cycle_exclusions == 2 * threshold - 1 &&
               outcome.result.recovery.discarded_reasoning_tokens == threshold + 1 &&
+              outcome.result.reasoning.find("\ufffd\n\n") != std::string::npos &&
               outcome.result.content == "4",
           "sustained cycle exclusions must retry before the cap, and the next attempt starts at "
           "zero");
