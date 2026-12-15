@@ -71,6 +71,9 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         b.replay_residual = a.alloc(DType::FP32, {kHidden, kCopies, kReplayTokens});
         b.replay_pre      = a.alloc(DType::FP32, {kCopies, kReplayTokens});
     }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    b.prefill_wait_ns = a.alloc(DType::I64, {kLayers, kMaxExpertHelpers});
+#endif
     b.inputs         = a.alloc(DType::I32, {t, 3});
     b.engram_block   = a.alloc(DType::U8, {kEngramColumnBytes, t, kEngramBlocks});
     b.commit_columns = a.alloc(DType::I32, {kMaxLanes});
@@ -246,7 +249,7 @@ private:
 };
 
 Forward::ExpertWorkspace expert_workspace(const ExpertPlacement& experts) {
-    if (experts.prefill_request_counts().size() == kMaxExpertHelpers) {
+    if (experts.prefill_request_counts(LayerSpan::All).size() == kMaxExpertHelpers) {
         return Forward::ExpertWorkspace::Pair;
     }
     return experts.mirror_eligibility(0).data != nullptr ? Forward::ExpertWorkspace::PrimaryMirrors
@@ -263,8 +266,12 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
       mirror_dispatch_(mirror_dispatch),
 #endif
-      helper_count_(experts.prefill_request_counts().size()), max_tokens_(max_tokens),
-      head_columns_(head_columns), capture_(capture), prefill_mode_(prefill_mode),
+      helper_count_(experts.prefill_request_counts(LayerSpan::All).size()),
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+      helper_set_(helpers),
+#endif
+      max_tokens_(max_tokens), head_columns_(head_columns), capture_(capture),
+      prefill_mode_(prefill_mode),
       arena_(workspace_bytes(state, max_tokens, head_columns, capture, expert_workspace(experts),
                              prefill_mode)) {
     if (max_tokens < 1 || max_tokens > kMaxForwardTokens || head_columns < 1 ||
@@ -283,6 +290,10 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
     if (helper_count_ != (helpers != nullptr ? helpers->size() : 0)) {
         throw std::invalid_argument("DeepSeek forward: placement and helper set differ");
     }
+    if (helper_count_ != 0) {
+        const auto bytes = helper_count_ * kLayers * sizeof(std::uint64_t);
+        prefill_waits_host_.emplace(bytes);
+    }
     for (std::size_t i = 0; i < helper_count_; ++i) {
         auto& helper = helpers->helper(static_cast<runtime::expert_offload::ExpertHelperRole>(i));
         helpers_[i]  = {.device = &helper, .view = helper.cuda_view()};
@@ -293,15 +304,20 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
         throw std::invalid_argument("DeepSeek forward: helpers require HIP");
     }
 #endif
-    // The helper prefill tickets index requests by layer over all 40 layers.
-    if (prefill_mode != PrefillMode::Full && helper_count_ != 0) {
-        throw std::invalid_argument(
-            "DeepSeek forward: decoder replay prefill runs without helpers");
+    if (prefill_mode == PrefillMode::DecoderReplay && helper_count_ == 1) {
+        throw std::invalid_argument("DeepSeek forward: decoder replay needs zero or two helpers");
     }
     buffers_ =
         layout(arena_, max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens),
                capture, expert_workspace(experts), prefill_mode);
     ForwardBuffers& b = buffers_;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_count_ != 0) {
+        // Read back the whole table in one DMA; inactive tickets never write their cells.
+        CUDA_CHECK(cudaMemsetAsync(b.prefill_wait_ns.data, 0, b.prefill_wait_ns.bytes(), nullptr));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
+#endif
     // The input rows and the Engram layers' row blocks are views of their upload blocks.
     auto* words = static_cast<std::int32_t*>(b.inputs.data);
     b.token_ids = Tensor(words, DType::I32, {max_tokens});
@@ -715,7 +731,7 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
                                             : helper_count_ == kMaxExpertHelpers
                                                 ? experts_.helper_excluded(bank, layer)
                                                 : local;
-                    helper_send(bank, layer, t, window, excluded, ids, weights, ffn_input_i8,
+                    helper_send(bank, layer, t, window, span, excluded, ids, weights, ffn_input_i8,
                                 stream);
                 }
             }
@@ -737,7 +753,7 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
             ops::iq_pair_mailbox_acquire_join(*pair_mailbox, wire_layer, routed, stream);
         } else {
             for (std::size_t bank = 0; bank < helper_count_; ++bank) {
-                helper_receive(bank, layer, t, window, routed, partials, stream);
+                helper_receive(bank, layer, t, window, span, routed, partials, stream);
             }
         }
 #endif
@@ -781,9 +797,35 @@ void Forward::set_round_stamps(std::span<ExpertCudaRoundTimes> stamps) {
     }
 }
 
+const PinnedHostBuffer& Forward::prefill_waits_host() const {
+    if (!prefill_waits_host_) {
+        throw std::logic_error("DeepSeek forward: prefill wait timing needs a helper");
+    }
+    return *prefill_waits_host_;
+}
+
+void Forward::copy_prefill_waits(cudaStream_t stream) {
+    const auto& host = prefill_waits_host();
+    CUDA_CHECK(cudaMemcpyAsync(host.data(), buffers_.prefill_wait_ns.data, host.size(),
+                               cudaMemcpyDeviceToHost, stream));
+}
+
+double Forward::prefill_wait_seconds(LayerSpan span) const {
+    const auto* waits = static_cast<const std::uint64_t*>(prefill_waits_host().data());
+    const auto counts = experts_.prefill_request_counts(span);
+    std::uint64_t ns  = 0;
+    for (std::size_t bank = 0; bank < counts.size(); ++bank) {
+        for (std::size_t request = 0; request < counts[bank]; ++request) {
+            ns += waits[bank * kLayers + request];
+        }
+    }
+    return static_cast<double>(ns) * 1e-9;
+}
+
 void Forward::helper_send(std::size_t bank, std::int32_t layer, std::int32_t t, WindowWrite window,
-                          const Tensor& excluded, const Tensor& ids, const Tensor& weights,
-                          const ops::I8G32Activation& x, cudaStream_t stream) {
+                          LayerSpan span, const Tensor& excluded, const Tensor& ids,
+                          const Tensor& weights, const ops::I8G32Activation& x,
+                          cudaStream_t stream) {
     const bool pair    = helper_count_ == 2;
     const auto& helper = helpers_.at(bank);
     const auto& v      = helper.view;
@@ -808,9 +850,10 @@ void Forward::helper_send(std::size_t bank, std::int32_t layer, std::int32_t t, 
                                     p.compact_count, static_cast<std::uint32_t>(t), stream);
         return;
     }
-    const auto ticket = experts_.prefill_ticket(
-        static_cast<runtime::expert_offload::ExpertHelperRole>(bank), layer);
+    const auto role   = static_cast<runtime::expert_offload::ExpertHelperRole>(bank);
+    const auto ticket = experts_.prefill_ticket(span, role, layer);
     if (!ticket) { return; }
+    helper_set_->check_prefill_submit_fault(role);
     if (static_cast<std::uint32_t>(t) > v.prefill_tokens) {
         throw std::invalid_argument("DeepSeek forward: the sub-chunk exceeds the helper's prefill");
     }
@@ -832,13 +875,16 @@ void Forward::helper_send(std::size_t bank, std::int32_t layer, std::int32_t t, 
 }
 
 void Forward::helper_receive(std::size_t bank, std::int32_t layer, std::int32_t t,
-                             WindowWrite window, Tensor& routed, ops::MhcWritePartials& partials,
-                             cudaStream_t stream) {
-    const auto& v   = helpers_.at(bank).view;
-    const bool last = bank + 1 == helper_count_;
-    // The last bank's partial joins in mhc_write; an earlier bank's is added into `routed` first.
+                             WindowWrite window, LayerSpan span, Tensor& routed,
+                             ops::MhcWritePartials& partials, cudaStream_t stream) {
+    const auto& v = helpers_.at(bank).view;
+    const bool after_shared =
+        helper_count_ == 1 ||
+        bank == static_cast<std::size_t>(runtime::expert_offload::ExpertHelperRole::Cold);
+    // Preserve arithmetic by role, not by participation. On the pair, Hot joins routed before
+    // Shared; Cold joins after Shared in mhc_write, even when the other role is absent.
     const auto join = [&](const Tensor& remote, const Tensor& map) {
-        if (last) {
+        if (after_shared) {
             partials.remote     = remote;
             partials.remote_map = map;
         } else {
@@ -855,7 +901,7 @@ void Forward::helper_receive(std::size_t bank, std::int32_t layer, std::int32_t 
         return;
     }
     const auto ticket = experts_.prefill_ticket(
-        static_cast<runtime::expert_offload::ExpertHelperRole>(bank), layer);
+        span, static_cast<runtime::expert_offload::ExpertHelperRole>(bank), layer);
     if (!ticket) { return; }
     helpers_.at(static_cast<std::size_t>(ticket->role))
         .device->collect_prefill(
@@ -863,7 +909,9 @@ void Forward::helper_receive(std::size_t bank, std::int32_t layer, std::int32_t 
                                .layer   = ticket->layer,
                                .tokens  = static_cast<std::uint32_t>(t),
                                .form    = v.rounds[0].mailbox.geometry.prefill_a8},
-            v.prefill_remote);
+            v.prefill_remote,
+            static_cast<std::uint64_t*>(buffers_.prefill_wait_ns.data) + bank * kLayers +
+                ticket->request);
     // One helper sends every column, so its partial needs no map.
     const bool pair = helper_count_ == kMaxExpertHelpers;
     join(Tensor(v.prefill_remote, DType::BF16, {kHidden, t}),
@@ -872,7 +920,7 @@ void Forward::helper_receive(std::size_t bank, std::int32_t layer, std::int32_t 
 #endif
 
 void Forward::commit(std::int32_t tokens, const Tensor& column_list, std::int32_t count,
-                     cudaStream_t stream, SlotImage image) {
+                     cudaStream_t stream, PendingDestination image) {
     if (tokens < 1 || tokens > max_tokens_ || count < 1 || count > kMaxLanes) {
         throw std::invalid_argument(
             "DeepSeek forward: commit column count outside the round bounds");
@@ -883,11 +931,12 @@ void Forward::commit(std::int32_t tokens, const Tensor& column_list, std::int32_
     const Tensor lanes     = columns(buffers_.lanes, 0, t);
     for (std::int32_t source = 0; source < kPendingSources; ++source) {
         const auto s = static_cast<std::size_t>(source);
-        ops::kv_compress_commit(
-            columns(buffers_.compressor_kv.at(s), 1, t),
-            columns(buffers_.compressor_score.at(s), 1, t), positions, lanes, list,
-            image == SlotImage::Live ? state_.pending(source) : state_.checkpoint_pending(source),
-            stream);
+        ops::kv_compress_commit(columns(buffers_.compressor_kv.at(s), 1, t),
+                                columns(buffers_.compressor_score.at(s), 1, t), positions, lanes,
+                                list,
+                                image == PendingDestination::Live ? state_.pending(source)
+                                                                  : state_.staged_pending(source),
+                                stream);
     }
 }
 

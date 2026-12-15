@@ -1061,6 +1061,92 @@ void prefill_round(bool inject_failure) {
     }
 }
 
+// Two independent DMA rings share one CUDA queue, as on the helper pair. Wrap each ring
+// with distinguishable layer/role payloads, then restart only Cold at request zero. One
+// packet omits its second column; its result DMA must leave that destination untouched.
+void sparse_prefill_spans() {
+    constexpr std::uint32_t kColumns  = 2;
+    constexpr std::uint32_t kRequests = 5;
+    constexpr auto kBytes             = kColumns * kExpertPrefillResultBytes;
+
+    struct Bank {
+        HipStream hip, response;
+        ExpertMailbox box{kGeometry, 1, 0, kColumns};
+        HipBuffer x{kColumns * kExpertActivationBytes}, scales{kColumns * kExpertPrefillScaleBytes},
+            ids{kColumns * kExpertPrefillPlaneBytes}, weights{kColumns * kExpertPrefillPlaneBytes},
+            reply{kExpertPrefillRing * kBytes}, counts{kExpertPrefillRing * sizeof(std::uint32_t)};
+        std::array<HipEvent, kExpertPrefillRing> computed, exported;
+        CudaBuffer result{kRequests * kBytes};
+    };
+
+    CudaStream cuda;
+    std::array<Bank, 2> banks;
+    CudaBuffer x(kColumns * kExpertActivationBytes), ids(kColumns * kExpertPrefillPlaneBytes),
+        weights(kColumns * kExpertPrefillPlaneBytes);
+    cuda_check(cudaMemset(x.data, 0, kColumns * kExpertActivationBytes));
+    cuda_check(cudaMemset(ids.data, 0, kColumns * kExpertPrefillPlaneBytes));
+    cuda_check(cudaMemset(weights.data, 0, kColumns * kExpertPrefillPlaneBytes));
+    for (const bool decoder : {false, true}) {
+        const std::size_t first_bank = decoder ? 1 : 0;
+        const auto first_layer       = decoder ? 20U : 0U;
+        for (auto& bank : std::span(banks).subspan(first_bank)) {
+            cuda_check(cudaMemset(bank.result.data, 0xcd, kRequests * kBytes));
+            static_cast<void>(
+                bank.box.begin_prefill(kRequests, cuda.value, bank.hip, bank.response));
+        }
+        for (std::uint32_t request = 0; request < kRequests; ++request) {
+            for (std::size_t role = first_bank; role < banks.size(); ++role) {
+                auto& b            = banks[role];
+                const auto slot    = request % kExpertPrefillRing;
+                const auto layer   = first_layer + request;
+                const auto columns = role == 1 && request == 3 ? 1U : kColumns;
+                const auto tag     = 0x3f803f80U + (static_cast<std::uint32_t>(role) << 16) + layer;
+                const ExpertPrefillShape shape{
+                    .request = request,
+                    .layer   = layer,
+                    .tokens  = columns,
+                    .form    = {.activation_bytes = kExpertActivationBytes, .scale_bytes = 0}};
+                auto* count   = static_cast<std::uint32_t*>(b.counts.data()) + slot;
+                auto* partial = static_cast<std::byte*>(b.reply.data()) + slot * kBytes;
+                expert_mailbox_cuda_prefill_publish(b.box.cuda_prefill_view(), shape, x.data,
+                                                    nullptr, ids.data, weights.data, cuda.value);
+                if (request >= kExpertPrefillRing) { b.exported[slot].wait(b.hip); }
+                expert_mailbox_hip_prefill_import(b.box.hip_prefill_view(), shape, b.x.data(),
+                                                  b.scales.data(), b.ids.data(), b.weights.data(),
+                                                  count, b.hip);
+                mailbox_test_prefill_echo(b.x.data(), partial, count, tag, b.hip);
+                b.computed[slot].record(b.hip);
+                b.computed[slot].wait(b.response);
+                expert_mailbox_hip_prefill_export(b.box.hip_prefill_view(), shape, partial, count,
+                                                  b.response);
+                b.exported[slot].record(b.response);
+                expert_mailbox_cuda_prefill_acquire(
+                    b.box.cuda_prefill_view(), shape,
+                    static_cast<std::byte*>(b.result.data) + request * kBytes, cuda.value);
+            }
+        }
+        for (auto& bank : std::span(banks).subspan(first_bank)) {
+            require(bank.box.join_helper_streams(), "sparse prefill HIP join failed");
+        }
+        for (std::size_t role = first_bank; role < banks.size(); ++role) {
+            auto& bank = banks[role];
+            bank.box.finish();
+            std::array<std::uint32_t, kRequests * kBytes / 4> got{};
+            cuda_check(
+                cudaMemcpy(got.data(), bank.result.data, sizeof(got), cudaMemcpyDeviceToHost));
+            for (std::uint32_t request = 0; request < kRequests; ++request) {
+                const auto tag =
+                    0x3f803f80U + (static_cast<std::uint32_t>(role) << 16) + first_layer + request;
+                for (std::size_t i = 0; i < kBytes / 4; ++i) {
+                    const bool omitted = role == 1 && request == 3 && i >= kBytes / 8;
+                    require(got[request * kBytes / 4 + i] == (omitted ? 0xcdcdcdcdU : tag),
+                            "sparse prefill reused a stale or aliased DMA payload");
+                }
+            }
+        }
+    }
+}
+
 // Submit only three of six packets, reusing the first slot with the real grouped helper path.
 // Hold the third export until cancellation, but let its import and compute finish normally.
 void prefill_cancel_mid_round() {
@@ -1751,6 +1837,8 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string(argv[1]) == "prefill") {
             prefill_round(false);
             prefill_round(true);
+        } else if (argc == 2 && std::string_view(argv[1]) == "prefill-sparse") {
+            sparse_prefill_spans();
         } else if (argc == 2 && std::string_view(argv[1]) == "prefill-cancel") {
             prefill_cancel_mid_round();
         } else if (argc == 2 && std::string_view(argv[1]) == "prefill-stall") {

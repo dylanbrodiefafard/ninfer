@@ -220,7 +220,9 @@ public:
         Idle,
         // Prompt tokens remain to append.
         Prefill,
-        // A sampled token awaits the executor's resolution.
+        // The prompt completed, but its first sample and checkpoint are still revocable.
+        PrefillSampled,
+        // A decode or verification result awaits the executor's resolution.
         Sampled,
         // The last published token is the next decode input.
         Ready,
@@ -922,9 +924,10 @@ public:
         prefill_rows.at(0)              = entry_lane(entry);
         const RoundMasks masks{.masked = row_masked,
                                .fill   = mask_fill(std::span(prefill_rows).first(1))};
-        const PrefillStep step = program.prefill_step(
-            *entry.lane, std::span<const TokenId>(entry.prompt).subspan(begin),
-            entry.turn_checkpoint, row_masked[0] != 0 ? &masks : nullptr, boundary);
+        const PrefillStep step =
+            program.prefill_step(*entry.lane, std::span<const TokenId>(entry.prompt).subspan(begin),
+                                 entry.turn_checkpoint, row_masked[0] != 0 ? &masks : nullptr,
+                                 boundary, Program::PrefillCompletion::Revocable);
         entry.appended += static_cast<std::size_t>(step.consumed);
         if (entry.system_frontier && entry.appended == *entry.system_frontier) {
             capture_system_prefix(entry);
@@ -936,8 +939,7 @@ public:
             }
         }
         entry.timings.prefill_seconds += seconds_since(started);
-        // The completing step replaced the turn checkpoint that held the resumed state.
-        if (step.complete) { entry.revert.reset(); }
+        entry.timings.prefill_phases += step.timings;
 
         runtime::PrefillStepResult result;
         result.summary                 = entry.begin;
@@ -946,7 +948,7 @@ public:
         result.host_input_consumed = true;
         result.complete            = step.complete;
         if (!step.complete) { return result; }
-        entry.phase         = Phase::Sampled;
+        entry.phase         = Phase::PrefillSampled;
         entry.sampled       = step.next;
         result.round.tokens = std::span<const TokenId>(&entry.sampled.token, 1);
         if (entry.token_logprobs) {
@@ -1630,15 +1632,16 @@ void EngineProgram::clear_suppressed_tokens_lane(std::uint32_t lane) {
 
 void EngineProgram::resolve_prefill_lane(std::uint32_t lane, bool terminal) {
     Impl::LaneRecord& entry = impl_->record(lane);
-    if (entry.phase != Impl::Phase::Sampled) {
+    if (entry.phase != Impl::Phase::PrefillSampled || !entry.lane) {
         throw std::logic_error("deepseek-v4.1-flash prefill lane has no sampled token");
     }
+    const auto started = Clock::now();
+    impl_->program.accept_prefill(*entry.lane);
+    entry.timings.prefill_seconds += seconds_since(started);
+    entry.revert.reset();
     entry.generated.push_back(entry.sampled.token);
-    if (terminal) {
-        (void)impl_->retain(entry);
-        return;
-    }
     entry.phase = Impl::Phase::Ready;
+    if (terminal) { (void)impl_->retain(entry); }
 }
 
 void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
@@ -1744,7 +1747,10 @@ bool EngineProgram::copy_reusable_prompt(std::uint32_t lane, std::uint32_t promp
 
 bool EngineProgram::revert_cancelled_prefill_lane(std::uint32_t lane) {
     Impl::LaneRecord& entry = impl_->record(lane);
-    if (entry.phase != Impl::Phase::Prefill || !entry.lane || !entry.revert) { return false; }
+    if ((entry.phase != Impl::Phase::Prefill && entry.phase != Impl::Phase::PrefillSampled) ||
+        !entry.lane || !entry.revert) {
+        return false;
+    }
     const Impl::LaneRecord::Revert revert = *entry.revert;
     if (impl_->program.checkpoint(*entry.lane) != std::optional<std::int64_t>(revert.frontier) ||
         entry.prompt.size() < revert.frontier) {
@@ -1760,6 +1766,10 @@ bool EngineProgram::revert_cancelled_prefill_lane(std::uint32_t lane) {
     entry.phase    = Impl::Phase::Retained;
     entry.use_tick = ++impl_->use_clock;
     return true;
+}
+
+void EngineProgram::cancel_prefill_lane(std::uint32_t lane) {
+    if (!revert_cancelled_prefill_lane(lane)) { abort_lane(lane); }
 }
 
 bool EngineProgram::has_retained_lane(std::uint32_t lane) const noexcept {

@@ -28,12 +28,14 @@ void expect_failure(Action action, std::string_view message) {
 // Protocol stand-in: a mailbox only owns its own sequence and active/fatal state. A CUDA wait
 // on a missing response or a prefill ticket is released by abort, not ordinary cancellation.
 struct Mailbox {
-    unsigned sequence       = 0;
-    bool active             = false;
-    bool cancelled          = false;
-    bool joined             = false;
-    bool fail_drain         = false;
-    ExpertWireError failure = ExpertWireError::None;
+    unsigned sequence                      = 0;
+    bool active                            = false;
+    bool cancelled                         = false;
+    bool joined                            = false;
+    bool fail_drain                        = false;
+    const Mailbox* must_abort_before_drain = nullptr;
+    bool early_drain                       = false;
+    ExpertWireError failure                = ExpertWireError::None;
 
     void start() {
         if (active || round_poisoned()) { throw std::runtime_error("mailbox unavailable"); }
@@ -53,6 +55,9 @@ struct Mailbox {
     }
 
     void cancel_and_drain() noexcept {
+        if (must_abort_before_drain != nullptr) {
+            early_drain = !ninfer::expert_wire_fatal(must_abort_before_drain->failure);
+        }
         if (active && fail_drain) { abort_round(ExpertHostAbort::Runtime); }
         active = false;
         joined = true;
@@ -162,6 +167,39 @@ void check_cancel_during_finish() {
             "the peer's benign host cancellation was not recovered during drain");
 }
 
+void check_sparse_prefill() {
+    Pair p;
+    const auto run = [&](std::array<std::uint32_t, 2> counts, auto enqueue) {
+        round::prefill(
+            p.helpers(), counts, [&](std::size_t role) { p.mailboxes[role]->start(); }, enqueue,
+            [](Mailbox& box) { require(box.active, "sealed an inactive role"); },
+            [&](auto active, auto roles) {
+                round::finish(active, [&](std::size_t i) {
+                    require(active[i] == p.mailboxes[roles[i]], "role was renumbered");
+                    return active[i]->joined = true;
+                });
+            });
+    };
+    unsigned enqueues = 0;
+    for (const auto counts :
+         {std::array{3U, 0U}, std::array{0U, 3U}, std::array{3U, 3U}, std::array{0U, 0U}}) {
+        run(counts, [&] {
+            ++enqueues;
+            require(p.hot.active == (counts[0] > 0) && p.cold.active == (counts[1] > 0),
+                    "prefill started the wrong roles");
+        });
+    }
+    require(enqueues == 4 && p.hot.sequence == 2 && p.cold.sequence == 2,
+            "an empty role consumed a sequence or skipped the primary");
+    p.hot.must_abort_before_drain  = &p.cold;
+    p.cold.must_abort_before_drain = &p.hot;
+    expect_failure([&] { run({3, 3}, [] { throw std::runtime_error("partial prefill submit"); }); },
+                   "partial prefill submit");
+    require(!p.hot.early_drain && !p.cold.early_drain && p.hot.round_poisoned() &&
+                p.cold.round_poisoned(),
+            "a partial enqueue drained before releasing both ticket waits");
+}
+
 void check_prefill_settlement() {
     Pair p;
     p.start();
@@ -237,6 +275,7 @@ int main() {
         check_start_failure();
         check_launch_failure();
         check_cancel_during_finish();
+        check_sparse_prefill();
         check_prefill_settlement();
         check_joins_and_drain();
     } catch (const std::exception& error) {

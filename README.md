@@ -452,8 +452,8 @@ shares only the system prompt and tools prefills only its own turns.
 `--prefill-mode replay` (experimental, default `full`) runs DeepSeek's decoder layers only over
 the last 128 tokens of each prompt append (decoder bounded replay,
 [CLI](docs/cli.md#deepseek-v41-flash-bounded-replay-prefill)), about half the prefill work of a
-long prompt. Replay requires helper-free execution; retained lanes and tier entries hold that
-replayed state, and its quality gate against the full forward is pending.
+long prompt. Replay supports zero or two expert helpers; one helper is unsupported. Retained
+lanes and tier entries hold the replayed state. Quality and performance gates remain pending.
 
 ## Docker
 

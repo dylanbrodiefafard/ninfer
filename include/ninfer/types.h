@@ -834,7 +834,29 @@ private:
     std::function<bool()> requested_;
 };
 
+// DeepSeek prefill phase attribution. Helper wait and settle are subsets of the forward
+// phases, not additional wall time. The settle interval may include running device work.
+struct PrefillPhaseTimings {
+    double host_engram_seconds   = 0.0;
+    double full_forward_seconds  = 0.0;
+    double encoder_seconds       = 0.0;
+    double tail_seconds          = 0.0;
+    double helper_wait_seconds   = 0.0;
+    double helper_settle_seconds = 0.0;
+
+    PrefillPhaseTimings& operator+=(const PrefillPhaseTimings& step) noexcept {
+        host_engram_seconds += step.host_engram_seconds;
+        full_forward_seconds += step.full_forward_seconds;
+        encoder_seconds += step.encoder_seconds;
+        tail_seconds += step.tail_seconds;
+        helper_wait_seconds += step.helper_wait_seconds;
+        helper_settle_seconds += step.helper_settle_seconds;
+        return *this;
+    }
+};
+
 struct GenerationTimings {
+    PrefillPhaseTimings prefill_phases{};
     double prepare_seconds     = 0.0;
     double first_token_seconds = 0.0;
     double vision_seconds      = 0.0;

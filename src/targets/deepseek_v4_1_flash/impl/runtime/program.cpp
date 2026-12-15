@@ -139,9 +139,10 @@ ProgramOptions validated(const ProgramOptions& options) {
         throw std::invalid_argument("--expert-flex-mirrors requires at least 65536 KV tokens");
     }
     if (!options.expert_helper_pcis.empty()) {
-        if (options.prefill_mode == PrefillMode::DecoderReplay) {
+        if (options.prefill_mode == PrefillMode::DecoderReplay &&
+            options.expert_helper_pcis.size() != kMaxExpertHelpers) {
             throw std::invalid_argument(
-                "DeepSeek program: decoder replay prefill runs without helpers");
+                "DeepSeek program: decoder replay needs zero or two helpers");
         }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (options.max_verify_width > runtime::expert_offload::kExpertRoundMaxWidth) {
@@ -562,14 +563,16 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
     if (!reserve_pages(lane, reserve_tokens)) { return std::nullopt; }
     reset_token_counts(lane);
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    *it = LaneControl{.open               = true,
-                      .position           = 0,
-                      .reserved           = reserve_tokens,
-                      .sampling           = sampling,
-                      .history            = {},
-                      .checkpoint         = std::nullopt,
-                      .checkpoint_history = {},
-                      .replay_pending     = false};
+    *it = LaneControl{.open                      = true,
+                      .position                  = 0,
+                      .reserved                  = reserve_tokens,
+                      .sampling                  = sampling,
+                      .history                   = {},
+                      .checkpoint                = std::nullopt,
+                      .checkpoint_history        = {},
+                      .replay_pending            = false,
+                      .prefill_revocable         = false,
+                      .staged_checkpoint_history = std::nullopt};
     return lane;
 }
 
@@ -609,7 +612,8 @@ bool Program::can_reopen(Lane lane, SlotImage image, std::int64_t reserve_tokens
     const LaneControl& l                       = lanes_[static_cast<std::size_t>(lane)];
     const std::optional<std::int64_t> frontier = resume_position(l, image);
     if (!frontier || *frontier < 1 || reserve_tokens < *frontier + minimum_held_append() ||
-        reserve_tokens > options_.max_context || (image == SlotImage::Live && l.replay_pending)) {
+        reserve_tokens > options_.max_context ||
+        (image == SlotImage::Live && (l.replay_pending || l.prefill_revocable))) {
         return false;
     }
     // A rewound lane first returns the pages past its reservation, so only the shortfall counts.
@@ -635,9 +639,11 @@ bool Program::reopen_lane(Lane lane, SlotImage image, std::int64_t reserve_token
     if (image == SlotImage::Checkpoint) {
         state_->copy_slot(SlotImage::Live, lane, SlotImage::Checkpoint, lane, SlotParts::All, s);
         if (dspark_) { dspark_->copy_rings(SlotImage::Live, lane, SlotImage::Checkpoint, lane, s); }
-        l.position       = *frontier;
-        l.history        = l.checkpoint_history;
-        l.replay_pending = false;
+        l.position          = *frontier;
+        l.history           = l.checkpoint_history;
+        l.replay_pending    = false;
+        l.prefill_revocable = false;
+        l.staged_checkpoint_history.reset();
     }
     // A rewind drops the pages of the abandoned positions beyond the new reservation.
     state_->trim(lane, reserve_tokens, s);
@@ -713,6 +719,8 @@ void Program::retain_at_checkpoint(Lane lane) {
     cudaStream_t s = device_.stream;
     state_->copy_slot(SlotImage::Live, lane, SlotImage::Checkpoint, lane, SlotParts::All, s);
     if (dspark_) { dspark_->copy_rings(SlotImage::Live, lane, SlotImage::Checkpoint, lane, s); }
+    l.prefill_revocable = false;
+    l.staged_checkpoint_history.reset();
     // The checkpoint is a complete state, so a rewind ends any bounded replay in progress.
     l.position       = *l.checkpoint;
     l.history        = l.checkpoint_history;
@@ -759,6 +767,8 @@ void Program::load_lane_image(Lane lane, const void* host, const ImageControl& c
     state_->load_slot(SlotImage::Live, lane, in, s);
     if (dspark_) { dspark_->load_rings(SlotImage::Live, lane, in + State::lane_slot_bytes(), s); }
     CUDA_CHECK(cudaStreamSynchronize(s));
+    l.prefill_revocable = false;
+    l.staged_checkpoint_history.reset();
     // The image replaces the whole live state, ending any bounded replay in progress.
     l.position       = control.position;
     l.history        = control.history;
@@ -797,6 +807,9 @@ Program::LaneControl& Program::open_control(Lane lane) {
 }
 
 void Program::require_live_state(const LaneControl& l) {
+    if (l.prefill_revocable) {
+        throw std::logic_error("DeepSeek program: prefill completion is still revocable");
+    }
     if (l.replay_pending) {
         throw std::logic_error("DeepSeek program: the lane is mid bounded-replay append; its live "
                                "state lags its position until the append's next prefill step");
@@ -833,14 +846,22 @@ ops::SamplingConfig Program::sampling_config(Lane lane) const {
 void Program::upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t,
                              WindowWrite window) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (pair_copy_) { pair_copy_->pause(PairResidency::Pause::Decode); }
+    if (window == WindowWrite::Append && pair_copy_) {
+        pair_copy_->pause(PairResidency::Pause::Decode);
+    }
 #endif
     cudaStream_t s    = device_.stream;
     ForwardBuffers& b = forward_->buffers();
     // Every caller has settled the previous forward, including the Engram branch.
+    using Clock             = std::chrono::steady_clock;
+    const auto gather_start = window == WindowWrite::Stage ? Clock::now() : Clock::time_point{};
     feeder_->prepare(segments, t);
     const auto rows =
         window == WindowWrite::Stage ? feeder_->gather_now() : std::span<const std::uint8_t>{};
+    if (window == WindowWrite::Stage) {
+        prefill_timings_.host_engram_seconds +=
+            std::chrono::duration<double>(Clock::now() - gather_start).count();
+    }
     const auto max_tokens  = static_cast<std::size_t>(forward_->max_tokens());
     const auto column_size = static_cast<std::size_t>(t) * sizeof(std::int32_t);
     CUDA_CHECK(cudaMemcpy2DAsync(b.inputs.data, max_tokens * sizeof(std::int32_t), inputs_.data(),
@@ -994,6 +1015,10 @@ public:
         if (std::uncaught_exceptions() <= exceptions_) { return; }
         if (engram_ != nullptr) { engram_->drain(compute_); }
         if (masks_ != nullptr) { masks_->drain(compute_); }
+        if (engram_ == nullptr && masks_ == nullptr) {
+            // No host branch fenced the compute stream. Keep the causal exception intact.
+            static_cast<void>(cudaStreamSynchronize(compute_));
+        }
     }
 
 private:
@@ -1086,35 +1111,41 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
     forward();
 }
 
-void Program::run_prefill_round(const std::function<void()>& forward) {
+void Program::pause_prefill_copies() {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (pair_copy_) { pair_copy_->pause(PairResidency::Pause::Prefill); }
+    if (flex_copy_) { experts_->primary_mirrors()->pause_for_prefill(*flex_copy_); }
+#endif
+}
+
+void Program::run_prefill_round(LayerSpan span, const std::function<void()>& forward) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helpers_) {
-        helpers_->check_failure();
-        try {
-            helpers_->begin_prefill_round(experts_->prefill_request_counts());
+        const auto counts = experts_->prefill_request_counts(span);
+        const bool active = std::ranges::any_of(counts, [](auto count) { return count != 0; });
+        using Clock       = std::chrono::steady_clock;
+        Clock::time_point enqueued;
+        helpers_->run_prefill_round(counts, [&] {
             forward();
-            for (std::size_t i = 0; i < helpers_->size(); ++i) {
-                helpers_->helper(static_cast<runtime::expert_offload::ExpertHelperRole>(i))
-                    .seal_prefill_round();
-            }
-            helpers_->finish_round();
-        } catch (...) {
-            helpers_->cancel_and_drain();
-            throw;
+            if (active) { forward_->copy_prefill_waits(device_.stream); }
+            enqueued = Clock::now();
+        });
+        if (active) {
+            prefill_timings_.helper_settle_seconds +=
+                std::chrono::duration<double>(Clock::now() - enqueued).count();
+            prefill_timings_.helper_wait_seconds += forward_->prefill_wait_seconds(span);
         }
         return;
     }
 #endif
+    static_cast<void>(span);
     forward();
 }
 
 void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
                               bool last_logits, SampledToken* sample,
                               TurnCheckpoint turn_checkpoint, const RoundMasks* masks) {
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (pair_copy_) { pair_copy_->pause(PairResidency::Pause::Prefill); }
-    if (flex_copy_) { experts_->primary_mirrors()->pause_for_prefill(*flex_copy_); }
-#endif
+    pause_prefill_copies();
     LaneControl& l        = lanes_[static_cast<std::size_t>(lane)];
     const auto t          = static_cast<std::int32_t>(tokens.size());
     cudaStream_t s        = device_.stream;
@@ -1126,16 +1157,17 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     // resume at.
     const bool checkpoint =
         sample != nullptr && turn_checkpoint == TurnCheckpoint::Capture && p0 + t >= 2;
+    const RoundDrain drain(s, nullptr, masked ? mask_exchange_.get() : nullptr);
     stage_inputs(lane, tokens);
     std::vector<std::int32_t> checkpoint_history;
     if (checkpoint) { checkpoint_history = begin_turn_checkpoint(lane, tokens); }
     ForwardBuffers& b = forward_->buffers();
 
+    const auto started = std::chrono::steady_clock::now();
     // The mask of the sampled token is built while the sub-chunk's forward runs; the helper's
     // round joins only the compute stream, so the host branch keeps running past it.
-    const RoundDrain drain(s, nullptr, masked ? mask_exchange_.get() : nullptr);
     cudaEvent_t masks_ready = masked ? mask_exchange_->enqueue(s, 1) : nullptr;
-    run_prefill_round([&] {
+    run_prefill_round(LayerSpan::All, [&] {
         forward_->layers(t, lane, start, WindowWrite::Stage, s, {});
         forward_->commit(t, b.commit_columns, 1, s);
     });
@@ -1143,10 +1175,7 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
         const std::int32_t first = Forward::feature_first(t);
         project_features(t, b.positions.slice(0, first, t - first));
     }
-    if (checkpoint) {
-        commit_checkpoint_column(t);
-        finish_turn_checkpoint(lane, p0 + t - 1, std::move(checkpoint_history));
-    }
+    if (checkpoint) { commit_checkpoint_column(t); }
 
     if (append.routes != nullptr) { emit_routes(p0, t, *append.routes); }
     if (append.logits != nullptr && (append.all_logits || last_logits)) {
@@ -1160,7 +1189,10 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     }
     if (sample != nullptr) { sample_prefill(lane, t - 1, masked, masks_ready, *sample); }
     CUDA_CHECK(cudaStreamSynchronize(s));
+    prefill_timings_.full_forward_seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     advance(l, tokens);
+    if (checkpoint) { l.staged_checkpoint_history = std::move(checkpoint_history); }
 }
 
 void Program::stage_inputs(Lane lane, std::span<const std::int32_t> tokens) {
@@ -1190,13 +1222,8 @@ std::vector<std::int32_t> Program::begin_turn_checkpoint(Lane lane,
     // The checkpoint's pending pairs are those of P - 1. Before the sub-chunk they are the
     // lane's, which a one-column sub-chunk keeps; a longer one commits its column t - 2
     // (commit_checkpoint_column).
-    // The image stops being the old checkpoint here; until finish_turn_checkpoint the lane has
-    // none, so a forward that fails in between leaves no half-overwritten checkpoint to resume.
-    LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
-    l.checkpoint.reset();
-    l.checkpoint_history.clear();
-    state_->copy_slot(SlotImage::Checkpoint, lane, SlotImage::Live, lane, SlotParts::Pending,
-                      device_.stream);
+    const LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
+    state_->stage_pending(lane, device_.stream);
     std::vector<std::int32_t> history = l.history;
     history.insert(history.end(), tokens.begin(), tokens.end() - 1);
     constexpr auto kHistory = static_cast<std::size_t>(kEngramMaxNgram - 1);
@@ -1209,22 +1236,33 @@ std::vector<std::int32_t> Program::begin_turn_checkpoint(Lane lane,
 void Program::commit_checkpoint_column(std::int32_t tokens) {
     if (tokens < 2) { return; }
     forward_->commit(tokens, forward_->buffers().commit_columns.slice(0, 1, 1), 1, device_.stream,
-                     SlotImage::Checkpoint);
+                     Forward::PendingDestination::StagedCheckpoint);
 }
 
-void Program::finish_turn_checkpoint(Lane lane, std::int64_t position,
-                                     std::vector<std::int32_t> history) {
+void Program::accept_prefill(Lane lane) {
+    LaneControl& l = open_control(lane);
+    if (!l.prefill_revocable) {
+        throw std::logic_error("DeepSeek program: no prefill completion to accept");
+    }
+    if (!l.staged_checkpoint_history) {
+        l.prefill_revocable = false;
+        return;
+    }
     // The rings at P serve P - 1: a later append at P - 1 reads window rows [P - 128, P - 2], all
     // still present (after a decoder bounded replay, the decoder rings hold exactly the tail's
     // rows [P - 128, P - 1]), and rewrites slot P - 1 before any read of it; the DSpark rings hold
     // the same rows. Compressed rows and index keys need nothing: the pool is append-only and rows
     // at positions P - 1 and later stay invisible until rewritten.
     cudaStream_t s = device_.stream;
+    const RoundDrain drain(s, nullptr);
     state_->copy_slot(SlotImage::Checkpoint, lane, SlotImage::Live, lane, SlotParts::Rings, s);
     if (dspark_) { dspark_->copy_rings(SlotImage::Checkpoint, lane, SlotImage::Live, lane, s); }
-    LaneControl& l       = lanes_[static_cast<std::size_t>(lane)];
-    l.checkpoint         = position;
-    l.checkpoint_history = std::move(history);
+    state_->promote_pending(lane, s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    l.checkpoint         = l.position - 1;
+    l.checkpoint_history = std::move(*l.staged_checkpoint_history);
+    l.staged_checkpoint_history.reset();
+    l.prefill_revocable = false;
 }
 
 void Program::sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEvent_t masks_ready,
@@ -1241,13 +1279,13 @@ void Program::sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEv
     read_sampled(rows, report, std::span(&out, 1));
 }
 
-std::optional<std::vector<std::int32_t>>
-Program::replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens,
-                                const ReplayKeep& keep, TurnCheckpoint turn_checkpoint) {
+void Program::replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens,
+                                     const ReplayKeep& keep, TurnCheckpoint turn_checkpoint) {
     LaneControl& l   = lanes_[static_cast<std::size_t>(lane)];
     const auto t     = static_cast<std::int32_t>(tokens.size());
     cudaStream_t s   = device_.stream;
     const auto start = static_cast<std::int32_t>(l.position);
+    const RoundDrain drain(s, nullptr);
     stage_inputs(lane, tokens);
     // Every ratio-2 compressor lies in the encoder, so the encoder sub-chunk carries the
     // checkpoint's pending pairs; its rings follow the decoder tail (prefill_step).
@@ -1255,19 +1293,25 @@ Program::replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens,
     if (turn_checkpoint == TurnCheckpoint::Capture) {
         checkpoint_history = begin_turn_checkpoint(lane, tokens);
     }
-    ForwardBuffers& b = forward_->buffers();
-    forward_->encoder_layers(t, lane, start, keep, s);
-    forward_->commit(t, b.commit_columns, 1, s);
-    if (checkpoint_history) { commit_checkpoint_column(t); }
+    ForwardBuffers& b  = forward_->buffers();
+    const auto started = std::chrono::steady_clock::now();
+    run_prefill_round(LayerSpan::Encoder, [&] {
+        forward_->encoder_layers(t, lane, start, keep, s);
+        forward_->commit(t, b.commit_columns, 1, s);
+        if (checkpoint_history) { commit_checkpoint_column(t); }
+    });
     CUDA_CHECK(cudaStreamSynchronize(s));
+    prefill_timings_.encoder_seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     advance(l, tokens);
-    return checkpoint_history;
+    if (checkpoint_history) { l.staged_checkpoint_history = std::move(checkpoint_history); }
 }
 
 void Program::replay_decoder_forward(Lane lane, SampledToken* sample, const RoundMasks* masks) {
     const LaneControl& l     = lanes_[static_cast<std::size_t>(lane)];
     constexpr std::int32_t t = kReplayTokens;
     cudaStream_t s           = device_.stream;
+    const auto started       = std::chrono::steady_clock::now();
     const auto start         = static_cast<std::int32_t>(l.position - t);
     const bool masked        = sample != nullptr && bind_masks(masks, 1);
     // Positions and lanes of the tail; its token ids and Engram rows are not read (the decoder
@@ -1281,23 +1325,29 @@ void Program::replay_decoder_forward(Lane lane, SampledToken* sample, const Roun
     ForwardBuffers& b      = forward_->buffers();
     const auto max_tokens  = static_cast<std::size_t>(forward_->max_tokens());
     const auto column_size = static_cast<std::size_t>(t) * sizeof(std::int32_t);
+    const RoundDrain drain(s, nullptr, masked ? mask_exchange_.get() : nullptr);
     CUDA_CHECK(cudaMemcpy2DAsync(b.inputs.data, max_tokens * sizeof(std::int32_t), words,
                                  column_size, column_size, kInputRows, cudaMemcpyHostToDevice, s));
-
-    const RoundDrain drain(s, nullptr, masked ? mask_exchange_.get() : nullptr);
     cudaEvent_t masks_ready = masked ? mask_exchange_->enqueue(s, 1) : nullptr;
-    forward_->decoder_layers(t, lane, start, s);
+    run_prefill_round(LayerSpan::Decoder, [&] { forward_->decoder_layers(t, lane, start, s); });
+    // A system frontier is a complete continuation even though it has no sample.
     project_features(
         t, b.positions.slice(0, Forward::feature_first(t), t - Forward::feature_first(t)));
     if (sample != nullptr) { sample_prefill(lane, t - 1, masked, masks_ready, *sample); }
     CUDA_CHECK(cudaStreamSynchronize(s));
+    prefill_timings_.tail_seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 }
 
 PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remaining,
                                   TurnCheckpoint turn_checkpoint, const RoundMasks* masks,
-                                  std::optional<std::int32_t> boundary) {
+                                  std::optional<std::int32_t> boundary,
+                                  PrefillCompletion completion) {
     require_no_pending_verify();
     LaneControl& l = open_control(lane);
+    if (l.prefill_revocable) {
+        throw std::logic_error("DeepSeek program: previous prefill completion is still revocable");
+    }
     if (remaining.empty()) {
         throw std::invalid_argument("DeepSeek program: prefill_step without prompt tokens");
     }
@@ -1335,6 +1385,7 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
     const TurnCheckpoint completing =
         turn_checkpoint == TurnCheckpoint::KeepExisting && !l.checkpoint ? TurnCheckpoint::Capture
                                                                          : turn_checkpoint;
+    prefill_timings_ = {};
     PrefillStep step;
     step.consumed    = static_cast<std::int32_t>(n);
     step.complete    = n == remaining.size();
@@ -1354,8 +1405,8 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         const std::size_t tail = append_complete ? n - kTail : n;
         // Pending until the decoder tail completes, so a failure part-way leaves no lane that a
         // decode could read.
+        pause_prefill_copies();
         l.replay_pending = true;
-        std::optional<std::vector<std::int32_t>> checkpoint_history;
         for (std::size_t first = 0; first < n; first += chunk) {
             const std::size_t count = std::min(chunk, n - first);
             ReplayKeep keep;
@@ -1366,21 +1417,21 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
                                   .count  = static_cast<std::int32_t>(first + count - from)};
             }
             const bool last = first + count == n;
-            std::optional<std::vector<std::int32_t>> history =
-                replay_encoder_forward(lane, remaining.subspan(first, count), keep,
-                                       last && step.complete ? completing : TurnCheckpoint::Skip);
-            if (history) { checkpoint_history = std::move(history); }
+            replay_encoder_forward(lane, remaining.subspan(first, count), keep,
+                                   last && step.complete ? completing : TurnCheckpoint::Skip);
         }
         if (append_complete) {
             // A step that ends at the boundary completes the replay there without sampling.
             replay_decoder_forward(lane, step.complete ? &step.next : nullptr, masks);
-            if (checkpoint_history) {
-                finish_turn_checkpoint(lane, l.position - 1, std::move(*checkpoint_history));
-            }
             l.replay_pending = false;
         }
     }
+    if (step.complete) {
+        l.prefill_revocable = true;
+        if (completion == PrefillCompletion::Accept) { accept_prefill(lane); }
+    }
     service_expert_movement(false);
+    step.timings = prefill_timings_;
     return step;
 }
 

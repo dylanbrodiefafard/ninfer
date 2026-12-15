@@ -1356,12 +1356,13 @@ void ExpertHelper::submit_prefill(const ExpertPrefillShape& shape, const void* a
     impl_->execution->launch_prefill(shape);
 }
 
-void ExpertHelper::collect_prefill(const ExpertPrefillShape& shape, void* result) {
+void ExpertHelper::collect_prefill(const ExpertPrefillShape& shape, void* result,
+                                   std::uint64_t* wait_ns) {
     if (shape.request >= impl_->prefill_requests) {
         throw std::logic_error("expert helper prefill request exceeds the round's declared count");
     }
     expert_mailbox_cuda_prefill_acquire(impl_->mailbox.cuda_prefill_view(), shape, result,
-                                        impl_->cuda_queue);
+                                        impl_->cuda_queue, wait_ns);
 }
 
 void ExpertHelper::seal_prefill_round() {

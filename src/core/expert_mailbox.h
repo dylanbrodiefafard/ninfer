@@ -236,12 +236,15 @@ struct ExpertPrefillShape {
 // round must not be licensed) and then DMA-copies BF16 [n, result_bytes / 2] into `result`. The
 // copy
 // runs even after a failed wait, so the bytes of a failed round are unspecified and never
-// licensed. Planes are 16-byte aligned.
+// licensed. Planes are 16-byte aligned. If supplied, `wait_ns` is a device scalar written by
+// the acquire kernel, excluding the result DMA. The next publish on this stream is ordered
+// after that DMA, not merely after the acquire.
 void expert_mailbox_cuda_prefill_publish(ExpertPrefillView view, const ExpertPrefillShape& shape,
                                          const void* activations, const void* scales,
                                          const void* ids, const void* weights, void* stream);
 void expert_mailbox_cuda_prefill_acquire(ExpertPrefillView view, const ExpertPrefillShape& shape,
-                                         void* result, void* stream);
+                                         void* result, void* stream,
+                                         std::uint64_t* wait_ns = nullptr);
 
 // HIP end: import waits (bounded) for the request, writes *count = n (0 after a failure), then
 // DMA-copies the payload planes into VRAM; export DMA-copies the BF16 response rows from `result`

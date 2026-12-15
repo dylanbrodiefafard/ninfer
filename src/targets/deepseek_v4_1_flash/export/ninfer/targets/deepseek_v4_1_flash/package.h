@@ -98,6 +98,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -358,6 +359,8 @@ public:
     // or restored state returns the lane to retention at the state it resumed, which is then also
     // its turn checkpoint (true); any other lane is left to the executor to close (false).
     [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t lane);
+    // Cancels either a partial step or a revocable completion without resolving its sample.
+    void cancel_prefill_lane(std::uint32_t lane);
 
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool retained_lane_cache_writable(std::uint32_t lane) const noexcept;
@@ -529,7 +532,8 @@ struct Package {
     // speculative backend other than DSpark, a KV dtype other than the default nvfp4, idle KV
     // eviction and a speculation log without DSpark), a missing Engram tier, and bounds outside
     // the Program's; std::invalid_argument names the option and the identity.
-    static void validate_options(const EngineOptions& options);
+    static void validate_options(const EngineOptions& options,
+                                 const std::filesystem::path& sysfs_root = "/sys");
     // Binds and materializes the dense model; the reader must outlive the call only.
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     load(const artifact::Reader& reader, DeviceContext& device, artifact::LoadProgress* progress);
