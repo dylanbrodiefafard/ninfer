@@ -72,6 +72,19 @@ private:
         runtime::expert_offload::RoundTimingLedger ledger;
     };
 
+    // Per-round CUDA spans, in 10-us bins. The last bin includes all samples >= 20 ms.
+    static constexpr std::uint64_t kBinNs     = 10'000;
+    static constexpr std::size_t kOverflowBin = 2'000;
+
+    struct PairLatency {
+        std::array<std::array<std::uint64_t, kOverflowBin + 1>, 3> bins{};
+        std::uint64_t valid   = 0;
+        std::uint64_t invalid = 0;
+    };
+
+    void collect_pair_latency(runtime::expert_offload::RoundShape shape,
+                              std::span<const ExpertCudaRoundTimes, 2> stamps);
+
     DecodeRoundTiming(const DeviceContext& device, std::int32_t max_columns, std::uint64_t skip,
                       std::size_t banks);
 
@@ -83,6 +96,8 @@ private:
     PinnedHostBuffer stamps_, routes_;
     std::array<BankTiming, kMaxExpertHelpers> banks_;
     std::map<runtime::expert_offload::RoundShape, TailStats> tail_stats_;
+    std::map<runtime::expert_offload::RoundShape, PairLatency> pair_latency_;
+    std::uint64_t pair_last_acquire_ns_ = 0;
     // Most recent measured decode/verify round that looked up this record while it was in RAM.
     std::array<std::uint64_t, static_cast<std::size_t>(kLayers) * kExperts> last_tail_round_{};
     std::uint64_t round_ = 0;

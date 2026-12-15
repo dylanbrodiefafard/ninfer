@@ -169,6 +169,20 @@ struct PairExpertPlacement {
     std::array<std::uint64_t, kMaxExpertHelpers> mirror_bytes{};
 };
 
+// One bit per compact expert ID, in Primary, Hot, Cold order. The masks must partition
+// the layer, and the source stride must match the layer's packed IQ codecs.
+struct StaticPairLayerOwners {
+    std::uint64_t record_bytes;
+    static_assert(kExperts % 64 == 0);
+    std::array<std::array<std::uint64_t, kExperts / 64>, 3> owners;
+};
+
+// Returns a durable-only plan. Throws std::invalid_argument for incomplete, overlapping,
+// mis-strided or over-budget maps. Budgets use PairExpertTier order.
+[[nodiscard]] PairExpertPlacement
+plan_static_iq_helper_pair(std::span<const StaticPairLayerOwners> layers,
+                           const std::array<std::uint64_t, 3>& budgets);
+
 struct PairExpertPlacementModel {
     struct Helper {
         double read_bytes_per_second;

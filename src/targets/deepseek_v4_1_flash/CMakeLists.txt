@@ -37,6 +37,13 @@ target_link_libraries(ninfer_deepseek_v4_1_flash
   PUBLIC ninfer_artifact ninfer_core ninfer_ops ninfer_deepseek_v4_1_flash_engram
          ninfer_expert_offload ninfer_speculation_log
   PRIVATE ninfer_target_startup)
+if(NINFER_DEEPSEEK_STATIC_OWNER_MAP)
+  if(NOT NINFER_ENABLE_HIP_EXPERT_HELPER)
+    message(FATAL_ERROR "NINFER_DEEPSEEK_STATIC_OWNER_MAP requires HIP expert helpers")
+  endif()
+  set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_placement.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS NINFER_DEEPSEEK_STATIC_OWNER_MAP)
+endif()
 # R9700 expert helpers and legacy adaptive residency use the shared expert-offload runtime.
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_compile_definitions(ninfer_deepseek_v4_1_flash PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
