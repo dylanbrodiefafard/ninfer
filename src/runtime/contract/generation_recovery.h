@@ -53,8 +53,8 @@ struct ToolCycleDecision {
 class GenerationRecoveryContext {
 public:
     static constexpr std::uint32_t maximum_attempts = 2;
-    // Reserve a final intervention even if the ordinary clean retries have been used.
-    static constexpr std::uint32_t maximum_tool_attempts = maximum_attempts + 1;
+    // A capped request may nudge after both clean retries, then use the terminal attempt.
+    static constexpr std::uint32_t maximum_tool_attempts = maximum_attempts + 2;
     // Three unchanged cycles justify a nudge; twice that evidence justifies taking away tools
     // even across separate requests that each affirm the same poll.
     static constexpr std::uint32_t tool_escalation_repeat_count = 6;
@@ -68,11 +68,16 @@ public:
     [[nodiscard]] ToolCycleMask proved_periods() const noexcept;
     [[nodiscard]] ToolCycleDecision tool_cycle_action(std::span<const ToolCall> calls,
                                                       std::string_view reasoning,
-                                                      std::uint32_t attempts,
-                                                      ToolCycleMask nudged) const;
+                                                      std::uint32_t attempts, ToolCycleMask nudged,
+                                                      std::uint32_t capped_nudge_period = 0) const;
 
     [[nodiscard]] std::uint32_t attempt_bound() const noexcept {
         return has_repeated_tool_history() ? maximum_tool_attempts : maximum_attempts;
+    }
+
+    // Without a policy-forced close, tool recovery has only the terminal extra attempt.
+    [[nodiscard]] std::uint32_t uncapped_attempt_bound() const noexcept {
+        return has_repeated_tool_history() ? maximum_attempts + 1 : maximum_attempts;
     }
 
     [[nodiscard]] const PromptInput& input() const noexcept { return input_; }

@@ -261,26 +261,29 @@ ToolCycleMask GenerationRecoveryContext::proved_periods() const noexcept {
     return periods;
 }
 
-ToolCycleDecision GenerationRecoveryContext::tool_cycle_action(std::span<const ToolCall> calls,
-                                                               std::string_view reasoning,
-                                                               std::uint32_t attempts,
-                                                               ToolCycleMask nudged) const {
+ToolCycleDecision GenerationRecoveryContext::tool_cycle_action(
+    std::span<const ToolCall> calls, std::string_view reasoning, std::uint32_t attempts,
+    ToolCycleMask nudged, std::uint32_t capped_nudge_period) const {
     ToolCycleDecision best;
     for (std::size_t i = 0; i < proofs_.size(); ++i) {
         const auto& proof = proofs_[i];
         if (proof.count == 0) { continue; }
         // Rounds are newest first, so the next phase is the oldest of the latest cycle.
         const auto& next = input_.messages[proof.assistants[i]];
+        // A capped nudge cannot generate fresh reasoning. Its already proved duplicate
+        // still matches if the replacement proposes the same batch without analysis.
+        const bool capped_duplicate = proof.count == 2 && capped_nudge_period == i + 1;
         if (!std::ranges::equal(calls, next.tool_calls, same_call) ||
-            (proof.count == 2 &&
+            (proof.count == 2 && !capped_duplicate &&
              !repeated_reasoning(reasoning, next.reasoning_content, proof.match))) {
             continue;
         }
-        const auto action = proof.count >= tool_escalation_repeat_count ? ToolCycleAction::Escalate
-                            : nudged[i]                                 ? ToolCycleAction::Affirm
-                            : attempts >= maximum_attempts              ? ToolCycleAction::Escalate
-                            : proof.count == 2                          ? ToolCycleAction::Retry
-                                                                        : ToolCycleAction::Nudge;
+        const auto action = proof.count >= tool_escalation_repeat_count || capped_duplicate
+                                ? ToolCycleAction::Escalate
+                            : nudged[i]                    ? ToolCycleAction::Affirm
+                            : attempts >= maximum_attempts ? ToolCycleAction::Escalate
+                            : proof.count == 2             ? ToolCycleAction::Retry
+                                                           : ToolCycleAction::Nudge;
         // An affirmed poll outranks another ordinary intervention for the same proposal.
         // A six-cycle match outranks reliance on exhausted retries. Keep the shortest period
         // within each priority so an alias does not drive the edit.
@@ -456,9 +459,12 @@ GenerationRecoveryContext::recovery_insert_variants(std::uint32_t attempt) const
         const auto& proof = proofs_[period - 1];
         if (proof.count == 0) { continue; }
         const auto& calls = input_.messages[proof.assistants[period - 1]].tool_calls;
-        const auto notice = proof.count >= 3 ? GenerationRecoveryNotice::ToolLoopNudge
-                                             : GenerationRecoveryNotice::RepeatedReasoning;
-        variants.push_back(recovery_insert(calls, attempt, notice, period));
+        if (proof.count == 2) {
+            variants.push_back(recovery_insert(
+                calls, attempt, GenerationRecoveryNotice::RepeatedReasoning, period));
+        }
+        variants.push_back(
+            recovery_insert(calls, attempt, GenerationRecoveryNotice::ToolLoopNudge, period));
         variants.push_back(
             recovery_insert(calls, attempt, GenerationRecoveryNotice::ToolLoopEscalation, period));
     }
