@@ -26,10 +26,10 @@ takes the same checked pack and upload path as A. An invalid map or insufficient
 counts and bytes by role. An adaptive pair cannot use the fixed B policy.
 
 The opt-in DeepSeek round diagnostic reuses existing stamp readback and aggregates each
-pair forward's primary local expert span and each helper's exposed completion wait. It reports
-p50/p90 by `(rows, width)`, with invalid and overflow counts. The ordered hot/cold waits are
-observed on the CUDA clock, not independent GPU service times; the primary span includes the
-shared and local routed experts and their launch edges. A missing HIP split48 stamp does not
+pair forward's primary local expert span and CTA 0's ordered CUDA acquire spans. It reports
+p50/p90 by `(rows, width)`, with invalid and overflow counts. These acquire spans are not
+whole-grid stalls, helper service times, or per-card critical-path measurements. The primary
+span includes the shared and local routed experts and their launch edges. A missing HIP split48 stamp does not
 invalidate the CUDA-only histogram. Speed ABBA starts run without device timing diagnostics;
 separate short starts collect attribution. The existing speculation JSONL supplies whole-round
 timing, actual C/K, and token publication in both modes.
@@ -53,3 +53,22 @@ and instrumentation cost, live prefix reuse and actual C/K occupancy, throughput
 and quality. The harness flags early finishes, shape drift, reuse misses and recovery rather
 than silently calling them matched performance cells. No projected gain from the archived
 analysis is reported here as measured.
+
+## Fixes
+
+- Pair startup logs the actual durable record counts and packed bytes for each role at each
+  layer. The driver and summary reject missing or mismatched layers against the ranked M0
+  training inventory preserved by B, even when the map label and role totals match.
+- The quality runner supplies P5 with twelve flat positional files per panel, runs code and
+  prose separately, and propagates failures. The container workload inherits the two locked
+  host file descriptions, so loss of the Docker client does not release its reservation.
+- The runbook labels the hot and cold metrics as CTA 0's ordered acquire spans. Request
+  decode tok/s uses API decode-token counts and is null without decode. The owner-map
+  generator rejects duplicate headers, ragged rows, and malformed quoting.
+
+Both `-j 8` configurations were rebuilt, the CPU placement CTest passed in each, and pinned
+`clang-tidy --changed 04576f5fa` reported 0 diagnostics and 0 failed runs in both. CPU checks
+also covered the generator's three tests and exact header regeneration, harness inventory and
+decode accounting, stub quality gates (positional inputs and failure propagation), and a Docker
+lock handoff with temporary locks (both survived client termination and released on workload exit).
+No actual GPU gates or serving runs were performed.

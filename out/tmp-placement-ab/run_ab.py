@@ -5,6 +5,7 @@ import concurrent.futures
 import json
 import math
 import os
+import re
 import signal
 import threading
 import time
@@ -19,6 +20,10 @@ URL = "http://127.0.0.1:18082"
 MODEL = "deepseek-placement-ab"
 LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 RUNS = {"a1": "A", "b1": "B", "b2": "B", "a2": "A", "diag-a": "A", "diag-b": "B"}
+MAPS = {"A": "ranked-m0", "B": "same_layer-be5b9edda07bdaee"}
+ROLES = ("primary", "hot", "cold")
+OWNER_PREFIX = "deepseek expert owner "
+ROLE_FIELDS = " ".join(rf"{role}=(\d+)/(\d+)B" for role in ROLES)
 SHAPES = ((1, 5, 9216), (2, 3, 6144), (3, 3, 4608), (4, 0, 3072))
 DEVICES = {
     "CUDA_VISIBLE_DEVICES": "GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810",
@@ -173,13 +178,57 @@ def completion(system, user, seed, budget, write):
     return {**result["usage"], "finish_reason": result["choices"][0]["finish_reason"], "seed": seed}
 
 
+def checked_placement(log, arm):
+    baseline = {}
+    for line in (HERE / "baseline_inventory.txt").read_text(encoding="utf-8").splitlines():
+        if not line.startswith("#"):
+            layer, *roles = line.split()
+            baseline[int(layer)] = tuple(int(value) for role in roles for value in role.split("/"))
+
+    inventory = {}
+    totals = []
+    for line in log:
+        if not line.startswith(OWNER_PREFIX):
+            continue
+        fields = line.removeprefix(OWNER_PREFIX)
+        if match := re.fullmatch(r"layer=(\d+) " + ROLE_FIELDS, fields):
+            layer = int(match[1])
+            if layer in inventory:
+                raise RuntimeError(f"duplicate startup inventory at layer {layer}")
+            inventory[layer] = tuple(map(int, match.groups()[1:]))
+        elif match := re.fullmatch(r"map=(\S+) " + ROLE_FIELDS, fields):
+            totals.append(match.groups())
+        else:
+            raise RuntimeError(f"malformed startup inventory: {line}")
+    expected = MAPS[arm]
+    if len(totals) != 1 or totals[0][0] != expected:
+        raise RuntimeError(f"startup did not select exactly one {expected} map")
+    for layer in sorted(baseline.keys() | inventory.keys()):
+        actual, wanted = inventory.get(layer), baseline.get(layer)
+        if actual != wanted:
+            raise RuntimeError(
+                f"layer {layer}: inventory differs from training baseline "
+                f"(primary/hot/cold records and bytes): actual={actual}, expected={wanted}"
+            )
+    if tuple(map(int, totals[0][1:])) != tuple(map(sum, zip(*inventory.values(), strict=True))):
+        raise RuntimeError("startup totals differ from per-layer inventory")
+    return {
+        "map": expected,
+        "layers": [
+            {
+                role: {"records": values[2 * i], "bytes": values[2 * i + 1]}
+                for i, role in enumerate(ROLES)
+            }
+            for _, values in sorted(inventory.items())
+        ],
+    }
+
+
 def drive(run, work):
     ids = {item["id"] for item in http("/v1/models")["data"]}
     if MODEL not in ids:
         raise RuntimeError("loopback server is not the A/B server")
-    expected = "ranked-m0" if RUNS[run] == "A" else "same_layer-be5b9edda07bdaee"
-    if f"deepseek expert owner map={expected} " not in (work / "server.log").read_text():
-        raise RuntimeError(f"startup did not select {expected}")
+    checked_placement((work / "server.log").read_text(encoding="utf-8").splitlines(), RUNS[run])
     diagnostic = run.startswith("diag-")
     seed = 314_159
     warm_text = "Confirm the fixture is loaded."
@@ -260,7 +309,9 @@ def quantile(values, fraction):
     return sorted(values)[math.ceil(fraction * len(values)) - 1]
 
 
-def summarize(work):
+def summarize(work, arm):
+    log = (work / "server.log").read_text(encoding="utf-8").splitlines()
+    placement = checked_placement(log, arm)
     cells = read_jsonl(work / "cells.jsonl")
     spec = read_jsonl(work / "speculation.jsonl")
     if (
@@ -312,14 +363,16 @@ def summarize(work):
             computed = result["computed_prefill_tokens"]
             if cell["append"] is not None and abs(computed - cell["append"]) > 128:
                 warnings.append(f"append computed {computed} tokens, expected ~{cell['append']}")
+            decode_tokens = request["prompt_tokens_details"]["ninfer"]["decode"]["tokens"]
             requests.append(
                 {
                     "seed": request["seed"],
                     "completion_tokens": request["completion_tokens"],
                     "finish_reason": request["finish_reason"],
                     "prefix_cache_hit_tokens": reused,
-                    "decode_tok_s": request["completion_tokens"] / times["decode"]
-                    if times["decode"]
+                    "decode_tokens": decode_tokens,
+                    "decode_tok_s": decode_tokens / times["decode"]
+                    if decode_tokens > 0 and times["decode"] > 0
                     else None,
                     "prefill_tokens": computed,
                     "prefill_tok_s": computed / times["prefill"] if times["prefill"] else None,
@@ -364,8 +417,6 @@ def summarize(work):
                 }
         summary["warnings"] = sorted(set(warnings))
         output.append(summary)
-    log = (work / "server.log").read_text(encoding="utf-8").splitlines()
-    (placement,) = (line for line in log if line.startswith("deepseek expert owner map="))
     pair = [
         {key: int(value) for key, value in (token.split("=", 1) for token in line.split()[1:])}
         for line in log
@@ -409,7 +460,7 @@ def main():
     elif args.command == "stop":
         stop(work, binary_dir)
     else:
-        summarize(work)
+        summarize(work, RUNS[args.run])
 
 
 if __name__ == "__main__":

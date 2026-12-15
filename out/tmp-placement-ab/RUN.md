@@ -31,6 +31,7 @@ docker exec ninfer-builder-dual-gpu bash -eu -c '
       -DNINFER_ENABLE_HIP_EXPERT_HELPER=ON -DNINFER_NVCC_THREADS=1 -DNINFER_WARNINGS_AS_ERRORS=ON \
       -DFETCHCONTENT_SOURCE_DIR_NINFER_XGRAMMAR_SOURCE=/src/out/base-test/_deps/ninfer_xgrammar_source-src \
       -DNINFER_DEEPSEEK_STATIC_OWNER_MAP="$opt"
+    while ps -eo comm | grep -Exq "ninja|nvcc|cicc"; do sleep 10; done
     cmake --build "$b" -j 8 --target ninfer-serve ninfer_deepseek_v4_1_flash_expert_placement_test \
       ninfer_deepseek_v4_1_flash_p5 ninfer_deepseek_v4_1_flash_dspark
     env -u NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS ctest --test-dir "$b" --output-on-failure \
@@ -50,18 +51,26 @@ Define these functions in **both** host terminals:
 container=ninfer-builder-dual-gpu
 script=/src/out/worktrees/deepseek-placement/out/tmp-placement-ab/run_ab.py
 ab() { docker exec "$container" python3 -I "$script" "$@"; }
-launch() {
-  flock -n /tmp/ninfer-gpu-queue.lock \
-    flock -n /ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock \
-    docker exec "$container" python3 -I "$script" serve "$1"
-}
+# Run these functions from the host worktree.
+locked() { python3 -I out/tmp-placement-ab/locked_exec.py "$@"; }
+launch() { locked python3 -I "$script" serve "$1"; }
 ```
 
 Launch each command separately in terminal 1. In terminal 2, wait for the model to load
 (`server.log` under the run directory or `docker exec "$container" curl -fsS
 http://127.0.0.1:18082/v1/models`), then drive, stop cleanly, **wait for launch to exit**, and
-summarize. If a launch cannot obtain both locks, stop the experiment, not another process.
-The run names are single-use; move the whole scratch `runs/` aside before a fresh ABBA.
+summarize only if the drive succeeded. The launcher acquires both host locks and passes the
+locked file descriptions over a Unix socket into the container before executing the server.
+The server retains them until it exits, even if the Docker exec client is lost. If disconnected,
+use `ab stop` for that run from a separate terminal. If a launch cannot obtain both locks,
+stop the experiment, not another process. The run names are single-use; move the whole scratch
+`runs/` aside before a fresh ABBA.
+
+Before sending any fixtures, `drive` verifies the map label and every layer's durable record
+count and packed bytes on the primary, hot and cold roles against `baseline_inventory.txt`.
+These are the ranked M0 training baseline allocations preserved by B's same-layer swaps.
+`summary.json` rechecks and records the inventory. An inventory mismatch, even with the right
+map label or matching grand totals, is a setup failure: stop the server and do not score it.
 
 | Step | Terminal 1 (one server) | Terminal 2 (in order, with shutdown wait) |
 |---|---|---|
@@ -78,8 +87,9 @@ early. The summary labels the observed C/K mix and reports the exact requested s
 it flags a cell below 32 matching batches, below 80% matching batches, or below 80% of any
 request's output budget. Do not score those cells as steady-state speed observations. Report
 request-level decode rates and aggregate matched-round decode rates separately from burst HTTP
-throughput. 4,096/16,384-token suffixes measure append prefill tok/s and TTFT from the same warm
-prefix. The ~140k prefill and restore check that the longer context still works. Treat cache
+throughput. Request decode rates use API decode-token counts (not the token sampled at prefill)
+and decode-only duration; a request without decode has a null rate. The 4,096/16,384-token
+suffixes measure append prefill tok/s and TTFT from the same warm prefix. The ~140k prefill and restore check that the longer context still works. Treat cache
 misses, retries, missing timing or telemetry drops as inconclusive, not as arm effects.
 
 ## Two short instrumented starts (not speed evidence)
@@ -93,8 +103,10 @@ Each repeats the same warmed shapes with a 384-token ceiling per request and ena
 `NINFER_DEEPSEEK_ROUND_TIMING=0`. `pair_round_timing` pools both panels (and any tail rounds of
 the same shape) by actual batch rows and physical width. The primary-local span includes both
 local expert branches and their launch edges, from the last request publication to the first
-acquire. The hot and cold completion waits are **ordered, exposed CUDA response acquires**, not
-helper service time; do not subtract the two or infer helper slack from them. Values are lower
+acquire. `hot-wait` and `cold-wait` are **CTA 0's ordered CUDA acquire spans**, not
+whole-grid stalls, helper service or per-card critical-path time. Other CTAs can reach a helper
+at a different time or skip the hot acquire; a small or zero CTA 0 span does not rule out waits
+elsewhere. Do not subtract the two spans or infer helper slack from them. Values are lower
 edges of 10 µs bins, with the explicit overflow bucket at 20 ms. Check sample counts, invalid
 and overflow counts, and the existing per-bank layer reports, particularly hot HIP split48
 stamp validity. The new percentiles use only CUDA stamps and do not depend on hot HIP stamp
@@ -105,35 +117,16 @@ validity. Score speed only from the four uninstrumented starts.
 Run the existing pair P5 route-floor and DSpark greedy gates for each binary outside the server
 starts, under the same two GPU locks. Set `CODE_PANEL` and `PROSE_PANEL` to **nonproduction**
 container-local JSON panels of at least 12 rows with at least 1,220 token IDs per row (code and
-prose respectively). P5 takes each whole panel; DSpark takes one flat token list. Keep the
-artifact and both BDFs identical for both arms. No bit-identical cross-owner claim.
+prose respectively). The gate splits the first 12 rows of each into positional flat token files,
+runs P5 separately for code and prose, and passes the first flat row of each to DSpark. Results
+are separate (`runs/quality-{A,B}/p5-{code,prose}.json` and `dspark.json`). Keep the artifact
+and both BDFs identical for both arms. Any gate or lock failure fails the command and skips
+subsequent gates; no bit-identical cross-owner claim.
 
 ```sh
-for arm in A B; do
-  flock -n /tmp/ninfer-gpu-queue.lock \
-    flock -n /ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock \
-    docker exec -e CODE_PANEL -e PROSE_PANEL \
-      -e CUDA_VISIBLE_DEVICES=GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810 \
-      -e ROCR_VISIBLE_DEVICES=GPU-61cf1f37e8b26ed6,GPU-c2146e1b61370523 -e HIP_VISIBLE_DEVICES=0,1 \
-      "$container" bash -eu -c '
-        b=/build/deepseek-placement/$1
-        a=/ai/deepseek-v4.1-flash-ninfer
-        w=/src/out/worktrees/deepseek-placement/out/tmp-placement-ab/runs
-        weights=$a/deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer
-        tier=$a/deepseek-v4.1-engram-iq4nl.bin
-        helpers=(--expert-helper-pci 0000:03:00.0 --expert-helper-pci 0000:16:00.0)
-        for panel in CODE_PANEL PROSE_PANEL; do
-          python3 -I -c '\''import json,sys; json.dump(json.load(open(sys.argv[1]))[0],sys.stdout)'\'' \
-            "${!panel}" > "$w/$1-$panel-flat.json"
-        done
-        "$b/ninfer_deepseek_v4_1_flash_p5" --weights "$weights" --engram-tier "$tier" \
-          "${helpers[@]}" --kv-capacity 3000000 --speed-rounds 0 --out "$w/$1-p5.json" \
-          "$CODE_PANEL" "$PROSE_PANEL"
-        "$b/ninfer_deepseek_v4_1_flash_dspark" --weights "$weights" --engram-tier "$tier" \
-          "${helpers[@]}" --skip-accept --skip-speed --out "$w/$1-dspark.json" \
-          "$w/$1-CODE_PANEL-flat.json" "$w/$1-PROSE_PANEL-flat.json"
-      ' bash "$arm" || break
-done
+quality=${script%/*}/run_quality.sh
+locked bash "$quality" A "${CODE_PANEL:?}" "${PROSE_PANEL:?}" &&
+  locked bash "$quality" B "${CODE_PANEL:?}" "${PROSE_PANEL:?}"
 ```
 
 The existing DSpark parity driver sizes KV for its short fixtures (not 3M); it checks greedy
