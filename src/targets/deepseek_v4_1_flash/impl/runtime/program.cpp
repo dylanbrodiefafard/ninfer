@@ -344,7 +344,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         pair_model ? Workspace::Pair : (flex ? Workspace::PrimaryMirrors : Workspace::Fixed);
     const std::uint64_t other =
         Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns, capture, workspace,
-                                 options_.prefill_mode) +
+                                 options_.prefill_mode,
+                                 options_.measure_prefill_phases && helpers != nullptr) +
         dspark_bytes + options_.device_reserve_bytes +
         (pair_model ? kMaxExpertHelpers * sizeof(ExpertOwnership::Masks) : 0) +
         (pair_model || flex ? sizeof(ExpertOwnership::Eligibility) : 0);

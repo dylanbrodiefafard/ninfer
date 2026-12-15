@@ -19,10 +19,39 @@ LOCKS = (
 )
 
 
-def locked_exec(command, *, container_here=CONTAINER_HERE, preflight=None):
+def wait_watched(client, peer, deadline):
+    while (remaining := deadline - time.monotonic()) > 0:
+        if (status := client.poll()) is not None:
+            return status
+        peer.settimeout(min(0.25, remaining))
+        try:
+            message = peer.recv(1)
+        except TimeoutError:
+            continue
+        if message == b"F":
+            raise SystemExit(
+                "A GPU gate child survived SIGKILL; the container is holding both locks"
+            )
+        if not message:
+            break  # The supervisor exited; still bound the Docker client's wait for its status.
+        raise RuntimeError("invalid GPU supervisor status")
+    try:
+        return client.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise SystemExit(
+            "GPU run exceeded the host deadline; the container retains locks until cleanup completes"
+        ) from None
+
+
+def locked_exec(command, *, container_here=CONTAINER_HERE, preflight=None, deadline=None):
+    """With an absolute monotonic deadline, the receiver must supervise the run.
+
+    It inherits NINFER_LOCK_WATCH_FD, which reaches EOF if the host launcher goes away.
+    It can send b"F" to fail the launcher early while it quarantines the locks.
+    """
     # Use a relative bind name on the host to stay within sockaddr_un's path limit.
     os.chdir(HERE)
-    with ExitStack() as stack:
+    with ExitStack() as watch, ExitStack() as stack:
         locks = [stack.enter_context(open(path, "ab")) for path in LOCKS]
         for path, lock in zip(LOCKS, locks, strict=True):
             try:
@@ -36,7 +65,6 @@ def locked_exec(command, *, container_here=CONTAINER_HERE, preflight=None):
         listener = stack.enter_context(socket.socket(socket.AF_UNIX))
         listener.bind(address)
         listener.listen(1)
-        listener.settimeout(0.5)
         client = subprocess.Popen(
             [
                 "docker",
@@ -50,33 +78,44 @@ def locked_exec(command, *, container_here=CONTAINER_HERE, preflight=None):
                 *command,
             ]
         )
-        deadline = time.monotonic() + 10
-        while True:
+        watch.callback(client.kill)  # Popen only signals its own unreaped child.
+        handoff_by = time.monotonic() + 10
+        if deadline is not None:
+            handoff_by = min(handoff_by, deadline)
+        while (remaining := handoff_by - time.monotonic()) > 0:
+            listener.settimeout(min(0.5, remaining))
             try:
                 peer, _ = listener.accept()
                 break
             except TimeoutError:
                 if client.poll() is not None:
                     raise SystemExit("Docker exec exited before receiving GPU locks") from None
-                if time.monotonic() >= deadline:
-                    # The container cannot start the command without the descriptors.
-                    client.kill()
-                    client.wait(timeout=2)
-                    raise SystemExit("Docker exec did not connect for GPU lock handoff") from None
+        else:
+            raise SystemExit("Docker exec did not connect for GPU lock handoff")
         # SCM_RIGHTS passes the locked open file descriptions, not just names or inode numbers.
         # Closing the host descriptors leaves the locks held by the receiver (or queued message).
-        with peer:
-            if socket.send_fds(peer, [b"L"], [lock.fileno() for lock in locks]) != 1:
-                raise RuntimeError("GPU lock handoff did not complete")
-    return client.wait()
+        watch.enter_context(peer)
+        peer.settimeout(max(0, handoff_by - time.monotonic()))
+        marker = b"L" if deadline is None else b"W"
+        if socket.send_fds(peer, [marker], [lock.fileno() for lock in locks]) != 1:
+            raise RuntimeError("GPU lock handoff did not complete")
+        stack.close()
+        if deadline is not None:
+            return wait_watched(client, peer, deadline)
+        peer.close()
+        return client.wait()
 
 
 def receive(address, command):
     with socket.socket(socket.AF_UNIX) as peer:
         peer.connect(address)
         message, fds, flags, _ = socket.recv_fds(peer, 1, len(LOCKS))
-    if message != b"L" or flags & socket.MSG_CTRUNC or len(fds) != len(LOCKS):
-        raise RuntimeError("expected both GPU lock descriptors before launching")
+        if message not in (b"L", b"W") or flags & socket.MSG_CTRUNC or len(fds) != len(LOCKS):
+            raise RuntimeError("expected both GPU lock descriptors before launching")
+        if message == b"W":
+            watch_fd = peer.detach()
+            os.set_inheritable(watch_fd, True)
+            os.environ["NINFER_LOCK_WATCH_FD"] = str(watch_fd)
     for fd in fds:
         os.set_inheritable(fd, True)
     os.execvp(command[0], command)

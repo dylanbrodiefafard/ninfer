@@ -1,14 +1,19 @@
 """Hold both host GPU locks through an S33 qualification and all descendant cleanup."""
 
 import ctypes
+import http.client
+import json
 import os
 import runpy
+import select
 import signal
 import socket
 import stat
 import subprocess
 import sys
 import time
+import uuid
+from contextlib import suppress
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -62,59 +67,50 @@ def check_port():
         port.listen(1)
 
 
-def descendants(pid):
-    # Discover descendants even if a command such as CTest starts a separate process group.
-    try:
-        for task in (Path("/proc") / str(pid) / "task").iterdir():
-            try:
-                children = (task / "children").read_text().split()
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            for child in children:
-                child_pid = int(child)
-                yield child_pid
-                yield from descendants(child_pid)
-    except (FileNotFoundError, ProcessLookupError):
-        return
+def exited(child):
+    # Keep the session leader unreaped until after the last group signal, pinning its PGID.
+    return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
 
 
-def reap_children():
+def cleanup(child, deadline, control):
+    def stop_group(sig):
+        with suppress(ProcessLookupError):
+            os.killpg(child.pid, sig)  # Equivalent to kill -- -PGID.
+
+    stop_group(signal.SIGTERM)
+    term_by = min(deadline - 8, time.monotonic() + 8)
+    children = Path(f"/proc/self/task/{os.getpid()}/children")
+    while time.monotonic() < term_by:
+        # This is only a grace-period shortcut. Even if the snapshot races, KILL still runs.
+        if exited(child) is not None and children.read_text().split() == [str(child.pid)]:
+            break
+        time.sleep(0.1)
+    stop_group(signal.SIGKILL)
+
+    # The subreaper adopts any orphans. Keep the inherited locks until all have exited, even
+    # if the host-side Docker wait has already expired. No more signals after reaping the leader.
+    kill_by = min(deadline - 1, time.monotonic() + 7)
+    overdue = adopted = False
     while True:
         try:
-            pid, _ = os.waitpid(-1, os.WNOHANG)
+            pid, status = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
-            return True
-        if not pid:
-            return False
-
-
-def cleanup():
-    # The subreaper adopts orphans, keeping them enumerable even when the shell dies first.
-    for sig, seconds in ((signal.SIGTERM, 8), (signal.SIGKILL, 7)):
-        until = time.monotonic() + seconds
-        while not reap_children():
-            for pid in set(descendants(os.getpid())):
-                try:
-                    os.kill(pid, sig)
-                except ProcessLookupError:
-                    continue
-            if time.monotonic() >= until:
-                break
-            time.sleep(0.1)
+            return overdue, adopted
+        if pid == child.pid:
+            child.returncode = os.waitstatus_to_exitcode(status)
+        elif pid:
+            adopted = True
         else:
-            return
-    print(
-        "ERROR: a child survived SIGKILL; quarantining the GPU locks until it exits",
-        file=sys.stderr,
-        flush=True,
-    )
-    while not reap_children():
-        time.sleep(1)
-    raise RuntimeError("GPU cleanup did not settle by the deadline")
+            if not overdue and time.monotonic() >= kill_by:
+                overdue = True
+                # Fail the host immediately, but only release the locks after all children exit.
+                # A disconnected host has already left; the notification must never block cleanup.
+                with suppress(OSError):
+                    control.sendall(b"F")
+            time.sleep(1 if overdue else 0.1)
 
 
-def supervise(command):
-    deadline = time.monotonic() + 59 * 60 + 15  # Leave room for preflight, handoff and cleanup.
+def supervise(deadline, command, control):
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # Linux PR_SET_CHILD_SUBREAPER
         errno = ctypes.get_errno()
@@ -127,35 +123,100 @@ def supervise(command):
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, stop)
+    watch = select.poll()
+    control.setblocking(False)
+    watch.register(control, select.POLLIN)
+    stop_by = deadline - 16  # Reserve 8 seconds for TERM, 7 for KILL and 1 for reporting.
+
+    def check_run():
+        if interrupted is not None:
+            raise RuntimeError(f"GPU run interrupted by signal {interrupted}")
+        if time.monotonic() >= stop_by:
+            raise TimeoutError("S33 GPU deadline exceeded; unfinished gates are pending")
+        if watch.poll(0):
+            raise RuntimeError("GPU launcher's lock handoff connection closed")
+
     check_port()
+    check_run()
     child = subprocess.Popen(
         command,
         cwd=CHECKOUT,
-        close_fds=False,
-        start_new_session=True,
+        start_new_session=True,  # setsid: the complete gate inherits a run-private PGID.
         env={**os.environ, "S33_GPU_SUPERVISED": "1"},
     )
     try:
-        while True:
-            if interrupted is not None:
-                raise RuntimeError(f"GPU run interrupted by signal {interrupted}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("S33 GPU deadline exceeded; unfinished gates are pending")
-            status = child.poll()
-            if status is not None:
-                break
-            time.sleep(0.1)
-        if status:
-            raise RuntimeError(f"GPU qualification failed (exit {status})")
-        if not reap_children():
-            raise RuntimeError("GPU gate exited with live descendants")
-    except BaseException:
-        cleanup()
-        child.poll()
-        raise
+        while exited(child) is None:
+            check_run()
+            watch.poll(100)
+        check_run()
+    finally:
+        overdue, adopted = cleanup(child, deadline, control)
+    if overdue or adopted or child.returncode != 0:
+        raise RuntimeError(
+            f"GPU qualification or process-group cleanup failed (exit {child.returncode})"
+        )
+
+
+def ready(server, model):
+    deadline = time.monotonic() + 240
+    while server.poll() is None and (remaining := deadline - time.monotonic()) > 0:
+        # Connect directly, without environment proxies or redirects. Both the baseline and S33
+        # report the unique public model ID configured on this child in /v1/models.
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=min(2, remaining))
+        try:
+            conn.request("GET", "/v1/models")
+            response = conn.getresponse()
+            if response.status == 200:
+                ids = [entry["id"] for entry in json.load(response)["data"]]
+                if ids != [model]:
+                    raise RuntimeError("loopback readiness answered by another server")
+                if server.poll() is None:
+                    return
+        except (OSError, http.client.HTTPException):
+            pass  # The listening socket may not exist yet.
+        finally:
+            conn.close()
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    raise RuntimeError("launched server exited or did not become ready; see server.log")
+
+
+def serve(directory, binary, server_args, driver):
+    check_port()
+    directory.mkdir()
+    model = f"deepseek-v4.1-flash-s33-{uuid.uuid4().hex}"
+    with (directory / "server.log").open("wb") as log:
+        server = subprocess.Popen(
+            [binary, *server_args, "--host", "127.0.0.1", "--port", str(PORT), "--model-id", model],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    # Popen has not reaped the child, so even an immediate exit cannot redirect pidfd_open.
+    pidfd = os.pidfd_open(server.pid)
+
+    def stop_server(sig):
+        # ESRCH means this exact child has already exited.
+        with suppress(ProcessLookupError):
+            signal.pidfd_send_signal(pidfd, sig)
+
+    try:
+        ready(server, model)
+        subprocess.run(driver, check=True, env={**os.environ, "S33_MODEL_ID": model})
+    finally:
+        try:
+            stop_server(signal.SIGTERM)
+            try:
+                status = server.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                stop_server(signal.SIGKILL)
+                raise RuntimeError(f"server exceeded its shutdown deadline: {directory}") from None
+            if status != 0:
+                raise RuntimeError(f"server exited with status {status}: {directory}")
+        finally:
+            os.close(pidfd)
 
 
 def launch():
+    deadline = time.monotonic() + 60 * 60
     lock_dir = HERE.parent / "tmp-placement-ab"
     lock = runpy.run_path(str(lock_dir / "locked_exec.py"))["locked_exec"]
 
@@ -163,7 +224,7 @@ def launch():
         subprocess.run(
             ["sudo", "-n", sys.executable, "-I", str(HERE / Path(__file__).name), "--host-idle"],
             check=True,
-            timeout=15,
+            timeout=min(15, max(0, deadline - time.monotonic())),
         )
 
     return lock(
@@ -172,11 +233,13 @@ def launch():
             "-I",
             str(WORK / Path(__file__).name),
             "--supervise",
+            str(deadline),
             "bash",
             str(WORK / "gpu_gates.sh"),
         ],
         container_here=CHECKOUT / "out/tmp-placement-ab",
         preflight=idle,
+        deadline=deadline,
     )
 
 
@@ -184,10 +247,12 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if args == ["--host-idle"]:
         check_host_idle()
-    elif args == ["--check-port"]:
-        check_port()
-    elif len(args) > 1 and args[0] == "--supervise":
-        supervise(args[1:])
+    elif len(args) > 2 and args[0] == "--supervise":
+        with socket.socket(fileno=int(os.environ.pop("NINFER_LOCK_WATCH_FD"))) as control:
+            supervise(float(args[1]), args[2:], control)
+    elif len(args) > 3 and args[0] == "--serve" and os.environ.get("S33_GPU_SUPERVISED") == "1":
+        separator = args.index("--", 3)
+        serve(Path(args[1]), args[2], args[3:separator], args[separator + 1 :])
     elif not args:
         raise SystemExit(launch())
     else:

@@ -62,7 +62,7 @@ std::size_t attention_op_workspace_bytes(State& state, std::int32_t t) {
 template <class Allocator>
 ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t attention_ops,
                       FeatureCapture capture, Forward::ExpertWorkspace expert,
-                      PrefillMode prefill_mode) {
+                      PrefillMode prefill_mode, bool measure_helper_wait) {
     ForwardBuffers b;
     if (capture == FeatureCapture::Dspark) {
         b.features = a.alloc(DType::FP32, {kDsparkFeatureWidth, kFeatureColumns});
@@ -71,9 +71,9 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         b.replay_residual = a.alloc(DType::FP32, {kHidden, kCopies, kReplayTokens});
         b.replay_pre      = a.alloc(DType::FP32, {kCopies, kReplayTokens});
     }
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    b.prefill_wait_ns = a.alloc(DType::I64, {kLayers, kMaxExpertHelpers});
-#endif
+    if (measure_helper_wait) {
+        b.prefill_wait_ns = a.alloc(DType::I64, {kLayers, kMaxExpertHelpers});
+    }
     b.inputs         = a.alloc(DType::I32, {t, 3});
     b.engram_block   = a.alloc(DType::U8, {kEngramColumnBytes, t, kEngramBlocks});
     b.commit_columns = a.alloc(DType::I32, {kMaxLanes});
@@ -163,9 +163,10 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
 
 std::size_t layout_bytes(std::int32_t t, std::int32_t h, std::size_t attention_ops,
                          FeatureCapture capture, Forward::ExpertWorkspace expert,
-                         PrefillMode prefill_mode) {
+                         PrefillMode prefill_mode, bool measure_helper_wait) {
     WorkspaceLayoutBuilder builder;
-    static_cast<void>(layout(builder, t, h, attention_ops, capture, expert, prefill_mode));
+    static_cast<void>(
+        layout(builder, t, h, attention_ops, capture, expert, prefill_mode, measure_helper_wait));
     return builder.peak_bytes();
 }
 
@@ -273,7 +274,7 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
       max_tokens_(max_tokens), head_columns_(head_columns), capture_(capture),
       prefill_mode_(prefill_mode),
       arena_(workspace_bytes(state, max_tokens, head_columns, capture, expert_workspace(experts),
-                             prefill_mode)) {
+                             prefill_mode, measure_prefill_phases && helper_count_ != 0)) {
     if (max_tokens < 1 || max_tokens > kMaxForwardTokens || head_columns < 1 ||
         head_columns > max_tokens) {
         throw std::invalid_argument("DeepSeek forward: invalid token or head column bound");
@@ -300,7 +301,6 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
     }
 #else
     static_cast<void>(mirror_dispatch);
-    static_cast<void>(measure_prefill_phases);
     if (helpers != nullptr) {
         throw std::invalid_argument("DeepSeek forward: helpers require HIP");
     }
@@ -308,9 +308,9 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
     if (prefill_mode == PrefillMode::DecoderReplay && helper_count_ == 1) {
         throw std::invalid_argument("DeepSeek forward: decoder replay needs zero or two helpers");
     }
-    buffers_ =
-        layout(arena_, max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens),
-               capture, expert_workspace(experts), prefill_mode);
+    buffers_ = layout(
+        arena_, max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens), capture,
+        expert_workspace(experts), prefill_mode, measure_prefill_phases && helper_count_ != 0);
     ForwardBuffers& b = buffers_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (prefill_waits_host_) {
@@ -356,9 +356,10 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
 
 std::size_t Forward::workspace_bytes(State& state, std::int32_t max_tokens,
                                      std::int32_t head_columns, FeatureCapture capture,
-                                     ExpertWorkspace expert, PrefillMode prefill_mode) {
+                                     ExpertWorkspace expert, PrefillMode prefill_mode,
+                                     bool measure_helper_wait) {
     return layout_bytes(max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens),
-                        capture, expert, prefill_mode);
+                        capture, expert, prefill_mode, measure_helper_wait);
 }
 
 std::int64_t Forward::route_stride() const noexcept { return route_elements(max_tokens_); }
