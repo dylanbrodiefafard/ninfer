@@ -250,18 +250,20 @@ void replay_tier_bytes(ds::Program& program, ninfer::DeviceContext& device) {
     constexpr auto kPages               = static_cast<std::uint32_t>(ds::pages_for(kFrontier));
     constexpr auto kCheckpointPages     = static_cast<std::uint32_t>(ds::pages_for(kCheckpoint));
     static_assert(kPages == kCheckpointPages + 1);
-    const auto source_lane      = open(program);
-    auto& pool                  = program.kv_pool();
-    auto& source_pages          = program.kv_pages(source_lane);
-    const auto page_bytes       = ninfer::paged_kv_host_image_bytes(pool, kPages);
-    const auto checkpoint_bytes = ninfer::paged_kv_host_image_bytes(pool, kCheckpointPages);
-    const auto image_bytes      = ds::continuation_image_bytes(program);
-    const auto bytes            = [](ninfer::PinnedHostBuffer& buffer) {
+    const auto source_lane = open(program);
+    auto& pool             = program.kv_pool();
+    auto& source_pages     = program.kv_pages(source_lane);
+    const auto page_bytes  = ninfer::paged_kv_host_image_bytes(pool, kPages);
+    const auto image_bytes = ds::continuation_image_bytes(program);
+    static constexpr std::byte kPoison{0x5a};
+    require(pool.plane_order() == ninfer::PagedKVPlaneOrder::PageMajor,
+            "replay KV comparison requires contiguous pages within each plane");
+    const auto bytes = [](ninfer::PinnedHostBuffer& buffer) {
         return std::span(static_cast<std::byte*>(buffer.data()), buffer.size());
     };
-    ninfer::PinnedHostBuffer original_pages(page_bytes), checkpoint_pages(checkpoint_bytes),
-        frontier(image_bytes), checkpoint(image_bytes), restored_pages(page_bytes),
-        restored_image(image_bytes), readback_image(image_bytes);
+    ninfer::PinnedHostBuffer original_pages(page_bytes), frontier(image_bytes),
+        checkpoint(image_bytes), restored_pages(page_bytes), restored_image(image_bytes),
+        readback_image(image_bytes);
     // Give the unused rows of the partially filled page a defined value as well.
     std::ranges::fill(bytes(original_pages), std::byte{0xa5});
     ninfer::unpack_paged_kv_allocation_from_host(source_pages, pool, original_pages.data(), kPages,
@@ -279,8 +281,6 @@ void replay_tier_bytes(ds::Program& program, ninfer::DeviceContext& device) {
                                 bytes(checkpoint), device.stream);
     ninfer::pack_paged_kv_allocation_to_host(source_pages, pool, original_pages.data(), kPages,
                                              device.stream);
-    ninfer::pack_paged_kv_allocation_to_host(source_pages, pool, checkpoint_pages.data(),
-                                             kCheckpointPages, device.stream);
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
 
     tier::DiskOpenConfig config;
@@ -295,19 +295,19 @@ void replay_tier_bytes(ds::Program& program, ninfer::DeviceContext& device) {
     config.fingerprint.continuation_bytes = image_bytes;
     config.fingerprint.target_state       = ds::continuation_state_descriptor(program);
     auto check_restores                   = [&](tier::HostTiers& tiers, bool disk) {
-        for (const auto& [path, reuse_base, pages, expected_image, expected_pages] :
+        for (const auto& [path, reuse_base, pages, expected_image] :
              {std::tuple{ninfer::PrefixReusePath::AppendAtFrontier, kFrontier, kPages,
-                         bytes(frontier), bytes(original_pages)},
+                         bytes(frontier)},
               std::tuple{ninfer::PrefixReusePath::RestoreTurnCheckpoint, kCheckpoint,
-                         kCheckpointPages, bytes(checkpoint), bytes(checkpoint_pages)}}) {
+                         kCheckpointPages, bytes(checkpoint)}}) {
             auto tokens = ledger;
             if (reuse_base == kCheckpoint) { tokens[kCheckpoint] ^= 1; }
             const auto hashes = tier::token_prefix_hash_chain(tokens);
             const tier::PrefixQuery query{.tokens = tokens, .hash_chain = hashes};
             const auto lane  = open(program);
             auto& allocation = program.kv_pages(lane);
-            std::ranges::fill(bytes(restored_image), std::byte{0x5a});
-            std::ranges::fill(bytes(restored_pages), std::byte{0x5a});
+            std::ranges::fill(bytes(restored_image), kPoison);
+            std::ranges::fill(bytes(restored_pages), kPoison);
             ninfer::unpack_paged_kv_allocation_from_host(allocation, pool, restored_pages.data(),
                                                          kPages, kPages, device.stream);
             device.order_copy_after_compute();
@@ -363,14 +363,33 @@ void replay_tier_bytes(ds::Program& program, ninfer::DeviceContext& device) {
                 ds::load_continuation_image(program, lane, bytes(restored_image), reuse_base);
             ds::save_continuation_image(program, lane, ds::SlotImage::Live, restored_calibration,
                                         bytes(readback_image), device.stream);
-            ninfer::pack_paged_kv_allocation_to_host(allocation, pool, restored_pages.data(), pages,
-                                                     device.stream);
+            // Clear the upload poison on the host so the assertion observes the device readback.
+            std::ranges::fill(bytes(restored_pages), std::byte{0});
+            ninfer::pack_paged_kv_allocation_to_host(allocation, pool, restored_pages.data(),
+                                                     kPages, device.stream);
             CUDA_CHECK(cudaStreamSynchronize(device.stream));
             require(std::ranges::equal(bytes(readback_image), expected_image),
                     label + " restored different lane state");
-            require(std::ranges::equal(bytes(restored_pages).first(expected_pages.size()),
-                                       expected_pages),
-                    label + " restored different KV pages");
+            // The packed image stores all pages of one plane before the next plane.
+            std::size_t plane_offset_bytes = 0;
+            for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
+                const auto bytes_per_page = static_cast<std::size_t>(pool.plane(plane).nb[3]);
+                const auto plane_bytes    = kPages * bytes_per_page;
+                const auto live_bytes     = pages * bytes_per_page;
+                const auto restored_plane =
+                    bytes(restored_pages).subspan(plane_offset_bytes, plane_bytes);
+                require(std::ranges::equal(
+                            restored_plane.first(live_bytes),
+                            bytes(original_pages).subspan(plane_offset_bytes, live_bytes)),
+                        label + " restored different KV bytes in plane " + std::to_string(plane));
+                if (pages == kCheckpointPages) {
+                    require(std::ranges::all_of(restored_plane.subspan(live_bytes),
+                                                [](std::byte value) { return value == kPoison; }),
+                            label + " overwrote the extra KV page in plane " +
+                                std::to_string(plane));
+                }
+                plane_offset_bytes += plane_bytes;
+            }
             program.close_lane(lane);
         }
     };
