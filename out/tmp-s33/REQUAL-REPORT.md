@@ -71,3 +71,13 @@ bytes and rejected changed encoder, global, history and pending state or missing
 provenance. A local lock handoff simulation verified unchanged legacy argv, S33's `-i`, and
 both transferred locks. GPU execution of the new checks, served performance and the ladder
 remain pending; `full` remains the default.
+
+## Follow-up 2
+
+The replay tier test now reads back all 11 logical pages after RAM and reopened-SSD restores.
+It compares the live bytes in each packed plane against the source and checks that checkpoint
+restore leaves logical page 10 at `0x5a` in every plane.
+
+The real replay test rebuilt in the HIP-enabled `/build/deepseek-s33` with all GPUs hidden.
+It requires CUDA and the real artifact and Engram table, so it was compiled but not run.
+Clang-tidy 22.1.8 `--changed` reported zero diagnostics and zero failed runs.
