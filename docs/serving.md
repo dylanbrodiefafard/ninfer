@@ -713,7 +713,9 @@ errors. `outcome` is `nudged` (a nudge ran), `affirmed_repeat` (a nudged repeat 
 `tool_free_answer` (terminal escalation completed a text answer), `retried` (another replacement
 ran), or `exhausted`. The accompanying `cause` identifies the intervention, `period` and `count`
 identify the selected proof (zero without a tool proof; count saturates at six), and `attempts`
-counts started replacements. No outcome is a claim that the task progressed. Chat Completions
+counts started replacements. An unrelated exhaustion clears an earlier tool proof. If the
+final tool-free attempt fails recovery validation, exhaustion retains the escalation's proof
+and the error message describes the validation failure. No outcome is a claim that the task progressed. Chat Completions
 also reports discarded calls and reasoning, extra prefill tokens/samples and milliseconds, and
 whether a `tool_free_retry` started. Completion usage includes tokens spent on discarded
 attempts; original prompt usage is unchanged. Raw output does not use internal recovery.
@@ -736,8 +738,9 @@ requests on all three HTTP surfaces. `retry_triggered` identifies causes such as
 `repeated_reasoning`, `duplicate_tool_call`, `tool_loop_nudge`, and `tool_loop_escalation`;
 `retry_started` marks the retry prefill, and
 `retry_prefill_complete` marks its completion. `exhausted` is a warning before the request
-error. `finished` reports the terminal outcome (including cancellation or output limits),
-not a claim that the task succeeded. Records include started attempt count,
+error. `finished` reports other terminal outcomes (including cancellation, output limits,
+`request_error` for a request-local failure, or `engine_error` for an engine failure), not a
+claim that the task succeeded. Records include started attempt count,
 cumulative discarded reasoning/tool counts, generated tokens and remaining output budget.
 `cycle_exclusion` means a round with one armed root-token exclusion committed, not that a retry
 occurred or that it changed the counterfactual draw. Events sample request-wide powers of two

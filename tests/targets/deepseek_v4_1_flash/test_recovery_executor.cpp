@@ -81,6 +81,8 @@ public:
     std::uint32_t kv_pages                            = 1;
     std::vector<Tokens> attempts;
     std::vector<std::vector<std::size_t>> exclusions;
+    // A row-local sampling failure after the specified number of committed tokens in its script.
+    std::optional<std::pair<std::size_t, std::size_t>> sampling_failure;
     std::vector<std::uint32_t> prefill_lanes;
     // Every prefilled prompt and the prompt tokens it reused.
     std::vector<Tokens> prefilled;
@@ -343,6 +345,11 @@ public:
             auto& state = states_.at(lanes[row]);
             if (!state.open || state.retained) {
                 throw std::logic_error("scripted program: decode of a lane that is not decoding");
+            }
+            if (sampling_failure == std::pair{state.script, state.cursor}) {
+                round.row_errors[row] = std::make_exception_ptr(ninfer::RequestError(
+                    ninfer::RequestErrorKind::InvalidOutputConstraint, "scripted sampling error"));
+                continue;
             }
             if (ram && state.script == 0 && !ram->peer_submitted.load()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -785,7 +792,8 @@ void recovery_source_capture(const ds::Frontend& frontend, const fi::Tokenizer& 
             ram.older_prefix    = {original.token_ids().front()};
         }
         const auto peer_token = tokenizer.encode_trusted("Working").front();
-        program.attempts      = {repeated, {peer_token}, answer, answer};
+        program.attempts      = {
+            repeated, {peer_token}, answer, concat({Tokens{fi::kThinkCloseToken}, answer})};
         ScriptLoaded loaded{frontend};
         ScriptInstance instance;
         instance.program = &program;
@@ -959,6 +967,9 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
               trigger_count(backed, "tool_loop_escalation") == 1,
           "reasoning-backed retries must escalate once to a text answer: " + backed.error);
 
+    const auto sentence = tokenizer.encode_trusted("This answer repeats the same sentence. ");
+    Tokens prose;
+    while (prose.size() < 5000) { prose.insert(prose.end(), sentence.begin(), sentence.end()); }
     auto poll                          = input;
     poll.messages[1].reasoning_content = "Is it ready?";
     poll.messages[3].reasoning_content.clear();
@@ -972,6 +983,26 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
         if (count == 3) {
             const auto candidate = concat({Tokens{fi::kThinkCloseToken},
                                            tokenizer.encode_trusted(call), Tokens{fi::kEosToken}});
+            ScriptProgram unrelated_failure;
+            unrelated_failure.attempts = {candidate, concat({Tokens{fi::kThinkCloseToken}, prose})};
+            const auto failed =
+                run(frontend, unrelated_failure, poll, rt::ReasoningLimitAction::Close);
+            const auto& stats = failed.result.recovery;
+            check(failed.error.find("persistent repeated answer text") != std::string::npos &&
+                      stats.outcome == ninfer::RecoveryOutcome::Exhausted &&
+                      stats.cause == "repeated_content" && stats.period == 0 && stats.count == 0 &&
+                      stats.attempts == 1 && trigger_count(failed, "tool_loop_nudge") == 1,
+                  "an unrelated exhaustion must clear the earlier nudge's proof: " + failed.error);
+            check(std::ranges::count_if(failed.events,
+                                        [](const auto& event) {
+                                            return event.kind ==
+                                                       ninfer::RecoveryEventKind::Finished ||
+                                                   event.kind ==
+                                                       ninfer::RecoveryEventKind::Exhausted;
+                                        }) == 1 &&
+                      failed.events.back().kind == ninfer::RecoveryEventKind::Exhausted,
+                  "explicit exhaustion must emit exactly one terminal recovery event");
+
             ScriptProgram capped_nudge;
             capped_nudge.attempts = {program.attempts.front()};
             const auto weak =
@@ -1032,6 +1063,18 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                   "an empty tool-free replacement must exhaust recovery");
         }
     }
+    ScriptProgram repetitive_fallback;
+    repetitive_fallback.attempts = {program.attempts.front(), prose};
+    const auto failed_fallback =
+        run(frontend, repetitive_fallback, poll, rt::ReasoningLimitAction::Close);
+    const auto& fallback_stats = failed_fallback.result.recovery;
+    check(failed_fallback.error.find("repeated_content") != std::string::npos &&
+              fallback_stats.outcome == ninfer::RecoveryOutcome::Exhausted &&
+              fallback_stats.cause == "tool_loop_escalation" && fallback_stats.period == 1 &&
+              fallback_stats.count == 6 && fallback_stats.attempts == 1,
+          "failed tool-free validation must retain the proof that selected it: " +
+              failed_fallback.error);
+
     for (const std::uint32_t pages : {1U, 2U}) {
         ScriptProgram escalation;
         escalation.lane_count = 2;
@@ -1146,6 +1189,22 @@ void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tok
               outcome.events.back().attempt_cycle_exclusions == threshold - 1 &&
               outcome.events.back().exclusion_positions == std::array<std::size_t, 3>{23, 32, 0},
           "per-attempt exclusion records must locate committed roots and reset between attempts");
+
+    ScriptProgram failed;
+    failed.attempts         = {response, response};
+    failed.exclusions       = program.exclusions;
+    failed.sampling_failure = std::pair<std::size_t, std::size_t>{1, 12};
+    const auto error = run(frontend, failed, thinking_question(), rt::ReasoningLimitAction::Close);
+    const auto terminal = std::ranges::find(error.events, ninfer::RecoveryEventKind::Finished,
+                                            &ninfer::RecoveryEvent::kind);
+    check(error.error == "scripted sampling error" && error.result.recovery.attempts == 1 &&
+              terminal != error.events.end() && terminal->cause == "request_error" &&
+              terminal->attempt_cycle_exclusions == 11 &&
+              terminal->cycle_exclusions == threshold + 11 &&
+              terminal->exclusion_positions == std::array<std::size_t, 3>{23, 32, 0} &&
+              std::ranges::count(error.events, ninfer::RecoveryEventKind::Finished,
+                                 &ninfer::RecoveryEvent::kind) == 1,
+          "a failed replacement must log its exact final count between sampling milestones");
 }
 
 void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {

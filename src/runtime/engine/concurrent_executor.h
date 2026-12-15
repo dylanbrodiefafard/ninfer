@@ -657,6 +657,7 @@ private:
         // The request still occupies the retained source while reclaim may be reading its KV.
         bool recovery_source_retained = false;
         std::string recovery_cause;
+        ToolCycleDecision recovery_tool_cycle;
         std::optional<ResolvedSamplingParameters> recovery_sampling;
         bool recovery_pending = false;
         // Retry strategy only. Corroborated replay evidence belongs to OutputSession.
@@ -1007,8 +1008,17 @@ private:
 
     void publish_error_result(const std::shared_ptr<Request>& request,
                               std::exception_ptr error) noexcept {
+        if (request_done(*request)) { return; }
         discard_replacement(request);
         request->recovery.cycle_exclusions = request->cycle_exclusions;
+        // Explicit recovery exhaustion already published its terminal event.
+        if (has_recovery_activity(*request) &&
+            request->recovery.outcome != RecoveryOutcome::Exhausted) {
+            detail::run_secondary_cleanup([&] {
+                publish_recovery(request, RecoveryEventKind::Finished,
+                                 is_request_local_error(error) ? "request_error" : "engine_error");
+            });
+        }
         detail::run_secondary_cleanup([&] {
             auto reasoning_limit          = request->output.reasoning_limit_stats();
             reasoning_limit.forced_tokens = request->forced_reasoning_tokens;
@@ -1047,6 +1057,10 @@ private:
         request->withheld_replacement.clear();
     }
 
+    [[nodiscard]] static bool has_recovery_activity(const Request& request) noexcept {
+        return request.cycle_exclusions != 0 || !request.recovery_cause.empty();
+    }
+
     void publish_recovery(const std::shared_ptr<Request>& request, RecoveryEventKind kind,
                           std::string_view cause) {
         RecoveryEvent event{.kind                     = kind,
@@ -1080,7 +1094,7 @@ private:
         request->withheld_replacement.clear();
         request->withheld_content_tokens = 0;
         append_output(request, std::move(replacement), false, true);
-        if (request->cycle_exclusions != 0 || !request->recovery_cause.empty()) {
+        if (has_recovery_activity(*request)) {
             publish_recovery(request, RecoveryEventKind::Finished,
                              reason == FinishReason::Cancelled         ? "cancelled"
                              : !request->output.tool_calls().empty()   ? "tool_calls"
@@ -1193,12 +1207,25 @@ private:
         complete_success(request, FinishReason::Cancelled);
     }
 
+    static void set_recovery_outcome(Request& request, RecoveryOutcome outcome,
+                                     std::string_view cause, ToolCycleDecision proof = {}) {
+        request.recovery.outcome = outcome;
+        request.recovery.cause   = cause;
+        request.recovery.period  = proof.period;
+        request.recovery.count   = proof.count;
+    }
+
     void recovery_exhausted(const std::shared_ptr<Request>& request, const std::string& detail,
                             std::string_view cause = {}) {
-        request->recovery.outcome = RecoveryOutcome::Exhausted;
-        request->recovery.cause   = cause.empty() ? request->recovery_cause : std::string(cause);
-        publish_recovery(request, RecoveryEventKind::Exhausted,
-                         cause.empty() ? detail : std::string(cause));
+        // A failed tool-free attempt is still attributable to the proof that selected it.
+        // Otherwise an explicit failure cause supersedes any earlier tool intervention.
+        if (request->tool_escalation || cause.empty() || cause == request->recovery_cause) {
+            set_recovery_outcome(*request, RecoveryOutcome::Exhausted, request->recovery_cause,
+                                 request->recovery_tool_cycle);
+        } else {
+            set_recovery_outcome(*request, RecoveryOutcome::Exhausted, cause);
+        }
+        publish_recovery(request, RecoveryEventKind::Exhausted, cause.empty() ? detail : cause);
         const auto lane = *request->lane;
         if (!request->recovery_source_retained) { instance_.program->abort_lane(lane); }
         if (prefill_lane_ && *prefill_lane_ == lane) {
@@ -1460,7 +1487,7 @@ private:
             : request->recovery_cause == "reasoning_replay" ? RecoveryNotice::ReasoningReplay
             : request->recovery_cause == "repeated_content" ? RecoveryNotice::RepeatedContent
                                                             : RecoveryNotice::RepeatedReasoning,
-            request->recovery.period);
+            request->recovery_tool_cycle.period);
         auto spliced = instance_.loaded->frontend.splice_recovery_prompt(
             std::move(prefix), request->recovery_context->input(), insert,
             request->recovery_context,
@@ -1662,10 +1689,11 @@ private:
         request->resident_prompt_tokens   = spliced_tokens;
         request->recovery.attempts        = attempt;
         request->recovery.tool_free_retry = request->tool_escalation;
-        request->recovery.outcome         = request->recovery_cause == "tool_loop_nudge"
-                                                ? RecoveryOutcome::Nudged
-                                                : RecoveryOutcome::Retried;
-        request->recovery.cause           = request->recovery_cause;
+        set_recovery_outcome(*request,
+                             request->recovery_tool_cycle.action == ToolCycleAction::Nudge
+                                 ? RecoveryOutcome::Nudged
+                                 : RecoveryOutcome::Retried,
+                             request->recovery_cause, request->recovery_tool_cycle);
         request->recovery_sampling        = execution.sampling;
         request->recovery_pending         = false;
         request->attempt_cycle_exclusions = 0;
@@ -1755,11 +1783,13 @@ private:
         request->recovery.discarded_tool_calls +=
             static_cast<std::uint32_t>(request->output.tool_calls().size());
         request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
-        request->recovery_cause = cause;
-        if (!request->tool_escalation) {
-            request->recovery.period = 0;
-            request->recovery.count  = 0;
+        if (request->tool_escalation) {
+            recovery_exhausted(
+                request, "tool-free replacement failed validation: " + std::string(cause), cause);
+            return true;
         }
+        request->recovery_cause      = cause;
+        request->recovery_tool_cycle = {};
         if (clean_retries_forbidden(*request)) {
             recovery_exhausted(
                 request, "invalid continuation; clean retry is disabled by the reasoning limit",
@@ -1773,7 +1803,7 @@ private:
                                cause);
             return true;
         }
-        if (request->tool_escalation || request->recovery.attempts >= maximum_recovery_attempts() ||
+        if (request->recovery.attempts >= maximum_recovery_attempts() ||
             request->budget->remaining() == 0) {
             recovery_exhausted(request, "no retry or output-token budget remains");
             return true;
@@ -1809,7 +1839,7 @@ private:
         request->withheld_content_tokens -=
             std::min(request->withheld_content_tokens, publication.discarded_content_tokens);
         if (publication.discarded_content_tokens != 0) {
-            request->recovery_cause = "reasoning_replay";
+            if (request->recovery_cause.empty()) { request->recovery_cause = "reasoning_replay"; }
             publish_recovery(request, RecoveryEventKind::ReplayDiscarded, "reasoning_replay");
         }
         if (!publication.retry_required || caller_terminated) { return false; }
@@ -1850,7 +1880,6 @@ private:
         }
         // Prose may already be visible. Preserve it and report an explicit
         // failure rather than concatenating a replacement or claiming success.
-        request->recovery_cause = "repeated_content";
         recovery_exhausted(request,
                            "persistent repeated answer text; published content cannot be retried",
                            "repeated_content");
@@ -1873,7 +1902,8 @@ private:
             }
             if ((reason == FinishReason::StopToken || reason == FinishReason::StopString) &&
                 request->output.has_answer_content()) {
-                request->recovery.outcome = RecoveryOutcome::ToolFreeAnswer;
+                set_recovery_outcome(*request, RecoveryOutcome::ToolFreeAnswer,
+                                     request->recovery_cause, request->recovery_tool_cycle);
             }
             complete_success(request, reason);
             return;
@@ -1920,15 +1950,13 @@ private:
         const auto calls = request->output.tool_calls();
         const auto reasoning =
             std::string_view(request->reasoning).substr(request->recovery_reasoning_begin);
-        const auto [action, period, count] = tool_cycle_action(*request, calls, reasoning);
+        const auto proof  = tool_cycle_action(*request, calls, reasoning);
+        const auto action = proof.action;
         if (action == ToolCycleAction::Affirm) {
-            request->recovery.outcome = RecoveryOutcome::AffirmedRepeat;
-            request->recovery.cause   = "tool_loop_nudge";
-            request->recovery.period  = period;
-            request->recovery.count   = count;
+            set_recovery_outcome(*request, RecoveryOutcome::AffirmedRepeat, "tool_loop_nudge",
+                                 proof);
         } else if (action != ToolCycleAction::Publish) {
-            request->recovery.period = period;
-            request->recovery.count  = count;
+            request->recovery_tool_cycle = proof;
             discard_replacement(request);
             request->recovery.discarded_tool_calls += static_cast<std::uint32_t>(calls.size());
             request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
@@ -1948,9 +1976,9 @@ private:
                 return;
             }
             if (action == ToolCycleAction::Nudge) {
-                request->nudged_tool_proofs.set(period - 1);
+                request->nudged_tool_proofs.set(proof.period - 1);
             } else {
-                request->tool_history_edits.set(period - 1);
+                request->tool_history_edits.set(proof.period - 1);
             }
             request->tool_escalation = action == ToolCycleAction::Escalate;
             request->nonthinking_recovery |= request->tool_escalation;
