@@ -37,6 +37,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -83,6 +84,8 @@ public:
     std::vector<std::vector<std::size_t>> exclusions;
     // A row-local sampling failure after the specified number of committed tokens in its script.
     std::optional<std::pair<std::size_t, std::size_t>> sampling_failure;
+    enum class CompletionFailure { None, Assembly, Retirement };
+    CompletionFailure completion_failure = CompletionFailure::None;
     std::vector<std::uint32_t> prefill_lanes;
     // Every prefilled prompt and the prompt tokens it reused.
     std::vector<Tokens> prefilled;
@@ -546,7 +549,10 @@ public:
 
     [[nodiscard]] rt::kv_tiers::KvDiskCopySeconds harvest_kv_disk_copy_seconds() { return {}; }
 
-    [[nodiscard]] ninfer::targets::qwen3_6::detail::KvGpuSnapshot kv_gpu_snapshot() const noexcept {
+    [[nodiscard]] ninfer::targets::qwen3_6::detail::KvGpuSnapshot kv_gpu_snapshot() {
+        if (std::exchange(fail_next_stats_snapshot_, false)) {
+            throw std::runtime_error("scripted retirement error");
+        }
         return {};
     }
 
@@ -588,8 +594,12 @@ public:
         return {};
     }
 
-    [[nodiscard]] std::uint32_t
-    captured_context_checkpoint_tokens_lane(std::uint32_t) const noexcept {
+    [[nodiscard]] std::uint32_t captured_context_checkpoint_tokens_lane(std::uint32_t) {
+        if (completion_failure == CompletionFailure::Assembly) {
+            throw std::runtime_error("scripted result assembly error");
+        }
+        // Retirement refreshes runtime stats after unlinking the request from its lane.
+        fail_next_stats_snapshot_ = completion_failure == CompletionFailure::Retirement;
         return 0;
     }
 
@@ -609,6 +619,7 @@ public:
 
 private:
     std::array<TokenId, 2> sampled_{};
+    bool fail_next_stats_snapshot_ = false;
 
     struct Lane {
         Tokens prompt, generated, tokens;
@@ -1186,6 +1197,9 @@ void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tok
         outcome.events, ninfer::RecoveryEventKind::RetryTriggered, &ninfer::RecoveryEvent::kind);
     check(trigger != outcome.events.end() && trigger->attempt_cycle_exclusions == threshold &&
               trigger->exclusion_positions == std::array<std::size_t, 3>{2, 11, 21} &&
+              outcome.events.back().kind == ninfer::RecoveryEventKind::Finished &&
+              outcome.events.back().cause == "stop" &&
+              outcome.events.back().generated_tokens == outcome.result.generated_token_ids.size() &&
               outcome.events.back().attempt_cycle_exclusions == threshold - 1 &&
               outcome.events.back().exclusion_positions == std::array<std::size_t, 3>{23, 32, 0},
           "per-attempt exclusion records must locate committed roots and reset between attempts");
@@ -1205,6 +1219,27 @@ void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tok
               std::ranges::count(error.events, ninfer::RecoveryEventKind::Finished,
                                  &ninfer::RecoveryEvent::kind) == 1,
           "a failed replacement must log its exact final count between sampling milestones");
+
+    using CompletionFailure = ScriptProgram::CompletionFailure;
+    for (const auto& [failure, message] :
+         {std::pair{CompletionFailure::Assembly, "scripted result assembly error"},
+          std::pair{CompletionFailure::Retirement, "scripted retirement error"}}) {
+        ScriptProgram completion;
+        completion.attempts           = program.attempts;
+        completion.exclusions         = program.exclusions;
+        completion.completion_failure = failure;
+        const auto failed_completion  = run(frontend, completion, thinking_question(),
+                                            rt::ReasoningLimitAction::Close, threshold + 4);
+        const auto finished =
+            std::ranges::find(failed_completion.events, ninfer::RecoveryEventKind::Finished,
+                              &ninfer::RecoveryEvent::kind);
+        check(failed_completion.error == message && finished != failed_completion.events.end() &&
+                  finished->cause == "engine_error" && finished->generated_tokens != 0 &&
+                  finished->generated_tokens == outcome.result.generated_token_ids.size() &&
+                  std::ranges::count(failed_completion.events, ninfer::RecoveryEventKind::Finished,
+                                     &ninfer::RecoveryEvent::kind) == 1,
+              std::string(message) + " must emit one error event with the full token count");
+    }
 }
 
 void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
