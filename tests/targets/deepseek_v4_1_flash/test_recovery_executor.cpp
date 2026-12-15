@@ -99,9 +99,13 @@ public:
     enum class CompletionFailure { None, Assembly, Retirement };
     CompletionFailure completion_failure = CompletionFailure::None;
     std::vector<std::uint32_t> prefill_lanes;
-    std::latch* submissions         = nullptr;
-    std::latch* retry_prefill_gate  = nullptr;
-    std::latch* rejected_retry_gate = nullptr;
+    std::latch* submissions             = nullptr;
+    std::latch* retry_prefill_gate      = nullptr;
+    std::latch* completing_prefill_gate = nullptr;
+    std::atomic<bool> completing_prefill{false};
+    std::uint32_t cancelled_completion_reuse = 0;
+    std::uint32_t resolved_prefill_samples   = 0;
+    std::latch* rejected_retry_gate          = nullptr;
     std::atomic<bool> settling_rejected_retry{false};
     // At this script/cursor, return a four-token verification row beside the peer.
     std::optional<std::pair<std::size_t, std::size_t>> verification;
@@ -353,6 +357,11 @@ public:
         result.host_input_consumed     = true;
         state.sampled.front()          = next(state);
         result.round.tokens            = std::span(state.sampled).first(1);
+        if (state.script == 1 && completing_prefill_gate) {
+            cancelled_completion_reuse = reuse;
+            completing_prefill.store(true, std::memory_order_release);
+            completing_prefill_gate->wait();
+        }
         return result;
     }
 
@@ -421,7 +430,21 @@ public:
         return round;
     }
 
-    void resolve_prefill_lane(std::uint32_t lane, bool terminal) { resolve(lane, 1, terminal); }
+    void resolve_prefill_lane(std::uint32_t lane, bool terminal) {
+        ++resolved_prefill_samples;
+        resolve(lane, 1, terminal);
+    }
+
+    void cancel_prefill_lane(std::uint32_t lane) {
+        if (completing_prefill_gate && cancelled_completion_reuse != 0) {
+            auto& state = states_.at(lane);
+            state.tokens.resize(cancelled_completion_reuse);
+            state.checkpoint = cancelled_completion_reuse;
+            state.retained   = true;
+            return;
+        }
+        abort_lane(lane);
+    }
 
     void resolve_pending_batch(std::span<const std::uint32_t> lanes,
                                std::span<const std::uint32_t> accepted,
@@ -762,6 +785,9 @@ struct ScriptInstance {
     ScriptProgram* program = nullptr;
     ScriptLoaded* loaded   = nullptr;
     ScriptMemory request_memory;
+
+    // The scripted Program has no device work or device state.
+    static void bind_worker_device(std::int32_t) noexcept {}
 };
 
 ninfer::ChatMessage text_message(ninfer::ChatRole role, std::string text) {
@@ -2163,6 +2189,54 @@ void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenize
                                       growth, thinking_limit);
 }
 
+void cancel_completing_prefill(const ds::Frontend& frontend) {
+    ScriptProgram program;
+    program.attempts.assign(3, Tokens{41, fi::kEosToken});
+    std::latch release(1);
+    program.completing_prefill_gate = &release;
+    ScriptLoaded loaded{frontend};
+    ScriptInstance instance;
+    instance.program = &program;
+    instance.loaded  = &loaded;
+    ninfer::EngineOptions options;
+    options.max_concurrency = 1;
+    rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
+    const auto start = [&](std::span<const TokenId> ids) {
+        auto prompt        = frontend.prepare_tokens(Tokens(ids.begin(), ids.end()));
+        const auto summary = prompt.summary();
+        rt::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = 1;
+        request.execution.allow_prefix_reuse      = true;
+        return executor.submit(std::move(prompt), summary, 0.0, std::move(request),
+                               ninfer::OutputDelivery::TerminalOnly);
+    };
+    const std::array<TokenId, 3> prefix{0, 31, 32};
+    const std::array<TokenId, 5> extended{0, 31, 32, 33, 34};
+    const std::array<TokenId, 4> next{0, 31, 32, 35};
+    const auto seed = start(prefix).wait(nullptr, {});
+    check(seed.generated_token_ids.size() == 1, "seed a retained prefill frontier");
+    unsigned polls      = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const ninfer::CancellationView cancel([&] {
+        if (!program.completing_prefill.load(std::memory_order_acquire)) {
+            // Release the worker on a failed admission assertion, rather than hanging the test.
+            if (std::chrono::steady_clock::now() < deadline) { return false; }
+        }
+        // The first true return stores the cancellation flag. Only then let the worker return
+        // its already completed prefill, before the executor decides what to do with the sample.
+        if (++polls == 2) { release.count_down(); }
+        return true;
+    });
+    const auto cancelled = start(extended).wait(nullptr, cancel);
+    check(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
+              cancelled.generated_token_ids.empty() && program.resolved_prefill_samples == 1 &&
+              program.cancelled_completion_reuse == prefix.size(),
+          "completing prefill cancellation must not resolve an unissued sample");
+    const auto resumed = start(next).wait(nullptr, {});
+    check(resumed.reused_prompt_tokens == prefix.size(),
+          "cancelling a completing step must leave the old frontier reusable");
+}
+
 } // namespace
 
 int main() {
@@ -2177,6 +2251,7 @@ int main() {
     sustained_exclusions(frontend, *tokenizer);
     reasoning_limit(frontend, *tokenizer);
     invalid_tool_output(frontend, *tokenizer);
+    cancel_completing_prefill(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
 }

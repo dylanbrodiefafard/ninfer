@@ -5144,23 +5144,24 @@ Temperatures: 0.6, 0.8, 1.0, 1.2 and 1.5 under p-less, plus a plain-sampling arm
 
 Output: the highest temperature with no quality loss beyond the ladder's noise against the best arm, and the speed at each. If the result differs from 1.0, the production temperature changes with the user's approval. Budget: size it with the ladder's own cost estimate before launch, within the GPU-window limits, split into per-temperature steps.
 
-**S33, decoder bounded replay on the helper pair (queued 2026-12-14, user request; ahead of S31).** S20's
-`--prefill-mode replay` runs layers 20–39 only over an append's last 128 tokens. That is about 8 B
-instead of 16 B active parameters per prompt token, so about 2× prefill. S32 rejects it with
-helpers, so production prefills the full forward (1.4–2.2k tok/s on its first served prompts).
+**S33, decoder bounded replay on the helper pair (implemented; GPU gates pending).** Full prefill
+remains the default. Opt-in `--prefill-mode replay` supports zero or two helpers. The encoder runs
+layers 0–19 and layer 20's compression for all appended positions, using one durable-only DMA
+prefill round per sub-chunk. A separate short DMA round runs layers 20–39 over the 128-column tail.
+Tickets start at zero per role and phase, retain absolute layer tags, and omit banks without any
+durable owner for the span. The Hot and Cold join order and decode's padding rules are unchanged.
 
-Scope:
-- Port the replay ticket schedule onto the pair's multi-bank prefill. The encoder layers 0–19 run over every token, through the same per-sub-chunk helper DMA ring as the full forward. The decoder layers 20–39 run over the 128-column tail, whose helper routes take the decode-width pair partition or a short prefill round.
-- Keep replay's state contract. Layer 20's compressed rows and index keys come from the encoder. The decoder and DSpark rings come from the tail. A lane mid-replay refuses every forward but its next prompt step.
-- Make retention, RAM/SSD restore and disposable forks on the pair carry exactly what they carry for a one-helper replay lane.
-- Keep the padding sentinel off the fused pair partition, as S32 does.
+Each completed tail commits decoder and DSpark rings, including at a system-prefix frontier.
+Completing steps remain revocable until cancellation is checked; cancellation retains the resumed
+checkpoint or closes the lane without resolving the sample. No incomplete state crosses a tier
+boundary. Request-log phase timings separate host Engram work, encoder, tail and exposed CUDA
+helper acquire waits from total request latency.
 
-Gates:
-- Replay against the full forward on the pair: coding-prompt KL and top-1 of the first generated positions, and the smoke prompts. These are S20's criteria, repeated on the pair, because helper rounding differs from the one-helper build.
-- The Engine `--prefill` and `--kv-tiers` suites with replay on.
-- Served TTFT and prefill tok/s at 2k/16k/64k prompts, plus C1/C8 decode, against the full forward. A decode regression blocks; replay must not slow decode.
-
-It may become the production default only after those gates; that is a contract change.
+GPU gates: compare static pair full/replay with teacher-forced coding panels (per-length mean KL
+≤ 0.025 nats and top-1 ≥ 95%), state taps and free-generation smoke prompts; run the Engine
+prefill and tier suites with replay; and compare warmed served TTFT and prefill at 2K/16K/64K and
+steady C1/C8 decode on a fixed owner map. A repeatable decode regression blocks qualification.
+Changing the default would be a separate product decision.
 
 **Widening past 128 columns (S19, C20 × 8 = 160).** The pair code is written for the C16
 width of 128 and has spots that do not conflict textually. The partition's `kPairThreads = 128`

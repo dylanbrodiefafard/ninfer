@@ -26,10 +26,11 @@ struct MediaInputCapacity;
 struct GenerationMetrics {
     ninfer::ReasoningLimitStats reasoning_limit;
     ninfer::GenerationRecoveryStats recovery;
-    double prepare_seconds       = 0.0;
-    double ttft_seconds          = 0.0;
-    double vision_seconds        = 0.0;
-    double prefill_seconds       = 0.0;
+    double prepare_seconds = 0.0;
+    double ttft_seconds    = 0.0;
+    double vision_seconds  = 0.0;
+    double prefill_seconds = 0.0;
+    PrefillPhaseTimings prefill_phases{};
     double prefill_tail_tok_s    = 0.0;
     double prefill_tail_window_s = 0.0;
     double decode_seconds        = 0.0;

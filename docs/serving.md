@@ -1106,7 +1106,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--speculation-log PATH` | Flash-Next DFlash2 or DeepSeek-V4.1-Flash DSpark: append numeric lane-round, batch-timing and request statistics as JSONL ([telemetry](#speculation-and-route-telemetry)) | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
-| `--prefill-mode full\|replay` | deepseek-v4.1-flash only (other targets reject it): `full` runs all 40 layers over every prompt token; `replay` is experimental, approximate decoder SWA bounded replay and rejects `--expert-helper-pci`: for a prompt longer than 128 tokens, the encoder (layers 0–19) and layer 20's compressed KV and index keys run over every token and the decoder (layers 20–39) only over the last 128, whose sliding windows are truncated at the first of them. The model was post-trained on this truncation; its quality on this pruned build is under qualification. Prompts of at most 128 tokens, decode, verification and `score` are unchanged ([semantics](cli.md#deepseek-v41-flash-bounded-replay-prefill)) | `full` |
+| `--prefill-mode full\|replay` | deepseek-v4.1-flash only (other targets reject it): `full` runs all 40 layers over every prompt token; `replay` is experimental, approximate decoder SWA bounded replay with zero or two expert helpers: for a prompt longer than 128 tokens, the encoder (layers 0–19) and layer 20's compressed KV and index keys run over every token and the decoder (layers 20–39) only over the last 128, whose sliding windows are truncated at the first of them. The model was post-trained on this truncation; its quality on this pruned build is under qualification. Cold prompts of at most 128 tokens, decode, verification and `score` are unchanged ([semantics](cli.md#deepseek-v41-flash-bounded-replay-prefill)) | `full` |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--default-thinking-token-budget N\|off` | cap inherited by thinking requests that omit their reasoning budget | `off` |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
@@ -1491,6 +1491,12 @@ those two keys as interval sums. Its `speculative` object contains `backend`, `d
 `p_less_draft_temperature` (the DFlash2 draft temperature of the request's last p-less chain round,
 calibrated or pinned; `0` when it ran none), and `rounds_per_draft`. Rates can be
 derived downstream from raw token counts and seconds instead of rounded stderr strings.
+
+DeepSeek requests that computed prefill also report `prefill_phases_seconds`: synchronous host
+Engram hashing/gather (`host_engram`), wall time of `full_forward`, `encoder` and `tail`, exposed
+CUDA response-acquire time (`helper_wait`, excluding result DMA), and host wall time from the end
+of enqueue through settlement (`helper_settle`). Helper timings overlap the forward phases and must not be added
+to them.
 
 The JSONL file contains no generated response text and never records an API-key value; `argv`
 replaces that value with `<redacted>`. The existing stderr summaries remain available for operators

@@ -175,8 +175,9 @@ super-chunks, and the system-prefix frontier with system-prompt entries); experi
 `--prefill-mode replay` instead runs decoder SWA bounded replay (layers 20–39 only over the last
 128 tokens of each prompt append, their windows truncated there; the system-prefix frontier ends
 one append, and an append shorter than 128 to a held lane runs the full forward), pending its
-quality gate. Replay rejects expert helpers; retention, turn checkpoints and the tiers then hold
-the replayed state. It
+quality gate. Replay supports zero or two expert helpers; one helper is unsupported. On the pair,
+each encoder sub-chunk and the decoder tail use independent, durable-only prefill DMA rounds.
+Retention, turn checkpoints and the tiers hold the replayed state. It
 serves one to sixteen requests under the same Engine scheduling and reserves output KV to
 completion. A request that allows prefix reuse leaves its lane retained at the exact state of the
 tokens it appended (sliding-window rings, compressor pending pairs, its compressed-KV pages,

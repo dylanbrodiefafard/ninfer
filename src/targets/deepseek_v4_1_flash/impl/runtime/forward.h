@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace ninfer::runtime::expert_offload {
@@ -112,6 +113,9 @@ struct ForwardBuffers {
     // element L * Forward::route_stride().
     Tensor route_ids;
     std::array<Tensor, kMaxExpertHelpers> prefill_maps;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    Tensor prefill_wait_ns;
+#endif
     Tensor pair_partition;
     // PrefillMode::DecoderReplay: the decoder tail's inputs, FP32 [5120, 4, 128] (the residual
     // entering layer 20) and FP32 [4, 128] (layer 19's FFN pre mix, which the layer-20 attention
@@ -278,7 +282,7 @@ public:
      * columns and slots must lie in [0, tokens) and [0, 128)) for decoder_layers. Layers 20..39
      * write no window row, the head input, features and layer 20..39 route ids are not written,
      * and the compressor projections of the three ratio-2 sources are left for commit(). With a
-     * helper, the caller's prefill round carries kDecoderFirstLayer requests (request = layer).
+     * helper pair, the caller's prefill round uses the encoder ticket schedule.
      */
     void encoder_layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                         const ReplayKeep& keep, cudaStream_t stream);
@@ -291,8 +295,8 @@ public:
      * Truncated); layer 20's compressed rows of every visible position must already be written.
      * The window rows of the tail are committed to the decoder layers' rings. Afterwards the head
      * input, the features (FeatureCapture::Dspark, from column feature_first(tokens)) and layers
-     * 20..39's route ids of the columns are in buffers(). With a helper, the caller's prefill
-     * round carries kLayers - kDecoderFirstLayer requests (request = layer - 20).
+     * 20..39's route ids of the columns are in buffers(). With a helper pair, the caller's
+     * prefill round uses the decoder ticket schedule.
      */
     void decoder_layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                         cudaStream_t stream);
@@ -301,6 +305,9 @@ public:
     // Installs one caller-owned device stamp set per bank in helper order before graph capture.
     // The allocation must outlive this Forward and its graphs; prefill does not use it.
     void set_round_stamps(std::span<ExpertCudaRoundTimes> stamps);
+    // Enqueue after the last Stage acquire; read only after the compute stream settles.
+    void copy_prefill_waits(cudaStream_t stream);
+    [[nodiscard]] double prefill_wait_seconds(LayerSpan span) const;
 #endif
 
     /**
@@ -309,10 +316,11 @@ public:
      * committed frontier minus one), the ratio-2 sources' pending pairs of lane lanes[c] take
      * column c's projections when its position is even (kv_compress_commit). 1 <= count <=
      * kMaxLanes. The projections must still be those of that call. `image` selects the State's
-     * live pending pairs or its checkpoint image's.
+     * live pending pairs or the provisional turn checkpoint's pairs.
      */
+    enum class PendingDestination { Live, StagedCheckpoint };
     void commit(std::int32_t tokens, const Tensor& column_list, std::int32_t count,
-                cudaStream_t stream, SlotImage image = SlotImage::Live);
+                cudaStream_t stream, PendingDestination image = PendingDestination::Live);
 
     // Enqueues the head over forward columns [first, first + count), count <= head_columns, into
     // buffers().logits [129280, count] (BF16).
@@ -331,26 +339,24 @@ public:
     void logprobs(std::int32_t count, cudaStream_t stream);
 
 private:
-    // Which layers a forward runs: all 40, the encoder half of a bounded-replay prefill
-    // (layers 0..19 and layer 20's compression), or its decoder tail (layers 20..39).
-    enum class LayerSpan : std::uint8_t { All, Encoder, Decoder };
-
     // The body of layers(), encoder_layers() and decoder_layers().
     void run(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
              LayerSpan span, const ReplayKeep& keep, cudaStream_t stream,
              const std::array<cudaEvent_t, kEngramLayerIds.size()>& rows_ready);
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    [[nodiscard]] const PinnedHostBuffer& prefill_waits_host() const;
     // Bank `bank`'s half of layer `layer`'s routed experts, before the 5090's local share: an
     // Append forward partitions and publishes the bank's columns (those `excluded` leaves to it),
-    // a Stage forward sends every column. helper_receive orders the transfer of the bank's
-    // partial and either adds it into `routed` or, for the last bank, supplies its views to the
-    // residual write.
+    // a Stage forward sends every column when the bank owns that span's ticket, with a map for
+    // absent contributions. helper_receive adds Hot before Shared on the pair; Cold (or the
+    // single helper) joins after Shared in the residual write.
     void helper_send(std::size_t bank, std::int32_t layer, std::int32_t t, WindowWrite window,
-                     const Tensor& excluded, const Tensor& ids, const Tensor& weights,
-                     const ops::I8G32Activation& x, cudaStream_t stream);
+                     LayerSpan span, const Tensor& excluded, const Tensor& ids,
+                     const Tensor& weights, const ops::I8G32Activation& x, cudaStream_t stream);
     void helper_receive(std::size_t bank, std::int32_t layer, std::int32_t t, WindowWrite window,
-                        Tensor& routed, ops::MhcWritePartials& partials, cudaStream_t stream);
+                        LayerSpan span, Tensor& routed, ops::MhcWritePartials& partials,
+                        cudaStream_t stream);
 #endif
 
     const ModelView& model_;
@@ -367,7 +373,9 @@ private:
         runtime::expert_offload::ExpertHelperCudaView view{};
     };
 
+    runtime::expert_offload::ExpertHelperSet* helper_set_ = nullptr;
     std::array<Helper, kMaxExpertHelpers> helpers_{};
+    std::optional<PinnedHostBuffer> prefill_waits_host_;
 #endif
     std::int32_t max_tokens_;
     std::int32_t head_columns_;

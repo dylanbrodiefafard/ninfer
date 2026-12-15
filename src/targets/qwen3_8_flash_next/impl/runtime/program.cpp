@@ -837,19 +837,17 @@ void qualify_two_instance_rounds(ExpertHelperSet& helpers, std::int32_t lanes,
         };
         start                                                    = Clock::now();
         const std::array<std::uint32_t, kMaxExpertHelpers> count = {2, 2};
-        helpers.begin_prefill_round(count);
-        cold.inject_round_hold(Hold::Response, kHold);
-        submit(0, 0);
-        submit(1, 0);
-        collect(0, 0);
-        submit(0, 1);
-        collect(0, 1);
-        collect(1, 0);
-        submit(1, 1);
-        collect(1, 1);
-        hot.seal_prefill_round();
-        cold.seal_prefill_round();
-        helpers.finish_round();
+        helpers.run_prefill_round(count, [&] {
+            cold.inject_round_hold(Hold::Response, kHold);
+            submit(0, 0);
+            submit(1, 0);
+            collect(0, 0);
+            submit(0, 1);
+            collect(0, 1);
+            collect(1, 0);
+            submit(1, 1);
+            collect(1, 1);
+        });
         require(seconds_since(start) >= std::chrono::duration<double>(kHold).count(),
                 "a held cold response did not delay the prefill round");
         for (const ExpertHelperCudaView& view : views) {

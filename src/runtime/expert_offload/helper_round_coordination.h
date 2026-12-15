@@ -50,6 +50,39 @@ void start_all(std::span<Helper> helpers, Start start) {
     }
 }
 
+// Once prefill enqueue starts, a CUDA acquire can wait for a request that was never submitted.
+// Benign cancellation does not release that wait. Abort every participant before joining any.
+template <class Helper>
+void abort_and_drain(std::span<Helper> helpers) noexcept {
+    for (const auto& helper : helpers) { helper->abort_round(ExpertHostAbort::Runtime); }
+    for (const auto& helper : helpers) { helper->cancel_and_drain(); }
+}
+
+// Select the phase's roles without renumbering them in start, finish or fault reporting.
+// A start failure precedes device submissions, unlike a failure in enqueue or seal.
+template <class Helper, class Start, class Enqueue, class Seal, class Finish>
+void prefill(std::span<Helper> helpers, std::span<const std::uint32_t> requests, Start start,
+             const Enqueue& enqueue, Seal seal, Finish finish) {
+    std::array<Helper, kMaxExpertHelpers> participants{};
+    std::array<std::size_t, kMaxExpertHelpers> roles{};
+    std::size_t count = 0;
+    for (std::size_t role = 0; role < helpers.size(); ++role) {
+        if (requests[role] == 0) { continue; }
+        roles[count]          = role;
+        participants[count++] = helpers[role];
+    }
+    const auto active = std::span(participants).first(count);
+    start_all(active, [&](std::size_t i) { start(roles[i]); });
+    try {
+        enqueue();
+        for (const auto& helper : active) { seal(*helper); }
+    } catch (...) {
+        abort_and_drain(active);
+        throw;
+    }
+    if (!active.empty()) { finish(active, std::span<const std::size_t>(roles).first(count)); }
+}
+
 // The hot graph launches before shared primary work; the cold graph launches after its enqueue.
 // A cold launch failure must abort the missing response before the caller drains the round.
 enum class LaunchBoundary { BeforePrimary, AfterPrimary };

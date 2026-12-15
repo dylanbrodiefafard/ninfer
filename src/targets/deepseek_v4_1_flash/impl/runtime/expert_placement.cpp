@@ -768,7 +768,6 @@ ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t he
     std::array<std::uint64_t, kMaxExpertHelpers> mirror_bytes{}, bank_offsets{};
     for (auto& bank : std::span(ownership.banks).first(helper_count)) {
         bank.durable.resize(kRecords);
-        bank.requests.fill(ExpertOwnership::kNoRequest);
     }
     for (std::size_t record = 0; record < kRecords; ++record) {
         const ExpertTier tier = plan.tiers[record];
@@ -805,9 +804,7 @@ ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t he
                 bank.durable[record]      = true;
                 ownership.offsets[record] = bank_offsets[i];
                 ownership.eligibility[eligibility + i * kMaskStrideWords] |= bit;
-                if (bank.requests[layer] == ExpertOwnership::kNoRequest) {
-                    bank.requests[layer] = static_cast<std::int32_t>(bank.request_count++);
-                }
+                bank.prefill_layers[layer] = true;
             } else {
                 bank.excluded[word] |= bit;
             }
@@ -821,11 +818,29 @@ ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t he
     }
     if (helper_count == 1) {
         // The one-helper prefill route sends a packet for every layer, even an empty layer.
-        auto& bank = ownership.banks.front();
-        std::iota(bank.requests.begin(), bank.requests.end(), 0);
-        bank.request_count = kLayers;
+        ownership.banks.front().prefill_layers.fill(true);
     }
     return ownership;
+}
+
+std::array<PrefillSchedule, 3> prefill_schedules(const ExpertOwnership& ownership) {
+    std::array<PrefillSchedule, 3> result{};
+    constexpr std::array begins{0, 0, kDecoderFirstLayer};
+    constexpr std::array ends{kLayers, kDecoderFirstLayer, kLayers};
+    for (std::size_t phase = 0; phase < result.size(); ++phase) {
+        auto& schedule = result[phase];
+        for (std::size_t bank = 0; bank < schedule.counts.size(); ++bank) {
+            auto& requests = schedule.requests[bank];
+            requests.fill(PrefillSchedule::kNoRequest);
+            for (auto layer = begins[phase]; layer < ends[phase]; ++layer) {
+                const auto index = static_cast<std::size_t>(layer);
+                if (ownership.banks[bank].prefill_layers[index]) {
+                    requests[index] = static_cast<std::int32_t>(schedule.counts[bank]++);
+                }
+            }
+        }
+    }
+    return result;
 }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -1307,11 +1322,11 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         eligibility_ = DeviceBuffer(sizeof(ownership.eligibility));
         eligibility_.copy_from_host(ownership.eligibility.data(), sizeof(ownership.eligibility));
     }
-    for (std::size_t i = 0; i < helper_count_; ++i) {
-        const auto& bank     = ownership.banks[i];
-        prefill_requests_[i] = bank.requests;
-        prefill_counts_[i]   = bank.request_count;
-        if (helper_count_ == 2) { helper_excluded_[i] = upload_mask(bank.excluded); }
+    prefill_schedules_ = prefill_schedules(ownership);
+    if (helper_count_ == kMaxExpertHelpers) {
+        for (std::size_t i = 0; i < helper_count_; ++i) {
+            helper_excluded_[i] = upload_mask(ownership.banks[i].excluded);
+        }
     }
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         tables_.at(static_cast<std::size_t>(layer)) = ops::IqExpertTable{
@@ -1572,6 +1587,9 @@ void ExpertPlacement::publish_pair(std::vector<PairRecord> next, eo::ExpertHelpe
         }
     }
     auto ownership = expert_ownership(plan, helpers.size());
+    if (prefill_schedules(ownership) != prefill_schedules_) {
+        throw eo::ExpertMoveError("expert placement: IQ pair movement changed prefill tickets");
+    }
     for (std::size_t r = 0; r < kRecords; ++r) {
         if (primary_mirrors_ && primary_mirrors_->address(r)) {
             ownership.eligibility[eligibility_word(r, ops::kIqPairPrimaryCopyPlane)] |= 1U
@@ -1730,11 +1748,13 @@ Tensor ExpertPlacement::mirror_eligibility(std::int32_t layer) const {
 }
 
 std::optional<ExpertPlacement::PrefillTicket>
-ExpertPlacement::prefill_ticket(eo::ExpertHelperRole role, std::int32_t layer) const {
+ExpertPlacement::prefill_ticket(LayerSpan span, eo::ExpertHelperRole role,
+                                std::int32_t layer) const {
     const auto bank = static_cast<std::size_t>(role);
     if (bank >= helper_count_) { throw std::out_of_range("expert placement: prefill bank"); }
-    const std::int32_t request = prefill_requests_[bank].at(static_cast<std::size_t>(layer));
-    if (request == ExpertOwnership::kNoRequest) { return std::nullopt; }
+    const auto& requests = prefill_schedules_.at(static_cast<std::size_t>(span)).requests[bank];
+    const std::int32_t request = requests.at(static_cast<std::size_t>(layer));
+    if (request == PrefillSchedule::kNoRequest) { return std::nullopt; }
     return PrefillTicket{.role    = role,
                          .request = static_cast<std::uint32_t>(request),
                          .layer   = static_cast<std::uint32_t>(layer)};

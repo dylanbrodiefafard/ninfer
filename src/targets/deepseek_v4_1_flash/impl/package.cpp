@@ -48,7 +48,8 @@ void reject(bool unsupported, const char* what) {
 
 ModelSamplingDefaults Package::sampling_defaults() { return kDeepSeekDefaults; }
 
-void Package::validate_options(const EngineOptions& options) {
+void Package::validate_options(const EngineOptions& options,
+                               const std::filesystem::path& sysfs_root) {
     static_assert(kMaxLanes <= kMaximumConcurrency);
     if (options.max_concurrency == 0 || options.max_concurrency > kMaxLanes) {
         throw std::invalid_argument("DeepSeek --max-concurrency must be in [1," +
@@ -89,10 +90,10 @@ void Package::validate_options(const EngineOptions& options) {
     reject(options.expert_prefill_activation.has_value(),
            "--expert-prefill-activation (the activation profile is fixed at A8)");
     reject(options.prefill_mode == PrefillMode::DecoderReplay &&
-               !options.expert_helper_pcis.empty(),
-           "--prefill-mode replay with --expert-helper-pci");
+               options.expert_helper_pcis.size() == 1,
+           "--prefill-mode replay with one --expert-helper-pci (use zero or two helpers)");
     static_cast<void>(validate_expert_helper_option(
-        options.expert_helper_pcis, options.expert_helper_roles, Package::model_id));
+        options.expert_helper_pcis, options.expert_helper_roles, Package::model_id, sysfs_root));
     if (options.expert_flex_mirrors && (options.expert_helper_pcis.empty() ||
                                         (options.expert_residency.mode != ExpertResidency::Static &&
                                          options.expert_helper_pcis.size() != kMaxExpertHelpers))) {
