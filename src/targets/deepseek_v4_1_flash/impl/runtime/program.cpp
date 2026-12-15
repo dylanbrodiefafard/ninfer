@@ -1270,25 +1270,30 @@ void Program::copy_turn_checkpoint_rings(Lane lane) {
     if (dspark_) { dspark_->copy_rings(SlotImage::Checkpoint, lane, SlotImage::Live, lane, s); }
 }
 
-void Program::accept_prefill(Lane lane) {
+double Program::accept_prefill(Lane lane) {
     LaneControl& l = open_control(lane);
     if (!l.prefill_revocable) {
         throw std::logic_error("DeepSeek program: no prefill completion to accept");
     }
+    double settlement_seconds = 0.0;
     if (l.staged_checkpoint_history) {
         if (l.checkpoint) {
             // The caller has checked cancellation; the old image is no longer a rewind target.
-            cudaStream_t s = device_.stream;
+            using Clock        = std::chrono::steady_clock;
+            const auto started = Clock::now();
+            cudaStream_t s     = device_.stream;
             const RoundDrain drain(s, nullptr);
             copy_turn_checkpoint_rings(lane);
             state_->promote_pending(lane, s);
             CUDA_CHECK(cudaStreamSynchronize(s));
+            settlement_seconds = std::chrono::duration<double>(Clock::now() - started).count();
         }
         l.checkpoint         = l.position - 1;
         l.checkpoint_history = std::move(*l.staged_checkpoint_history);
         l.staged_checkpoint_history.reset();
     }
     l.prefill_revocable = false;
+    return settlement_seconds;
 }
 
 void Program::sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEvent_t masks_ready,

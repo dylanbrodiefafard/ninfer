@@ -24,43 +24,109 @@ HELPERS = ("0000:03:00.0", "0000:16:00.0")
 PORT = 18082
 
 
-def nvidia(query, deadline):
+def sample_time_left(sample_by):
+    remaining = sample_by - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("telemetry sample expired")
+    return remaining
+
+
+def nvidia(query, sample_by, lock_fds):
     return subprocess.check_output(
         ["nvidia-smi", "-i", UUID, query, "--format=csv,noheader,nounits"],
         text=True,
-        timeout=min(5, max(0, deadline - time.monotonic())),
+        timeout=sample_time_left(sample_by),
+        pass_fds=lock_fds,
     ).strip()
 
 
-def check_host_idle(deadline):
-    # Sample on the host under both locks. Counters cannot detect clients with no current work
-    # or significant VRAM use; the operator must still wait for the production reservation.
-    stop_by = min(deadline, time.monotonic() + 30)
-    idle_since = None
+def busy_devices(sample_by, lock_fds):
+    def counter(path):
+        sample_time_left(sample_by)
+        return int(path.read_text())
+
+    util = int(nvidia("--query-gpu=utilization.gpu", sample_by, lock_fds))
+    apps = nvidia("--query-compute-apps=pid", sample_by, lock_fds)
     busy = []
-    while time.monotonic() < stop_by:
-        util = int(nvidia("--query-gpu=utilization.gpu", stop_by))
-        apps = nvidia("--query-compute-apps=pid", stop_by)
-        busy = []
-        if not 0 <= util <= 5 or apps:
-            busy.append(f"{UUID}: utilization={util}%, compute PIDs={apps!r}")
-        for pci in HELPERS:
-            device = Path("/sys/bus/pci/devices") / pci
-            util = int((device / "gpu_busy_percent").read_text())
-            vram_bytes = int((device / "mem_info_vram_used").read_text())
-            if not 0 <= util <= 5 or not 0 <= vram_bytes < (1 << 30):
-                busy.append(f"{pci}: utilization={util}%, VRAM={vram_bytes} bytes")
-        now = time.monotonic()
-        if busy:
+    if not 0 <= util <= 5 or apps:
+        busy.append(f"{UUID}: utilization={util}%, compute PIDs={apps!r}")
+    for pci in HELPERS:
+        device = Path("/sys/bus/pci/devices") / pci
+        util = counter(device / "gpu_busy_percent")
+        vram_bytes = counter(device / "mem_info_vram_used")
+        if not 0 <= util <= 5 or not 0 <= vram_bytes < (1 << 30):
+            busy.append(f"{pci}: utilization={util}%, VRAM={vram_bytes} bytes")
+    return busy
+
+
+def check_host_idle(stop_by, lock_fds):
+    idle_since = None
+    previous_start = 0.0
+    detail = "idle interval incomplete"
+    while (started := time.monotonic()) < stop_by:
+        sample_by = min(started + 0.5, stop_by)
+        try:
+            busy = busy_devices(sample_by, lock_fds)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            detail = f"incomplete telemetry: {error}"
             idle_since = None
-        elif idle_since is None:
-            idle_since = now
-        elif now < stop_by and now - idle_since >= 5:
-            print(f"Host idle: {UUID} and AMD {', '.join(HELPERS)}", flush=True)
-            return
-        time.sleep(max(0, min(1, stop_by - now)))
-    detail = "; ".join(busy) if busy else "idle interval incomplete"
-    raise RuntimeError(f"GPUs did not stay idle for five seconds: {detail}")
+        else:
+            now = time.monotonic()
+            if now >= sample_by or busy:
+                detail = "late telemetry sample" if now >= sample_by else "; ".join(busy)
+                idle_since = None
+            else:
+                # Readings can fall anywhere between start and finish. Use the widest possible
+                # gap for cadence and the narrowest possible span for the five-second streak.
+                if idle_since is None or now - previous_start > 1.5:
+                    idle_since = now
+                elif started - idle_since >= 5:
+                    print(f"Host idle: {UUID} and AMD {', '.join(HELPERS)}", flush=True)
+                    return
+                previous_start = started
+                detail = "idle interval incomplete"
+        next_sample = started + 1
+        if next_sample >= stop_by:
+            break
+        time.sleep(max(0, next_sample - time.monotonic()))
+    raise SystemExit(f"GPUs did not stay idle for five seconds: {detail}")
+
+
+def host_preflight(deadline, lock_fds):
+    stop_by = min(deadline, time.monotonic() + 30)
+    expired = "Host idle preflight timed out; no GPU lock handoff"
+    if time.monotonic() >= stop_by:
+        raise SystemExit(expired)
+    # Keep the locked file descriptions in the worker (and any outstanding NVIDIA query).
+    # The launcher can leave at the deadline even if a driver read is uninterruptible.
+    worker = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            str(HERE / Path(__file__).name),
+            "--host-idle",
+            str(stop_by),
+            *map(str, lock_fds),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        pass_fds=lock_fds,
+        start_new_session=True,
+    )
+    with worker.stdout:
+        try:
+            output, _ = worker.communicate(timeout=max(0, stop_by - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise SystemExit(expired) from None
+    if time.monotonic() >= stop_by:
+        raise SystemExit(expired)
+    if worker.returncode != 0:
+        raise SystemExit(
+            output.strip() or f"Host idle probe exited with status {worker.returncode}"
+        )
+    print(output.strip(), flush=True)
 
 
 def check_port():
@@ -259,7 +325,7 @@ def launch(*, dry_run):
             str(WORK / "gpu_gates.sh"),
         ],
         container_here=CHECKOUT / "out/tmp-placement-ab",
-        preflight=lambda: check_host_idle(deadline),
+        preflight=lambda lock_fds: host_preflight(deadline, lock_fds),
         deadline=deadline,
     )
 
@@ -270,6 +336,8 @@ if __name__ == "__main__":
         check_port()
         command = ["bash", str(WORK / "gpu_gates.sh"), "--dry-run"]
         raise SystemExit(subprocess.run(command, check=False, timeout=20).returncode)
+    elif len(args) == 4 and args[0] == "--host-idle":
+        check_host_idle(float(args[1]), tuple(map(int, args[2:])))
     elif len(args) > 2 and args[0] == "--supervise":
         with socket.socket(fileno=int(os.environ.pop("NINFER_LOCK_WATCH_FD"))) as control:
             supervise(float(args[1]), args[2:], control)

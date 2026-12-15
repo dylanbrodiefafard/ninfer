@@ -48,6 +48,7 @@ def locked_exec(command, *, container_here=CONTAINER_HERE, preflight=None, deadl
 
     It inherits NINFER_LOCK_WATCH_FD, which reaches EOF if the host launcher goes away.
     It can send b"F" to fail the launcher early while it quarantines the locks.
+    If given, preflight receives both locked file descriptors before any handoff.
     """
     # Use a relative bind name on the host to stay within sockaddr_un's path limit.
     os.chdir(HERE)
@@ -59,7 +60,7 @@ def locked_exec(command, *, container_here=CONTAINER_HERE, preflight=None, deadl
             except BlockingIOError as error:
                 raise SystemExit(f"GPU lock is already held: {path}") from error
         if preflight is not None:
-            preflight()
+            preflight(tuple(lock.fileno() for lock in locks))
         directory = stack.enter_context(tempfile.TemporaryDirectory(dir=".", prefix=".locks-"))
         address = Path(directory).name + "/handoff"
         listener = stack.enter_context(socket.socket(socket.AF_UNIX))

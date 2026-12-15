@@ -59,14 +59,20 @@ python3 -I out/tmp-s33/gpu_run.py
 ```
 
 The launcher takes the 5090 queue lock, then the R9700 coordination lock, via
-[`locked_exec.py`](../tmp-placement-ab/locked_exec.py). While both are held it samples once per
-second on the host: the 5090 must have no `nvidia-smi` compute processes and utilization at most
-5%; each R9700 must have `gpu_busy_percent` at most 5 and `mem_info_vram_used` below 1 GiB. Any busy
-sample resets the five-second idle interval. An occupied lock, unavailable telemetry, or no idle
-interval within 30 seconds aborts. Counters are not a GPU file-descriptor audit; start only after
-the production reservation is released, and never stop an existing owner. The container inherits
-the **locked file descriptions**, not just lock names. One absolute monotonic deadline starts at
-host entry and bounds the lock handoff and Docker client wait. The container supervisor starts the
+[`locked_exec.py`](../tmp-placement-ab/locked_exec.py). A host worker inherits both locks and
+samples about once per second: the 5090 must have no `nvidia-smi` compute processes and utilization
+at most 5%; each R9700 must have `gpu_busy_percent` at most 5 and `mem_info_vram_used` below 1 GiB.
+Idle requires consecutive complete samples spanning at least five seconds. A busy or incomplete
+sample, a sample taking 0.5 seconds or longer, or a gap of more than 1.5 seconds (previous sample
+start to current finish) breaks the streak. Counters are not a GPU file-descriptor audit; start
+only after the production reservation is released, and never stop an existing owner.
+
+An occupied lock or preflight expiry aborts without handing off to Docker. The launcher waits
+at most 30 seconds for preflight, capped by the absolute monotonic deadline that starts at host
+entry. If a driver read stalls, the worker and any outstanding NVIDIA query keep the locks until
+they exit; the launcher does not wait beyond the deadline. On success the container inherits the
+**locked file descriptions**, not just lock names. The same absolute deadline bounds the lock
+handoff and Docker client wait. The container supervisor starts the
 whole gate in a private session and process group (`setsid`). On interruption, failure, host
 disconnect, or 16 seconds before the deadline, it
 signals the group (up to 8 seconds for TERM, then up to 7 seconds for KILL). It does not reap the
