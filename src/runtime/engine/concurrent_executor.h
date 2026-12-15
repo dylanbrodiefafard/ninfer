@@ -1947,12 +1947,19 @@ private:
         if (reason == FinishReason::None && close) {
             // The cap lowers the evidence threshold, but the native close still wins if
             // the caller stops on it or a replacement cannot be funded.
-            const auto& stops = request->options.stop.token_ids;
-            if (std::find(stops.begin(), stops.end(), *close) != stops.end() ||
-                (!detected && exclusions == 0) || !request->recovery_context ||
+            if ((!detected && exclusions == 0) || !request->recovery_context ||
                 !request->content.empty() || request->tool_escalation ||
                 request->recovery.attempts >= maximum_recovery_attempts() ||
                 request->budget->remaining() == 0) {
+                return false;
+            }
+            // The close can also complete a stop string by flushing pending reasoning bytes.
+            const auto decision =
+                request->output.preview(std::span(&*close, 1), request->budget->remaining(),
+                                        request->budget->limit_reason());
+            request->output.discard_preview();
+            if (decision.finish_reason == FinishReason::StopToken ||
+                decision.finish_reason == FinishReason::StopString) {
                 return false;
             }
             append_output(request, std::move(published));
@@ -2131,7 +2138,8 @@ private:
             complete_success(request, reason);
             return;
         }
-        if (request->reasoning_limit_recovery && request->output.tool_calls().empty() &&
+        const auto calls = request->output.tool_calls();
+        if (request->reasoning_limit_recovery && calls.empty() &&
             !request->output.has_answer_content()) {
             discard_replacement(request);
             recovery_exhausted(request,
@@ -2140,8 +2148,9 @@ private:
                                "reasoning_limit");
             return;
         }
-        if (request->capped_nudge_period != 0 && !request->output.has_answer_content() &&
-            request->content.empty() && reason == FinishReason::StopToken) {
+        if (request->capped_nudge_period != 0 && calls.empty() &&
+            !request->output.has_answer_content() && request->content.empty() &&
+            reason == FinishReason::StopToken) {
             discard_replacement(request);
             recovery_exhausted(request,
                                "capped nudge ended without an answer or complete tool call");
@@ -2149,7 +2158,7 @@ private:
         }
         if (request->nonthinking_recovery && request->recovery.attempts != 0 &&
             (reason == FinishReason::OutputLimit || reason == FinishReason::ContextCapacity) &&
-            request->output.tool_calls().empty() &&
+            calls.empty() &&
             std::none_of(request->withheld_replacement.begin(), request->withheld_replacement.end(),
                          [](const auto& delta) {
                              return delta.channel == OutputChannel::Content &&
@@ -2164,7 +2173,6 @@ private:
             return;
         }
         if (fail_repeated_content(request)) { return; }
-        const auto calls = request->output.tool_calls();
         const auto reasoning =
             std::string_view(request->reasoning).substr(request->recovery_reasoning_begin);
         auto proof        = tool_cycle_action(*request, calls, reasoning);

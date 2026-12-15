@@ -2369,6 +2369,83 @@ private:
     std::int32_t count_ = 0;
 };
 
+int run_capped_tool_nudge(Frontend& frontend) {
+    const auto call = [](char name) {
+        const auto markup =
+            std::string("<tool_call>\n<function=") + name + ">\n\n</function>\n</tool_call>";
+        std::vector<TokenId> tokens;
+        for (const unsigned char byte : markup) {
+            tokens.push_back(byte == '\n' ? 32 : 1000 + byte);
+        }
+        tokens.push_back(6); // Model EOS, not a caller stop.
+        return tokens;
+    };
+    const auto repeat = call('f');
+    enum class Case { Changed, Affirmed, Escalated };
+    int failures = 0;
+    for (const auto test_case : {Case::Changed, Case::Affirmed, Case::Escalated}) {
+        const unsigned count     = test_case == Case::Affirmed ? 3 : 6;
+        auto input               = thinking_input();
+        input.options.tool_jsons = {
+            R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}})",
+            R"({"type":"function","function":{"name":"g","parameters":{"type":"object","properties":{}}}})"};
+        for (unsigned i = 0; i < count; ++i) {
+            const auto id = "poll_" + std::to_string(i);
+            ninfer::ChatMessage turn;
+            turn.role = ninfer::ChatRole::Assistant;
+            turn.tool_calls.push_back({.id = id, .name = "f", .arguments_json = "{}"});
+            input.messages.push_back(std::move(turn));
+            ninfer::ChatMessage tool;
+            tool.role         = ninfer::ChatRole::Tool;
+            tool.tool_call_id = id;
+            tool.parts.push_back({.kind = ninfer::MessagePartKind::Text, .text = "pending"});
+            input.messages.push_back(std::move(tool));
+        }
+        ReasoningBoundaryProgram program;
+        program.lifecycle_retries = true;
+        program.script            = CacheCase::AdmitRamHit;
+        program.first_attempt     = {0, 248069};
+        program.first_attempt.insert(program.first_attempt.end(), repeat.begin(), repeat.end());
+        program.retry_attempts = {test_case == Case::Changed ? call('g') : repeat, {15, 6}};
+        ProbeLoaded loaded{frontend};
+        RecoveryProbe instance{.program = &program, .loaded = &loaded};
+        ninfer::runtime::ConcurrentExecutor<RecoveryProbe> executor(instance, engine_options());
+        auto prompt        = frontend.prepare(std::move(input));
+        const auto summary = prompt.summary();
+        ninfer::runtime::ResolvedRequestOptions options;
+        options.execution.allow_prefix_reuse      = false;
+        options.execution.requested_output_tokens = 256;
+        options.output.thinking_token_budget      = 1;
+        auto submission   = executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                                            ninfer::OutputDelivery::TerminalOnly);
+        const auto result = submission.wait(nullptr, {});
+        using ninfer::RecoveryOutcome;
+        const auto& recovery = result.recovery;
+        failures += check(result.finish_reason == FinishReason::StopToken &&
+                              result.generated_token_ids.back() == 6 && result.reasoning == "x" &&
+                              result.reasoning_limit.forced_closes == 1 && recovery.period == 1 &&
+                              recovery.count == count,
+                          "Qwen capped tool recovery lost EOS, analysis or its cycle proof");
+        if (test_case == Case::Escalated) {
+            failures += check(result.tool_calls.empty() && result.content == "answer" &&
+                                  recovery.outcome == RecoveryOutcome::ToolFreeAnswer &&
+                                  recovery.cause == "tool_loop_escalation" &&
+                                  recovery.attempts == 2 && recovery.discarded_tool_calls == 2,
+                              "Qwen capped nudge must escalate a six-cycle repeat at EOS");
+        } else {
+            const bool changed = test_case == Case::Changed;
+            failures += check(result.tool_calls.size() == 1 &&
+                                  result.tool_calls.front().name == (changed ? "g" : "f") &&
+                                  result.content.empty() &&
+                                  recovery.outcome == (changed ? RecoveryOutcome::Nudged
+                                                               : RecoveryOutcome::AffirmedRepeat) &&
+                                  recovery.attempts == 1 && recovery.discarded_tool_calls == 1,
+                              "Qwen capped nudge must publish changed or affirmed calls at EOS");
+        }
+    }
+    return failures;
+}
+
 int run_split_reasoning_marker_scores(Frontend& frontend) {
     class Sink final : public ninfer::OutputSink {
     public:
@@ -5676,6 +5753,7 @@ int main(int argc, char** argv) {
         failures += run_retained_reclaim(frontend, RetainedReclaimProgram::Case::PartialReuse);
         failures += run_admission_credit_eviction(frontend);
         failures += run_reasoning_budget_close(frontend);
+        failures += run_capped_tool_nudge(frontend);
         failures += run_split_reasoning_marker_scores(frontend);
         failures += run_reasoning_scores_across_retry(frontend);
         failures += run_limited_recovery_policy(frontend);
