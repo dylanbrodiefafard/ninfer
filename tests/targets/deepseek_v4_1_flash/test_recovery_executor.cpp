@@ -234,7 +234,7 @@ public:
 
     [[nodiscard]] bool can_admit_lane_after_retained_eviction(std::uint32_t lane,
                                                               const ScriptPlan& plan) const {
-        std::array<std::uint32_t, 2> victims{};
+        std::array<std::uint32_t, kLanes - 1> victims{};
         std::size_t count = 0;
         for (std::uint32_t other = 0; other < lane_count; ++other) {
             if (other != lane && has_retained_lane(other)) { victims[count++] = other; }
@@ -690,7 +690,7 @@ public:
 
 private:
     static constexpr std::uint32_t kVerifyWidth = 4;
-    static constexpr std::size_t kLanes         = 3;
+    static constexpr std::size_t kLanes         = 4;
     std::array<TokenId, kLanes * kVerifyWidth> sampled_{};
     std::array<std::int32_t, kLanes> row_counts_{};
     bool verifying_                = false;
@@ -1853,11 +1853,12 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
     const auto input = thinking_question();
     const auto expected =
         expected_retry(frontend, input, {}, rt::GenerationRecoveryNotice::ReasoningLimit, false);
-    const auto growth =
-        retry_page_growth(frontend.prepare(input).summary().prompt_tokens, expected, 1);
-    const auto peer        = plain_question("Work independently.");
-    const auto follow_up   = plain_question("Use the entire available pool.");
-    const auto peer_output = 1024U;
+    const auto prompt_tokens = frontend.prepare(input).summary().prompt_tokens;
+    const auto growth        = retry_page_growth(prompt_tokens, expected, 1);
+    const auto peer          = plain_question("Work independently.");
+    const auto competing     = plain_question("May I enter while the capture waits?");
+    const auto follow_up     = plain_question("Use the entire available pool.");
+    const auto peer_output   = 1024U;
     const auto peer_pages =
         pages_for(frontend.prepare(peer).summary().prompt_tokens + peer_output - 1);
     std::string cached_text;
@@ -1868,6 +1869,11 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
         pages_for(frontend.prepare(victim).summary().prompt_tokens + answer_tokens - 1);
     check(victim_pages >= growth.retry_pages - growth.original_pages,
           "the captured victim must have enough pages to cover growth");
+    // The competitor fits physically and uses exactly the remaining original entitlement,
+    // but it does not fit beside the pending replacement claim.
+    const auto competing_output = output_for_pages(frontend, competing, victim_pages);
+    check(growth.original_pages >= pages_for(prompt_tokens) + victim_pages,
+          "the competitor must fit physically without releasing the captured victim");
 
     enum class Case { ActiveShortage, Captured, Cancelled };
     for (const auto test_case : {Case::ActiveShortage, Case::Captured, Case::Cancelled}) {
@@ -1878,7 +1884,7 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
         ScriptProgram program;
         program.ram           = &ram;
         program.paged_context = true;
-        program.lane_count    = with_victim ? 3 : 2;
+        program.lane_count    = test_case == Case::Captured ? 4 : (with_victim ? 3 : 2);
         program.kv_pages = growth.original_pages + peer_pages + (with_victim ? victim_pages : 0);
         if (with_victim) { program.attempts.push_back(answer); }
         program.attempts.insert(program.attempts.end(), {{answer.front()}, reasoning, answer});
@@ -1891,6 +1897,7 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
         options.max_concurrency     = program.lane_count;
         options.max_context         = kContextCapacity;
         options.generation_recovery = true;
+        options.pending_timeout_ms  = 500;
         rt::ConcurrentExecutor<ScriptInstance> executor(instance, options,
                                                         rt::ReasoningLimitAction::Retry);
         const auto deadline  = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -1922,6 +1929,22 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
                       !ram.released_while_reading.load(),
                   "growth must wait for the victim's copy while the active peer runs");
             if (test_case == Case::Captured) {
+                auto head = submit_paged(executor, frontend, competing, competing_output);
+                const ninfer::CancellationView cancel_if_admitted([&] {
+                    if (executor.runtime_stats().running_requests == 3 || timed_out()) {
+                        // Settle the fence before cancelling an incorrectly admitted copy-hold.
+                        ram.capture_ready.store(true);
+                        return true;
+                    }
+                    return false;
+                });
+                try {
+                    (void)head.wait(nullptr, cancel_if_admitted);
+                    check(false, "the pending replacement claim must block fresh admission");
+                } catch (const ninfer::RequestError& error) {
+                    check(error.kind() == ninfer::RequestErrorKind::QueueTimeout,
+                          "the competing head must time out while the capture is pending");
+                }
                 ram.capture_ready.store(true);
                 const auto replacement = source.wait(nullptr, cancel);
                 check(replacement.content == "Four." && replacement.recovery.attempts == 1,

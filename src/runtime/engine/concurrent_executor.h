@@ -713,6 +713,7 @@ private:
         bool retained_reclaim_pending   = false;
         bool recovery_waiting_resources = false;
         ExecutionWindow recovery_window;
+        std::optional<AdmissionResources> pending_recovery_claim;
         std::uint32_t suspension_count  = 0;
         std::uint32_t resumed_at_output = 0;
         GenerationTimings suspended_timings;
@@ -1740,6 +1741,7 @@ private:
                 }
             }
             if (dest.reclaim == RetainedReclaim::Pending) {
+                request->pending_recovery_claim     = resources;
                 request->recovery_waiting_resources = true;
                 return;
             }
@@ -1766,6 +1768,7 @@ private:
                 request->lane = lane;
             }
             request->admission_resources = resources;
+            request->pending_recovery_claim.reset();
             if (isolate_tool_retry) {
                 request->recovery_source_retained = false;
                 request->edited_tool_retry        = true;
@@ -2831,6 +2834,19 @@ private:
         if (changed) { publish_runtime_stats(); }
     }
 
+    [[nodiscard]] static AdmissionResources current_entitlement(const Request& request) {
+        auto held = request.admission_resources;
+        if constexpr (kPoolFundedRecovery) {
+            if (request.pending_recovery_claim) {
+                // A replacement shares its original entitlement until the capture settles.
+                const auto& claim     = *request.pending_recovery_claim;
+                held.main_kv_pages    = std::max(held.main_kv_pages, claim.main_kv_pages);
+                held.backend_kv_pages = std::max(held.backend_kv_pages, claim.backend_kv_pages);
+            }
+        }
+        return held;
+    }
+
     struct ResourceTotals {
         std::uint64_t main    = 0;
         std::uint64_t backend = 0;
@@ -2848,8 +2864,8 @@ private:
             if (!request || request.get() == replaced ||
                 std::find(victims.begin(), victims.end(), request) != victims.end())
                 continue;
-            const auto& held =
-                request.get() == adjusted ? *adjusted_resources : request->admission_resources;
+            const auto held =
+                request.get() == adjusted ? *adjusted_resources : current_entitlement(*request);
             totals.main += held.main_kv_pages;
             totals.backend += held.backend_kv_pages;
             ++totals.lanes;
@@ -2867,6 +2883,11 @@ private:
         return totals.main <= admission_capacity_.main_kv_pages &&
                totals.backend <= admission_capacity_.backend_kv_pages &&
                totals.lanes <= admission_capacity_.active_lanes;
+    }
+
+    [[nodiscard]] bool ingress_entitlement_fits(const AdmissionResources& resources) const {
+        if constexpr (kPoolFundedRecovery) { return post_release_fits(resources, nullptr, {}); }
+        return true;
     }
 
     // Probe answers whether shrinking residents' unused windows to their floors could fund the
@@ -3365,7 +3386,7 @@ private:
             }
             active.requests[active.size++] = ActiveAdmissionSnapshot{
                 .request_id            = request->id,
-                .resources             = request->admission_resources,
+                .resources             = current_entitlement(*request),
                 .remaining_work_quanta = request->remaining_service_work,
                 .backfill_epoch        = request->backfill_epoch,
                 .backfill_class        = request->backfill_class,
@@ -4554,7 +4575,9 @@ private:
 
             std::optional<LaneChoice> head_lane;
             try {
-                head_lane = find_admission_lane(head);
+                if (ingress_entitlement_fits(head_base.admission)) {
+                    head_lane = find_admission_lane(head);
+                }
             } catch (...) {
                 (void)remove_pending_error(head, std::current_exception());
                 control_progress = true;
@@ -4619,6 +4642,7 @@ private:
                     continue;
                 }
 
+                if (!ingress_entitlement_fits(candidate_base.admission)) { continue; }
                 std::optional<LaneChoice> candidate_lane;
                 try {
                     candidate_lane = find_admission_lane(candidate);
@@ -4683,7 +4707,10 @@ private:
             if (request->prompt_summary.has_media) { return false; }
             try {
                 ensure_base_plan(request);
-                if (request->base_plan->summary().transient_bytes != 0) { return false; }
+                const auto& base = request->base_plan->summary();
+                if (base.transient_bytes != 0 || !ingress_entitlement_fits(base.admission)) {
+                    return false;
+                }
                 std::optional<LaneChoice> selected;
                 std::uint32_t selected_reuse = 0;
                 for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
