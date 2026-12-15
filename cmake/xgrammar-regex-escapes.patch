@@ -1,0 +1,30 @@
+--- a/regex_converter.cc
++++ b/regex_converter.cc
+@@ -153,6 +153,17 @@ std::string RegexConverter::HandleCharEscape() {
+       (current_[1] == 'x' && end_ - current_ < 4) || (current_[1] == 'c' && end_ - current_ < 3)) {
+     RaiseError("Escape sequence is not finished.");
+   }
++  // Regex hex escapes consume two digits, unlike EBNF's variable-width hex escapes.
++  if (current_[1] == 'x') {
++    const int high = current_[2] <= 0x7F ? HexCharToInt(static_cast<char>(current_[2])) : -1;
++    const int low = current_[3] <= 0x7F ? HexCharToInt(static_cast<char>(current_[3])) : -1;
++    if (high < 0 || low < 0) {
++      RaiseError("Invalid hexadecimal escape sequence.");
++    }
++    current_ += 4;
++    return EscapeString(high * 16 + low);
++  }
++
+   auto [codepoint, len] = ParseNextEscaped(current_, CUSTOM_ESCAPE_MAP);
+   if (codepoint != CharHandlingError::kInvalidEscape) {
+     current_ += len;
+@@ -211,7 +222,8 @@ std::string RegexConverter::HandleEscapeInCharClass() {
+     return R"(\x00-\x08\x0E-\x1F\x21-\x9F\xA1-\U0010FFFF)";
+   } else {
+     auto res = HandleCharEscape();
+-    if (res == "]" || res == "-") {
++    // An unescaped caret immediately after '[' would negate the EBNF class.
++    if (res == "]" || res == "-" || res == "^") {
+       return "\\" + res;
+     } else {
+       return res;
