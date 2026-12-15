@@ -694,19 +694,20 @@ int main() {
 
     ninfer::RecoveryEvent tool_rejection{.kind = ninfer::RecoveryEventKind::ToolGrammar};
     tool_rejection.tool_grammar =
-        ninfer::ToolGrammarDiagnostic{.cause          = ninfer::ToolGrammarIssue::SchemaInvalid,
-                                      .tool           = "check",
-                                      .parameter      = "action",
-                                      .detail         = "decoded string fails pattern",
-                                      .byte_offset    = 133,
-                                      .excerpt_offset = 101,
-                                      .excerpt        = "argument\ntext",
-                                      .token_ids      = {4, 17},
-                                      .token_text     = {"\\", "\n"},
-                                      .source         = ninfer::ToolTokenSource::Correction,
-                                      .mask_admitted  = true,
-                                      .attempt        = 2,
-                                      .outcome        = "recovered"};
+        ninfer::ToolGrammarDiagnostic{.cause             = ninfer::ToolGrammarIssue::SchemaInvalid,
+                                      .tool              = "check",
+                                      .parameter         = "action",
+                                      .detail            = "decoded string fails pattern",
+                                      .byte_offset       = 133,
+                                      .excerpt_offset    = 101,
+                                      .excerpt           = "argument\ntext",
+                                      .token_ids         = {4, 17},
+                                      .token_text        = {"\\", "\n"},
+                                      .source            = ninfer::ToolTokenSource::Correction,
+                                      .mask_admitted     = true,
+                                      .attempt           = 2,
+                                      .outcome           = "retried",
+                                      .retry_disposition = ninfer::ToolRetryDisposition::Replaced};
     const auto tool_json =
         Json::parse(format_recovery_event_json("serve-test", 4102, 7, tool_rejection));
     const auto console                     = format_recovery_event(7, tool_rejection);
@@ -718,7 +719,7 @@ int main() {
              {"excerpt", "argument\ntext"}, {"token_ids", {4, 17}},
              {"token_text", {"\\", "\n"}},  {"source", "dspark_correction"},
              {"mask_admitted", true},       {"attempt", 2},
-             {"outcome", "recovered"}};
+             {"outcome", "retried"},        {"retry_disposition", "replaced"}};
     failures += check(console.starts_with(tool_prefix) && console.find('\n') == std::string::npos &&
                           Json::parse(console.substr(tool_prefix.size())) == fields,
                       "console tool grammar diagnostic is one bounded, structured record");

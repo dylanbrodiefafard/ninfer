@@ -435,6 +435,20 @@ std::string_view tool_token_source(ninfer::ToolTokenSource source) noexcept {
     return "unknown";
 }
 
+std::string_view tool_retry_disposition(ninfer::ToolRetryDisposition disposition) noexcept {
+    switch (disposition) {
+    case ninfer::ToolRetryDisposition::Cancelled:
+        return "cancelled";
+    case ninfer::ToolRetryDisposition::Truncated:
+        return "truncated";
+    case ninfer::ToolRetryDisposition::Replaced:
+        return "replaced";
+    case ninfer::ToolRetryDisposition::Exhausted:
+        return "exhausted";
+    }
+    return "unknown";
+}
+
 Json tool_grammar_json(const ninfer::ToolGrammarDiagnostic& diagnostic) {
     return Json{
         {"cause", tool_grammar_cause(diagnostic.cause)},
@@ -450,7 +464,10 @@ Json tool_grammar_json(const ninfer::ToolGrammarDiagnostic& diagnostic) {
         {"mask_admitted",
          diagnostic.mask_admitted ? Json(*diagnostic.mask_admitted) : Json(nullptr)},
         {"attempt", diagnostic.attempt},
-        {"outcome", diagnostic.outcome}};
+        {"outcome", diagnostic.outcome},
+        {"retry_disposition", diagnostic.retry_disposition
+                                  ? Json(tool_retry_disposition(*diagnostic.retry_disposition))
+                                  : Json(nullptr)}};
 }
 
 } // namespace

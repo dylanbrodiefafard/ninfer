@@ -235,10 +235,12 @@ Masks of decode and the last prefill step are filled on the host while the forwa
 without constrained rows skip the exchange.
 
 Tool grammar failures and truncations emit one `tool_grammar` console and request JSONL record
-with the cause, tool, parameter, error and block byte offset, up to 2 KiB of DSML around that point,
-and the last 32 generated token IDs and their text. Where applicable it includes the live-mask
-verdict and whether the sampled token was plain decode, a DSpark draft, a correction, or a bonus.
-The record gives the attempt and recovery outcome. These diagnostics may contain generated tool
+with the cause, tool and parameter (each at most 256 bytes), a bounded reason and block byte
+offset, up to 2 KiB of DSML around that point, and the last 32 generated token IDs and their text.
+Where applicable it includes the live-mask verdict and whether the sampled token was plain decode,
+a DSpark draft, a correction, or a bonus. The record gives the attempt and its outcome; a rejection
+that queues a retry also gives the chain's terminal `retry_disposition`: `cancelled`, `truncated`,
+`replaced`, or `exhausted`. These diagnostics may contain generated tool
 arguments. The frontend also logs the schema hash, tool count and assertion placement on tool-set
 compilation, not on each request that hits the compiled set.
 
@@ -1442,7 +1444,7 @@ that server instance.
 | `request_rejected` | parsed request shape, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `reuse_source` (`none` / `vram_resident` / `host_ram` / `host_disk`), `context_checkpoint` (`restored_tokens` / `captured_tokens`), this request's phase clocks, `recovery` (including `cycle_exclusions`), complete speculative-decoding counters, `tool_call_count`, and `ignored_qwen_tool_call_names` (empty unless a tools-off completion contained parseable Qwen `<tool_call>` markup). Process KV occupancy and lifetime counters are not on this event |
 | `recovery` | one line per published engine recovery event: `request.id`, `kind`, raw `cause` (including exhausted detail), attempts, cycle exclusions, discarded tool calls and reasoning tokens, generated tokens, remaining tokens |
-| `tool_grammar` | one line per rejected or truncated DeepSeek tool block: `request.id`, failure cause, tool and parameter, error, byte and excerpt offsets, bounded block excerpt and token window, mask verdict, token source, attempt and outcome |
+| `tool_grammar` | one line per rejected or truncated DeepSeek tool block: `request.id`, failure cause, tool and parameter, error, byte and excerpt offsets, bounded block excerpt and token window, mask verdict, token source, attempt, outcome and retry disposition |
 | `request_error` | the resolved request configuration and generation error message |
 | `throughput` | interval token deltas and rates, scheduler occupancy including GPU KV pages and absolute `kv_cache_fallbacks`, interval `timings_seconds` for RAM/disk copy and disk `kv_disk_h2d`, and decode-round batch statistics |
 
