@@ -379,11 +379,13 @@ the incremental interval union counts overlapping windows only once. This is evi
 of repeated work, not a generated-reasoning length limit.
 The state resets on retry and cannot use original prompt tokens or another attempt.
 The frontend owns the original chat for recovery. A notice-only retry splices onto the resident
-prompt and closes the open think turn. A tool-loop retry re-renders history without the proved
-cycles' reasoning. Qwen and Flash-Next request a rewrite image at the exact last matching token
-before that edit, if reached during prefill. Planning reserves service work for two ordinary
-retries, at most one capped nudge and at most one terminal tool-free attempt. The spliced prompt must fit the context
-limit with the exact unspent output allowance. Qwen and Flash-Next keep their original retry
+prompt and closes the open think turn. Reasoning-backed tool retries and terminal escalation
+re-render history without the selected proof's reasoning. A polling nudge adds feedback without
+removing any historical reasoning; it preserves edits made by earlier attempts. Qwen and Flash-Next
+request a rewrite image at the exact last matching token before a history edit, if reached during
+prefill. Planning reserves service work for two ordinary retries, at most one capped nudge and at
+most one terminal tool-free attempt. The spliced prompt must fit the context limit with the exact
+unspent output allowance. Qwen and Flash-Next keep their original retry
 funding: without RAM they keep the admitted reservation as the retry's upper bound; with RAM they
 keep the lifetime completion envelope and fund a replacement window. Only DeepSeek opts into
 replacing its completion reservation against the shared pool. Before reclaiming pages, it checks
