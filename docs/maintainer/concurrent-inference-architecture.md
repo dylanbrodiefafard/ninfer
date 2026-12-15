@@ -382,18 +382,29 @@ The frontend owns the original chat for recovery. A notice-only retry splices on
 prompt and closes the open think turn. A tool-loop retry re-renders history without the proved
 cycles' reasoning. Qwen and Flash-Next request a rewrite image at the exact last matching token
 before that edit, if reached during prefill. Planning reserves service work for two ordinary
-retries and at most one final tool-loop intervention, each within the original
-context entitlement (consumed completion space can accommodate the notice). A
-repair must fit the original resource commitment and preserve the remaining
-output budget; otherwise recovery fails explicitly for that request.
+retries and at most one final tool-loop intervention. The spliced prompt must fit the context
+limit with the exact unspent output allowance. Qwen and Flash-Next keep their original retry
+funding: without RAM they keep the admitted reservation as the retry's upper bound; with RAM they
+keep the lifetime completion envelope and fund a replacement window. Only DeepSeek opts into
+replacing its completion reservation against the shared pool. Before reclaiming pages, it checks
+current peer entitlements and the protected head's shadow budget. A queued retry still holds its
+entitlement after trimming to its retained frontier. While a capture is pending, it also claims
+any growth needed by the replacement. DeepSeek head admission, backfill, and prefill interruption
+check this same entitlement ledger before looking for a physical lane. Physical funding credits
+the destination's own pages and can reclaim eligible idle retained state. The replacement is
+funded before prefill or a host restore hold; recovery waits for pending captures and distinguishes
+an unfundable KV reservation from loss of the remaining output allowance.
 
 At the committed round boundary the retry leaves the decode-ready set and keeps earlier feedback
 in its replacement prompt. A ready checkpoint whose tokens match that prompt's prefix is restored
 and the suffix is prefilled. An edited DeepSeek retry that misses its checkpoint can take an
 independent disposable lane, keeping the original for the client's unedited next turn. Without a
-funded spare lane, it attempts a complete RAM capture before replacing the original lane. The
-retry neither takes a new request admission nor trims at an arbitrary token. Retry queue entries are bounded by admitted slots and checked against current lane
-ownership. Other lanes still decode outside the exclusive retry prefill; a resident-miss
+funded spare lane, it attempts a complete RAM capture before replacing the original lane. If
+funding is rejected, the untouched continuation remains available to the client's next turn. A
+notice-only retry of a disposable DeepSeek turn forks its matching disposable frontier if a spare
+lane can be funded. Otherwise it rebuilds on its own lane, without reclaiming the writable
+ancestor it forked. The retry neither takes a new request admission nor trims at an arbitrary
+token. Retry queue entries are bounded by admitted slots and checked against current lane ownership. Other lanes still decode outside the exclusive retry prefill; a resident-miss
 host restore holds its lane in copy-hold like an admission, so they keep decoding while the
 RAM or disk image copies, and a failed host restore cold-prefills the same lane.
 
