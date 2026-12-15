@@ -283,8 +283,9 @@ preserves the count. A clean retry refunds the discarded reasoning allowance but
 total output tokens or completion usage. Parsed thinking output is required. Caller stops,
 cancellation and total output/context limits retain precedence. Once the cap forces the native
 reasoning close, the request preserves published analysis and disables ordinary clean retries and
-the polling nudge. Terminal tool-free escalation is the only retry exception. Cycle escape and
-framing repair remain active.
+the polling nudge. A proved repeat that would trigger a nudge or an ordinary duplicate-tool retry
+instead takes the terminal tool-free attempt, funded from the remaining output budget. Cycle
+escape and framing repair remain active.
 Omitting the option leaves reasoning unlimited within the total output/context budget.
 
 Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions. Use

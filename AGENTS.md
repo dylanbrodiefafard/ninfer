@@ -232,8 +232,9 @@ product. Optional reasoning-token budgets count newly committed reasoning body I
 A clean retry refunds discarded reasoning against that allowance, not against completion usage or
 the output limit. At the cap, sampling forces the native reasoning close; total output/context
 limits and caller stops retain precedence. After a forced close the attempt preserves published analysis
-and disables ordinary clean retries and the polling nudge. The terminal tool-free escalation is the
-only retry exception; cycle escape and framing repair remain active. Twenty reasoning-cycle
+and disables ordinary clean retries and the polling nudge. A matching tool-cycle proof that would
+trigger either intervention instead takes the terminal tool-free attempt; affirmed polls still publish.
+Cycle escape and framing repair remain active. Twenty reasoning-cycle
 exclusions in committed rounds of one attempt are sufficient for a repeated-reasoning retry below the
 cap when the frontend provides a text-only recovery context. On text-only parsed chats, two unchanged tool cycles with repeated reasoning or three
 unchanged tool cycles without it can prove a period of one to four rounds. At three to five cycles

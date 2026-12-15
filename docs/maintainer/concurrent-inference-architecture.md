@@ -426,9 +426,12 @@ the committed phase. At exhaustion the canonical close is an explicit token-doma
 its unmasked target logprob is retained separately from channel confidence records. Runtime
 preserves this OutputSession through KV suspension and records the forced token against the
 cumulative generated-token index. A discarded attempt's allowance is refunded, without refunding
-completion tokens. After a forced close the production policy forbids clean retries; explicit stops,
-cancellation and output/context ceilings remain authoritative. The internal
-Retry comparator is available to focused policy qualification and has no request-visible selector.
+completion tokens. After a forced close the production policy forbids ordinary clean retries.
+The executor promotes a selected polling nudge or duplicate retry to terminal tool-free escalation,
+keeping its proof and leaving affirmed polls unchanged. This attempt shares the remaining original
+output budget and cannot start without funding. Explicit stops, cancellation and output/context
+ceilings remain authoritative. The internal Retry comparator is available to focused policy
+qualification and has no request-visible selector.
 
 Replay recovery withholds a proved initial answer replay and keeps generated IDs charged.
 A repaired close cannot be replay evidence for another repair. Replacement prose is withheld
