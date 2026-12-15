@@ -2202,7 +2202,11 @@ performance gates.
 **Decision (2026-12-02; design, not an execution claim).** DeepSeek deploys on the RTX 5090
 (`P`) and **both** R9700s: `H1` is hot (Gen5 x8); `H2` is cold (Gen4 x4 through the chipset shared
 with the Engram SSD). Start from `plan_iq_helper_pair`; refuse if the durable inventory does not
-fit in VRAM. Static S10 is the control and default until the new paths qualify. Balance first
+fit in VRAM. Static S10 is the control and default until the new paths qualify.
+`NINFER_DEEPSEEK_STATIC_OWNER_MAP=ON` selects the experimental compiled `same_layer`
+map for static pair startup instead of S10. It is checked against the per-role byte budgets
+and the layer IQ strides; a map that does not fit fails startup, with no fallback. See the
+[ABBA runbook](../out/tmp-placement-ab/RUN.md) for the two-build comparison. Balance first
 with additional copies, then change durable ownership over longer periods if it improves the
 critical path. A swap is not required to redirect a route to a card that already has its record.
 
@@ -2276,7 +2280,9 @@ entries. These are single-record publish or retire steps, not an atomic three-wa
 `RoundSides` reports both helper roles independently of split rings: publication stamps, per-bank
 compact widths, bytes and SKIPs, per-helper service from acquired import through response
 publication, and primary local/ordered acquire wait and copy durations. Validate freshness and
-ordering per bank. Within poll/copy resolution, a material H2 wait identifies exposed H2; otherwise
+ordering per bank. On the static pair, `NINFER_DEEPSEEK_ROUND_TIMING` also reports per-shape
+p50/p90 for the round totals of the local expert span and each ordered acquire wait. The
+percentiles use CUDA stamps only, so missing hot split48 HIP stamps do not invalidate them. Within poll/copy resolution, a material H2 wait identifies exposed H2; otherwise
 a material H1 wait identifies exposed H1; neither wait exposes a helper. Ordered waits cannot
 measure the slack of the other sides. Calibrate relative readiness on rounds with material
 wait using same-device durations: subtract helper service from P's publication-to-ready interval,

@@ -81,8 +81,42 @@ void DecodeRoundTiming::enqueue_readback(const Forward& forward, std::int32_t co
                           row_bytes, kLayers, cudaMemcpyDeviceToHost, stream));
 }
 
+void DecodeRoundTiming::collect_pair_latency(eo::RoundShape shape,
+                                             std::span<const ExpertCudaRoundTimes, 2> stamps) {
+    auto& latency = pair_latency_[shape];
+    std::array<std::uint64_t, 3> ns{};
+    auto last = pair_last_acquire_ns_;
+    for (std::size_t layer = 0; layer < kLayers; ++layer) {
+        const auto& hot      = stamps[0].cuda[0][layer];
+        const auto& cold     = stamps[1].cuda[0][layer];
+        const auto published = std::max(hot.publish_end, cold.publish_end);
+        if (std::min(hot.publish_end, cold.publish_end) <= last || hot.acquire_start < published ||
+            hot.acquire_end < hot.acquire_start || cold.acquire_start < hot.acquire_end ||
+            cold.acquire_end < cold.acquire_start) {
+            ++latency.invalid;
+            return;
+        }
+        // Both banks publish before the shared and routed local experts. Only the hot acquire
+        // starts immediately after that branch; cold starts after hot's wait and staging.
+        ns[0] += hot.acquire_start - published;
+        ns[1] += hot.acquire_end - hot.acquire_start;
+        ns[2] += cold.acquire_end - cold.acquire_start;
+        last = cold.acquire_end;
+    }
+    // These spans use one clock and need no HIP import stamps, including on split48 hot imports.
+    pair_last_acquire_ns_ = last;
+    ++latency.valid;
+    for (std::size_t side = 0; side < ns.size(); ++side) {
+        ++latency.bins[side][std::min<std::uint64_t>(ns[side] / kBinNs, kOverflowBin)];
+    }
+}
+
 void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& helpers,
                                const ExpertPlacement& experts) {
+    const auto* stamps = static_cast<const ExpertCudaRoundTimes*>(stamps_.data());
+    if (bank_count_ == 2) {
+        collect_pair_latency(shape, std::span<const ExpertCudaRoundTimes, 2>(stamps, 2));
+    }
     const float replay_ms = timer_.elapsed_ms();
     const std::size_t routes_per_layer =
         static_cast<std::size_t>(shape.rows) * shape.width * kRoutes;
@@ -136,7 +170,6 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& 
                                              ops::iq_expert_record_bytes(expert_codecs(layer)));
     }
     tail.misses        = tail.lookups; // No cache for mapped IQ records.
-    const auto* stamps = static_cast<const ExpertCudaRoundTimes*>(stamps_.data());
     const auto collect = [&](std::size_t bank, const eo::ExpertHelper& helper,
                              const eo::TailDemand& demand) {
         auto& timing = banks_.at(bank);
@@ -177,6 +210,27 @@ void DecodeRoundTiming::write_report(std::ostream& out) const {
     }
     std::ostringstream report;
     report << std::fixed << std::setprecision(3);
+    for (const auto& [shape, timing] : pair_latency_) {
+        report << "round-timing-pair rows=" << shape.rows << " width=" << shape.width
+               << " valid=" << timing.valid << " invalid=" << timing.invalid;
+        constexpr std::array sides{"primary-local", "hot-wait", "cold-wait"};
+        for (std::size_t side = 0; timing.valid != 0 && side < sides.size(); ++side) {
+            const auto& bins       = timing.bins[side];
+            const auto quantile_us = [&](std::uint64_t rank) -> std::uint64_t {
+                std::uint64_t count = 0;
+                for (std::size_t bin = 0; bin < kOverflowBin; ++bin) {
+                    count += bins[bin];
+                    if (count >= rank) { return bin * kBinNs / 1'000; }
+                }
+                return kOverflowBin * kBinNs / 1'000;
+            };
+            report << ' ' << sides[side]
+                   << "-p50-us=" << quantile_us(timing.valid - timing.valid / 2) << ' '
+                   << sides[side] << "-p90-us=" << quantile_us(timing.valid - timing.valid / 10)
+                   << ' ' << sides[side] << "-overflow=" << bins.back();
+        }
+        report << '\n';
+    }
     for (const auto& [shape, stats] : tail_stats_) {
         report << "round-timing-tail rows=" << shape.rows << " width=" << shape.width
                << " zero-tail-rounds=" << stats.zero_tail_rounds << " zero-tail-replay-ms="
