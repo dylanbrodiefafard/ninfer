@@ -613,23 +613,6 @@ runtime::PublishedOutput OutputSession::commit_preview() noexcept {
     return std::exchange(impl_->preview_output, {});
 }
 
-runtime::PublishedOutput OutputSession::flush_retry_reasoning() {
-    runtime::PublishedOutput output;
-    if (!in_reasoning() || impl_->state.terminal) { return output; }
-
-    // While reasoning, finish can only release the parser's incomplete UTF-8
-    // suffix. Do not finish an answer or DSML block on a discarded attempt.
-    auto& state = impl_->state;
-    fi::OutputPublication tail;
-    state.parser.finish(tail);
-    auto& held = state.held[channel_index(OutputChannel::Reasoning)];
-    for (const auto& delta : tail.deltas) { held += delta.text; }
-    publish(output, OutputChannel::Reasoning, std::exchange(held, {}));
-    state.in_reasoning = false;
-    state.terminal     = true;
-    return output;
-}
-
 ReasoningReplayPublication OutputSession::filter_reasoning_replay(runtime::PublishedOutput output,
                                                                   FinishReason /*reason*/,
                                                                   bool /*caller_terminated*/) {

@@ -772,11 +772,12 @@ to consume the entire output budget; it is not recommended as a general cure for
 The startup log explicitly records when recovery is disabled.
 
 Published reasoning and its Chat Completions logprobs span recovery attempts in both the
-stream and the final response. A retry flushes pending reasoning text, replacing incomplete
-UTF-8 without scoring those tokens again. The inserted blank-line separator carries no token
-scores. Correlate attempts with the server's request-scoped recovery logs. A missing
-`prompt_tokens_details.ninfer.recovery` object does not establish zero cycle exclusions:
-that object reports discarded-generation retries, whereas cycle exclusions are logged.
+stream and the final response. A retry can discard held reasoning bytes, such as an incomplete
+UTF-8 character or a held stop or marker prefix. If a token's score was already published, it
+remains in the reasoning scores even though its held text never appears. The inserted blank-line
+separator carries no token scores. Use the server's request-scoped recovery logs to correlate
+attempts. A missing `prompt_tokens_details.ninfer.recovery` object does not establish zero cycle
+exclusions: that object reports discarded-generation retries, whereas cycle exclusions are logged.
 
 The server emits live `[req N] recovery` console records for streaming and non-streaming
 requests on all three HTTP surfaces. `retry_triggered` identifies causes such as

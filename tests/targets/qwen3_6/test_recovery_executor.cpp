@@ -1,8 +1,5 @@
 #include "runtime/engine/concurrent_executor.h"
 
-#include "serve/generation_output_handoff.h"
-#include "serve/openai_schema.h"
-
 #include "targets/qwen3_6/impl/frontend/test_access.h"
 #include "targets/qwen3_6/impl/frontend/tokenizer.h"
 #include "text/unicode.h"
@@ -2434,9 +2431,14 @@ int run_split_reasoning_marker_scores(Frontend& frontend) {
     return failures;
 }
 
-int run_chat_reasoning_score_handoff(Frontend& frontend) {
-    namespace serve           = ninfer::serve;
-    using Json                = nlohmann::json;
+int run_reasoning_scores_across_retry(Frontend& frontend) {
+    class Sink final : public ninfer::OutputSink {
+    public:
+        void publish(ninfer::OutputDelta delta) override { deltas.push_back(std::move(delta)); }
+
+        std::vector<ninfer::OutputDelta> deltas;
+    };
+
     constexpr auto exclusions = ninfer::runtime::kReasoningCycleRetryExclusions;
     constexpr auto budget     = exclusions + 2;
     int failures              = 0;
@@ -2479,69 +2481,49 @@ int run_chat_reasoning_score_handoff(Frontend& frontend) {
         if (!rejected_tool) { options.output.thinking_token_budget = budget; }
         auto submission = executor.submit(std::move(prompt), summary, 0.0, std::move(options),
                                           ninfer::OutputDelivery::Streaming);
-        auto sse_scores = Json::array();
-        std::vector<std::string> sse_answer_scores;
-        std::string sse_answer;
-        std::string sse_reasoning;
-        bool scored_empty          = false;
-        bool flushed_without_score = false;
-        bool scoreless_separator   = false;
-        serve::StreamSink stream;
-        stream.on_reasoning = [&](const std::string& text,
-                                  std::span<const serve::TokenLogprobEntry> entries) {
-            const auto chunk = serve::make_chat_chunk_reasoning("id", "m", 1, text, false, entries);
-            const auto choice  = Json::parse(std::string_view(chunk).substr(6)).at("choices").at(0);
-            const auto& scores = choice.at("logprobs").at("reasoning_content");
-            sse_reasoning += choice.at("delta").at("reasoning_content").get<std::string>();
-            for (const auto& score : scores) { sse_scores.push_back(score); }
-            scored_empty |= text.empty() && scores.size() == 1;
-            flushed_without_score |= text == "\ufffd" && scores.empty();
-            scoreless_separator |= text == "\n\n" && scores.empty();
-        };
-        stream.on_content = [&](const std::string& text,
-                                std::span<const serve::TokenLogprobEntry> entries) {
-            sse_answer += text;
-            for (const auto& entry : entries) { sse_answer_scores.push_back(entry.bytes); }
-        };
-        const auto token_bytes = [&](TokenId token) {
-            return std::string(frontend.token_bytes(token));
-        };
-        serve::GenerationOutputHandoff handoff(token_bytes, &stream, 1, {},
-                                               serve::ReasoningLogprobs::Report);
-        const auto result = submission.wait(&handoff, {});
-        serve::GenerationOutcome streamed;
-        handoff.finish_logprobs(result, streamed);
-        const serve::GenerationOutputHandoff nonstream(token_bytes, nullptr, 1, {},
-                                                       serve::ReasoningLogprobs::Report);
-        serve::GenerationOutcome final;
-        nonstream.finish_logprobs(result, final);
-        const auto response = Json::parse(serve::make_chat_completion_response(
-            "id", "m", 1, result.content, result.reasoning, "stop", {1, 1}, nullptr,
-            serve::ChatLogprobs{final.content_logprobs, final.reasoning_logprobs}));
-        const auto& scores  = response.at("choices").at(0).at("logprobs");
+        Sink sink;
+        const auto result = submission.wait(&sink, {});
+        std::string reasoning;
+        std::string answer;
+        std::vector<TokenId> reasoning_scores;
+        std::vector<TokenId> answer_scores;
+        bool scored_empty        = false;
+        bool scoreless_separator = false;
+        for (const auto& delta : sink.deltas) {
+            if (delta.channel == ninfer::OutputChannel::Reasoning) {
+                reasoning += delta.text;
+                for (const auto& score : delta.logprobs) {
+                    reasoning_scores.push_back(score.token);
+                }
+                scored_empty |= delta.text.empty() && delta.logprobs.size() == 1 &&
+                                delta.logprobs.front().token == 10;
+                scoreless_separator |= delta.text == "\n\n" && delta.logprobs.empty();
+            } else {
+                answer += delta.text;
+                for (const auto& score : delta.logprobs) { answer_scores.push_back(score.token); }
+            }
+        }
         failures += check(
             result.recovery.attempts == 1 && scoreless_separator && result.tool_calls.empty() &&
-                result.content == "answer" && sse_answer == result.content &&
-                sse_answer_scores == std::vector<std::string>{"answer"} &&
-                sse_reasoning == result.reasoning && streamed.reasoning_logprobs.empty() &&
-                sse_scores == scores.at("reasoning_content") && scores.at("content").size() == 1 &&
-                scores.at("content").at(0).at("token") == "answer",
-            "Chat handoff changed scored reasoning or leaked a discarded tail");
-        const auto body = [](const Json& score) { return score.at("token") == "x"; };
+                result.content == "answer" && answer == result.content &&
+                answer_scores == std::vector<TokenId>{15} && result.content_logprobs.size() == 1 &&
+                result.content_logprobs.front().token == 15 && reasoning == result.reasoning &&
+                std::ranges::equal(reasoning_scores, result.reasoning_logprobs, {}, std::identity{},
+                                   &ninfer::TokenLogprob::token),
+            "retry altered published scores or leaked a discarded answer or tool tail");
         if (rejected_tool) {
-            failures +=
-                check(result.recovery.discarded_tool_calls == 1 && sse_scores.size() == 4353 &&
-                          std::all_of(sse_scores.begin(), sse_scores.end(), body),
-                      "rejected tool or native framing entered Chat reasoning scores");
+            failures += check(result.recovery.discarded_tool_calls == 1 &&
+                                  reasoning_scores == std::vector<TokenId>(4353, 0),
+                              "rejected tool or native framing entered reasoning scores");
         } else {
-            failures += check(scored_empty && flushed_without_score &&
-                                  result.reasoning_limit.forced_closes == 1 &&
-                                  sse_scores.size() == exclusions + 1 + budget &&
-                                  sse_scores.at(exclusions).at("bytes") == Json::array({228}) &&
-                                  std::count_if(sse_scores.begin(), sse_scores.end(), body) ==
-                                      exclusions + budget &&
-                                  result.reasoning.find("\ufffd\n\n") != std::string::npos,
-                              "retry lost buffered UTF-8 or scored it twice or scored the close");
+            auto expected_scores = std::vector<TokenId>(exclusions, 0);
+            expected_scores.push_back(10);
+            expected_scores.insert(expected_scores.end(), budget, 0);
+            failures += check(scored_empty && result.reasoning_limit.forced_closes == 1 &&
+                                  reasoning_scores == expected_scores &&
+                                  reasoning == std::string(exclusions, 'x') + "\n\n" +
+                                                   std::string(budget, 'x'),
+                              "retry must discard held UTF-8 text without scoring it twice");
         }
     }
     return failures;
@@ -5695,7 +5677,7 @@ int main(int argc, char** argv) {
         failures += run_admission_credit_eviction(frontend);
         failures += run_reasoning_budget_close(frontend);
         failures += run_split_reasoning_marker_scores(frontend);
-        failures += run_chat_reasoning_score_handoff(frontend);
+        failures += run_reasoning_scores_across_retry(frontend);
         failures += run_limited_recovery_policy(frontend);
         failures += run_reasoning_budget_retry(frontend);
         failures += run_repeated_answer(frontend);

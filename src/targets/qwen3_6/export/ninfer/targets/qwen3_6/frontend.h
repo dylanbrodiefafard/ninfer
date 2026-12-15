@@ -86,8 +86,6 @@ public:
     // records with marker-only records held from earlier rounds.
     void settle_reasoning_logprobs(std::vector<TokenLogprob>& records);
     [[nodiscard]] runtime::PublishedOutput commit_preview() noexcept;
-    // Retires only the committed reasoning tail of an attempt being abandoned.
-    [[nodiscard]] runtime::PublishedOutput flush_retry_reasoning();
     // Once per committed round, after attaching logprobs. Holds only an exact initial
     // answer replay; caller stops/cancellation flush it. Generated tokens stay committed.
     [[nodiscard]] ReasoningReplayPublication
@@ -127,6 +125,10 @@ public:
 private:
     class Impl;
     explicit OutputSession(std::unique_ptr<Impl> impl) noexcept;
+    template <bool ScoreReasoning>
+    [[nodiscard]] runtime::OutputDecision preview_round(std::span<const TokenId> tokens,
+                                                        std::uint32_t budget_remaining,
+                                                        FinishReason limit_reason);
     std::unique_ptr<Impl> impl_;
 
     friend class Frontend;

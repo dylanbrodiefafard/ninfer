@@ -1837,7 +1837,6 @@ private:
         }
         published = std::move(reasoning);
         append_output(request, std::move(published));
-        append_output(request, request->output.flush_retry_reasoning());
         request->recovery.discarded_tool_calls +=
             static_cast<std::uint32_t>(request->output.tool_calls().size());
         request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
