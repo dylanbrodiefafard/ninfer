@@ -1319,11 +1319,19 @@ void replay_tiers(const char* artifact, const char* engram) {
         same(disk_frontier, frontier, "replay SSD versus the same VRAM frontier");
         same(disk_checkpoint, checkpoint, "replay SSD versus the same VRAM checkpoint");
     }
+    // The prefill mode is part of the SSD tier's target-state fingerprint, so a full-prefill Engine
+    // refuses to open the replay directory instead of reusing any entry in it.
     options.prefill_mode = ninfer::PrefillMode::Full;
-    ninfer::Engine full(options);
-    const auto miss =
-        run(full, disk.whole, greedy(kShortOutputs), "full-mode SSD negative control");
-    require(miss.reused_prompt_tokens == 0, "full prefill reused a replay SSD entry");
+    bool rejected        = false;
+    try {
+        const ninfer::Engine full(options);
+    } catch (const std::runtime_error& error) {
+        rejected =
+            std::string_view(error.what()).find("KV disk fingerprint mismatch: target_state") !=
+            std::string_view::npos;
+        if (!rejected) { throw; }
+    }
+    require(rejected, "full prefill opened a replay SSD directory");
 }
 
 void require_no_windows(ninfer::Engine& engine) {
