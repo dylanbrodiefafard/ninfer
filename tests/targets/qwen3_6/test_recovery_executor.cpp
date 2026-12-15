@@ -918,7 +918,7 @@ public:
 
     virtual void clear_suppressed_tokens_lane(std::uint32_t) {}
 
-    void set_typical_cycle_reasoning_lane(std::uint32_t, bool) {}
+    virtual void set_typical_cycle_reasoning_lane(std::uint32_t, bool) {}
 
     virtual void resolve_pending_batch(std::span<const std::uint32_t>,
                                        std::span<const std::uint32_t>,
@@ -975,7 +975,7 @@ const char* kExpectedTrace[] = {
     "abort",       "plan_cold", "start_prefill", "resolve_prefill",
 };
 
-struct RecoveryOutcome {
+struct ScriptedRecoveryOutcome {
     ninfer::GenerationResult result;
     double runtime_disk_h2d_seconds = 0;
     bool finished                   = false;
@@ -1019,7 +1019,7 @@ int fail_case(const ProbeProgram& program, bool ok, const char* message) {
     return 1;
 }
 
-int check_scripted_recovery(const ProbeProgram& program, const RecoveryOutcome& outcome) {
+int check_scripted_recovery(const ProbeProgram& program, const ScriptedRecoveryOutcome& outcome) {
     int failures = 0;
     if (!program.cache_write) {
         failures +=
@@ -1396,7 +1396,7 @@ int drive_scripted_recovery(ConcurrentExecutor<ProbeInstance>& executor) {
         }
     }
 
-    RecoveryOutcome outcome;
+    ScriptedRecoveryOutcome outcome;
     if (peer) {
         const auto peer_finish = wait_peer(peer);
         if (!peer_finish) {
@@ -2277,8 +2277,13 @@ public:
     std::vector<std::vector<TokenId>> retry_attempts;
     std::vector<ninfer::ResolvedSamplingParameters> attempt_sampling;
     std::atomic<std::uint32_t> active_attempt{0};
-    std::uint32_t retry_batch_limit = 0;
+    std::uint32_t retry_batch_limit         = 0;
+    std::uint32_t scripted_cycle_exclusions = 0;
     std::atomic<std::size_t> committed_tokens{0};
+
+    void set_typical_cycle_reasoning_lane(std::uint32_t, bool enabled) override {
+        cycle_escape_enabled_ = enabled;
+    }
 
     [[nodiscard]] PrefillStepResult start_prefill_lane(std::uint32_t, PreparedPrompt prompt,
                                                        ProbePlan plan, TransientRegion, PrefillPace,
@@ -2313,15 +2318,18 @@ public:
         }
         const auto remaining = current_.size() - emitted_;
         auto batch           = remaining <= 192 ? remaining : 64;
+        const bool excluded  = cycle_escape_enabled_ && emitted_ <= scripted_cycle_exclusions;
+        if (excluded) { batch = 1; }
         if (retry_batch_limit != 0 && prefill_count > 1) {
             batch = std::min<std::size_t>(batch, retry_batch_limit);
         }
         count_ = static_cast<std::int32_t>(
             std::min<std::size_t>(batch, budgets.front().generated_tokens_remaining));
         std::copy_n(current_.begin() + emitted_, count_, tokens_.begin());
-        return {.tokens     = std::span<const TokenId>(tokens_.data(), count_),
-                .row_counts = std::span<const std::int32_t>(&count_, 1),
-                .row_stride = static_cast<std::uint32_t>(count_)};
+        return {.tokens           = std::span<const TokenId>(tokens_.data(), count_),
+                .row_counts       = std::span<const std::int32_t>(&count_, 1),
+                .row_stride       = static_cast<std::uint32_t>(count_),
+                .cycle_exclusions = {excluded}};
     }
 
     void resolve_pending_batch(std::span<const std::uint32_t>,
@@ -2333,7 +2341,8 @@ public:
     }
 private:
     std::vector<TokenId> current_;
-    std::size_t emitted_ = 0;
+    bool cycle_escape_enabled_ = false;
+    std::size_t emitted_       = 0;
     std::array<TokenId, 192> tokens_{};
     std::int32_t count_ = 0;
 };
@@ -2469,6 +2478,7 @@ int run_reasoning_repetition_boundaries(Frontend& frontend) {
             }
             if (mode != Mode::Budget) { program.first_attempt.push_back(6); }
             if (mode == Mode::Media) {
+                program.scripted_cycle_exclusions = ninfer::runtime::kReasoningCycleRetryExclusions;
                 ninfer::MessagePart image;
                 image.kind               = ninfer::MessagePartKind::Media;
                 image.media.kind         = ninfer::MediaKind::Image;
@@ -2496,7 +2506,7 @@ int run_reasoning_repetition_boundaries(Frontend& frontend) {
             options.execution.requested_output_tokens = mode == Mode::Budget ? 4353 : 6000;
             if (mode == Mode::CallerToken) { options.stop.token_ids = {6}; }
             if (mode == Mode::CallerString) { options.stop.strings.push_back({.text = "answer"}); }
-            const bool should_fail  = mode == Mode::Budget || mode == Mode::Media;
+            const bool should_fail  = mode == Mode::Budget;
             const bool should_retry = mode == Mode::Close || mode == Mode::NaturalStop ||
                                       mode == Mode::Tool || mode == Mode::Greedy;
             auto submission =
@@ -2532,6 +2542,13 @@ int run_reasoning_repetition_boundaries(Frontend& frontend) {
                                   retry_prompt.find("NInfer did not execute this proposed call") ==
                                       std::string::npos,
                               "reasoning proof fabricated duplicate-call feedback");
+                }
+                if (mode == Mode::Media) {
+                    failures += check(
+                        result.recovery.cycle_exclusions == program.scripted_cycle_exclusions &&
+                            result.content == "answer" &&
+                            result.finish_reason == FinishReason::StopToken,
+                        "media must keep cycle escape without a text recovery context");
                 }
                 if (mode == Mode::CallerToken || mode == Mode::CallerString) {
                     failures += check(result.finish_reason == (mode == Mode::CallerToken

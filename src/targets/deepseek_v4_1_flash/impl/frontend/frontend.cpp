@@ -761,13 +761,14 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
 std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
     std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
-    std::span<const ChatMessage> prior_feedback, runtime::RecoveryOutputMode mode) const {
+    std::span<const ChatMessage> prior_feedback, runtime::RecoveryOutputMode mode,
+    runtime::ToolCycleMask edits) const {
     const bool text_only = mode == runtime::RecoveryOutputMode::TextOnly;
     if (text_only && enable_thinking) {
         throw std::invalid_argument("text-only retry cannot think");
     }
     if (recovery) {
-        if (auto rewritten = recovery->rewrite_recovery_chat(prior_feedback, insert)) {
+        if (auto rewritten = recovery->rewrite_recovery_chat(prior_feedback, insert, edits)) {
             const auto start = std::chrono::steady_clock::now();
             auto data        = std::make_unique<PreparedPromptData>(
                 encode_chat(*tokenizer_, std::move(*rewritten)));
@@ -839,9 +840,14 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
     // Each attempt appends one suffix; closing an open reasoning header takes the most tokens,
     // and either generation header takes two.
     std::uint64_t bound = prompt.token_ids().size();
-    if (maximum_attempts != 0 && context.has_repeated_tool_history()) {
-        bound = std::max(
-            bound, static_cast<std::uint64_t>(count_tokens(context.without_cycle_reasoning())));
+    if (maximum_attempts != 0) {
+        const auto periods = context.proved_periods();
+        for (std::size_t i = 0; i < periods.size(); ++i) {
+            if (!periods[i]) { continue; }
+            bound = std::max(bound,
+                             static_cast<std::uint64_t>(count_tokens(
+                                 context.without_cycle_reasoning(runtime::ToolCycleMask{1} << i))));
+        }
     }
     for (std::uint32_t attempt = 1; attempt <= maximum_attempts; ++attempt) {
         std::size_t longest = 0;

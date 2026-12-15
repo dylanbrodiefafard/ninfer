@@ -133,10 +133,9 @@ GenerationRecoveryContext::analyze(const PromptInput& input) {
         std::vector<const ChatMessage*> results;
     };
 
-    constexpr std::size_t maximum_period = 4;
     std::vector<Round> rounds;
     std::size_t end = input.messages.size();
-    while (end != 0 && rounds.size() < tool_escalation_repeat_count * maximum_period) {
+    while (end != 0 && rounds.size() < tool_escalation_repeat_count * kMaximumToolCyclePeriod) {
         const auto tool_end = end;
         while (end != 0 && input.messages[end - 1].role == ChatRole::Tool) { --end; }
         if (end == 0 || end == tool_end) { break; }
@@ -180,20 +179,16 @@ GenerationRecoveryContext::analyze(const PromptInput& input) {
         return true;
     };
     const auto record = [&](std::size_t period, std::uint32_t count, ReasoningMatch match) {
-        // Rounds are newest first: the next proposal repeats the oldest phase of the last cycle.
-        const auto& next            = *rounds[period - 1].assistant;
-        result->repeated_calls_     = next.tool_calls;
-        result->repeated_reasoning_ = count == 2 ? next.reasoning_content : std::string{};
-        result->reasoning_match_    = match;
-        result->tool_repeat_count_  = count;
-        result->cycle_assistants_.clear();
+        auto& proof = result->proofs_[period - 1];
+        proof.count = count;
+        proof.match = match;
         for (const Round& round : std::span(rounds).first(count * period)) {
-            result->cycle_assistants_.push_back(round.assistant - input.messages.data());
+            proof.assistants.push_back(round.assistant - input.messages.data());
         }
     };
-    // Prefer the shortest reasoning-free proof. Until it forms, keep the shortest
-    // two-cycle proof backed by reasoning in every phase.
-    for (std::size_t period = 1; 2 * period <= rounds.size(); ++period) {
+    // Overlapping suffixes can have different next phases and intervention strengths.
+    for (std::size_t period = 1; period <= kMaximumToolCyclePeriod && 2 * period <= rounds.size();
+         ++period) {
         const auto latest   = std::span(rounds).first(period);
         std::uint32_t count = 1;
         while (count < tool_escalation_repeat_count && (count + 1) * period <= rounds.size() &&
@@ -203,11 +198,9 @@ GenerationRecoveryContext::analyze(const PromptInput& input) {
         }
         if (count >= 3) {
             record(period, count, ReasoningMatch::Whole);
-            break;
-        }
-        if (count != 2 || result->has_repeated_tool_history() || !input.options.enable_thinking) {
             continue;
         }
+        if (count != 2 || !input.options.enable_thinking) { continue; }
         const auto match       = period > 1 ? ReasoningMatch::Whole
                                  : latest.front().assistant->tool_calls.size() > 1
                                      ? ReasoningMatch::WholeOrLongPassage
@@ -225,22 +218,60 @@ GenerationRecoveryContext::analyze(const PromptInput& input) {
     return result;
 }
 
-bool GenerationRecoveryContext::repeats(std::span<const ToolCall> calls,
-                                        std::string_view reasoning) const {
-    return has_repeated_tool_history() && calls.size() == repeated_calls_.size() &&
-           std::equal(calls.begin(), calls.end(), repeated_calls_.begin(), same_call) &&
-           (tool_repeat_count_ >= 3 ||
-            repeated_reasoning(reasoning, repeated_reasoning_, reasoning_match_));
+ToolCycleMask GenerationRecoveryContext::proved_periods() const noexcept {
+    ToolCycleMask periods;
+    for (std::size_t i = 0; i < proofs_.size(); ++i) { periods[i] = proofs_[i].count != 0; }
+    return periods;
 }
 
-ToolCycleAction GenerationRecoveryContext::tool_cycle_action(std::span<const ToolCall> calls,
-                                                             std::string_view reasoning,
-                                                             std::uint32_t attempts,
-                                                             bool nudged) const {
-    if (nudged || !repeats(calls, reasoning)) { return ToolCycleAction::Publish; }
-    if (tool_repeat_count_ >= tool_escalation_repeat_count) { return ToolCycleAction::Escalate; }
-    if (tool_repeat_count_ >= 3) { return ToolCycleAction::Nudge; }
-    return attempts >= maximum_attempts ? ToolCycleAction::Escalate : ToolCycleAction::Retry;
+ToolCycleDecision GenerationRecoveryContext::tool_cycle_action(std::span<const ToolCall> calls,
+                                                               std::string_view reasoning,
+                                                               std::uint32_t attempts,
+                                                               ToolCycleMask nudged) const {
+    ToolCycleDecision best;
+    for (std::size_t i = 0; i < proofs_.size(); ++i) {
+        const auto& proof = proofs_[i];
+        if (proof.count == 0) { continue; }
+        // Rounds are newest first, so the next phase is the oldest of the latest cycle.
+        const auto& next = input_.messages[proof.assistants[i]];
+        if (!std::ranges::equal(calls, next.tool_calls, same_call) ||
+            (proof.count == 2 &&
+             !repeated_reasoning(reasoning, next.reasoning_content, proof.match))) {
+            continue;
+        }
+        const auto action = proof.count >= tool_escalation_repeat_count ? ToolCycleAction::Escalate
+                            : nudged[i]                                 ? ToolCycleAction::Affirm
+                            : proof.count == 2
+                                ? (attempts >= maximum_attempts ? ToolCycleAction::Escalate
+                                                                : ToolCycleAction::Retry)
+                            : attempts < maximum_attempts ? ToolCycleAction::Nudge
+                                                          : ToolCycleAction::Publish;
+        // An affirmed poll is publishable even if the same batch matches another weak proof.
+        // A six-cycle match outranks reliance on exhausted retries. Keep the shortest period
+        // within each priority so an alias does not drive the edit.
+        if (proof.count >= tool_escalation_repeat_count) {
+            return {action, static_cast<std::uint32_t>(i + 1), proof.count};
+        }
+        const auto priority = [](ToolCycleAction candidate) {
+            switch (candidate) {
+            case ToolCycleAction::Escalate:
+                return 4;
+            case ToolCycleAction::Affirm:
+                return 3;
+            case ToolCycleAction::Nudge:
+                return 2;
+            case ToolCycleAction::Retry:
+                return 1;
+            case ToolCycleAction::Publish:
+                return 0;
+            }
+            return 0;
+        };
+        if (priority(action) > priority(best.action)) {
+            best = {action, static_cast<std::uint32_t>(i + 1), proof.count};
+        }
+    }
+    return best;
 }
 
 void append_recovery_feedback(std::vector<ChatMessage>& messages,
@@ -252,15 +283,21 @@ void append_recovery_feedback(std::vector<ChatMessage>& messages,
     messages.insert(messages.end(), insert.begin(), insert.end());
 }
 
-PromptInput GenerationRecoveryContext::without_cycle_reasoning() const {
+PromptInput GenerationRecoveryContext::without_cycle_reasoning(ToolCycleMask edits) const {
     PromptInput input = input_;
-    for (const auto index : cycle_assistants_) { input.messages[index].reasoning_content.clear(); }
+    for (std::size_t i = 0; i < proofs_.size(); ++i) {
+        if (!edits[i]) { continue; }
+        for (const auto index : proofs_[i].assistants) {
+            input.messages[index].reasoning_content.clear();
+        }
+    }
     return input;
 }
 
 std::optional<PromptInput>
 GenerationRecoveryContext::rewrite_recovery_chat(std::span<const ChatMessage> prior_feedback,
-                                                 std::span<const ChatMessage> insert) const {
+                                                 std::span<const ChatMessage> insert,
+                                                 ToolCycleMask edits) const {
     if (!has_repeated_tool_history() || insert.empty()) { return std::nullopt; }
     const auto rejected_batch = [](const ChatMessage& message) {
         return message.role == ChatRole::Assistant && !message.tool_calls.empty();
@@ -268,15 +305,16 @@ GenerationRecoveryContext::rewrite_recovery_chat(std::span<const ChatMessage> pr
     if (!rejected_batch(insert.front()) && !std::ranges::any_of(prior_feedback, rejected_batch)) {
         return std::nullopt;
     }
-    auto input = without_cycle_reasoning();
+    auto input = without_cycle_reasoning(edits);
     input.messages.insert(input.messages.end(), prior_feedback.begin(), prior_feedback.end());
     append_recovery_feedback(input.messages, insert);
     return input;
 }
 
-std::vector<ChatMessage>
-GenerationRecoveryContext::recovery_insert(std::span<const ToolCall> calls, std::uint32_t attempt,
-                                           GenerationRecoveryNotice reason) const {
+std::vector<ChatMessage> GenerationRecoveryContext::recovery_insert(std::span<const ToolCall> calls,
+                                                                    std::uint32_t attempt,
+                                                                    GenerationRecoveryNotice reason,
+                                                                    std::uint32_t period) const {
     if (attempt == 0 || attempt > attempt_bound()) {
         throw std::invalid_argument("invalid bounded generation recovery attempt");
     }
@@ -318,14 +356,18 @@ GenerationRecoveryContext::recovery_insert(std::span<const ToolCall> calls, std:
     }
     ChatMessage candidate;
     candidate.role = ChatRole::Assistant;
-    if (calls.size() != repeated_calls_.size() || calls.empty() ||
-        !std::equal(calls.begin(), calls.end(), repeated_calls_.begin(), same_call)) {
+    if (period == 0 || period > proofs_.size() || proofs_[period - 1].count == 0) {
+        throw std::invalid_argument("rejected tool feedback requires a proved period");
+    }
+    const auto& proof          = proofs_[period - 1];
+    const auto& repeated_calls = input_.messages[proof.assistants[period - 1]].tool_calls;
+    if (!std::ranges::equal(calls, repeated_calls, same_call)) {
         throw std::invalid_argument(
             "rejected tool feedback requires the known repeated call batch");
     }
     // The proof already matched represented argument values. Reuse its fixed ordered
     // batch rather than copying arbitrary generated JSON formatting into the suffix.
-    candidate.tool_calls = repeated_calls_;
+    candidate.tool_calls = repeated_calls;
     for (std::size_t i = 0; i < candidate.tool_calls.size(); ++i) {
         candidate.tool_calls[i].id =
             "ninfer_rejected_" + std::to_string(attempt) + "_" + std::to_string(i);
@@ -340,7 +382,7 @@ GenerationRecoveryContext::recovery_insert(std::span<const ToolCall> calls, std:
         if (reason == GenerationRecoveryNotice::ToolLoopNudge) {
             return "NInfer did not execute this proposed call. The same calls returned identical "
                    "results " +
-                   std::to_string(tool_repeat_count_) +
+                   std::to_string(proof.count) +
                    " times. Do not repeat them. Take the next step of the task: delegate if "
                    "appropriate, change approach, or answer with what is known. Repeat a call "
                    "only when polling for a result that is expected to change.";
@@ -371,12 +413,15 @@ GenerationRecoveryContext::recovery_insert_variants(std::uint32_t attempt) const
           GenerationRecoveryNotice::ReasoningReplay, GenerationRecoveryNotice::RepeatedContent}) {
         variants.push_back(recovery_insert({}, attempt, notice));
     }
-    if (has_repeated_tool_history()) {
-        const auto notice = tool_repeat_count_ >= 3 ? GenerationRecoveryNotice::ToolLoopNudge
-                                                    : GenerationRecoveryNotice::RepeatedReasoning;
-        variants.push_back(recovery_insert(repeated_calls_, attempt, notice));
-        variants.push_back(recovery_insert(repeated_calls_, attempt,
-                                           GenerationRecoveryNotice::ToolLoopEscalation));
+    for (std::uint32_t period = 1; period <= proofs_.size(); ++period) {
+        const auto& proof = proofs_[period - 1];
+        if (proof.count == 0) { continue; }
+        const auto& calls = input_.messages[proof.assistants[period - 1]].tool_calls;
+        const auto notice = proof.count >= 3 ? GenerationRecoveryNotice::ToolLoopNudge
+                                             : GenerationRecoveryNotice::RepeatedReasoning;
+        variants.push_back(recovery_insert(calls, attempt, notice, period));
+        variants.push_back(
+            recovery_insert(calls, attempt, GenerationRecoveryNotice::ToolLoopEscalation, period));
     }
     return variants;
 }

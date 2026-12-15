@@ -59,8 +59,14 @@ int main() {
     check(context && context->has_repeated_tool_history(),
           "confirmed unchanged repeated tool/reasoning was not detected");
     if (!context) { return 1; }
+    using ninfer::runtime::ToolCycleAction;
+    using ninfer::runtime::ToolCycleMask;
+    const auto repeats = [](const auto& proof, std::span<const ToolCall> calls,
+                            std::string_view text) {
+        return proof->tool_cycle_action(calls, text, 0, {}).action != ToolCycleAction::Publish;
+    };
     const auto calls = input.messages[3].tool_calls;
-    check(context->repeats(calls, reasoning),
+    check(repeats(context, calls, reasoning),
           "canonical argument ordering changed duplicate identity");
     // A completed duplicate remains evidence, but explicit caller termination
     // wins over retry/exhaustion. Model EOS alone must still permit recovery.
@@ -85,12 +91,12 @@ int main() {
             generation_recovery_allowed_at_finish(FinishReason::ContextCapacity, generated,
                                                   caller_stop),
         "a repeated passage at the budget boundary bypassed recovery exhaustion");
-    check(!context->repeats(calls,
-                            "The user requested a fresh verification after changing the file."),
+    check(!repeats(context, calls,
+                   "The user requested a fresh verification after changing the file."),
           "a repeated call without repeated reasoning triggered recovery");
     auto different_range              = calls;
     different_range[0].arguments_json = R"({"filePath":"a.cpp","limit":100,"offset":101})";
-    check(!context->repeats(different_range, reasoning), "reading a new range triggered recovery");
+    check(!repeats(context, different_range, reasoning), "reading a new range triggered recovery");
     auto changed                          = input;
     changed.messages.back().parts[0].text = "changed file";
     check(!GenerationRecoveryContext::analyze(changed)->has_repeated_tool_history(),
@@ -133,17 +139,17 @@ int main() {
     const auto cycle_context = GenerationRecoveryContext::analyze(cycle);
     const auto next_calls    = cycle.messages[1].tool_calls;
     check(cycle_context->has_repeated_tool_history() &&
-              cycle_context->repeats(next_calls, "Line7271: " + reasoning),
+              repeats(cycle_context, next_calls, "Line7271: " + reasoning),
           "four-read unchanged cycle with different numbers escaped recovery");
-    check(!cycle_context->repeats(next_calls, cycle.messages[1].reasoning_content +
-                                                  " New evidence changes this decision."),
+    check(!repeats(cycle_context, next_calls,
+                   cycle.messages[1].reasoning_content + " New evidence changes this decision."),
           "new substantive reasoning was ignored by the multi-round proof");
     auto mixed_calls = next_calls;
     mixed_calls.push_back(ToolCall{.id = "new", .name = "edit", .arguments_json = R"({"x":1})"});
-    check(!cycle_context->repeats(mixed_calls, cycle.messages[1].reasoning_content),
+    check(!repeats(cycle_context, mixed_calls, cycle.messages[1].reasoning_content),
           "a novel call in the proposed batch was discarded with a repeated read");
     check(
-        !cycle_context->repeats(cycle.messages[3].tool_calls, cycle.messages[1].reasoning_content),
+        !repeats(cycle_context, cycle.messages[3].tool_calls, cycle.messages[1].reasoning_content),
         "an out-of-phase call was mistaken for the next cycle round");
     auto changed_cycle                       = cycle;
     changed_cycle.messages[10].parts[0].text = "new external result";
@@ -153,10 +159,10 @@ int main() {
     changed_cycle.messages.insert(changed_cycle.messages.begin() + 9, user);
     check(!GenerationRecoveryContext::analyze(changed_cycle)->has_repeated_tool_history(),
           "a user instruction between cycles was crossed");
-    using ninfer::runtime::ToolCycleAction;
-    check(context->tool_repeat_count() == 2 &&
-              context->tool_cycle_action(calls, reasoning, 1, false) == ToolCycleAction::Retry &&
-              context->tool_cycle_action(calls, reasoning, 2, false) == ToolCycleAction::Escalate,
+    const auto retry = context->tool_cycle_action(calls, reasoning, 1, {});
+    check(retry.count == 2 && retry.period == 1 && retry.action == ToolCycleAction::Retry &&
+              context->tool_cycle_action(calls, reasoning, 2, {}).action ==
+                  ToolCycleAction::Escalate,
           "reasoning-backed proof did not escalate after both clean retries");
     for (const int period : {1, 2, 4}) {
         auto history = cycle;
@@ -174,14 +180,17 @@ int main() {
             const auto proof     = GenerationRecoveryContext::analyze(history);
             const auto& proposal = history.messages[1].tool_calls;
             const auto count     = repeat < 3 ? 0U : static_cast<unsigned>(std::min(repeat, 6));
-            check(proof->tool_repeat_count() == count, "wrong trailing tool repeat count");
-            const auto action = repeat < 3   ? ToolCycleAction::Publish
-                                : repeat < 6 ? ToolCycleAction::Nudge
-                                             : ToolCycleAction::Escalate;
-            check(proof->tool_cycle_action(proposal, "", 0, false) == action,
-                  "reasoning-free proof chose the wrong action");
+            const auto action    = repeat < 3   ? ToolCycleAction::Publish
+                                   : repeat < 6 ? ToolCycleAction::Nudge
+                                                : ToolCycleAction::Escalate;
+            const auto selected  = proof->tool_cycle_action(proposal, "", 0, {});
+            check(selected.action == action && selected.count == count &&
+                      selected.period == (count == 0 ? 0U : static_cast<unsigned>(period)),
+                  "reasoning-free proof chose the wrong action, period or count");
             if (repeat == 3) {
-                check(proof->tool_cycle_action(proposal, "", 1, true) == ToolCycleAction::Publish,
+                const auto nudged = ToolCycleMask{1} << (period - 1);
+                check(proof->tool_cycle_action(proposal, "", 1, nudged).action ==
+                          ToolCycleAction::Affirm,
                       "an affirmed poll did not disarm the proof");
                 auto broken = history;
                 broken.messages.back().parts[0].text += " Changed.";
@@ -194,11 +203,59 @@ int main() {
                       "reasoning-free proof crossed a user turn");
                 broken                         = history;
                 broken.options.enable_thinking = false;
-                check(GenerationRecoveryContext::analyze(broken)->tool_repeat_count() == 3,
+                check(GenerationRecoveryContext::analyze(broken)
+                              ->tool_cycle_action(proposal, "", 0, {})
+                              .count == 3,
                       "a non-thinking tool chat lost its reasoning-free proof");
             }
         }
     }
+    const auto history_with_phases = [&](std::span<const int> phases, int cycles) {
+        auto history = input;
+        history.messages.resize(1);
+        for (int repeat = 0; repeat < cycles; ++repeat) {
+            for (const int phase : phases) {
+                auto assistant      = input.messages[1];
+                auto result         = input.messages[2];
+                auto& call          = assistant.tool_calls.front();
+                call.arguments_json = std::to_string(phase);
+                call.id             = std::to_string(history.messages.size());
+                result.tool_call_id = call.id;
+                history.messages.push_back(std::move(assistant));
+                history.messages.push_back(std::move(result));
+            }
+        }
+        return history;
+    };
+    for (const int cycles : {2, 3}) {
+        const auto long_cycle = history_with_phases(std::array{0, 1, 2, 3, 4}, cycles);
+        check(!GenerationRecoveryContext::analyze(long_cycle)->has_repeated_tool_history(),
+              "non-aliased period five established a tool proof");
+    }
+    const auto overlap        = history_with_phases(std::array{1, 0, 0, 0}, 6);
+    const auto overlapping    = GenerationRecoveryContext::analyze(overlap);
+    const auto short_proposal = overlap.messages[3].tool_calls;
+    const auto short_proof    = overlapping->tool_cycle_action(short_proposal, "", 0, {});
+    const auto long_proof =
+        overlapping->tool_cycle_action(overlap.messages[1].tool_calls, "", 1, ToolCycleMask{1});
+    check(short_proof.action == ToolCycleAction::Nudge && short_proof.period == 1 &&
+              short_proof.count == 3 && long_proof.action == ToolCycleAction::Escalate &&
+              long_proof.period == 4 && long_proof.count == 6,
+          "a short, nudged suffix masked the overlapping escalation");
+    auto matching_overlap = overlap;
+    for (std::size_t round = 0; round < 24; round += 4) {
+        matching_overlap.messages[1 + 2 * round].tool_calls.front().arguments_json = "0";
+        matching_overlap.messages[2 + 2 * round].parts.front().text = "a different phase result";
+    }
+    const auto same_batch = GenerationRecoveryContext::analyze(matching_overlap);
+    const auto stronger   = same_batch->tool_cycle_action(short_proposal, "", 1, ToolCycleMask{1});
+    check(stronger.action == ToolCycleAction::Escalate && stronger.period == 4 &&
+              stronger.count == 6,
+          "an affirmed short proof hid a matching six-cycle escalation");
+    const auto edited =
+        overlapping->without_cycle_reasoning(ToolCycleMask{1} << (long_proof.period - 1));
+    check(edited.messages[1].reasoning_content.empty(),
+          "escalation edited only the shorter suffix");
     // Multiple calls in a round are matched by ID to results; result ordering
     // does not change the batch, but every call must have exactly one result.
     auto batch = input;
@@ -224,7 +281,7 @@ int main() {
         }
     }
     auto batch_context = GenerationRecoveryContext::analyze(batch);
-    check(batch_context->repeats(batch.messages[1].tool_calls, reasoning),
+    check(repeats(batch_context, batch.messages[1].tool_calls, reasoning),
           "completed multi-call round or reordered associated results escaped recovery");
     auto counted_batch     = batch;
     const auto enumeration = [](int first) {
@@ -237,11 +294,11 @@ int main() {
     counted_batch.messages[1].reasoning_content = "An initial inspection. " + enumeration(700);
     counted_batch.messages[4].reasoning_content = "Return to prior output. " + enumeration(1000);
     const auto counted                          = GenerationRecoveryContext::analyze(counted_batch);
-    check(counted->repeats(counted_batch.messages[4].tool_calls,
-                           "A third introduction. " + enumeration(1500)),
+    check(repeats(counted, counted_batch.messages[4].tool_calls,
+                  "A third introduction. " + enumeration(1500)),
           "a near-total repeated passage with changing line numbers failed the batch proof");
-    check(!counted->repeats(counted_batch.messages[4].tool_calls,
-                            std::string(300, 'x') + " " + reasoning + reasoning),
+    check(!repeats(counted, counted_batch.messages[4].tool_calls,
+                   std::string(300, 'x') + " " + reasoning + reasoning),
           "otherwise new analysis satisfied the near-total batch proof");
     batch.messages.back().tool_call_id = "missing";
     check(!GenerationRecoveryContext::analyze(batch)->has_repeated_tool_history(),
@@ -277,7 +334,8 @@ int main() {
     proposed[0].id             = "old0";
     proposed[1].id             = "old1";
     proposed[0].arguments_json = R"({ "limit" : 100, "filePath" : "a.cpp" })";
-    const auto rejected        = batch_context->recovery_insert(proposed, 2);
+    const auto rejected        = batch_context->recovery_insert(
+        proposed, 2, ninfer::runtime::GenerationRecoveryNotice::RepeatedReasoning, 1);
     check(rejected[0].tool_calls[0].arguments_json ==
               batch_context->input().messages[1].tool_calls[0].arguments_json,
           "generated duplicate argument formatting changed the bounded feedback payload");

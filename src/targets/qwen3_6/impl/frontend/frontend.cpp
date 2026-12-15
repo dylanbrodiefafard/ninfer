@@ -354,17 +354,25 @@ std::unique_ptr<PreparedPromptData> make_text_prompt_data(fi::EncodedChat encode
 void plan_cycle_rewrite(PreparedPromptData& data, const fi::Tokenizer& tokenizer,
                         const fi::CompiledChatTemplate& chat_template,
                         const runtime::GenerationRecoveryContext& context) {
-    if (!context.has_repeated_tool_history()) { return; }
-    auto input           = context.without_cycle_reasoning();
-    const auto rendered  = chat_template.render(convert_messages(std::move(input.messages)),
-                                                render_options(input.options));
-    const auto rewritten = tokenizer.encode(rendered.text, {}, rendered.literal_spans);
-    data.recovery_rewritten_base_tokens      = checked_token_count(rewritten.size());
-    const auto [original_end, rewritten_end] = std::ranges::mismatch(data.token_ids, rewritten);
-    const auto frontier = static_cast<std::uint32_t>(original_end - data.token_ids.begin());
-    if (frontier != 0 && rewritten_end != rewritten.end()) {
-        data.identity.rewrite_checkpoint =
-            RewriteCheckpointSpec{.kind = RewriteCheckpointKind::TurnClosure, .frontier = frontier};
+    const auto periods = context.proved_periods();
+    std::optional<std::uint32_t> frontier;
+    for (std::size_t i = 0; i < periods.size(); ++i) {
+        if (!periods[i]) { continue; }
+        auto input           = context.without_cycle_reasoning(runtime::ToolCycleMask{1} << i);
+        const auto rendered  = chat_template.render(convert_messages(std::move(input.messages)),
+                                                    render_options(input.options));
+        const auto rewritten = tokenizer.encode(rendered.text, {}, rendered.literal_spans);
+        data.recovery_rewritten_base_tokens = std::max(
+            data.recovery_rewritten_base_tokens.value_or(0), checked_token_count(rewritten.size()));
+        const auto [original_end, rewritten_end] = std::ranges::mismatch(data.token_ids, rewritten);
+        if (rewritten_end != rewritten.end()) {
+            const auto shared = static_cast<std::uint32_t>(original_end - data.token_ids.begin());
+            frontier          = std::min(frontier.value_or(shared), shared);
+        }
+    }
+    if (frontier && *frontier != 0) {
+        data.identity.rewrite_checkpoint = RewriteCheckpointSpec{
+            .kind = RewriteCheckpointKind::TurnClosure, .frontier = *frontier};
     }
 }
 
@@ -1989,7 +1997,8 @@ Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt,
 std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
     std::shared_ptr<const runtime::GenerationRecoveryContext> recovery, bool enable_thinking,
-    std::span<const ChatMessage> prior_feedback, runtime::RecoveryOutputMode mode) const {
+    std::span<const ChatMessage> prior_feedback, runtime::RecoveryOutputMode mode,
+    runtime::ToolCycleMask edits) const {
     const bool text_only = mode == runtime::RecoveryOutputMode::TextOnly;
     if (text_only && enable_thinking) {
         throw std::invalid_argument("text-only retry cannot think");
@@ -1997,7 +2006,7 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     if (impl_ == nullptr || insert.empty()) { return std::nullopt; }
     try {
         if (recovery) {
-            if (auto rewritten = recovery->rewrite_recovery_chat(prior_feedback, insert)) {
+            if (auto rewritten = recovery->rewrite_recovery_chat(prior_feedback, insert, edits)) {
                 const auto start            = Clock::now();
                 auto options                = render_options(rewritten->options);
                 options.generation_thinking = enable_thinking;

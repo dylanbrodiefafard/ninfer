@@ -3802,10 +3802,14 @@ int test_official_recovery_splice() {
         const auto cycle_frontend   = FrontendFactory::create_component(owned, false);
         const auto cyclic_prompt    = cycle_frontend.prepare(input);
         const auto& cyclic_data     = FrontendFactory::inspect(cyclic_prompt);
-        const auto rejected         = cycle->recovery_insert(input.messages[4].tool_calls, 1);
-        const auto spliced = cycle_frontend.splice_recovery_prompt(cyclic_data.token_ids, input,
-                                                                   rejected, cycle, true);
-        auto edited        = input;
+        const auto rejected =
+            cycle->recovery_insert(input.messages[4].tool_calls, 1,
+                                   ninfer::runtime::GenerationRecoveryNotice::RepeatedReasoning, 1);
+        using ninfer::runtime::RecoveryOutputMode;
+        const auto spliced =
+            cycle_frontend.splice_recovery_prompt(cyclic_data.token_ids, input, rejected, cycle,
+                                                  true, {}, RecoveryOutputMode::Native, {1});
+        auto edited = input;
         edited.messages[2].reasoning_content.clear();
         edited.messages[4].reasoning_content.clear();
         edited.messages.insert(edited.messages.end(), rejected.begin(), rejected.end());
@@ -3819,8 +3823,8 @@ int test_official_recovery_splice() {
                           divergence - cyclic_prompt.token_ids().begin(),
                   "cycle surgery differed from the native render or captured the wrong prefix");
         const auto next_notice = cycle->recovery_insert({}, 2);
-        const auto stacked =
-            cycle_frontend.splice_recovery_prompt({}, input, next_notice, cycle, true, rejected);
+        const auto stacked     = cycle_frontend.splice_recovery_prompt(
+            {}, input, next_notice, cycle, true, rejected, RecoveryOutputMode::Native, {1});
         edited.messages.push_back(ninfer::ChatMessage{.role = ninfer::ChatRole::Assistant});
         edited.messages.insert(edited.messages.end(), next_notice.begin(), next_notice.end());
         const auto native_stacked = cycle_frontend.prepare(edited);
@@ -3844,14 +3848,16 @@ int test_official_recovery_splice() {
             using enum ninfer::runtime::GenerationRecoveryNotice;
             const auto proof    = ninfer::runtime::GenerationRecoveryContext::analyze(poll);
             const auto feedback = proof->recovery_insert(
-                poll.messages[4].tool_calls, 1, escalate ? ToolLoopEscalation : ToolLoopNudge);
+                poll.messages[4].tool_calls, 1, escalate ? ToolLoopEscalation : ToolLoopNudge, 1);
             const auto attempt = cycle_frontend.splice_recovery_prompt(
                 {}, poll, feedback, proof, !escalate, {},
-                escalate ? ninfer::runtime::RecoveryOutputMode::TextOnly
-                         : ninfer::runtime::RecoveryOutputMode::Native);
+                escalate ? RecoveryOutputMode::TextOnly : RecoveryOutputMode::Native,
+                ninfer::runtime::ToolCycleMask{escalate ? 1ULL : 0ULL});
             auto conversation = poll;
-            for (std::size_t index = 2; index < conversation.messages.size(); index += 2) {
-                conversation.messages[index].reasoning_content.clear();
+            if (escalate) {
+                for (std::size_t index = 2; index < conversation.messages.size(); index += 2) {
+                    conversation.messages[index].reasoning_content.clear();
+                }
             }
             conversation.messages.insert(conversation.messages.end(), feedback.begin(),
                                          feedback.end());

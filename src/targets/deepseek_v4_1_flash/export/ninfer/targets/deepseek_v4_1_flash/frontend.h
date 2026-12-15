@@ -250,11 +250,13 @@ public:
      * it requires a non-thinking generation header. Returns nullopt if the required framing or
      * insert cannot be rendered.
      */
-    [[nodiscard]] std::optional<PreparedPrompt> splice_recovery_prompt(
-        std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
-        std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
-        std::span<const ChatMessage> prior_feedback = {},
-        runtime::RecoveryOutputMode mode            = runtime::RecoveryOutputMode::Native) const;
+    [[nodiscard]] std::optional<PreparedPrompt>
+    splice_recovery_prompt(std::vector<TokenId> prefix, const PromptInput& source,
+                           std::span<const ChatMessage> insert,
+                           std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
+                           std::span<const ChatMessage> prior_feedback = {},
+                           runtime::RecoveryOutputMode mode = runtime::RecoveryOutputMode::Native,
+                           runtime::ToolCycleMask edits     = {}) const;
     // An upper bound of the prompt tokens of `prompt` after `maximum_attempts` splices with the
     // context's feedback variants (the generated tokens a splice drops are not counted).
     // std::invalid_argument for more attempts than the context allows or a prompt without an open

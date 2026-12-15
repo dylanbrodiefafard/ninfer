@@ -605,7 +605,7 @@ private:
                 if constexpr (kGenerationRecovery) {
                     recovery_context = output.generation_recovery_context();
                 }
-                guard_repeated_reasoning = true;
+                guard_repeated_reasoning = recovery_context != nullptr;
                 guard_repeated_content   = true;
             }
         }
@@ -649,9 +649,13 @@ private:
         GenerationRecoveryStats recovery;
         std::uint32_t cycle_exclusions         = 0;
         std::uint32_t attempt_cycle_exclusions = 0;
-        bool tool_nudged                       = false;
-        bool tool_escalation                   = false;
-        bool edited_tool_retry                 = false;
+        std::array<std::size_t, 3> exclusion_positions{};
+        ToolCycleMask nudged_tool_proofs;
+        ToolCycleMask tool_history_edits;
+        bool tool_escalation   = false;
+        bool edited_tool_retry = false;
+        // The request still occupies the retained source while reclaim may be reading its KV.
+        bool recovery_source_retained = false;
         std::string recovery_cause;
         std::optional<ResolvedSamplingParameters> recovery_sampling;
         bool recovery_pending = false;
@@ -769,6 +773,7 @@ private:
         std::uint64_t ram_entry_id        = 0;
         bool ram_claimed                  = false;
         bool ram_consumed                 = false;
+        CacheReadIntent ram_read_intent   = CacheReadIntent::Consume;
         bool disk_hit                     = false;
         std::uint64_t disk_entry_id       = 0;
         bool disk_claimed                 = false;
@@ -1044,11 +1049,13 @@ private:
 
     void publish_recovery(const std::shared_ptr<Request>& request, RecoveryEventKind kind,
                           std::string_view cause) {
-        RecoveryEvent event{.kind                 = kind,
-                            .cause                = std::string(cause),
-                            .attempts             = request->recovery.attempts,
-                            .cycle_exclusions     = request->cycle_exclusions,
-                            .discarded_tool_calls = request->recovery.discarded_tool_calls,
+        RecoveryEvent event{.kind                     = kind,
+                            .attempt_cycle_exclusions = request->attempt_cycle_exclusions,
+                            .exclusion_positions      = request->exclusion_positions,
+                            .cause                    = std::string(cause),
+                            .attempts                 = request->recovery.attempts,
+                            .cycle_exclusions         = request->cycle_exclusions,
+                            .discarded_tool_calls     = request->recovery.discarded_tool_calls,
                             .discarded_reasoning_tokens =
                                 request->recovery.discarded_reasoning_tokens,
                             .framing_repairs          = request->recovery.framing_repairs,
@@ -1188,10 +1195,12 @@ private:
 
     void recovery_exhausted(const std::shared_ptr<Request>& request, const std::string& detail,
                             std::string_view cause = {}) {
+        request->recovery.outcome = RecoveryOutcome::Exhausted;
+        request->recovery.cause   = cause.empty() ? request->recovery_cause : std::string(cause);
         publish_recovery(request, RecoveryEventKind::Exhausted,
                          cause.empty() ? detail : std::string(cause));
         const auto lane = *request->lane;
-        instance_.program->abort_lane(lane);
+        if (!request->recovery_source_retained) { instance_.program->abort_lane(lane); }
         if (prefill_lane_ && *prefill_lane_ == lane) {
             instance_.request_memory.deactivate();
             prefill_lane_.reset();
@@ -1269,7 +1278,8 @@ private:
     // Returns false on a disk claim miss, before anything is held.
     [[nodiscard]] bool hold_recovery_restore(const std::shared_ptr<Request>& request,
                                              std::uint32_t lane, bool ram, Plan host_plan,
-                                             BasePlan& base, std::uint8_t stale_retries = 0) {
+                                             BasePlan& base, CacheReadIntent read_intent,
+                                             std::uint8_t stale_retries = 0) {
         const RequestPlanSummary summary = host_plan.summary();
         if (ram) {
             instance_.program->claim_ram_entry(summary.ram_entry_id);
@@ -1295,6 +1305,7 @@ private:
             .ram_hit                = ram,
             .ram_entry_id           = ram ? summary.ram_entry_id : 0,
             .ram_claimed            = ram,
+            .ram_read_intent        = read_intent,
             .disk_hit               = !ram,
             .disk_entry_id          = ram ? 0 : summary.disk_entry_id,
             .disk_claimed           = !ram,
@@ -1319,19 +1330,20 @@ private:
         }
     }
 
-    [[nodiscard]] ToolCycleAction tool_cycle_action(const Request& request,
-                                                    std::span<const ToolCall> calls,
-                                                    std::string_view reasoning) const {
+    [[nodiscard]] ToolCycleDecision tool_cycle_action(const Request& request,
+                                                      std::span<const ToolCall> calls,
+                                                      std::string_view reasoning) const {
         if constexpr (kGenerationRecovery) {
             if (generation_recovery_ && request.recovery_context) {
                 return request.recovery_context->tool_cycle_action(
-                    calls, reasoning, request.recovery.attempts, request.tool_nudged);
+                    calls, reasoning, request.recovery.attempts, request.nudged_tool_proofs);
             }
         }
-        return ToolCycleAction::Publish;
+        return {};
     }
 
     void queue_recovery(const std::shared_ptr<Request>& request) {
+        invalidate_lane_plans(*request->lane);
         request->decode_ready     = false;
         request->recovery_pending = true;
         recovery_queue_.push_back(request);
@@ -1391,6 +1403,12 @@ private:
     // One retry from its committed lane. The lane, prompt, and output session are mutated
     // in stages, so any exception leaves cleanup to the caller's per-request boundary.
     void start_recovery_attempt(const std::shared_ptr<Request>& request, std::uint32_t lane) {
+        // Do not re-render a long retry prompt every decode round while its source is in flight.
+        if (request->recovery_source_retained && reclaim_saved(lane) &&
+            !instance_.program->kv_ram_copies_ready()) {
+            if (!nothing_else_runnable()) { return; }
+            instance_.program->wait_kv_ram_copies();
+        }
         const auto attempt                  = request->recovery.attempts + 1;
         auto execution                      = request->options.execution;
         execution.requested_output_tokens   = request->budget->remaining();
@@ -1407,7 +1425,6 @@ private:
         const bool reuse_enabled = execution.allow_prefix_reuse && !execution.force_cold_prefill;
         bool lane_retained =
             !chunked_execution_ && reuse_enabled && instance_.program->retain_reusable_lane(lane);
-        invalidate_lane_plans(lane);
         release_planning_state(request);
 
         const auto started = Clock::now();
@@ -1417,7 +1434,8 @@ private:
                                  ? request->output.tool_calls()
                                  : std::span<const ToolCall>{};
         std::vector<TokenId> prefix;
-        // A rejected batch is re-rendered from the edited conversation, not from resident IDs.
+        // The frontends re-render rejected batches in their native format. A first nudge
+        // retains the original history, so the normal exact suffix path can reuse its KV.
         if (calls.empty()) {
             std::uint32_t ignored_frontier = 0;
             const bool copied              = instance_.program->copy_reusable_prompt(
@@ -1442,14 +1460,16 @@ private:
             : request->recovery_cause == "reasoning_limit"  ? RecoveryNotice::ReasoningLimit
             : request->recovery_cause == "reasoning_replay" ? RecoveryNotice::ReasoningReplay
             : request->recovery_cause == "repeated_content" ? RecoveryNotice::RepeatedContent
-                                                            : RecoveryNotice::RepeatedReasoning);
+                                                            : RecoveryNotice::RepeatedReasoning,
+            request->recovery.period);
         auto spliced = instance_.loaded->frontend.splice_recovery_prompt(
             std::move(prefix), request->recovery_context->input(), insert,
             request->recovery_context,
             request->recovery_context->input().options.enable_thinking &&
                 !request->nonthinking_recovery,
             request->prior_recovery_feedback,
-            request->tool_escalation ? RecoveryOutputMode::TextOnly : RecoveryOutputMode::Native);
+            request->tool_escalation ? RecoveryOutputMode::TextOnly : RecoveryOutputMode::Native,
+            request->tool_history_edits);
         request->recovery.prepare_seconds +=
             std::chrono::duration<double>(Clock::now() - started).count();
 
@@ -1496,7 +1516,8 @@ private:
                 (request->edited_tool_retry || !calls.empty())) {
                 // A retry with an exact resident suffix can keep the source's turn checkpoint.
                 // Otherwise do not let the edited conversation replace the original cache entry.
-                isolate_tool_retry = request->edited_tool_retry || !lane_retained;
+                isolate_tool_retry = request->edited_tool_retry || !lane_retained ||
+                                     request->recovery_source_retained;
                 if (!isolate_tool_retry) {
                     lane_plan = instance_.program->plan_request_for_lane(lane, *spliced, base);
                     isolate_tool_retry = lane_plan->summary().reusable_prompt_tokens == 0 ||
@@ -1580,14 +1601,14 @@ private:
             return;
         }
         if (request->cancelled.load(std::memory_order_acquire)) {
-            release_recovery_lane(lane);
-            complete_cancelled(request);
+            cancel_lane(lane);
             return;
         }
 
         const auto previous    = instance_.program->generation_timings_lane(lane);
         const auto speculative = instance_.program->speculative_stats_lane(lane);
         if (isolate_tool_retry) {
+            request->recovery_source_retained = instance_.program->has_retained_lane(lane);
             const auto dest =
                 fund_edited_tool_retry(lane, base.summary().admission, !request->edited_tool_retry);
             if (dest.reclaim == RetainedReclaim::Pending) {
@@ -1604,7 +1625,8 @@ private:
                 lane          = dest.lane;
                 request->lane = lane;
             }
-            request->edited_tool_retry = true;
+            request->recovery_source_retained = false;
+            request->edited_tool_retry        = true;
         }
         std::optional<Plan> ram_plan;
         std::optional<Plan> disk_plan;
@@ -1641,8 +1663,14 @@ private:
         request->resident_prompt_tokens   = spliced_tokens;
         request->recovery.attempts        = attempt;
         request->recovery.tool_free_retry = request->tool_escalation;
+        request->recovery.outcome         = request->recovery_cause == "tool_loop_nudge"
+                                                ? RecoveryOutcome::Nudged
+                                                : RecoveryOutcome::Retried;
+        request->recovery.cause           = request->recovery_cause;
         request->recovery_sampling        = execution.sampling;
         request->recovery_pending         = false;
+        request->attempt_cycle_exclusions = 0;
+        request->exclusion_positions      = {};
         publish_recovery(request, RecoveryEventKind::RetryStarted, request->recovery_cause);
         // The failed attempt may end mid-word. Keep it visible, but do not
         // concatenate the new attempt onto that unfinished word in SSE/JSON.
@@ -1653,7 +1681,6 @@ private:
         }
         request->recovery_reasoning_begin = request->reasoning.size();
         request->reasoning_cycle          = {};
-        request->attempt_cycle_exclusions = 0;
         request->content_cycle            = {};
         request->guard_repeated_content   = generation_recovery_;
         request->stop_suppression_active  = !request->output.model_stop_tokens_allowed();
@@ -1671,7 +1698,8 @@ private:
             const bool ram = decision.route == Route::HostRam;
             if (!hold_recovery_restore(
                     request, lane, ram,
-                    ram ? std::move(ram_plan.value()) : std::move(disk_plan.value()), base)) {
+                    ram ? std::move(ram_plan.value()) : std::move(disk_plan.value()), base,
+                    execution.cache_write ? CacheReadIntent::Consume : CacheReadIntent::Fork)) {
                 recovery_cold_prefill(request, lane, base);
             }
             return;
@@ -1729,6 +1757,10 @@ private:
             static_cast<std::uint32_t>(request->output.tool_calls().size());
         request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
         request->recovery_cause = cause;
+        if (!request->tool_escalation) {
+            request->recovery.period = 0;
+            request->recovery.count  = 0;
+        }
         if (clean_retries_forbidden(*request)) {
             recovery_exhausted(
                 request, "invalid continuation; clean retry is disabled by the reasoning limit",
@@ -1840,6 +1872,10 @@ private:
                 }
                 if (fail_repeated_content(request)) { return; }
             }
+            if ((reason == FinishReason::StopToken || reason == FinishReason::StopString) &&
+                request->output.has_answer_content()) {
+                request->recovery.outcome = RecoveryOutcome::ToolFreeAnswer;
+            }
             complete_success(request, reason);
             return;
         }
@@ -1885,14 +1921,22 @@ private:
         const auto calls = request->output.tool_calls();
         const auto reasoning =
             std::string_view(request->reasoning).substr(request->recovery_reasoning_begin);
-        const auto action = tool_cycle_action(*request, calls, reasoning);
-        if (action != ToolCycleAction::Publish) {
+        const auto [action, period, count] = tool_cycle_action(*request, calls, reasoning);
+        if (action == ToolCycleAction::Affirm) {
+            request->recovery.outcome = RecoveryOutcome::AffirmedRepeat;
+            request->recovery.cause   = "tool_loop_nudge";
+            request->recovery.period  = period;
+            request->recovery.count   = count;
+        } else if (action != ToolCycleAction::Publish) {
+            request->recovery.period = period;
+            request->recovery.count  = count;
             discard_replacement(request);
             request->recovery.discarded_tool_calls += static_cast<std::uint32_t>(calls.size());
             request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
             request->recovery_cause = action == ToolCycleAction::Escalate ? "tool_loop_escalation"
                                       : action == ToolCycleAction::Nudge  ? "tool_loop_nudge"
                                                                           : "duplicate_tool_call";
+            // The terminal text-only attempt is the only retry allowed after a forced close.
             if (action != ToolCycleAction::Escalate && clean_retries_forbidden(*request)) {
                 recovery_exhausted(
                     request, "repeated tool cycle; clean retry is disabled by the reasoning limit",
@@ -1904,7 +1948,11 @@ private:
                 recovery_exhausted(request, "no retry or output-token budget remains");
                 return;
             }
-            request->tool_nudged     = action == ToolCycleAction::Nudge;
+            if (action == ToolCycleAction::Nudge) {
+                request->nudged_tool_proofs.set(period - 1);
+            } else {
+                request->tool_history_edits.set(period - 1);
+            }
             request->tool_escalation = action == ToolCycleAction::Escalate;
             request->nonthinking_recovery |= request->tool_escalation;
             queue_recovery(request);
@@ -2014,8 +2062,10 @@ private:
     }
 
     void remove_completed_slot(std::uint32_t lane) {
+        // A cancelled recovery can hand an unchanged source back to retention. Preserve
+        // its reclaim ticket so admission polls the same save before reusing the pages.
+        if (!slots_[lane]->recovery_source_retained) { invalidate_lane_plans(lane); }
         slots_[lane].reset();
-        invalidate_lane_plans(lane);
     }
 
     void consume_service_work(const std::shared_ptr<Request>& request, std::uint64_t work) {
@@ -2059,6 +2109,10 @@ private:
     void cancel_lane(std::uint32_t lane) {
         const std::shared_ptr<Request> request = slots_[lane];
         if (copy_hold_ && copy_hold_->lane == lane) { drain_copy_hold_before_abort(); }
+        if (request->recovery_source_retained) {
+            complete_cancelled(request);
+            return;
+        }
         if (request->decode_ready) {
             if (!instance_.program->retain_reusable_lane(lane)) {
                 instance_.program->abort_lane(lane);
@@ -2080,7 +2134,7 @@ private:
     void retain_active_lanes_for_shutdown(std::uint32_t held_lane) noexcept {
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& request = slots_[lane];
-            if (request == nullptr || held_lane == lane ||
+            if (request == nullptr || held_lane == lane || request->recovery_source_retained ||
                 (live_transfer_ && live_transfer_->request == request)) {
                 continue;
             }
@@ -2276,7 +2330,7 @@ private:
     // A retained lane whose current continuation a reclaim has already saved. Its plan version
     // changes whenever the lane is reused, released or restored into, which voids the mark.
     [[nodiscard]] bool reclaim_saved(std::uint32_t lane) const noexcept {
-        return reclaim_capture_versions_[lane] == lane_plan_versions_[lane] + 1;
+        return reclaim_captures_[lane].version == lane_plan_versions_[lane] + 1;
     }
 
     // Funds `resources` on `lane` (its own reservation counts, and with `vacate` its retained
@@ -2314,14 +2368,16 @@ private:
         std::size_t saved_count = 0;
         // Saves `victim` unless a reclaim already did; false while its save is in flight.
         const auto save = [&](std::uint32_t victim) {
-            if (reclaim_saved(victim)) return true;
-            std::uint64_t ram_id = 0;
-            bool deferred        = false;
-            (void)instance_.program->capture_retained_lane(victim, &ram_id, may_block, &deferred,
-                                                           std::span(saved_ids).first(saved_count));
-            if (deferred) return false;
-            if (ram_id != 0) saved_ids[saved_count++] = ram_id;
-            reclaim_capture_versions_[victim] = lane_plan_versions_[victim] + 1;
+            auto& capture = reclaim_captures_[victim];
+            if (!reclaim_saved(victim)) {
+                std::uint64_t ram_id = 0;
+                bool deferred        = false;
+                (void)instance_.program->capture_retained_lane(
+                    victim, &ram_id, may_block, &deferred, std::span(saved_ids).first(saved_count));
+                if (deferred) return false;
+                capture = {.version = lane_plan_versions_[victim] + 1, .ram_id = ram_id};
+            }
+            if (capture.ram_id != 0) saved_ids[saved_count++] = capture.ram_id;
             return true;
         };
         if (vacates && !save(lane)) return RetainedReclaim::Pending;
@@ -3540,15 +3596,12 @@ private:
     [[nodiscard]] bool fail_admitted_request(const std::shared_ptr<Request>& request,
                                              std::uint32_t lane, const std::exception_ptr& error) {
         if (copy_hold_ && copy_hold_->request == request) { drain_copy_hold_before_abort(); }
-        instance_.program->abort_lane(lane);
+        if (!request->recovery_source_retained) { instance_.program->abort_lane(lane); }
         if (prefill_lane_ && *prefill_lane_ == lane) {
             instance_.request_memory.deactivate();
             prefill_lane_.reset();
         }
-        if (slots_[lane] == request) {
-            slots_[lane].reset();
-            invalidate_lane_plans(lane);
-        }
+        if (slots_[lane] == request) { remove_completed_slot(lane); }
         request->decode_ready     = false;
         request->recovery_pending = false;
         complete_error(request, error);
@@ -3608,8 +3661,9 @@ private:
         if (hold.recovery_base) {
             // Refresh a stale host lookup once without restarting the output session or
             // its recovery attempt. Bound synchronous restore failures before cold fallback.
-            const bool replan = hold.replan_restore && hold.recovery_stale_retries == 0;
-            BasePlan base     = std::move(*hold.recovery_base);
+            const bool replan      = hold.replan_restore && hold.recovery_stale_retries == 0;
+            BasePlan base          = std::move(*hold.recovery_base);
+            const auto read_intent = hold.ram_read_intent;
             copy_hold_.reset();
             try {
                 if (replan) {
@@ -3635,7 +3689,7 @@ private:
                         hold_recovery_restore(request, lane, ram,
                                               ram ? std::move(ram_plan.value())
                                                   : std::move(disk_plan.value()),
-                                              base, 1)) {
+                                              base, read_intent, 1)) {
                         return AdmissionProgress::CopyHold;
                     }
                 }
@@ -3816,10 +3870,7 @@ private:
             request->kv_disk_h2d_seconds += disk_copies.h2d;
             cumulative_stats_.kv_disk_h2d_seconds += disk_copies.h2d;
             if (hold.ram_hit) {
-                instance_.program->finish_ram_restore(hold.ram_entry_id,
-                                                      request->options.execution.cache_write
-                                                          ? CacheReadIntent::Consume
-                                                          : CacheReadIntent::Fork);
+                instance_.program->finish_ram_restore(hold.ram_entry_id, hold.ram_read_intent);
                 hold.ram_consumed = true;
                 ram_consumed      = true;
             }
@@ -4117,15 +4168,17 @@ private:
                 .fork_source = choice.preserve_source ? std::nullopt : choice.fork_source,
                 .fork_source_version =
                     choice.fork_source ? lane_plan_versions_[*choice.fork_source] : 0,
-                .ram_hit       = ram_hit,
-                .ram_entry_id  = choice.ram_entry_id,
-                .ram_claimed   = ram_claimed,
-                .disk_hit      = disk_hit,
-                .disk_entry_id = choice.disk_entry_id,
-                .disk_claimed  = disk_claimed,
-                .victim_lanes  = victims,
-                .victim_count  = victim_count,
-                .needs_prefill = needs_prefill,
+                .ram_hit         = ram_hit,
+                .ram_entry_id    = choice.ram_entry_id,
+                .ram_claimed     = ram_claimed,
+                .ram_read_intent = request->options.execution.cache_write ? CacheReadIntent::Consume
+                                                                          : CacheReadIntent::Fork,
+                .disk_hit        = disk_hit,
+                .disk_entry_id   = choice.disk_entry_id,
+                .disk_claimed    = disk_claimed,
+                .victim_lanes    = victims,
+                .victim_count    = victim_count,
+                .needs_prefill   = needs_prefill,
             });
             begin_copy_hold(request);
             ram_claimed  = false;
@@ -4473,17 +4526,6 @@ private:
                 throw std::logic_error("a mixed decode round reported a row error");
             }
         }
-        for (std::size_t row = 0; row < lanes.size(); ++row) {
-            if (failed[row] || !round.cycle_exclusions[row]) { continue; }
-            const auto& request = slots_[lanes[row]];
-            const auto count    = ++request->cycle_exclusions;
-            // Bound log traffic in a persistent cycle: first and powers of two;
-            // the terminal event always reports the exact total.
-            if ((count & (count - 1)) == 0) {
-                publish_recovery(request, RecoveryEventKind::CycleExclusion, "reasoning_cycle");
-            }
-        }
-
         std::array<std::uint8_t, kMaximumConcurrency> cancelled{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             cancelled[row] =
@@ -4599,7 +4641,18 @@ private:
             if (!cancelled[row]) {
                 const auto row_tokens = round.tokens.subspan(
                     row * round.row_stride, static_cast<std::size_t>(accepted[row]));
-                request->attempt_cycle_exclusions += round.cycle_exclusions[row] ? 1U : 0U;
+                if (round.cycle_exclusions[row]) {
+                    const auto total = ++request->cycle_exclusions;
+                    const auto count = ++request->attempt_cycle_exclusions;
+                    const auto root  = request->generated.size() - accepted[row] + 1;
+                    if (count == 1) { request->exclusion_positions[0] = root; }
+                    if (count == 10) { request->exclusion_positions[1] = root; }
+                    if (count == 20) { request->exclusion_positions[2] = root; }
+                    if ((total & (total - 1)) == 0 || count == 1 || count == 10 || count == 20) {
+                        publish_recovery(request, RecoveryEventKind::CycleExclusion,
+                                         "reasoning_cycle");
+                    }
+                }
                 observe_repetition(request, row_tokens);
             }
             auto published = request->output.commit_preview();
@@ -4716,7 +4769,9 @@ private:
             if (slots_[lane] != nullptr) {
                 // Publication outlives retirement of the slot that owns this reference.
                 const auto request = slots_[lane];
-                if (unsettled_lane != lane) { instance_.program->abort_lane(lane); }
+                if (unsettled_lane != lane && !request->recovery_source_retained) {
+                    instance_.program->abort_lane(lane);
+                }
                 publish_failure(request);
             }
         }
@@ -5069,7 +5124,13 @@ private:
     std::uint64_t window_head_id_     = 0;
     std::uint32_t window_head_bypass_ = 0;
     std::array<std::uint64_t, kMaximumConcurrency> lane_plan_versions_{};
-    std::array<std::uint64_t, kMaximumConcurrency> reclaim_capture_versions_{};
+
+    struct RetainedCapture {
+        std::uint64_t version = 0;
+        std::uint64_t ram_id  = 0;
+    };
+
+    std::array<RetainedCapture, kMaximumConcurrency> reclaim_captures_{};
     std::optional<AdmissionProtection> protection_;
     std::uint64_t next_protection_epoch_ = 1;
     RuntimeStats cumulative_stats_;

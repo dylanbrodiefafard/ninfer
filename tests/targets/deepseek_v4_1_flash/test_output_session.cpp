@@ -178,15 +178,17 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
         run_masked(session, concat({tokenizer.encode_trusted(thought), Tokens{fi::kThinkCloseToken},
                                     tokenizer.encode_trusted(call), Tokens{fi::kEosToken}}));
     check(repeated.finish == ninfer::FinishReason::StopToken && context != nullptr &&
-              context->repeats(session.tool_calls(), repeated.reasoning),
+              context->tool_cycle_action(session.tool_calls(), repeated.reasoning, 0, {}).action ==
+                  ninfer::runtime::ToolCycleAction::Retry,
           "a DSML-decoded repeat of the call and reasoning matches the proof");
 
     // A rejected-call splice equals the conversation that adds the closed turn with the batch and
     // its feedback results.
-    const std::vector<ninfer::ChatMessage> rejected =
-        context->recovery_insert(session.tool_calls(), 1);
-    const std::optional<ds::PreparedPrompt> spliced =
-        frontend.splice_recovery_prompt(prompt_ids, input, rejected, context, true);
+    const std::vector<ninfer::ChatMessage> rejected = context->recovery_insert(
+        session.tool_calls(), 1, ninfer::runtime::GenerationRecoveryNotice::RepeatedReasoning, 1);
+    using ninfer::runtime::RecoveryOutputMode;
+    const std::optional<ds::PreparedPrompt> spliced = frontend.splice_recovery_prompt(
+        prompt_ids, input, rejected, context, true, {}, RecoveryOutputMode::Native, {1});
     ninfer::PromptInput with_rejected = input;
     with_rejected.messages[2].reasoning_content.clear();
     with_rejected.messages[4].reasoning_content.clear();
@@ -212,15 +214,17 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
         const bool escalate = round == 6;
         using enum ninfer::runtime::GenerationRecoveryNotice;
         const auto proof    = ninfer::runtime::GenerationRecoveryContext::analyze(poll);
-        const auto feedback = proof->recovery_insert(session.tool_calls(), 1,
-                                                     escalate ? ToolLoopEscalation : ToolLoopNudge);
-        const auto attempt =
-            frontend.splice_recovery_prompt({}, poll, feedback, proof, !escalate, {},
-                                            escalate ? ninfer::runtime::RecoveryOutputMode::TextOnly
-                                                     : ninfer::runtime::RecoveryOutputMode::Native);
+        const auto feedback = proof->recovery_insert(
+            session.tool_calls(), 1, escalate ? ToolLoopEscalation : ToolLoopNudge, 1);
+        const auto attempt = frontend.splice_recovery_prompt(
+            {}, poll, feedback, proof, !escalate, {},
+            escalate ? RecoveryOutputMode::TextOnly : RecoveryOutputMode::Native,
+            ninfer::runtime::ToolCycleMask{escalate ? 1ULL : 0ULL});
         auto native = poll;
-        for (std::size_t index = 2; index < native.messages.size(); index += 2) {
-            native.messages[index].reasoning_content.clear();
+        if (escalate) {
+            for (std::size_t index = 2; index < native.messages.size(); index += 2) {
+                native.messages[index].reasoning_content.clear();
+            }
         }
         native.messages.insert(native.messages.end(), feedback.begin(), feedback.end());
         auto expected = prepared_tokens(frontend, native);
@@ -278,7 +282,7 @@ void generation_recovery(const ds::Frontend& frontend, const fi::Tokenizer& toke
     const auto after_cycle =
         spliced ? frontend.splice_recovery_prompt(
                       Tokens(spliced->token_ids().begin(), spliced->token_ids().end()), input,
-                      second_notice, context, true, rejected)
+                      second_notice, context, true, rejected, RecoveryOutputMode::Native, {1})
                 : std::nullopt;
     with_rejected.messages.push_back(ninfer::ChatMessage{.role = ninfer::ChatRole::Assistant});
     with_rejected.messages.insert(with_rejected.messages.end(), second_notice.begin(),
