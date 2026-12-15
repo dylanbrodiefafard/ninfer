@@ -219,7 +219,7 @@ public:
     Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
             std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
             PrefillMode prefill_mode, runtime::expert_offload::ExpertHelperSet* helpers,
-            Tensor route_counts, MirrorDispatch mirror_dispatch);
+            Tensor route_counts, MirrorDispatch mirror_dispatch, bool measure_prefill_phases);
 
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -318,7 +318,7 @@ public:
      * kMaxLanes. The projections must still be those of that call. `image` selects the State's
      * live pending pairs or the provisional turn checkpoint's pairs.
      */
-    enum class PendingDestination { Live, StagedCheckpoint };
+    enum class PendingDestination { Live, Checkpoint, StagedCheckpoint };
     void commit(std::int32_t tokens, const Tensor& column_list, std::int32_t count,
                 cudaStream_t stream, PendingDestination image = PendingDestination::Live);
 

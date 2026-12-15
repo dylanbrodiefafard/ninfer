@@ -197,13 +197,14 @@ ninfer::EngineOptions engine_options(const char* artifact, const char* engram,
                                      std::uint32_t kv_tokens,
                                      ninfer::PrefillMode mode = ninfer::PrefillMode::Full) {
     ninfer::EngineOptions options;
-    options.artifact_path    = artifact;
-    options.ngram_table_path = engram;
-    options.max_concurrency  = kLanes;
-    options.max_context      = kContext;
-    options.kv_capacity      = ninfer::KvCapacityPolicy::explicit_capacity(kv_tokens);
-    options.mixed_forward    = 0;
-    options.prefill_mode     = mode;
+    options.artifact_path          = artifact;
+    options.ngram_table_path       = engram;
+    options.max_concurrency        = kLanes;
+    options.max_context            = kContext;
+    options.kv_capacity            = ninfer::KvCapacityPolicy::explicit_capacity(kv_tokens);
+    options.mixed_forward          = 0;
+    options.prefill_mode           = mode;
+    options.measure_prefill_phases = mode == ninfer::PrefillMode::DecoderReplay;
     if (const char* pci = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI");
         pci != nullptr && *pci != '\0') {
         options.expert_helper_pcis = {pci};

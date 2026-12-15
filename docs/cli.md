@@ -637,12 +637,12 @@ Engine is destroyed.
 
 `--prefill-mode replay` follows the technical report's decoder SWA bounded replay. It supports
 helper-free execution and the HIP helper pair, not a single helper. The pair runs each encoder
-sub-chunk and the decoder tail in separate DMA prefill rounds using durable records only. The decoder's
-global KV (layer 20's compressed rows and index keys, reused by layers 21–39) depends only on the
-encoder's output, so a replayed prompt stores exactly the global KV, encoder sliding-window rings,
-compressor state and Engram history a full prefill stores. Only the decoder's sliding-window rings
-over the last 128 positions, the DSpark drafter's rings built from them, and the first sampled token
-are approximate. A prompt that spans several 16,384-token super-chunks leaves its last 128 tokens
+sub-chunk and the decoder tail in separate DMA prefill rounds using durable records only. Replay
+uses the same computation as full prefill for the encoder sliding-window rings, compressor state,
+Engram history and decoder global KV (layer 20's compressed rows and index keys, reused by layers
+21–39). This does not imply bitwise equality across different chunk geometries or expert ownership.
+The replay approximation affects the decoder sliding-window rings over the last 128 positions,
+the DSpark drafter's rings built from them, and the first sampled token. A prompt that spans several 16,384-token super-chunks leaves its last 128 tokens
 to the final super-chunk. An append to a sequence that already holds positions replays its own last
 128 tokens when it has at least that many, and otherwise runs the full forward over the held
 decoder state. With `--kv-ram-system-prompts`, the system prefix completes its own replay at its

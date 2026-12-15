@@ -2,6 +2,7 @@
 #include "expert_mailbox_word_fuzz.h"
 #include "ninfer/ops/moe_helper_contract.h"
 #include "runtime/expert_offload/expert_helper_device.h"
+#include "runtime/expert_offload/helper_round_coordination.h"
 
 #include <cuda_runtime_api.h>
 
@@ -1083,14 +1084,14 @@ void sparse_prefill_spans() {
     std::array<Bank, 2> banks;
     CudaBuffer x(kColumns * kExpertActivationBytes), ids(kColumns * kExpertPrefillPlaneBytes),
         weights(kColumns * kExpertPrefillPlaneBytes);
-    cuda_check(cudaMemset(x.data, 0, kColumns * kExpertActivationBytes));
-    cuda_check(cudaMemset(ids.data, 0, kColumns * kExpertPrefillPlaneBytes));
-    cuda_check(cudaMemset(weights.data, 0, kColumns * kExpertPrefillPlaneBytes));
+    cuda_check(cudaMemsetAsync(x.data, 0, kColumns * kExpertActivationBytes, cuda.value));
+    cuda_check(cudaMemsetAsync(ids.data, 0, kColumns * kExpertPrefillPlaneBytes, cuda.value));
+    cuda_check(cudaMemsetAsync(weights.data, 0, kColumns * kExpertPrefillPlaneBytes, cuda.value));
     for (const bool decoder : {false, true}) {
         const std::size_t first_bank = decoder ? 1 : 0;
         const auto first_layer       = decoder ? 20U : 0U;
         for (auto& bank : std::span(banks).subspan(first_bank)) {
-            cuda_check(cudaMemset(bank.result.data, 0xcd, kRequests * kBytes));
+            cuda_check(cudaMemsetAsync(bank.result.data, 0xcd, kRequests * kBytes, cuda.value));
             static_cast<void>(
                 bank.box.begin_prefill(kRequests, cuda.value, bank.hip, bank.response));
         }
@@ -1145,6 +1146,64 @@ void sparse_prefill_spans() {
             }
         }
     }
+}
+
+// A seal failure with Cold's response missing leaves an acquire on the stream shared by
+// both banks. Even the first (Hot) drain cannot settle until Cold has been aborted.
+void prefill_blocked_acquire() {
+    struct Bank {
+        HipStream import, response;
+        ExpertMailbox box{kIqGeometry, 1, 0, 2};
+
+        void cancel_round() noexcept { box.cancel(); }
+
+        void abort_round(ExpertHostAbort cause) noexcept { box.abort(cause); }
+
+        void cancel_and_drain() noexcept { box.cancel_and_drain(); }
+
+        [[nodiscard]] bool round_poisoned() const noexcept { return box.poisoned(); }
+    };
+
+    struct SealFailure {};
+
+    CudaStream cuda;
+    std::array<Bank, 2> banks;
+    std::array<Bank*, 2> sides{&banks[0], &banks[1]};
+    constexpr std::array requests{1U, 1U};
+    constexpr ExpertPrefillShape shape{
+        .request = 0, .layer = 20, .tokens = 2, .form = kIqGeometry.prefill_a8};
+    CudaBuffer result(std::size_t{shape.tokens} * kIqGeometry.result_bytes);
+    bool causal      = false;
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        runtime::expert_offload::helper_round::prefill(
+            std::span<Bank*>(sides), requests,
+            [&](std::size_t role) {
+                auto& bank = banks[role];
+                static_cast<void>(
+                    bank.box.begin_prefill(requests[role], cuda.value, bank.import, bank.response));
+            },
+            [&] {
+                expert_mailbox_cuda_prefill_acquire(banks[1].box.cuda_prefill_view(), shape,
+                                                    result.data, cuda.value);
+                require(cudaStreamQuery(cuda.value) == cudaErrorNotReady,
+                        "Cold acquire settled despite having no response");
+            },
+            [](Bank&) { throw SealFailure{}; },
+            [](auto, auto) { throw std::logic_error("a failed seal reached normal finish"); });
+    } catch (const SealFailure&) { causal = true; }
+    require(causal, "the blocked acquire displaced the causal seal failure");
+    require(std::chrono::steady_clock::now() - start < std::chrono::seconds(15),
+            "the blocked acquire settled by watchdog rather than host abort");
+    cuda_check(cudaStreamQuery(cuda.value));
+    for (const auto& bank : banks) {
+        const auto failure = bank.box.failure();
+        require(bank.box.drained() && bank.box.poisoned() && bank.import.ready() &&
+                    bank.response.ready() && failure.code == ExpertWireError::Runtime &&
+                    failure.side == ExpertWireSide::Host,
+                "seal failure did not abort and settle both banks");
+    }
+    std::puts("mailbox blocked prefill acquire: seal failure aborted and settled both banks");
 }
 
 // Submit only three of six packets, reusing the first slot with the real grouped helper path.
@@ -1839,6 +1898,8 @@ int main(int argc, char** argv) {
             prefill_round(true);
         } else if (argc == 2 && std::string_view(argv[1]) == "prefill-sparse") {
             sparse_prefill_spans();
+        } else if (argc == 2 && std::string_view(argv[1]) == "prefill-blocked-acquire") {
+            prefill_blocked_acquire();
         } else if (argc == 2 && std::string_view(argv[1]) == "prefill-cancel") {
             prefill_cancel_mid_round();
         } else if (argc == 2 && std::string_view(argv[1]) == "prefill-stall") {

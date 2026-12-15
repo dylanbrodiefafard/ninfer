@@ -53,6 +53,8 @@ State::State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_
     }
     for (std::int32_t s = 0; s < kPendingSources; ++s) {
         pending_.at(static_cast<std::size_t>(s)) = Tensor(slot, DType::FP32, {kKvDim, 2, lanes});
+        checkpoint_pending_.at(static_cast<std::size_t>(s)) =
+            Tensor(slot + kLaneSlotBytes * r, DType::FP32, {kKvDim, 2, lanes});
         staged_pending_.at(static_cast<std::size_t>(s)) =
             Tensor(slot + (2 * kLaneSlotBytes - kLayers * kRingBytes) * r, DType::FP32,
                    {kKvDim, 2, lanes});
@@ -220,8 +222,8 @@ void State::copy_slot(SlotImage to, std::int32_t to_lane, SlotImage from, std::i
             from_base + offset + block * static_cast<std::size_t>(from_lane), block * r, block,
             count, cudaMemcpyDeviceToDevice, stream));
     };
-    copy_blocks(0, kRingBytes, kLayers);
-    if (parts == SlotParts::All) {
+    if (parts != SlotParts::Pending) { copy_blocks(0, kRingBytes, kLayers); }
+    if (parts != SlotParts::Rings) {
         copy_blocks(kLayers * kRingBytes * r, kPendingBytes, kPendingSources);
     }
 }

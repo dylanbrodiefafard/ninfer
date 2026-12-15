@@ -389,6 +389,8 @@ struct EngineOptions {
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
     // deepseek-v4.1-flash only; unset selects PrefillMode::Full. Other targets reject a value.
     std::optional<PrefillMode> prefill_mode;
+    // Collect detailed DeepSeek prefill phase and helper-acquire timing.
+    bool measure_prefill_phases = false;
     // Diagnostic baseline: disable repetition exclusions and internal regeneration,
     // without disabling tool grammar or changing the requested sampling law.
     bool generation_recovery = true;

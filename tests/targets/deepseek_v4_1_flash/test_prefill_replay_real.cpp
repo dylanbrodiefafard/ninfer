@@ -412,12 +412,18 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         whole.insert(whole.end(), suffix.begin(), suffix.end());
 
         const ds::Lane lane = open(program);
-        const auto [sampled, prompt_logits] =
-            prefill(program, lane, prompt, ds::TurnCheckpoint::Capture);
+        const auto completed =
+            program.prefill_step(lane, prompt, ds::TurnCheckpoint::Capture, nullptr, std::nullopt,
+                                 ds::Program::PrefillCompletion::Revocable);
+        require(completed.complete && !program.checkpoint(lane),
+                "a cold prefill published its checkpoint before acceptance");
+        program.accept_prefill(lane);
         require(program.checkpoint(lane) == std::optional<std::int64_t>(kPrompt - 1),
                 "a replayed prompt did not take its turn checkpoint at P - 1");
+        Logits prompt_logits(static_cast<std::size_t>(ds::kVocab));
+        program.copy_logits(1, prompt_logits);
         ds::SampledToken next;
-        static_cast<void>(decode_logits(program, lane, sampled.token, next));
+        static_cast<void>(decode_logits(program, lane, completed.next.token, next));
         const auto leave_mid_replay = [&] {
             const ds::PrefillStep step =
                 program.prefill_step(lane, long_append, ds::TurnCheckpoint::Skip);
