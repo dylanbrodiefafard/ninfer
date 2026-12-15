@@ -56,6 +56,7 @@ struct CompletionUsage {
     int prompt_tokens     = 0;
     int completion_tokens = 0;
     ninfer::ReasoningLimitStats reasoning_limit{};
+    ninfer::GenerationRecoveryStats recovery{};
 };
 
 // Prefill emits the first generated token (counted in prefill.ms / TTFT). Decode

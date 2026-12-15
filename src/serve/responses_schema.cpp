@@ -939,6 +939,9 @@ BuiltResponse build_response(const std::string& id, std::int64_t created_at,
         response["usage"]["ninfer"]["reasoning_limit"] =
             reasoning_limit_json(outcome.metrics.reasoning_limit);
     }
+    if (auto recovery = recovery_outcome_json(outcome.metrics.recovery); !recovery.is_null()) {
+        response["usage"]["ninfer"]["recovery"] = std::move(recovery);
+    }
     built.body = std::move(response);
     return built;
 }
@@ -1312,6 +1315,9 @@ std::string ResponsesEventStream::failed(const ApiError& error) {
     if (error.reasoning_limit.budget_tokens != 0) {
         response["error"]["ninfer"]["reasoning_limit"] =
             reasoning_limit_json(error.reasoning_limit);
+    }
+    if (auto recovery = recovery_outcome_json(error.recovery); !recovery.is_null()) {
+        response["error"]["ninfer"]["recovery"] = std::move(recovery);
     }
     return sse(impl_->event("response.failed", Json{{"response", response}}));
 }

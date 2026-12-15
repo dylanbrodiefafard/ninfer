@@ -33,9 +33,11 @@ int check(bool condition, const char* message) {
 int main() {
     int failures = 0;
 
-    ninfer::RecoveryEvent recovery_event{.kind     = ninfer::RecoveryEventKind::RetryTriggered,
-                                         .cause    = "repeated_reasoning",
-                                         .attempts = 1,
+    ninfer::RecoveryEvent recovery_event{.kind = ninfer::RecoveryEventKind::RetryTriggered,
+                                         .attempt_cycle_exclusions   = 17,
+                                         .exclusion_positions        = {500, 2000, 0},
+                                         .cause                      = "repeated_reasoning",
+                                         .attempts                   = 1,
                                          .cycle_exclusions           = 17,
                                          .discarded_tool_calls       = 0,
                                          .discarded_reasoning_tokens = 6568,
@@ -46,7 +48,9 @@ int main() {
     failures +=
         check(format_recovery_event(103, recovery_event) ==
                   "[req 103] recovery event=retry_triggered cause=repeated_reasoning attempts=1"
-                  " cycle_exclusions=17 discarded_tool_calls=0 discarded_reasoning_tokens=6568"
+                  " cycle_exclusions=17 attempt_cycle_exclusions=17 exclusion_1=500"
+                  " exclusion_10=2000 exclusion_20=0 discarded_tool_calls=0"
+                  " discarded_reasoning_tokens=6568"
                   " framing_repairs=1 discarded_content_tokens=570 gen=7000 remaining=25000",
               "reasoning recovery log lost request identity or accounting");
     for (const auto& [kind, name] : std::vector<std::pair<ninfer::RecoveryEventKind, std::string>>{
@@ -640,18 +644,22 @@ int main() {
     failures += check(error.at("error").at("message") == "generation failed",
                       "request error message missing");
     ninfer::RecoveryEvent cycle_recovery;
-    cycle_recovery.kind             = ninfer::RecoveryEventKind::CycleExclusion;
-    cycle_recovery.cause            = "reasoning_cycle";
-    cycle_recovery.cycle_exclusions = 4;
-    cycle_recovery.generated_tokens = 128;
-    cycle_recovery.remaining_tokens = 8000;
+    cycle_recovery.kind                     = ninfer::RecoveryEventKind::CycleExclusion;
+    cycle_recovery.cause                    = "reasoning_cycle";
+    cycle_recovery.cycle_exclusions         = 4;
+    cycle_recovery.attempt_cycle_exclusions = 2;
+    cycle_recovery.exclusion_positions      = {100, 0, 0};
+    cycle_recovery.generated_tokens         = 128;
+    cycle_recovery.remaining_tokens         = 8000;
     const Json recovery_line =
         Json::parse(format_recovery_event_json("serve-test", 4100, 7, cycle_recovery));
     failures += check(recovery_line.at("event") == "recovery" &&
                           recovery_line.at("request").at("id") == 7 &&
                           recovery_line.at("kind") == "cycle_exclusion" &&
                           recovery_line.at("cause") == "reasoning_cycle" &&
-                          recovery_line.at("cycle_exclusions") == 4,
+                          recovery_line.at("cycle_exclusions") == 4 &&
+                          recovery_line.at("attempt_cycle_exclusions") == 2 &&
+                          recovery_line.at("exclusion_positions") == Json::array({100, 0, 0}),
                       "recovery event JSON mismatch");
 
     cycle_recovery.kind            = ninfer::RecoveryEventKind::RetryStarted;

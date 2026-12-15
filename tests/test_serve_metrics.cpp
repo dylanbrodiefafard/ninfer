@@ -199,6 +199,8 @@ int main() {
     outcome.metrics.speculative_accepted_per_position = {1, 2};
     outcome.metrics.speculative_rounds_per_draft      = {0, 3};
     outcome.metrics.speculative_live_draft_tokens     = 4;
+    outcome.metrics.reasoning_limit                   = {
+        .budget_tokens = 4096, .used_tokens = 200, .prior_attempt_tokens = 1500};
     GenerationObservation observation;
     observation.protocol = MetricsProtocol::OpenAiChat;
     observation.result   = GenerationResult::Success;
@@ -212,9 +214,9 @@ int main() {
     capped_failure.reasoning_limit = &failed_cap;
     metrics.observe_generation(capped_failure);
     const std::string observed = metrics.snapshot(inputs).prometheus_text();
-    failures += check(contains(observed, "ninfer_reasoning_limit_tokens_total 4096\n") &&
+    failures += check(contains(observed, "ninfer_reasoning_limit_tokens_total 5796\n") &&
                           contains(observed, "ninfer_reasoning_limit_reached_total 1\n"),
-                      "failed request lost reasoning cap accounting");
+                      "reasoning work from discarded attempts or failed requests was not counted");
     failures += check(contains(observed, "ninfer_speculative_accepted_tokens_total 6\n"),
                       "accepted tokens were not recorded");
     failures +=

@@ -429,7 +429,7 @@ struct Series {
 void observe_reasoning_limit(Series& series, const ninfer::ReasoningLimitStats& stats) {
     if (stats.budget_tokens == 0) { return; }
     ++series.reasoning_limit_requests;
-    series.reasoning_limit_tokens += stats.used_tokens;
+    series.reasoning_limit_tokens += stats.total_used_tokens();
     series.reasoning_limit_reached += stats.limit_reached ? 1 : 0;
     series.reasoning_limit_forced_closes += stats.forced_closes;
     series.reasoning_limit_retries += stats.retries;
@@ -794,7 +794,8 @@ std::string render_text(const MetricsSnapshotData& data) {
                 series.completion_tokens);
     w.counter("ninfer_reasoning_limit_requests_total", "Requests with reasoning limits.",
               series.reasoning_limit_requests);
-    w.counter("ninfer_reasoning_limit_tokens_total", "Policy charged reasoning tokens.",
+    w.counter("ninfer_reasoning_limit_tokens_total",
+              "Policy-counted reasoning tokens across all attempts of capped requests.",
               series.reasoning_limit_tokens);
     w.counter("ninfer_reasoning_limit_reached_total", "Requests reaching the reasoning limit.",
               series.reasoning_limit_reached);
@@ -1174,7 +1175,7 @@ Json render_json(const MetricsSnapshotData& data) {
           {"live_k", summary(series.speculative_live_k)}}},
         {"reasoning_limit",
          {{"requests", series.reasoning_limit_requests},
-          {"used_tokens", series.reasoning_limit_tokens},
+          {"total_used_tokens", series.reasoning_limit_tokens},
           {"limit_reached", series.reasoning_limit_reached},
           {"forced_closes", series.reasoning_limit_forced_closes},
           {"retries", series.reasoning_limit_retries}}},

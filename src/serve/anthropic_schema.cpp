@@ -606,6 +606,9 @@ std::string make_messages_response(const std::string& id, const std::string& mod
     if (usage.reasoning_limit.budget_tokens != 0) {
         payload["usage"]["ninfer"]["reasoning_limit"] = reasoning_limit_json(usage.reasoning_limit);
     }
+    if (auto recovery = recovery_outcome_json(usage.recovery); !recovery.is_null()) {
+        payload["usage"]["ninfer"]["recovery"] = std::move(recovery);
+    }
     return payload.dump();
 }
 
@@ -677,10 +680,14 @@ std::string make_content_block_stop(int index) {
 }
 
 std::string make_message_delta(const char* stop_reason, int output_tokens,
-                               const ninfer::ReasoningLimitStats& reasoning_limit) {
+                               const ninfer::ReasoningLimitStats& reasoning_limit,
+                               const ninfer::GenerationRecoveryStats& recovery) {
     Json usage = {{"output_tokens", output_tokens}};
     if (reasoning_limit.budget_tokens != 0) {
         usage["ninfer"]["reasoning_limit"] = reasoning_limit_json(reasoning_limit);
+    }
+    if (auto outcome = recovery_outcome_json(recovery); !outcome.is_null()) {
+        usage["ninfer"]["recovery"] = std::move(outcome);
     }
     return sse("message_delta",
                Json{{"type", "message_delta"},
@@ -698,6 +705,9 @@ std::string make_messages_error_body(const ApiError& error) {
         {"error", Json{{"type", anthropic_error_type(error.status)}, {"message", error.message}}}};
     if (error.reasoning_limit.budget_tokens != 0) {
         payload["error"]["ninfer"]["reasoning_limit"] = reasoning_limit_json(error.reasoning_limit);
+    }
+    if (auto recovery = recovery_outcome_json(error.recovery); !recovery.is_null()) {
+        payload["error"]["ninfer"]["recovery"] = std::move(recovery);
     }
     return payload.dump();
 }

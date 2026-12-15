@@ -603,6 +603,11 @@ int test_sse_sequence() {
     more = encoder.content_delta("ans");
     wire.insert(wire.end(), more.begin(), more.end());
     GenerationOutcome outcome    = sample_outcome();
+    outcome.metrics.recovery     = {.outcome  = ninfer::RecoveryOutcome::Nudged,
+                                    .cause    = "tool_loop_nudge",
+                                    .period   = 4,
+                                    .count    = 5,
+                                    .attempts = 1};
     ResponsesStreamFinish finish = encoder.finish(outcome);
     wire.insert(wire.end(), finish.events_before_terminal.begin(),
                 finish.events_before_terminal.end());
@@ -625,8 +630,26 @@ int test_sse_sequence() {
     }
     failures += check(parse_event(wire.front()).at("type") == "response.created",
                       "stream starts with response.created");
-    failures += check(parse_event(wire.back()).at("type") == "response.completed",
-                      "stream ends with response.completed");
+    const auto terminal = parse_event(wire.back());
+    failures += check(terminal.at("type") == "response.completed" &&
+                          terminal.at("response").at("usage").at("ninfer").at("recovery") ==
+                              Json{{"outcome", "nudged"},
+                                   {"cause", "tool_loop_nudge"},
+                                   {"period", 4},
+                                   {"count", 5},
+                                   {"attempts", 1}},
+                      "completed response lost nudge metadata");
+    ResponsesEventStream failed("resp_failed", 123, request, {});
+    static_cast<void>(failed.start());
+    ApiError error;
+    error.code     = "generation_recovery_exhausted";
+    error.recovery = {.outcome = ninfer::RecoveryOutcome::Exhausted, .cause = "repeated_reasoning"};
+    const auto event = parse_event(failed.failed(error));
+    failures +=
+        check(event.at("type") == "response.failed" &&
+                  event.at("response").at("error").at("ninfer").at("recovery").at("outcome") ==
+                      "exhausted",
+              "failed Responses stream lost recovery exhaustion metadata");
     failures += check(text_deltas == "answer", "text deltas reconstruct terminal output");
     failures += check(saw_reasoning_delta, "raw reasoning delta emitted");
     return failures;
