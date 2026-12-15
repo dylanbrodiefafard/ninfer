@@ -40,6 +40,10 @@ configure_file("${grammar_root}/cpp/json_schema_converter.cc"
                "${grammar_patch_dir}/json_schema_converter.cc" COPYONLY)
 configure_file("${grammar_root}/cpp/regex_converter.cc"
                "${grammar_patch_dir}/regex_converter.cc" COPYONLY)
+configure_file("${grammar_root}/cpp/grammar_printer.cc"
+               "${grammar_patch_dir}/grammar_printer.cc" COPYONLY)
+configure_file("${grammar_root}/cpp/support/encoding.h"
+               "${grammar_patch_dir}/support/encoding.h" COPYONLY)
 configure_file("${grammar_root}/include/xgrammar/grammar.h"
                "${grammar_patch_dir}/include/xgrammar/grammar.h" COPYONLY)
 find_program(NINFER_PATCH_EXECUTABLE patch REQUIRED)

@@ -724,5 +724,21 @@ int main() {
     failures += fixtures(R"({"type":"string","minLength":65})",
                          {"\"" + std::string(65, 'a') + R"(é\n\uD83D\uDE00")"},
                          {"\"" + std::string(64, 'a') + "\""}, false);
+    for (const bool any_order : {false, true}) {
+        for (const std::string pattern : {R"(^[\\^a]$)", R"(^[\\x5e\\x61]$)", R"(^[\\u005ea]$)"}) {
+            failures += fixtures(R"({"type":"string","pattern":")" + pattern + R"("})",
+                                 {R"("^")", R"("a")"}, {R"("b")"}, any_order);
+        }
+        failures += fixtures(R"({"type":"string","pattern":"^[^a]$"})", {R"("^")", R"("b")"},
+                             {R"("a")"}, any_order);
+        failures += fixtures(R"({"type":"string","pattern":"^[\\u0080a]$"})",
+                             {"\"\u0080\"", R"("a")"}, {"\"\u080a\""}, any_order);
+        failures += fixtures(R"({"type":"string","pattern":"^[\\u007fa]$"})",
+                             {"\"\x7f\"", R"("a")"}, {"\"\u07fa\""}, any_order);
+        failures += fixtures(R"({"type":"string","pattern":"^[\\x80a]$"})", {"\"\u080a\""},
+                             {"\"\u0080\"", R"("a")"}, any_order);
+        failures += fixtures(R"({"type":"string","pattern":"^\\x414$"})", {"\"\u0414\""},
+                             {R"("A4")"}, any_order);
+    }
     return failures == 0 ? 0 : 1;
 }

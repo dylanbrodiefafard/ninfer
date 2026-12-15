@@ -1,30 +1,141 @@
+--- a/support/encoding.h
++++ b/support/encoding.h
+@@ -373,6 +373,18 @@
+   return std::string("\\") + prefix + hex;
+ }
+
++inline std::string EscapeEBNFClassMember(TCodepoint codepoint) {
++  static const std::unordered_map<TCodepoint, std::string> kClassEscapes = {
++      {'-', "\\-"}, {']', "\\]"}, {'^', "\\^"}
++  };
++  auto escaped = EscapeString(codepoint, kClassEscapes);
++  // A variable-width EBNF hex escape would absorb hex digits from the next member.
++  if (escaped.compare(0, 2, "\\x") == 0) {
++    escaped.replace(1, 1, "u00");
++  }
++  return escaped;
++}
++
+ inline std::string EscapeString(uint8_t raw_char) {
+   return EscapeString(static_cast<TCodepoint>(raw_char));
+ }
 --- a/regex_converter.cc
 +++ b/regex_converter.cc
-@@ -153,6 +153,17 @@ std::string RegexConverter::HandleCharEscape() {
-       (current_[1] == 'x' && end_ - current_ < 4) || (current_[1] == 'c' && end_ - current_ < 3)) {
-     RaiseError("Escape sequence is not finished.");
-   }
-+  // Regex hex escapes consume two digits, unlike EBNF's variable-width hex escapes.
-+  if (current_[1] == 'x') {
-+    const int high = current_[2] <= 0x7F ? HexCharToInt(static_cast<char>(current_[2])) : -1;
-+    const int low = current_[3] <= 0x7F ? HexCharToInt(static_cast<char>(current_[3])) : -1;
-+    if (high < 0 || low < 0) {
-+      RaiseError("Invalid hexadecimal escape sequence.");
-+    }
-+    current_ += 4;
-+    return EscapeString(high * 16 + low);
-+  }
-+
+@@ -46,7 +46,7 @@
+
+   std::string HandleCharacterClass();
+   std::string HandleRepetitionRange();
+-  std::string HandleCharEscape();
++  TCodepoint HandleCharEscape();
+   std::string HandleEscape();
+   std::string HandleEscapeInCharClass();
+   /**
+@@ -141,7 +141,7 @@
+   return result;
+ }
+
+-std::string RegexConverter::HandleCharEscape() {
++TCodepoint RegexConverter::HandleCharEscape() {
+   // clang-format off
+   static const std::unordered_map<char, TCodepoint> CUSTOM_ESCAPE_MAP = {
+       {'^', '^'}, {'$', '$'}, {'.', '.'}, {'*', '*'}, {'+', '+'}, {'?', '?'}, {'\\', '\\'},
+@@ -156,7 +156,7 @@
    auto [codepoint, len] = ParseNextEscaped(current_, CUSTOM_ESCAPE_MAP);
    if (codepoint != CharHandlingError::kInvalidEscape) {
      current_ += len;
-@@ -211,7 +222,8 @@ std::string RegexConverter::HandleEscapeInCharClass() {
-     return R"(\x00-\x08\x0E-\x1F\x21-\x9F\xA1-\U0010FFFF)";
+-    return EscapeString(codepoint);
++    return codepoint;
+   } else if (current_[1] == 'u' && current_[2] == '{') {
+     current_ += 3;
+     int len = 0;
+@@ -169,21 +169,21 @@
+       RaiseError("Invalid Unicode escape sequence.");
+     }
+     current_ += len + 1;
+-    return EscapeString(value);
++    return value;
+   } else if (current_[1] == 'c') {
+     current_ += 2;
+     if (!std::isalpha(*current_)) {
+       RaiseError("Invalid control character escape sequence.");
+     }
+     ++current_;
+-    return EscapeString((*(current_ - 1)) % 32);
++    return current_[-1] % 32;
    } else {
-     auto res = HandleCharEscape();
+     RaiseWarning(
+         "Escape sequence '\\" + EscapeString(current_[1]) +
+         "' is not recognized. The character itself will be matched"
+     );
+     current_ += 2;
+-    return EscapeString(current_[-1]);
++    return current_[-1];
+   }
+ }
+
+@@ -196,26 +196,21 @@
+     return "0-9";
+   } else if (current_[1] == 'D') {
+     current_ += 2;
+-    return R"(\x00-\x2F\x3A-\U0010FFFF)";
++    return R"(\u0000-\u002F\u003A-\U0010FFFF)";
+   } else if (current_[1] == 'w') {
+     current_ += 2;
+     return "a-zA-Z0-9_";
+   } else if (current_[1] == 'W') {
+     current_ += 2;
+-    return R"(\x00-\x2F\x3A-\x40\x5B-\x5E\x60\x7B-\U0010FFFF)";
++    return R"(\u0000-\u002F\u003A-\u0040\u005B-\u005E\u0060\u007B-\U0010FFFF)";
+   } else if (current_[1] == 's') {
+     current_ += 2;
+     return R"(\f\n\r\t\v\u0020\u00a0)";
+   } else if (current_[1] == 'S') {
+     current_ += 2;
+-    return R"(\x00-\x08\x0E-\x1F\x21-\x9F\xA1-\U0010FFFF)";
++    return R"(\u0000-\u0008\u000E-\u001F\u0021-\u009F\u00A1-\U0010FFFF)";
+   } else {
+-    auto res = HandleCharEscape();
 -    if (res == "]" || res == "-") {
-+    // An unescaped caret immediately after '[' would negate the EBNF class.
-+    if (res == "]" || res == "-" || res == "^") {
-       return "\\" + res;
-     } else {
-       return res;
+-      return "\\" + res;
+-    } else {
+-      return res;
+-    }
++    return EscapeEBNFClassMember(HandleCharEscape());
+   }
+ }
+
+@@ -255,7 +250,7 @@
+   } else if (current_[1] == 'b' || current_[1] == 'B') {
+     RaiseError("Word boundary is not supported yet.");
+   } else {
+-    return "\"" + HandleCharEscape() + "\"";
++    return "\"" + EscapeString(HandleCharEscape()) + "\"";
+   }
+ }
+
+--- a/grammar_printer.cc
++++ b/grammar_printer.cc
+@@ -70,21 +70,18 @@
+ }
+
+ std::string GrammarPrinter::PrintCharacterClass(const GrammarExpr& grammar_expr) {
+-  static const std::unordered_map<TCodepoint, std::string> kCustomEscapeMap = {
+-      {'-', "\\-"}, {']', "\\]"}
+-  };
+   std::string result = "[";
+   bool is_negative = static_cast<bool>(grammar_expr[0]);
+   if (is_negative) {
+     result += "^";
+   }
+   for (auto i = 1; i < grammar_expr.data_len; i += 2) {
+-    result += EscapeString(grammar_expr[i], kCustomEscapeMap);
++    result += EscapeEBNFClassMember(grammar_expr[i]);
+     if (grammar_expr[i] == grammar_expr[i + 1]) {
+       continue;
+     }
+     result += "-";
+-    result += EscapeString(grammar_expr[i + 1], kCustomEscapeMap);
++    result += EscapeEBNFClassMember(grammar_expr[i + 1]);
+   }
+   result += "]";
+   return result;
