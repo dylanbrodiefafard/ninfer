@@ -341,6 +341,7 @@ def launch(*, dry_run):
         container_here=CHECKOUT / "out/tmp-placement-ab",
         preflight=lambda lock_fds: host_preflight(deadline, lock_fds),
         deadline=deadline,
+        attach_stdin=True,
     )
 
 

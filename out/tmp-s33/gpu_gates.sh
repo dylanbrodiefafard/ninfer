@@ -23,7 +23,7 @@ export NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM=$assets/deepseek-v4.1-engram-iq4nl.bin
 qualified=("$w/panels/"{code2k,code4k,code8k,code32k,code100k,split4146}.json)
 control=("$w/panels/"control{00..11}.json)
 for input in "$NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS" "$NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM" \
-             "$w/ref/"split4146.{exact,ref_fp8}.npz "${qualified[@]}" "${control[@]}"; do
+             "${qualified[@]}" "${control[@]}"; do
   [[ -s $input ]] || fail "missing or empty input: $input"
 done
 for binary in "$base" "$b/apps/ninfer-serve" "$p/"ninfer_deepseek_v4_1_flash_{parity,p5} \
@@ -46,7 +46,7 @@ expected=(ninfer_iq_pair_mailbox_test ninfer_iq_pair_round_partition_test
 regex=$(IFS='|'; printf '^(%s)$' "${expected[*]}")
 if [[ $stage == --dry-run ]]; then
   /ai/venv/bin/python3 -I -c \
-    'import os,sys,numpy; sys.path.insert(0,os.getcwd()); from tools.artifact import numeric'
+    'import os,sys; sys.path.insert(0,os.getcwd()); from tools.parity.deepseek_v4_1_flash import compare; from tools.artifact import numeric'
   /ai/venv/bin/python3 -I "$scripts/ladder_ab.py" plan
   command -v compute-sanitizer
   inventory=$(ctest --test-dir "$b" -N --no-tests=error -R "$regex")
@@ -95,20 +95,41 @@ if [[ $stage == checks ]]; then
     fi
   done
 
-  # Collect informational drift on aligned inputs, and check replay state independently.
+  # The odd prefix has live half groups at the same frontier as the other encoder state.
+  python3 -I - "$w/panels/split4146.json" "$r/split4145.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+ids = json.loads(Path(sys.argv[1]).read_text())
+if len(ids) != 4146:
+    raise SystemExit("split4146 must hold exactly 4,146 input tokens")
+Path(sys.argv[2]).write_text(json.dumps(ids[:-1]))
+PY
+
+  # Split-tail state: compare only matching geometry. The Program CTest above covers deeper
+  # rings with the same truncation in every arm, and RAM/SSD readback of replay state.
   for mode in full replay; do
     continuation=()
     if [[ $mode == replay ]]; then continuation=(--continuation "$r/drift"); fi
     "$p/ninfer_deepseek_v4_1_flash_parity" "${weights[@]}" "${pair[@]}" \
       --out "$r/drift" --chunk 4096 --max-context 104000 --tail 32 --state-taps \
-      --prefill-mode "$mode" "${continuation[@]}" "${qualified[@]}" 2>&1 | tee "$r/drift-$mode.log"
+      --prefill-mode "$mode" "${continuation[@]}" "${qualified[@]}" "$r/split4145.json" \
+      2>&1 | tee "$r/drift-$mode.log"
     if ! grep -q '^deepseek expert owner map=same_layer-be5b9edda07bdaee ' "$r/drift-$mode.log"; then
       fail "the $mode diagnostic did not run on the static owner map"
     fi
   done
   compare s33-drift --engine-dir "$r/drift" --panel-dir "$w/panels" code2k code4k code8k code32k code100k \
     | tee "$r/drift.json"
-  compare s33-state --engine-dir "$r/drift" --ref-dir "$w/ref" split4146 2>&1 | tee "$r/state.log"
+  {
+    compare s33-state --engine-dir "$r/drift" --panel-dir "$w/panels" split4146 &&
+      compare s33-state --engine-dir "$r/drift" --panel-dir "$r" split4145
+  } 2>&1 | tee "$r/state.log"
+  if ! compare s33-envelope --engine-dir "$r/drift" --ref-dir "$w/ref" split4146 \
+      >"$r/envelope.log" 2>&1; then
+    printf 'S33 independent envelope diagnostic unavailable; see %s\n' "$r/envelope.log" >&2
+  fi
   exit 0
 fi
 

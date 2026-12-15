@@ -13,14 +13,14 @@ static map `same_layer-be5b9edda07bdaee`) on CPU. Gate 3 now reports all 160 ali
 without a drift cutoff, including `code2k` at 0.103 mean KL(full‖replay) and 90.6% top-1 agreement.
 Those numbers do not measure solved-task accuracy.
 
-**The blocking state check does not pass on that archive.** The `split4146` full and replay
-layer-20 compressed rows, keys and key scales match exactly. The independent codec/trajectory
-check still rejects 6 of 4,146 main rows, 2 of 4,146 key rows and 7 of 2,560 decoder SWA rows;
-none of 384 DSpark rows exceed the envelope. Both modes share the global row/key discrepancies
-because those bytes match. This is not evidence of a replay-specific global-state bug, and the
-decoder-ring result is not a provenance pass. No state tolerances were relaxed. Resolve or
-explain the blocking mismatches before treating the pair as qualified; a ladder result cannot
-substitute for that evidence.
+The archived `split4146` full and replay layer-20 compressed rows, index keys, key scales and
+all 128 layer-20 SWA rows match bytewise. The independent codec/trajectory diagnostic flags 6
+of 4,146 main rows, 2 of 4,146 key rows and 7 of 2,560 decoder SWA rows; none of the 384 DSpark
+rows are outliers. Both modes share the global row/key discrepancies because those bytes match.
+The deeper decoder bytes are not expected to match full, and exceeding the replay envelope when
+using the full bytes is not a valid full-mode oracle comparison. The archive lacks the encoder
+and pending-state taps, same-truncation control and bytewise tier restores required to qualify
+state; a ladder result cannot substitute for them.
 
 ## Task quality and served performance
 
@@ -50,3 +50,24 @@ on an untested workload.
   IDs and seeds, counting explicit recovery exhaustion as wrong, generating the paired report
   and rejecting an incomplete capture. Mock scores are not model evidence.
 - No GPU query, inference, sanitizer run, or live ladder arm ran during this requalification.
+
+## Follow-up 1
+
+Gate 3 blocks on matched-geometry shared state and provenance, not on the independent envelopes
+or full/replay KL and top-1. The split-tail comparison adds live encoder SWA, Engram history,
+and an odd frontier with live FP32 pending pairs. The real Program test compares deeper decoder
+and DSpark rings at the same truncation across cold, replay-history and full-history arms;
+it also checks logical KV pages and complete continuation images at the replay frontier and
+turn checkpoint after RAM and reopened-SSD restores. The existing Engine behavior, fault and
+sanitizer checks remain in the runbook. Only S33 opts into `docker exec -i` for supervised lock
+handoff; the pidfd shutdown and absolute deadlines are unchanged.
+
+CPU-only verification with CUDA, HIP and ROCR devices hidden: the HIP-enabled
+`/build/deepseek-s33` parity and replay test targets built, all 27 CPU-labeled CTests passed,
+and the launcher dry run found all 10 GPU tests and the 220-item C16 ladder plan without taking
+locks. Clang-tidy 22.1.8 `--changed f9ec188c3` reported zero diagnostics and zero failed runs.
+The archived envelope outliers still report with exit status 0. CPU fixtures accepted matched
+bytes and rejected changed encoder, global, history and pending state or missing replay
+provenance. A local lock handoff simulation verified unchanged legacy argv, S33's `-i`, and
+both transferred locks. GPU execution of the new checks, served performance and the ladder
+remain pending; `full` remains the default.

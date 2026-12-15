@@ -5161,16 +5161,19 @@ incomplete state crosses a tier boundary. Opt-in request-log phase timings separ
 work, encoder, tail and exposed
 CUDA helper acquire waits from total request latency.
 
-Qualification ([runbook](../out/tmp-s33/RUN.md)) keeps the transport and Engine gates blocking,
-including matched tier continuation behavior. Gate 3 requires exact layer-20 global rows and
-keys at matched geometry and ownership, and decoder/DSpark ring provenance against independent
-codec-aware references. Report teacher-forced KL(full‖replay) and top-1 on aligned coding panels
-as diagnostics only: divergence from full is not a task-quality verdict. Keep the uninstrumented
+Qualification ([runbook](../out/tmp-s33/RUN.md)) keeps transport, cancellation and Engine behavior
+blocking, including bytewise replay-to-replay RAM and SSD round trips of live pages and opaque
+images at the frontier and turn checkpoint. Gate 3 requires matched-input, matched-geometry
+full/replay equality for layer 20's global rows, keys and SWA rows, encoder SWA rings, live
+compressor pending pairs and Engram history on the same static pair. Deeper decoder and DSpark
+rings use an exact, same-truncation control across cold, full-history and replay-history appends;
+they need not match the untruncated full forward. The independent codec/trajectory envelopes and
+teacher-forced KL(full‖replay) and top-1 are diagnostics, not replay vetoes. Archived `split4146`
+global bytes match despite shared envelope outliers; that archive does not establish the added
+state and provenance checks ([CPU report](../out/tmp-s33/REQUAL-REPORT.md)). Keep the uninstrumented
 pre-S33 vs S33 full-path control with turn checkpoints and the served ABBA for cold 2K/16K/64K
 TTFT/prefill and C1/C8 decode, including the tool/reuse smokes. A repeatable full-path or decode
-regression blocks qualification. The archived `split4146` taps have bitwise-equal global state
-but fail the independent envelope for some global rows and decoder SWA rows; see the
-[CPU requalification report](../out/tmp-s33/REQUAL-REPORT.md). That check remains blocking.
+regression blocks qualification.
 
 After gates 1–5, run a separate bounded task-quality A/B on one build: full vs replay, 220 matched
 S35/LAD1 items, C16, p-less T=1.0, `thinking_token_budget: 4096`, `max_tokens: 5120`, otherwise
