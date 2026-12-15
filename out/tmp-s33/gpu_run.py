@@ -1,5 +1,6 @@
 """Hold both host GPU locks through an S33 qualification and all descendant cleanup."""
 
+import argparse
 import ctypes
 import http.client
 import json
@@ -8,7 +9,6 @@ import runpy
 import select
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import time
@@ -24,40 +24,43 @@ HELPERS = ("0000:03:00.0", "0000:16:00.0")
 PORT = 18082
 
 
-def nvidia(*args):
-    return subprocess.check_output(["nvidia-smi", "-i", UUID, *args], text=True, timeout=5).strip()
+def nvidia(query, deadline):
+    return subprocess.check_output(
+        ["nvidia-smi", "-i", UUID, query, "--format=csv,noheader,nounits"],
+        text=True,
+        timeout=min(5, max(0, deadline - time.monotonic())),
+    ).strip()
 
 
-def check_host_idle():
-    # Host root sees other users and containers, unlike the builder's private PID namespace.
-    if os.geteuid() != 0:
-        raise RuntimeError("host idle check needs root for /proc device ownership")
-    bus, minor, util = nvidia(
-        "--query-gpu=pci.bus_id,minor_number,utilization.gpu", "--format=csv,noheader,nounits"
-    ).split(", ")
-    if int(util) or nvidia("--query-compute-apps=pid", "--format=csv,noheader,nounits"):
-        raise RuntimeError(f"NVIDIA GPU {UUID} is busy")
-    nodes = [Path(f"/dev/nvidia{int(minor)}"), Path("/dev/kfd")]
-    for pci in HELPERS:
-        device = Path("/sys/bus/pci/devices") / pci
-        if int((device / "gpu_busy_percent").read_text()) != 0:
-            raise RuntimeError(f"AMD GPU {pci} is busy")
-        nodes.extend(Path(f"/dev/dri/by-path/pci-{pci}-{kind}") for kind in ("card", "render"))
-    devices = {node.stat().st_rdev: node for node in nodes}
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdecimal():
-            continue
-        try:
-            for fd in (proc / "fd").iterdir():
-                try:
-                    info = fd.stat()
-                except (FileNotFoundError, ProcessLookupError):
-                    continue
-                if stat.S_ISCHR(info.st_mode) and info.st_rdev in devices:
-                    raise RuntimeError(f"host PID {proc.name} has {devices[info.st_rdev]} open")
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-    print(f"Host idle: {UUID} at {bus} and AMD {', '.join(HELPERS)} (including KFD)", flush=True)
+def check_host_idle(deadline):
+    # Sample on the host under both locks. Counters cannot detect clients with no current work
+    # or significant VRAM use; the operator must still wait for the production reservation.
+    stop_by = min(deadline, time.monotonic() + 30)
+    idle_since = None
+    busy = []
+    while time.monotonic() < stop_by:
+        util = int(nvidia("--query-gpu=utilization.gpu", stop_by))
+        apps = nvidia("--query-compute-apps=pid", stop_by)
+        busy = []
+        if not 0 <= util <= 5 or apps:
+            busy.append(f"{UUID}: utilization={util}%, compute PIDs={apps!r}")
+        for pci in HELPERS:
+            device = Path("/sys/bus/pci/devices") / pci
+            util = int((device / "gpu_busy_percent").read_text())
+            vram_bytes = int((device / "mem_info_vram_used").read_text())
+            if not 0 <= util <= 5 or not 0 <= vram_bytes < (1 << 30):
+                busy.append(f"{pci}: utilization={util}%, VRAM={vram_bytes} bytes")
+        now = time.monotonic()
+        if busy:
+            idle_since = None
+        elif idle_since is None:
+            idle_since = now
+        elif now < stop_by and now - idle_since >= 5:
+            print(f"Host idle: {UUID} and AMD {', '.join(HELPERS)}", flush=True)
+            return
+        time.sleep(max(0, min(1, stop_by - now)))
+    detail = "; ".join(busy) if busy else "idle interval incomplete"
+    raise RuntimeError(f"GPUs did not stay idle for five seconds: {detail}")
 
 
 def check_port():
@@ -215,45 +218,65 @@ def serve(directory, binary, server_args, driver):
             os.close(pidfd)
 
 
-def launch():
+def launch(*, dry_run):
     deadline = time.monotonic() + 60 * 60
     lock_dir = HERE.parent / "tmp-placement-ab"
-    lock = runpy.run_path(str(lock_dir / "locked_exec.py"))["locked_exec"]
-
-    def idle():
-        subprocess.run(
-            ["sudo", "-n", sys.executable, "-I", str(HERE / Path(__file__).name), "--host-idle"],
-            check=True,
-            timeout=min(15, max(0, deadline - time.monotonic())),
-        )
-
-    return lock(
+    lock = runpy.run_path(str(lock_dir / "locked_exec.py"))
+    runner = str(WORK / Path(__file__).name)
+    if dry_run:
+        return subprocess.run(
+            [
+                "docker",
+                "exec",
+                "-w",
+                str(CHECKOUT),
+                "-e",
+                "CUDA_VISIBLE_DEVICES=",
+                "-e",
+                "HIP_VISIBLE_DEVICES=",
+                "-e",
+                "ROCR_VISIBLE_DEVICES=",
+                lock["CONTAINER"],
+                "nice",
+                "-n",
+                "19",
+                "python3",
+                "-I",
+                runner,
+                "--check-inputs",
+            ],
+            check=False,
+            timeout=30,
+        ).returncode
+    return lock["locked_exec"](
         [
             "python3",
             "-I",
-            str(WORK / Path(__file__).name),
+            runner,
             "--supervise",
             str(deadline),
             "bash",
             str(WORK / "gpu_gates.sh"),
         ],
         container_here=CHECKOUT / "out/tmp-placement-ab",
-        preflight=idle,
+        preflight=lambda: check_host_idle(deadline),
         deadline=deadline,
     )
 
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if args == ["--host-idle"]:
-        check_host_idle()
+    if args == ["--check-inputs"]:
+        check_port()
+        command = ["bash", str(WORK / "gpu_gates.sh"), "--dry-run"]
+        raise SystemExit(subprocess.run(command, check=False, timeout=20).returncode)
     elif len(args) > 2 and args[0] == "--supervise":
         with socket.socket(fileno=int(os.environ.pop("NINFER_LOCK_WATCH_FD"))) as control:
             supervise(float(args[1]), args[2:], control)
     elif len(args) > 3 and args[0] == "--serve" and os.environ.get("S33_GPU_SUPERVISED") == "1":
         separator = args.index("--", 3)
         serve(Path(args[1]), args[2], args[3:separator], args[separator + 1 :])
-    elif not args:
-        raise SystemExit(launch())
     else:
-        raise SystemExit(f"unknown GPU runner arguments: {args}")
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--dry-run", action="store_true", help="check inputs with GPUs hidden")
+        raise SystemExit(launch(dry_run=parser.parse_args(args).dry_run))

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Entry point is gpu_run.py, which owns the host GPU locks and the container deadline.
 set -euo pipefail
-: "${S33_GPU_SUPERVISED:?run through gpu_run.py under both host GPU locks}"
-export CUDA_VISIBLE_DEVICES=GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810
-export ROCR_VISIBLE_DEVICES=GPU-61cf1f37e8b26ed6,GPU-c2146e1b61370523 HIP_VISIBLE_DEVICES=0,1
-export NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI=0000:03:00.0
-export NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI=0000:16:00.0
-export NINFER_EXPERT_MAILBOX_HELPER_PCI=$NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI
-unset NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE NINFER_DEEPSEEK_ROUND_TIMING
+fail() { printf 'S33 gate failed: %s\n' "$*" >&2; exit 1; }
+dry=false
+if [[ ${1:-} == --dry-run ]]; then dry=true; shift; fi
+(( $# == 0 )) || fail "unexpected arguments: $*"
+if [[ $dry == false ]]; then
+  : "${S33_GPU_SUPERVISED:?run through gpu_run.py under both host GPU locks}"
+fi
 export OPENBLAS_NUM_THREADS=8 OMP_NUM_THREADS=8
 b=/build/deepseek-s33
 base=/build/deepseek-next/apps/ninfer-serve
@@ -17,20 +17,18 @@ w=$scripts/gpu
 assets=/ai/deepseek-v4.1-flash-ninfer
 export NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS=$assets/deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer
 export NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM=$assets/deepseek-v4.1-engram-iq4nl.bin
-pair=(--expert-helper-pci "$NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI"
-      --expert-helper-pci "$NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI")
-weights=(--weights "$NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS"
-         --engram-tier "$NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM")
 qualified=("$w/panels/"{code2k,code4k,code8k,code32k,code100k,split4146}.json)
 control=("$w/panels/"control{00..11}.json)
-
-fail() { printf 'S33 gate failed: %s\n' "$*" >&2; exit 1; }
-for input in "$base" "$NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS" "$NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM" \
+for input in "$NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS" "$NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM" \
              "$w/ref/"split4146.{exact,ref_fp8}.npz "${qualified[@]}" "${control[@]}"; do
-  if [[ ! -s $input ]]; then fail "missing or empty input: $input"; fi
+  [[ -s $input ]] || fail "missing or empty input: $input"
 done
-mkdir "$w/run"  # Do not overwrite or reuse any evidence from another run.
-r=$w/run
+for binary in "$base" "$b/apps/ninfer-serve" "$p/"ninfer_deepseek_v4_1_flash_{parity,p5} \
+              "$b/tests/"ninfer_{iq_pair_mailbox,iq_pair_round_partition,iq_expert_partition,swa,expert_mailbox}_test \
+              "$b/tests/"ninfer_deepseek_v4_1_flash_{helper,engine,prefill_replay}_real_test; do
+  [[ -x $binary ]] || fail "missing executable: $binary"
+done
+[[ ! -e $w/run ]] || fail "move the previous run aside: $w/run"
 
 # Test names in passing CTest result lines must match the explicit set, not just the selector.
 expected=(ninfer_iq_pair_mailbox_test ninfer_iq_pair_round_partition_test
@@ -39,8 +37,32 @@ expected=(ninfer_iq_pair_mailbox_test ninfer_iq_pair_round_partition_test
           ninfer_expert_mailbox_prefill_cancel_test ninfer_expert_mailbox_host_exception_reuse_test
           ninfer_deepseek_v4_1_flash_helper_pair_replay_fault_real_test
           ninfer_deepseek_v4_1_flash_prefill_replay_real_test)
-printf '%s\n' "${expected[@]}" | sort >"$r/ctest-expected"
 regex=$(IFS='|'; printf '^(%s)$' "${expected[*]}")
+if [[ $dry == true ]]; then
+  /ai/venv/bin/python3 -I -c \
+    'import os,sys,numpy; sys.path.insert(0,os.getcwd()); from tools.artifact import numeric'
+  command -v compute-sanitizer
+  inventory=$(ctest --test-dir "$b" -N --no-tests=error -R "$regex")
+  printf '%s\n' "$inventory"
+  diff -u <(printf '%s\n' "${expected[@]}" | sort) \
+    <(awk '/Test +#[0-9]+:/ { print $NF }' <<<"$inventory" | sort) || fail 'unexpected CTest inventory'
+  printf 'S33 dry run: loopback port and input files ready; no GPU work launched\n'
+  exit 0
+fi
+
+export CUDA_VISIBLE_DEVICES=GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810
+export ROCR_VISIBLE_DEVICES=GPU-61cf1f37e8b26ed6,GPU-c2146e1b61370523 HIP_VISIBLE_DEVICES=0,1
+export NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI=0000:03:00.0
+export NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI=0000:16:00.0
+export NINFER_EXPERT_MAILBOX_HELPER_PCI=$NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI
+unset NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE NINFER_DEEPSEEK_ROUND_TIMING
+pair=(--expert-helper-pci "$NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI"
+      --expert-helper-pci "$NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI")
+weights=(--weights "$NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS"
+         --engram-tier "$NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM")
+mkdir "$w/run"  # Do not overwrite or reuse any evidence from another run.
+r=$w/run
+printf '%s\n' "${expected[@]}" | sort >"$r/ctest-expected"
 ctest --test-dir "$b" --output-on-failure --no-tests=error -R "$regex" | tee "$r/ctest.log"
 if grep -Eiq 'Skipped|Not Run|skip:' "$r/ctest.log"; then fail 'CTest skipped a gate'; fi
 awk '/Test +#[0-9]+: .*\. +Passed / { sub(/^.*Test +#[0-9]+: +/, ""); print $1 }' \
