@@ -382,10 +382,13 @@ The frontend owns the original chat for recovery. A notice-only retry splices on
 prompt and closes the open think turn. A tool-loop retry re-renders history without the proved
 cycles' reasoning. Qwen and Flash-Next request a rewrite image at the exact last matching token
 before that edit, if reached during prefill. Planning reserves service work for two ordinary
-retries and at most one final tool-loop intervention, each within the original
-context entitlement (consumed completion space can accommodate the notice). A
-repair must fit the original resource commitment and preserve the remaining
-output budget; otherwise recovery fails explicitly for that request.
+retries and at most one final tool-loop intervention. The spliced prompt must fit the context
+limit with the exact unspent output allowance. Chunked targets keep their lifetime completion
+envelope and fund a replacement window as usual. Completion-reserved retries replace their
+admission reservation against the shared pool, crediting the destination's own pages and reclaiming
+eligible idle retained state without borrowing from active peers. The replacement is funded before
+prefill or a host restore hold; recovery waits for pending captures and distinguishes an unfundable
+KV reservation from loss of the remaining output allowance.
 
 At the committed round boundary the retry leaves the decode-ready set and keeps earlier feedback
 in its replacement prompt. A ready checkpoint whose tokens match that prompt's prefix is restored

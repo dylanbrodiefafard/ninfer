@@ -19,7 +19,7 @@ RecoveryPrefillDecision route_recovery_prefill(const RecoveryPrefillInput& input
     if (!input.splice_accepted) {
         return {RecoveryPrefillRoute::Exhaust, kRecoveryPrologueExhausted};
     }
-    if (!input.output_budget_preserved || !input.pages_fit) {
+    if (!input.output_budget_preserved) {
         return {RecoveryPrefillRoute::Exhaust, kRecoveryBudgetExhausted};
     }
     if (input.force_cold_prefill || !input.allow_prefix_reuse) {
