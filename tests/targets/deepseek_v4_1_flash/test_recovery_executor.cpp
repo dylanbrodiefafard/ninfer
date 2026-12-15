@@ -90,8 +90,10 @@ public:
     enum class CompletionFailure { None, Assembly, Retirement };
     CompletionFailure completion_failure = CompletionFailure::None;
     std::vector<std::uint32_t> prefill_lanes;
-    std::latch* submissions        = nullptr;
-    std::latch* retry_prefill_gate = nullptr;
+    std::latch* submissions         = nullptr;
+    std::latch* retry_prefill_gate  = nullptr;
+    std::latch* rejected_retry_gate = nullptr;
+    std::atomic<bool> settling_rejected_retry{false};
     // At this script/cursor, return a four-token verification row beside the peer.
     std::optional<std::pair<std::size_t, std::size_t>> verification;
     bool peer_settled_with_aborted_row = false;
@@ -411,6 +413,11 @@ public:
             }
         }
         for (std::size_t row = 0; row < lanes.size(); ++row) {
+            if (rejected_retry_gate && states_[lanes[row]].script == 1 && accepted[row] == 0 &&
+                !terminal[row]) {
+                settling_rejected_retry.store(true, std::memory_order_release);
+                rejected_retry_gate->wait();
+            }
             resolve(lanes[row], accepted[row], terminal[row] != 0);
         }
     }
@@ -765,12 +772,15 @@ private:
     std::vector<ninfer::RecoveryEvent>& events_;
 };
 
+enum class CancelRetry { No, Prefill, Settlement };
+
 Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::PromptInput& input,
             rt::ReasoningLimitAction action, std::optional<std::uint32_t> thinking_budget = {},
             const ninfer::PromptInput* follow_up = nullptr, const ninfer::StopPolicy& stop = {},
-            std::uint32_t output_tokens = 20000, bool cancel_retry = false) {
-    std::latch retry_prefill(1);
-    if (cancel_retry) { program.retry_prefill_gate = &retry_prefill; }
+            std::uint32_t output_tokens = 20000, CancelRetry cancel_retry = CancelRetry::No) {
+    std::latch retry_gate(1);
+    if (cancel_retry == CancelRetry::Prefill) { program.retry_prefill_gate = &retry_gate; }
+    if (cancel_retry == CancelRetry::Settlement) { program.rejected_retry_gate = &retry_gate; }
     ScriptLoaded loaded{frontend};
     ScriptInstance instance;
     instance.program = &program;
@@ -795,14 +805,16 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
     const ninfer::CancellationView cancel([&] {
         const bool requested =
             std::chrono::steady_clock::now() >= deadline ||
-            (cancel_retry &&
+            (cancel_retry == CancelRetry::Prefill &&
              std::ranges::find(outcome.events, ninfer::RecoveryEventKind::RetryTriggered,
-                               &ninfer::RecoveryEvent::kind) != outcome.events.end());
-        if (requested && cancel_retry && std::exchange(cancellation_sent, true) &&
-            !retry_prefill.try_wait()) {
-            // The first positive poll signals cancellation. Release a retry already in prefill
-            // only after that signal is visible to the executor.
-            retry_prefill.count_down();
+                               &ninfer::RecoveryEvent::kind) != outcome.events.end()) ||
+            (cancel_retry == CancelRetry::Settlement &&
+             program.settling_rejected_retry.load(std::memory_order_acquire));
+        if (requested && cancel_retry != CancelRetry::No &&
+            std::exchange(cancellation_sent, true) && !retry_gate.try_wait()) {
+            // The first positive poll signals cancellation. Release the worker only after
+            // that signal is visible, either inside prefill or after the settlement snapshot.
+            retry_gate.count_down();
         }
         return requested;
     });
@@ -1447,7 +1459,7 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
     ScriptProgram cancelled;
     cancelled.attempts      = {invalid, valid};
     const auto cancellation = run(frontend, cancelled, input, rt::ReasoningLimitAction::Close, {},
-                                  nullptr, {}, 20000, true);
+                                  nullptr, {}, 20000, CancelRetry::Prefill);
     const auto* cancelled_retry = get_issue(cancellation);
     check(cancellation.error.empty() &&
               cancellation.result.finish_reason == ninfer::FinishReason::Cancelled &&
@@ -1455,6 +1467,21 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
               cancelled_retry->outcome == "retried" &&
               cancelled_retry->retry_disposition == ninfer::ToolRetryDisposition::Cancelled,
           "cancelling a queued schema retry reports cancellation, not exhaustion");
+
+    ScriptProgram late_cancel;
+    late_cancel.attempts = {invalid, invalid, valid};
+    const auto late      = run(frontend, late_cancel, input, rt::ReasoningLimitAction::Close, {},
+                               nullptr, {}, 20000, CancelRetry::Settlement);
+    check(late_cancel.settling_rejected_retry.load(std::memory_order_acquire) &&
+              late.error.empty() && late.result.finish_reason == ninfer::FinishReason::Cancelled &&
+              late.result.tool_calls.empty() &&
+              std::ranges::count_if(late.events,
+                                    [](const auto& event) {
+                                        return event.tool_grammar &&
+                                               event.tool_grammar->retry_disposition ==
+                                                   ninfer::ToolRetryDisposition::Cancelled;
+                                    }) == 2,
+          "cancellation after the rejected retry's snapshot wins at the next boundary");
 
     ScriptProgram malformed;
     malformed.attempts = {

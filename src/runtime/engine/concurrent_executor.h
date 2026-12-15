@@ -2117,13 +2117,14 @@ private:
                 return;
             }
             const auto detail = issue->detail;
-            const bool retry  = generation_recovery_ && request->recovery_context &&
-                                request->content.empty() && !clean_retries_forbidden(*request) &&
-                                !request->tool_escalation && reason == FinishReason::None &&
-                                !request->cancelled.load(std::memory_order_acquire) &&
-                                request->recovery.attempts < maximum_recovery_attempts() &&
-                                request->budget->remaining() > count;
-            issue->outcome    = retry ? "retried" : "exhausted";
+            // Both settlement paths handle their cancellation snapshot before previewing a row.
+            // A later cancellation belongs to the next boundary, including a queued retry.
+            const bool retry = generation_recovery_ && request->recovery_context &&
+                               request->content.empty() && !clean_retries_forbidden(*request) &&
+                               !request->tool_escalation && reason == FinishReason::None &&
+                               request->recovery.attempts < maximum_recovery_attempts() &&
+                               request->budget->remaining() > count;
+            issue->outcome   = retry ? "retried" : "exhausted";
             record_tool_diagnostic(request, std::move(*issue), tokens, source);
             // Usage and service work include the licensed failed prefix; Program state and
             // publication do not. Only exact prompt matches may resume a continuation.
