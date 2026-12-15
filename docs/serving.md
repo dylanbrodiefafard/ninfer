@@ -220,13 +220,12 @@ anchors are not supported by the dialect. Recognized `format` assertions (such a
 combined with a string pattern or length bound. DeepSeek relaxes unknown format names before
 checking schema combinations. Nested string length bounds also apply in the live mask.
 
-The DSML mask limits plain integers to the native JSON range (−2⁶³ through 2⁶⁴−1) and decimals
-and scientific notation to finite binary64 values, including when nested in untyped JSON.
-Unbounded numbers have a scientific spelling for every finite double; the mask does not accept
-arbitrary renormalized spellings with very long mantissas or oversized positive exponents.
-Schema-bounded numbers use fixed-point spellings within the native integer magnitude limits.
-Structural validation uses the original spelling, but tool calls publish decoded JSON values
-that can be serialized and echoed in either serving protocol.
+The DSML mask uses JSON number syntax for unbounded numbers and fixed-point spellings for
+schema-bounded numbers. At parameter completion, a plain integer outside the native JSON
+range (−2⁶³ through 2⁶⁴−1) or a decimal or scientific spelling that overflows binary64 is a
+deferred schema rejection, including inside untyped JSON. Structural validation uses the
+original spelling, but tool calls publish only decoded JSON values that can be serialized
+and echoed in either serving protocol.
 
 A deferred assertion failure can use the bounded clean recovery while no answer has been
 published, with a supported recovery context and remaining budget, before a forced reasoning
