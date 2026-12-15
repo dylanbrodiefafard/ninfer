@@ -1051,7 +1051,10 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         [stream](bool) { stream->cancelled.store(true, std::memory_order_release); });
 }
 
-bool HttpServer::bind() { return server_.bind_to_port(options_.host, options_.port); }
+int HttpServer::bind() {
+    if (options_.port == 0) { return server_.bind_to_any_port(options_.host); }
+    return server_.bind_to_port(options_.host, options_.port) ? options_.port : -1;
+}
 
 void HttpServer::attach(GenerationService& service) {
     if (service_ != nullptr) {
@@ -1086,6 +1089,8 @@ bool HttpServer::listen() {
         throw;
     }
 }
+
+void HttpServer::wait_until_ready() const { server_.wait_until_ready(); }
 
 void HttpServer::stop() { server_.stop(); }
 

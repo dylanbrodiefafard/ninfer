@@ -44,9 +44,11 @@ public:
 
     // Reserves the configured address before model loading. The service is attached only after its
     // Engine is ready, then listen() enters the blocking accept loop on the already-bound socket.
-    bool bind();
+    // Returns the bound port (system-assigned for port 0), or -1 on failure.
+    [[nodiscard]] int bind();
     void attach(GenerationService& service);
     bool listen();
+    void wait_until_ready() const;
     void stop();
 
     [[nodiscard]] const std::string& public_model_id() const noexcept { return public_model_id_; }
