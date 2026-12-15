@@ -313,7 +313,7 @@ target_include_directories(ninfer_qwen3_6_generation_recovery_test PRIVATE
 ninfer_add_test(ninfer_qwen3_6_recovery_executor_test
   SOURCES targets/qwen3_6/test_recovery_executor.cpp
   NEEDS_SOURCE_DIR
-  LIBRARIES ninfer_engine CUDA::cudart)
+  LIBRARIES ninfer_serve ninfer_engine CUDA::cudart)
 target_include_directories(ninfer_qwen3_6_recovery_executor_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/impl)
