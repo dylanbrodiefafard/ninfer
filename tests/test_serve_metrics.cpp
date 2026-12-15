@@ -280,6 +280,20 @@ int main() {
                           contains(replay_metrics.prometheus_text(),
                                    "ninfer_recovery_discarded_content_tokens_total 1140\n"),
                       "replay event or terminal discard counters were lost");
+    for (const auto detail :
+         {ninfer::runtime::kRecoveryBudgetExhausted, ninfer::runtime::kRecoveryKvExhausted}) {
+        ninfer::RecoveryEvent event;
+        event.kind  = ninfer::RecoveryEventKind::Exhausted;
+        event.cause = detail;
+        metrics.observe_recovery_event(event);
+    }
+    const auto exhausted = metrics.snapshot(inputs).prometheus_text();
+    failures += check(
+        contains(exhausted,
+                 "ninfer_recovery_events_total{cause=\"output_budget\",kind=\"exhausted\"} 1\n") &&
+            contains(exhausted,
+                     "ninfer_recovery_events_total{cause=\"kv_shortage\",kind=\"exhausted\"} 1\n"),
+        "context/output and KV exhaustion must be counted separately");
     const auto cause = [](std::string_view kind, std::string_view detail) {
         return std::string(ninfer::serve::prometheus_recovery_cause(kind, detail));
     };
@@ -288,7 +302,6 @@ int main() {
         cause("exhausted", "persistent reasoning exhausted its retry or output-token budget") ==
                 "retry_budget" &&
             cause("exhausted", "no retry or output-token budget remains") == "retry_budget" &&
-            cause("exhausted", ninfer::runtime::kRecoveryBudgetExhausted) == "output_budget" &&
             cause("exhausted", ninfer::runtime::kRecoveryPrologueExhausted) == "prologue" &&
             cause("exhausted", ninfer::runtime::kRecoveryLaneExhausted) == "lane_rebuild" &&
             cause("retry_triggered", "repeated_reasoning") == "repeated_reasoning" &&

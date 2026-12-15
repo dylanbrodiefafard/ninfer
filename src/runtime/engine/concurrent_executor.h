@@ -1559,9 +1559,8 @@ private:
         request->recovery.prepare_seconds +=
             std::chrono::duration<double>(Clock::now() - started).count();
 
-        const auto route_of = [&](bool splice_accepted, bool budget_ok, bool pages_ok,
-                                  std::uint32_t resident, bool can_admit, std::uint32_t ram,
-                                  std::uint32_t disk) {
+        const auto route_of = [&](bool splice_accepted, bool budget_ok, std::uint32_t resident,
+                                  bool can_admit, std::uint32_t ram, std::uint32_t disk) {
             return route_recovery_prefill(RecoveryPrefillInput{
                 .splice_accepted          = splice_accepted,
                 .allow_prefix_reuse       = execution.allow_prefix_reuse,
@@ -1570,13 +1569,12 @@ private:
                 .resident_reusable_tokens = resident,
                 .can_admit_lane           = can_admit,
                 .output_budget_preserved  = budget_ok,
-                .pages_fit                = pages_ok,
                 .ram_reusable_tokens      = ram,
                 .disk_reusable_tokens     = disk,
             });
         };
         if (!spliced) {
-            const auto decision = route_of(false, true, true, 0, true, 0, 0);
+            const auto decision = route_of(false, true, 0, true, 0, 0);
             recovery_exhausted(request, std::string(decision.detail));
             return;
         }
@@ -1585,7 +1583,7 @@ private:
         const bool budget_ok = recovery_output_budget_preserved(spliced_tokens, context_capacity_,
                                                                 request->budget->remaining());
         if (!budget_ok) {
-            const auto decision = route_of(true, false, true, 0, true, 0, 0);
+            const auto decision = route_of(true, false, 0, true, 0, 0);
             recovery_exhausted(request, std::string(decision.detail));
             return;
         }
@@ -1606,8 +1604,10 @@ private:
                                      request->recovery_source_retained;
                 if (!isolate_tool_retry) {
                     lane_plan = instance_.program->plan_request_for_lane(lane, *spliced, base);
-                    isolate_tool_retry = lane_plan->summary().reusable_prompt_tokens == 0 ||
-                                         !instance_.program->can_admit_lane(lane, *lane_plan);
+                    // A matching writable continuation can grow in place. Its current fit
+                    // does not decide isolation: retained victims may fund the growth.
+                    isolate_tool_retry =
+                        !execution.cache_write || lane_plan->summary().reusable_prompt_tokens == 0;
                 }
                 if (isolate_tool_retry) {
                     execution.cache_write = false;
@@ -1616,6 +1616,10 @@ private:
                     lane_plan.reset();
                 }
             }
+        }
+        if (base.summary().effective_output_tokens != request->budget->remaining()) {
+            recovery_exhausted(request, std::string(kRecoveryBudgetExhausted));
+            return;
         }
         if (chunked_execution_) {
             const auto& summary = base.summary();
@@ -1663,29 +1667,6 @@ private:
             request->admission_resources  = summary.admission;
             lane_retained = reuse_enabled && instance_.program->retain_reusable_lane(lane);
         }
-        const bool pages_ok =
-            admission_resources_fit(base.summary().admission, request->admission_resources) &&
-            base.summary().effective_output_tokens == request->budget->remaining();
-        if (!pages_ok) {
-            const auto decision = route_of(true, true, false, 0, true, 0, 0);
-            recovery_exhausted(request, std::string(decision.detail));
-            return;
-        }
-
-        std::uint32_t resident = 0;
-        bool can_admit         = true;
-        if (lane_retained) {
-            if (!lane_plan) {
-                lane_plan = instance_.program->plan_request_for_lane(lane, *spliced, base);
-                can_admit = instance_.program->can_admit_lane(lane, *lane_plan);
-            }
-            resident = lane_plan->summary().reusable_prompt_tokens;
-        }
-        auto decision = route_of(true, true, true, resident, can_admit, 0, 0);
-        if (decision.route == RecoveryPrefillRoute::Exhaust) {
-            recovery_exhausted(request, std::string(decision.detail));
-            return;
-        }
         if (request->cancelled.load(std::memory_order_acquire)) {
             cancel_lane(lane);
             return;
@@ -1693,16 +1674,24 @@ private:
 
         const auto previous    = instance_.program->generation_timings_lane(lane);
         const auto speculative = instance_.program->speculative_stats_lane(lane);
-        if (isolate_tool_retry) {
-            request->recovery_source_retained = instance_.program->has_retained_lane(lane);
+        if (!chunked_execution_) {
+            const auto& resources = base.summary().admission;
+            if (isolate_tool_retry) {
+                request->recovery_source_retained = instance_.program->has_retained_lane(lane);
+            }
+            // Replace the completion reservation against the settled pool, not the original
+            // admission. A splice can add more positions than the rejected attempt consumed.
             const auto dest =
-                fund_edited_tool_retry(lane, base.summary().admission, !request->edited_tool_retry);
+                isolate_tool_retry
+                    ? fund_edited_tool_retry(lane, resources, !request->edited_tool_retry)
+                    : EditedRetryDestination{lane, reclaim_retained_kv(lane, resources, false,
+                                                                       nothing_else_runnable())};
             if (dest.reclaim == RetainedReclaim::Pending) {
                 request->recovery_waiting_resources = true;
                 return;
             }
             if (dest.reclaim == RetainedReclaim::Short) {
-                recovery_exhausted(request, std::string(kRecoveryLaneExhausted));
+                recovery_exhausted(request, std::string(kRecoveryKvExhausted));
                 return;
             }
             if (dest.lane != lane) {
@@ -1711,8 +1700,26 @@ private:
                 lane          = dest.lane;
                 request->lane = lane;
             }
-            request->recovery_source_retained = false;
-            request->edited_tool_retry        = true;
+            request->admission_resources = resources;
+            if (isolate_tool_retry) {
+                request->recovery_source_retained = false;
+                request->edited_tool_retry        = true;
+            }
+        }
+
+        std::uint32_t resident = 0;
+        bool can_admit         = true;
+        if (lane_retained) {
+            if (!lane_plan) {
+                lane_plan = instance_.program->plan_request_for_lane(lane, *spliced, base);
+            }
+            resident  = lane_plan->summary().reusable_prompt_tokens;
+            can_admit = instance_.program->can_admit_lane(lane, *lane_plan);
+        }
+        auto decision = route_of(true, true, resident, can_admit, 0, 0);
+        if (decision.route == RecoveryPrefillRoute::Exhaust) {
+            recovery_exhausted(request, std::string(decision.detail));
+            return;
         }
         std::optional<Plan> ram_plan;
         std::optional<Plan> disk_plan;
@@ -1731,7 +1738,7 @@ private:
                 if ((ram_source ? summary.ram_entry_id : summary.disk_entry_id) == 0) { return 0; }
                 return summary.reusable_prompt_tokens;
             };
-            decision = route_of(true, true, true, resident, can_admit,
+            decision = route_of(true, true, resident, can_admit,
                                 host_tokens(ram_plan, PrefixReuseSource::HostRam, true),
                                 host_tokens(disk_plan, PrefixReuseSource::HostDisk, false));
         }
