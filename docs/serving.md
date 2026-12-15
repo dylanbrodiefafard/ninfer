@@ -1492,7 +1492,8 @@ those two keys as interval sums. Its `speculative` object contains `backend`, `d
 calibrated or pinned; `0` when it ran none), and `rounds_per_draft`. Rates can be
 derived downstream from raw token counts and seconds instead of rounded stderr strings.
 
-DeepSeek requests that computed prefill also report `prefill_phases_seconds`: synchronous host
+With `--request-log-jsonl`, DeepSeek requests that computed prefill report
+`prefill_phases_seconds`: synchronous host
 Engram hashing/gather (`host_engram`), wall time of `full_forward`, `encoder` and `tail`, exposed
 CUDA response-acquire time (`helper_wait`, excluding result DMA), and host wall time from the end
 of enqueue through settlement (`helper_settle`). Helper timings overlap the forward phases and must not be added

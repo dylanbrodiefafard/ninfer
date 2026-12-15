@@ -1060,6 +1060,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-sparse)
   set_tests_properties(ninfer_expert_mailbox_prefill_sparse_test PROPERTIES
     LABELS "cuda;hip" TIMEOUT 90)
+  add_test(NAME ninfer_expert_mailbox_prefill_blocked_acquire_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-blocked-acquire)
+  set_tests_properties(ninfer_expert_mailbox_prefill_blocked_acquire_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 45)
   add_test(NAME ninfer_expert_mailbox_prefill_cancel_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cancel)
   set_tests_properties(ninfer_expert_mailbox_prefill_cancel_test PROPERTIES

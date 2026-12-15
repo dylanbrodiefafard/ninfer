@@ -261,7 +261,7 @@ Forward::ExpertWorkspace expert_workspace(const ExpertPlacement& experts) {
 Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
                  std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
                  PrefillMode prefill_mode, runtime::expert_offload::ExpertHelperSet* helpers,
-                 Tensor route_counts, MirrorDispatch mirror_dispatch)
+                 Tensor route_counts, MirrorDispatch mirror_dispatch, bool measure_prefill_phases)
     : model_(model), experts_(experts), state_(state), route_counts_(route_counts),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
       mirror_dispatch_(mirror_dispatch),
@@ -290,7 +290,7 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
     if (helper_count_ != (helpers != nullptr ? helpers->size() : 0)) {
         throw std::invalid_argument("DeepSeek forward: placement and helper set differ");
     }
-    if (helper_count_ != 0) {
+    if (measure_prefill_phases && helper_count_ != 0) {
         const auto bytes = helper_count_ * kLayers * sizeof(std::uint64_t);
         prefill_waits_host_.emplace(bytes);
     }
@@ -300,6 +300,7 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
     }
 #else
     static_cast<void>(mirror_dispatch);
+    static_cast<void>(measure_prefill_phases);
     if (helpers != nullptr) {
         throw std::invalid_argument("DeepSeek forward: helpers require HIP");
     }
@@ -312,7 +313,7 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
                capture, expert_workspace(experts), prefill_mode);
     ForwardBuffers& b = buffers_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helper_count_ != 0) {
+    if (prefill_waits_host_) {
         // Read back the whole table in one DMA; inactive tickets never write their cells.
         CUDA_CHECK(cudaMemsetAsync(b.prefill_wait_ns.data, 0, b.prefill_wait_ns.bytes(), nullptr));
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
@@ -910,8 +911,9 @@ void Forward::helper_receive(std::size_t bank, std::int32_t layer, std::int32_t 
                                .tokens  = static_cast<std::uint32_t>(t),
                                .form    = v.rounds[0].mailbox.geometry.prefill_a8},
             v.prefill_remote,
-            static_cast<std::uint64_t*>(buffers_.prefill_wait_ns.data) + bank * kLayers +
-                ticket->request);
+            prefill_waits_host_ ? static_cast<std::uint64_t*>(buffers_.prefill_wait_ns.data) +
+                                      bank * kLayers + ticket->request
+                                : nullptr);
     // One helper sends every column, so its partial needs no map.
     const bool pair = helper_count_ == kMaxExpertHelpers;
     join(Tensor(v.prefill_remote, DType::BF16, {kHidden, t}),
@@ -930,13 +932,14 @@ void Forward::commit(std::int32_t tokens, const Tensor& column_list, std::int32_
     const Tensor positions = columns(buffers_.positions, 0, t);
     const Tensor lanes     = columns(buffers_.lanes, 0, t);
     for (std::int32_t source = 0; source < kPendingSources; ++source) {
-        const auto s = static_cast<std::size_t>(source);
+        const auto s    = static_cast<std::size_t>(source);
+        Tensor& pending = image == PendingDestination::Live ? state_.pending(source)
+                          : image == PendingDestination::Checkpoint
+                              ? state_.checkpoint_pending(source)
+                              : state_.staged_pending(source);
         ops::kv_compress_commit(columns(buffers_.compressor_kv.at(s), 1, t),
                                 columns(buffers_.compressor_score.at(s), 1, t), positions, lanes,
-                                list,
-                                image == PendingDestination::Live ? state_.pending(source)
-                                                                  : state_.staged_pending(source),
-                                stream);
+                                list, pending, stream);
     }
 }
 

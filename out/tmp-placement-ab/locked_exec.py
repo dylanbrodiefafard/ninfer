@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -18,7 +19,7 @@ LOCKS = (
 )
 
 
-def locked_exec(command):
+def locked_exec(command, *, container_here=CONTAINER_HERE, preflight=None):
     # Use a relative bind name on the host to stay within sockaddr_un's path limit.
     os.chdir(HERE)
     with ExitStack() as stack:
@@ -28,6 +29,8 @@ def locked_exec(command):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise SystemExit(f"GPU lock is already held: {path}") from error
+        if preflight is not None:
+            preflight()
         directory = stack.enter_context(tempfile.TemporaryDirectory(dir=".", prefix=".locks-"))
         address = Path(directory).name + "/handoff"
         listener = stack.enter_context(socket.socket(socket.AF_UNIX))
@@ -41,12 +44,13 @@ def locked_exec(command):
                 CONTAINER,
                 "python3",
                 "-I",
-                str(CONTAINER_HERE / Path(__file__).name),
+                str(container_here / Path(__file__).name),
                 "--receive",
-                str(CONTAINER_HERE / address),
+                str(container_here / address),
                 *command,
             ]
         )
+        deadline = time.monotonic() + 10
         while True:
             try:
                 peer, _ = listener.accept()
@@ -54,6 +58,11 @@ def locked_exec(command):
             except TimeoutError:
                 if client.poll() is not None:
                     raise SystemExit("Docker exec exited before receiving GPU locks") from None
+                if time.monotonic() >= deadline:
+                    # The container cannot start the command without the descriptors.
+                    client.kill()
+                    client.wait(timeout=2)
+                    raise SystemExit("Docker exec did not connect for GPU lock handoff") from None
         # SCM_RIGHTS passes the locked open file descriptions, not just names or inode numbers.
         # Closing the host descriptors leaves the locks held by the receiver (or queued message).
         with peer:

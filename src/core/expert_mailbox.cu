@@ -158,13 +158,14 @@ __global__ void prefill_publish(ExpertPrefillView view, std::uint32_t request, s
         expert_prefill_ticket(view.control->sequence, request));
 }
 
+template <bool Measure>
 __global__ void prefill_acquire(ExpertPrefillView view, std::uint32_t request, std::uint32_t layer,
                                 std::uint32_t tokens, std::uint64_t* wait_ns) {
-    const auto start = wait_ns != nullptr ? expert_wire_cuda::now_ns() : 0;
+    const auto start = Measure ? expert_wire_cuda::now_ns() : 0;
     expert_wire_cuda::acquire_prefill_response(
         view, request % kExpertPrefillRing, layer, tokens,
         expert_prefill_ticket(view.control->sequence, request));
-    if (wait_ns != nullptr) { *wait_ns = expert_wire_cuda::now_ns() - start; }
+    if constexpr (Measure) { *wait_ns = expert_wire_cuda::now_ns() - start; }
 }
 
 void checked_launch() {
@@ -270,7 +271,13 @@ void expert_mailbox_cuda_prefill_acquire(ExpertPrefillView view, const ExpertPre
                                          void* result, void* stream, std::uint64_t* wait_ns) {
     check_prefill(view, shape);
     const auto queue = static_cast<cudaStream_t>(stream);
-    prefill_acquire<<<1, 1, 0, queue>>>(view, shape.request, shape.layer, shape.tokens, wait_ns);
+    if (wait_ns != nullptr) {
+        prefill_acquire<true>
+            <<<1, 1, 0, queue>>>(view, shape.request, shape.layer, shape.tokens, wait_ns);
+    } else {
+        prefill_acquire<false>
+            <<<1, 1, 0, queue>>>(view, shape.request, shape.layer, shape.tokens, nullptr);
+    }
     checked_launch();
     checked_copy(cudaMemcpyAsync(result, view.slots[shape.request % kExpertPrefillRing].host_result,
                                  std::size_t{shape.tokens} * view.geometry.result_bytes,

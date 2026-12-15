@@ -164,8 +164,10 @@ lane lends only whole free extents after their last KV accesses. Prefill uses on
 change which records contribute to its BF16 partial, so greedy output need not repeat. Decode
 and verification exchange each layer's helper routes through the decode mailbox; prefill sends
 every sub-chunk through the DMA ring. The primary retains everything else and all request
-state. The helper returns its FP32 partial rounded to BF16, which the primary adds in FP32 to
-its unrounded sum of the local routed and shared experts. Request state has
+state. Each helper returns its FP32 partial rounded to BF16. On the pair, DMA prefill adds Hot
+to the local routed sum before Shared and Cold after Shared; decode and verification add Hot then
+Cold to the local routed sum before Shared. A single helper's partial joins after Shared. The
+primary performs these additions in FP32. Request state has
 model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (at most
 3,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
 rejects totals above 46,875 pages); `--kv-dtype` accepts only its default `nvfp4`, which selects

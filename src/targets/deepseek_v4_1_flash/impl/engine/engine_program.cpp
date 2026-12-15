@@ -69,26 +69,27 @@ ProgramOptions program_options(const EngineOptions& options) {
         .engram_tier = options.ngram_table_path,
         .engram_ram_bytes =
             options.ngram_ram_capacity_bytes.value_or(ProgramOptions{}.engram_ram_bytes),
-        .lanes                = static_cast<std::int32_t>(options.max_concurrency),
-        .kv_capacity_pages    = static_cast<std::int32_t>(kv_capacity_pages(options)),
-        .max_context          = static_cast<std::int32_t>(options.max_context),
-        .prefill_chunk        = static_cast<std::int32_t>(options.prefill_chunk),
-        .head_columns         = 1,
-        .max_verify_width     = 1,
-        .execution            = DecodeExecution::Graph,
-        .prefill_mode         = options.prefill_mode.value_or(PrefillMode::Full),
-        .dspark               = options.speculative.backend == SpeculativeBackend::DSpark,
-        .expert_helper_pcis   = options.expert_helper_pcis,
-        .expert_helper_roles  = options.expert_helper_roles,
-        .pair_placement       = adaptive && options.expert_helper_pcis.size() == kMaxExpertHelpers
-                                    ? ExpertPairPlacementMode::SymmetricMirrors
-                                    : ExpertPairPlacementMode::RankedBand,
-        .expert_flex_mirrors  = options.expert_flex_mirrors,
-        .expert_residency     = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
-                                         : runtime::expert_offload::ExpertResidencyMode::Static,
-        .expert_movement      = resolve_expert_movement(options.expert_residency),
-        .proposal_telemetry   = !options.speculation_log_path.empty(),
-        .expert_route_profile = options.expert_route_profile_path,
+        .lanes                  = static_cast<std::int32_t>(options.max_concurrency),
+        .kv_capacity_pages      = static_cast<std::int32_t>(kv_capacity_pages(options)),
+        .max_context            = static_cast<std::int32_t>(options.max_context),
+        .prefill_chunk          = static_cast<std::int32_t>(options.prefill_chunk),
+        .head_columns           = 1,
+        .max_verify_width       = 1,
+        .execution              = DecodeExecution::Graph,
+        .prefill_mode           = options.prefill_mode.value_or(PrefillMode::Full),
+        .measure_prefill_phases = options.measure_prefill_phases,
+        .dspark                 = options.speculative.backend == SpeculativeBackend::DSpark,
+        .expert_helper_pcis     = options.expert_helper_pcis,
+        .expert_helper_roles    = options.expert_helper_roles,
+        .pair_placement         = adaptive && options.expert_helper_pcis.size() == kMaxExpertHelpers
+                                      ? ExpertPairPlacementMode::SymmetricMirrors
+                                      : ExpertPairPlacementMode::RankedBand,
+        .expert_flex_mirrors    = options.expert_flex_mirrors,
+        .expert_residency       = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
+                                           : runtime::expert_offload::ExpertResidencyMode::Static,
+        .expert_movement        = resolve_expert_movement(options.expert_residency),
+        .proposal_telemetry     = !options.speculation_log_path.empty(),
+        .expert_route_profile   = options.expert_route_profile_path,
     };
 }
 
@@ -906,8 +907,8 @@ public:
     // early at the system-prefix frontier F, a prefill boundary. Ending the step there, not only
     // splitting it, makes every later step start at F plus whole super-chunks, as the prefill of
     // a request restored from the system entry does, so both run the same sub-chunk and
-    // super-chunk boundaries and a system hit is bitwise its cold prefill; under decoder bounded
-    // replay the prefix also completes its own replay at F, so the stored state is complete.
+    // super-chunk boundaries. With matched ownership a hit continues the same state as cold
+    // prefill. Under bounded replay the prefix completes its own replay at F.
     [[nodiscard]] runtime::PrefillStepResult run_prefill_step(LaneRecord& entry) {
         if (entry.phase != Phase::Prefill || !entry.lane || entry.appended >= entry.prompt.size()) {
             throw std::logic_error("deepseek-v4.1-flash lane has no prompt left to prefill");
@@ -939,7 +940,9 @@ public:
             }
         }
         entry.timings.prefill_seconds += seconds_since(started);
-        entry.timings.prefill_phases += step.timings;
+        if (program.options().measure_prefill_phases) {
+            entry.timings.prefill_phases += step.timings;
+        }
 
         runtime::PrefillStepResult result;
         result.summary                 = entry.begin;

@@ -96,7 +96,8 @@ struct ProgramOptions {
     DecodeExecution execution     = DecodeExecution::Graph;
     // How prefill_step runs a prompt (Program::prefill_step). DecoderReplay needs a prefill chunk
     // of at least 128.
-    PrefillMode prefill_mode = PrefillMode::Full;
+    PrefillMode prefill_mode    = PrefillMode::Full;
+    bool measure_prefill_phases = false;
     // Runs the DSpark drafter (the artifact must carry the companion): every committing forward
     // captures the drafter's features and maintains its rings, and speculate() is available.
     bool dspark = false;
@@ -663,6 +664,8 @@ private:
         // next prefill_step may read the lane.
         bool replay_pending    = false;
         bool prefill_revocable = false;
+        // Set after preparing a replacement checkpoint. If there is no published checkpoint,
+        // its device image is already in place; otherwise only the pending pairs are staged.
         std::optional<std::vector<std::int32_t>> staged_checkpoint_history;
     };
 
@@ -753,13 +756,14 @@ private:
     // the sub-chunk leaves) and, for a turn-checkpoint capture, the column before it.
     void stage_inputs(Lane lane, std::span<const std::int32_t> tokens);
     // Turn-checkpoint capture of a prompt of P positions (P >= 2) whose last sub-chunk is
-    // `tokens` (see prefill_step). Before the forward, stage the live pending pairs and the
-    // Engram history at P−1 without touching the old checkpoint. The forward commits column
-    // t−2, if present, into the staged pairs. Only acceptance copies the completed rings and
-    // staged pairs into the checkpoint image.
+    // `tokens` (see prefill_step). The pending pairs start as the live pairs; commit column
+    // t−2, if present, updates them to P−1. With no old checkpoint, enqueue the new image in
+    // the prefill step and publish it on acceptance. Otherwise stage the pending pairs and
+    // defer overwriting the old checkpoint until acceptance.
     [[nodiscard]] std::vector<std::int32_t>
     begin_turn_checkpoint(Lane lane, std::span<const std::int32_t> tokens);
-    void commit_checkpoint_column(std::int32_t tokens);
+    void commit_checkpoint_column(Lane lane, std::int32_t tokens);
+    void copy_turn_checkpoint_rings(Lane lane);
     // Samples the lane's next token from forward column `column` of the last Stage forward's head
     // input (the mask exchange's row 0 when `masks_ready` is set), into `out`.
     void sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEvent_t masks_ready,

@@ -5153,14 +5153,18 @@ durable owner for the span. The Hot and Cold join order and decode's padding rul
 
 Each completed tail commits decoder and DSpark rings, including at a system-prefix frontier.
 Completing steps remain revocable until cancellation is checked; cancellation retains the resumed
-checkpoint or closes the lane without resolving the sample. No incomplete state crosses a tier
-boundary. Request-log phase timings separate host Engram work, encoder, tail and exposed CUDA
-helper acquire waits from total request latency.
+checkpoint or closes the lane without resolving the sample. An unused checkpoint image is prepared
+in the prefill settlement; replacing a live checkpoint defers its overwrite until acceptance. No
+incomplete state crosses a tier boundary. Opt-in request-log phase timings separate host Engram
+work, encoder, tail and exposed
+CUDA helper acquire waits from total request latency.
 
 GPU gates: compare static pair full/replay with teacher-forced coding panels (per-length mean KL
 ≤ 0.025 nats and top-1 ≥ 95%), state taps and free-generation smoke prompts; run the Engine
-prefill and tier suites with replay; and compare warmed served TTFT and prefill at 2K/16K/64K and
-steady C1/C8 decode on a fixed owner map. A repeatable decode regression blocks qualification.
+prefill and tier suites with replay (matched continuation behavior, not bytewise tier readback);
+and compare warmed served TTFT and prefill at 2K/16K/64K and steady C1/C8 decode on a fixed owner map.
+Check the uninstrumented full path against the pre-S33 full path with turn checkpoints enabled.
+A repeatable full-path or decode regression blocks qualification.
 Changing the default would be a separate product decision.
 
 **Widening past 128 columns (S19, C20 × 8 = 160).** The pair code is written for the C16
