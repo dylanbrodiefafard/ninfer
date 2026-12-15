@@ -205,12 +205,19 @@ uses a `\uff5c` escape for U+FF5C (`｜`) in strings and keys, so no tokenizatio
 marker or a parameter stop inside JSON. Historical embedded JSON is re-rendered with the
 canonical lowercase `\uff5c` spelling; its JSON value is unchanged, not its wire text.
 
-The mask excludes repeats of declared parameters, including via `additionalProperties`. For
-open schemas, arbitrary extra parameter names are checked for uniqueness on completion: the
-static grammar does not carry a per-request set of dynamically generated identifiers.
-Completed-argument validation checks the remaining raw Unicode-scalar length bounds and checks
-patterns and recognized formats on decoded strings, including inside JSON. Structural and numeric
-validation uses the JSON lexemes; nested string length bounds also apply in the live mask.
+The mask excludes repeats of declared parameters, including via `additionalProperties`. Raw
+DSML parameter names are literal UTF-8, with no escape decoding; they cannot contain `"`, CR,
+LF, or U+FF5C. Nested JSON property names are matched after escape decoding, so an escaped alias
+of a declared name cannot take the additional-property transition. Objects admitted as fixed
+`const` or `enum` literals still use the grammar's serialized literal spelling. Dynamic parameter
+names and nested JSON keys must be unique within their object. The parser rejects mask-admitted
+duplicates before publication, including keys written with different JSON escapes.
+Completed-argument validation checks the remaining raw Unicode-scalar length bounds. `pattern`
+searches the decoded string (respecting anchors, without backreferences), and recognized `format`
+assertions match the whole decoded string, including inside JSON. Structural and numeric validation uses the JSON
+lexemes, preserving valid numbers without a floating-point conversion in the DSML parser.
+Nested string length bounds also apply in the live mask. This does not extend the native numeric
+range of HTTP paths that reparse arguments into JSON objects, such as non-streaming Messages.
 DeepSeek asserts recognized formats (such as `email`, `date-time`, and `uuid`); it relaxes
 unknown names before checking schema combinations. A recognized `format` cannot be combined
 with a string pattern or length bound.

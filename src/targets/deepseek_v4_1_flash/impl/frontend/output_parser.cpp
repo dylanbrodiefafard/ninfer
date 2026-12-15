@@ -2,10 +2,13 @@
 
 #include "targets/deepseek_v4_1_flash/impl/frontend/python_json.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 
@@ -69,7 +72,8 @@ std::optional<std::string> invoke_name(std::string_view segment) {
 struct Parameter {
     std::string name;
     std::string value;
-    bool is_string = false;
+    std::size_t value_offset;
+    bool is_string;
 };
 
 // `^ name="(.*?)" string="(true|false)">(.*?)<$` (DOTALL): the name ends at the first flag, and
@@ -85,7 +89,8 @@ std::optional<Parameter> parameter(std::string_view segment) {
     const bool is_string                 = string_at <= json_at;
     const std::size_t flag_at            = std::min(string_at, json_at);
     if (flag_at == std::string_view::npos) { return std::nullopt; }
-    std::string_view value = segment.substr(flag_at + (is_string ? as_string : as_json).size());
+    const auto value_offset = open.size() + flag_at + (is_string ? as_string : as_json).size();
+    std::string_view value  = segment.substr(value_offset - open.size());
     if (value.ends_with("<\n")) {
         value.remove_suffix(2);
     } else if (value.ends_with('<')) {
@@ -93,8 +98,127 @@ std::optional<Parameter> parameter(std::string_view segment) {
     } else {
         return std::nullopt;
     }
-    return Parameter{std::string(segment.substr(0, flag_at)), std::string(value), is_string};
+    return Parameter{std::string(segment.substr(0, flag_at)), std::string(value), value_offset,
+                     is_string};
 }
+
+struct JsonIssue {
+    std::string_view reason;
+    std::size_t offset;
+    bool duplicate = false;
+};
+
+// Only syntax and decoded member uniqueness matter here. The delivered number is the original
+// lexeme, not a conversion to the JSON library's integer or floating-point types. Validate each
+// number and replace it with a zero padded with spaces to preserve all subsequent byte offsets.
+std::optional<JsonIssue> mask_number_lexemes(std::string& syntax) {
+    const auto digit   = [](char c) { return c >= '0' && c <= '9'; };
+    std::size_t i      = 0;
+    const auto consume = [&](char c) {
+        if (i == syntax.size() || syntax[i] != c) { return false; }
+        ++i;
+        return true;
+    };
+    const auto digits = [&] {
+        const auto start = i;
+        while (i < syntax.size() && digit(syntax[i])) { ++i; }
+        return i != start;
+    };
+    bool in_string = false;
+    while (i < syntax.size()) {
+        const char c = syntax[i];
+        if (c == '"') {
+            in_string = !in_string;
+        } else if (in_string && c == '\\' && i + 1 < syntax.size()) {
+            ++i;
+        } else if (!in_string && (c == '-' || digit(c))) {
+            const auto start   = i;
+            const auto invalid = [&] { return JsonIssue{"invalid JSON number", i}; };
+            (void)consume('-');
+            if (consume('0')) {
+                if (i < syntax.size() && digit(syntax[i])) { return invalid(); }
+            } else if (!digits()) {
+                return invalid();
+            }
+            if (consume('.') && !digits()) { return invalid(); }
+            if (consume('e') || consume('E')) {
+                if (!consume('+')) { (void)consume('-'); }
+                if (!digits()) { return invalid(); }
+            }
+            if (i < syntax.size() &&
+                std::string_view(",]} \t\r\n").find(syntax[i]) == std::string_view::npos) {
+                return invalid();
+            }
+            syntax[start] = '0';
+            syntax.replace(start + 1, i - start - 1, i - start - 1, ' ');
+            continue;
+        }
+        ++i;
+    }
+    return {};
+}
+
+class ArgumentJsonSyntax {
+public:
+    using Json = nlohmann::json;
+
+    bool null() { return true; }
+
+    bool boolean(bool /*value*/) { return true; }
+
+    bool number_integer(Json::number_integer_t /*value*/) { return true; }
+
+    bool number_unsigned(Json::number_unsigned_t /*value*/) { return true; }
+
+    bool number_float(Json::number_float_t /*value*/, const Json::string_t& /*literal*/) {
+        return true;
+    }
+
+    bool string(Json::string_t& /*value*/) { return true; }
+
+    bool binary(Json::binary_t& /*value*/) { return false; }
+
+    bool start_array(std::size_t /*size*/) { return true; }
+
+    bool end_array() { return true; }
+
+    bool start_object(std::size_t /*size*/) {
+        objects_.emplace_back();
+        return true;
+    }
+
+    bool key(Json::string_t& key) {
+        duplicate_ |= !objects_.back().insert(std::move(key)).second;
+        return true;
+    }
+
+    bool end_object() {
+        objects_.pop_back();
+        return true;
+    }
+
+    bool parse_error(std::size_t position, const std::string& /*token*/,
+                     const nlohmann::detail::exception& /*error*/) {
+        error_offset_ = position - 1;
+        return false;
+    }
+
+    [[nodiscard]] static std::optional<JsonIssue> check(std::string_view value) {
+        std::string syntax(value);
+        if (auto issue = mask_number_lexemes(syntax)) { return issue; }
+        ArgumentJsonSyntax parser;
+        if (!Json::sax_parse(syntax, &parser)) {
+            return JsonIssue{"invalid embedded JSON syntax", parser.error_offset_};
+        }
+        if (parser.duplicate_) { return JsonIssue{"duplicate nested JSON member", 0, true}; }
+        return {};
+    }
+
+private:
+    std::vector<std::set<std::string>> objects_;
+    std::size_t error_offset_ = 0;
+    bool duplicate_           = false;
+};
 
 bool valid_utf8(std::string_view bytes) {
     std::string checked;
@@ -326,7 +450,13 @@ OutputParser::Scan OutputParser::fail(OutputPublication& out, std::string_view d
                 name = header.substr(0, header.find('"'));
             }
         }
-        issue->parameter = name;
+        constexpr std::size_t name_bytes = 256;
+        const auto bounded               = [](std::string_view text) {
+            text = text.substr(0, name_bytes);
+            return text.substr(0, complete_utf8_prefix(text));
+        };
+        issue->tool.resize(bounded(issue->tool).size());
+        issue->parameter = bounded(name);
     }
     out.tool_issue = std::move(issue);
     return Scan::Malformed;
@@ -421,29 +551,21 @@ OutputParser::Scan OutputParser::scan_block(OutputPublication& out) {
                 block_state_ = BlockState::InParameter;
                 break;
             }
-            // `decode_dsml_to_arguments`, restricted to declared tools and to valid UTF-8 keys
-            // and values, the non-string ones valid JSON.
+            // Parameter completion has already checked the raw names and any embedded JSON.
+            // Join the original lexemes into the argument object for structural validation.
             if (std::find(tool_names_.begin(), tool_names_.end(), call_name_) ==
                 tool_names_.end()) {
                 return fail(out, "undeclared DSML invoke name", segment_);
             }
             std::string arguments = "{";
             for (const Argument& argument : call_arguments_) {
-                if (!valid_utf8(argument.name) || !valid_utf8(argument.value)) {
-                    return fail(out, "invalid UTF-8 in DSML argument", segment_, argument.name);
-                }
                 if (arguments.size() > 1) { arguments.append(", "); }
                 arguments.append(json_string(argument.name)).append(": ");
                 if (argument.is_string) {
                     arguments.append(json_string(argument.value));
-                    continue;
+                } else {
+                    arguments.append(argument.value);
                 }
-                try {
-                    (void)parse_python_json(argument.value);
-                } catch (const std::invalid_argument& error) {
-                    return fail(out, error.what(), segment_, argument.name);
-                }
-                arguments.append(argument.value);
             }
             arguments.push_back('}');
             if (grammar_) {
@@ -468,6 +590,17 @@ OutputParser::Scan OutputParser::scan_block(OutputPublication& out) {
                 return fail(out, "duplicate DSML parameter", segment_, parsed->name,
                             dynamic ? ToolGrammarIssue::SchemaInvalid
                                     : ToolGrammarIssue::FramingMismatch);
+            }
+            const auto value_at = segment_ + parsed->value_offset;
+            if (!valid_utf8(parsed->name) || !valid_utf8(parsed->value)) {
+                return fail(out, "invalid UTF-8 in DSML argument", segment_, parsed->name);
+            }
+            if (!parsed->is_string) {
+                if (const auto issue = ArgumentJsonSyntax::check(parsed->value)) {
+                    return fail(out, issue->reason, value_at + issue->offset, parsed->name,
+                                issue->duplicate ? ToolGrammarIssue::SchemaInvalid
+                                                 : ToolGrammarIssue::FramingMismatch);
+                }
             }
             call_arguments_.push_back(
                 {std::move(parsed->name), std::move(parsed->value), parsed->is_string});

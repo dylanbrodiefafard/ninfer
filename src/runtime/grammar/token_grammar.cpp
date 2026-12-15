@@ -668,7 +668,8 @@ TokenGrammarCompiler::compile_response(const OutputConstraint& constraint,
 
 std::shared_ptr<const TokenGrammarData>
 TokenGrammarCompiler::compile_tools(std::vector<ToolDefinition> definitions, Json dispatch,
-                                    const std::optional<ReasoningPrologue>& prologue) {
+                                    const std::optional<ReasoningPrologue>& prologue,
+                                    ToolJsonKeys keys) {
     if (definitions.empty()) {
         throw std::invalid_argument("tool grammar requires at least one definition");
     }
@@ -689,12 +690,18 @@ TokenGrammarCompiler::compile_tools(std::vector<ToolDefinition> definitions, Jso
     // overlaps their cold builds; the outer lock bounds compilation to one request and protects
     // both caches until it joins. A std::async future joins its worker on destruction, so the
     // worker never outlives the lock even when the vocabulary compilation throws.
-    auto arguments =
-        std::async(std::launch::async, [this, definitions = std::move(definitions)]() mutable {
+    auto arguments = std::async(
+        std::launch::async, [this, keys, definitions = std::move(definitions)]() mutable {
             for (auto& definition : definitions) {
-                definition.arguments_validator = arguments_compiler_->CompileJSONSchema(
-                    definition.parameters.dump(), true, std::nullopt, std::nullopt, false,
-                    std::nullopt, true);
+                const auto schema = definition.parameters.dump();
+                if (keys == ToolJsonKeys::Decoded) {
+                    definition.arguments_validator = arguments_compiler_->CompileGrammar(
+                        xgrammar::Grammar::FromJSONSchema(schema, true, std::nullopt, std::nullopt,
+                                                          false, std::nullopt, false, true, true));
+                } else {
+                    definition.arguments_validator = arguments_compiler_->CompileJSONSchema(
+                        schema, true, std::nullopt, std::nullopt, false, std::nullopt, true);
+                }
             }
             return std::move(definitions);
         });

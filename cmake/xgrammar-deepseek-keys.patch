@@ -1,0 +1,407 @@
+diff --git a/grammar.cc b/grammar.cc
+index 165765e..1bdc173 100644
+--- a/grammar.cc
++++ b/grammar.cc
+@@ -49,7 +49,8 @@ Grammar Grammar::FromJSONSchema(
+     bool strict_mode,
+     std::optional<int> max_whitespace_cnt,
+     bool print_converted_ebnf,
+-    bool any_order
++    bool any_order,
++    bool decoded_keys
+ ) {
+   auto grammar = JSONSchemaToGrammar(
+       schema,
+@@ -59,7 +60,8 @@ Grammar Grammar::FromJSONSchema(
+       strict_mode,
+       max_whitespace_cnt,
+       JSONFormat::kJSON,
+-      any_order
++      any_order,
++      decoded_keys
+   );
+   grammar = GrammarNormalizer().Apply(grammar);
+   if (print_converted_ebnf) {
+diff --git a/include/xgrammar/grammar.h b/include/xgrammar/grammar.h
+index 6ab5afd..5b37ada 100644
+--- a/include/xgrammar/grammar.h
++++ b/include/xgrammar/grammar.h
+@@ -122,7 +122,8 @@ class Grammar {
+       bool strict_mode = true,
+       std::optional<int> max_whitespace_cnt = std::nullopt,
+       bool print_converted_ebnf = false,
+-      bool any_order = false
++      bool any_order = false,
++      bool decoded_keys = false
+   );
+
+   /*!
+diff --git a/json_schema_converter.cc b/json_schema_converter.cc
+index 15aaa14..6067c36 100644
+--- a/json_schema_converter.cc
++++ b/json_schema_converter.cc
+@@ -25,6 +25,7 @@
+
+ #include "json_schema_converter_ext.h"
+ #include "regex_converter.h"
++#include "support/encoding.h"
+ #include "support/logging.h"
+ #include "support/utils.h"
+
+@@ -1734,7 +1735,8 @@ JSONSchemaConverter::JSONSchemaConverter(
+     bool any_whitespace,
+     std::optional<int> max_whitespace_cnt,
+     RefResolver ref_resolver,
+-    bool any_order
++    bool any_order,
++    bool decoded_keys
+ )
+     : indent_manager_(
+           indent,
+@@ -1745,6 +1747,7 @@ JSONSchemaConverter::JSONSchemaConverter(
+       ),
+       any_whitespace_(any_whitespace),
+       max_whitespace_cnt_(max_whitespace_cnt),
++      decoded_keys_(decoded_keys),
+       any_order_(any_order),
+       ref_resolver_(std::move(ref_resolver)) {
+   std::string colon_sep =
+@@ -1899,6 +1902,159 @@ struct TrieNode {
+   std::map<char, TrieNode> children;
+ };
+
++// Each trie edge consumes one decoded scalar. Keep the raw, short-escape and UTF-16
++// spellings on that same edge so aliases cannot enter an additional-property branch.
++struct DecodedKeyTrie {
++  bool terminal = false;
++  std::map<int, DecodedKeyTrie> edges;
++};
++
++void Choice(std::string& out, const std::string& branch) {
++  if (branch.empty()) { return; }
++  if (!out.empty()) { out += " | "; }
++  out += branch;
++}
++
++std::string HexDigits(int first, int last) {
++  constexpr std::string_view lower = "0123456789abcdef";
++  constexpr std::string_view upper = "0123456789ABCDEF";
++  std::string result = "[";
++  for (const auto digits : {lower, upper}) {
++    const int lo = digits == lower ? first : std::max(first, 10);
++    if (lo > last) { continue; }
++    result += digits[lo];
++    if (lo < last) { result += std::string("-") + digits[last]; }
++  }
++  // ASCII punctuation lies between '9' and 'a'; never put it inside a range.
++  if (first < 10 && last >= 10) {
++    result = HexDigits(first, 9);
++    result.pop_back();
++    result += HexDigits(10, last).substr(1);
++    return result;
++  }
++  return result + "]";
++}
++
++std::string HexRange(int first, int last, int digits = 4) {
++  if (digits == 1) { return HexDigits(first, last); }
++  const int stride = 1 << (4 * (digits - 1));
++  const int lo = first / stride, hi = last / stride;
++  if (lo == hi) { return HexDigits(lo, hi) + " " + HexRange(first % stride, last % stride, digits - 1); }
++  std::string result;
++  const int middle_first = lo + (first % stride != 0);
++  const int middle_last = hi - (last % stride != stride - 1);
++  if (lo < middle_first) {
++    Choice(result, HexDigits(lo, lo) + " " + HexRange(first % stride, stride - 1, digits - 1));
++  }
++  if (middle_first <= middle_last) {
++    Choice(result, HexDigits(middle_first, middle_last) + " [0-9a-fA-F]{" +
++                       std::to_string(digits - 1) + "}");
++  }
++  if (middle_last < hi) {
++    Choice(result, HexDigits(hi, hi) + " " + HexRange(0, last % stride, digits - 1));
++  }
++  return "(" + result + ")";
++}
++
++std::string EscapedScalarRange(int first, int last) {
++  constexpr const char* prefix = R"("\\u" )";
++  std::string result;
++  if (first <= 0xd7ff) { Choice(result, prefix + HexRange(first, std::min(last, 0xd7ff))); }
++  if (last >= 0xe000 && first <= 0xffff) {
++    Choice(result, prefix + HexRange(std::max(first, 0xe000), std::min(last, 0xffff)));
++  }
++  if (last >= 0x10000) {
++    const int lo = std::max(first, 0x10000) - 0x10000, hi = last - 0x10000;
++    const int first_high = lo >> 10, last_high = hi >> 10;
++    const auto pair = [&](int h0, int h1, int l0, int l1) {
++      Choice(result, prefix + HexRange(0xd800 + h0, 0xd800 + h1) + " " + prefix +
++                         HexRange(0xdc00 + l0, 0xdc00 + l1));
++    };
++    if (first_high == last_high) {
++      pair(first_high, last_high, lo & 1023, hi & 1023);
++    } else {
++      const int middle_first = first_high + ((lo & 1023) != 0);
++      const int middle_last = last_high - ((hi & 1023) != 1023);
++      if (first_high < middle_first) { pair(first_high, first_high, lo & 1023, 1023); }
++      if (middle_first <= middle_last) { pair(middle_first, middle_last, 0, 1023); }
++      if (middle_last < last_high) { pair(last_high, last_high, 0, hi & 1023); }
++    }
++  }
++  return result;
++}
++
++constexpr std::pair<int, char> kShortEscapes[] = {
++    {'"', '"'}, {'\\', '\\'}, {'/', '/'}, {'\b', 'b'}, {'\f', 'f'},
++    {'\n', 'n'}, {'\r', 'r'}, {'\t', 't'}
++};
++
++std::string RawKeyScalar(bool raw_name, bool escape_bar) {
++  if (raw_name) { return R"([^"\r\n\uFF5C])"; }
++  return escape_bar ? R"([^\x00-\x1f"\\\uFF5C])" : R"([^\x00-\x1f"\\])";
++}
++
++std::string KeyEdge(int cp, bool raw_name, bool escape_bar) {
++  const std::string raw = "\"" + EscapeString(cp) + "\"";
++  if (raw_name) { return raw; }
++  std::string result = EscapedScalarRange(cp, cp);
++  if (cp >= 0x20 && cp != '"' && cp != '\\' && !(escape_bar && cp == 0xff5c)) {
++    Choice(result, raw);
++  }
++  for (const auto& [scalar, letter] : kShortEscapes) {
++    if (cp == scalar) { Choice(result, "\"\\\\" + EscapeString(static_cast<uint8_t>(letter)) + "\""); }
++  }
++  return "(" + result + ")";
++}
++
++// Insert excluded scalars into the raw negated class with numeric escapes so punctuation
++// in property names cannot change the class's syntax.
++std::string ClassScalar(int cp) {
++  std::ostringstream out;
++  out << "\\U" << std::hex << std::setw(8) << std::setfill('0') << cp;
++  return out.str();
++}
++
++template <typename Visit>
++void ForKeyScalar(const std::string& key, const Visit& visit) {
++  for (size_t i = 0; i < key.size();) {
++    const auto [cp, size] = ParseNextUTF8(key.c_str() + i);
++    XGRAMMAR_CHECK(size > 0) << "Invalid UTF-8 in property name";
++    visit(cp);
++    i += size;
++  }
++}
++
++std::string BuildDecodedKeyTrie(
++    const DecodedKeyTrie& node, bool raw_name, bool escape_bar, const std::string& tail
++) {
++  const auto close = raw_name ? "\"\"" : R"("\"")";
++  std::string result;
++  if (!node.terminal) { Choice(result, close); }
++  std::string other = RawKeyScalar(raw_name, escape_bar);
++  other.pop_back();
++  for (const auto& [cp, child] : node.edges) { other += ClassScalar(cp); }
++  other += "]";
++  if (!raw_name) {
++    int first = 0;
++    for (const auto& [cp, child] : node.edges) {
++      if (first < cp) { Choice(other, EscapedScalarRange(first, cp - 1)); }
++      first = cp + 1;
++    }
++    if (first <= 0x10ffff) { Choice(other, EscapedScalarRange(first, 0x10ffff)); }
++    for (const auto& [scalar, letter] : kShortEscapes) {
++      if (!node.edges.count(scalar)) {
++        Choice(other, "\"\\\\" + EscapeString(static_cast<uint8_t>(letter)) + "\"");
++      }
++    }
++  }
++  Choice(result, "(" + other + ") " + tail);
++  for (const auto& [cp, child] : node.edges) {
++    Choice(result, KeyEdge(cp, raw_name, escape_bar) + " " +
++                       BuildDecodedKeyTrie(child, raw_name, escape_bar, tail));
++  }
++  return "(" + result + ")";
++}
++
+ std::string BuildTrieBody(const TrieNode& node) {
+   std::string result;
+   bool first = true;
+@@ -1946,9 +2102,32 @@ std::string BuildTrieBody(const TrieNode& node) {
+
+ }  // namespace
+
++std::string JSONSchemaConverter::GetDecodedKeyPatternExcluding(
++    const std::vector<ObjectSpec::Property>& properties, const std::string& rule_name,
++    bool raw_name
++) {
++  if (properties.empty() && !raw_name) { return GetKeyPattern(); }
++  DecodedKeyTrie root;
++  for (const auto& property : properties) {
++    auto* node = &root;
++    ForKeyScalar(property.name, [&](int cp) { node = &node->edges[cp]; });
++    node->terminal = true;
++  }
++  if (raw_name) {
++    return ebnf_script_creator_.AddRule(
++        rule_name + "_raw_key", BuildDecodedKeyTrie(root, true, true, RawKeyScalar(true, true) + "*")
++    );
++  }
++  return ebnf_script_creator_.AddRule(
++      rule_name + "_decoded_key",
++      R"("\"" )" + BuildDecodedKeyTrie(root, false, escape_dsml_bar_, kBasicStringSub)
++  );
++}
++
+ std::string JSONSchemaConverter::GetKeyPatternExcluding(
+     const std::vector<ObjectSpec::Property>& properties, const std::string& rule_name
+ ) {
++  if (decoded_keys_) { return GetDecodedKeyPatternExcluding(properties, rule_name, false); }
+   if (properties.empty()) {
+     return GetKeyPattern();
+   }
+@@ -2318,6 +2497,12 @@ std::string JSONSchemaConverter::GenerateArray(
+ }
+
+ std::string JSONSchemaConverter::FormatPropertyKey(const std::string& key) {
++  if (decoded_keys_) {
++    constexpr const char* quote = R"("\"")";
++    std::string result = quote;
++    ForKeyScalar(key, [&](int cp) { result += " " + KeyEdge(cp, false, escape_dsml_bar_); });
++    return result + " " + quote;
++  }
+   return "\"" + JSONStrToPrintableStr(picojson::value(key).serialize()) + "\"";
+ }
+
+@@ -4098,7 +4283,8 @@ Grammar JSONSchemaToGrammar(
+     bool strict_mode,
+     std::optional<int> max_whitespace_cnt,
+     JSONFormat json_format,
+-    bool any_order
++    bool any_order,
++    bool decoded_keys
+ ) {
+   picojson::value schema_value;
+   std::string err = picojson::parse(schema_value, schema);
+@@ -4112,7 +4298,8 @@ Grammar JSONSchemaToGrammar(
+       strict_mode,
+       max_whitespace_cnt,
+       json_format,
+-      any_order
++      any_order,
++      decoded_keys
+   );
+ }
+
+@@ -4124,7 +4311,8 @@ Grammar JSONSchemaToGrammar(
+     bool strict_mode,
+     std::optional<int> max_whitespace_cnt,
+     JSONFormat json_format,
+-    bool any_order
++    bool any_order,
++    bool decoded_keys
+ ) {
+   // Parse JSON Schema to SchemaSpec
+   SchemaParser parser(schema, {strict_mode, json_format});
+@@ -4146,7 +4334,7 @@ Grammar JSONSchemaToGrammar(
+   switch (json_format) {
+     case JSONFormat::kJSON: {
+       JSONSchemaConverter converter(
+-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
++          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order, decoded_keys
+       );
+       return converter.Convert(spec);
+     }
+diff --git a/json_schema_converter.h b/json_schema_converter.h
+index 9e696b3..bf054ce 100644
+--- a/json_schema_converter.h
++++ b/json_schema_converter.h
+@@ -277,7 +277,8 @@ class JSONSchemaConverter {
+       bool any_whitespace,
+       std::optional<int> max_whitespace_cnt,
+       RefResolver ref_resolver = nullptr,
+-      bool any_order = false
++      bool any_order = false,
++      bool decoded_keys = false
+   );
+
+   virtual ~JSONSchemaConverter() = default;
+@@ -343,6 +344,12 @@ class JSONSchemaConverter {
+   /*! \brief Get the basic any rule name. Override for different formats. */
+   virtual std::string GetBasicAnyRuleName() const;
+
++  // DSML raw names and JSON quoted names share a decoded-scalar exclusion trie.
++  std::string GetDecodedKeyPatternExcluding(
++      const std::vector<ObjectSpec::Property>& properties, const std::string& rule_name,
++      bool raw_name
++  );
++
+   /*! \brief Add basic rules for the format. Override for different formats. */
+   virtual void AddBasicRules();
+
+@@ -410,6 +417,7 @@ class JSONSchemaConverter {
+   std::string counted_scalar_rule_;
+   // DSML embeds JSON in an unescaped markup envelope. U+FF5C is written as a JSON escape.
+   bool escape_dsml_bar_ = false;
++  bool decoded_keys_ = false;
+   IndentManager indent_manager_;
+   std::string colon_pattern_;
+   bool any_whitespace_;
+@@ -521,7 +529,8 @@ Grammar JSONSchemaToGrammar(
+     bool strict_mode = true,
+     std::optional<int> max_whitespace_cnt = std::nullopt,
+     JSONFormat json_format = JSONFormat::kJSON,
+-    bool any_order = false
++    bool any_order = false,
++    bool decoded_keys = false
+ );
+
+ /*!
+@@ -557,7 +566,8 @@ Grammar JSONSchemaToGrammar(
+     bool strict_mode = true,
+     std::optional<int> max_whitespace_cnt = std::nullopt,
+     JSONFormat json_format = JSONFormat::kJSON,
+-    bool any_order = false
++    bool any_order = false,
++    bool decoded_keys = false
+ );
+
+ /*!
+diff --git a/json_schema_converter_ext.cc b/json_schema_converter_ext.cc
+index 8fddcfe..71ea528 100644
+--- a/json_schema_converter_ext.cc
++++ b/json_schema_converter_ext.cc
+@@ -57,7 +57,8 @@ XMLToolCallingConverter::XMLToolCallingConverter(
+     bool any_order
+ )
+     : JSONSchemaConverter(
+-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
++          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order,
++          json_format == JSONFormat::kDeepSeekXML
+       ),
+       nested_object_level_(0),
+       xml_wrapper_(kKeyWrapperMap.at(json_format)),
+@@ -170,6 +171,7 @@ void XMLToolCallingConverter::AddBasicRules() {
+
+ std::string XMLToolCallingConverter::GetKeyPattern() const {
+   if (nested_object_level_ <= 1) {
++    if (dsml_) { return R"([^"\r\n\uFF5C]*)"; }
+     return kXMLVariableName;
+   }
+   return kBasicString;
+@@ -186,6 +188,7 @@ std::string XMLToolCallingConverter::GetKeyPatternExcluding(
+     const std::vector<ObjectSpec::Property>& properties, const std::string& rule_name
+ ) {
+   if (nested_object_level_ <= 1) {
++    if (dsml_) { return GetDecodedKeyPatternExcluding(properties, rule_name, true); }
+     // An additional-property transition must not bypass the named property's
+     // value schema or re-admit an already used named key. Qwen keys are raw
+     // identifiers here, so the JSON quoted-key exclusion cannot be reused.
+@@ -409,7 +412,7 @@ std::string XMLToolCallingConverter::FormatProperty(
+     // parameter>` and one line feed after each parameter, with no other whitespace.
+     if (dsml_) {
+       XGRAMMAR_CHECK(key.find_first_of("\"\r\n") == std::string::npos &&
+-                     key.find("｜DSML｜") == std::string::npos)
++                     key.find("｜") == std::string::npos)
+           << "DSML parameter name contains markup";
+       return picojson::value("<｜DSML｜ parameter name=\"" + key + "\" string=\"").serialize() +
+              " " + value_rule + " \"</｜DSML｜ parameter>\\n\"";

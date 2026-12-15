@@ -1092,6 +1092,13 @@ void dsml_parameter_masks(const Fixture& fx) {
               accepts(*open, R"(true">ready</｜DSML｜ parameter>
 <｜DSML｜ parameter name="action_extra" string="true">again)"),
           "open DSML schemas mask repeated declared keys without masking similar extra names");
+    const auto keyed = compile(
+        R"({"type":"object","properties":{"n":{"type":"integer"},"😀":{"type":"boolean"}},"required":["n"],"additionalProperties":true})");
+    check(accepts(*keyed, R"(false">{"\u006E":1,"\uD83d\uDe00":true,"\u00E9":2,"file-path":3})") &&
+              !accepts(*keyed, R"(false">{"n":1,"\u006e":2})") &&
+              !accepts(*keyed, R"(false">{"n":1,"\uD83D\uDE00":42})") &&
+              !accepts(*keyed, R"(false">{"n":"not an integer","\u006e":1})"),
+          "decoded keys take only their declared transition, including escaped aliases");
 }
 
 // Per-round CPU fill time of four lanes of K5 chains (root plus five drafts each) walking a

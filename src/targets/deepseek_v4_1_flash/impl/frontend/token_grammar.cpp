@@ -1,15 +1,17 @@
 #include "targets/deepseek_v4_1_flash/impl/frontend/token_grammar.h"
 
 #include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
+#include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include <regex>
 #include <set>
-#include <syncstream>
 #include <stdexcept>
+#include <syncstream>
 #include <utility>
 #include <vector>
 
@@ -152,9 +154,19 @@ void structural_schema(Json& schema, bool wrap_refs = false) {
     schema_children(schema, [&](Json& child) { structural_schema(child, wrap_refs); });
 }
 
+std::wstring regex_scalars(std::string_view utf8) {
+    static_assert(sizeof(wchar_t) >= 4);
+    std::wstring scalars;
+    for (const auto& cp : text::unicode_internal::utf8_codepoints(utf8, "decoded tool pattern")) {
+        scalars.push_back(static_cast<wchar_t>(cp.value));
+    }
+    return scalars;
+}
+
 struct Node {
-    std::optional<xgrammar::CompiledGrammar> string_matcher;
-    std::string assertion;
+    std::optional<std::wregex> pattern;
+    std::optional<xgrammar::CompiledGrammar> format_matcher;
+    std::string format;
     std::optional<std::size_t> min_length;
     std::optional<std::size_t> max_length;
     std::optional<std::size_t> ref;
@@ -180,14 +192,21 @@ public:
             if (!current.is_object()) { return index; }
             Node node;
             if (current.contains("pattern")) {
-                node.assertion      = "pattern";
-                node.string_matcher = compiler.CompileGrammar(
-                    xgrammar::Grammar::FromRegex(current["pattern"].get_ref<const std::string&>()));
+                // Search in one scan of the full value, so anchors see its actual boundaries.
+                // libstdc++'s polynomial executor avoids recursive backtracking over long values;
+                // backreferences are outside the supported regular-language pattern subset.
+                constexpr auto flags = std::regex::ECMAScript | std::regex_constants::__polynomial;
+                const auto pattern =
+                    regex_scalars(current["pattern"].get_ref<const std::string&>());
+                // Validate the original before adding the wrapper group.
+                auto& matcher           = node.pattern.emplace(pattern, flags);
+                std::wstring expression = LR"re([\s\S]*(?:)re";
+                expression.append(pattern).append(LR"re()[\s\S]*)re");
+                matcher.assign(expression, flags);
             } else if (current.contains("format")) {
-                const auto& format  = current["format"].get_ref<const std::string&>();
-                node.assertion      = "format " + format;
-                node.string_matcher = compiler.CompileGrammar(xgrammar::Grammar::FromRegex(
-                    xgrammar::Grammar::DecodedJSONFormatPattern(format).value()));
+                node.format         = current["format"].get<std::string>();
+                node.format_matcher = compiler.CompileGrammar(xgrammar::Grammar::FromRegex(
+                    xgrammar::Grammar::DecodedJSONFormatPattern(node.format).value()));
             }
             if (current.contains("minLength")) {
                 node.min_length = current["minLength"].get<std::size_t>();
@@ -225,8 +244,9 @@ public:
                     }
                     shape["$defs"]["ninfer_root"] = wrapped;
                     node.branches.emplace_back(
-                        compiler.CompileJSONSchema(shape.dump(), true, std::nullopt, std::nullopt,
-                                                   false, std::nullopt, true),
+                        compiler.CompileGrammar(xgrammar::Grammar::FromJSONSchema(
+                            shape.dump(), true, std::nullopt, std::nullopt, false, std::nullopt,
+                            false, true, true)),
                         self(self, branch));
                 }
             }
@@ -255,8 +275,11 @@ private:
         };
         const auto& node = nodes_[index];
         if (value.wire.front() == '"') {
-            if (node.string_matcher && !matches(*node.string_matcher, value.decoded)) {
-                return error("decoded string fails " + node.assertion);
+            if (node.pattern && !std::regex_match(regex_scalars(value.decoded), *node.pattern)) {
+                return error("decoded string fails pattern");
+            }
+            if (node.format_matcher && !matches(*node.format_matcher, value.decoded)) {
+                return error("decoded string fails format " + node.format);
             }
             if (node.min_length || node.max_length) {
                 const auto scalars = static_cast<std::size_t>(
@@ -330,9 +353,7 @@ void describe_schema(Json& out, const Json& schema, const Json& root, const std:
                                 path.empty(), refs);
             }
         } else if (key == "additionalProperties") {
-            if (path.empty() && value != Json(false)) {
-                out[path + ".*"]["uniqueName"] = "deferred";
-            }
+            if (value != Json(false)) { out[path + ".*"]["uniqueName"] = "deferred"; }
             describe_schema(out, value, root, path + ".*", path.empty(), refs);
         } else if (key == "items") {
             describe_schema(out, value, root, path + "[]", false, refs);
@@ -459,9 +480,10 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
         completion = std::move(plan);
     }
     for (auto& definition : definitions) { structural_schema(definition.parameters); }
-    auto result = std::make_shared<const TokenGrammarData>(TokenGrammarData{
-        compiler_.compile_tools(std::move(definitions), std::move(dispatch), prologue),
-        std::move(completion)});
+    auto result = std::make_shared<const TokenGrammarData>(
+        TokenGrammarData{compiler_.compile_tools(std::move(definitions), std::move(dispatch),
+                                                 prologue, runtime::grammar::ToolJsonKeys::Decoded),
+                         std::move(completion)});
     if (!cached_set) {
         const auto hash = std::hash<std::string>{}(Json(tools).dump());
         std::osyncstream(std::clog) << "[tool_grammar] "
