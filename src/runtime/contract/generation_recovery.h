@@ -7,6 +7,8 @@
 
 #include "ninfer/types.h"
 
+#include <array>
+#include <bitset>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -31,7 +33,16 @@ enum class GenerationRecoveryNotice : std::uint8_t {
 };
 
 enum class RecoveryOutputMode : std::uint8_t { Native, TextOnly };
-enum class ToolCycleAction : std::uint8_t { Publish, Retry, Nudge, Escalate };
+enum class ToolCycleAction : std::uint8_t { Publish, Affirm, Retry, Nudge, Escalate };
+inline constexpr std::size_t kMaximumToolCyclePeriod = 4;
+// Bit period - 1 identifies a proof in the immutable recovery context.
+using ToolCycleMask = std::bitset<kMaximumToolCyclePeriod>;
+
+struct ToolCycleDecision {
+    ToolCycleAction action = ToolCycleAction::Publish;
+    std::uint32_t period   = 0;
+    std::uint32_t count    = 0;
+};
 
 // Captures text-only chat input for bounded internal regeneration. A trailing period of
 // one to four complete rounds must repeat the ordered calls and their associated results.
@@ -51,18 +62,13 @@ public:
     [[nodiscard]] static std::shared_ptr<const GenerationRecoveryContext>
     analyze(const PromptInput& input);
 
-    [[nodiscard]] bool has_repeated_tool_history() const noexcept {
-        return !repeated_calls_.empty();
-    }
+    [[nodiscard]] bool has_repeated_tool_history() const noexcept { return proved_periods().any(); }
 
-    [[nodiscard]] bool repeats(std::span<const ToolCall> calls, std::string_view reasoning) const;
-
-    // The proved cycle count, saturated at the escalation threshold.
-    [[nodiscard]] std::uint32_t tool_repeat_count() const noexcept { return tool_repeat_count_; }
-
-    [[nodiscard]] ToolCycleAction tool_cycle_action(std::span<const ToolCall> calls,
-                                                    std::string_view reasoning,
-                                                    std::uint32_t attempts, bool nudged) const;
+    [[nodiscard]] ToolCycleMask proved_periods() const noexcept;
+    [[nodiscard]] ToolCycleDecision tool_cycle_action(std::span<const ToolCall> calls,
+                                                      std::string_view reasoning,
+                                                      std::uint32_t attempts,
+                                                      ToolCycleMask nudged) const;
 
     [[nodiscard]] std::uint32_t attempt_bound() const noexcept {
         return has_repeated_tool_history() ? maximum_tool_attempts : maximum_attempts;
@@ -70,14 +76,14 @@ public:
 
     [[nodiscard]] const PromptInput& input() const noexcept { return input_; }
 
-    // Returns the original chat with reasoning removed from the proved trailing cycles only.
-    [[nodiscard]] PromptInput without_cycle_reasoning() const;
+    // Clears only reasoning covered by the selected trailing proofs.
+    [[nodiscard]] PromptInput without_cycle_reasoning(ToolCycleMask edits) const;
 
-    // A duplicate-tool retry (including a subsequent retry of that rewritten chat) must
-    // re-render the edited conversation. Prior feedback includes its closed assistant turns.
+    // A rejected tool batch must render in the native conversation format. Prior feedback
+    // includes its closed assistant turns; edits also include any earlier interventions.
     [[nodiscard]] std::optional<PromptInput>
     rewrite_recovery_chat(std::span<const ChatMessage> prior_feedback,
-                          std::span<const ChatMessage> insert) const;
+                          std::span<const ChatMessage> insert, ToolCycleMask edits) const;
 
     // All supported feedback variants at this attempt, including the known
     // repeated-call batch when proof context exists. Used to bound suffix growth.
@@ -88,20 +94,24 @@ public:
     // assistant message plus one tool message per call. History is not copied
     // and reasoning_content is not cleared. std::invalid_argument for an attempt
     // outside [1, attempt_bound()] and for calls other than the proven batch.
-    [[nodiscard]] std::vector<ChatMessage> recovery_insert(
-        std::span<const ToolCall> calls, std::uint32_t attempt,
-        GenerationRecoveryNotice reason = GenerationRecoveryNotice::RepeatedReasoning) const;
+    [[nodiscard]] std::vector<ChatMessage>
+    recovery_insert(std::span<const ToolCall> calls, std::uint32_t attempt,
+                    GenerationRecoveryNotice reason = GenerationRecoveryNotice::RepeatedReasoning,
+                    std::uint32_t period            = 0) const;
 
 private:
-    PromptInput input_;
-    std::vector<ToolCall> repeated_calls_;
-    std::string repeated_reasoning_;
-    std::vector<std::size_t> cycle_assistants_;
-    std::uint32_t tool_repeat_count_ = 0;
     enum class ReasoningMatch : std::uint8_t { Passage, Whole, WholeOrLongPassage };
+
+    struct Proof {
+        std::vector<std::size_t> assistants;
+        std::uint32_t count  = 0;
+        ReasoningMatch match = ReasoningMatch::Passage;
+    };
+
+    PromptInput input_;
+    std::array<Proof, kMaximumToolCyclePeriod> proofs_;
     [[nodiscard]] static bool repeated_reasoning(std::string_view a, std::string_view b,
                                                  ReasoningMatch match);
-    ReasoningMatch reasoning_match_ = ReasoningMatch::Passage;
 };
 
 } // namespace ninfer::runtime

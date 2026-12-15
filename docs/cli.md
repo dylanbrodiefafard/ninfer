@@ -266,9 +266,11 @@ so changing words elsewhere in a multi-paragraph loop does not hide the repeated
 Tokens containing only ASCII digits compare as one class; hashes locate candidates and exact
 comparison of the resulting token classes confirms them. Two copies alone do not trigger a retry.
 The retry omits the failed generation and adds an engine notice or rejected-call feedback. A
-tool-loop retry also removes the reasoning of the proved trailing cycles from the prompt, leaving
-earlier reasoning, original user content and actual tool results subject to the native render.
-The prefill resumes only from a complete matching prefix if one is available. Ordinary recovery
+first polling nudge appends feedback without dropping historical reasoning. Reasoning-backed
+retries and terminal escalation remove the selected cycle's historical reasoning, leaving earlier
+reasoning, original user content and actual tool results subject to the native render. The nudge
+can reuse a matching turn checkpoint and prefill just the suffix; edited retries may need to
+prefill from an older continuation or from scratch. Ordinary recovery
 shares two retries, plus at most one final tool-cycle intervention within the original output
 budget and resource reservation. Exhaustion is a request error, not an engine shutdown.
 Raw output and media inputs do not use these internal retries. See the serving reference
@@ -279,7 +281,8 @@ body tokens in the current attempt. Historical input and framing do not count. K
 preserves the count. A clean retry refunds the discarded reasoning allowance but does not refund
 total output tokens or completion usage. Parsed thinking output is required. Caller stops,
 cancellation and total output/context limits retain precedence. Once the cap forces the native
-reasoning close, the request preserves that analysis and disables clean retries. Cycle escape and
+reasoning close, the request preserves published analysis and disables ordinary clean retries and
+the polling nudge. Terminal tool-free escalation is the only retry exception. Cycle escape and
 framing repair remain active.
 Omitting the option leaves reasoning unlimited within the total output/context budget.
 
