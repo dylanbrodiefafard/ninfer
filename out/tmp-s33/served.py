@@ -4,6 +4,7 @@ import argparse
 import collections
 import concurrent.futures
 import json
+import os
 import runpy
 import statistics
 import threading
@@ -12,7 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ab = runpy.run_path(str(HERE.parent / "tmp-placement-ab" / "run_ab.py"))
 http, fit, corpus = (ab[name] for name in ("http", "fit", "corpus"))
-MODEL = "deepseek-v4.1-flash"
+MODEL = os.environ.get("S33_MODEL_ID", "deepseek-v4.1-flash")
 http.__globals__["MODEL"] = MODEL
 
 
@@ -117,10 +118,18 @@ def smoke():
             )
             barrier.wait(timeout=60)
             answer = chat(
-                system, user, seed + 1, 192, messages=history, tool_choice="none", **options
+                system, user, seed + 1, 192, messages=history, tool_choice="auto", **options
             )
-            if str(value) not in (answer["choices"][0]["message"]["content"] or ""):
-                raise RuntimeError(f"C4 follow-up for {value} failed")
+            choice = answer["choices"][0]
+            message = choice["message"]
+            if (
+                choice["finish_reason"] != "stop"
+                or message.get("tool_calls")
+                or str(value) not in (message["content"] or "")
+            ):
+                raise RuntimeError(
+                    f"C4 follow-up did not answer {value} in text without a tool call"
+                )
 
         with concurrent.futures.ThreadPoolExecutor(4) as workers:
             list(workers.map(turn, range(4)))
@@ -222,6 +231,7 @@ def summary(work, mode):
                 raise RuntimeError("the full arm was not full prefill")
             reqs.append(
                 {
+                    "seed": req["seed"],
                     "tokens": tokens,
                     "ttft": time["ttft"],
                     "queued": time["queued"],
@@ -231,12 +241,14 @@ def summary(work, mode):
                 }
             )
         same_c = collections.defaultdict(list)
+        k_histogram = collections.Counter()
         for batch, values in rounds.items():
             if not any(row["id"] in ids for row in values):
                 continue
             t = timing[batch]
             if any(row["id"] not in ids for row in values) or not t["helper"] or not t["valid"]:
                 raise RuntimeError("unmatched or invalid helper decode round")
+            k_histogram[f"{t['c']}/{t['k']}"] += 1
             if t["c"] == cell["c"]:
                 same_c[t["k"]].append((t["replay_ms"], sum(row["published"] for row in values)))
         matched = {}
@@ -255,14 +267,25 @@ def summary(work, mode):
                 "budget": cell["budget"],
                 "requests": reqs,
                 "by_matched_k": matched,
+                "k_histogram_by_concurrency": k_histogram,
             }
         )
-    for seed in (8004, 8005):
-        if done[seed]["result"]["system_prompt_cache_hit_tokens"] < 128:
-            raise RuntimeError(f"DSML smoke {seed} did not restore the system prefix")
+    # These smokes use the same system and tool definition as the C4 conversations.
+    system_prefix, confirmed = (
+        done[seed]["result"]["system_prompt_cache_hit_tokens"] for seed in (8004, 8005)
+    )
+    if system_prefix < 128 or confirmed != system_prefix:
+        raise RuntimeError("DSML smokes did not restore the same system prefix")
     for seed in range(8101, 8148, 2):
-        if done[seed]["result"]["prefix_cache_hit_tokens"] < 128:
-            raise RuntimeError(f"DSML follow-up {seed} did not exercise held prefix state")
+        result = done[seed]["result"]
+        reused = result["prefix_cache_hit_tokens"]
+        if (
+            result["reuse_source"] != "vram_resident"
+            or result["prefix_reuse_path"] not in ("append_frontier", "restore_turn_checkpoint")
+            or reused <= system_prefix
+            or reused < done[seed - 1]["result"]["prompt_tokens"] - 1
+        ):
+            raise RuntimeError(f"DSML follow-up {seed} did not reuse its held turn")
     smoke_ids = {r["id"] for r in completed[6:]}
     if not any(
         timing[batch]["c"] == 4
@@ -310,14 +333,16 @@ def checkpoint_speed(work):
             or hit["ninfer"]["prefix_reuse_path"] != "restore_turn_checkpoint"
         ):
             raise RuntimeError("full-path comparison did not exercise cold capture and rewind")
-        if not (base["ninfer"]["prefill"]["ms"] > 0 and hit["ninfer"]["prefill"]["ms"] > 0):
-            raise RuntimeError("missing full-path prefill timing")
+        # TTFT spans acceptance and checkpoint settlement without enabling phase timing.
+        capture_ms, rewind_ms = (details["ninfer"]["ttft_ms"] for details in (base, hit))
+        if min(capture_ms, rewind_ms) <= 0:
+            raise RuntimeError("missing full-path TTFT")
         if i:  # Same warmup and matched inputs on both sides.
             rows.append(
                 {
                     "tokens": usage["prompt_tokens"],
-                    "capture_ms": base["ninfer"]["prefill"]["ms"],
-                    "rewind_ms": hit["ninfer"]["prefill"]["ms"],
+                    "capture_ms": capture_ms,
+                    "rewind_ms": rewind_ms,
                 }
             )
     print(json.dumps(rows, indent=2))
@@ -325,8 +350,7 @@ def checkpoint_speed(work):
 
 def compare_full(work):
     base, full = (
-        json.loads((work / arm / "checkpoint.json").read_text())
-        for arm in ("base-checkpoint", "s33-checkpoint")
+        json.loads((work / f"{arm}-checkpoint.json").read_text()) for arm in ("base", "s33")
     )
     if len(base) != 5 or [row["tokens"] for row in base] != [row["tokens"] for row in full]:
         raise RuntimeError("mismatched full-path inputs")
@@ -337,6 +361,12 @@ def compare_full(work):
     print(json.dumps(ratios, indent=2))
     if any(ratio > 1.05 for ratio in ratios.values()):
         raise RuntimeError("uninstrumented S33 full-path median slowed by more than 5%")
+
+
+def histogram_distance(a, b):
+    """Total variation over all bins, including K arms seen in only one run."""
+    na, nb = sum(a.values()), sum(b.values())
+    return 0.5 * sum(abs(a.get(k, 0) / na - b.get(k, 0) / nb) for k in a.keys() | b.keys())
 
 
 def compare_served(work):
@@ -376,20 +406,37 @@ def compare_served(work):
             ):
                 inconclusive.append((repeat, c, "insufficient matched rounds or output"))
                 continue
+            outputs = [{r["seed"]: r["output_tokens"] for r in arm["requests"]} for arm in (a, b)]
+            ao, bo = outputs
+            if len(ao) != c or ao.keys() != bo.keys():
+                raise RuntimeError("missing or unpaired decode requests")
+            if any(abs(ao[seed] - bo[seed]) > 0.05 * max(ao[seed], bo[seed]) for seed in ao):
+                inconclusive.append((repeat, c, "different paired output totals"))
+                continue
+            all_k = histogram_distance(
+                a["k_histogram_by_concurrency"], b["k_histogram_by_concurrency"]
+            )
+            matched_k = histogram_distance(
+                {k: v["count"] for k, v in ak.items()}, {k: v["count"] for k, v in bk.items()}
+            )
+            if max(all_k, matched_k) > 0.15:
+                inconclusive.append((repeat, c, "different K mix"))
+                continue
             k = max(common, key=lambda k: (min(ak[k]["count"], bk[k]["count"]), int(k)))
             av, bv = ak[k], bk[k]
-            fractions = [
-                arm[k]["count"] / sum(v["count"] for v in arm.values()) for arm in (ak, bk)
-            ]
-            acceptance = bv["tokens_per_round"] / av["tokens_per_round"]
-            if abs(fractions[1] - fractions[0]) > 0.15 or not 0.9 <= acceptance <= 1.1:
-                inconclusive.append((repeat, c, "different K mix or tokens per round"))
+            acceptance = (
+                bv["tokens_per_round"] / av["tokens_per_round"] if av["tokens_per_round"] else 0
+            )
+            if not 0.9 <= acceptance <= 1.1:
+                inconclusive.append((repeat, c, "different tokens per round"))
                 continue
             comparisons.append(
                 {
                     "repeat": repeat,
                     "c": c,
                     "k": int(k),
+                    "output_tokens": [sum(ao.values()), sum(bo.values())],
+                    "k_mix_distance": {"all_rounds": all_k, "matched_concurrency": matched_k},
                     "round_latency_ratio": bv["median_round_ms"] / av["median_round_ms"],
                     "tokens_per_round_ratio": acceptance,
                     "decode_rate_ratio": bv["decode_tok_s"] / av["decode_tok_s"],

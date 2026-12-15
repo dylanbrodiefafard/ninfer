@@ -113,9 +113,7 @@ struct ForwardBuffers {
     // element L * Forward::route_stride().
     Tensor route_ids;
     std::array<Tensor, kMaxExpertHelpers> prefill_maps;
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     Tensor prefill_wait_ns;
-#endif
     Tensor pair_partition;
     // PrefillMode::DecoderReplay: the decoder tail's inputs, FP32 [5120, 4, 128] (the residual
     // entering layer 20) and FP32 [4, 128] (layer 19's FFN pre mix, which the layer-20 attention
@@ -239,11 +237,13 @@ public:
 
     enum class ExpertWorkspace : std::uint8_t { Fixed, PrimaryMirrors, Pair };
     // The second form includes the attention workspace for `state`'s capacity and the
-    // mirror partition and/or pair prefill maps when the placement needs them.
+    // mirror partition and/or pair prefill maps when the placement needs them. Pass
+    // measure_helper_wait only when prefill timing is enabled and helpers are present.
     [[nodiscard]] static std::size_t workspace_bytes(State& state, std::int32_t max_tokens,
                                                      std::int32_t head_columns,
                                                      FeatureCapture capture, ExpertWorkspace expert,
-                                                     PrefillMode prefill_mode);
+                                                     PrefillMode prefill_mode,
+                                                     bool measure_helper_wait);
 
     // The first forward column whose features a capturing layers() call of `tokens` keeps.
     [[nodiscard]] static constexpr std::int32_t feature_first(std::int32_t tokens) noexcept {

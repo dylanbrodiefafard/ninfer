@@ -80,40 +80,15 @@ compare s33-quality --engine-dir "$r/quality" --panel-dir "$w/panels" code2k cod
   | tee "$r/quality.json"
 compare s33-state --engine-dir "$r/quality" --ref-dir "$w/ref" split4146 | tee "$r/state.log"
 
-start_server() {
-  local binary=$1 dir=$2
+run_served() {
+  local dir=$1 binary=$2
   shift 2
-  python3 -I "$scripts/gpu_run.py" --check-port
-  mkdir "$dir"
-  "$binary" "$NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS" \
+  python3 -I "$scripts/gpu_run.py" --serve "$dir" "$binary" "$NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS" \
     --ngram-table "$NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM" --ngram-ram-capacity 4096 \
     "${pair[@]}" --expert-residency static --prefill-chunk 4096 \
     --max-concurrency 16 --max-context 262144 --kv-capacity 3000000 --kv-ram-capacity 6144 \
     --spec dspark --adaptive-draft --temperature 1.0 --default-thinking-token-budget 8192 \
-    --default-max-tokens 32768 --pending-timeout-ms 900000 \
-    --host 127.0.0.1 --port 18082 --model-id deepseek-v4.1-flash "$@" \
-    >"$dir/server.log" 2>&1 &
-  pid=$!
-  local ready_by=$((SECONDS + 240))
-  until curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:18082/v1/models; do
-    if ! kill -0 "$pid" 2>/dev/null; then fail "server exited; see $dir/server.log"; fi
-    if (( SECONDS >= ready_by )); then fail "server readiness timed out: $dir"; fi
-    sleep 2
-  done
-  if ! kill -0 "$pid" 2>/dev/null; then fail "launched server is no longer alive: $dir"; fi
-}
-
-stop_server() {
-  kill -TERM "$pid"
-  local stop_by=$((SECONDS + 15))
-  while kill -0 "$pid" 2>/dev/null; do
-    if (( SECONDS >= stop_by )); then
-      kill -KILL "$pid"
-      fail 'server exceeded its shutdown deadline'
-    fi
-    sleep 0.2
-  done
-  wait "$pid"
+    --default-max-tokens 32768 --pending-timeout-ms 900000 "$@"
 }
 
 # Uninstrumented full vs pre-S33, both using default full and measured cache-writing captures.
@@ -121,21 +96,19 @@ for arm in base s33; do
   binary=$b/apps/ninfer-serve
   if [[ $arm == base ]]; then binary=$base; fi
   dir=$r/$arm-checkpoint
-  start_server "$binary" "$dir"
-  python3 -I "$scripts/served.py" checkpoint-speed "$dir" >"$dir/checkpoint.json"
-  stop_server
+  run_served "$dir" "$binary" -- python3 -I "$scripts/served.py" checkpoint-speed "$dir" \
+    >"$r/$arm-checkpoint.json"
 done
 python3 -I "$scripts/served.py" compare-full "$r" | tee "$r/full-path-ratios.json"
 
 for run in full1 replay1 replay2 full2; do
   mode=${run%[12]}
   dir=$r/$run
-  start_server "$b/apps/ninfer-serve" "$dir" --prefill-mode "$mode" --kv-ram-system-prompts 16 \
-    --request-log-jsonl "$dir/requests.jsonl" --speculation-log "$dir/speculation.jsonl"
   order=()
   if [[ $run == *2 ]]; then order=(--reverse); fi
-  python3 -I "$scripts/served.py" drive "$dir" "${order[@]}"
-  stop_server
+  run_served "$dir" "$b/apps/ninfer-serve" --prefill-mode "$mode" --kv-ram-system-prompts 16 \
+    --request-log-jsonl "$dir/requests.jsonl" --speculation-log "$dir/speculation.jsonl" \
+    -- python3 -I "$scripts/served.py" drive "$dir" "${order[@]}"
   python3 -I "$scripts/served.py" summary "$dir" --mode "$mode" >"$dir/summary.json"
 done
 

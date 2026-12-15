@@ -61,13 +61,20 @@ The launcher takes the 5090 queue lock, then the R9700 coordination lock, via
 5090's compute processes and utilization, each selected R9700's busy counter, and host GPU device
 file descriptors (conservatively including all KFD clients). An occupied lock or device aborts;
 never stop the existing owner. The container inherits the **locked file descriptions**, not just
-lock names, and checks its loopback port by binding/listening before any GPU work and before each
-server start. Losing the Docker client does not release the reservation. The container supervisor
-is a Linux child subreaper: at 59:15, or on failure or interruption, it stops the run and signals
-remaining descendants (up to 8 seconds for TERM, then up to 7 seconds for KILL). It reaps them
-before allowing lock release, including children in separate process groups. If a process is stuck
-in the kernel beyond KILL, the experiment has failed at the deadline; the supervisor keeps the
-locks quarantined until the process exits. Do not manually unlock or start another GPU workload.
+lock names. One absolute monotonic deadline starts at host entry and bounds the lock handoff and
+Docker client wait. The container supervisor starts the whole gate in a private session and process
+group (`setsid`). On interruption, failure, host disconnect, or 16 seconds before the deadline, it
+signals the group (up to 8 seconds for TERM, then up to 7 seconds for KILL). It does not reap the
+leader before the last group signal, so the PGID cannot be reused. As a child subreaper it keeps
+the reservation until the group has settled, even if the Docker client has disconnected. If a
+process survives KILL, the supervisor reports failure to the host without waiting for that process,
+while keeping both locks quarantined until all children exit. Do not manually unlock or start
+another GPU workload.
+
+The supervisor checks the loopback port by binding/listening before the first gate and before
+each server start. Readiness connects directly to loopback and verifies the unique model ID
+assigned to the launched child, not just a successful response on the port. Each served stage
+shuts down its own child using a pidfd.
 
 [`gpu_gates.sh`](gpu_gates.sh) is the exact sequence. It performs these gates in order:
 
@@ -85,21 +92,24 @@ locks quarantined until the process exits. Do not manually unlock or start anoth
    all decoder and DSpark rings. It checks exact full/replay global rows at identical geometry and
    ownership, and decoded rows against independent codec-aware exact/FP8 reference envelopes.
 4. **Uninstrumented full-path control.** Compare default full against pre-S33 default full, neither
-   with request logging. At 16K measure cold cache-writing prefill and the matching P−1 checkpoint
-   rewind separately over five matched inputs after warmup. Demand the actual checkpoint reuse path
-   and report both median paired latency ratios; block on a median slowdown over 5%. This is a
-   performance check with checkpoint publication left enabled. The cancellation tests check
-   revocable publication; do not remove the cancellation check for the timing comparison.
+   with request logging. At 16K measure TTFT (including acceptance and checkpoint settlement) for
+   cold cache-writing prefill and the matching P−1 checkpoint rewind over five matched inputs after
+   warmup. Demand the actual checkpoint reuse path and report both median paired latency ratios;
+   block on a median slowdown over 5%. Checkpoint publication stays enabled. The cancellation tests
+   check revocable publication; do not remove the cancellation check for the timing comparison.
 5. **Served ABBA.** Use the fixed map without flex, peer mirrors or adaptive residency, 3M KV
    capacity, 6 GiB KV RAM, 4 GiB Engram RAM and production adaptive DSpark. Run full/replay/replay/full
    (reverse cell order in the second pair), enabling request-log timings on both arms. After warmup,
    measure cold 2K/16K/64K with one output token, plus C1/C8 decode; run six smoke requests, including
-   DSML with an actual system-prefix hit, and 24 two-turn DSML conversations in C4 waves. Report TTFT
-   and prefill tok/s by length, not pooled; helper waits and settlement overlap the forward phases.
-   Decode rates exclude TTFT. Require at least 32 matched C/K rounds in each comparison and check
-   round latency and tokens per round. If output budgets, K mix or acceptance differ materially,
-   the driver runs the fixed-input K0 control if time permits and marks served decode inconclusive
-   regardless of the control; report both. A repeatable decode slowdown over 5% fails the gate.
+   DSML with an actual system-prefix hit, and 24 two-turn DSML conversations in C4 waves. Follow-ups
+   keep the same tool schema, answer in text without calling it again, and must reuse the held turn
+   in VRAM beyond the system prefix. Report TTFT and prefill tok/s by length, not pooled; helper
+   waits and settlement overlap the forward phases. Decode rates exclude TTFT. Require at least 32
+   matched C/K rounds, paired output totals within 5%, and total variation at most 0.15 over the
+   full K mix at matched concurrency and the joint C/K mix across the cell. Compare round latency
+   and tokens per round. An unmatched cell runs the fixed-input K0 control if time permits, but
+   served decode remains inconclusive regardless of the control; report both. A repeatable decode
+   slowdown over 5% fails the gate.
 
 Allow roughly 5 minutes for transport/sanitizers, 17 for Program/Engine with cold starts, 9 for
 quality/state, 7 for the uninstrumented full-path control and 21 for the four served starts and
