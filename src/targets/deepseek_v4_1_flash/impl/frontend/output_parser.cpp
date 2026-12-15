@@ -178,6 +178,7 @@ void OutputParser::append(OutputChannel channel, std::string text, OutputPublica
 
 void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out) {
     for (const TokenId token : tokens) {
+        if (out.invalid_tool_output) { return; }
         if (phase_ == Phase::Terminal) {
             throw std::logic_error("DeepSeek output continued after EOS");
         }
@@ -192,7 +193,7 @@ void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out)
         }
         pending_.append(tokenizer_->token_bytes(token));
         if (phase_ == Phase::Block) {
-            if (const Scan result = scan_block(false); result != Scan::Incomplete) {
+            if (const Scan result = scan_block(); result != Scan::Incomplete) {
                 close_block(result, out);
             }
         } else {
@@ -203,11 +204,10 @@ void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out)
 
 void OutputParser::finish(OutputPublication& out) {
     if (phase_ == Phase::Terminal) { return; }
-    // Draining the text after a closed block can open another block; repeat until none is open.
-    do {
-        if (phase_ == Phase::Block) { close_block(scan_block(true), out); }
-        drain(true, out);
-    } while (phase_ == Phase::Block);
+    drain(true, out);
+    // A caller limit or stop can cut a viable block before any call may publish.
+    pending_.clear();
+    block_calls_.clear();
     phase_ = Phase::Terminal;
 }
 
@@ -241,7 +241,7 @@ void OutputParser::drain(bool final, OutputPublication& out) {
             scanned_     = 0;
             call_arguments_.clear();
             block_calls_.clear();
-            if (const Scan result = scan_block(final); result != Scan::Incomplete) {
+            if (const Scan result = scan_block(); result != Scan::Incomplete) {
                 close_block(result, out);
             }
             return;
@@ -267,7 +267,7 @@ void OutputParser::drain(bool final, OutputPublication& out) {
     pending_.erase(0, publish);
 }
 
-OutputParser::Scan OutputParser::scan_block(bool final) {
+OutputParser::Scan OutputParser::scan_block() {
     for (;;) {
         std::array<std::string_view, 2> stops{};
         std::size_t stop_count = 0;
@@ -302,8 +302,7 @@ OutputParser::Scan OutputParser::scan_block(bool final) {
         const std::string_view segment = std::string_view(pending_).substr(
             segment_, found == std::string::npos ? std::string::npos : found - segment_);
         if (found == std::string::npos) {
-            // Reject text that can no longer become well formed, so a non-block continues as
-            // content without waiting for the end of the turn.
+            // Reject text that can no longer become well formed without waiting for EOS.
             bool viable = true;
             switch (block_state_) {
             case BlockState::ExpectInvoke:
@@ -327,7 +326,7 @@ OutputParser::Scan OutputParser::scan_block(bool final) {
                 viable = compatible(segment, " name=\"");
                 break;
             }
-            if (!viable || final) { return Scan::Malformed; }
+            if (!viable) { return Scan::Malformed; }
             scanned_ = pending_.size();
             return Scan::Incomplete;
         }
@@ -338,7 +337,7 @@ OutputParser::Scan OutputParser::scan_block(bool final) {
             if (segment != kLineEnd) { return Scan::Malformed; }
             if (second_stop) {
                 segment_ = found + found_len;
-                return Scan::Complete;
+                return block_calls_.empty() ? Scan::Malformed : Scan::Complete;
             }
             block_state_ = BlockState::InName;
             break;
@@ -406,16 +405,19 @@ OutputParser::Scan OutputParser::scan_block(bool final) {
 }
 
 void OutputParser::close_block(Scan result, OutputPublication& out) {
-    phase_ = Phase::Content;
-    if (result == Scan::Complete) {
-        out.tool_calls.insert(out.tool_calls.end(), std::make_move_iterator(block_calls_.begin()),
-                              std::make_move_iterator(block_calls_.end()));
-        pending_.erase(0, segment_);
-    } else {
-        // The opener is content; the rest is scanned again as content and may open a block.
-        append(OutputChannel::Content, std::string(kBlockOpen), out);
+    if (result == Scan::Malformed) {
+        // Sampling committed to a tool envelope; never reinterpret it as answer text.
+        out.invalid_tool_output = true;
+        pending_.clear();
+        block_calls_.clear();
+        phase_ = Phase::Terminal;
+        return;
     }
+    out.tool_calls.insert(out.tool_calls.end(), std::make_move_iterator(block_calls_.begin()),
+                          std::make_move_iterator(block_calls_.end()));
     block_calls_.clear();
+    pending_.erase(0, segment_);
+    phase_ = Phase::Content;
     drain(false, out);
 }
 

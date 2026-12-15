@@ -509,6 +509,14 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             }
             fi::OutputPublication publication;
             s.parser.push(std::span(&token, 1), publication);
+            if (publication.invalid_tool_output) {
+                m.preview_output.clear();
+                s.terminal      = true;
+                m.preview_ready = true;
+                // The executor settles the licensed prefix and aborts this lane. There is no
+                // continuation to advance, even if the rejected bytes violate the mask as well.
+                return {.accepted_tokens = count, .invalid_tool_output = true};
+            }
             matched = m.feed(s, std::move(publication), m.preview_output);
         }
         if (matched) {

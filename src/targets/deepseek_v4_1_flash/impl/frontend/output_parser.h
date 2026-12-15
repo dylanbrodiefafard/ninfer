@@ -23,10 +23,11 @@ namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal {
 // when the model emits stray byte tokens.
 void append_valid_utf8(std::string& out, std::string_view bytes);
 
-// What one push or finish publishes: channel text in generation order and completed calls.
+// One parser transaction: channel text and completed calls, or a rejected tool block.
 struct OutputPublication {
     std::vector<OutputDelta> deltas;
     std::vector<ToolCall> tool_calls;
+    bool invalid_tool_output = false;
 };
 
 // Incremental output semantics of `encoding.py`'s parse_message_from_completion_text, over
@@ -34,11 +35,11 @@ struct OutputPublication {
 // (128822) ends; the content that follows ends at EOS. With declared tools, the content text
 // "\n\n<｜DSML｜ calls" opens a DSML block, parsed as `parse_tool_calls` parses it, whose
 // complete, well-formed calls of declared tools with JSON-valid non-string values publish as
-// ToolCall values; any other block publishes its text as content. Text is published as soon as
-// it is unambiguous: an incomplete UTF-8 sequence and a possible block opener are held back.
-// Call names keep their "namespace::name" qualification and arguments are
-// `decode_dsml_to_arguments`'s JSON object text. With a tool grammar, a call publishes only when
-// its arguments are also valid under the declared parameter schema.
+// ToolCall values. Text publishes as soon as it is unambiguous: an incomplete UTF-8 sequence
+// and a possible block opener are held back. Call names keep their "namespace::name"
+// qualification and arguments are `decode_dsml_to_arguments`'s JSON object text. A malformed
+// block or invalid argument fails the turn, and a truncated block is withheld. With a tool
+// grammar the completed arguments must also satisfy the declared schema.
 class OutputParser {
 public:
     // `tools` are the request's OpenAI tool declarations; without any, DSML text is content.
@@ -49,8 +50,8 @@ public:
 
     // Consumes committed tokens. Tokens after EOS are a logic error.
     void push(std::span<const TokenId> tokens, OutputPublication& out);
-    // Ends the turn (EOS, a stop or a limit): held-back text and an unfinished block publish as
-    // content.
+    // Ends the turn (EOS, a stop or a limit): an unfinished constrained block is discarded,
+    // not converted to answer text.
     void finish(OutputPublication& out);
 
     // The channel the next token's text enters: reasoning or content, or none inside a DSML
@@ -67,7 +68,7 @@ private:
     void append(OutputChannel channel, std::string text, OutputPublication& out);
     // Publishes the unambiguous prefix of the pending text; `final` publishes all of it.
     void drain(bool final, OutputPublication& out);
-    [[nodiscard]] Scan scan_block(bool final);
+    [[nodiscard]] Scan scan_block();
     void close_block(Scan result, OutputPublication& out);
 
     std::shared_ptr<const Tokenizer> tokenizer_;

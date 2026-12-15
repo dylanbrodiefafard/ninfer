@@ -78,8 +78,12 @@ struct OutputDecision {
     std::uint32_t accepted_tokens = 0;
     FinishReason finish_reason    = FinishReason::None;
     bool reject_generated_round   = false;
+    // Resolve the licensed prefix, then fail the request without publishing the preview.
+    bool invalid_tool_output = false;
 
-    [[nodiscard]] bool finished() const noexcept { return finish_reason != FinishReason::None; }
+    [[nodiscard]] bool finished() const noexcept {
+        return invalid_tool_output || finish_reason != FinishReason::None;
+    }
 };
 
 // Granted execution ownership in the three independently exhausted admission domains.

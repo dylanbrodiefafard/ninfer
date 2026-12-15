@@ -40,6 +40,7 @@ struct Published {
     std::string content;
     ninfer::FinishReason finish = ninfer::FinishReason::None;
     std::uint32_t tokens        = 0;
+    bool invalid_tool_output    = false;
 };
 
 // Previews and commits one token per round until a finish or the end of `tokens`.
@@ -48,6 +49,11 @@ Published run(ds::OutputSession& session, const Tokens& tokens) {
     for (const ninfer::TokenId token : tokens) {
         const ninfer::runtime::OutputDecision decision =
             session.preview(std::span(&token, 1), 1000, ninfer::FinishReason::OutputLimit);
+        if (decision.invalid_tool_output) {
+            out.invalid_tool_output = true;
+            session.discard_preview();
+            break;
+        }
         for (const ninfer::OutputDelta& delta : session.commit_preview()) {
             (delta.channel == ninfer::OutputChannel::Reasoning ? out.reasoning : out.content) +=
                 delta.text;
@@ -91,8 +97,9 @@ Published run_masked(ds::OutputSession& session, const Tokens& tokens) {
         out.reasoning += step.reasoning;
         out.content += step.content;
         out.tokens += step.tokens;
-        if (step.finish != ninfer::FinishReason::None) {
-            out.finish = step.finish;
+        if (step.invalid_tool_output || step.finish != ninfer::FinishReason::None) {
+            out.invalid_tool_output = step.invalid_tool_output;
+            out.finish              = step.finish;
             break;
         }
     }
@@ -618,6 +625,75 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                                  "</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
                              Tokens{fi::kEosToken}})));
         check(session.tool_calls().size() == 1, "a recursive $defs schema decodes as a call");
+    }
+    {
+        const auto make_session = [&](std::string_view argument_schema) {
+            ninfer::PromptInput input = user_prompt("Check status.", false);
+            input.options.tool_jsons  = {
+                R"({"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{"action":)" +
+                std::string(argument_schema) +
+                R"(},"required":["action"],"additionalProperties":false}}})"};
+            return frontend.make_output_session(frontend.prepare(std::move(input)), {}, {});
+        };
+        const std::string head = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"check\">\n"
+                                 "<｜DSML｜ parameter name=\"action\" string=\"";
+        const std::string tail = "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        auto raw               = make_session(R"({"type":"string","minLength":1})");
+        const auto valid =
+            run_masked(raw, concat({tokenizer.encode_trusted(head + "true\">/，status" + tail),
+                                    Tokens{fi::kEosToken}}));
+        check(valid.finish == ninfer::FinishReason::StopToken && valid.content.empty() &&
+                  raw.tool_calls().size() == 1 &&
+                  raw.tool_calls().front().arguments_json == R"({"action": "/，status"})",
+              "a raw minLength string yields one parsed call and no prose");
+
+        auto json = make_session(
+            R"({"type":"array","items":{"type":"object","properties":{"｜DSML｜":{"const":"/｜DSML｜ parameter"}},"required":["｜DSML｜"],"additionalProperties":false}})");
+        const std::string value = R"([{"\uff5cDSML\uff5c":"/\uff5cDSML\uff5c parameter"}])";
+        const auto escaped =
+            run_masked(json, concat({tokenizer.encode_trusted(head + "false\">" + value + tail),
+                                     Tokens{fi::kEosToken}}));
+        check(escaped.finish == ninfer::FinishReason::StopToken && escaped.content.empty() &&
+                  json.tool_calls().size() == 1 &&
+                  json.tool_calls().front().arguments_json == "{\"action\": " + value + "}",
+              "nested JSON keys and literals retain their escaped wire spelling and parse");
+
+        auto uuid            = make_session(R"({"type":"string","format":"uuid"})");
+        const auto formatted = run_masked(
+            uuid, concat({tokenizer.encode_trusted(
+                              head + "true\">123e4567-e89b-12d3-a456-426614174000" + tail),
+                          Tokens{fi::kEosToken}}));
+        check(formatted.finish == ninfer::FinishReason::StopToken && uuid.tool_calls().size() == 1,
+              "a valid asserted format remains a raw string and publishes a call");
+
+        const auto invalid_arguments = tokenizer.encode_trusted(
+            std::string(head).append("true\">status status status status").append(tail));
+        for (const std::string_view argument_schema :
+             {R"({"type":"string","pattern":"^ready$"})", R"({"type":"string","format":"uuid"})",
+              R"({"type":"string","minLength":40})", R"({"type":"string","maxLength":20})"}) {
+            auto invalid   = make_session(argument_schema);
+            const auto bad = run_masked(invalid, invalid_arguments);
+            check(bad.invalid_tool_output && bad.finish == ninfer::FinishReason::None &&
+                      bad.content.empty() && invalid.tool_calls().empty(),
+                  "deferred string assertions reject a whole call without publishing its markup");
+        }
+
+        auto malformed = make_session(R"({"type":"string","minLength":1})");
+        const Tokens broken =
+            tokenizer.encode_trusted(head + "false\">\"\">status</｜DSML｜ parameter id=\"" + tail);
+        const auto bad_block = malformed.preview(broken, 1000, ninfer::FinishReason::OutputLimit);
+        check(bad_block.invalid_tool_output &&
+                  bad_block.finish_reason == ninfer::FinishReason::None &&
+                  malformed.tool_calls().empty(),
+              "even an injected malformed DSML block cannot finish as plain answer text");
+        malformed.discard_preview();
+
+        auto truncated = make_session(R"({"type":"string","minLength":1})");
+        static_cast<void>(run_masked(truncated, tokenizer.encode_trusted(head + "true\">sta")));
+        const auto limit = truncated.preview_terminal(ninfer::FinishReason::OutputLimit);
+        check(limit.finish_reason == ninfer::FinishReason::OutputLimit &&
+                  truncated.commit_preview().empty() && truncated.tool_calls().empty(),
+              "an output limit withholds an incomplete block without reporting a framing error");
     }
     {
         // The string flag of an integer parameter is outside the grammar.

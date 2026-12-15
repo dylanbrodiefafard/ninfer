@@ -2004,6 +2004,13 @@ private:
         complete_success(request, reason);
     }
 
+    void fail_invalid_tool_output(const std::shared_ptr<Request>& request, std::uint32_t lane) {
+        request->output.discard_preview();
+        const auto error = std::make_exception_ptr(RequestError(
+            RequestErrorKind::RecoveryExhausted, "NInfer generated an invalid tool block"));
+        if (!fail_admitted_request(request, lane, error)) { std::rethrow_exception(error); }
+    }
+
     bool resolve_round(const std::shared_ptr<Request>& request, const GeneratedRound& round,
                        bool cancel_at_boundary) {
         const TokenId token      = round.tokens.front();
@@ -2027,6 +2034,11 @@ private:
         }
         if (decision.accepted_tokens != 1) {
             throw std::logic_error("prefill output policy did not accept its licensed token");
+        }
+        if (decision.invalid_tool_output) {
+            instance_.program->resolve_prefill_lane(lane, false);
+            fail_invalid_tool_output(request, lane);
+            return true;
         }
         request->generated.push_back(token);
         instance_.program->resolve_prefill_lane(lane, decision.finished());
@@ -4585,6 +4597,7 @@ private:
         std::array<std::uint32_t, kMaximumConcurrency> accepted{};
         std::array<std::uint8_t, kMaximumConcurrency> terminal{};
         std::array<std::uint8_t, kMaximumConcurrency> rejected{};
+        std::array<std::uint8_t, kMaximumConcurrency> invalid_tool_output{};
         std::array<FinishReason, kMaximumConcurrency> finish_reasons{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             if (failed[row]) { continue; }
@@ -4621,9 +4634,11 @@ private:
                 // (first completed tool call in a round sampled with model stops excluded).
                 throw std::logic_error("output policy returned an invalid licensed prefix");
             }
-            accepted[row]       = decision.accepted_tokens;
-            terminal[row]       = decision.finished() ? 1 : 0;
-            finish_reasons[row] = decision.finish_reason;
+            accepted[row] = decision.accepted_tokens;
+            // Settle without retaining the bad continuation; abort only after joining the batch.
+            invalid_tool_output[row] = decision.invalid_tool_output ? 1 : 0;
+            terminal[row]            = decision.finished() && !decision.invalid_tool_output ? 1 : 0;
+            finish_reasons[row]      = decision.finish_reason;
         }
 
         // The target holds no pending round for a failed row, so only the others resolve.
@@ -4656,7 +4671,7 @@ private:
                          static_cast<std::uint32_t>(resolved.size) * round.row_stride);
         }
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            if (!failed[row] && !cancelled[row] && !rejected[row]) {
+            if (!failed[row] && !cancelled[row] && !rejected[row] && !invalid_tool_output[row]) {
                 cumulative_stats_.committed_decode_tokens += accepted[row];
             }
         }
@@ -4668,6 +4683,10 @@ private:
             const auto request       = slots_[lane];
             if (rejected[row]) {
                 request->output.discard_preview();
+                continue;
+            }
+            if (invalid_tool_output[row]) {
+                fail_invalid_tool_output(request, lane);
                 continue;
             }
             ChannelLogprobs token_logprobs;

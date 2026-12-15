@@ -75,12 +75,16 @@ struct ReasoningPrologue {
     std::uint32_t framing_line_feeds = 0;
 };
 
+enum class ToolFormatAssertions : std::uint8_t { Annotations, ValidateOnCompletion };
+
 // Parses one OpenAI tool declaration ({"function":{"name","parameters"}}) and admits its
 // parameter schema: annotations and narrowing-only assertions are relaxed to a superset of the
 // client's instances, keywords that would grant instances the grammar cannot enforce are
 // rejected, and required keys get explicit named properties. Tool-name rules are the caller's.
 // Throws RequestError(InvalidToolSchema).
-[[nodiscard]] ToolDefinition parse_tool_declaration(std::string_view json);
+[[nodiscard]] ToolDefinition
+parse_tool_declaration(std::string_view json,
+                       ToolFormatAssertions formats = ToolFormatAssertions::Annotations);
 
 // The OutputSession owns this state. One matcher holds the committed parse; draft-mask walks
 // advance it and roll back, and a preview stays applied until commit keeps it or discard rolls

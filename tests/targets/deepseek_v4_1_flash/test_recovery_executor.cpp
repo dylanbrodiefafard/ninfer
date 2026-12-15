@@ -8,7 +8,8 @@
 //   - repeated reasoning: the first attempt loops a 300-token passage until the detector proves
 //     the loop (three occurrences, 4,096 repeated tokens); the retry answers;
 //   - reasoning limit (ReasoningLimitAction::Retry): the first attempt uses up a three-token budget
-//     and the retry runs without reasoning.
+//     and the retry runs without reasoning;
+//   - invalid DSML arguments: an online-admitted but schema-invalid call fails as a typed error.
 //
 // Each retry prompt must equal Frontend::splice_recovery_prompt of the original prompt with the
 // cause's feedback, resume at the turn checkpoint (prompt tokens minus one), and the cycle exit
@@ -698,6 +699,7 @@ Tokens concat(std::initializer_list<Tokens> parts) {
 struct Outcome {
     ninfer::GenerationResult result;
     std::string error;
+    std::optional<ninfer::RequestErrorKind> error_kind;
     std::vector<ninfer::RecoveryEvent> events;
 };
 
@@ -752,6 +754,7 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
         if (follow_up) { static_cast<void>(submit(*follow_up, nullptr)); }
     } catch (const ninfer::RequestError& error) {
         outcome.error                  = error.what();
+        outcome.error_kind             = error.kind();
         outcome.result.recovery        = error.recovery();
         outcome.result.reasoning_limit = error.reasoning_limit();
     } catch (const std::exception& error) { outcome.error = error.what(); }
@@ -1242,6 +1245,26 @@ void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tok
     }
 }
 
+void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    ninfer::PromptInput input;
+    input.messages                = {text_message(ninfer::ChatRole::User, "Check status.")};
+    input.options.enable_thinking = false;
+    input.options.tool_jsons      = {
+        R"({"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{"action":{"type":"string","pattern":"^ready$"}},"required":["action"],"additionalProperties":false}}})"};
+    ScriptProgram program;
+    program.attempts      = {concat(
+        {tokenizer.encode_trusted(
+             "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"check\">\n"
+             "<｜DSML｜ parameter name=\"action\" string=\"true\">status</｜DSML｜ parameter>\n"
+             "</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
+         Tokens{fi::kEosToken}})};
+    const Outcome outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close);
+    check(outcome.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+              outcome.result.finish_reason == ninfer::FinishReason::None &&
+              outcome.result.content.empty() && outcome.result.tool_calls.empty(),
+          "an invalid DSML argument reaches the executor as a request-local error, not stop text");
+}
+
 void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
     ScriptProgram program;
     program.attempts = {tokenizer.encode_trusted("step0 step1 step2 step3 step4"),
@@ -1276,6 +1299,7 @@ int main() {
     repeated_reasoning(frontend, *tokenizer);
     sustained_exclusions(frontend, *tokenizer);
     reasoning_limit(frontend, *tokenizer);
+    invalid_tool_output(frontend, *tokenizer);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
 }
