@@ -36,6 +36,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1061,25 +1062,31 @@ private:
         return request.cycle_exclusions != 0 || !request.recovery_cause.empty();
     }
 
+    [[nodiscard]] static RecoveryEvent
+    make_recovery_event(const Request& request, RecoveryEventKind kind, std::string_view cause) {
+        RecoveryEvent event{.kind                     = kind,
+                            .attempt_cycle_exclusions = request.attempt_cycle_exclusions,
+                            .exclusion_positions      = request.exclusion_positions,
+                            .cause                    = std::string(cause),
+                            .attempts                 = request.recovery.attempts,
+                            .cycle_exclusions         = request.cycle_exclusions,
+                            .discarded_tool_calls     = request.recovery.discarded_tool_calls,
+                            .discarded_reasoning_tokens =
+                                request.recovery.discarded_reasoning_tokens,
+                            .framing_repairs          = request.recovery.framing_repairs,
+                            .discarded_content_tokens = request.recovery.discarded_content_tokens,
+                            .generated_tokens         = request.generated.size(),
+                            .remaining_tokens = request.budget ? request.budget->remaining() : 0};
+        if (kind == RecoveryEventKind::RetryStarted) {
+            event.sampling        = request.recovery_sampling;
+            event.enable_thinking = request.output.in_reasoning();
+        }
+        return event;
+    }
+
     void publish_recovery(const std::shared_ptr<Request>& request, RecoveryEventKind kind,
                           std::string_view cause) {
-        RecoveryEvent event{.kind                     = kind,
-                            .attempt_cycle_exclusions = request->attempt_cycle_exclusions,
-                            .exclusion_positions      = request->exclusion_positions,
-                            .cause                    = std::string(cause),
-                            .attempts                 = request->recovery.attempts,
-                            .cycle_exclusions         = request->cycle_exclusions,
-                            .discarded_tool_calls     = request->recovery.discarded_tool_calls,
-                            .discarded_reasoning_tokens =
-                                request->recovery.discarded_reasoning_tokens,
-                            .framing_repairs          = request->recovery.framing_repairs,
-                            .discarded_content_tokens = request->recovery.discarded_content_tokens,
-                            .generated_tokens         = request->generated.size(),
-                            .remaining_tokens = request->budget ? request->budget->remaining() : 0};
-        if (kind == RecoveryEventKind::RetryStarted) {
-            event.sampling        = request->recovery_sampling;
-            event.enable_thinking = request->output.in_reasoning();
-        }
+        auto event = make_recovery_event(*request, kind, cause);
         {
             std::lock_guard lock(request->mutex);
             request->recovery_events.push_back(std::move(event));
@@ -1094,25 +1101,16 @@ private:
         request->withheld_replacement.clear();
         request->withheld_content_tokens = 0;
         append_output(request, std::move(replacement), false, true);
-        if (has_recovery_activity(*request)) {
-            publish_recovery(request, RecoveryEventKind::Finished,
-                             reason == FinishReason::Cancelled         ? "cancelled"
-                             : !request->output.tool_calls().empty()   ? "tool_calls"
-                             : reason == FinishReason::OutputLimit     ? "output_limit"
-                             : reason == FinishReason::ContextCapacity ? "context_capacity"
-                                                                       : "stop");
-        }
         release_planning_state(request);
         request->prompt = {};
         request->host_input.reset();
         GenerationResult result;
-        result.prompt              = request->prompt_summary;
-        result.generated_token_ids = std::move(request->generated);
-        result.content             = std::move(request->content);
-        result.reasoning           = std::move(request->reasoning);
-        result.content_logprobs    = std::move(request->content_logprobs);
-        result.reasoning_logprobs  = std::move(request->reasoning_logprobs);
-        const auto calls           = request->output.tool_calls();
+        result.prompt             = request->prompt_summary;
+        result.content            = std::move(request->content);
+        result.reasoning          = std::move(request->reasoning);
+        result.content_logprobs   = std::move(request->content_logprobs);
+        result.reasoning_logprobs = std::move(request->reasoning_logprobs);
+        const auto calls          = request->output.tool_calls();
         if (reason != FinishReason::Cancelled) {
             result.tool_calls.assign(calls.begin(), calls.end());
         }
@@ -1185,13 +1183,31 @@ private:
         end_copy_hold(request);
         result.timings.queued_seconds    = request->queued_seconds;
         result.timings.copy_hold_seconds = request->copy_hold_seconds;
-        retire_request(request);
-        {
+        const std::string_view recovery_cause =
+            reason == FinishReason::Cancelled         ? "cancelled"
+            : !calls.empty()                          ? "tool_calls"
+            : reason == FinishReason::OutputLimit     ? "output_limit"
+            : reason == FinishReason::ContextCapacity ? "context_capacity"
+                                                      : "stop";
+        try {
+            retire_request(request);
             std::lock_guard lock(request->mutex);
             if (request->done) { return; }
-            log_request_completion(*request, result.generated_token_ids.size(), reason);
-            request->result = std::move(result);
-            request->done   = true;
+            if (has_recovery_activity(*request)) {
+                request->recovery_events.push_back(
+                    make_recovery_event(*request, RecoveryEventKind::Finished, recovery_cause));
+            }
+            // Commit the event and result together. Until this point errors can still report
+            // the generated tokens from the request.
+            static_assert(std::is_nothrow_move_assignable_v<GenerationResult>);
+            log_request_completion(*request, request->generated.size(), reason);
+            result.generated_token_ids = std::move(request->generated);
+            request->result            = std::move(result);
+            request->done              = true;
+        } catch (...) {
+            // Retirement may already have removed the request from the scheduler.
+            publish_error_result(request, std::current_exception());
+            throw;
         }
         if (mark_completed(request)) { release_reserved_capacity(); }
         request->cv.notify_one();
