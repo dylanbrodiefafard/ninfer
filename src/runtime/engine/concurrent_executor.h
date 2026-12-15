@@ -1527,6 +1527,8 @@ private:
                 request->retry_before_forced_close  = false;
                 request->recovery_pending           = false;
                 request->recovery_waiting_resources = false;
+                request->retained_reclaim_pending   = false;
+                request->growth_blocked             = false;
                 request->pending_recovery_claim.reset();
                 request->decode_ready = true;
             } else {
@@ -1691,8 +1693,13 @@ private:
                 reclaim_retained_kv(lane, summary.admission, false, nothing_else_runnable());
             if (reclaim != RetainedReclaim::Fits) {
                 if (before_close) {
-                    reject_retry(kRecoveryKvExhausted);
-                    return;
+                    if (reclaim == RetainedReclaim::Short) {
+                        reject_retry(kRecoveryKvExhausted);
+                        return;
+                    }
+                    // Keep the settled lane and claim its replacement window until the
+                    // retained victim's capture fences. No live suspension is needed.
+                    request->pending_recovery_claim = summary.admission;
                 }
                 // Recovery runs only without a copy-hold, so a Short reclaim leaves the retry an
                 // ordinary blocked lane that KV-pressure planning may fund.
@@ -1721,6 +1728,7 @@ private:
             request->resumed_at_output    = 0;
             request->suspension_bytes     = summary.suspension_bytes;
             request->admission_resources  = summary.admission;
+            request->pending_recovery_claim.reset();
             lane_retained =
                 !before_close && reuse_enabled && instance_.program->retain_reusable_lane(lane);
         }
@@ -2645,6 +2653,7 @@ private:
                 .growth_blocked    = request.growth_blocked,
                 .completion_member = request.completion_member,
                 .suspend_ready     = (request.decode_ready || request.recovery_waiting_resources) &&
+                                     !request.retry_before_forced_close &&
                                      (!live_transfer_ || live_transfer_->request->id != request.id),
                 .useful_chunk_since_resume =
                     request.suspension_count == 0 ||
@@ -2934,13 +2943,11 @@ private:
 
     [[nodiscard]] static AdmissionResources current_entitlement(const Request& request) {
         auto held = request.admission_resources;
-        if constexpr (kPoolFundedRecovery) {
-            if (request.pending_recovery_claim) {
-                // A replacement shares its original entitlement until the capture settles.
-                const auto& claim     = *request.pending_recovery_claim;
-                held.main_kv_pages    = std::max(held.main_kv_pages, claim.main_kv_pages);
-                held.backend_kv_pages = std::max(held.backend_kv_pages, claim.backend_kv_pages);
-            }
+        if (request.pending_recovery_claim) {
+            // A replacement shares its original entitlement until the capture settles.
+            const auto& claim     = *request.pending_recovery_claim;
+            held.main_kv_pages    = std::max(held.main_kv_pages, claim.main_kv_pages);
+            held.backend_kv_pages = std::max(held.backend_kv_pages, claim.backend_kv_pages);
         }
         return held;
     }
