@@ -95,7 +95,7 @@ private:
     struct Argument {
         std::string name;
         std::string value;
-        bool is_string = false;
+        bool is_string;
     };
 
     std::vector<Argument> call_arguments_;

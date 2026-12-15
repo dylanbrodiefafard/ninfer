@@ -102,6 +102,13 @@ execute_process(COMMAND "${NINFER_PATCH_EXECUTABLE}" --batch --fuzz=0 -p1 -i
 if(NOT grammar_patch_result EQUAL 0)
   message(FATAL_ERROR "DeepSeek DSML parameter grammar patch failed: ${grammar_patch_error}")
 endif()
+execute_process(COMMAND "${NINFER_PATCH_EXECUTABLE}" --batch --fuzz=0 -p1 -i
+  "${CMAKE_CURRENT_LIST_DIR}/xgrammar-deepseek-keys.patch"
+  WORKING_DIRECTORY "${grammar_patch_dir}" RESULT_VARIABLE grammar_patch_result
+  ERROR_VARIABLE grammar_patch_error)
+if(NOT grammar_patch_result EQUAL 0)
+  message(FATAL_ERROR "DeepSeek DSML key grammar patch failed: ${grammar_patch_error}")
+endif()
 add_library(ninfer_token_grammar STATIC
   ${grammar_patch_dir}/compiled_grammar.cc
   ${grammar_patch_dir}/config.cc

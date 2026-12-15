@@ -697,6 +697,90 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
         const auto nested_wire = [&](std::string_view wire) {
             return tokenizer.encode_trusted(head + "false\">" + std::string(wire) + tail);
         };
+        for (const auto& [number_schema, wire] :
+             {std::pair{R"({"type":"number"})", "1e400"},
+              std::pair{R"({"type":"array","items":{"type":"number"}})", "[1e400,-1e400]"}}) {
+            auto numbers = make_session(number_schema);
+            const auto result =
+                run_masked(numbers, concat({nested_wire(wire), Tokens{fi::kEosToken}}));
+            check(result.finish == ninfer::FinishReason::StopToken &&
+                      numbers.tool_calls().size() == 1 &&
+                      numbers.tool_calls().front().arguments_json ==
+                          std::string("{\"action\": ") + wire + "}",
+                  "the same mask-admitted number lexeme parses and publishes without rounding");
+        }
+
+        auto search = make_session(R"({"type":"string","pattern":"ready"})");
+        const auto searched =
+            run_masked(search, concat({tokenizer.encode_trusted(head + "true\">already" + tail),
+                                       Tokens{fi::kEosToken}}));
+        auto escaped_search =
+            make_session(R"({"type":"array","items":{"type":"string","pattern":"ready"}})");
+        const auto searched_escape = run_masked(
+            escaped_search, concat({nested_wire(R"(["al\u0072eady"])"), Tokens{fi::kEosToken}}));
+        check(searched.finish == ninfer::FinishReason::StopToken &&
+                  search.tool_calls().size() == 1 &&
+                  searched_escape.finish == ninfer::FinishReason::StopToken &&
+                  escaped_search.tool_calls().size() == 1,
+              "pattern searches both raw and decoded embedded JSON strings");
+        auto anchored = make_session(R"({"type":"string","pattern":"^ready|set$"})");
+        const auto anchored_result =
+            run_masked(anchored, tokenizer.encode_trusted(head + "true\">already setup" + tail));
+        check(anchored_result.tool_issue &&
+                  anchored_result.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid,
+              "search does not strip the anchors of individual regex alternatives");
+        auto long_search      = make_session(R"({"type":"string","pattern":"^x+ready$"})");
+        const auto long_value = std::string(65536, 'x') + "ready";
+        const auto long_tokens =
+            concat({tokenizer.encode_trusted(head + "true\">" + long_value + tail),
+                    Tokens{fi::kEosToken}});
+        const auto long_match =
+            long_search.preview(long_tokens, static_cast<std::uint32_t>(long_tokens.size() + 1),
+                                ninfer::FinishReason::OutputLimit);
+        (void)long_search.commit_preview();
+        check(long_match.finish_reason == ninfer::FinishReason::StopToken &&
+                  long_search.tool_calls().size() == 1,
+              "a long repeated value completes without recursive regex backtracking");
+
+        auto open_names = make_session(
+            R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":true})",
+            true);
+        const std::string nested_keys =
+            R"({"\u006e":1,"é":2,"\u00e8":3,"\uD83D\uDE00":4,"a\"b":5})";
+        const auto names = run_masked(
+            open_names,
+            concat(
+                {tokenizer.encode_trusted(
+                     head + "false\">" + nested_keys +
+                     "</｜DSML｜ parameter>\n"
+                     "<｜DSML｜ parameter name=\"café\" string=\"true\">one</｜DSML｜ parameter>\n"
+                     "<｜DSML｜ parameter name=\"file-path\" string=\"true\">two" +
+                     tail),
+                 Tokens{fi::kEosToken}}));
+        check(names.finish == ninfer::FinishReason::StopToken &&
+                  open_names.tool_calls().size() == 1 &&
+                  open_names.tool_calls().front().arguments_json ==
+                      "{\"action\": " + nested_keys +
+                          ", \"café\": \"one\", \"file-path\": \"two\"}",
+              "the mask and parser agree on raw names, escaped declared keys and Unicode extras: " +
+                  (names.tool_issue ? names.tool_issue->detail
+                   : open_names.tool_calls().empty()
+                       ? "no call"
+                       : open_names.tool_calls().front().arguments_json));
+
+        for (const std::string_view wire : {R"([{"x":1,"x":2}])", R"([{"x":1,"\u0078":2}])"}) {
+            auto nested_duplicate = make_session(
+                R"({"type":"array","items":{"type":"object","minProperties":2,"additionalProperties":true}})");
+            const auto rejection = run_masked(
+                nested_duplicate, tokenizer.encode_trusted(head + "false\">" + std::string(wire) +
+                                                           "</｜DSML｜ parameter>\n"));
+            check(rejection.tool_issue &&
+                      rejection.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+                      rejection.tool_issue->detail == "duplicate nested JSON member" &&
+                      rejection.tool_issue->mask_admitted == true &&
+                      nested_duplicate.tool_calls().empty(),
+                  "duplicate decoded nested members cannot satisfy minProperties or publish");
+        }
         const auto good_escape = run_masked(
             nested,
             concat({nested_wire(R"([{"kind":1,"value":"\u0061b"},{"kind":2,"value":"\t"}])"),
@@ -729,6 +813,14 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
         check(email_result.finish == ninfer::FinishReason::StopToken &&
                   email.tool_calls().size() == 1,
               "recognized formats match the decoded nested string, including quoted email values");
+        auto invalid_uuid =
+            make_session(R"({"type":"array","items":{"type":"string","format":"uuid"}})");
+        const auto uuid_suffix = run_masked(
+            invalid_uuid, nested_wire(R"(["123e4567-e89b-12d3-a456-426614174000\u0078"])"));
+        check(uuid_suffix.tool_issue &&
+                  uuid_suffix.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+                  invalid_uuid.tool_calls().empty(),
+              "recognized formats must match the whole decoded string, not a substring");
 
         auto duplicate              = make_session(R"({"type":"string","minLength":1})", true);
         const auto duplicate_result = run_masked(
@@ -754,6 +846,18 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                   bad_block.finish_reason == ninfer::FinishReason::None &&
                   malformed.tool_calls().empty(),
               "even an injected malformed DSML block cannot finish as plain answer text");
+        malformed.discard_preview();
+        const auto large_number = std::string(6000, '9') + 'x';
+        const auto large_tokens = nested_wire(large_number);
+        (void)malformed.preview(large_tokens, static_cast<std::uint32_t>(large_tokens.size() + 1),
+                                ninfer::FinishReason::OutputLimit);
+        const auto large_issue = malformed.take_tool_grammar_diagnostic();
+        check(large_issue && large_issue->cause == ninfer::ToolGrammarIssue::FramingMismatch &&
+                  large_issue->detail == "invalid JSON number" &&
+                  large_issue->excerpt.size() <= 2048 &&
+                  large_issue->byte_offset ==
+                      head.size() + std::string_view("false\">").size() + 6000,
+              "a malformed oversized numeric lexeme records only its reason and source offset");
         malformed.discard_preview();
 
         auto truncated = make_session(R"({"type":"string","minLength":1})");
