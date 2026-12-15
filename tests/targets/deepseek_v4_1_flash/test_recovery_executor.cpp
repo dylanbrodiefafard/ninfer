@@ -74,7 +74,7 @@ struct ScriptPlan {
 
 /**
  * Lanes that publish attempt k's scripted tokens (the k-th prefill's first sampled token, then
- * one per decode round). It retains like the DeepSeek EngineProgram: the prompt and every
+ * one per decode round except at a scheduled verification). It retains the prompt and every
  * published token but the last, with a turn checkpoint at the last prompt's final position minus
  * one; a prompt extending the frontier or the checkpoint continues the lane there.
  */
@@ -90,7 +90,10 @@ public:
     enum class CompletionFailure { None, Assembly, Retirement };
     CompletionFailure completion_failure = CompletionFailure::None;
     std::vector<std::uint32_t> prefill_lanes;
-    std::latch* submissions            = nullptr;
+    std::latch* submissions        = nullptr;
+    std::latch* retry_prefill_gate = nullptr;
+    // At this script/cursor, return a four-token verification row beside the peer.
+    std::optional<std::pair<std::size_t, std::size_t>> verification;
     bool peer_settled_with_aborted_row = false;
 
     // Every prefilled prompt and the prompt tokens it reused.
@@ -299,6 +302,7 @@ public:
         }
         state.prompt.assign(prompt.token_ids().begin(), prompt.token_ids().end());
         state.script = prefilled.size();
+        if (state.script == 1 && retry_prefill_gate) { retry_prefill_gate->wait(); }
         prefilled.push_back(state.prompt);
         reused.push_back(reuse);
         prefill_lanes.push_back(lane);
@@ -323,7 +327,8 @@ public:
         result.processed_prompt_tokens = static_cast<std::uint32_t>(state.prompt.size()) - reuse;
         result.complete                = true;
         result.host_input_consumed     = true;
-        result.round.tokens            = std::span<const TokenId>(&next(state), 1);
+        state.sampled.front()          = next(state);
+        result.round.tokens            = std::span(state.sampled).first(1);
         return result;
     }
 
@@ -346,11 +351,17 @@ public:
     }
 
     [[nodiscard]] rt::BatchedGeneratedRound decode_batch(std::span<const std::uint32_t> lanes,
-                                                         std::span<const rt::RoundBudget>) {
+                                                         std::span<const rt::RoundBudget> budgets) {
         if (submissions != nullptr) { submissions->wait(); }
         rt::BatchedGeneratedRound round;
-        round.tokens     = std::span(sampled_).first(lanes.size());
-        round.row_stride = 1;
+        const bool verify = std::ranges::any_of(lanes, [&](std::uint32_t lane) {
+            const auto& state = states_.at(lane);
+            return verification == std::pair{state.script, state.cursor};
+        });
+        round.row_stride  = verify ? kVerifyWidth : 1;
+        round.tokens      = std::span(sampled_).first(lanes.size() * round.row_stride);
+        if (verify) { round.row_counts = std::span(row_counts_).first(lanes.size()); }
+        verifying_ = verify;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             auto& state = states_.at(lanes[row]);
             if (!state.open || state.retained) {
@@ -366,11 +377,18 @@ public:
             }
             if (ram && state.script == 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                state.sampled = ram->finish_peer.load() ? fi::kEosToken : attempts.at(1).front();
+                state.sampled.front() =
+                    ram->finish_peer.load() ? fi::kEosToken : attempts.at(1).front();
             } else {
-                static_cast<void>(next(state));
+                const auto licensed = std::min<std::size_t>(
+                    {round.row_stride, budgets[row].generated_tokens_remaining,
+                     attempts.at(state.script).size() - state.cursor});
+                for (std::size_t i = 0; i < licensed; ++i) { state.sampled[i] = next(state); }
+                row_counts_[row] = static_cast<std::int32_t>(licensed);
             }
-            sampled_.at(row) = state.sampled;
+            std::ranges::copy(std::span(state.sampled).first(round.row_stride),
+                              sampled_.begin() +
+                                  static_cast<std::ptrdiff_t>(row * round.row_stride));
             if (state.script < exclusions.size()) {
                 const auto& armed           = exclusions[state.script];
                 round.cycle_exclusions[row] = std::ranges::find(armed, state.cursor) != armed.end();
@@ -385,15 +403,23 @@ public:
                                std::span<const std::uint32_t> accepted,
                                std::span<const std::uint8_t> terminal,
                                std::span<const std::uint8_t>, std::span<const std::uint8_t> = {}) {
-        if (lanes.size() == 2) {
+        if (verifying_ && lanes.size() == 2) {
             for (std::size_t row = 0; row < lanes.size(); ++row) {
-                peer_settled_with_aborted_row |=
-                    accepted[row] == 0 && terminal[row] == 0 && accepted[1 - row] > 0;
+                peer_settled_with_aborted_row |= row_counts_[row] == kVerifyWidth &&
+                                                 accepted[row] == 0 && terminal[row] == 0 &&
+                                                 accepted[1 - row] == kVerifyWidth;
             }
         }
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             resolve(lanes[row], accepted[row], terminal[row] != 0);
         }
+    }
+
+    [[nodiscard]] ninfer::ToolTokenSource
+    tool_token_source(std::uint32_t /*lane*/, std::uint32_t index, std::uint32_t stride) const {
+        if (stride == 1) { return ninfer::ToolTokenSource::Decode; }
+        return index + 1 == stride ? ninfer::ToolTokenSource::Bonus
+                                   : ninfer::ToolTokenSource::Draft;
     }
 
     void set_suppressed_tokens_lane(std::uint32_t, std::span<const TokenId>) {}
@@ -447,7 +473,15 @@ public:
         return false;
     }
 
-    void fork_retained_lane(std::uint32_t, std::uint32_t, const ScriptPlan&) { absent("forks"); }
+    void fork_retained_lane(std::uint32_t destination, std::uint32_t source,
+                            const ScriptPlan& plan) {
+        if (source == destination || !has_retained_lane(source) || states_.at(destination).open ||
+            plan.fields.reusable_prompt_tokens == 0) {
+            throw std::logic_error("scripted program: invalid retained fork");
+        }
+        states_[destination]             = states_[source];
+        states_[destination].cache_write = plan.cache_write;
+    }
 
     void retarget_plan_to_ram(ScriptPlan&, std::uint64_t) { absent("a RAM tier"); }
 
@@ -631,7 +665,11 @@ public:
     }
 
 private:
-    std::array<TokenId, 2> sampled_{};
+    static constexpr std::uint32_t kVerifyWidth = 4;
+    static constexpr std::size_t kLanes         = 3;
+    std::array<TokenId, kLanes * kVerifyWidth> sampled_{};
+    std::array<std::int32_t, kLanes> row_counts_{};
+    bool verifying_                = false;
     bool fail_next_stats_snapshot_ = false;
 
     struct Lane {
@@ -639,10 +677,10 @@ private:
         std::size_t checkpoint = 0;
         std::size_t script     = 0;
         std::size_t cursor     = 0;
-        TokenId sampled        = -1;
-        bool open              = false;
-        bool retained          = false;
-        bool cache_write       = false;
+        std::array<TokenId, kVerifyWidth> sampled{};
+        bool open        = false;
+        bool retained    = false;
+        bool cache_write = false;
     };
 
     // The attempt's next scripted token, held until the round resolves.
@@ -651,17 +689,17 @@ private:
         if (state.cursor >= script.size()) {
             throw std::logic_error("scripted program: the attempt's script ran out");
         }
-        state.sampled = script[state.cursor++];
-        return state.sampled;
+        return script[state.cursor++];
     }
 
     void resolve(std::uint32_t lane, std::uint32_t accepted, bool terminal) {
         auto& state = states_.at(lane);
-        if (accepted != 0) { state.generated.push_back(state.sampled); }
+        state.generated.insert(state.generated.end(), state.sampled.begin(),
+                               state.sampled.begin() + accepted);
         if (terminal && !retain_reusable_lane(lane)) { abort_lane(lane); }
     }
 
-    std::array<Lane, 2> states_{};
+    std::array<Lane, kLanes> states_{};
 };
 
 struct ScriptPackage {
@@ -715,10 +753,24 @@ struct Outcome {
     std::vector<ninfer::RecoveryEvent> events;
 };
 
+class RecoverySink final : public ninfer::OutputSink {
+public:
+    explicit RecoverySink(std::vector<ninfer::RecoveryEvent>& events) : events_(events) {}
+
+    void publish(ninfer::OutputDelta) override {}
+
+    void recovery_event(const ninfer::RecoveryEvent& event) override { events_.push_back(event); }
+
+private:
+    std::vector<ninfer::RecoveryEvent>& events_;
+};
+
 Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::PromptInput& input,
             rt::ReasoningLimitAction action, std::optional<std::uint32_t> thinking_budget = {},
             const ninfer::PromptInput* follow_up = nullptr, const ninfer::StopPolicy& stop = {},
-            std::uint32_t output_tokens = 20000) {
+            std::uint32_t output_tokens = 20000, bool cancel_retry = false) {
+    std::latch retry_prefill(1);
+    if (cancel_retry) { program.retry_prefill_gate = &retry_prefill; }
     ScriptLoaded loaded{frontend};
     ScriptInstance instance;
     instance.program = &program;
@@ -738,22 +790,24 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
     request.output.thinking_token_budget      = thinking_budget;
     request.stop                              = stop;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    const ninfer::CancellationView cancel(
-        [deadline] { return std::chrono::steady_clock::now() >= deadline; });
     Outcome outcome;
-
-    class Sink final : public ninfer::OutputSink {
-    public:
-        explicit Sink(std::vector<ninfer::RecoveryEvent>& events) : events_(events) {}
-
-        void publish(ninfer::OutputDelta) override {}
-
-        void recovery_event(const ninfer::RecoveryEvent& event) override {
-            events_.push_back(event);
+    bool cancellation_sent = false;
+    const ninfer::CancellationView cancel([&] {
+        const bool requested =
+            std::chrono::steady_clock::now() >= deadline ||
+            (cancel_retry &&
+             std::ranges::find(outcome.events, ninfer::RecoveryEventKind::RetryTriggered,
+                               &ninfer::RecoveryEvent::kind) != outcome.events.end());
+        if (requested && cancel_retry && std::exchange(cancellation_sent, true) &&
+            !retry_prefill.try_wait()) {
+            // The first positive poll signals cancellation. Release a retry already in prefill
+            // only after that signal is visible to the executor.
+            retry_prefill.count_down();
         }
-    private:
-        std::vector<ninfer::RecoveryEvent>& events_;
-    } sink(outcome.events);
+        return requested;
+    });
+
+    RecoverySink sink(outcome.events);
 
     const auto submit = [&](const ninfer::PromptInput& chat, ninfer::OutputSink* output) {
         auto prompt        = frontend.prepare(chat);
@@ -1307,7 +1361,8 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
     check(issue && issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
               issue->tool == "check" && issue->parameter == "action" &&
               issue->detail.find("pattern") != std::string::npos && issue->mask_admitted == true &&
-              issue->source == ninfer::ToolTokenSource::Decode && issue->outcome == "recovered" &&
+              issue->source == ninfer::ToolTokenSource::Decode && issue->outcome == "retried" &&
+              issue->retry_disposition == ninfer::ToolRetryDisposition::Replaced &&
               issue->attempt == 1 && issue->excerpt.size() == 2048 &&
               issue->excerpt_offset <= issue->byte_offset &&
               issue->byte_offset - issue->excerpt_offset <= issue->excerpt.size() &&
@@ -1331,7 +1386,14 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
               failure.result.tool_calls.empty() && final_issue &&
               final_issue->outcome == "exhausted" && final_issue->attempt == 3 &&
               std::ranges::count(failure.events, ninfer::RecoveryEventKind::ToolGrammar,
-                                 &ninfer::RecoveryEvent::kind) == 3,
+                                 &ninfer::RecoveryEvent::kind) == 3 &&
+              std::ranges::count_if(failure.events,
+                                    [](const auto& event) {
+                                        return event.tool_grammar &&
+                                               event.tool_grammar->outcome == "retried" &&
+                                               event.tool_grammar->retry_disposition ==
+                                                   ninfer::ToolRetryDisposition::Exhausted;
+                                    }) == 2,
           "deferred argument exhaustion returns typed metadata and one record per failed attempt");
 
     if (trigger != recovered.events.end()) {
@@ -1339,17 +1401,60 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
         limited.attempts = {invalid};
         const auto limit = run(frontend, limited, input, rt::ReasoningLimitAction::Close, {},
                                nullptr, {}, static_cast<std::uint32_t>(trigger->generated_tokens));
-        check(limit.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
-                  limit.result.recovery.attempts == 0,
+        const auto guard_rejected = [&](const Outcome& outcome) {
+            const auto* diagnostic = get_issue(outcome);
+            return outcome.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+                   outcome.result.recovery.outcome == ninfer::RecoveryOutcome::Exhausted &&
+                   outcome.result.recovery.cause == "tool_schema_invalid" &&
+                   outcome.result.recovery.attempts == 0 && diagnostic &&
+                   diagnostic->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+                   diagnostic->outcome == "exhausted" && !diagnostic->retry_disposition;
+        };
+        check(guard_rejected(limit),
               "a rejection on the last licensed output token must not retry");
+
+        ScriptProgram forced;
+        forced.attempts   = {concat({tokenizer.encode_trusted("Think"), invalid})};
+        const auto capped = run(frontend, forced, input, rt::ReasoningLimitAction::Close, 1);
+        check(
+            guard_rejected(capped) && capped.result.reasoning_limit.forced_closes == 1,
+            "a forced reasoning close forbids the deferred retry with schema-specific exhaustion");
+
+        const auto partial = concat(
+            {Tokens{fi::kThinkCloseToken},
+             tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"check\">\n"
+                                      "<｜DSML｜ parameter name=\"action\" string=\"true\">re")});
+        ScriptProgram truncated;
+        truncated.attempts = {invalid, partial};
+        const auto short_retry =
+            run(frontend, truncated, input, rt::ReasoningLimitAction::Close, {}, nullptr, {},
+                static_cast<std::uint32_t>(trigger->generated_tokens + partial.size()));
+        const auto* truncation = get_issue(short_retry);
+        check(
+            short_retry.error.empty() &&
+                short_retry.result.finish_reason == ninfer::FinishReason::OutputLimit &&
+                short_retry.result.tool_calls.empty() && truncation &&
+                truncation->cause == ninfer::ToolGrammarIssue::Truncated &&
+                std::ranges::any_of(short_retry.events,
+                                    [](const auto& event) {
+                                        return event.tool_grammar &&
+                                               event.tool_grammar->outcome == "retried" &&
+                                               event.tool_grammar->retry_disposition ==
+                                                   ninfer::ToolRetryDisposition::Truncated;
+                                    }),
+            "a retry ending inside a tool block preserves the caller limit and records truncation");
     }
-    ScriptProgram forced;
-    forced.attempts   = {concat({tokenizer.encode_trusted("Think"), invalid})};
-    const auto capped = run(frontend, forced, input, rt::ReasoningLimitAction::Close, 1);
-    check(capped.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
-              capped.result.reasoning_limit.forced_closes == 1 &&
-              capped.result.recovery.attempts == 0,
-          "a forced reasoning close preserves the attempt and forbids the deferred retry");
+    ScriptProgram cancelled;
+    cancelled.attempts      = {invalid, valid};
+    const auto cancellation = run(frontend, cancelled, input, rt::ReasoningLimitAction::Close, {},
+                                  nullptr, {}, 20000, true);
+    const auto* cancelled_retry = get_issue(cancellation);
+    check(cancellation.error.empty() &&
+              cancellation.result.finish_reason == ninfer::FinishReason::Cancelled &&
+              cancellation.result.tool_calls.empty() && cancelled_retry &&
+              cancelled_retry->outcome == "retried" &&
+              cancelled_retry->retry_disposition == ninfer::ToolRetryDisposition::Cancelled,
+          "cancelling a queued schema retry reports cancellation, not exhaustion");
 
     ScriptProgram malformed;
     malformed.attempts = {
@@ -1363,48 +1468,76 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
               framing->mask_admitted == false && framing->outcome == "not_retried",
           "a framing disagreement is a request-local internal error, never a retry");
 
+    if (trigger == recovered.events.end() || trigger->generated_tokens < 2) { return; }
     ScriptProgram mixed;
-    std::latch submissions(1);
-    mixed.submissions = &submissions;
-    mixed.lane_count = mixed.kv_pages = 2;
-    const auto peer_token             = tokenizer.encode_trusted(" working").front();
+    mixed.lane_count = mixed.kv_pages = 3;
+    mixed.verification                = std::pair{1U, trigger->generated_tokens - 2};
+    const auto baseline   = concat({Tokens{fi::kThinkCloseToken},
+                                    tokenizer.encode_trusted("Baseline."), Tokens{fi::kEosToken}});
+    const auto peer_token = tokenizer.encode_trusted(" working").front();
     Tokens peer_output(invalid.size() + 8, peer_token);
     peer_output.push_back(fi::kEosToken);
-    mixed.attempts = {invalid, peer_output};
+    mixed.attempts = {baseline, invalid, peer_output, valid, valid};
     ScriptLoaded loaded{frontend};
     ScriptInstance instance{.program = &mixed, .loaded = &loaded};
     ninfer::EngineOptions options;
-    options.max_concurrency = options.max_pending_requests = 2;
+    options.max_concurrency = options.max_pending_requests = 3;
     options.max_context                                    = 32768;
-    options.generation_recovery                            = false;
+    options.generation_recovery                            = true;
     rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
-    rt::ResolvedRequestOptions request;
-    request.execution.requested_output_tokens = 2048;
-    auto peer_input                           = input;
-    peer_input.options.enable_thinking        = false;
+    const auto submit = [&](const ninfer::PromptInput& chat, bool cache_write) {
+        rt::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = 2048;
+        request.execution.cache_write             = cache_write;
+        auto prompt                               = frontend.prepare(chat);
+        const auto summary                        = prompt.summary();
+        return executor.submit(std::move(prompt), summary, 0.0, request,
+                               ninfer::OutputDelivery::TerminalOnly);
+    };
+    const auto initial = submit(input, true).wait(nullptr, {});
+    check(initial.content == "Baseline.", "a writable retained source is established");
+    auto branch_input = input;
+    branch_input.messages.push_back(text_message(ninfer::ChatRole::Assistant, "Baseline."));
+    branch_input.messages.push_back(text_message(ninfer::ChatRole::User, "Check again."));
+    auto peer_input     = input;
+    peer_input.messages = {text_message(ninfer::ChatRole::User, "Describe your progress.")};
+    peer_input.options.enable_thinking = false;
     peer_input.options.tool_jsons.clear();
-    auto source_prompt = frontend.prepare(input);
-    auto peer_prompt   = frontend.prepare(peer_input);
+    std::latch submissions(1);
     // Even if submission fails, release the worker gate before destroying the executor.
     const auto release_gate = [](std::latch* gate) { gate->count_down(); };
     std::unique_ptr<std::latch, decltype(release_gate)> release(&submissions, release_gate);
-    const auto mode           = ninfer::OutputDelivery::TerminalOnly;
-    const auto source_summary = source_prompt.summary();
-    const auto peer_summary   = peer_prompt.summary();
-    auto source = executor.submit(std::move(source_prompt), source_summary, 0.0, request, mode);
-    auto peer   = executor.submit(std::move(peer_prompt), peer_summary, 0.0, request, mode);
+    mixed.submissions = &submissions;
+    auto branch       = submit(branch_input, false);
+    auto peer         = submit(peer_input, false);
     release.reset();
-    bool aborted = false;
-    try {
-        static_cast<void>(source.wait(nullptr, {}));
-    } catch (const ninfer::RequestError& error) {
-        aborted = error.kind() == ninfer::RequestErrorKind::RecoveryExhausted;
-    }
-    const auto other = peer.wait(nullptr, {});
-    check(aborted && mixed.peer_settled_with_aborted_row &&
-              other.generated_token_ids == peer_output &&
+    Outcome verified;
+    RecoverySink sink(verified.events);
+    verified.result                = branch.wait(&sink, {});
+    const auto other               = peer.wait(nullptr, {});
+    const auto* verification_issue = get_issue(verified);
+    check(verified.result.recovery.attempts == 1 &&
+              verified.result.recovery.cause == "tool_schema_invalid" &&
+              verified.result.tool_calls.size() == 1 && verified.result.content.empty() &&
+              verified.result.generated_token_ids ==
+                  concat({Tokens(invalid.begin(), invalid.begin() + static_cast<std::ptrdiff_t>(
+                                                                        trigger->generated_tokens)),
+                          valid}) &&
+              verification_issue && verification_issue->source == ninfer::ToolTokenSource::Draft &&
+              verification_issue->retry_disposition == ninfer::ToolRetryDisposition::Replaced &&
+              mixed.peer_settled_with_aborted_row && other.generated_token_ids == peer_output &&
               other.finish_reason == ninfer::FinishReason::StopToken,
-          "an aborted tool row resolves with zero published tokens while its batched peer commits");
+          "a mid-verification rejection charges only the failing draft prefix, settles zero, and "
+          "retries while the peer commits");
+    const auto continuation = submit(branch_input, true).wait(nullptr, {});
+    check(mixed.prefilled.size() == 5 && mixed.reused[1] > 0 &&
+              mixed.prefill_lanes[0] != mixed.prefill_lanes[1] &&
+              mixed.prefill_lanes[0] != mixed.prefill_lanes[3] &&
+              mixed.prefill_lanes[0] == mixed.prefill_lanes[4] &&
+              continuation.reused_prompt_tokens == mixed.reused[1] &&
+              continuation.tool_calls.size() == 1,
+          "a disposable retry leaves the original writable continuation reusable at the same "
+          "frontier");
 }
 
 void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {

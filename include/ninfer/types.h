@@ -770,6 +770,7 @@ enum class RecoveryEventKind : std::uint8_t {
 
 enum class ToolGrammarIssue : std::uint8_t { None, FramingMismatch, SchemaInvalid, Truncated };
 enum class ToolTokenSource : std::uint8_t { Decode, Draft, Correction, Bonus };
+enum class ToolRetryDisposition : std::uint8_t { Cancelled, Truncated, Replaced, Exhausted };
 
 // The excerpt refers to the original DSML bytes before UTF-8 sanitization. Offsets are from
 // the start of the reserved trigger. The recent tokens end with the token at the failure.
@@ -787,6 +788,8 @@ struct ToolGrammarDiagnostic {
     std::optional<bool> mask_admitted;
     std::uint32_t attempt = 0;
     std::string outcome;
+    // Present on a rejection that queued a retry, independent of later attempt diagnostics.
+    std::optional<ToolRetryDisposition> retry_disposition;
 };
 
 // Host-only diagnostics, never model output. Delivered by wait() on its caller thread,

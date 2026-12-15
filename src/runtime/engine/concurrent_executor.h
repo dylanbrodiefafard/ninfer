@@ -659,6 +659,7 @@ private:
         bool recovery_source_retained = false;
         std::string recovery_cause;
         std::vector<ToolGrammarDiagnostic> tool_diagnostics;
+        bool tool_turn_truncated = false;
         ToolCycleDecision recovery_tool_cycle;
         std::optional<ResolvedSamplingParameters> recovery_sampling;
         bool recovery_pending = false;
@@ -1026,7 +1027,8 @@ private:
         if (request_done(*request)) { return; }
         discard_replacement(request);
         request->recovery.cycle_exclusions = request->cycle_exclusions;
-        detail::run_secondary_cleanup([&] { flush_tool_diagnostics(request, false); });
+        detail::run_secondary_cleanup(
+            [&] { flush_tool_diagnostics(request, ToolRetryDisposition::Exhausted); });
         // Explicit recovery exhaustion already published its terminal event.
         if (has_recovery_activity(*request) &&
             request->recovery.outcome != RecoveryOutcome::Exhausted) {
@@ -1111,15 +1113,13 @@ private:
 
     // Delay only failed-attempt diagnostics until the retry outcome is known. The ordinary
     // recovery events continue to report scheduling progress while the request is live.
-    void flush_tool_diagnostics(const std::shared_ptr<Request>& request, bool success) {
+    void flush_tool_diagnostics(const std::shared_ptr<Request>& request,
+                                ToolRetryDisposition disposition) {
         if constexpr (requires { request->output.take_tool_grammar_diagnostic(); }) {
             if (request->tool_diagnostics.empty()) { return; }
             std::lock_guard lock(request->mutex);
             for (auto& diagnostic : request->tool_diagnostics) {
-                if (diagnostic.outcome == "retried" &&
-                    &diagnostic == &request->tool_diagnostics.back()) {
-                    diagnostic.outcome = success ? "recovered" : "exhausted";
-                }
+                if (diagnostic.outcome == "retried") { diagnostic.retry_disposition = disposition; }
                 auto event = make_recovery_event(*request, RecoveryEventKind::ToolGrammar, {});
                 event.tool_grammar.emplace(std::move(diagnostic));
                 request->recovery_events.push_back(std::move(event));
@@ -1225,7 +1225,10 @@ private:
                                                       : "stop";
         try {
             retire_request(request);
-            flush_tool_diagnostics(request, reason != FinishReason::Cancelled);
+            flush_tool_diagnostics(
+                request, reason == FinishReason::Cancelled ? ToolRetryDisposition::Cancelled
+                         : request->tool_turn_truncated    ? ToolRetryDisposition::Truncated
+                                                           : ToolRetryDisposition::Replaced);
             std::lock_guard lock(request->mutex);
             if (request->done) { return; }
             if (has_recovery_activity(*request)) {
@@ -2079,7 +2082,8 @@ private:
                         : tool_token_source(*request->lane,
                                             static_cast<std::uint32_t>(tokens.size() - 1),
                                             row_stride);
-                issue->outcome = "not_retried";
+                request->tool_turn_truncated = true;
+                issue->outcome               = "not_retried";
                 record_tool_diagnostic(request, std::move(*issue), tokens, source);
             }
         }
