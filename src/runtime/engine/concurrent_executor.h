@@ -102,6 +102,12 @@ public:
     using PreparedPrompt                      = typename Frontend::PreparedPrompt;
     using OutputSession                       = typename Frontend::OutputSession;
     static constexpr bool kGenerationRecovery = Frontend::supports_generation_recovery;
+    static constexpr bool kPoolFundedRecovery = [] {
+        if constexpr (requires { Program::pool_funded_recovery; }) {
+            return Program::pool_funded_recovery;
+        }
+        return false;
+    }();
     using RecoveryContext = typename detail::RecoveryVocabulary<Frontend>::Context;
     using RecoveryNotice  = typename detail::RecoveryVocabulary<Frontend>::Notice;
 
@@ -657,6 +663,14 @@ private:
         bool edited_tool_retry = false;
         // The request still occupies the retained source while reclaim may be reading its KV.
         bool recovery_source_retained = false;
+
+        struct RetryAncestor {
+            std::uint32_t lane;
+            std::uint64_t version;
+        };
+
+        // A disposable retry must not fund itself by evicting the writable image it forked.
+        std::optional<RetryAncestor> retry_ancestor;
         std::string recovery_cause;
         std::vector<ToolGrammarDiagnostic> tool_diagnostics;
         bool tool_turn_truncated = false;
@@ -1584,7 +1598,9 @@ private:
                                                                 request->budget->remaining());
         if (!budget_ok) {
             const auto decision = route_of(true, false, 0, true, 0, 0);
-            recovery_exhausted(request, std::string(decision.detail));
+            recovery_exhausted(request,
+                               std::string(kPoolFundedRecovery ? decision.detail
+                                                               : kRecoveryAdmittedBudgetExhausted));
             return;
         }
 
@@ -1617,9 +1633,11 @@ private:
                 }
             }
         }
-        if (base.summary().effective_output_tokens != request->budget->remaining()) {
-            recovery_exhausted(request, std::string(kRecoveryBudgetExhausted));
-            return;
+        if constexpr (kPoolFundedRecovery) {
+            if (base.summary().effective_output_tokens != request->budget->remaining()) {
+                recovery_exhausted(request, std::string(kRecoveryBudgetExhausted));
+                return;
+            }
         }
         if (chunked_execution_) {
             const auto& summary = base.summary();
@@ -1667,6 +1685,13 @@ private:
             request->admission_resources  = summary.admission;
             lane_retained = reuse_enabled && instance_.program->retain_reusable_lane(lane);
         }
+        if constexpr (!kPoolFundedRecovery) {
+            if (!admission_resources_fit(base.summary().admission, request->admission_resources) ||
+                base.summary().effective_output_tokens != request->budget->remaining()) {
+                recovery_exhausted(request, std::string(kRecoveryAdmittedBudgetExhausted));
+                return;
+            }
+        }
         if (request->cancelled.load(std::memory_order_acquire)) {
             cancel_lane(lane);
             return;
@@ -1674,18 +1699,40 @@ private:
 
         const auto previous    = instance_.program->generation_timings_lane(lane);
         const auto speculative = instance_.program->speculative_stats_lane(lane);
-        if (!chunked_execution_) {
+        bool forked_retry      = false;
+        if constexpr (kPoolFundedRecovery) {
             const auto& resources = base.summary().admission;
+            if (!recovery_preserves_admission_frontier(*request, resources)) {
+                recovery_exhausted(request, std::string(kRecoveryKvExhausted));
+                return;
+            }
+            const auto ancestor  = protected_retry_ancestor(*request);
+            const bool may_block = nothing_else_runnable();
+            RetryDestination dest{lane, RetainedReclaim::Short};
             if (isolate_tool_retry) {
                 request->recovery_source_retained = instance_.program->has_retained_lane(lane);
+                dest = fund_edited_tool_retry(lane, resources, !request->edited_tool_retry,
+                                              ancestor, may_block);
+            } else {
+                if (!execution.cache_write && lane_retained) {
+                    lane_plan = instance_.program->plan_request_for_lane(lane, *spliced, base);
+                    if (lane_plan->summary().reusable_prompt_tokens != 0) {
+                        if (const auto spare = retry_spare_lane(ancestor)) {
+                            dest = {*spare, reclaim_retained_kv(*spare, resources, true, may_block,
+                                                                ancestor)};
+                        }
+                        forked_retry = dest.reclaim != RetainedReclaim::Short;
+                    }
+                    if (!forked_retry) {
+                        // Rebuild on the disposable branch's own lane, never its ancestor.
+                        lane_retained = false;
+                        lane_plan.reset();
+                    }
+                }
+                if (!forked_retry) {
+                    dest = {lane, reclaim_retained_kv(lane, resources, false, may_block, ancestor)};
+                }
             }
-            // Replace the completion reservation against the settled pool, not the original
-            // admission. A splice can add more positions than the rejected attempt consumed.
-            const auto dest =
-                isolate_tool_retry
-                    ? fund_edited_tool_retry(lane, resources, !request->edited_tool_retry)
-                    : EditedRetryDestination{lane, reclaim_retained_kv(lane, resources, false,
-                                                                       nothing_else_runnable())};
             if (dest.reclaim == RetainedReclaim::Pending) {
                 request->recovery_waiting_resources = true;
                 return;
@@ -1695,6 +1742,18 @@ private:
                 return;
             }
             if (dest.lane != lane) {
+                if (forked_retry) {
+                    try {
+                        instance_.program->fork_retained_lane(dest.lane, lane, lane_plan.value());
+                    } catch (...) {
+                        instance_.program->abort_lane(dest.lane);
+                        throw;
+                    }
+                    release_recovery_lane(lane);
+                    invalidate_lane_plans(lane);
+                } else {
+                    remember_retry_ancestor(*request, lane);
+                }
                 slots_[dest.lane] = std::move(slots_[lane]);
                 invalidate_lane_plans(dest.lane);
                 lane          = dest.lane;
@@ -1714,7 +1773,7 @@ private:
                 lane_plan = instance_.program->plan_request_for_lane(lane, *spliced, base);
             }
             resident  = lane_plan->summary().reusable_prompt_tokens;
-            can_admit = instance_.program->can_admit_lane(lane, *lane_plan);
+            can_admit = forked_retry || instance_.program->can_admit_lane(lane, *lane_plan);
         }
         auto decision = route_of(true, true, resident, can_admit, 0, 0);
         if (decision.route == RecoveryPrefillRoute::Exhaust) {
@@ -2540,12 +2599,13 @@ private:
     // the next one, and released victims wait for their RAM copies at a later boundary. A
     // pending result keeps every saved victim retained and marked, so the retry neither saves
     // it twice nor loses it.
-    [[nodiscard]] RetainedReclaim reclaim_retained_kv(std::uint32_t lane,
-                                                      const AdmissionResources& resources,
-                                                      bool vacate, bool may_block) {
+    [[nodiscard]] RetainedReclaim
+    reclaim_retained_kv(std::uint32_t lane, const AdmissionResources& resources, bool vacate,
+                        bool may_block,
+                        std::optional<std::uint32_t> protected_lane = std::nullopt) {
         const auto eligible = [&](std::uint32_t other) {
-            return other != lane && !slots_[other] && !held_by_copy_hold(other) &&
-                   instance_.program->has_retained_lane(other);
+            return other != lane && other != protected_lane && !slots_[other] &&
+                   !held_by_copy_hold(other) && instance_.program->has_retained_lane(other);
         };
         std::array<std::uint32_t, kMaximumConcurrency> victims{};
         std::size_t count  = 0;
@@ -2613,37 +2673,56 @@ private:
         return RetainedReclaim::Fits;
     }
 
-    struct EditedRetryDestination {
+    struct RetryDestination {
         std::uint32_t lane;
         RetainedReclaim reclaim;
     };
 
+    [[nodiscard]] std::optional<std::uint32_t>
+    retry_spare_lane(std::optional<std::uint32_t> ancestor) const {
+        std::optional<std::uint32_t> destination;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (lane == ancestor || slots_[lane] || held_by_copy_hold(lane)) { continue; }
+            if (!instance_.program->has_retained_lane(lane)) { return lane; }
+            if (!destination || instance_.program->retained_lane_precedes(lane, *destination)) {
+                destination = lane;
+            }
+        }
+        return destination;
+    }
+
+    void remember_retry_ancestor(Request& request, std::uint32_t source) const {
+        if (instance_.program->retained_lane_cache_writable(source)) {
+            request.retry_ancestor =
+                typename Request::RetryAncestor{source, lane_plan_versions_[source]};
+        }
+    }
+
+    [[nodiscard]] std::optional<std::uint32_t>
+    protected_retry_ancestor(const Request& request) const {
+        if (request.retry_ancestor &&
+            request.retry_ancestor->version == lane_plan_versions_[request.retry_ancestor->lane]) {
+            return request.retry_ancestor->lane;
+        }
+        return std::nullopt;
+    }
+
     // The source still owns its executor slot, so ordinary victim selection cannot release it
     // while funding a different destination. If no spare lane can fit beside it, the ordinary
-    // vacate path captures the complete original to RAM if it can, before reusing its physical
-    // slot.
-    [[nodiscard]] EditedRetryDestination fund_edited_tool_retry(std::uint32_t source,
-                                                                const AdmissionResources& resources,
-                                                                bool preserve_source) {
-        const bool may_block = nothing_else_runnable();
+    // vacate path captures the complete original to RAM if it can, before reusing its slot.
+    [[nodiscard]] RetryDestination fund_edited_tool_retry(std::uint32_t source,
+                                                          const AdmissionResources& resources,
+                                                          bool preserve_source,
+                                                          std::optional<std::uint32_t> ancestor,
+                                                          bool may_block) {
         if (preserve_source && instance_.program->retained_lane_cache_writable(source)) {
-            std::optional<std::uint32_t> destination;
-            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                if (slots_[lane] || held_by_copy_hold(lane)) { continue; }
-                if (!instance_.program->has_retained_lane(lane)) {
-                    destination = lane;
-                    break;
-                }
-                if (!destination || instance_.program->retained_lane_precedes(lane, *destination)) {
-                    destination = lane;
-                }
-            }
-            if (destination) {
-                const auto result = reclaim_retained_kv(*destination, resources, true, may_block);
+            if (const auto destination = retry_spare_lane(ancestor)) {
+                const auto result =
+                    reclaim_retained_kv(*destination, resources, true, may_block, ancestor);
                 if (result != RetainedReclaim::Short) { return {*destination, result}; }
             }
         }
-        return {source, reclaim_retained_kv(source, resources, true, may_block)};
+        return {source, reclaim_retained_kv(source, resources, true, may_block, ancestor)};
     }
 
     // Window growth is committed before decode membership is built. Live transfer plans hold
@@ -3287,6 +3366,19 @@ private:
             };
         }
         return active;
+    }
+
+    [[nodiscard]] bool
+    recovery_preserves_admission_frontier(const Request& replaced,
+                                          const AdmissionResources& resources) const {
+        if (!protection_) { return true; }
+        auto active = active_admission_set();
+        for (auto& entry : std::span(active.requests).first(active.size)) {
+            if (entry.request_id == replaced.id) { entry.resources = resources; }
+        }
+        // Keep the donor set and temporal classifications frozen. The shadow ledger substitutes
+        // the retry's footprint for its existing claim, regardless of its physical destination.
+        return persistent_backfill_is_safe(*protection_, active.span(), {}, admission_capacity_);
     }
 
     [[nodiscard]] bool resolve_prefill_step(const std::shared_ptr<Request>& request,
@@ -4002,6 +4094,9 @@ private:
                         "resident fork source changed while transfer admission was held");
                 }
                 instance_.program->fork_retained_lane(lane, *hold.fork_source, hold.plan);
+                if constexpr (kPoolFundedRecovery) {
+                    remember_retry_ancestor(*request, *hold.fork_source);
+                }
                 hold.restored = true;
             }
             if (hold.ram_hit && !hold.restored) {

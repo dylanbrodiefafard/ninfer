@@ -281,7 +281,8 @@ int main() {
                                    "ninfer_recovery_discarded_content_tokens_total 1140\n"),
                       "replay event or terminal discard counters were lost");
     for (const auto detail :
-         {ninfer::runtime::kRecoveryBudgetExhausted, ninfer::runtime::kRecoveryKvExhausted}) {
+         {ninfer::runtime::kRecoveryAdmittedBudgetExhausted,
+          ninfer::runtime::kRecoveryBudgetExhausted, ninfer::runtime::kRecoveryKvExhausted}) {
         ninfer::RecoveryEvent event;
         event.kind  = ninfer::RecoveryEventKind::Exhausted;
         event.cause = detail;
@@ -290,7 +291,7 @@ int main() {
     const auto exhausted = metrics.snapshot(inputs).prometheus_text();
     failures += check(
         contains(exhausted,
-                 "ninfer_recovery_events_total{cause=\"output_budget\",kind=\"exhausted\"} 1\n") &&
+                 "ninfer_recovery_events_total{cause=\"output_budget\",kind=\"exhausted\"} 2\n") &&
             contains(exhausted,
                      "ninfer_recovery_events_total{cause=\"kv_shortage\",kind=\"exhausted\"} 1\n"),
         "context/output and KV exhaustion must be counted separately");

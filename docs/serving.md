@@ -1412,11 +1412,14 @@ rate(ninfer_speculative_accepted_tokens_total[5m])
 `ninfer_recovery_events_total{kind="retry_triggered",cause="tool_loop_escalation"}` counts
 escalation triggers; `cause="tool_loop_nudge"` counts polling nudges.
 `ninfer_recovery_events_total{kind="cycle_exclusion"}` counts published events. The true exclusion
-count is `ninfer_recovery_cycle_exclusions_total`. An `exhausted` event's `cause` is its decision:
-`retry_budget`, `output_budget` (the replacement cannot preserve the remaining output allowance
-within the context limit or runs out of that allowance without a valid completion), `kv_shortage`
-(the KV pool cannot fund the replacement), `prologue`, or `lane_rebuild`; the JSONL `recovery`
-event keeps the raw detail.
+count is `ninfer_recovery_cycle_exclusions_total`. Exhaustion labels include `retry_budget`,
+`output_budget` (the replacement cannot preserve the unspent allowance within its context or
+admitted budget, or a reasoning-limit retry or an incomplete nonthinking replacement reaches the
+output or context limit), `kv_shortage` (DeepSeek cannot fund the retry without exceeding the
+pool or the protected head's shadow budget),
+`prologue`, and `lane_rebuild`. A tool-free escalation that exhausts its output or context limit
+emits `tool_loop_escalation`. The JSONL `recovery` event records the symbolic cause when supplied,
+otherwise the raw exhaustion detail.
 `ninfer_generation_media_requests_total` counts every generation attempt whose prompt had media,
 whatever its result.
 

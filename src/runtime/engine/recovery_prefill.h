@@ -15,6 +15,8 @@ namespace ninfer::runtime {
 // The exhaustion details route_recovery_prefill() publishes; serving maps them to metric causes.
 inline constexpr std::string_view kRecoveryPrologueExhausted =
     "open generation is not the thinking prologue";
+inline constexpr std::string_view kRecoveryAdmittedBudgetExhausted =
+    "repaired request cannot preserve its admitted output budget";
 inline constexpr std::string_view kRecoveryBudgetExhausted =
     "repaired request cannot preserve its remaining output budget within the context limit";
 inline constexpr std::string_view kRecoveryKvExhausted =
