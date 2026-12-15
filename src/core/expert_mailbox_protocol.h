@@ -292,8 +292,9 @@ static_assert(sizeof(ExpertWireFailure) == 128);
 // only loads, wait at its end for a posted PCIe write. The HIP stamps go to the mailbox's mapped
 // region directly; those kernels already end with mapped stores.
 struct ExpertCudaPacketTimes {
-    // The request publication's release store (publish kernel), and the response acquire
-    // kernel's entry and the end of its wait (both at entry for a packet with no remote route).
+    // The end of request publication (zero if a seal prevented the release store), and the
+    // response acquire kernel's entry and wait end (both at entry for a packet with no remote
+    // route).
     std::uint64_t publish_end, acquire_start, acquire_end, reserved;
 };
 

@@ -309,10 +309,7 @@ __global__ void __launch_bounds__(kThreads)
         request.slot.map[thread] = row;
     }
     if (!writable) {
-        // A sealed slot publishes nothing; stamp it so round timing never reads a stale end.
-        if (thread == 0 && request.slot.times != nullptr) {
-            request.slot.times->publish_end = wire::now_ns();
-        }
+        if (thread == 0 && request.slot.times != nullptr) { request.slot.times->publish_end = 0; }
         return;
     }
     __syncthreads();
