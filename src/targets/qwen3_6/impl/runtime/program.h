@@ -441,9 +441,11 @@ public:
                           std::span<const std::uint64_t> attempt_ram_ids = {},
                           CacheCaptureMode mode = CacheCaptureMode::ReachableTurn);
     [[nodiscard]] bool preserve_retained_lane(std::uint32_t lane, std::uint64_t& entry_id,
-                                              bool may_block, bool& deferred);
+                                              bool may_block, bool& deferred,
+                                              std::span<const std::uint64_t> keep);
     void restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id, const RequestPlan& plan);
     void restore_disk_entry(std::uint32_t lane, std::uint64_t entry_id, const RequestPlan& plan);
+    [[nodiscard]] bool has_ram_entry(std::uint64_t entry_id) const;
     [[nodiscard]] bool ram_restore_ready(std::uint64_t entry_id) const;
     [[nodiscard]] bool disk_restore_ready(std::uint64_t entry_id) const;
     [[nodiscard]] bool kv_ram_reclaim_pending() const;

@@ -165,6 +165,10 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
     }
 }
 
+bool EngineProgram::has_ram_entry(std::uint64_t entry_id) const {
+    return impl_->tiers && impl_->tiers->ram().contains(entry_id);
+}
+
 bool EngineProgram::ram_restore_ready(std::uint64_t entry_id) const {
     return !impl_->tiers || impl_->tiers->ram_restore_ready(entry_id);
 }

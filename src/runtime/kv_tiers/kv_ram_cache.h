@@ -325,6 +325,8 @@ public:
     // for a later harvest. A copy whose record retires before any harvest billed it counts only
     // in the lifetime totals. Never waits.
     KvRamCopySeconds harvest_copy_seconds();
+    // Membership is independent of copy readiness; retired blocks are not indexed.
+    [[nodiscard]] bool contains(std::uint64_t entry_id) const;
     [[nodiscard]] bool copies_ready(std::uint64_t entry_id) const;
     [[nodiscard]] bool pending_copies_ready() const;
     void wait_pending_copies_on_stream(cudaStream_t stream);

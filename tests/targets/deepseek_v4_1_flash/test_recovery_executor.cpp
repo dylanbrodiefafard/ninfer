@@ -98,6 +98,14 @@ public:
         std::uint32_t restores  = 0;
         bool old_entry_live     = true;
         bool restore_stale_once = false;
+
+        struct Entry {
+            std::uint64_t id;
+            Tokens prefix;
+        };
+
+        // A two-entry RAM-only FIFO with no spill destination.
+        std::vector<Entry> entries;
     };
 
     RamProbe* ram = nullptr;
@@ -118,7 +126,7 @@ public:
         fields.effective_limit_reason  = ninfer::FinishReason::OutputLimit;
         // One page for any request: the probe covers the retry flow, not the executor's page
         // admission of a retry (whose spliced prompt must fit the pages the original admitted).
-        fields.lifetime_admission   = {1, 1, 0};
+        fields.lifetime_admission   = {1, options.requested_output_tokens > 20000 ? 2U : 1U, 0};
         fields.admission            = fields.lifetime_admission;
         fields.window_output_tokens = options.requested_output_tokens;
         fields.transient_alignment  = 1;
@@ -161,15 +169,18 @@ public:
     [[nodiscard]] ScriptPlan plan_ram_reuse(const ds::PreparedPrompt& prompt,
                                             const ScriptPlan& base) const {
         auto plan = base;
-        if (ram && ram->capture_lane && ram->old_entry_live && base.reuse &&
-            !ram->older_prefix.empty() && prompt.token_ids().size() > ram->older_prefix.size() &&
-            std::ranges::equal(ram->older_prefix,
-                               prompt.token_ids().first(ram->older_prefix.size()))) {
-            plan.fields.reuse_source = ninfer::PrefixReuseSource::HostRam;
-            plan.fields.ram_entry_id = 1;
-            plan.fields.reusable_prompt_tokens =
-                static_cast<std::uint32_t>(ram->older_prefix.size());
-        }
+        if (!ram || !base.reuse) { return plan; }
+        const auto match = [&](std::uint64_t id, std::span<const TokenId> prefix) {
+            if (prefix.size() > plan.fields.reusable_prompt_tokens &&
+                prompt.token_ids().size() > prefix.size() &&
+                std::ranges::equal(prefix, prompt.token_ids().first(prefix.size()))) {
+                plan.fields.reuse_source           = ninfer::PrefixReuseSource::HostRam;
+                plan.fields.ram_entry_id           = id;
+                plan.fields.reusable_prompt_tokens = static_cast<std::uint32_t>(prefix.size());
+            }
+        };
+        if (ram->capture_lane && ram->old_entry_live) { match(1, ram->older_prefix); }
+        for (const auto& entry : ram->entries) { match(entry.id, entry.prefix); }
         return plan;
     }
 
@@ -185,14 +196,19 @@ public:
     }
 
     [[nodiscard]] bool
-    can_admit_lane_after_releasing(std::uint32_t, const ScriptPlan&,
-                                   std::span<const std::uint32_t>) const noexcept {
-        return true;
+    can_admit_lane_after_releasing(std::uint32_t lane, const ScriptPlan& plan,
+                                   std::span<const std::uint32_t> victims) const noexcept {
+        return kv_fits_after_releasing(lane, plan.fields.admission, victims);
     }
 
-    [[nodiscard]] bool can_admit_lane_after_retained_eviction(std::uint32_t,
-                                                              const ScriptPlan&) const noexcept {
-        return true;
+    [[nodiscard]] bool can_admit_lane_after_retained_eviction(std::uint32_t lane,
+                                                              const ScriptPlan& plan) const {
+        std::array<std::uint32_t, 2> victims{};
+        std::size_t count = 0;
+        for (std::uint32_t other = 0; other < lane_count; ++other) {
+            if (other != lane && has_retained_lane(other)) { victims[count++] = other; }
+        }
+        return can_admit_lane_after_releasing(lane, plan, std::span(victims).first(count));
     }
 
     [[nodiscard]] bool
@@ -412,7 +428,8 @@ public:
 
     void retarget_plan_to_ram(ScriptPlan&, std::uint64_t) { absent("a RAM tier"); }
 
-    [[nodiscard]] bool preserve_retained_lane(std::uint32_t, std::uint64_t&, bool, bool&) {
+    [[nodiscard]] bool preserve_retained_lane(std::uint32_t, std::uint64_t&, bool, bool&,
+                                              std::span<const std::uint64_t>) {
         absent("a RAM tier");
     }
 
@@ -424,16 +441,26 @@ public:
 
     [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* id = nullptr,
                                              bool = true, bool* = nullptr,
-                                             std::span<const std::uint64_t> = {}) {
+                                             std::span<const std::uint64_t> keep = {}) {
         if (!ram || !retained_lane_cache_writable(lane)) { return false; }
-        ram->capture_lane = lane;
-        if (id) { *id = 2; }
-        ++ram->captures;
+        if (ram->entries.size() == 2) {
+            const auto victim = std::ranges::find_if(ram->entries, [&](const auto& entry) {
+                return std::ranges::find(keep, entry.id) == keep.end();
+            });
+            if (victim == ram->entries.end()) { return false; }
+            ram->entries.erase(victim);
+        }
+        if (!ram->capture_lane) { ram->capture_lane = lane; }
+        const auto entry_id = 1 + static_cast<std::uint64_t>(++ram->captures);
+        const auto& state   = states_.at(lane);
+        ram->entries.push_back(
+            {entry_id, Tokens(state.prompt.begin(), state.prompt.begin() + state.checkpoint)});
+        if (id) { *id = entry_id; }
         return true;
     }
 
     void restore_ram_entry(std::uint32_t lane, std::uint64_t id, const ScriptPlan&) {
-        if (!ram || id != 1 || !ram->old_entry_live) { absent("the older RAM entry"); }
+        if (!has_ram_entry(id)) { absent("the RAM restore entry"); }
         ++ram->restores;
         if (std::exchange(ram->restore_stale_once, false)) {
             throw rt::CacheRestoreFailure("scripted stale plan",
@@ -446,6 +473,12 @@ public:
         absent("a disk tier");
     }
 
+    [[nodiscard]] bool has_ram_entry(std::uint64_t id) const {
+        return ram && (id == 1 ? ram->old_entry_live
+                               : std::ranges::find(ram->entries, id, &RamProbe::Entry::id) !=
+                                     ram->entries.end());
+    }
+
     [[nodiscard]] bool ram_restore_ready(std::uint64_t) const { return true; }
 
     [[nodiscard]] bool disk_restore_ready(std::uint64_t) const { return true; }
@@ -453,14 +486,14 @@ public:
     [[nodiscard]] bool kv_ram_reclaim_pending() const { return false; }
 
     void claim_ram_entry(std::uint64_t id) {
-        if (!ram || id != 1 || !ram->old_entry_live) { absent("the older RAM entry"); }
+        if (!has_ram_entry(id)) { absent("the RAM restore entry"); }
     }
 
     void release_ram_entry(std::uint64_t) {}
 
     void finish_ram_restore(std::uint64_t id, rt::CacheReadIntent intent) {
-        if (!ram || id != 1) { absent("the older RAM entry"); }
-        if (intent == rt::CacheReadIntent::Consume) { ram->old_entry_live = false; }
+        if (!has_ram_entry(id)) { absent("the RAM restore entry"); }
+        if (intent == rt::CacheReadIntent::Consume) { discard_ram_capture(id); }
     }
 
     [[nodiscard]] bool claim_disk_entry(std::uint64_t, std::uint32_t, std::uint64_t, std::uint64_t,
@@ -484,7 +517,13 @@ public:
 
     [[nodiscard]] bool copy_hold_cancel_settled() const { return true; }
 
-    void discard_ram_capture(std::uint64_t) {}
+    void discard_ram_capture(std::uint64_t id) {
+        if (id == 1) {
+            ram->old_entry_live = false;
+        } else {
+            std::erase_if(ram->entries, [id](const auto& entry) { return entry.id == id; });
+        }
+    }
 
     void shutdown_kv_tiers(const ninfer::LoadProgress& = {}) {}
 
@@ -526,7 +565,9 @@ public:
 
     [[nodiscard]] std::uint64_t pending_disk_restore_ticket() const noexcept { return 0; }
 
-    [[nodiscard]] std::uint64_t kv_ram_index_version() const noexcept { return 1; }
+    [[nodiscard]] std::uint64_t kv_ram_index_version() const noexcept {
+        return ram ? 1 + ram->captures.load() : 1;
+    }
 
     [[nodiscard]] std::uint64_t kv_disk_index_version() const { return 1; }
 
@@ -729,7 +770,10 @@ void require_retry(const ScriptProgram& program, const Tokens& expected, const s
 void recovery_source_capture(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer,
                              const ninfer::PromptInput& poll, const Tokens& repeated,
                              const Tokens& answer) {
-    for (const bool cancel_retry : {false, true}) {
+    enum class Case { Resume, Cancel, Pressure, StaleMark };
+    for (const auto test_case : {Case::Resume, Case::Cancel, Case::Pressure, Case::StaleMark}) {
+        const bool cancel_retry = test_case != Case::Resume;
+        const bool pressure     = test_case == Case::Pressure || test_case == Case::StaleMark;
         ScriptProgram::RamProbe ram;
         ScriptProgram program;
         program.ram            = &ram;
@@ -741,7 +785,7 @@ void recovery_source_capture(const ds::Frontend& frontend, const fi::Tokenizer& 
             ram.older_prefix    = {original.token_ids().front()};
         }
         const auto peer_token = tokenizer.encode_trusted("Working").front();
-        program.attempts      = {repeated, {peer_token}, answer};
+        program.attempts      = {repeated, {peer_token}, answer, answer};
         ScriptLoaded loaded{frontend};
         ScriptInstance instance;
         instance.program = &program;
@@ -752,11 +796,11 @@ void recovery_source_capture(const ds::Frontend& frontend, const fi::Tokenizer& 
         options.max_context          = 32768;
         options.generation_recovery  = true;
         rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
-        const auto submit = [&](const ninfer::PromptInput& input, bool reuse) {
+        const auto submit = [&](const ninfer::PromptInput& input, bool reuse, bool large = false) {
             auto prompt        = frontend.prepare(input);
             const auto summary = prompt.summary();
             rt::ResolvedRequestOptions request;
-            request.execution.requested_output_tokens = 20000;
+            request.execution.requested_output_tokens = large ? 20001 : 20000;
             request.execution.allow_prefix_reuse      = reuse;
             return executor.submit(std::move(prompt), summary, 0.0, request,
                                    ninfer::OutputDelivery::TerminalOnly);
@@ -774,7 +818,7 @@ void recovery_source_capture(const ds::Frontend& frontend, const fi::Tokenizer& 
                   "a runnable peer must allow polling the pending capture");
         };
         auto source = submit(poll, true);
-        auto peer   = submit(other, false);
+        auto peer   = submit(other, pressure);
         ram.peer_submitted.store(true);
         if (cancel_retry) {
             const auto cancelled = source.wait(nullptr, ninfer::CancellationView([&] {
@@ -783,6 +827,35 @@ void recovery_source_capture(const ds::Frontend& frontend, const fi::Tokenizer& 
             check(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
                       ram.captures.load() == 1 && !ram.released_while_reading.load(),
                   "cancelling the retry must leave its source pages retained and still being read");
+            if (pressure) {
+                ram.capture_ready.store(true);
+                ram.finish_peer.store(true);
+                check(peer.wait(nullptr, ninfer::CancellationView(timed_out)).finish_reason ==
+                          ninfer::FinishReason::StopToken,
+                      "the other victim must finish and retain its pages before admission");
+                // Model intervening RAM traffic after both requests have handed back their lanes.
+                // The unrelated entry is newer, so FIFO would choose the cancelled source first.
+                if (test_case == Case::StaleMark) { program.discard_ram_capture(2); }
+                ram.entries.push_back({99, {}});
+                auto replacement = submit(other, false, true);
+                const auto admission =
+                    replacement.wait(nullptr, ninfer::CancellationView(timed_out));
+                const auto captures = test_case == Case::StaleMark ? 3U : 2U;
+                check(admission.content == "Result pending." && ram.captures.load() == captures &&
+                          !program.has_ram_entry(99) && !ram.released_while_reading.load(),
+                      "admission must save both victims before reuse, evicting only the unrelated "
+                      "RAM entry and recapturing the source only if its mark is stale");
+                auto follow_up = poll;
+                follow_up.messages.push_back(text_message(ninfer::ChatRole::Assistant, "Waiting."));
+                follow_up.messages.push_back(text_message(ninfer::ChatRole::User, "Continue."));
+                auto continuation = submit(follow_up, true);
+                const auto restored =
+                    continuation.wait(nullptr, ninfer::CancellationView(timed_out));
+                check(restored.content == "Result pending." && ram.restores == 1 &&
+                          program.reused.back() == program.prefilled.front().size() - 1,
+                      "a later turn must restore the cancelled source's exact RAM checkpoint");
+                continue;
+            }
             auto replacement = submit(other, false);
             wait_for_polls(ram.polls.load() + 4);
             ram.capture_ready.store(true);

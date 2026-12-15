@@ -2212,11 +2212,12 @@ bool ProgramImplCore::retained_lane_precedes(std::uint32_t left,
 }
 
 bool ProgramImplCore::preserve_retained_lane(std::uint32_t lane, std::uint64_t& entry_id,
-                                             bool may_block, bool& deferred) {
+                                             bool may_block, bool& deferred,
+                                             std::span<const std::uint64_t> keep) {
     if (!retained_lane_cache_writable(lane)) {
         throw std::logic_error("source preservation requires an ordinary retained lane");
     }
-    return capture_retained_lane(lane, &entry_id, may_block, &deferred, {},
+    return capture_retained_lane(lane, &entry_id, may_block, &deferred, keep,
                                  CacheCaptureMode::CompleteOriginal);
 }
 
@@ -3412,6 +3413,10 @@ void disk_reuse_pages(SpeculativeBackend backend, bool growing_backend, std::uin
     } else if (backend == SpeculativeBackend::DFlash) {
         backend_pages = ninfer::pages_for_tokens(reuse_base);
     }
+}
+
+bool ProgramImplCore::has_ram_entry(std::uint64_t entry_id) const {
+    return kv_ram_cache_ && kv_ram_cache_->contains(entry_id);
 }
 
 bool ProgramImplCore::ram_restore_ready(std::uint64_t entry_id) const {

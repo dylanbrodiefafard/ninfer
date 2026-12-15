@@ -247,7 +247,8 @@ public:
                             const RequestPlan<Variant>& plan);
     void retarget_plan_to_ram(RequestPlan<Variant>& plan, std::uint64_t entry_id);
     [[nodiscard]] bool preserve_retained_lane(std::uint32_t lane, std::uint64_t& entry_id,
-                                              bool may_block, bool& deferred);
+                                              bool may_block, bool& deferred,
+                                              std::span<const std::uint64_t> keep);
     void evict_retained_lane(std::uint32_t lane) noexcept;
     void mark_turn_closed(std::uint32_t lane) noexcept;
     [[nodiscard]] bool capture_retained_lane(std::uint32_t lane,
@@ -258,6 +259,7 @@ public:
                            const RequestPlan<Variant>& plan);
     void restore_disk_entry(std::uint32_t lane, std::uint64_t entry_id,
                             const RequestPlan<Variant>& plan);
+    [[nodiscard]] bool has_ram_entry(std::uint64_t entry_id) const;
     // Whether a RAM entry's capture copies have landed, so its restore starts without waiting.
     [[nodiscard]] bool ram_restore_ready(std::uint64_t entry_id) const;
     [[nodiscard]] bool disk_restore_ready(std::uint64_t entry_id) const;

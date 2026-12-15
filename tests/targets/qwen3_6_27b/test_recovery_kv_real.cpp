@@ -361,7 +361,8 @@ void exercise_full_original_preservation(execution::ProgramImplCore& program,
             "normal closed original did not capture");
     std::uint64_t full_id = 0;
     bool deferred         = false;
-    require(program.preserve_retained_lane(0, full_id, true, deferred) && full_id != 0 && !deferred,
+    require(program.preserve_retained_lane(0, full_id, true, deferred, {}) && full_id != 0 &&
+                !deferred,
             "full original preservation did not capture");
     program.wait_kv_ram_copies();
     auto branch         = family::PreparedPromptAccess::take(frontend.prepare_tokens(ledger));

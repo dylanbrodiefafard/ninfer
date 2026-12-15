@@ -271,7 +271,8 @@ public:
                             const RequestPlan& plan);
     void retarget_plan_to_ram(RequestPlan& plan, std::uint64_t entry_id);
     [[nodiscard]] bool preserve_retained_lane(std::uint32_t lane, std::uint64_t& entry_id,
-                                              bool may_block, bool& deferred);
+                                              bool may_block, bool& deferred,
+                                              std::span<const std::uint64_t> keep);
 
     // Scheduler-boundary maintenance. Capture retains the source and claims its complete RAM
     // image; a later boundary closes only after its copy fence is ready and returns the lane to
@@ -297,6 +298,7 @@ public:
     void restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id, const RequestPlan& plan);
     void restore_disk_entry(std::uint32_t lane, std::uint64_t entry_id, const RequestPlan& plan);
 
+    [[nodiscard]] bool has_ram_entry(std::uint64_t entry_id) const;
     [[nodiscard]] bool ram_restore_ready(std::uint64_t entry_id) const;
     [[nodiscard]] bool disk_restore_ready(std::uint64_t entry_id) const;
     [[nodiscard]] bool kv_ram_reclaim_pending() const;

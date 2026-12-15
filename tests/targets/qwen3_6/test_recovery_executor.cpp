@@ -781,8 +781,8 @@ public:
     }
 
     [[nodiscard]] bool preserve_retained_lane(std::uint32_t lane, std::uint64_t& id, bool may_block,
-                                              bool& deferred) {
-        return capture_retained_lane(lane, &id, may_block, &deferred, {});
+                                              bool& deferred, std::span<const std::uint64_t> keep) {
+        return capture_retained_lane(lane, &id, may_block, &deferred, keep);
     }
 
     void fork_retained_lane(std::uint32_t, std::uint32_t, const ProbePlan&) {
@@ -881,6 +881,8 @@ public:
     void prefetch_disk_plan(std::uint64_t, const ProbePlan&) { note("prefetch_disk"); }
 
     void pump_disk_restore() {}
+
+    [[nodiscard]] bool has_ram_entry(std::uint64_t) const { return false; }
 
     [[nodiscard]] bool ram_restore_ready(std::uint64_t) const { return true; }
 
