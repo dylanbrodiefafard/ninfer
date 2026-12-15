@@ -5138,6 +5138,16 @@ CPU contract, native rendering, grammar, scripted executor, and API tests cover 
 remaining gate is a served multi-turn smoke with a synthetic identical-result tool loop and a
 synthetic poller. Do not reuse production traffic.
 
+Served loop replay (2026-12-15, pair, production launcher, recovery on, local git-excluded fixtures, no tool
+executed). On `deepseek-loop-recovery` 1c9cf6dd8: 16/16 single-shot trials escaped (15 new calls, one text answer);
+8/10 agent trajectories continued, and both Chat H compacted trials exhausted because the compacted nudge needed 964
+KV pages against 962 admitted. Integration branch `deepseek-next` (DSML grammar fixes, DeepSeek retry funding from the
+KV pool, static pair owner map) e77e2521e: Engine suite PASS; Chat H compacted 4/4 nudged and continued with a new
+call; Chat H loop, proof and chat I continued at both efforts; Chat H escalation gave a tool-free answer at
+`high`, while at `max` the single tool-free attempt wrote 5,410 tokens of repeated text and ended
+`generation_recovery_exhausted` (the contract's terminal outcome; one sample, earlier `max` sample answered). Reasoning
+logprobs on these runs show p-less keeping a single token on 86–100% of reasoning positions.
+
 **S35, p-less temperature ladder for DeepSeek (queued 2026-12-14, user request).** Production samples p-less at temperature 1.0, borrowed from Flash-Next's ladder, where 1.5 scored 7.7 points below 1.0. DeepSeek has no ladder of its own. Run the ladder benchmark ([`docs/maintainer/ladder-benchmark.md`](../docs/maintainer/ladder-benchmark.md), `eval/README.md`) on the pair production build, served as production serves it.
 
 Temperatures: 0.6, 0.8, 1.0, 1.2 and 1.5 under p-less, plus a plain-sampling arm (`--no-p-less-sampling`, the model card's recommended preset). Under p-less a confident distribution keeps one token at any reasonable temperature, so the plain arm tests whether p-less's near-greedy behavior inside loops costs quality or causes the reasoning loops of the S34 incidents. Score loop incidence (recovery events per request) alongside accuracy. Throughput per temperature comes from the same run, since DSpark acceptance falls as temperature rises.
