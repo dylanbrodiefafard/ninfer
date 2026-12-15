@@ -16,14 +16,20 @@ def generate(source: Path) -> str:
     owners = {}
     strides = {}
     with source.open(encoding="utf-8", newline="") as stream:
-        rows = csv.DictReader(stream)
+        rows = csv.reader(stream, strict=True)
         required = {"plan", "layer", "expert", OWNER, "bytes"}
-        if not required.issubset(rows.fieldnames or ()):
-            raise ValueError(f"{source}: expected columns {', '.join(sorted(required))}")
-        for row in rows:
-            if row["plan"] != PLAN:
-                continue
-            try:
+        try:
+            header = next(rows, [])
+            if len(header) != len(set(header)):
+                raise ValueError("duplicate CSV header")
+            if not required.issubset(header):
+                raise ValueError(f"expected columns {', '.join(sorted(required))}")
+            for fields in rows:
+                if len(fields) != len(header):
+                    raise ValueError(f"expected {len(header)} CSV fields, got {len(fields)}")
+                row = dict(zip(header, fields, strict=True))
+                if row["plan"] != PLAN:
+                    continue
                 layer, expert, owner, stride = (
                     int(row[key]) for key in ("layer", "expert", OWNER, "bytes")
                 )
@@ -36,8 +42,8 @@ def generate(source: Path) -> str:
                 if strides.setdefault(layer, stride) != stride:
                     raise ValueError(f"inconsistent strides at layer {layer}")
                 owners[layer, expert] = owner
-            except (TypeError, ValueError) as error:
-                raise ValueError(f"{source}:{rows.line_num}: {error}") from error
+        except (csv.Error, ValueError) as error:
+            raise ValueError(f"{source}:{rows.line_num}: {error}") from error
     if len(owners) != LAYERS * EXPERTS:
         raise ValueError(f"{source}: missing records in {PLAN}: {len(owners)}/{LAYERS * EXPERTS}")
 

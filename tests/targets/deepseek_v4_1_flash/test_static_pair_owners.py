@@ -30,6 +30,9 @@ class StaticPairOwnersTest(unittest.TestCase):
             writer = csv.writer(stream)
             writer.writerow(("plan", "layer", "expert", "owner_0primary_1hot_2cold", "bytes"))
             writer.writerows(rows)
+        return self.run_generator()
+
+    def run_generator(self):
         return subprocess.run(
             [sys.executable, "-I", str(TOOL), str(self.source), "--output", str(self.output)],
             capture_output=True,
@@ -63,6 +66,21 @@ class StaticPairOwnersTest(unittest.TestCase):
         ):
             with self.subTest(error=error):
                 result = self.generate(rows)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(self.output.exists())
+
+    def test_rejects_malformed_csv(self):
+        header = "plan,layer,expert,owner_0primary_1hot_2cold,bytes"
+        for csv_text, error in (
+            (header + ",bytes\nsame_layer,0,0,1,7741440,7741440\n", "duplicate CSV header"),
+            (header + "\nsame_layer,0,0,1,7741440,extra\n", "got 6"),
+            (header + "\nother,0,0,1\n", "got 4"),
+            (header + '\n"same_layer"oops,0,0,1,7741440\n', "expected after"),
+        ):
+            with self.subTest(error=error):
+                self.source.write_text(csv_text, encoding="utf-8")
+                result = self.run_generator()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(error, result.stderr)
                 self.assertFalse(self.output.exists())
