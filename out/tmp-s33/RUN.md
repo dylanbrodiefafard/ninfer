@@ -3,8 +3,11 @@
 Start only after the production reservation is released and S32 is qualified. Use the RTX 5090
 and Hot/Cold R9700s on independent paths of at least Gen4 x8/x8/x4, with the BDFs and compiled
 static owner map from the placement ABBA. There is no one-helper or different-map fallback.
-A setup mismatch, skip, timeout, missing cell, or telemetry drop does not pass. Full remains the
-default.
+A setup mismatch, skip, timeout, missing cell, or telemetry drop does not pass. DeepSeek was
+post-trained for 8B-active prefill using 128-token decoder SWA bounded replay (technical report,
+pp. 19–20); full is the reference code's path, not the quality oracle. Full remains the default
+until S33 is qualified and the user approves a change. See [REQUAL-REPORT.md](REQUAL-REPORT.md)
+for the blocking state-envelope results on the archived capture before reserving the GPUs.
 
 ## CPU preparation (outside the GPU window)
 
@@ -44,10 +47,11 @@ done
 ```
 
 Retain the same local panel files for both arms. The state tap panel straddles a 4,096-column
-encoder boundary (78 + 50 tail rows). Move an old `out/tmp-s33/gpu/run/` aside before a fresh run.
-From the host, `python3 -I out/tmp-s33/gpu_run.py --dry-run` checks the builder's loopback port,
-input files, executables, comparator imports and CTest discovery with all GPUs hidden and no locks
-taken. It does not check hardware idleness or execute any GPU gate.
+encoder boundary (78 + 50 tail rows). Archive any previous `out/tmp-s33/gpu/requal/` before a
+fresh run; the historical `gpu/run/` is not touched. From the host,
+`python3 -I out/tmp-s33/gpu_run.py --dry-run` checks the builder's loopback port, input files,
+executables, comparator imports, the 220-trial C16 ladder plan and CTest discovery with all GPUs
+hidden and no locks taken. It does not check hardware idleness or execute any GPU gate.
 
 ## One exclusive GPU window
 
@@ -73,8 +77,8 @@ entry. If a driver read stalls, the worker and any outstanding NVIDIA query keep
 they exit; the launcher does not wait beyond the deadline. On success the container inherits the
 **locked file descriptions**, not just lock names. The same absolute deadline bounds the lock
 handoff and Docker client wait. The container supervisor starts the
-whole gate in a private session and process group (`setsid`). On interruption, failure, host
-disconnect, or 16 seconds before the deadline, it
+each bounded stage in a private session and process group (`setsid`), retaining both locks
+between stages. On interruption, failure, host disconnect, or 16 seconds before a stage's deadline, it
 signals the group (up to 8 seconds for TERM, then up to 7 seconds for KILL). It does not reap the
 leader before the last group signal, so the PGID cannot be reused. As a child subreaper it keeps
 the reservation until the group has settled, even if the Docker client has disconnected. If a
@@ -97,11 +101,13 @@ shuts down its own child using a pidfd.
    tier suite checks matched generated IDs and DSpark acceptance from the VRAM/RAM/SSD frontier
    and checkpoint, confirms reuse sources, exercises DSpark after a replayed system frontier and
    checks full-mode SSD isolation. That suite is behavioral evidence, not bytewise tier readback.
-3. **Quality and state.** Compare 160 aligned distributions on the full arm's token history, with
-   per-length mean KL(full‖replay) ≤ 0.025 nats, top-1 ≥ 95%, and separate first-position results.
-   The state gate reads all layer-20 compressed rows and keys, plus position-ordered tail rows from
-   all decoder and DSpark rings. It checks exact full/replay global rows at identical geometry and
-   ownership, and decoded rows against independent codec-aware exact/FP8 reference envelopes.
+3. **Replay state and informational drift.** Report KL(full‖replay) and top-1 for 160 aligned
+   distributions on the full arm's token history, with separate first-position results. These
+   values have no blocking thresholds; input/history alignment and data validity are still
+   required. The state gate reads all layer-20 compressed rows and keys, plus position-ordered tail
+   rows from all decoder and DSpark rings. It requires exact full/replay global rows and keys at
+   identical geometry and ownership, and checks decoded rows against independent codec-aware
+   exact/FP8 reference envelopes.
 4. **Uninstrumented full-path control.** Compare default full against pre-S33 default full, neither
    with request logging. At 16K measure TTFT (including acceptance and checkpoint settlement) for
    cold cache-writing prefill and the matching P−1 checkpoint rewind over five matched inputs after
@@ -122,9 +128,39 @@ shuts down its own child using a pidfd.
    served decode remains inconclusive regardless of the control; report both. A repeatable decode
    slowdown over 5% fails the gate.
 
-Allow roughly 5 minutes for transport/sanitizers, 17 for Program/Engine with cold starts, 9 for
-quality/state, 7 for the uninstrumented full-path control and 21 for the four served starts and
-cells. These are estimates, not qualification results. The K0 control uses remaining time only.
-The deadline is enforced across all stages, including shutdown. Record any unfinished gate as
-pending; do not extend the same reservation past 60 minutes. Archive `gpu/run/` results with the
-artifact, map and GPU/link identities.
+## Separate task-quality step (after gates 1–5)
+
+The supervisor starts a fresh server per arm from the **same** S33 binary, running `full` then
+`replay`. Only the prefill mode changes. Use the production static pair placement, adaptive DSpark,
+p-less T=1.0, generation recovery, KV and Engram tiers, system-prefix entries and production
+telemetry. The two jobs reuse the S35 `t10` LAD1 suite (`deepseek-loops/out/tmp-s35/ladder.yaml`
+and the capture pattern from `s35.py`) and the unmodified ladder runner and statistics. Each arm
+issues the same 220 items (44 per family), with the same order and per-item seeds, at C16 and
+without racing. Requests override production limits with `thinking_token_budget: 4096` and
+`max_tokens: 5120`. Keep natural generation; do not teacher-force this comparison.
+
+Allow about 20 minutes per arm (the existing S35 `t10` control took 19.4 minutes; S33 rates are
+unmeasured). The host-entry absolute deadline is 122 minutes: the idle check, handoff and gates
+1–3 get at most 32 minutes. Gates 4–5 get at most 30 minutes, including any optional K0 control.
+From the start of gate 4, gates 4–5 **plus both ladder arms and their shutdowns** get at most 90
+minutes; the full ladder arm gets half of the remaining time, the replay arm the rest. Dispatch
+stops before each arm's hard cutoff; no partial or timed-out run qualifies. Do not extend the
+reservation. Archive `gpu/requal/` with the artifact, map and GPU/link identities.
+
+## CPU analysis after collection
+
+From the checkout root, with an existing Python 3.11 environment with PyYAML:
+
+```bash
+CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= \
+  python3 -I out/tmp-s33/ladder_ab.py report out/tmp-s33/gpu/requal
+```
+
+`ladder-comparison/S33.md` reports both macro accuracies and replay minus full with a paired 95%
+CI (1,000 item bootstrap draws within families). The native ladder report contains per-family
+scores. Explicit generation-recovery exhaustion counts as wrong; other request errors or fewer
+than 220 matched outcomes leave qualification pending. Record the fraction of requests above 128
+prompt tokens: short prompts do not distinguish the modes. A roughly ±8 pp CI only rules out large
+losses; it does not establish equivalence or cover untested workloads. Report the measured interval,
+state and speed results together; an interval containing zero is not an automatic pass. Do not
+change the default without the user's approval.

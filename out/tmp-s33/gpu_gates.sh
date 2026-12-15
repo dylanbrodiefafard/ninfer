@@ -2,11 +2,14 @@
 # Entry point is gpu_run.py, which owns the host GPU locks and the container deadline.
 set -euo pipefail
 fail() { printf 'S33 gate failed: %s\n' "$*" >&2; exit 1; }
-dry=false
-if [[ ${1:-} == --dry-run ]]; then dry=true; shift; fi
-(( $# == 0 )) || fail "unexpected arguments: $*"
-if [[ $dry == false ]]; then
+stage=${1:-}
+case "$stage:$#:${2:-}" in
+  --dry-run:1:|checks:1:|performance:1:|ladder:2:full|ladder:2:replay) ;;
+  *) fail "unexpected arguments: $*" ;;
+esac
+if [[ $stage != --dry-run ]]; then
   : "${S33_GPU_SUPERVISED:?run through gpu_run.py under both host GPU locks}"
+  : "${S33_STAGE_STOP_BY:?missing absolute stage deadline}"
 fi
 export OPENBLAS_NUM_THREADS=8 OMP_NUM_THREADS=8
 b=/build/deepseek-s33
@@ -28,7 +31,10 @@ for binary in "$base" "$b/apps/ninfer-serve" "$p/"ninfer_deepseek_v4_1_flash_{pa
               "$b/tests/"ninfer_deepseek_v4_1_flash_{helper,engine,prefill_replay}_real_test; do
   [[ -x $binary ]] || fail "missing executable: $binary"
 done
-[[ ! -e $w/run ]] || fail "move the previous run aside: $w/run"
+r=$w/requal
+if [[ $stage == checks || $stage == --dry-run ]]; then
+  [[ ! -e $r ]] || fail "archive the previous requalification: $r"
+fi
 
 # Test names in passing CTest result lines must match the explicit set, not just the selector.
 expected=(ninfer_iq_pair_mailbox_test ninfer_iq_pair_round_partition_test
@@ -38,9 +44,10 @@ expected=(ninfer_iq_pair_mailbox_test ninfer_iq_pair_round_partition_test
           ninfer_deepseek_v4_1_flash_helper_pair_replay_fault_real_test
           ninfer_deepseek_v4_1_flash_prefill_replay_real_test)
 regex=$(IFS='|'; printf '^(%s)$' "${expected[*]}")
-if [[ $dry == true ]]; then
+if [[ $stage == --dry-run ]]; then
   /ai/venv/bin/python3 -I -c \
     'import os,sys,numpy; sys.path.insert(0,os.getcwd()); from tools.artifact import numeric'
+  /ai/venv/bin/python3 -I "$scripts/ladder_ab.py" plan
   command -v compute-sanitizer
   inventory=$(ctest --test-dir "$b" -N --no-tests=error -R "$regex")
   printf '%s\n' "$inventory"
@@ -60,47 +67,50 @@ pair=(--expert-helper-pci "$NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI"
       --expert-helper-pci "$NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI")
 weights=(--weights "$NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS"
          --engram-tier "$NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM")
-mkdir "$w/run"  # Do not overwrite or reuse any evidence from another run.
-r=$w/run
-printf '%s\n' "${expected[@]}" | sort >"$r/ctest-expected"
-ctest --test-dir "$b" --output-on-failure --no-tests=error -R "$regex" | tee "$r/ctest.log"
-if grep -Eiq 'Skipped|Not Run|skip:' "$r/ctest.log"; then fail 'CTest skipped a gate'; fi
-awk '/Test +#[0-9]+: .*\. +Passed / { sub(/^.*Test +#[0-9]+: +/, ""); print $1 }' \
-  "$r/ctest.log" | sort >"$r/ctest-passed"
-if ! diff -u "$r/ctest-expected" "$r/ctest-passed"; then fail 'unexpected CTest result set'; fi
-for tool in memcheck racecheck; do
-  compute-sanitizer --tool "$tool" --error-exitcode 1 "$b/tests/ninfer_expert_mailbox_test" prefill-sparse \
-    2>&1 | tee "$r/prefill-sparse-$tool.log"
-  if ! grep -Eq 'ERROR SUMMARY: 0 errors|RACECHECK SUMMARY: 0 hazards' "$r/prefill-sparse-$tool.log"; then
-    fail "no successful $tool result for prefill-sparse"
-  fi
-done
-for suite in prefill kv-tiers; do
-  "$b/tests/ninfer_deepseek_v4_1_flash_engine_real_test" "--$suite" --prefill-mode replay \
-    | tee "$r/engine-$suite.log"
-  if grep -Eiq 'skip:|not run' "$r/engine-$suite.log" || ! grep -qx 'PASS' "$r/engine-$suite.log"; then
-    fail "Engine replay suite $suite did not pass"
-  fi
-done
-
-# Compare both arms on the full arm's history and verify all independent state taps before serving.
-for mode in full replay; do
-  continuation=()
-  if [[ $mode == replay ]]; then continuation=(--continuation "$r/quality"); fi
-  "$p/ninfer_deepseek_v4_1_flash_parity" "${weights[@]}" "${pair[@]}" \
-    --out "$r/quality" --chunk 4096 --max-context 104000 --tail 32 --state-taps \
-    --prefill-mode "$mode" "${continuation[@]}" "${qualified[@]}" 2>&1 | tee "$r/quality-$mode.log"
-  if ! grep -q '^deepseek expert owner map=same_layer-be5b9edda07bdaee ' "$r/quality-$mode.log"; then
-    fail "the $mode quality arm did not run on the static owner map"
-  fi
-done
 compare() {
   /ai/venv/bin/python3 -I -c \
     'import os,runpy,sys; sys.path.insert(0,os.getcwd()); runpy.run_module("tools.parity.deepseek_v4_1_flash.compare",run_name="__main__")' "$@"
 }
-compare s33-quality --engine-dir "$r/quality" --panel-dir "$w/panels" code2k code4k code8k code32k code100k \
-  | tee "$r/quality.json"
-compare s33-state --engine-dir "$r/quality" --ref-dir "$w/ref" split4146 | tee "$r/state.log"
+
+if [[ $stage == checks ]]; then
+  mkdir "$r"  # Do not overwrite or reuse any evidence from another run.
+  printf '%s\n' "${expected[@]}" | sort >"$r/ctest-expected"
+  ctest --test-dir "$b" --output-on-failure --no-tests=error -R "$regex" | tee "$r/ctest.log"
+  if grep -Eiq 'Skipped|Not Run|skip:' "$r/ctest.log"; then fail 'CTest skipped a gate'; fi
+  awk '/Test +#[0-9]+: .*\. +Passed / { sub(/^.*Test +#[0-9]+: +/, ""); print $1 }' \
+    "$r/ctest.log" | sort >"$r/ctest-passed"
+  if ! diff -u "$r/ctest-expected" "$r/ctest-passed"; then fail 'unexpected CTest result set'; fi
+  for tool in memcheck racecheck; do
+    compute-sanitizer --tool "$tool" --error-exitcode 1 "$b/tests/ninfer_expert_mailbox_test" prefill-sparse \
+      2>&1 | tee "$r/prefill-sparse-$tool.log"
+    if ! grep -Eq 'ERROR SUMMARY: 0 errors|RACECHECK SUMMARY: 0 hazards' "$r/prefill-sparse-$tool.log"; then
+      fail "no successful $tool result for prefill-sparse"
+    fi
+  done
+  for suite in prefill kv-tiers; do
+    "$b/tests/ninfer_deepseek_v4_1_flash_engine_real_test" "--$suite" --prefill-mode replay \
+      | tee "$r/engine-$suite.log"
+    if grep -Eiq 'skip:|not run' "$r/engine-$suite.log" || ! grep -qx 'PASS' "$r/engine-$suite.log"; then
+      fail "Engine replay suite $suite did not pass"
+    fi
+  done
+
+  # Collect informational drift on aligned inputs, and check replay state independently.
+  for mode in full replay; do
+    continuation=()
+    if [[ $mode == replay ]]; then continuation=(--continuation "$r/drift"); fi
+    "$p/ninfer_deepseek_v4_1_flash_parity" "${weights[@]}" "${pair[@]}" \
+      --out "$r/drift" --chunk 4096 --max-context 104000 --tail 32 --state-taps \
+      --prefill-mode "$mode" "${continuation[@]}" "${qualified[@]}" 2>&1 | tee "$r/drift-$mode.log"
+    if ! grep -q '^deepseek expert owner map=same_layer-be5b9edda07bdaee ' "$r/drift-$mode.log"; then
+      fail "the $mode diagnostic did not run on the static owner map"
+    fi
+  done
+  compare s33-drift --engine-dir "$r/drift" --panel-dir "$w/panels" code2k code4k code8k code32k code100k \
+    | tee "$r/drift.json"
+  compare s33-state --engine-dir "$r/drift" --ref-dir "$w/ref" split4146 2>&1 | tee "$r/state.log"
+  exit 0
+fi
 
 run_served() {
   local dir=$1 binary=$2
@@ -112,6 +122,15 @@ run_served() {
     --spec dspark --adaptive-draft --temperature 1.0 --default-thinking-token-budget 8192 \
     --default-max-tokens 32768 --pending-timeout-ms 900000 "$@"
 }
+
+if [[ $stage == ladder ]]; then
+  mode=$2
+  dir=$r/ladder-$mode
+  run_served "$dir" "$b/apps/ninfer-serve" --prefill-mode "$mode" --kv-ram-system-prompts 16 \
+    --expert-route-profile "$dir/expert-routes.json" --speculation-log "$dir/speculation.jsonl" \
+    -- /ai/venv/bin/python3 -I "$scripts/ladder_ab.py" arm "$dir" "$S33_STAGE_STOP_BY"
+  exit 0
+fi
 
 # Uninstrumented full vs pre-S33, both using default full and measured cache-writing captures.
 for arm in base s33; do
@@ -135,7 +154,7 @@ for run in full1 replay1 replay2 full2; do
 done
 
 if python3 -I "$scripts/served.py" compare-served "$r" | tee "$r/served-ratios.json"; then
-  printf 'S33 GPU gates passed\n'
+  printf 'S33 gates 1–5 passed; ladder pending\n'
 else
   status=${PIPESTATUS[0]}
   if (( status != 2 )); then fail 'served comparison failed'; fi

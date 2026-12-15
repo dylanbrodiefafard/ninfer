@@ -173,11 +173,13 @@ model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity
 rejects totals above 46,875 pages); `--kv-dtype` accepts only its default `nvfp4`, which selects
 nothing for it. Prefill runs the full forward in
 sub-chunks of at most 4,096 tokens, interrupted only at prefill step boundaries (16,384-token
-super-chunks, and the system-prefix frontier with system-prompt entries); experimental opt-in
-`--prefill-mode replay` instead runs decoder SWA bounded replay (layers 20–39 only over the last
-128 tokens of each prompt append, their windows truncated there; the system-prefix frontier ends
-one append, and an append shorter than 128 to a held lane runs the full forward), pending its
-quality gate. Replay supports zero or two expert helpers; one helper is unsupported. On the pair,
+super-chunks, and the system-prefix frontier with system-prompt entries). `--prefill-mode replay`
+selects DeepSeek's trained-for 8B-active prefill: decoder SWA bounded replay runs layers 20–39 only
+on the last 128 tokens of each prompt append, with their windows truncated there. The system-prefix
+frontier ends one append, and an append shorter than 128 to a held lane runs the full forward.
+Decode remains 16B-active. Replay stays opt-in pending S33 state, performance and task-quality
+qualification; it is then a candidate default only with the user's approval. Replay supports zero
+or two expert helpers; one helper is unsupported. On the pair,
 each encoder sub-chunk and the decoder tail use independent, durable-only prefill DMA rounds.
 Retention, turn checkpoints and the tiers hold the replayed state. It
 serves one to sixteen requests under the same Engine scheduling and reserves output KV to

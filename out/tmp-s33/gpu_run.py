@@ -22,6 +22,9 @@ WORK = CHECKOUT / "out/tmp-s33"
 UUID = "GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810"
 HELPERS = ("0000:03:00.0", "0000:16:00.0")
 PORT = 18082
+CHECKS_SECONDS = 32 * 60
+PERFORMANCE_SECONDS = 30 * 60
+PERFORMANCE_AND_LADDER_SECONDS = 90 * 60
 
 
 def sample_time_left(sample_by):
@@ -179,7 +182,7 @@ def cleanup(child, deadline, control):
             time.sleep(1 if overdue else 0.1)
 
 
-def supervise(deadline, command, control):
+def supervise(deadline, control):
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # Linux PR_SET_CHILD_SUBREAPER
         errno = ctypes.get_errno()
@@ -195,35 +198,48 @@ def supervise(deadline, command, control):
     watch = select.poll()
     control.setblocking(False)
     watch.register(control, select.POLLIN)
-    stop_by = deadline - 16  # Reserve 8 seconds for TERM, 7 for KILL and 1 for reporting.
 
-    def check_run():
-        if interrupted is not None:
-            raise RuntimeError(f"GPU run interrupted by signal {interrupted}")
-        if time.monotonic() >= stop_by:
-            raise TimeoutError("S33 GPU deadline exceeded; unfinished gates are pending")
-        if watch.poll(0):
-            raise RuntimeError("GPU launcher's lock handoff connection closed")
+    def stage(label, stage_by, *args):
+        # Reserve 8 seconds for TERM, 7 for KILL and 1 for reporting in each stage.
+        stop_by = stage_by - 16
 
-    check_port()
-    check_run()
-    child = subprocess.Popen(
-        command,
-        cwd=CHECKOUT,
-        start_new_session=True,  # setsid: the complete gate inherits a run-private PGID.
-        env={**os.environ, "S33_GPU_SUPERVISED": "1"},
-    )
-    try:
-        while exited(child) is None:
-            check_run()
-            watch.poll(100)
+        def check_run():
+            if interrupted is not None:
+                raise RuntimeError(f"GPU run interrupted by signal {interrupted}")
+            if time.monotonic() >= stop_by:
+                raise TimeoutError(f"S33 {label} deadline exceeded; unfinished gates are pending")
+            if watch.poll(0):
+                raise RuntimeError("GPU launcher's lock handoff connection closed")
+
+        check_port()
         check_run()
-    finally:
-        overdue, adopted = cleanup(child, deadline, control)
-    if overdue or adopted or child.returncode != 0:
-        raise RuntimeError(
-            f"GPU qualification or process-group cleanup failed (exit {child.returncode})"
+        print(f"S33 {label}: {(stage_by - time.monotonic()) / 60:.1f} min available", flush=True)
+        child = subprocess.Popen(
+            ["bash", str(WORK / "gpu_gates.sh"), *args],
+            cwd=CHECKOUT,
+            start_new_session=True,  # setsid: each stage inherits a private PGID.
+            env={**os.environ, "S33_GPU_SUPERVISED": "1", "S33_STAGE_STOP_BY": str(stop_by)},
         )
+        try:
+            while exited(child) is None:
+                check_run()
+                watch.poll(100)
+            check_run()
+        finally:
+            overdue, adopted = cleanup(child, stage_by, control)
+        if overdue or adopted or child.returncode != 0:
+            raise RuntimeError(f"S33 {label} or cleanup failed (exit {child.returncode})")
+
+    # Both locks and the host watch stay live across the stage boundaries.
+    checks_by = deadline - PERFORMANCE_AND_LADDER_SECONDS
+    stage("gates 1-3", checks_by, "checks")
+    started = time.monotonic()
+    finish_by = min(deadline, started + PERFORMANCE_AND_LADDER_SECONDS)
+    stage("gates 4-5", started + PERFORMANCE_SECONDS, "performance")
+    ladder_start = time.monotonic()
+    stage("ladder full", (ladder_start + finish_by) / 2, "ladder", "full")
+    stage("ladder replay", finish_by, "ladder", "replay")
+    print("S33 GPU collection complete; analyze the ladder on CPU", flush=True)
 
 
 def ready(server, model):
@@ -285,7 +301,7 @@ def serve(directory, binary, server_args, driver):
 
 
 def launch(*, dry_run):
-    deadline = time.monotonic() + 60 * 60
+    deadline = time.monotonic() + CHECKS_SECONDS + PERFORMANCE_AND_LADDER_SECONDS
     lock_dir = HERE.parent / "tmp-placement-ab"
     lock = runpy.run_path(str(lock_dir / "locked_exec.py"))
     runner = str(WORK / Path(__file__).name)
@@ -321,8 +337,6 @@ def launch(*, dry_run):
             runner,
             "--supervise",
             str(deadline),
-            "bash",
-            str(WORK / "gpu_gates.sh"),
         ],
         container_here=CHECKOUT / "out/tmp-placement-ab",
         preflight=lambda lock_fds: host_preflight(deadline, lock_fds),
@@ -338,9 +352,9 @@ if __name__ == "__main__":
         raise SystemExit(subprocess.run(command, check=False, timeout=20).returncode)
     elif len(args) == 4 and args[0] == "--host-idle":
         check_host_idle(float(args[1]), tuple(map(int, args[2:])))
-    elif len(args) > 2 and args[0] == "--supervise":
+    elif len(args) == 2 and args[0] == "--supervise":
         with socket.socket(fileno=int(os.environ.pop("NINFER_LOCK_WATCH_FD"))) as control:
-            supervise(float(args[1]), args[2:], control)
+            supervise(float(args[1]), control)
     elif len(args) > 3 and args[0] == "--serve" and os.environ.get("S33_GPU_SUPERVISED") == "1":
         separator = args.index("--", 3)
         serve(Path(args[1]), args[2], args[3:separator], args[separator + 1 :])
