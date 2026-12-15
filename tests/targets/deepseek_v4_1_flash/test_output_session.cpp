@@ -41,6 +41,7 @@ struct Published {
     ninfer::FinishReason finish = ninfer::FinishReason::None;
     std::uint32_t tokens        = 0;
     bool invalid_tool_output    = false;
+    std::unique_ptr<ninfer::ToolGrammarDiagnostic> tool_issue;
 };
 
 // Previews and commits one token per round until a finish or the end of `tokens`.
@@ -49,6 +50,7 @@ Published run(ds::OutputSession& session, const Tokens& tokens) {
     for (const ninfer::TokenId token : tokens) {
         const ninfer::runtime::OutputDecision decision =
             session.preview(std::span(&token, 1), 1000, ninfer::FinishReason::OutputLimit);
+        if (decision.finished()) { out.tool_issue = session.take_tool_grammar_diagnostic(); }
         if (decision.invalid_tool_output) {
             out.invalid_tool_output = true;
             session.discard_preview();
@@ -93,12 +95,13 @@ Published run_masked(ds::OutputSession& session, const Tokens& tokens) {
     for (const ninfer::TokenId token : tokens) {
         check(admits(root_mask(session), token),
               "the grammar mask admits generated token " + std::to_string(token));
-        const Published step = run(session, Tokens{token});
+        Published step = run(session, Tokens{token});
         out.reasoning += step.reasoning;
         out.content += step.content;
         out.tokens += step.tokens;
         if (step.invalid_tool_output || step.finish != ninfer::FinishReason::None) {
             out.invalid_tool_output = step.invalid_tool_output;
+            out.tool_issue          = std::move(step.tool_issue);
             out.finish              = step.finish;
             break;
         }
@@ -627,13 +630,15 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
         check(session.tool_calls().size() == 1, "a recursive $defs schema decodes as a call");
     }
     {
-        const auto make_session = [&](std::string_view argument_schema) {
+        const auto make_session = [&](std::string_view argument_schema, bool open = false,
+                                      const ninfer::StopPolicy& stop = {}) {
             ninfer::PromptInput input = user_prompt("Check status.", false);
             input.options.tool_jsons  = {
                 R"({"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{"action":)" +
                 std::string(argument_schema) +
-                R"(},"required":["action"],"additionalProperties":false}}})"};
-            return frontend.make_output_session(frontend.prepare(std::move(input)), {}, {});
+                R"(},"required":["action"],"additionalProperties":)" + (open ? "true" : "false") +
+                "}}}"};
+            return frontend.make_output_session(frontend.prepare(std::move(input)), stop, {});
         };
         const std::string head = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"check\">\n"
                                  "<｜DSML｜ parameter name=\"action\" string=\"";
@@ -678,6 +683,69 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                   "deferred string assertions reject a whole call without publishing its markup");
         }
 
+        auto tab = make_session(R"({"type":"string","pattern":"^..$"})");
+        const auto tab_result =
+            run_masked(tab, tokenizer.encode_trusted(head + "true\">\t" + tail));
+        check(tab_result.tool_issue &&
+                  tab_result.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+                  tab_result.tool_issue->mask_admitted == true && tab.tool_calls().empty(),
+              "raw tab is one decoded scalar, not two characters of JSON escape spelling");
+
+        constexpr std::string_view nested_schema =
+            R"({"type":"array","items":{"anyOf":[{"type":"object","properties":{"kind":{"const":1},"value":{"$ref":"#/properties/action/$defs/letters"}},"required":["kind","value"],"additionalProperties":false},{"type":"object","properties":{"kind":{"const":2},"value":{"type":"string"}},"required":["kind","value"],"additionalProperties":false}]},"$defs":{"letters":{"type":"string","pattern":"^[a-z]{2}$"}}})";
+        auto nested            = make_session(nested_schema);
+        const auto nested_wire = [&](std::string_view wire) {
+            return tokenizer.encode_trusted(head + "false\">" + std::string(wire) + tail);
+        };
+        const auto good_escape = run_masked(
+            nested,
+            concat({nested_wire(R"([{"kind":1,"value":"\u0061b"},{"kind":2,"value":"\t"}])"),
+                    Tokens{fi::kEosToken}}));
+        check(good_escape.finish == ninfer::FinishReason::StopToken &&
+                  nested.tool_calls().size() == 1,
+              "decoded strings, including escaped JSON, select the matching nested alternative and "
+              "ref");
+        auto invalid_branch = make_session(nested_schema);
+        const auto bad_escape =
+            run_masked(invalid_branch, nested_wire(R"([{"kind":1,"value":"\t"}])"));
+        check(bad_escape.tool_issue &&
+                  bad_escape.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+                  bad_escape.tool_issue->parameter == "action" &&
+                  invalid_branch.tool_calls().empty(),
+              "a structurally different branch cannot bypass a referenced decoded assertion");
+
+        auto unknown =
+            make_session(R"({"type":"string","format":"vendor-annotation","minLength":1})");
+        const auto relaxed =
+            run_masked(unknown, concat({tokenizer.encode_trusted(head + "true\">ready" + tail),
+                                        Tokens{fi::kEosToken}}));
+        check(relaxed.finish == ninfer::FinishReason::StopToken && unknown.tool_calls().size() == 1,
+              "unknown formats are relaxed before checking assertion combinations");
+
+        auto email = make_session(R"({"type":"array","items":{"type":"string","format":"email"}})");
+        const auto email_result =
+            run_masked(email, concat({nested_wire(R"(["\u0022first last\u0022@example.com"])"),
+                                      Tokens{fi::kEosToken}}));
+        check(email_result.finish == ninfer::FinishReason::StopToken &&
+                  email.tool_calls().size() == 1,
+              "recognized formats match the decoded nested string, including quoted email values");
+
+        auto duplicate              = make_session(R"({"type":"string","minLength":1})", true);
+        const auto duplicate_result = run_masked(
+            duplicate,
+            tokenizer.encode_trusted(
+                head +
+                "true\">status</｜DSML｜ parameter>\n"
+                "<｜DSML｜ parameter name=\"extra\" string=\"true\">one</｜DSML｜ parameter>\n"
+                "<｜DSML｜ parameter name=\"extra\" string=\"true\">two" +
+                tail));
+        check(duplicate_result.tool_issue &&
+                  duplicate_result.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+                  duplicate_result.tool_issue->parameter == "extra" &&
+                  duplicate_result.tool_issue->mask_admitted == true &&
+                  duplicate.tool_calls().empty(),
+              "repeated dynamic names are deferred schema rejections, not framing errors");
+
         auto malformed = make_session(R"({"type":"string","minLength":1})");
         const Tokens broken =
             tokenizer.encode_trusted(head + "false\">\"\">status</｜DSML｜ parameter id=\"" + tail);
@@ -694,6 +762,43 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
         check(limit.finish_reason == ninfer::FinishReason::OutputLimit &&
                   truncated.commit_preview().empty() && truncated.tool_calls().empty(),
               "an output limit withholds an incomplete block without reporting a framing error");
+
+        const auto trigger        = tokenizer.encode_trusted("\n\n<｜DSML｜");
+        auto at_limit             = make_session(R"({"type":"string","minLength":1})");
+        const auto limit_decision = at_limit.preview(
+            trigger, static_cast<std::uint32_t>(trigger.size()), ninfer::FinishReason::OutputLimit);
+        const auto limit_issue = at_limit.take_tool_grammar_diagnostic();
+        check(limit_decision.finish_reason == ninfer::FinishReason::OutputLimit && limit_issue &&
+                  limit_issue->cause == ninfer::ToolGrammarIssue::Truncated &&
+                  at_limit.commit_preview().empty() && at_limit.tool_calls().empty(),
+              "the complete reserved trigger is withheld at the output limit");
+        const auto stop_id = tokenizer.encode_trusted(" calls").front();
+        ninfer::StopPolicy stop;
+        stop.token_ids.push_back(stop_id);
+        stop.publish_stop_token = true;
+        auto stopped            = make_session(R"({"type":"string","minLength":1})", false, stop);
+        static_cast<void>(run_masked(stopped, trigger));
+        const auto stopped_at_trigger = run_masked(stopped, Tokens{stop_id});
+        check(stopped_at_trigger.finish == ninfer::FinishReason::StopToken &&
+                  stopped_at_trigger.tool_issue &&
+                  stopped_at_trigger.tool_issue->cause == ninfer::ToolGrammarIssue::Truncated &&
+                  stopped_at_trigger.content.empty() && stopped.tool_calls().empty(),
+              "a caller token stop at the reserved trigger cannot flush DSML markup");
+
+        stop.token_ids = {fi::kDsmlToken};
+        auto stop_completes_trigger =
+            make_session(R"({"type":"string","minLength":1})", false, stop);
+        const auto stopped_open = run_masked(stop_completes_trigger, trigger);
+        check(stopped_open.finish == ninfer::FinishReason::StopToken && stopped_open.tool_issue &&
+                  stopped_open.content.empty() && stop_completes_trigger.tool_calls().empty(),
+              "a stop token completing the trigger is not published even when requested");
+
+        auto ordinary = make_session(R"({"type":"string","minLength":1})");
+        static_cast<void>(run_masked(ordinary, tokenizer.encode_trusted("\n\n")));
+        (void)ordinary.preview_terminal(ninfer::FinishReason::OutputLimit);
+        const auto ambiguous = ordinary.commit_preview();
+        check(ambiguous.size() == 1 && ambiguous.begin()->text == "\n\n",
+              "an ambiguous ordinary suffix without the complete trigger still publishes");
     }
     {
         // The string flag of an integer parameter is outside the grammar.

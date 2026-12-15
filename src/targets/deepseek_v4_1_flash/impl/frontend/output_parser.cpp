@@ -12,7 +12,6 @@
 namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal {
 namespace {
 
-constexpr std::string_view kBlockOpen      = "\n\n<｜DSML｜ calls";
 constexpr std::string_view kInvokeOpen     = "<｜DSML｜ invoke";
 constexpr std::string_view kBlockClose     = "</｜DSML｜ calls>";
 constexpr std::string_view kParameterOpen  = "<｜DSML｜ parameter";
@@ -178,7 +177,7 @@ void OutputParser::append(OutputChannel channel, std::string text, OutputPublica
 
 void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out) {
     for (const TokenId token : tokens) {
-        if (out.invalid_tool_output) { return; }
+        if (out.tool_issue) { return; }
         if (phase_ == Phase::Terminal) {
             throw std::logic_error("DeepSeek output continued after EOS");
         }
@@ -193,7 +192,7 @@ void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out)
         }
         pending_.append(tokenizer_->token_bytes(token));
         if (phase_ == Phase::Block) {
-            if (const Scan result = scan_block(); result != Scan::Incomplete) {
+            if (const Scan result = scan_block(out); result != Scan::Incomplete) {
                 close_block(result, out);
             }
         } else {
@@ -202,10 +201,18 @@ void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out)
     }
 }
 
-void OutputParser::finish(OutputPublication& out) {
+void OutputParser::finish(OutputPublication& out, std::string_view stopped_bytes) {
     if (phase_ == Phase::Terminal) { return; }
+    if (phase_ == Phase::Content && !tool_names_.empty() && !stopped_bytes.empty() &&
+        pending_.size() < kBlockTrigger.size() && kBlockTrigger.starts_with(pending_)) {
+        const auto rest = kBlockTrigger.substr(pending_.size());
+        if (stopped_bytes.starts_with(rest)) { pending_.append(rest); }
+    }
     drain(true, out);
     // A caller limit or stop can cut a viable block before any call may publish.
+    if (phase_ == Phase::Block && !out.tool_issue) {
+        fail(out, "turn ended inside DSML block", pending_.size(), {}, ToolGrammarIssue::Truncated);
+    }
     pending_.clear();
     block_calls_.clear();
     phase_ = Phase::Terminal;
@@ -230,18 +237,30 @@ void OutputParser::drain(bool final, OutputPublication& out) {
         phase_ == Phase::Reasoning ? OutputChannel::Reasoning : OutputChannel::Content;
     const bool tools = phase_ == Phase::Content && !tool_names_.empty();
     if (tools) {
-        if (const std::size_t open = pending_.find(kBlockOpen); open != std::string::npos) {
+        if (const std::size_t open = pending_.find(kBlockTrigger); open != std::string::npos) {
             std::string text;
             append_valid_utf8(text, std::string_view(pending_).substr(0, open));
             append(channel, std::move(text), out);
-            pending_.erase(0, open + kBlockOpen.size());
+            pending_.erase(0, open);
+            if (!pending_.starts_with(kBlockOpen)) {
+                const bool viable = kBlockOpen.starts_with(pending_);
+                if (final || !viable) {
+                    fail(out, viable ? "turn ended inside DSML opener" : "invalid DSML opener",
+                         pending_.size(), {},
+                         viable ? ToolGrammarIssue::Truncated : ToolGrammarIssue::FramingMismatch);
+                    pending_.clear();
+                    phase_ = Phase::Terminal;
+                }
+                return;
+            }
+            pending_.erase(0, kBlockOpen.size());
             phase_       = Phase::Block;
             block_state_ = BlockState::ExpectInvoke;
             segment_     = 0;
             scanned_     = 0;
             call_arguments_.clear();
             block_calls_.clear();
-            if (const Scan result = scan_block(); result != Scan::Incomplete) {
+            if (const Scan result = scan_block(out); result != Scan::Incomplete) {
                 close_block(result, out);
             }
             return;
@@ -267,7 +286,53 @@ void OutputParser::drain(bool final, OutputPublication& out) {
     pending_.erase(0, publish);
 }
 
-OutputParser::Scan OutputParser::scan_block() {
+OutputParser::Scan OutputParser::fail(OutputPublication& out, std::string_view detail,
+                                      std::size_t offset, std::string_view name,
+                                      ToolGrammarIssue cause) const {
+    constexpr std::size_t excerpt_bytes = 2048;
+    const auto bytes                    = std::string_view(pending_);
+    const auto begin   = std::min(offset > excerpt_bytes / 2 ? offset - excerpt_bytes / 2 : 0,
+                                  bytes.size() > excerpt_bytes ? bytes.size() - excerpt_bytes : 0);
+    const auto prefix  = phase_ == Phase::Block ? kBlockOpen : std::string_view{};
+    auto issue         = std::make_unique<ToolGrammarDiagnostic>();
+    issue->cause       = cause;
+    issue->detail      = detail;
+    issue->byte_offset = prefix.size() + offset;
+    issue->excerpt_offset = begin == 0 ? 0 : prefix.size() + begin;
+    if (begin == 0) { issue->excerpt = prefix; }
+    append_valid_utf8(issue->excerpt, bytes.substr(begin, excerpt_bytes - issue->excerpt.size()));
+    if (issue->excerpt.size() > excerpt_bytes) {
+        issue->excerpt.resize(
+            complete_utf8_prefix(std::string_view(issue->excerpt).substr(0, excerpt_bytes)));
+    }
+    if (phase_ == Phase::Block) {
+        if (block_state_ != BlockState::InName && block_state_ != BlockState::ExpectInvoke) {
+            issue->tool = call_name_;
+        } else if (const auto start = bytes.rfind(kInvokeOpen, segment_);
+                   start != std::string_view::npos) {
+            const auto header = bytes.substr(start + kInvokeOpen.size());
+            const auto end    = header.find(kLineEnd);
+            if (end != std::string_view::npos) {
+                if (auto tool = invoke_name(header.substr(0, end + kLineEnd.size()))) {
+                    issue->tool = std::move(*tool);
+                }
+            }
+        }
+        if (name.empty() && block_state_ == BlockState::InParameter) {
+            constexpr std::string_view open = " name=\"";
+            auto header                     = bytes.substr(segment_);
+            if (header.starts_with(open)) {
+                header.remove_prefix(open.size());
+                name = header.substr(0, header.find('"'));
+            }
+        }
+        issue->parameter = name;
+    }
+    out.tool_issue = std::move(issue);
+    return Scan::Malformed;
+}
+
+OutputParser::Scan OutputParser::scan_block(OutputPublication& out) {
     for (;;) {
         std::array<std::string_view, 2> stops{};
         std::size_t stop_count = 0;
@@ -326,7 +391,7 @@ OutputParser::Scan OutputParser::scan_block() {
                 viable = compatible(segment, " name=\"");
                 break;
             }
-            if (!viable) { return Scan::Malformed; }
+            if (!viable) { return fail(out, "unexpected text before DSML delimiter", segment_); }
             scanned_ = pending_.size();
             return Scan::Incomplete;
         }
@@ -334,10 +399,11 @@ OutputParser::Scan OutputParser::scan_block() {
         const bool second_stop      = found_stop == 1;
         switch (block_state_) {
         case BlockState::ExpectInvoke:
-            if (segment != kLineEnd) { return Scan::Malformed; }
+            if (segment != kLineEnd) { return fail(out, "expected DSML line end", segment_); }
             if (second_stop) {
+                if (block_calls_.empty()) { return fail(out, "empty DSML calls block", found); }
                 segment_ = found + found_len;
-                return block_calls_.empty() ? Scan::Malformed : Scan::Complete;
+                return Scan::Complete;
             }
             block_state_ = BlockState::InName;
             break;
@@ -345,11 +411,11 @@ OutputParser::Scan OutputParser::scan_block() {
         case BlockState::AfterParameter: {
             if (block_state_ == BlockState::InName) {
                 auto name = invoke_name(segment);
-                if (!name) { return Scan::Malformed; }
+                if (!name) { return fail(out, "invalid DSML invoke name", segment_); }
                 call_name_ = std::move(*name);
                 call_arguments_.clear();
             } else if (segment != kLineEnd) {
-                return Scan::Malformed;
+                return fail(out, "expected DSML parameter line end", segment_);
             }
             if (!second_stop) {
                 block_state_ = BlockState::InParameter;
@@ -359,12 +425,12 @@ OutputParser::Scan OutputParser::scan_block() {
             // and values, the non-string ones valid JSON.
             if (std::find(tool_names_.begin(), tool_names_.end(), call_name_) ==
                 tool_names_.end()) {
-                return Scan::Malformed;
+                return fail(out, "undeclared DSML invoke name", segment_);
             }
             std::string arguments = "{";
             for (const Argument& argument : call_arguments_) {
                 if (!valid_utf8(argument.name) || !valid_utf8(argument.value)) {
-                    return Scan::Malformed;
+                    return fail(out, "invalid UTF-8 in DSML argument", segment_, argument.name);
                 }
                 if (arguments.size() > 1) { arguments.append(", "); }
                 arguments.append(json_string(argument.name)).append(": ");
@@ -374,12 +440,18 @@ OutputParser::Scan OutputParser::scan_block() {
                 }
                 try {
                     (void)parse_python_json(argument.value);
-                } catch (const std::invalid_argument&) { return Scan::Malformed; }
+                } catch (const std::invalid_argument& error) {
+                    return fail(out, error.what(), segment_, argument.name);
+                }
                 arguments.append(argument.value);
             }
             arguments.push_back('}');
-            if (grammar_ && !valid_tool_arguments(*grammar_, call_name_, arguments)) {
-                return Scan::Malformed;
+            if (grammar_) {
+                if (const auto error = check_tool_arguments(*grammar_, call_name_, arguments)) {
+                    return fail(out, error->detail, found, error->parameter,
+                                error->deferred ? ToolGrammarIssue::SchemaInvalid
+                                                : ToolGrammarIssue::FramingMismatch);
+                }
             }
             block_calls_.push_back(
                 ToolCall{.id = {}, .name = call_name_, .arguments_json = std::move(arguments)});
@@ -388,10 +460,14 @@ OutputParser::Scan OutputParser::scan_block() {
         }
         case BlockState::InParameter: {
             auto parsed = parameter(segment);
-            if (!parsed ||
-                std::any_of(call_arguments_.begin(), call_arguments_.end(),
+            if (!parsed) { return fail(out, "invalid DSML parameter header or close", segment_); }
+            if (std::any_of(call_arguments_.begin(), call_arguments_.end(),
                             [&](const Argument& item) { return item.name == parsed->name; })) {
-                return Scan::Malformed;
+                const bool dynamic =
+                    grammar_ && !declared_parameter(*grammar_, call_name_, parsed->name);
+                return fail(out, "duplicate DSML parameter", segment_, parsed->name,
+                            dynamic ? ToolGrammarIssue::SchemaInvalid
+                                    : ToolGrammarIssue::FramingMismatch);
             }
             call_arguments_.push_back(
                 {std::move(parsed->name), std::move(parsed->value), parsed->is_string});
@@ -407,7 +483,6 @@ OutputParser::Scan OutputParser::scan_block() {
 void OutputParser::close_block(Scan result, OutputPublication& out) {
     if (result == Scan::Malformed) {
         // Sampling committed to a tool envelope; never reinterpret it as answer text.
-        out.invalid_tool_output = true;
         pending_.clear();
         block_calls_.clear();
         phase_ = Phase::Terminal;

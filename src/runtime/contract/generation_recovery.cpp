@@ -335,6 +335,10 @@ std::vector<ChatMessage> GenerationRecoveryContext::recovery_insert(std::span<co
                        "reasoning close. An unpublished exact replay or empty continuation caused "
                        "this recovery. The rejected output is omitted from this internal retry. "
                        "Proceed directly to an answer or relevant tool call. "
+                 : reason == GenerationRecoveryNotice::ToolSchemaRejected
+                     ? ": a generated tool call did not satisfy its declared argument schema. "
+                       "The rejected block is omitted from this internal retry. Check argument "
+                       "names and values against the tool declaration before calling it. "
                  : reason == GenerationRecoveryNotice::RepeatedContent
                      ? ": the previous replacement repeated its answer text extensively. "
                        "That unpublished answer is omitted from this internal retry. "

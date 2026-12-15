@@ -123,6 +123,8 @@ public:
     // Finishes the session for `reason` (OutputLimit, ContextCapacity or Cancelled), publishing
     // held-back text but not an unfinished tool block.
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
+    // Takes the pending failure or truncation diagnostic before resolving the preview.
+    [[nodiscard]] std::unique_ptr<ToolGrammarDiagnostic> take_tool_grammar_diagnostic() noexcept;
     // The channel each token of the pending preview publishes to (nullopt for framing: the
     // reasoning close, DSML block markup and arguments, stop tokens whose text is not published,
     // and an EOS that is not a stop token outside raw output and reasoning, which has no text and

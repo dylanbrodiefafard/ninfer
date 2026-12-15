@@ -13,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <unistd.h>
@@ -22,7 +23,7 @@ namespace {
 using namespace ninfer::serve;
 using Json = nlohmann::json;
 
-int check(bool condition, const char* message) {
+int check(bool condition, std::string_view message) {
     if (condition) { return 0; }
     std::cerr << message << '\n';
     return 1;
@@ -690,6 +691,44 @@ int main() {
                       .find("p_less=0 temperature=1.5 top_k=0 top_p=1 min_p=0 presence_penalty=0 "
                             "frequency_penalty=0 seed=20261020") != std::string::npos,
               "console retry log loses the actual profile");
+
+    ninfer::RecoveryEvent tool_rejection{.kind = ninfer::RecoveryEventKind::ToolGrammar};
+    tool_rejection.tool_grammar =
+        ninfer::ToolGrammarDiagnostic{.cause          = ninfer::ToolGrammarIssue::SchemaInvalid,
+                                      .tool           = "check",
+                                      .parameter      = "action",
+                                      .detail         = "decoded string fails pattern",
+                                      .byte_offset    = 133,
+                                      .excerpt_offset = 101,
+                                      .excerpt        = "argument\ntext",
+                                      .token_ids      = {4, 17},
+                                      .token_text     = {"\\", "\n"},
+                                      .source         = ninfer::ToolTokenSource::Correction,
+                                      .mask_admitted  = true,
+                                      .attempt        = 2,
+                                      .outcome        = "recovered"};
+    const auto tool_json =
+        Json::parse(format_recovery_event_json("serve-test", 4102, 7, tool_rejection));
+    const auto console                     = format_recovery_event(7, tool_rejection);
+    constexpr std::string_view tool_prefix = "[req 7] tool_grammar ";
+    const auto fields =
+        Json{{"cause", "schema_invalid"},   {"tool", "check"},
+             {"parameter", "action"},       {"error", "decoded string fails pattern"},
+             {"byte_offset", 133},          {"excerpt_offset", 101},
+             {"excerpt", "argument\ntext"}, {"token_ids", {4, 17}},
+             {"token_text", {"\\", "\n"}},  {"source", "dspark_correction"},
+             {"mask_admitted", true},       {"attempt", 2},
+             {"outcome", "recovered"}};
+    failures += check(console.starts_with(tool_prefix) && console.find('\n') == std::string::npos &&
+                          Json::parse(console.substr(tool_prefix.size())) == fields,
+                      "console tool grammar diagnostic is one bounded, structured record");
+    failures +=
+        check(tool_json.at("event") == "tool_grammar" && tool_json.at("request").at("id") == 7,
+              "JSONL tool grammar diagnostic has its own request event");
+    for (const auto& [key, value] : fields.items()) {
+        failures +=
+            check(tool_json.at(key) == value, "JSONL tool grammar diagnostic field: " + key);
+    }
 
     failures += check(format_request_start(context).find("thinking=off") != std::string::npos,
                       "human request log omits resolved thinking mode");

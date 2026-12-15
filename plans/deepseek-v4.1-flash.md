@@ -360,16 +360,19 @@ The DSpark formats are in §3.2.
   The product's `preserve_thinking` maps onto `drop_thinking`. The default (drop reasoning before
   the latest user turn unless tools are declared) is the encoder's own rule. The oracle is
   `encoding.py` itself, run on a fixture set of conversations; it must give exact prompt-text
-  equality and exact token ids, except where client text spells an added token (next item).
+  equality and exact token ids, except where client text spells an added token (next item) or a
+  historical non-string DSML argument contains U+FF5C. NInfer canonicalizes that bar as `\uff5c`
+  in embedded JSON strings and keys to keep the delimiter out of wire text. Compare decoded
+  JSON values for that exception; token reuse still requires exact prompt tokens.
 - **Client text is literal (decided 2026-11-29).** Control and user-defined tokens come only from
   the encoder's own framing (BOS/EOS, turn markers, `<think>`/`</think>`, the tools and
   response-format templates, DSML tags). Message content, reasoning, tool results, call names,
   argument keys and values, tool schemas and the response format are literal spans that encode
   as ordinary byte-level BPE even when they spell `<｜end▁of▁sentence｜>`, `<think>` or DSML tags,
   as the Qwen frontend treats client text; coding agents routinely pass DeepSeek source and
-  documents containing those spellings. The prompt text still equals `encoding.py`'s, and framing
-  ids are exact; only content that spells an added token differs from `encoding.py` tokenized by
-  HF, which turns it into control tokens. The fixture `special_token_text_in_content` records
+  documents containing those spellings. Apart from the embedded-JSON exception above, this does
+  not change the prompt text. Framing IDs are exact; HF tokenizes content that spells an added
+  token as a control token. The fixture `special_token_text_in_content` records
   NInfer's ids with a note giving HF's, cross-checked through HF's pre-tokenizer and BPE model.
 - **The GGUF's Jinja template.** The card does not say which engine or template produced ISTA's
   scores; its llama.cpp instructions would render the GGUF's Unsloth-adapted template. S0 renders the same fixtures through that template (with the
@@ -940,7 +943,11 @@ DeepSeek-specific code keeps the properties below, each proven by a test before 
   elements with a `name` attribute and `parameter` elements whose `string="true"` values are raw
   text and whose `string="false"` values are JSON, checked against the declared schema. The
   dispatch region reserves the DSML prefixes, as Qwen's grammar reserves `<tool_call` and its
-  close tags, and a call is not rehearsed inside reasoning.
+  close tags, and a call is not rehearsed inside reasoning. Declared names are unique in the
+  live mask; a repeat of an arbitrary additional name fails completed-argument validation.
+  Patterns and recognized formats apply to decoded strings on completion; unknown formats are
+  annotations. The [serving contract](../docs/serving.md#constrained-output) specifies remaining
+  length checks, trigger truncation, bounded clean retry and framing-mismatch diagnostics.
 
 **Correctness (each with a test on DeepSeek's tokenizer).**
 

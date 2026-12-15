@@ -161,21 +161,14 @@ constexpr const char* kRecoveryKinds[] = {
 };
 // Direct causes carried verbatim by recovery events.
 constexpr const char* kDirectRecoveryCauses[] = {
-    "reasoning_limit",
-    "reasoning_cycle",
-    "repeated_reasoning",
-    "duplicate_tool_call",
-    "tool_loop_nudge",
-    "tool_loop_escalation",
-    "reasoning_replay",
-    "repeated_content",
-    "cancelled",
-    "tool_calls",
-    "output_limit",
-    "context_capacity",
-    "stop",
-    "request_error",
-    "engine_error",
+    "reasoning_limit",    "reasoning_cycle",
+    "repeated_reasoning", "duplicate_tool_call",
+    "tool_loop_nudge",    "tool_loop_escalation",
+    "reasoning_replay",   "tool_schema_invalid",
+    "repeated_content",   "cancelled",
+    "tool_calls",         "output_limit",
+    "context_capacity",   "stop",
+    "request_error",      "engine_error",
 };
 constexpr const char* kRecoveryCauses[] = {
     "reasoning_limit",
@@ -186,6 +179,7 @@ constexpr const char* kRecoveryCauses[] = {
     "tool_loop_escalation",
     "repeated_content",
     "reasoning_replay",
+    "tool_schema_invalid",
 
     "cancelled",
     "tool_calls",
@@ -207,6 +201,7 @@ constexpr const char* kApiErrorCodes[] = {
     "request_queue_timeout",
     "service_unavailable",
     "generation_recovery_exhausted",
+    "tool_grammar_mismatch",
     "client_disconnected",
     "context_length_exceeded",
     "context_checkpoint_unavailable",
@@ -338,8 +333,10 @@ template <std::size_t N>
         return 5;
     case ninfer::RecoveryEventKind::Exhausted:
         return 6;
+    case ninfer::RecoveryEventKind::ToolGrammar:
+        return kKindCount;
     }
-    return 6;
+    return kKindCount;
 }
 
 [[nodiscard]] const char* yn(bool value) { return value ? "true" : "false"; }
@@ -1321,6 +1318,7 @@ void ServeMetrics::observe_generation(const GenerationObservation& observation) 
 
 void ServeMetrics::observe_recovery_event(const ninfer::RecoveryEvent& event) {
     const std::size_t kind = recovery_kind_index(event.kind);
+    if (kind == kKindCount) { return; }
     const std::size_t cause =
         index_of(kRecoveryCauses, prometheus_recovery_cause(kRecoveryKinds[kind], event.cause),
                  kCauseCount - 1);

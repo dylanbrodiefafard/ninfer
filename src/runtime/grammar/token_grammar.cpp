@@ -33,7 +33,14 @@ bool annotation(std::string_view key) {
 // (`patternProperties`, a multi-branch `allOf`) stay and are rejected by check_schema.
 void relax_schema(Json& schema, ToolFormatAssertions formats) {
     if (!schema.is_object()) { return; }
-    // Inline first so the inlined keywords are relaxed below.
+    if (const auto format = schema.find("format");
+        format != schema.end() &&
+        (formats == ToolFormatAssertions::Annotations ||
+         (format->is_string() &&
+          !xgrammar::Grammar::DecodedJSONFormatPattern(format->get_ref<const std::string&>())))) {
+        schema.erase(format);
+    }
+    // Inline before relaxing the other assertions. A nested format is handled below.
     if (schema.contains("allOf") && schema["allOf"].is_array() && schema["allOf"].size() == 1 &&
         schema["allOf"][0].is_object()) {
         const bool annotation_siblings =
@@ -46,9 +53,10 @@ void relax_schema(Json& schema, ToolFormatAssertions formats) {
             for (auto it = inner.begin(); it != inner.end(); ++it) {
                 schema[it.key()] = it.value();
             }
+            relax_schema(schema, formats);
+            return;
         }
     }
-    if (formats == ToolFormatAssertions::Annotations) { schema.erase("format"); }
     for (const char* key :
          {"contentEncoding", "contentMediaType", "contentSchema", "uniqueItems", "multipleOf",
           "propertyNames", "not", "contains", "minContains", "maxContains", "dependentRequired",
@@ -397,6 +405,18 @@ struct MatcherRollback {
     }
 };
 
+void fill_mask_bits(xgrammar::GrammarMatcher& matcher, std::span<std::uint32_t> words) {
+    auto shape = static_cast<std::int64_t>(words.size());
+    DLTensor mask{.data        = words.data(),
+                  .device      = {kDLCPU, 0},
+                  .ndim        = 1,
+                  .dtype       = {kDLInt, 32, 1},
+                  .shape       = &shape,
+                  .strides     = nullptr,
+                  .byte_offset = 0};
+    (void)matcher.FillNextTokenBitmask(&mask);
+}
+
 } // namespace
 
 void TokenGrammarState::preview(std::span<const TokenId> tokens,
@@ -432,6 +452,22 @@ void TokenGrammarState::preview(std::span<const TokenId> tokens,
     preview_.emplace(std::move(result));
     preview_->applied_steps = validated.tokens;
     validated.tokens        = 0;
+}
+
+bool TokenGrammarState::admits_prefix(std::span<const TokenId> tokens) {
+    if (preview_) { throw std::logic_error("cannot replay a pending token grammar preview"); }
+    MatcherRollback rollback{.matcher = committed_};
+    std::vector<std::uint32_t> bits(mask_words());
+    for (const TokenId token : tokens) {
+        const auto index = static_cast<std::size_t>(token);
+        if (index >= grammar_->token_domain) { return false; }
+        fill_mask_bits(committed_, bits);
+        if ((bits[index / 32] & (std::uint32_t{1} << (index % 32))) == 0 ||
+            !advance(committed_, token, rollback.tokens)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void TokenGrammarState::commit_preview() noexcept {
@@ -485,15 +521,7 @@ void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
     };
     const auto fill = [&](std::size_t node, xgrammar::GrammarMatcher& matcher) {
         auto output = words.subspan(node * row_words, row_words);
-        auto shape  = static_cast<std::int64_t>(row_words);
-        DLTensor mask{.data        = output.data(),
-                      .device      = {kDLCPU, 0},
-                      .ndim        = 1,
-                      .dtype       = {kDLInt, 32, 1},
-                      .shape       = &shape,
-                      .strides     = nullptr,
-                      .byte_offset = 0};
-        (void)matcher.FillNextTokenBitmask(&mask);
+        fill_mask_bits(matcher, output);
         if (!reasoning_close_allowed.empty() && reasoning_close_allowed[node]) {
             if (!close_checked) {
                 auto closed = xgrammar::GrammarMatcher(grammar_->compiled);

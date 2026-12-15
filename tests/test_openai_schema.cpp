@@ -5,6 +5,7 @@
 
 #include "serve/openai_schema.h"
 #include "serve/anthropic_schema.h"
+#include "serve/generation_service.h"
 #include "serve/responses_schema.h"
 #include "serve/request.h"
 #include "serve/translate.h"
@@ -455,6 +456,17 @@ int test_reasoning_effort() {
     request_error.set_reasoning_limit(capped_usage.reasoning_limit);
     failures += check(request_error.reasoning_limit().forced_tokens.size() == 1,
                       "RequestError lost forced framing provenance");
+    const auto mismatch = request_error_to_api_error(
+        ninfer::RequestError(ninfer::RequestErrorKind::ToolGrammarMismatch,
+                             "NInfer tool grammar/parser framing mismatch"));
+    const auto rejection = request_error_to_api_error(ninfer::RequestError(
+        ninfer::RequestErrorKind::RecoveryExhausted, "invalid tool arguments", failed.recovery));
+    failures +=
+        check(mismatch.status == 500 && mismatch.code == "tool_grammar_mismatch" &&
+                  mismatch.type == "server_error" && mismatch.param.empty() &&
+                  rejection.code == "generation_recovery_exhausted" &&
+                  rejection.recovery.outcome == ninfer::RecoveryOutcome::Exhausted,
+              "a tool framing mismatch and a deferred recovery exhaustion remain distinguishable");
 
     Json low                            = base;
     low["reasoning_effort"]             = "low";

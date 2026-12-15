@@ -328,11 +328,15 @@ public:
     void set_typical_cycle_reasoning_lane(std::uint32_t lane, bool enabled);
 
     void resolve_prefill_lane(std::uint32_t lane, bool terminal);
+    // A zero-count nonterminal row discards the sampled prefix but settles its decode input.
     void resolve_pending_batch(std::span<const std::uint32_t> lanes,
                                std::span<const std::uint32_t> accepted_tokens,
                                std::span<const std::uint8_t> terminal,
                                std::span<const std::uint8_t> cancelled,
                                std::span<const std::uint8_t> rejected = {});
+    // Diagnostic-only lookup after batch resolution and before decoding the lane again.
+    [[nodiscard]] ToolTokenSource tool_token_source(std::uint32_t lane, std::uint32_t index,
+                                                    std::uint32_t row_stride) const;
     void abort_lane(std::uint32_t lane) noexcept;
 
     // ---- Retention and prefix reuse ------------------------------------------------------------

@@ -24,6 +24,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -672,7 +673,7 @@ void reasoning_prologue(const Fixture& fx) {
                     fi::kThinkCloseToken) == ids.begin() + static_cast<std::ptrdiff_t>(close_at),
           "the reasoning text spells the close with ordinary tokens");
 
-    grammar::TokenGrammarState state(data);
+    grammar::TokenGrammarState state(data->mask);
     PrologueOracle oracle(&root);
     const std::size_t words = state.mask_words();
     for (std::size_t pos = 0; pos <= ids.size(); ++pos) {
@@ -926,7 +927,7 @@ void dsml_tool_masks(const Fixture& fx) {
         "</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"ls\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
     // The model writes the markup with the DSML token; the encoder's framing spells it so.
     const std::vector<TokenId> ids = fx.tokenizer->encode_trusted(response);
-    grammar::TokenGrammarState state(data);
+    grammar::TokenGrammarState state(data->mask);
     std::string prefix;
     const std::size_t words = state.mask_words();
     std::vector<std::uint32_t> mask(words);
@@ -961,7 +962,7 @@ void dsml_tool_masks(const Fixture& fx) {
 
     // The thinking-mode prologue keeps the DSML token out of reasoning; the close ends it.
     const auto thinking = compiler.compile(dsml_tools(), true, std::nullopt);
-    grammar::TokenGrammarState reasoning(thinking);
+    grammar::TokenGrammarState reasoning(thinking->mask);
     const std::array<TokenId, 1> root{0};
     const std::array<std::int32_t, 1> parent{-1};
     reasoning.fill_masks(root, parent, mask);
@@ -986,7 +987,7 @@ using ByteTokenIndex = std::array<std::vector<TokenId>, 256>;
 
 bool has_accepted_encoding(const Fixture& fx, const ByteTokenIndex& by_first_byte,
                            const fi::TokenGrammarData& grammar_data, const std::string& text) {
-    xgrammar::GrammarMatcher matcher(grammar_data.compiled);
+    xgrammar::GrammarMatcher matcher(grammar_data.mask->compiled);
     std::vector<bool> reachable(text.size() + 1);
     reachable.front()   = true;
     std::size_t current = 0;
@@ -1056,6 +1057,41 @@ void dsml_parameter_masks(const Fixture& fx) {
               !accepts(*counted, R"(false">["｜DSML｜"])") &&
               accepts(*counted, R"(false">["\uff5cDSML\uff5c"])"),
           "nested JSON masks require escaped marks in keys, generic and counted strings");
+
+    const std::array tools{declared_tool(
+        "check",
+        R"({"type":"object","properties":{"action":{"type":"string","minLength":1}},"required":["action"],"additionalProperties":true})")};
+    std::ostringstream messages;
+
+    struct ScopedCapture {
+        std::streambuf* original;
+
+        ~ScopedCapture() { std::clog.rdbuf(original); }
+    };
+
+    const auto open = [&] {
+        const ScopedCapture capture{std::clog.rdbuf(messages.rdbuf())};
+        const auto grammar = compiler.compile(tools, false, std::nullopt);
+        (void)compiler.compile(tools, true, std::nullopt);
+        (void)compiler.compile(tools, false, std::nullopt);
+        return grammar;
+    }();
+    constexpr std::string_view record_prefix = "[tool_grammar] ";
+    const auto log                           = messages.str();
+    check(log.starts_with(record_prefix) && std::ranges::count(log, '\n') == 1,
+          "one tool-set record covers repeated and reasoning-variant compilation");
+    if (log.starts_with(record_prefix)) {
+        const auto record = nlohmann::json::parse(log.substr(record_prefix.size()));
+        check(record.contains("schema_hash") && record.at("tool_count") == 1 &&
+                  record.at("constraints").at("check").at(".action").at("minLength") == "online" &&
+                  record.at("constraints").at("check").at(".*").at("uniqueName") == "deferred",
+              "the tool-set record identifies the schema and lists assertion placement");
+    }
+    check(!accepts(*open, R"(true">ready</｜DSML｜ parameter>
+<｜DSML｜ parameter name="action" string="true">again)") &&
+              accepts(*open, R"(true">ready</｜DSML｜ parameter>
+<｜DSML｜ parameter name="action_extra" string="true">again)"),
+          "open DSML schemas mask repeated declared keys without masking similar extra names");
 }
 
 // Per-round CPU fill time of four lanes of K5 chains (root plus five drafts each) walking a

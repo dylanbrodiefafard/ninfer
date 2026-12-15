@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,7 +17,15 @@
 // declared tools (plans/deepseek-v4.1-flash.md Section 4.7).
 namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal {
 
-using TokenGrammarData = runtime::grammar::TokenGrammarData;
+struct ToolCompletion;
+
+struct TokenGrammarData {
+    std::shared_ptr<const runtime::grammar::TokenGrammarData> mask;
+    std::shared_ptr<const ToolCompletion> completion;
+};
+
+inline constexpr std::string_view kBlockTrigger = "\n\n<｜DSML｜";
+inline constexpr std::string_view kBlockOpen    = "\n\n<｜DSML｜ calls";
 
 // Line feeds a response document may begin with after the reasoning close. `encoding.py` renders
 // content directly after `</think>`, and the model's unconstrained thinking-mode answers begin
@@ -35,13 +44,9 @@ inline constexpr std::uint32_t kResponseFramingLineFeeds = 0;
 // "\n\n<｜DSML｜ calls>\n" (the parser's block opener), holds one or more invokes of declared tools
 // separated by "\n", and closes with "\n</｜DSML｜ calls>". An invoke is `<｜DSML｜ invoke
 // name="NAME">\n`, its parameters in any order (each `<｜DSML｜ parameter name="KEY"
-// string="FLAG">VALUE</｜DSML｜ parameter>\n`, the required ones present, no undeclared key) and
-// `</｜DSML｜ invoke>`. An unconstrained string value is raw text after string="true"; every
-// other value, a length- or pattern-constrained string included, is JSON after string="false".
-// Content text outside the block excludes "<｜DSML｜", "</｜DSML｜" and "</think>", so no
-// malformed call publishes as prose. DSML cannot carry a JSON value whose text contains
-// "/｜DSML｜ parameter" (`encoding.py`'s parser ends the value there); such a call is grammar-valid
-// but publishes as content.
+// string="FLAG">VALUE</｜DSML｜ parameter>\n`, the required ones present) and `</｜DSML｜ invoke>`.
+// Strings use stop-safe raw text; embedded JSON escapes the fullwidth DSML bar. Named
+// parameters are unique online. Open schemas defer uniqueness of dynamic parameter names.
 class TokenGrammarCompiler {
 public:
     explicit TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer);
@@ -57,11 +62,23 @@ public:
 
 private:
     runtime::grammar::TokenGrammarCompiler compiler_;
+    std::mutex mutex_;
+    // Keep the most recently used tool set's completion plan and both reasoning variants.
+    std::vector<std::string> tools_;
+    std::array<std::shared_ptr<const TokenGrammarData>, 2> tool_grammars_;
 };
 
-// Whether `arguments_json` (a JSON object) is a valid argument object of the declared tool
-// `name` under the grammar's admitted parameter schema.
-[[nodiscard]] bool valid_tool_arguments(const TokenGrammarData& grammar, std::string_view name,
-                                        std::string_view arguments_json);
+struct ArgumentError {
+    std::string parameter;
+    std::string detail;
+    bool deferred = false;
+};
+
+// Checks structural rules on the JSON lexemes and deferred assertions on decoded values.
+[[nodiscard]] std::optional<ArgumentError> check_tool_arguments(const TokenGrammarData& grammar,
+                                                                std::string_view name,
+                                                                std::string_view arguments_json);
+[[nodiscard]] bool declared_parameter(const TokenGrammarData& grammar, std::string_view tool,
+                                      std::string_view parameter);
 
 } // namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal

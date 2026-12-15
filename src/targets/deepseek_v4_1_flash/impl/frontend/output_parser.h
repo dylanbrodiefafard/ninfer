@@ -27,7 +27,7 @@ void append_valid_utf8(std::string& out, std::string_view bytes);
 struct OutputPublication {
     std::vector<OutputDelta> deltas;
     std::vector<ToolCall> tool_calls;
-    bool invalid_tool_output = false;
+    std::unique_ptr<ToolGrammarDiagnostic> tool_issue;
 };
 
 // Incremental output semantics of `encoding.py`'s parse_message_from_completion_text, over
@@ -51,8 +51,8 @@ public:
     // Consumes committed tokens. Tokens after EOS are a logic error.
     void push(std::span<const TokenId> tokens, OutputPublication& out);
     // Ends the turn (EOS, a stop or a limit): an unfinished constrained block is discarded,
-    // not converted to answer text.
-    void finish(OutputPublication& out);
+    // not converted to answer text. A caller stop may itself complete the reserved trigger.
+    void finish(OutputPublication& out, std::string_view stopped_bytes = {});
 
     // The channel the next token's text enters: reasoning or content, or none inside a DSML
     // block and after the turn has ended.
@@ -66,9 +66,12 @@ private:
     enum class Scan : std::uint8_t { Incomplete, Complete, Malformed };
 
     void append(OutputChannel channel, std::string text, OutputPublication& out);
-    // Publishes the unambiguous prefix of the pending text; `final` publishes all of it.
+    // Publishes the unambiguous prefix, withholding text at the reserved block trigger.
     void drain(bool final, OutputPublication& out);
-    [[nodiscard]] Scan scan_block();
+    [[nodiscard]] Scan scan_block(OutputPublication& out);
+    Scan fail(OutputPublication& out, std::string_view detail, std::size_t offset,
+              std::string_view name  = {},
+              ToolGrammarIssue cause = ToolGrammarIssue::FramingMismatch) const;
     void close_block(Scan result, OutputPublication& out);
 
     std::shared_ptr<const Tokenizer> tokenizer_;

@@ -135,7 +135,8 @@ void collect(const fi::OutputPublication& publication, Parsed& parsed) {
     }
     parsed.calls.insert(parsed.calls.end(), publication.tool_calls.begin(),
                         publication.tool_calls.end());
-    parsed.invalid_tool_output |= publication.invalid_tool_output;
+    parsed.invalid_tool_output |= publication.tool_issue && publication.tool_issue->cause !=
+                                                                ninfer::ToolGrammarIssue::Truncated;
 }
 
 // Parses `ids` once whole and once token by token; both must publish the same output.
