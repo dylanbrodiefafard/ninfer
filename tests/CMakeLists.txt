@@ -313,7 +313,7 @@ target_include_directories(ninfer_qwen3_6_generation_recovery_test PRIVATE
 ninfer_add_test(ninfer_qwen3_6_recovery_executor_test
   SOURCES targets/qwen3_6/test_recovery_executor.cpp
   NEEDS_SOURCE_DIR
-  LIBRARIES ninfer_serve ninfer_engine CUDA::cudart)
+  LIBRARIES ninfer_engine CUDA::cudart)
 target_include_directories(ninfer_qwen3_6_recovery_executor_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/impl)
@@ -575,6 +575,12 @@ ninfer_add_test(ninfer_json_input_test
 ninfer_add_test(ninfer_openai_schema_test
   SOURCES test_openai_schema.cpp
   LIBRARIES ninfer_serve)
+ninfer_add_test(ninfer_chat_logprobs_http_test
+  SOURCES test_chat_logprobs_http.cpp
+  LIBRARIES ninfer_serve CUDA::cudart)
+target_include_directories(ninfer_chat_logprobs_http_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+set_tests_properties(ninfer_chat_logprobs_http_test PROPERTIES LABELS cpu TIMEOUT 20)
 ninfer_add_test(ninfer_responses_schema_test
   SOURCES test_responses_schema.cpp
   LIBRARIES ninfer_serve)

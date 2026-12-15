@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
             options.expert_helper_pcis, options.expert_helper_roles);
         using Clock = std::chrono::steady_clock;
         ninfer::serve::HttpServer server(options);
-        if (!server.bind()) {
+        if (server.bind() < 0) {
             ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Error,
                                              "failed to bind " + options.host + ':' +
                                                  std::to_string(options.port));
