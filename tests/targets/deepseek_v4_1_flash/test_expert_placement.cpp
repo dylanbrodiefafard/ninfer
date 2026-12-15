@@ -3,6 +3,7 @@
 
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/static_pair_owners.generated.h"
 
 #include "artifact/reader.h"
 
@@ -31,6 +32,45 @@ std::uint64_t bytes_of(std::size_t record) {
         ds::expert_codecs(static_cast<std::int32_t>(record / ds::kExperts))));
 }
 
+void require(bool ok, const char* what) {
+    if (!ok) { throw std::runtime_error(what); }
+}
+
+void check_static_pair() {
+    constexpr std::array<std::uint64_t, 3> bytes{17'626'152'960, 15'949'117'440, 32'461'424'640};
+    const auto plan      = ds::plan_static_iq_helper_pair(ds::kStaticPairOwners, bytes);
+    const auto ownership = ds::expert_ownership(ds::make_expert_placement_plan(plan), 2);
+    require(plan.bytes == bytes && ownership.offsets.size() == kRecords,
+            "static pair fits exact budgets and packs all records");
+    constexpr std::array<std::size_t, 3> records{2'054, 1'855, 3'771};
+    for (std::size_t side = 0; side < bytes.size(); ++side) {
+        require(std::ranges::count(plan.tiers, static_cast<ds::PairExpertTier>(side)) ==
+                    static_cast<std::ptrdiff_t>(records[side]),
+                "static pair reproduces the same-layer role counts");
+    }
+    const auto rejects = [](std::span<const ds::StaticPairLayerOwners> layers,
+                            const std::array<std::uint64_t, 3>& budgets) {
+        try {
+            static_cast<void>(ds::plan_static_iq_helper_pair(layers, budgets));
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    auto tight = bytes;
+    --tight[2];
+    require(rejects(ds::kStaticPairOwners, tight), "static pair rejects insufficient cold VRAM");
+    auto map       = ds::kStaticPairOwners;
+    const auto bit = map[0].owners[0][0] & 1U;
+    require(bit != 0, "the fixture owns layer 0 expert 0 on the primary");
+    map[0].owners[1][0] |= bit;
+    require(rejects(map, bytes), "static pair rejects a duplicate durable owner");
+    map[0].owners[1][0] &= ~bit;
+    map[0].owners[0][0] &= ~bit;
+    require(rejects(map, bytes), "static pair rejects a missing record");
+    map = ds::kStaticPairOwners;
+    map[0].record_bytes += ninfer::ops::kIqRecordAlignment;
+    require(rejects(map, bytes), "static pair rejects a mis-strided layer");
+}
+
 // The solver's ranking key, recomputed independently from its contract.
 std::vector<double> weighted_hits(const ds::HelperPlacementModel& model) {
     std::vector<double> w(kRecords, 0.0);
@@ -49,10 +89,6 @@ std::vector<double> weighted_hits(const ds::HelperPlacementModel& model) {
         }
     }
     return w;
-}
-
-void require(bool ok, const char* what) {
-    if (!ok) { throw std::runtime_error(what); }
 }
 
 using Inventory = std::array<std::uint64_t, ds::kLayers>;
@@ -425,6 +461,7 @@ int main() {
         require(ds::plan_helper_expert_placement(ds::kExpertRouteCounts, 0, 0).host_bytes > 0,
                 "an all-tail plan");
         const auto inventory = record_inventory();
+        check_static_pair();
         check_pairs(inventory);
         check_interleaved_pair(inventory);
         check_sparse_pair_ownership(inventory);

@@ -2208,7 +2208,11 @@ performance gates.
 **Decision (2026-12-02; design, not an execution claim).** DeepSeek deploys on the RTX 5090
 (`P`) and **both** R9700s: `H1` is hot (Gen5 x8); `H2` is cold (Gen4 x4 through the chipset shared
 with the Engram SSD). Start from `plan_iq_helper_pair`; refuse if the durable inventory does not
-fit in VRAM. Static S10 is the control and default until the new paths qualify. Balance first
+fit in VRAM. Static S10 is the control and default until the new paths qualify.
+`NINFER_DEEPSEEK_STATIC_OWNER_MAP=ON` selects the experimental compiled `same_layer`
+map for static pair startup instead of S10. It is checked against the per-role byte budgets
+and the layer IQ strides; a map that does not fit fails startup, with no fallback. See the
+[ABBA runbook](../out/tmp-placement-ab/RUN.md) for the two-build comparison. Balance first
 with additional copies, then change durable ownership over longer periods if it improves the
 critical path. A swap is not required to redirect a route to a card that already has its record.
 
@@ -2282,10 +2286,14 @@ entries. These are single-record publish or retire steps, not an atomic three-wa
 `RoundSides` reports both helper roles independently of split rings: publication stamps, per-bank
 compact widths, bytes and SKIPs, per-helper service from acquired import through response
 publication, and primary local/ordered acquire wait and copy durations. Validate freshness and
-ordering per bank. Within poll/copy resolution, a material H2 wait identifies exposed H2; otherwise
-a material H1 wait identifies exposed H1; neither wait exposes a helper. Ordered waits cannot
-measure the slack of the other sides. Calibrate relative readiness on rounds with material
-wait using same-device durations: subtract helper service from P's publication-to-ready interval,
+ordering per bank. On the static pair, `NINFER_DEEPSEEK_ROUND_TIMING` also reports per-shape
+p50/p90 for the round totals of the local expert span and CTA 0's ordered CUDA acquire spans.
+The percentiles use CUDA stamps only, so missing hot split48 HIP stamps do not invalidate them.
+An acquire span measures exposed work for CTA 0 at its arrival, not a whole-grid stall, helper
+service, or per-card critical-path time. Other CTAs can reach a helper earlier or later or skip
+hot; a zero span on CTA 0 does not rule out waits elsewhere. Ordered spans cannot measure helper
+slack. Calibrate relative readiness on rounds with a material CTA 0 wait using same-device
+durations: subtract helper service from P's publication-to-ready interval,
 allowing for poll delay and protocol overhead in the residual; do not compare timestamps across
 clocks or charge HIP waiting for publication as compute. Report prefill participation and transfer
 and chunk timings separately. Keep static timing-off free of additional observation work. S12b's
@@ -5132,7 +5140,7 @@ synthetic poller. Do not reuse production traffic.
 
 **S35, p-less temperature ladder for DeepSeek (queued 2026-12-14, user request).** Production samples p-less at temperature 1.0, borrowed from Flash-Next's ladder, where 1.5 scored 7.7 points below 1.0. DeepSeek has no ladder of its own. Run the ladder benchmark ([`docs/maintainer/ladder-benchmark.md`](../docs/maintainer/ladder-benchmark.md), `eval/README.md`) on the pair production build, served as production serves it.
 
-Temperatures: 0.6, 0.8, 1.0, 1.2 and 1.5, plus the model card's recommended preset as the reference arm. Throughput per temperature comes from the same run, since DSpark acceptance falls as temperature rises.
+Temperatures: 0.6, 0.8, 1.0, 1.2 and 1.5 under p-less, plus a plain-sampling arm (`--no-p-less-sampling`, the model card's recommended preset). Under p-less a confident distribution keeps one token at any reasonable temperature, so the plain arm tests whether p-less's near-greedy behavior inside loops costs quality or causes the reasoning loops of the S34 incidents. Score loop incidence (recovery events per request) alongside accuracy. Throughput per temperature comes from the same run, since DSpark acceptance falls as temperature rises.
 
 Output: the highest temperature with no quality loss beyond the ladder's noise against the best arm, and the speed at each. If the result differs from 1.0, the production temperature changes with the user's approval. Budget: size it with the ladder's own cost estimate before launch, within the GPU-window limits, split into per-temperature steps.
 
