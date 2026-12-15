@@ -115,6 +115,7 @@ public:
     struct RamProbe {
         // The test controls the copy fence independently of the peer's decode rounds.
         std::atomic<bool> peer_submitted{false}, finish_peer{false}, capture_ready{false};
+        std::atomic<bool> peer_decoding{false};
         std::atomic<std::uint32_t> captures{0}, polls{0};
         std::atomic<bool> released_while_reading{false};
         std::optional<std::uint32_t> capture_lane;
@@ -307,6 +308,7 @@ public:
     [[nodiscard]] rt::PrefillStepResult
     start_prefill_lane(std::uint32_t lane, const ds::PreparedPrompt& prompt, const ScriptPlan& plan,
                        rt::TransientRegion, rt::PrefillPace, const ds::OutputSession* = nullptr) {
+        if (submissions != nullptr) { submissions->wait(); }
         auto& state               = states_.at(lane);
         const std::uint32_t reuse = plan.fields.reusable_prompt_tokens;
         if (reuse != 0 && !state.retained) {
@@ -372,7 +374,6 @@ public:
 
     [[nodiscard]] rt::BatchedGeneratedRound decode_batch(std::span<const std::uint32_t> lanes,
                                                          std::span<const rt::RoundBudget> budgets) {
-        if (submissions != nullptr) { submissions->wait(); }
         rt::BatchedGeneratedRound round;
         const bool verify = std::ranges::any_of(lanes, [&](std::uint32_t lane) {
             const auto& state = states_.at(lane);
@@ -396,6 +397,7 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             if (ram && state.script == ram->peer_script) {
+                ram->peer_decoding.store(true);
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 state.sampled.front() =
                     ram->finish_peer.load() ? fi::kEosToken : attempts.at(state.script).front();
@@ -861,7 +863,9 @@ Tokens expected_retry(const ds::Frontend& frontend, const ninfer::PromptInput& i
     const std::optional<ds::PreparedPrompt> spliced = frontend.splice_recovery_prompt(
         Tokens(prompt.token_ids().begin(), prompt.token_ids().end()), input,
         context->recovery_insert(calls, 1, notice, calls.empty() ? 0 : 1), context, thinking, {},
-        rt::RecoveryOutputMode::Native,
+        notice == rt::GenerationRecoveryNotice::ToolLoopEscalation
+            ? rt::RecoveryOutputMode::TextOnly
+            : rt::RecoveryOutputMode::Native,
         rt::ToolCycleMask{
             calls.empty() || notice == rt::GenerationRecoveryNotice::ToolLoopNudge ? 0ULL : 1ULL});
     if (!spliced) { throw std::logic_error("the expected retry prompt does not splice"); }
@@ -1050,6 +1054,15 @@ void recovery_source_capture(const ds::Frontend& frontend, const fi::Tokenizer& 
     }
 }
 
+void queued_tool_retries(const ds::Frontend& frontend, const ninfer::PromptInput& poll,
+                         const Tokens& candidate);
+
+void retry_respects_admission_frontier(const ds::Frontend& frontend,
+                                       const ninfer::PromptInput& input, const Tokens& script,
+                                       const Tokens& answer, const RetryPageGrowth& growth,
+                                       std::optional<std::uint32_t> thinking_budget,
+                                       const ninfer::PromptInput* unedited_next = nullptr);
+
 void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
     std::string thought;
     for (int word = 0; word < 70; ++word) { thought += "step" + std::to_string(word) + " "; }
@@ -1143,6 +1156,7 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
             const auto candidate = concat({Tokens{fi::kThinkCloseToken},
                                            tokenizer.encode_trusted(call), Tokens{fi::kEosToken}});
             nudge_page_funding(frontend, poll, candidate);
+            queued_tool_retries(frontend, poll, candidate);
             ScriptProgram unrelated_failure;
             unrelated_failure.attempts = {candidate, concat({Tokens{fi::kThinkCloseToken}, prose})};
             const auto failed =
@@ -1223,6 +1237,24 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                   "an empty tool-free replacement must exhaust recovery");
         }
     }
+    const auto candidate = concat(
+        {Tokens{fi::kThinkCloseToken}, tokenizer.encode_trusted(call), Tokens{fi::kEosToken}});
+    const auto escalated_prompt =
+        expected_retry(frontend, poll, poll.messages[1].tool_calls,
+                       rt::GenerationRecoveryNotice::ToolLoopEscalation, false);
+    const auto original   = frontend.prepare(poll);
+    const auto checkpoint = original.token_ids().first(original.token_ids().size() - 1);
+    check(!std::ranges::equal(checkpoint, std::span(escalated_prompt).first(checkpoint.size())),
+          "the edited escalation must invalidate the source checkpoint");
+    const auto escalation_growth =
+        retry_page_growth(original.summary().prompt_tokens, escalated_prompt,
+                          static_cast<std::uint32_t>(candidate.size()));
+    auto unedited_next = poll;
+    unedited_next.messages.push_back(text_message(ninfer::ChatRole::Assistant, "Result pending."));
+    unedited_next.messages.push_back(text_message(ninfer::ChatRole::User, "Continue."));
+    retry_respects_admission_frontier(frontend, poll, candidate, answer, escalation_growth,
+                                      std::nullopt, &unedited_next);
+
     ScriptProgram repetitive_fallback;
     repetitive_fallback.attempts = {program.attempts.front(), prose};
     const auto failed_fallback =
@@ -1648,6 +1680,114 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
     return input;
 }
 
+void queued_tool_retries(const ds::Frontend& frontend, const ninfer::PromptInput& poll,
+                         const Tokens& candidate) {
+    const auto expected      = expected_retry(frontend, poll, poll.messages[1].tool_calls,
+                                              rt::GenerationRecoveryNotice::ToolLoopNudge, true);
+    const auto prompt_tokens = frontend.prepare(poll).summary().prompt_tokens;
+    const auto growth =
+        retry_page_growth(prompt_tokens, expected, static_cast<std::uint32_t>(candidate.size()));
+    const auto retained_pages =
+        pages_for(prompt_tokens + static_cast<std::uint32_t>(candidate.size()) - 1);
+    check(growth.retry_pages > growth.original_pages &&
+              growth.retry_pages + retained_pages <= 2 * growth.original_pages,
+          "the first replacement must fit physical pages but exceed the peers' combined claims");
+    std::latch submissions(1);
+    ScriptProgram program;
+    program.submissions   = &submissions;
+    program.paged_context = true;
+    program.lane_count    = 2;
+    program.kv_pages      = 2 * growth.original_pages;
+    program.attempts      = {candidate, candidate, candidate};
+    ScriptLoaded loaded{frontend};
+    ScriptInstance instance{.program = &program, .loaded = &loaded};
+    ninfer::EngineOptions options;
+    options.max_concurrency     = program.lane_count;
+    options.max_context         = kContextCapacity;
+    options.generation_recovery = true;
+    rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
+    const auto release_gate = [](std::latch* gate) { gate->count_down(); };
+    std::unique_ptr<std::latch, decltype(release_gate)> release(&submissions, release_gate);
+    auto first = submit_paged(executor, frontend, poll, growth.original_output);
+    auto peer  = submit_paged(executor, frontend, poll, growth.original_output);
+    release.reset();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const ninfer::CancellationView cancel(
+        [&] { return std::chrono::steady_clock::now() >= deadline; });
+    try {
+        (void)first.wait(nullptr, cancel);
+        check(false, "the first queued retry must not spend its trimmed peer's entitlement");
+    } catch (const ninfer::RequestError& error) {
+        check(error.kind() == ninfer::RequestErrorKind::RecoveryExhausted &&
+                  std::string_view(error.what()).find(rt::kRecoveryKvExhausted) !=
+                      std::string_view::npos &&
+                  error.recovery().attempts == 0,
+              "the first retry must exhaust on KV shortage before prefill");
+    }
+    const auto second = peer.wait(nullptr, cancel);
+    check(second.recovery.outcome == ninfer::RecoveryOutcome::AffirmedRepeat &&
+              second.tool_calls.size() == 1 && program.prefilled.size() == 3 &&
+              program.prefilled.back() == expected &&
+              program.prefill_lanes.back() == program.prefill_lanes[1],
+          "the second queued retry must have its full entitlement after the first is rejected");
+}
+
+void cancel_funded_retry(const ds::Frontend& frontend, const ninfer::PromptInput& input,
+                         const Tokens& reasoning, const Tokens& answer,
+                         const RetryPageGrowth& growth, std::uint32_t thinking_budget) {
+    const auto competing = plain_question("May I enter while the retry runs?");
+    const auto follow_up = plain_question("Use the entire available pool.");
+    ScriptProgram::RamProbe ram;
+    ram.peer_submitted.store(true);
+    ram.capture_ready.store(true);
+    ScriptProgram program;
+    program.ram           = &ram;
+    program.paged_context = true;
+    program.lane_count    = 2;
+    program.kv_pages      = growth.retry_pages + 1;
+    program.attempts      = {reasoning, answer, answer};
+    ScriptLoaded loaded{frontend};
+    ScriptInstance instance{.program = &program, .loaded = &loaded};
+    ninfer::EngineOptions options;
+    options.max_concurrency     = program.lane_count;
+    options.max_context         = kContextCapacity;
+    options.generation_recovery = true;
+    options.pending_timeout_ms  = 250;
+    rt::ConcurrentExecutor<ScriptInstance> executor(instance, options,
+                                                    rt::ReasoningLimitAction::Retry);
+    const auto deadline  = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto timed_out = [&] { return std::chrono::steady_clock::now() >= deadline; };
+    const ninfer::CancellationView cancel(timed_out);
+    auto source =
+        submit_paged(executor, frontend, input, growth.original_output, true, thinking_budget);
+    while (!ram.peer_decoding.load() && !timed_out()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(ram.peer_decoding.load(), "the grown replacement must be decoding before competition");
+    // The old entitlement would say the head fits, contradicting the physical pool. The grown
+    // entitlement must instead let admission protect the blocked head until its queue deadline.
+    const auto competing_pages = program.kv_pages - growth.original_pages;
+    auto head = submit_paged(executor, frontend, competing,
+                             output_for_pages(frontend, competing, competing_pages));
+    try {
+        (void)head.wait(nullptr, cancel);
+        check(false, "the grown retry must block the competing admission");
+    } catch (const ninfer::RequestError& error) {
+        check(error.kind() == ninfer::RequestErrorKind::QueueTimeout,
+              "a head blocked by the grown entitlement must time out in the queue");
+    }
+    const auto cancelled = source.wait(nullptr, ninfer::CancellationView([] { return true; }));
+    check(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
+              cancelled.recovery.attempts == 1,
+          "cancellation must settle a live, funded replacement");
+    const auto admitted = submit_paged(executor, frontend, follow_up,
+                                       output_for_pages(frontend, follow_up, program.kv_pages))
+                              .wait(nullptr, cancel);
+    check(admitted.content == "Four." && program.prefilled.size() == 3 &&
+              program.prefill_output_tokens[1] == growth.remaining_output,
+          "cancelling the grown retry must leave the whole pool available for a follow-up");
+}
+
 void disposable_notice_retry(const ds::Frontend& frontend, const Tokens& reasoning,
                              const Tokens& answer) {
     auto input = thinking_question();
@@ -1809,13 +1949,11 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
     }
 }
 
-void retry_respects_admission_frontier(const ds::Frontend& frontend, const Tokens& reasoning,
-                                       const Tokens& answer) {
-    const auto input = thinking_question();
-    const auto expected =
-        expected_retry(frontend, input, {}, rt::GenerationRecoveryNotice::ReasoningLimit, false);
-    const auto growth =
-        retry_page_growth(frontend.prepare(input).summary().prompt_tokens, expected, 1);
+void retry_respects_admission_frontier(const ds::Frontend& frontend,
+                                       const ninfer::PromptInput& input, const Tokens& script,
+                                       const Tokens& answer, const RetryPageGrowth& growth,
+                                       std::optional<std::uint32_t> thinking_budget,
+                                       const ninfer::PromptInput* unedited_next) {
     const auto donor          = plain_question("Finish first.");
     const auto survivor       = plain_question("Continue working.");
     const auto head           = plain_question("Wait for the donor's reservation.");
@@ -1824,6 +1962,7 @@ void retry_respects_admission_frontier(const ds::Frontend& frontend, const Token
     const auto head_pages     = donor_pages + growth.retry_pages - growth.original_pages;
     ScriptProgram::RamProbe ram;
     ram.peer_submitted.store(true);
+    ram.capture_ready.store(true);
     std::latch pending(1);
     ScriptProgram program;
     program.ram           = &ram;
@@ -1831,9 +1970,12 @@ void retry_respects_admission_frontier(const ds::Frontend& frontend, const Token
     program.paged_context = true;
     program.lane_count    = 3;
     program.kv_pages      = donor_pages + survivor_pages + growth.retry_pages;
-    Tokens donor_output(16, answer.front());
+    Tokens donor_output(script.size() + 8, answer.front());
     donor_output.push_back(fi::kEosToken);
-    program.attempts = {std::move(donor_output), {answer.front()}, reasoning, answer};
+    program.attempts = {std::move(donor_output), {answer.front()}, script, answer};
+    if (unedited_next) {
+        program.attempts.push_back(concat({Tokens{fi::kThinkCloseToken}, answer}));
+    }
     ScriptLoaded loaded{frontend};
     ScriptInstance instance;
     instance.program = &program;
@@ -1848,14 +1990,17 @@ void retry_respects_admission_frontier(const ds::Frontend& frontend, const Token
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     const ninfer::CancellationView cancel(
         [&] { return std::chrono::steady_clock::now() >= deadline; });
+    const auto release_gate = [](std::latch* gate) { gate->count_down(); };
+    std::unique_ptr<std::latch, decltype(release_gate)> release(&pending, release_gate);
     auto first =
         submit_paged(executor, frontend, donor, output_for_pages(frontend, donor, donor_pages));
     auto peer = submit_paged(executor, frontend, survivor,
                              output_for_pages(frontend, survivor, survivor_pages));
     auto queued =
         submit_paged(executor, frontend, head, output_for_pages(frontend, head, head_pages));
-    auto backfill = submit_paged(executor, frontend, input, growth.original_output, true, 1);
-    pending.count_down();
+    auto backfill =
+        submit_paged(executor, frontend, input, growth.original_output, true, thinking_budget);
+    release.reset();
     try {
         (void)backfill.wait(nullptr, cancel);
         check(false,
@@ -1868,8 +2013,15 @@ void retry_respects_admission_frontier(const ds::Frontend& frontend, const Token
             "persistent backfill must exhaust if its replacement would block the frozen frontier");
     }
     check(first.wait(nullptr, cancel).finish_reason == ninfer::FinishReason::StopToken &&
-              queued.wait(nullptr, cancel).content == "Four.",
+              !queued.wait(nullptr, cancel).content.empty(),
           "the protected head must enter when the donor releases, before the survivor finishes");
+    if (unedited_next) {
+        const auto next =
+            submit_paged(executor, frontend, *unedited_next, 64).wait(nullptr, cancel);
+        check(next.reused_prompt_tokens == frontend.prepare(input).summary().prompt_tokens - 1 &&
+                  next.content == "Result pending.",
+              "a rejected edited retry must leave its untouched checkpoint reusable");
+    }
     ram.finish_peer.store(true);
     check(peer.wait(nullptr, cancel).finish_reason == ninfer::FinishReason::StopToken,
           "the head must leave the surviving incumbent runnable");
@@ -1903,7 +2055,10 @@ void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenize
           "the reasoning-limit notice must retain the exact unspent output allowance");
     disposable_notice_retry(frontend, program.attempts[0], program.attempts[1]);
     notice_retry_pressure(frontend, program.attempts[0], program.attempts[1]);
-    retry_respects_admission_frontier(frontend, program.attempts[0], program.attempts[1]);
+    cancel_funded_retry(frontend, input, program.attempts[0], program.attempts[1], growth,
+                        thinking_limit);
+    retry_respects_admission_frontier(frontend, input, program.attempts[0], program.attempts[1],
+                                      growth, thinking_limit);
 }
 
 } // namespace

@@ -386,17 +386,19 @@ retries and at most one final tool-loop intervention. The spliced prompt must fi
 limit with the exact unspent output allowance. Qwen and Flash-Next keep their original retry
 funding: without RAM they keep the admitted reservation as the retry's upper bound; with RAM they
 keep the lifetime completion envelope and fund a replacement window. Only DeepSeek opts into
-replacing its completion reservation against the shared pool. It credits the destination's own
-pages and can reclaim eligible idle retained state without borrowing from active peers or spending
-the protected head's shadow budget. The replacement is funded before prefill or a host restore
-hold; recovery waits for pending captures and distinguishes an unfundable KV reservation from
-loss of the remaining output allowance.
+replacing its completion reservation against the shared pool. Before reclaiming pages, it checks
+current peer entitlements and the protected head's shadow budget. A queued retry still holds its
+entitlement after trimming to its retained frontier. Physical funding credits the destination's
+own pages and can reclaim eligible idle retained state. The replacement is funded before prefill
+or a host restore hold; recovery waits for pending captures and distinguishes an unfundable KV
+reservation from loss of the remaining output allowance.
 
 At the committed round boundary the retry leaves the decode-ready set and keeps earlier feedback
 in its replacement prompt. A ready checkpoint whose tokens match that prompt's prefix is restored
 and the suffix is prefilled. An edited DeepSeek retry that misses its checkpoint can take an
 independent disposable lane, keeping the original for the client's unedited next turn. Without a
-funded spare lane, it attempts a complete RAM capture before replacing the original lane. A
+funded spare lane, it attempts a complete RAM capture before replacing the original lane. If
+funding is rejected, the untouched continuation remains available to the client's next turn. A
 notice-only retry of a disposable DeepSeek turn forks its matching disposable frontier if a spare
 lane can be funded. Otherwise it rebuilds on its own lane, without reclaiming the writable
 ancestor it forked. The retry neither takes a new request admission nor trims at an arbitrary

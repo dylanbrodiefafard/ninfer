@@ -742,7 +742,8 @@ image if available, or prefills cold. It runs on a disposable branch, keeping th
 its turn checkpoint for the client's unedited next turn when a spare lane and enough KV pages are
 available. Otherwise it attempts to save the original complete continuation to RAM before replacing
 the lane. If neither can hold the original, the retry can proceed but the next turn must recompute
-from the newest matching continuation still available. The cycle exit never excludes `</think>`
+from the newest matching continuation still available. If funding is rejected instead, the
+original stays available for the unedited next turn. The cycle exit never excludes `</think>`
 or a stop token. DeepSeek has no reasoning replay, so framing repair never triggers.
 
 Explicit caller string/token stops and cancellation terminate without a recovery retry.
@@ -754,11 +755,13 @@ HTTP 500 before streaming headers, or the protocol's stream error after headers)
 preserve the exact remaining output budget within the context limit. DeepSeek re-funds the
 replacement completion reservation from the shared KV pool at a settled round boundary. It can
 use the destination lane's own pages and reclaim idle retained lanes, but cannot take pages
-reserved by active peers. If the pool cannot fund the replacement, recovery fails with a distinct
-KV shortage; neither the prompt nor the output allowance is cut to fit. A forced reasoning close
-preserves published analysis and prevents ordinary clean retries and the polling nudge. The only
-exception is terminal tool-free escalation, which proceeds directly to text but keeps the request-wide
-forced-close record and still needs the remaining original budget. The engine remains available.
+reserved by active peers, including queued retries that have trimmed their physical pages, or
+spend the protected head's shadow budget. If the pool cannot fund the replacement, recovery
+fails with a distinct KV shortage; neither the prompt nor the output allowance is cut to fit. A
+forced reasoning close preserves published analysis and prevents ordinary clean retries and the
+polling nudge. The only exception is terminal tool-free escalation, which proceeds directly to text
+but keeps the request-wide forced-close record and still needs the remaining original budget. The
+engine remains available.
 Resending the same input blindly after exhaustion may hit the same proof.
 
 Recovery augments terminal metadata without changing standard stop reasons or usage counts:

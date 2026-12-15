@@ -1702,7 +1702,14 @@ private:
         bool forked_retry      = false;
         if constexpr (kPoolFundedRecovery) {
             const auto& resources = base.summary().admission;
-            if (!recovery_preserves_admission_frontier(*request, resources)) {
+            if (isolate_tool_retry) {
+                // Rejected funding must leave the untouched continuation available to the client.
+                request->recovery_source_retained = instance_.program->has_retained_lane(lane);
+            }
+            // Terminal peers may have trimmed their pages while waiting to retry, but their
+            // entitlements still belong to them. Check both ledgers before reclaiming any pages.
+            if (!post_release_fits(resources, request.get(), {}) ||
+                !recovery_preserves_admission_frontier(*request, resources)) {
                 recovery_exhausted(request, std::string(kRecoveryKvExhausted));
                 return;
             }
@@ -1710,7 +1717,6 @@ private:
             const bool may_block = nothing_else_runnable();
             RetryDestination dest{lane, RetainedReclaim::Short};
             if (isolate_tool_retry) {
-                request->recovery_source_retained = instance_.program->has_retained_lane(lane);
                 dest = fund_edited_tool_retry(lane, resources, !request->edited_tool_retry,
                                               ancestor, may_block);
             } else {
