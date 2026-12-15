@@ -4,9 +4,14 @@
 // grammar masks, schema-checked DSML calls), and the system prefix a prepared chat names. Binds
 // the vocabulary of the artifact named by NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and skips without it.
 
+#include "runtime/contract/generation_recovery.h"
+#include "serve/anthropic_schema.h"
+#include "serve/openai_schema.h"
+#include "serve/translate.h"
 #include "vocabulary.h"
 
 #include <ninfer/targets/deepseek_v4_1_flash/frontend.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -25,6 +30,7 @@ namespace {
 namespace ds = ninfer::targets::deepseek_v4_1_flash;
 namespace fi = ds::frontend_internal;
 using Tokens = std::vector<ninfer::TokenId>;
+using Json   = nlohmann::ordered_json;
 
 int failures = 0;
 
@@ -107,6 +113,78 @@ Published run_masked(ds::OutputSession& session, const Tokens& tokens) {
         }
     }
     return out;
+}
+
+void check_numeric_echo(const ds::Frontend& frontend, const ninfer::ToolCall& generated,
+                        const Json& expected) {
+    using namespace ninfer::serve;
+    const ToolCall call{
+        .id = "call_numeric", .name = generated.name, .arguments_json = generated.arguments_json};
+    const auto openai = Json::parse(
+        make_chat_completion_tool_response("response", "deepseek", 0, "", "", {call}, {}));
+    const auto anthropic =
+        Json::parse(make_messages_response("response", "deepseek", "", "", {call}, "tool_use", {}));
+    const Json user{{"role", "user"}, {"content", "Check status."}};
+    const Json openai_result{{"role", "tool"}, {"tool_call_id", call.id}, {"content", "ok"}};
+    const Json anthropic_result{
+        {"role", "user"},
+        {"content", Json::array({Json{
+                        {"type", "tool_result"}, {"tool_use_id", call.id}, {"content", "ok"}}})}};
+    const auto schema = Json::parse(
+        R"({"type":"object","properties":{"action":{"type":"array","items":{"type":"number"}}},"required":["action"],"additionalProperties":false})");
+    const auto chat_request = parse_chat_completion_request(
+        Json{{"model", "deepseek"},
+             {"tools",
+              Json::array({Json{{"type", "function"},
+                                {"function", {{"name", call.name}, {"parameters", schema}}}}})},
+             {"messages",
+              Json::array({user, openai.at("choices").at(0).at("message"), openai_result})}},
+        {});
+    const auto messages_request = parse_messages_request(
+        Json{{"model", "deepseek"},
+             {"max_tokens", 32},
+             {"tools", Json::array({Json{{"name", call.name}, {"input_schema", schema}}})},
+             {"messages",
+              Json::array({user, Json{{"role", "assistant"}, {"content", anthropic.at("content")}},
+                           anthropic_result})}},
+        {});
+    const auto chat     = to_prompt_input(chat_request, {}, {});
+    const auto messages = to_prompt_input(messages_request, {}, {});
+    check(Json::parse(chat.messages.at(1).tool_calls.at(0).arguments_json) == expected &&
+              Json::parse(messages.messages.at(1).tool_calls.at(0).arguments_json) == expected,
+          "both serving serializers preserve the generated numeric values into request history");
+    const auto chat_prompt     = frontend.prepare(chat);
+    const auto messages_prompt = frontend.prepare(messages);
+    check(std::ranges::equal(chat_prompt.token_ids(), messages_prompt.token_ids()),
+          "both echoed histories render the same DeepSeek continuation");
+
+    // Three identical tool results prove a poll. A new proposal can spell the same values
+    // differently, but an integer must not equal its rounded double or signed wraparound.
+    auto repeated                    = messages;
+    repeated.options.enable_thinking = false;
+    for (int round = 1; round < 3; ++round) {
+        auto assistant = messages.messages.at(1);
+        auto tool      = messages.messages.at(2);
+        tool.tool_call_id += std::to_string(round);
+        assistant.tool_calls.at(0).id = tool.tool_call_id;
+        repeated.messages.push_back(std::move(assistant));
+        repeated.messages.push_back(std::move(tool));
+    }
+    const auto context = ninfer::runtime::GenerationRecoveryContext::analyze(repeated);
+    auto proposal      = generated;
+    proposal.arguments_json =
+        R"({"action":[1,18446744073709551615,-9223372036854775808,1.7976931348623157e308]})";
+    using Action      = ninfer::runtime::ToolCycleAction;
+    const auto action = [&] {
+        return context ? context->tool_cycle_action(std::span(&proposal, 1), {}, 0, {}).action
+                       : Action::Publish;
+    };
+    check(action() == Action::Nudge, "equal numeric values match despite different JSON spellings");
+    proposal.arguments_json = R"({"action":[1,-1,-9223372036854775808,1.7976931348623157e308]})";
+    check(action() == Action::Publish, "an unsigned integer does not match signed wraparound");
+    proposal.arguments_json =
+        R"({"action":[1,18446744073709551615.0,-9223372036854775808,1.7976931348623157e308]})";
+    check(action() == Action::Publish, "a rounded float does not match a different exact integer");
 }
 
 ninfer::PromptInput user_prompt(std::string text, bool thinking) {
@@ -660,8 +738,9 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                                      Tokens{fi::kEosToken}}));
         check(escaped.finish == ninfer::FinishReason::StopToken && escaped.content.empty() &&
                   json.tool_calls().size() == 1 &&
-                  json.tool_calls().front().arguments_json == "{\"action\": " + value + "}",
-              "nested JSON keys and literals retain their escaped wire spelling and parse");
+                  Json::parse(json.tool_calls().front().arguments_json) ==
+                      Json::parse("{\"action\": " + value + "}"),
+              "nested JSON keys and literals survive decoded publication");
 
         auto uuid            = make_session(R"({"type":"string","format":"uuid"})");
         const auto formatted = run_masked(
@@ -698,16 +777,21 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
             return tokenizer.encode_trusted(head + "false\">" + std::string(wire) + tail);
         };
         for (const auto& [number_schema, wire] :
-             {std::pair{R"({"type":"number"})", "1e400"},
-              std::pair{R"({"type":"array","items":{"type":"number"}})", "[1e400,-1e400]"}}) {
+             {std::pair{R"({"type":"number"})", "1.7976931348623158e308"},
+              std::pair{
+                  R"({"type":"array","items":{"type":"number"}})",
+                  "[100e-2,18446744073709551615,-9223372036854775808,1.7976931348623158e308]"}}) {
             auto numbers = make_session(number_schema);
             const auto result =
                 run_masked(numbers, concat({nested_wire(wire), Tokens{fi::kEosToken}}));
+            const auto expected = Json{{"action", Json::parse(wire)}};
             check(result.finish == ninfer::FinishReason::StopToken &&
                       numbers.tool_calls().size() == 1 &&
-                      numbers.tool_calls().front().arguments_json ==
-                          std::string("{\"action\": ") + wire + "}",
-                  "the same mask-admitted number lexeme parses and publishes without rounding");
+                      Json::parse(numbers.tool_calls().front().arguments_json) == expected,
+                  "mask-admitted raw and nested numbers publish native JSON values");
+            if (numbers.tool_calls().size() == 1 && expected.at("action").is_array()) {
+                check_numeric_echo(frontend, numbers.tool_calls().front(), expected);
+            }
         }
 
         auto search = make_session(R"({"type":"string","pattern":"ready"})");
@@ -723,6 +807,20 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                   searched_escape.finish == ninfer::FinishReason::StopToken &&
                   escaped_search.tool_calls().size() == 1,
               "pattern searches both raw and decoded embedded JSON strings");
+        for (const auto& [pattern_schema, text] :
+             {std::pair{R"({"type":"string","pattern":"^\\u{1F600}$"})", "😀"},
+              std::pair{R"json({"type":"string","pattern":"(?<part>ready)"})json", "already!"},
+              std::pair{R"({"type":"string","pattern":"^\\s$"})", "\u00a0"},
+              std::pair{R"({"type":"string","pattern":"price\\$"})", "price$ confirmed"},
+              std::pair{R"({"type":"string","pattern":"^ready|set$"})", "almost set"}}) {
+            auto dialect        = make_session(pattern_schema);
+            const auto wire     = std::string(head).append("true\">").append(text).append(tail);
+            const auto accepted = run_masked(
+                dialect, concat({tokenizer.encode_trusted(wire), Tokens{fi::kEosToken}}));
+            check(accepted.finish == ninfer::FinishReason::StopToken &&
+                      dialect.tool_calls().size() == 1,
+                  std::string("pattern search preserves XGrammar's dialect: ") + pattern_schema);
+        }
         auto anchored = make_session(R"({"type":"string","pattern":"^ready|set$"})");
         const auto anchored_result =
             run_masked(anchored, tokenizer.encode_trusted(head + "true\">already setup" + tail));
@@ -759,9 +857,9 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                  Tokens{fi::kEosToken}}));
         check(names.finish == ninfer::FinishReason::StopToken &&
                   open_names.tool_calls().size() == 1 &&
-                  open_names.tool_calls().front().arguments_json ==
-                      "{\"action\": " + nested_keys +
-                          ", \"café\": \"one\", \"file-path\": \"two\"}",
+                  Json::parse(open_names.tool_calls().front().arguments_json) ==
+                      Json::parse("{\"action\": " + nested_keys +
+                                  ", \"café\": \"one\", \"file-path\": \"two\"}"),
               "the mask and parser agree on raw names, escaped declared keys and Unicode extras: " +
                   (names.tool_issue ? names.tool_issue->detail
                    : open_names.tool_calls().empty()
@@ -781,6 +879,19 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                       nested_duplicate.tool_calls().empty(),
                   "duplicate decoded nested members cannot satisfy minProperties or publish");
         }
+        auto late_duplicate = make_session(R"({"type":"object","additionalProperties":true})");
+        const std::string late_wire =
+            std::string(R"({"x":"escaped \" quote )") + std::string(6000, 'x') + R"(","\u0078":2})";
+        const auto rejected_alias = run_masked(late_duplicate, nested_wire(late_wire));
+        const auto* late_issue    = rejected_alias.tool_issue.get();
+        const auto second_key =
+            head.size() + std::string_view("false\">").size() + late_wire.find(R"("\u0078")");
+        check(late_issue && late_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid &&
+                  late_issue->byte_offset == second_key && late_issue->excerpt_offset > 0 &&
+                  late_issue->excerpt.find(R"("\u0078")") ==
+                      second_key - late_issue->excerpt_offset,
+              "a late duplicate alias points at the opening quote of the second key");
+
         const auto good_escape = run_masked(
             nested,
             concat({nested_wire(R"([{"kind":1,"value":"\u0061b"},{"kind":2,"value":"\t"}])"),
@@ -847,17 +958,17 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                   malformed.tool_calls().empty(),
               "even an injected malformed DSML block cannot finish as plain answer text");
         malformed.discard_preview();
-        const auto large_number = std::string(6000, '9') + 'x';
-        const auto large_tokens = nested_wire(large_number);
+        const auto malformed_json = "[\"" + std::string(6000, 'x') + "\",0x]";
+        const auto large_tokens   = nested_wire(malformed_json);
         (void)malformed.preview(large_tokens, static_cast<std::uint32_t>(large_tokens.size() + 1),
                                 ninfer::FinishReason::OutputLimit);
         const auto large_issue = malformed.take_tool_grammar_diagnostic();
         check(large_issue && large_issue->cause == ninfer::ToolGrammarIssue::FramingMismatch &&
-                  large_issue->detail == "invalid JSON number" &&
+                  large_issue->detail == "invalid embedded JSON syntax or number" &&
                   large_issue->excerpt.size() <= 2048 &&
-                  large_issue->byte_offset ==
-                      head.size() + std::string_view("false\">").size() + 6000,
-              "a malformed oversized numeric lexeme records only its reason and source offset");
+                  large_issue->byte_offset == head.size() + std::string_view("false\">").size() +
+                                                  malformed_json.find("0x") + 1,
+              "malformed embedded JSON records only its reason and source offset");
         malformed.discard_preview();
 
         auto truncated = make_session(R"({"type":"string","minLength":1})");

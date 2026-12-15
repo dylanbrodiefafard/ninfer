@@ -213,14 +213,20 @@ of a declared name cannot take the additional-property transition. Objects admit
 names and nested JSON keys must be unique within their object. The parser rejects mask-admitted
 duplicates before publication, including keys written with different JSON escapes.
 Completed-argument validation checks the remaining raw Unicode-scalar length bounds. `pattern`
-searches the decoded string (respecting anchors, without backreferences), and recognized `format`
-assertions match the whole decoded string, including inside JSON. Structural and numeric validation uses the JSON
-lexemes, preserving valid numbers without a floating-point conversion in the DSML parser.
-Nested string length bounds also apply in the live mask. This does not extend the native numeric
-range of HTTP paths that reparse arguments into JSON objects, such as non-streaming Messages.
-DeepSeek asserts recognized formats (such as `email`, `date-time`, and `uuid`); it relaxes
-unknown names before checking schema combinations. A recognized `format` cannot be combined
-with a string pattern or length bound.
+searches the decoded string using XGrammar's regex dialect. Each top-level alternative is
+independently anchored at its leading `^` or trailing unescaped `$`, if present; interior
+anchors are not supported by the dialect. Recognized `format` assertions (such as `email`,
+`date-time`, and `uuid`) match the whole decoded string, including inside JSON, and cannot be
+combined with a string pattern or length bound. DeepSeek relaxes unknown format names before
+checking schema combinations. Nested string length bounds also apply in the live mask.
+
+The DSML mask limits plain integers to the native JSON range (−2⁶³ through 2⁶⁴−1) and decimals
+and scientific notation to finite binary64 values, including when nested in untyped JSON.
+Unbounded numbers have a scientific spelling for every finite double; the mask does not accept
+arbitrary renormalized spellings with very long mantissas or oversized positive exponents.
+Schema-bounded numbers use fixed-point spellings within the native integer magnitude limits.
+Structural validation uses the original spelling, but tool calls publish decoded JSON values
+that can be serialized and echoed in either serving protocol.
 
 A deferred assertion failure can use the bounded clean recovery while no answer has been
 published, with a supported recovery context and remaining budget, before a forced reasoning

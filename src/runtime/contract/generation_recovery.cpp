@@ -5,19 +5,56 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ninfer::runtime {
 namespace {
 
+using Json = nlohmann::json;
+
+// Compare the represented values, without the library's signed conversion of uint64 values
+// or rounding an exact integer to double when the other operand was written as a float.
+bool same_integer(const Json& integer, double value) {
+    if (std::trunc(value) != value) { return false; }
+    if (integer.is_number_unsigned()) {
+        return value >= 0.0 && value < 0x1p64 &&
+               integer.get<std::uint64_t>() == static_cast<std::uint64_t>(value);
+    }
+    return value >= -0x1p63 && value < 0x1p63 &&
+           integer.get<std::int64_t>() == static_cast<std::int64_t>(value);
+}
+
+bool same_argument(const Json& a, const Json& b) {
+    if (a.is_number() && b.is_number() && a.type() != b.type()) {
+        if (a.is_number_float()) { return same_integer(b, a.get<double>()); }
+        if (b.is_number_float()) { return same_integer(a, b.get<double>()); }
+        return a.is_number_unsigned()
+                   ? std::cmp_equal(a.get<std::uint64_t>(), b.get<std::int64_t>())
+                   : std::cmp_equal(a.get<std::int64_t>(), b.get<std::uint64_t>());
+    }
+    if (a.type() != b.type()) { return false; }
+    if (a.is_array()) { return std::ranges::equal(a, b, same_argument); }
+    if (a.is_object()) {
+        if (a.size() != b.size()) { return false; }
+        for (const auto& [key, value] : a.items()) {
+            const auto other = b.find(key);
+            if (other == b.end() || !same_argument(value, *other)) { return false; }
+        }
+        return true;
+    }
+    return a == b;
+}
+
 bool same_call(const ToolCall& a, const ToolCall& b) {
     if (a.name != b.name) { return false; }
-    const auto x = nlohmann::json::parse(a.arguments_json, nullptr, false);
-    const auto y = nlohmann::json::parse(b.arguments_json, nullptr, false);
-    return !x.is_discarded() && !y.is_discarded() && x == y;
+    const auto x = Json::parse(a.arguments_json, nullptr, false);
+    const auto y = Json::parse(b.arguments_json, nullptr, false);
+    return !x.is_discarded() && !y.is_discarded() && same_argument(x, y);
 }
 
 bool same_result(const ChatMessage& a, const ChatMessage& b) {

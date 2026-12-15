@@ -346,7 +346,7 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_frontend_test
 # The Engine's output session over the same vocabulary resource; skips without it.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_output_session_test
   SOURCES targets/deepseek_v4_1_flash/test_output_session.cpp
-  LIBRARIES ninfer_engine ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
+  LIBRARIES ninfer_engine ninfer_deepseek_v4_1_flash_frontend ninfer_artifact ninfer_serve)
 ninfer_add_test(ninfer_deepseek_v4_1_flash_grammar_test
   SOURCES targets/deepseek_v4_1_flash/test_grammar.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)

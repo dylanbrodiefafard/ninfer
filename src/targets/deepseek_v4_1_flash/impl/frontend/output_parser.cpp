@@ -108,54 +108,17 @@ struct JsonIssue {
     bool duplicate = false;
 };
 
-// Only syntax and decoded member uniqueness matter here. The delivered number is the original
-// lexeme, not a conversion to the JSON library's integer or floating-point types. Validate each
-// number and replace it with a zero padded with spaces to preserve all subsequent byte offsets.
-std::optional<JsonIssue> mask_number_lexemes(std::string& syntax) {
-    const auto digit   = [](char c) { return c >= '0' && c <= '9'; };
-    std::size_t i      = 0;
-    const auto consume = [&](char c) {
-        if (i == syntax.size() || syntax[i] != c) { return false; }
-        ++i;
-        return true;
-    };
-    const auto digits = [&] {
-        const auto start = i;
-        while (i < syntax.size() && digit(syntax[i])) { ++i; }
-        return i != start;
-    };
-    bool in_string = false;
-    while (i < syntax.size()) {
-        const char c = syntax[i];
-        if (c == '"') {
-            in_string = !in_string;
-        } else if (in_string && c == '\\' && i + 1 < syntax.size()) {
-            ++i;
-        } else if (!in_string && (c == '-' || digit(c))) {
-            const auto start   = i;
-            const auto invalid = [&] { return JsonIssue{"invalid JSON number", i}; };
-            (void)consume('-');
-            if (consume('0')) {
-                if (i < syntax.size() && digit(syntax[i])) { return invalid(); }
-            } else if (!digits()) {
-                return invalid();
-            }
-            if (consume('.') && !digits()) { return invalid(); }
-            if (consume('e') || consume('E')) {
-                if (!consume('+')) { (void)consume('-'); }
-                if (!digits()) { return invalid(); }
-            }
-            if (i < syntax.size() &&
-                std::string_view(",]} \t\r\n").find(syntax[i]) == std::string_view::npos) {
-                return invalid();
-            }
-            syntax[start] = '0';
-            syntax.replace(start + 1, i - start - 1, i - start - 1, ' ');
-            continue;
+// SAX supplies decoded strings but no key position. Resolve the offending string ordinal
+// only on rejection; scanning JSON quotes here preserves the original escape spelling.
+std::size_t string_offset(std::string_view wire, std::size_t ordinal) {
+    for (std::size_t i = 0; i < wire.size(); ++i) {
+        if (wire[i] != '"') { continue; }
+        if (--ordinal == 0) { return i; }
+        while (wire[++i] != '"') {
+            if (wire[i] == '\\') { ++i; }
         }
-        ++i;
     }
-    return {};
+    throw std::logic_error("JSON SAX string position is outside its input");
 }
 
 class ArgumentJsonSyntax {
@@ -170,11 +133,16 @@ public:
 
     bool number_unsigned(Json::number_unsigned_t /*value*/) { return true; }
 
-    bool number_float(Json::number_float_t /*value*/, const Json::string_t& /*literal*/) {
-        return true;
+    bool number_float(Json::number_float_t /*value*/, const Json::string_t& literal) {
+        // A plain integer classified as a double overflowed the native JSON integer range.
+        oversized_integer_ = literal.find_first_of(".eE") == std::string::npos;
+        return !oversized_integer_;
     }
 
-    bool string(Json::string_t& /*value*/) { return true; }
+    bool string(Json::string_t& /*value*/) {
+        ++strings_;
+        return true;
+    }
 
     bool binary(Json::binary_t& /*value*/) { return false; }
 
@@ -188,7 +156,10 @@ public:
     }
 
     bool key(Json::string_t& key) {
-        duplicate_ |= !objects_.back().insert(std::move(key)).second;
+        ++strings_;
+        if (!objects_.back().insert(std::move(key)).second && !duplicate_ordinal_) {
+            duplicate_ordinal_ = strings_;
+        }
         return true;
     }
 
@@ -204,20 +175,26 @@ public:
     }
 
     [[nodiscard]] static std::optional<JsonIssue> check(std::string_view value) {
-        std::string syntax(value);
-        if (auto issue = mask_number_lexemes(syntax)) { return issue; }
         ArgumentJsonSyntax parser;
-        if (!Json::sax_parse(syntax, &parser)) {
-            return JsonIssue{"invalid embedded JSON syntax", parser.error_offset_};
+        if (!Json::sax_parse(value, &parser)) {
+            if (parser.oversized_integer_) {
+                return JsonIssue{"JSON integer outside native range", 0};
+            }
+            return JsonIssue{"invalid embedded JSON syntax or number", parser.error_offset_};
         }
-        if (parser.duplicate_) { return JsonIssue{"duplicate nested JSON member", 0, true}; }
+        if (parser.duplicate_ordinal_) {
+            return JsonIssue{"duplicate nested JSON member",
+                             string_offset(value, *parser.duplicate_ordinal_), true};
+        }
         return {};
     }
 
 private:
     std::vector<std::set<std::string>> objects_;
+    std::optional<std::size_t> duplicate_ordinal_;
     std::size_t error_offset_ = 0;
-    bool duplicate_           = false;
+    std::size_t strings_      = 0;
+    bool oversized_integer_   = false;
 };
 
 bool valid_utf8(std::string_view bytes) {
@@ -575,8 +552,12 @@ OutputParser::Scan OutputParser::scan_block(OutputPublication& out) {
                                                 : ToolGrammarIssue::FramingMismatch);
                 }
             }
+            // Structural validation uses the wire spelling; publication uses the same decoded
+            // JSON values as echoed tool history, including its native integer and double types.
             block_calls_.push_back(
-                ToolCall{.id = {}, .name = call_name_, .arguments_json = std::move(arguments)});
+                ToolCall{.id             = {},
+                         .name           = call_name_,
+                         .arguments_json = dump_python_json(parse_python_json(arguments))});
             block_state_ = BlockState::ExpectInvoke;
             break;
         }
