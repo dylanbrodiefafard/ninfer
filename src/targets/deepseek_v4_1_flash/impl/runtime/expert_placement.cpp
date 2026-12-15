@@ -924,7 +924,22 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
                              : "symmetric-mirrors";
 #    endif
     std::array<std::size_t, 3> records{};
-    for (const auto tier : pair.tiers) { ++records.at(static_cast<std::size_t>(tier)); }
+    for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+        std::array<std::size_t, 3> layer_records{};
+        const auto base = static_cast<std::size_t>(layer) * kExperts;
+        for (const auto tier : std::span{pair.tiers}.subspan(base, kExperts)) {
+            ++layer_records.at(static_cast<std::size_t>(tier));
+        }
+        const auto bytes = static_cast<unsigned long long>(record_bytes(layer));
+        for (std::size_t role = 0; role < records.size(); ++role) {
+            records[role] += layer_records[role];
+        }
+        std::fprintf(
+            stderr,
+            "deepseek expert owner layer=%d primary=%zu/%lluB hot=%zu/%lluB cold=%zu/%lluB\n",
+            layer, layer_records[0], layer_records[0] * bytes, layer_records[1],
+            layer_records[1] * bytes, layer_records[2], layer_records[2] * bytes);
+    }
     std::fprintf(stderr,
                  "deepseek expert owner map=%s primary=%zu/%lluB hot=%zu/%lluB cold=%zu/%lluB\n",
                  map_id, records[0], static_cast<unsigned long long>(pair.bytes[0]), records[1],
