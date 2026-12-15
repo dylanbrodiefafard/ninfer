@@ -1533,7 +1533,10 @@ private:
                 recovery_exhausted(request, std::string(detail));
             }
         };
+        // An already isolated history edit stays disposable even when funding cannot retire
+        // its active lane until a replacement fits.
         auto execution                      = request->options.execution;
+        execution.cache_write               = execution.cache_write && !request->edited_tool_retry;
         execution.requested_output_tokens   = request->budget->remaining();
         execution.reservation_window_tokens = 8192;
         // Keep the request's reuse setting. capture stays off so a retry does not
@@ -1647,8 +1650,10 @@ private:
                         !execution.cache_write || lane_plan->summary().reusable_prompt_tokens == 0;
                 }
                 if (isolate_tool_retry) {
-                    execution.cache_write = false;
-                    base          = instance_.program->plan_request_base(*spliced, execution);
+                    if (execution.cache_write) {
+                        execution.cache_write = false;
+                        base = instance_.program->plan_request_base(*spliced, execution);
+                    }
                     lane_retained = false;
                     lane_plan.reset();
                 }
@@ -1928,12 +1933,23 @@ private:
         if (!request->guard_repeated_reasoning || clean_retries_forbidden(*request)) {
             return false;
         }
+        if (reason == FinishReason::OutputLimit || reason == FinishReason::ContextCapacity) {
+            // A terminal preview clears the pending close; the current attempt's ledger
+            // still tells us whether the reasoning cap coincided with the length limit.
+            const auto limit = request->output.reasoning_limit_stats();
+            if (limit.budget_tokens != 0 && limit.used_tokens >= limit.budget_tokens) {
+                return false;
+            }
+        }
         const bool detected   = request->reasoning_cycle.detected();
         const auto exclusions = request->attempt_cycle_exclusions;
-        if (reason == FinishReason::None && request->output.reasoning_limit_forced_close_token()) {
-            // At the cap, even one committed cycle exclusion is enough to prefer a clean
-            // retry, but an unavailable retry must not prevent the forced close.
-            if ((!detected && exclusions == 0) || !request->recovery_context ||
+        const auto close      = request->output.reasoning_limit_forced_close_token();
+        if (reason == FinishReason::None && close) {
+            // The cap lowers the evidence threshold, but the native close still wins if
+            // the caller stops on it or a replacement cannot be funded.
+            const auto& stops = request->options.stop.token_ids;
+            if (std::find(stops.begin(), stops.end(), *close) != stops.end() ||
+                (!detected && exclusions == 0) || !request->recovery_context ||
                 !request->content.empty() || request->tool_escalation ||
                 request->recovery.attempts >= maximum_recovery_attempts() ||
                 request->budget->remaining() == 0) {
@@ -2436,6 +2452,11 @@ private:
         }
     }
 
+    [[nodiscard]] static bool has_settled_decode(const Request& request) noexcept {
+        // A pre-close retry pauses decode without retiring the active Program lane.
+        return request.decode_ready || request.retry_before_forced_close;
+    }
+
     void cancel_lane(std::uint32_t lane) {
         const std::shared_ptr<Request> request = slots_[lane];
         if (copy_hold_ && copy_hold_->lane == lane) { drain_copy_hold_before_abort(); }
@@ -2443,7 +2464,7 @@ private:
             complete_cancelled(request);
             return;
         }
-        if (request->decode_ready) {
+        if (has_settled_decode(*request)) {
             if (!instance_.program->retain_reusable_lane(lane)) {
                 instance_.program->abort_lane(lane);
             }
@@ -2469,7 +2490,7 @@ private:
                 continue;
             }
             detail::run_secondary_cleanup([&] {
-                if (request->decode_ready) {
+                if (has_settled_decode(*request)) {
                     (void)instance_.program->retain_reusable_lane(lane);
                 } else {
                     (void)instance_.program->revert_cancelled_prefill_lane(lane);
