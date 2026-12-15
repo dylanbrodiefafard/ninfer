@@ -14,25 +14,27 @@ and the same optimized build options. Verify that provenance before the run. If 
 use the separate CPU build window with all GPUs hidden, wait for no ninja/nvcc/cicc, and build at
 `nice -n 19`, `-j 4`. The GPU gate does not build or take the build lock.
 
-From the S33 host worktree, use an existing public CPython 3.12 checkout and local Python with
-NumPy and `regex`. Do not download model data. The comparator uses the existing container-visible
-`/ai/venv/bin/python3` with NumPy; verify it before reserving the GPUs.
+From the S33 host worktree, use public CPython 3.12 sources and a local Python with NumPy and
+`regex` for panel generation. Do not download model data. Reference generation needs NumPy and
+PyTorch (the `.ninfer` reader imports PyTorch); it does not need `regex` when fed token IDs. The
+comparator uses the existing container-visible `/ai/venv/bin/python3`.
 
 ```bash
 set -euo pipefail
 export CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES=
-export OPENBLAS_NUM_THREADS=8 OMP_NUM_THREADS=8
+# The reference already fans out routed experts across eight workers.
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 : "${CPYTHON312:?path to a local CPython 3.12 source checkout}"
 : "${S33_PY:?absolute path to the Python with NumPy and regex}"
-docker exec -e CUDA_VISIBLE_DEVICES= -e HIP_VISIBLE_DEVICES= -e ROCR_VISIBLE_DEVICES= \
-  ninfer-builder-dual-gpu /ai/venv/bin/python3 -I -c 'import numpy'
+ref_py=$HOME/ai/venv/bin/python3
+"$ref_py" -I -c 'import numpy, torch'
 assets=$HOME/ai/deepseek-v4.1-flash-ninfer
 gguf=$HOME/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf
 w=$PWD/out/tmp-s33/gpu
 mkdir -p "$w/ref"
-"$S33_PY" -I out/tmp-s33/panels.py "$gguf" "$CPYTHON312" "$w/panels"
+nice -n 19 "$S33_PY" -I out/tmp-s33/panels.py "$gguf" "$CPYTHON312" "$w/panels"
 for profile in exact ref_fp8; do
-  nice -n 19 "$S33_PY" -I -c \
+  nice -n 19 "$ref_py" -I -c \
     'import os,runpy,sys; sys.path.insert(0,os.getcwd()); runpy.run_module("tools.reference.deepseek_v4_1_flash.forward",run_name="__main__")' \
     --gguf-dir "$gguf" --token-ids "$w/panels/split4146.json" --replay-prompt 4146 \
     --profile "$profile" --matmul-dtype float32 --threads 8 \
@@ -43,27 +45,30 @@ done
 
 Retain the same local panel files for both arms. The state tap panel straddles a 4,096-column
 encoder boundary (78 + 50 tail rows). Move an old `out/tmp-s33/gpu/run/` aside before a fresh run.
+From the host, `python3 -I out/tmp-s33/gpu_run.py --dry-run` checks the builder's loopback port,
+input files, executables, comparator imports and CTest discovery with all GPUs hidden and no locks
+taken. It does not check hardware idleness or execute any GPU gate.
 
 ## One exclusive GPU window
 
-From the **host**, run the following single command. The host idle preflight needs noninteractive
-`sudo` to see other users' and containers' GPU file descriptors; authorize it before entering the
-window. GPU work runs as the builder's normal user. Do not issue an independent `docker exec` for
-another stage. If adapting a `docker exec` command to read a heredoc, it needs `-i` to forward stdin
-(`-t` is not a substitute).
+From the **host**, run the following single command. The host idle preflight needs no `sudo`.
+Do not issue an independent `docker exec` for another stage.
 
 ```bash
 python3 -I out/tmp-s33/gpu_run.py
 ```
 
 The launcher takes the 5090 queue lock, then the R9700 coordination lock, via
-[`locked_exec.py`](../tmp-placement-ab/locked_exec.py). While both are held it checks the selected
-5090's compute processes and utilization, each selected R9700's busy counter, and host GPU device
-file descriptors (conservatively including all KFD clients). An occupied lock or device aborts;
-never stop the existing owner. The container inherits the **locked file descriptions**, not just
-lock names. One absolute monotonic deadline starts at host entry and bounds the lock handoff and
-Docker client wait. The container supervisor starts the whole gate in a private session and process
-group (`setsid`). On interruption, failure, host disconnect, or 16 seconds before the deadline, it
+[`locked_exec.py`](../tmp-placement-ab/locked_exec.py). While both are held it samples once per
+second on the host: the 5090 must have no `nvidia-smi` compute processes and utilization at most
+5%; each R9700 must have `gpu_busy_percent` at most 5 and `mem_info_vram_used` below 1 GiB. Any busy
+sample resets the five-second idle interval. An occupied lock, unavailable telemetry, or no idle
+interval within 30 seconds aborts. Counters are not a GPU file-descriptor audit; start only after
+the production reservation is released, and never stop an existing owner. The container inherits
+the **locked file descriptions**, not just lock names. One absolute monotonic deadline starts at
+host entry and bounds the lock handoff and Docker client wait. The container supervisor starts the
+whole gate in a private session and process group (`setsid`). On interruption, failure, host
+disconnect, or 16 seconds before the deadline, it
 signals the group (up to 8 seconds for TERM, then up to 7 seconds for KILL). It does not reap the
 leader before the last group signal, so the PGID cannot be reused. As a child subreaper it keeps
 the reservation until the group has settled, even if the Docker client has disconnected. If a
