@@ -213,10 +213,14 @@ of a declared name cannot take the additional-property transition. Objects admit
 names and nested JSON keys must be unique within their object. The parser rejects mask-admitted
 duplicates before publication, including keys written with different JSON escapes.
 Completed-argument validation checks the remaining raw Unicode-scalar length bounds. `pattern`
-uses XGrammar's regex dialect on the decoded string. Search padding applies only when all
-anchors are at top-level alternative boundaries (a leading `^` or trailing unescaped `$`);
-each such alternative is padded independently on its unanchored sides. A pattern with an
-anchor elsewhere, including inside a group, uses a whole-value match without search padding.
+uses XGrammar's regex dialect on the decoded string. Top-level alternatives may have a leading
+`^` or trailing `$`; each alternative is searched independently on its unanchored sides. A
+pattern consisting of one unquantified group with a leading `^` and trailing `$` in its body
+(e.g. `(?:^ready$)`) matches the whole value, with no other anchors allowed in the group.
+Escaped `\^` and `\$` and characters inside character classes are not anchors. All other anchor
+placements (e.g. `(?:^ready$)+`, nested groups, or lookarounds) are rejected when the tool
+grammar is compiled. Chat Completions, Responses, and Anthropic Messages return HTTP 400 with
+the tool, parameter, and reason, without starting generation.
 Recognized `format` assertions (such as `email`,
 `date-time`, and `uuid`) match the whole decoded string, including inside JSON, and cannot be
 combined with a string pattern or length bound. DeepSeek relaxes unknown format names before
