@@ -882,7 +882,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 [&req] { return req.is_connection_alive && !req.is_connection_alive(); },
                 recovery_callback(log_context.id));
             const CompletionUsage usage{outcome.prompt_tokens, outcome.completion_tokens,
-                                        outcome.metrics.reasoning_limit};
+                                        outcome.metrics.reasoning_limit, outcome.metrics.recovery};
             const char* stop_reason =
                 messages_stop_reason(outcome.finish_reason, !outcome.tool_calls.empty());
             const std::string response_body = make_messages_response(
@@ -1008,7 +1008,8 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                     messages_stop_reason(outcome.finish_reason, !outcome.tool_calls.empty());
                 write_stream_item(sink, *stream,
                                   make_message_delta(stop_reason, outcome.completion_tokens,
-                                                     outcome.metrics.reasoning_limit));
+                                                     outcome.metrics.reasoning_limit,
+                                                     outcome.metrics.recovery));
                 write_stream_item(sink, *stream, make_message_stop());
                 record_generation(log_context, std::move(outcome), generation_tools,
                                   generation_capture, generation_media, generation_started);

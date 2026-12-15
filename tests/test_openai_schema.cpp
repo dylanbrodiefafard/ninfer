@@ -410,17 +410,21 @@ int test_reasoning_effort() {
                               default_server(), effort_capabilities());
                       }),
                       "disabled thinking accepted a cap");
-    CompletionUsage capped_usage{
-        1,
-        4,
-        {.budget_tokens = 4096, .used_tokens = 4096, .forced_closes = 1, .limit_reached = true}};
+    CompletionUsage capped_usage{1,
+                                 4,
+                                 {.budget_tokens        = 4096,
+                                  .used_tokens          = 4096,
+                                  .prior_attempt_tokens = 200,
+                                  .forced_closes        = 1,
+                                  .limit_reached        = true}};
     capped_usage.reasoning_limit.forced_tokens.push_back(
         {.generated_token_index = 3, .token = 42, .target_logprob = -2.5F});
     const Json capped_wire = Json::parse(
         make_chat_completion_response("id", "m", 0, "answer", "trace", "stop", capped_usage));
-    failures +=
-        check(capped_wire.at("usage").at("ninfer").at("reasoning_limit").at("forced_closes") == 1,
-              "Chat cap diagnostics missing from usage");
+    const auto& limit = capped_wire.at("usage").at("ninfer").at("reasoning_limit");
+    failures += check(limit.at("forced_closes") == 1 && limit.at("used_tokens") == 4096 &&
+                          limit.at("total_used_tokens") == 4296,
+                      "Chat usage conflated the current reasoning allowance with cumulative work");
 
     const auto& forced =
         capped_wire.at("usage").at("ninfer").at("reasoning_limit").at("forced_tokens")[0];
@@ -431,10 +435,22 @@ int test_reasoning_effort() {
     ApiError failed;
     failed.code            = "recovery_exhausted";
     failed.reasoning_limit = capped_usage.reasoning_limit;
+    failed.recovery        = {.outcome  = ninfer::RecoveryOutcome::Exhausted,
+                              .cause    = "tool_loop_escalation",
+                              .period   = 2,
+                              .count    = 6,
+                              .attempts = 1};
     const Json failed_wire = Json::parse(make_error_body(failed));
     failures +=
         check(failed_wire.at("error").at("ninfer").at("reasoning_limit").at("used_tokens") == 4096,
               "failed request lost reasoning policy ledger");
+    failures += check(failed_wire.at("error").at("ninfer").at("recovery") ==
+                          Json{{"outcome", "exhausted"},
+                               {"cause", "tool_loop_escalation"},
+                               {"period", 2},
+                               {"count", 6},
+                               {"attempts", 1}},
+                      "Chat error lost terminal recovery metadata");
     ninfer::RequestError request_error(ninfer::RequestErrorKind::RecoveryExhausted, "capped");
     request_error.set_reasoning_limit(capped_usage.reasoning_limit);
     failures += check(request_error.reasoning_limit().forced_tokens.size() == 1,
@@ -1081,7 +1097,11 @@ int test_response_serialization() {
     failures += check(decode_eval_tokens(0) == 0 && decode_eval_tokens(1) == 0 &&
                           decode_eval_tokens(2) == 1,
                       "decode_eval_tokens is max(0, n-1)");
-    ninfer::GenerationRecoveryStats recovery{.attempts             = 1,
+    ninfer::GenerationRecoveryStats recovery{.outcome  = ninfer::RecoveryOutcome::ToolFreeAnswer,
+                                             .cause    = "tool_loop_escalation",
+                                             .period   = 2,
+                                             .count    = 6,
+                                             .attempts = 1,
                                              .discarded_tool_calls = 1,
                                              .prefill_samples      = 1,
                                              .prefill_tokens       = 7,
@@ -1095,12 +1115,26 @@ int test_response_serialization() {
         recovered_response.at("usage").at("prompt_tokens_details").at("ninfer");
     failures += check(recovered.predicted_n == 6 && recovery_details.at("decode").at("tokens") == 6,
                       "recovery prefill samples were counted as decode tokens");
+    const auto usage_chunk =
+        parse_sse(make_chat_chunk_usage("id", "m", 1, CompletionUsage{10, 8}, &recovered));
+    const auto& terminal = recovery_details.at("recovery");
+    failures +=
+        check(terminal.at("outcome") == "tool_free_answer" &&
+                  terminal.at("cause") == "tool_loop_escalation" && terminal.at("period") == 2 &&
+                  terminal.at("count") == 6 && terminal.at("attempts") == 1 &&
+                  usage_chunk.at("usage").at("prompt_tokens_details").at("ninfer").at("recovery") ==
+                      terminal,
+              "Chat terminal stream and response disagree on tool-free recovery");
     failures += check(recovered_response.at("usage").at("completion_tokens") == 8 &&
                           recovery_details.at("recovery").at("prefill_tokens") == 7 &&
                           recovery_details.at("recovery").at("prefill_ms") == 200.0 &&
                           recovery_details.at("recovery").at("tool_free_retry") == true &&
                           recovered_response.at("choices").at(0).at("finish_reason") == "stop",
                       "recovery work was hidden or changed the completion ledger");
+    recovery.outcome                    = ninfer::RecoveryOutcome::Retried;
+    recovery.cause                      = "repeated_reasoning";
+    recovery.period                     = 0;
+    recovery.count                      = 0;
     recovery.tool_free_retry            = false;
     recovery.discarded_tool_calls       = 0;
     recovery.discarded_reasoning_tokens = 5;

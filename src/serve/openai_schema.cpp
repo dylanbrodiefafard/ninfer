@@ -675,20 +675,23 @@ Json usage_to_json(const CompletionUsage& usage, const CompletionTimings* timing
           {"ms", json_decimal3(timings->predicted_ms)},
           {"tok_s", json_decimal3(timings->predicted_per_second)},
           {"ms_per_token", json_decimal3(timings->predicted_per_token_ms)}}}};
-    if (timings->recovery.discarded_tool_calls != 0 ||
-        timings->recovery.discarded_reasoning_tokens != 0 ||
-        timings->recovery.discarded_content_tokens != 0 || timings->recovery.framing_repairs != 0) {
-        const auto& recovery = timings->recovery;
-        ninfer["recovery"]   = {{"attempts", recovery.attempts},
-                                {"discarded_tool_calls", recovery.discarded_tool_calls},
-                                {"discarded_reasoning_tokens", recovery.discarded_reasoning_tokens},
-                                {"framing_repairs", recovery.framing_repairs},
-                                {"discarded_content_tokens", recovery.discarded_content_tokens},
-                                {"tool_free_retry", recovery.tool_free_retry},
-                                {"prefill_tokens", recovery.prefill_tokens},
-                                {"prefill_samples", recovery.prefill_samples},
-                                {"prepare_ms", json_decimal3(recovery.prepare_seconds * 1000.0)},
-                                {"prefill_ms", json_decimal3(recovery.prefill_seconds * 1000.0)}};
+    const auto& recovery = timings->recovery;
+    auto recovery_json   = recovery_outcome_json(recovery);
+    if (!recovery_json.is_null() || recovery.discarded_tool_calls != 0 ||
+        recovery.discarded_reasoning_tokens != 0 || recovery.discarded_content_tokens != 0 ||
+        recovery.framing_repairs != 0) {
+        recovery_json.update(
+            Json{{"attempts", recovery.attempts},
+                 {"discarded_tool_calls", recovery.discarded_tool_calls},
+                 {"discarded_reasoning_tokens", recovery.discarded_reasoning_tokens},
+                 {"framing_repairs", recovery.framing_repairs},
+                 {"discarded_content_tokens", recovery.discarded_content_tokens},
+                 {"tool_free_retry", recovery.tool_free_retry},
+                 {"prefill_tokens", recovery.prefill_tokens},
+                 {"prefill_samples", recovery.prefill_samples},
+                 {"prepare_ms", json_decimal3(recovery.prepare_seconds * 1000.0)},
+                 {"prefill_ms", json_decimal3(recovery.prefill_seconds * 1000.0)}});
+        ninfer["recovery"] = std::move(recovery_json);
     }
     if (timings->kv_ram_save_ms != 0.0 || timings->kv_ram_load_ms != 0.0) {
         ninfer["kv_ram"] = {{"save_ms", json_decimal3(timings->kv_ram_save_ms)},
@@ -901,6 +904,32 @@ std::optional<std::uint32_t> parse_thinking_token_budget(const Json& value,
     return static_cast<std::uint32_t>(budget);
 }
 
+Json recovery_outcome_json(const ninfer::GenerationRecoveryStats& recovery) {
+    const auto outcome = [&]() -> std::string_view {
+        switch (recovery.outcome) {
+        case RecoveryOutcome::None:
+            return {};
+        case RecoveryOutcome::Nudged:
+            return "nudged";
+        case RecoveryOutcome::AffirmedRepeat:
+            return "affirmed_repeat";
+        case RecoveryOutcome::ToolFreeAnswer:
+            return "tool_free_answer";
+        case RecoveryOutcome::Retried:
+            return "retried";
+        case RecoveryOutcome::Exhausted:
+            return "exhausted";
+        }
+        throw std::logic_error("invalid recovery outcome");
+    }();
+    if (outcome.empty()) { return nullptr; }
+    return Json{{"outcome", outcome},
+                {"cause", recovery.cause},
+                {"period", recovery.period},
+                {"count", recovery.count},
+                {"attempts", recovery.attempts}};
+}
+
 Json reasoning_limit_json(const ninfer::ReasoningLimitStats& stats) {
     Json forced = Json::array();
     for (const auto& token : stats.forced_tokens) {
@@ -913,6 +942,7 @@ Json reasoning_limit_json(const ninfer::ReasoningLimitStats& stats) {
     return Json{
         {"budget_tokens", stats.budget_tokens == 0 ? Json(nullptr) : Json(stats.budget_tokens)},
         {"used_tokens", stats.used_tokens},
+        {"total_used_tokens", stats.total_used_tokens()},
         {"forced_closes", stats.forced_closes},
         {"budget_retries", stats.retries},
         {"limit_reached", stats.limit_reached},
@@ -1181,6 +1211,9 @@ std::string make_error_body(const ApiError& error) {
     err["code"]  = error.code.empty() ? Json(nullptr) : Json(error.code);
     if (error.reasoning_limit.budget_tokens != 0) {
         err["ninfer"]["reasoning_limit"] = reasoning_limit_json(error.reasoning_limit);
+    }
+    if (auto recovery = recovery_outcome_json(error.recovery); !recovery.is_null()) {
+        err["ninfer"]["recovery"] = std::move(recovery);
     }
     return Json{{"error", err}}.dump();
 }

@@ -625,7 +625,8 @@ substantial reasoning matches in every phase and in the proposal. A single-call 
 a 64-word passage; multi-round cycles require a whole match of at least 64 words. A single
 multi-call round requires a whole match or one contiguous passage of at least 1,024 words covering
 at least seven eighths of both rounds. Each maximal run of ASCII digits in reasoning is one
-placeholder; arguments and results are not normalized.
+placeholder; arguments and results are not normalized. Overlapping proofs are matched to the
+actual proposal; a matching escalation takes precedence over weaker evidence.
 
 At three to five identical cycles, a one-time nudge tells the model how many times the same calls
 returned identical results and asks it to take the next step. If the retry repeats the batch, the
@@ -636,11 +637,13 @@ tries once with tools disabled. It asks for a text answer using the results alre
 the token grammar admits no tool-call block. A completed text answer is an ordinary assistant turn
 with `finish_reason: "stop"` in Chat Completions; tools are not executed by recovery.
 
-A tool-loop retry removes reasoning from the proved trailing cycles and the failed attempt, retains
-earlier reasoning as allowed by the native template, and adds feedback that the rejected batch was
-not executed. Actual tool results and earlier retry feedback remain. Qwen and Flash-Next can save an
-image at the longest unchanged token prefix when prefill traverses it. A retry reuses only a matching
-complete continuation, not KV after the reasoning edit. All attempts share the original output
+The first nudge appends native rejected-call feedback and keeps historical reasoning. When the
+native render still matches the turn checkpoint, this means only a short suffix prefill rather
+than recomputing the affected history. Reasoning-backed retries and tool-free escalation remove
+reasoning from the selected proof's trailing cycles. All retries omit the failed attempt from the
+prompt, retain actual tool results and earlier recovery feedback, and reuse only exact matching
+continuations. Qwen and Flash-Next can capture a rewrite image before the potential edits; without
+one, an edit can require a long prefill from an older checkpoint or from scratch. All attempts share the original output
 budget and resource entitlement. Already streamed reasoning and prose remain visible, but rejected
 calls are never published. A novel valid call is not a guarantee of progress.
 
@@ -669,18 +672,19 @@ the retry prompt. Already streamed reasoning remains visible, separated from
 the retry by a blank line, and charged to
 completion usage. The ordinary retry budget is two attempts; tool-cycle recovery can use one
 final intervention after those two. Requests with media, raw output or disabled thinking do not
-use reasoning retries.
+use reasoning retries; parsed thinking with media can still use one-token cycle escape.
 
 `deepseek-v4.1-flash/gsq-rco-coder` runs the same recovery in its native chat format. A retry
 closes the open turn as an assistant turn with empty reasoning and content (`</think>` and the
 end-of-sentence token); a duplicate-tool retry closes it with the rejected DSML call batch, each
 call answered by a `<tool_result>` feedback block in the following user turn, and a reasoning
 retry appends the engine notice as a mid-conversation system turn. The generation header
-follows. A duplicate-tool retry re-renders the edited conversation in the native DSML format.
+follows. Rejected tool batches and their feedback re-render in the native DSML format.
 A notice-only retry can keep its source prompt: without tools or preserved reasoning, the failed
 turn's header becomes the closed `<｜Assistant｜></think>` the encoder gives an assistant turn
 before the notice (a conversation ending with tool results keeps the reasoning-kept splice).
-A notice-only retry normally resumes at the turn checkpoint (the prompt's last position minus one).
+A notice-only retry or first polling nudge normally resumes at the turn checkpoint (the prompt's
+last position minus one).
 If a cycle edit changes tokens before that checkpoint, the retry uses an older matching RAM or SSD
 image if available, or prefills cold. It runs on a disposable branch, keeping the original lane and
 its turn checkpoint for the client's unedited next turn when a spare lane and enough KV pages are
@@ -696,13 +700,23 @@ If a repeated-reasoning or framing retry cannot recover, or the final tool-free 
 complete a text answer, the request fails with `generation_recovery_exhausted` (`server_error`,
 HTTP 500 before streaming headers, or the protocol's stream error after headers). A retry that
 cannot preserve the remaining output budget or fit the reserved resources also fails. A forced
-reasoning close preserves that attempt's analysis and prevents clean retries; a proved tool loop
-eligible for terminal tool-free escalation can still proceed directly to text. The engine remains
-available. Vendor usage at `prompt_tokens_details.ninfer.recovery` reports attempts, discarded
-calls, `discarded_reasoning_tokens` (omitted internally, not retracted), additional prefill
-tokens/samples, preparation/prefill milliseconds, and whether a `tool_free_retry` started.
-Completion usage includes tokens spent on discarded attempts; original prompt usage is
-unchanged. Raw output does not use internal recovery.
+reasoning close preserves published analysis and prevents ordinary clean retries and the polling
+nudge. The only exception is terminal tool-free escalation, which proceeds directly to text but
+keeps the request-wide forced-close record and still needs the remaining original budget. The
+engine remains available. Resending the same input blindly after exhaustion may hit the same proof.
+
+Recovery augments terminal metadata without changing standard stop reasons or usage counts:
+`usage.prompt_tokens_details.ninfer.recovery` in Chat Completions (including final streamed
+usage), `usage.ninfer.recovery` in Responses and Anthropic Messages (in streaming Responses'
+terminal `response` and in Anthropic's `message_delta`), and `error.ninfer.recovery` on recovery
+errors. `outcome` is `nudged` (a nudge ran), `affirmed_repeat` (a nudged repeat was published),
+`tool_free_answer` (terminal escalation completed a text answer), `retried` (another replacement
+ran), or `exhausted`. The accompanying `cause` identifies the intervention, `period` and `count`
+identify the selected proof (zero without a tool proof; count saturates at six), and `attempts`
+counts started replacements. No outcome is a claim that the task progressed. Chat Completions
+also reports discarded calls and reasoning, extra prefill tokens/samples and milliseconds, and
+whether a `tool_free_retry` started. Completion usage includes tokens spent on discarded
+attempts; original prompt usage is unchanged. Raw output does not use internal recovery.
 
 For an unintervened diagnostic baseline, launch with `--no-generation-recovery`.
 This startup-only option disables both repetition-driven token exclusions and internal
@@ -725,9 +739,12 @@ requests on all three HTTP surfaces. `retry_triggered` identifies causes such as
 error. `finished` reports the terminal outcome (including cancellation or output limits),
 not a claim that the task succeeded. Records include started attempt count,
 cumulative discarded reasoning/tool counts, generated tokens and remaining output budget.
-`cycle_exclusion` means one root-token exclusion was armed for sampling, not that a retry
-occurred or that it changed the counterfactual draw. To bound traffic these records appear
-at counts 1, 2, 4, 8, ...; terminal recovery records include the exact cumulative count.
+`cycle_exclusion` means a round with one armed root-token exclusion committed, not that a retry
+occurred or that it changed the counterfactual draw. Events sample request-wide powers of two
+and the first, tenth and twentieth exclusions in each attempt. Recovery records carry the exact
+current `attempt_cycle_exclusions` and `exclusion_1`, `exclusion_10`, `exclusion_20` (one-based
+positions in cumulative generated tokens; zero if not yet reached). Retry-trigger and terminal
+records close out each attempt's count; `cycle_exclusions` is request-wide.
 These diagnostics contain no prompt, reasoning, tool arguments, or token text, and never
 enter HTTP model-output chunks. Tool grammar is continuously enforced rather than a
 recovery trigger; its normal operation does not emit recovery events.
@@ -931,7 +948,14 @@ output/context ceilings retain precedence. A policy-forced close consumes comple
 and carries intervention provenance; it is not a naturally sampled close. The private Retry
 comparator remains separate and bounded.
 
-Final usage adds `ninfer.reasoning_limit` when a cap is active on all three protocols, including final streaming usage: `budget_tokens`, `used_tokens` (the final attempt), `forced_closes`, `budget_retries`, and `limit_reached` (request-wide intervention data). This policy count is distinct from standard reasoning-token usage. Request logs record the resolved cap (null for unlimited) and source parameter; completion logs and process metrics expose intervention accounting. Proxies may discard vendor usage fields, so resolved request diagnostics establish whether forwarding worked.
+Final usage adds `ninfer.reasoning_limit` when a cap is active on all three protocols, including
+final streaming usage. `budget_tokens` is the allowance and `used_tokens` is the charge to that
+allowance in the current attempt. `total_used_tokens` adds policy-counted work across all attempts,
+including discarded ones; the Prometheus `ninfer_reasoning_limit_tokens_total` counter aggregates
+that total. This policy count is distinct from standard reasoning-token usage. `forced_closes`,
+`budget_retries`, and `limit_reached` also report request-wide intervention data. Request logs
+record the resolved cap (null for unlimited) and source parameter. Proxies may discard vendor
+usage fields, so resolved request diagnostics establish whether forwarding worked.
 
 Reasoning-limit diagnostics also include `forced_tokens`, a separate framing provenance list with `generated_token_index`, `token`, `policy_forced=true`, and `target_logprob`. The index refers to the request's cumulative generated-token sequence, including discarded attempts. The logprob is the original unmasked target value when requested and available; otherwise it is null. These framing records do not appear as answer/reasoning channel logprobs and never report masked probability one as model confidence. Errors ending admitted requests retain the current attempt's policy count and request-wide intervention data under `error.ninfer.reasoning_limit`, in request-error logs, and in process counters.
 

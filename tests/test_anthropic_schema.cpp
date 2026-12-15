@@ -730,7 +730,24 @@ int test_streaming_events() {
 
     const ninfer::ReasoningLimitStats cap{
         .budget_tokens = 4096, .used_tokens = 4096, .forced_closes = 1, .limit_reached = true};
-    const Json mdelta = parse_sse(make_message_delta("tool_use", 5, cap), &type);
+    const ninfer::GenerationRecoveryStats recovery{.outcome =
+                                                       ninfer::RecoveryOutcome::AffirmedRepeat,
+                                                   .cause    = "tool_loop_nudge",
+                                                   .period   = 1,
+                                                   .count    = 3,
+                                                   .attempts = 1};
+    const Json mdelta = parse_sse(make_message_delta("tool_use", 5, cap, recovery), &type);
+    const Json expected{{"outcome", "affirmed_repeat"},
+                        {"cause", "tool_loop_nudge"},
+                        {"period", 1},
+                        {"count", 3},
+                        {"attempts", 1}};
+    const Json whole = Json::parse(make_messages_response(
+        "msg_nudge", "m", "", "", {call}, "tool_use", CompletionUsage{1, 5, cap, recovery}));
+    failures += check(mdelta.at("usage").at("ninfer").at("recovery") == expected &&
+                          whole.at("usage").at("ninfer").at("recovery") == expected &&
+                          whole.at("stop_reason") == "tool_use",
+                      "Messages recovery outcome lost the affirmed tool repeat");
     failures +=
         check(mdelta.at("usage").at("ninfer").at("reasoning_limit").at("forced_closes") == 1,
               "Anthropic streaming reasoning cap usage missing");
@@ -764,9 +781,19 @@ int test_count_tokens_and_error() {
         check(body.at("error").at("message") == "missing or invalid API key", "error message");
 
     ApiError server;
-    server.status          = 500;
-    server.message         = "boom";
-    const Json server_body = Json::parse(make_messages_error_body(server));
+    server.status           = 500;
+    server.message          = "boom";
+    server.recovery         = {.outcome  = ninfer::RecoveryOutcome::Exhausted,
+                               .cause    = "tool_loop_escalation",
+                               .period   = 1,
+                               .count    = 6,
+                               .attempts = 1};
+    const Json server_body  = Json::parse(make_messages_error_body(server));
+    const Json stream_error = parse_sse(messages_sse_error_event(server));
+    failures +=
+        check(server_body.at("error").at("ninfer").at("recovery").at("outcome") == "exhausted" &&
+                  stream_error == server_body,
+              "Messages lost exhaustion metadata");
     failures += check(server_body.at("error").at("type") == "api_error", "500 -> api_error");
 
     std::string type;

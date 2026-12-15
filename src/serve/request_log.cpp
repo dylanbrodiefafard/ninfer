@@ -412,6 +412,10 @@ std::string format_recovery_event(std::uint64_t request_id, const ninfer::Recove
     std::ostringstream out;
     out << "[req " << request_id << "] recovery event=" << stage << " cause=" << event.cause
         << " attempts=" << event.attempts << " cycle_exclusions=" << event.cycle_exclusions
+        << " attempt_cycle_exclusions=" << event.attempt_cycle_exclusions
+        << " exclusion_1=" << event.exclusion_positions[0]
+        << " exclusion_10=" << event.exclusion_positions[1]
+        << " exclusion_20=" << event.exclusion_positions[2]
         << " discarded_tool_calls=" << event.discarded_tool_calls
         << " discarded_reasoning_tokens=" << event.discarded_reasoning_tokens
         << " framing_repairs=" << event.framing_repairs
@@ -428,7 +432,7 @@ std::string format_recovery_event(std::uint64_t request_id, const ninfer::Recove
         out << " thinking=" << (*event.enable_thinking ? "on" : "off");
     }
     if (event.kind == ninfer::RecoveryEventKind::CycleExclusion) {
-        out << " action=exclude_one_root_token log_cadence=powers_of_two";
+        out << " action=exclude_one_root_token";
     }
     return out.str();
 }
@@ -845,13 +849,15 @@ const char* recovery_event_kind_name(ninfer::RecoveryEventKind kind) {
 std::string format_recovery_event_json(const std::string& server_instance_id,
                                        std::uint64_t timestamp_unix_ms, std::uint64_t request_id,
                                        const ninfer::RecoveryEvent& event) {
-    Json record                    = event_base(server_instance_id, timestamp_unix_ms, "recovery");
-    record["request"]              = Json{{"id", request_id}};
-    record["kind"]                 = recovery_event_kind_name(event.kind);
-    record["cause"]                = event.cause;
-    record["attempts"]             = event.attempts;
-    record["cycle_exclusions"]     = event.cycle_exclusions;
-    record["discarded_tool_calls"] = event.discarded_tool_calls;
+    Json record                = event_base(server_instance_id, timestamp_unix_ms, "recovery");
+    record["request"]          = Json{{"id", request_id}};
+    record["kind"]             = recovery_event_kind_name(event.kind);
+    record["cause"]            = event.cause;
+    record["attempts"]         = event.attempts;
+    record["cycle_exclusions"] = event.cycle_exclusions;
+    record["attempt_cycle_exclusions"]   = event.attempt_cycle_exclusions;
+    record["exclusion_positions"]        = event.exclusion_positions;
+    record["discarded_tool_calls"]       = event.discarded_tool_calls;
     record["discarded_reasoning_tokens"] = event.discarded_reasoning_tokens;
     record["framing_repairs"]            = event.framing_repairs;
     record["discarded_content_tokens"]   = event.discarded_content_tokens;
