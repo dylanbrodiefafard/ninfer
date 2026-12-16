@@ -947,6 +947,7 @@ void Program::prepare(Graph& graph, const std::function<void()>& enqueue) {
     auto& version    = graph_version(graph);
     version.last_use = ++graph_clock_;
     if (version.executable.ready()) { return; }
+    ++graph_preparations_;
     version.definition.capture(device_.stream, enqueue);
     instantiate_within_reserve(version);
 }

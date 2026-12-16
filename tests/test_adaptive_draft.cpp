@@ -958,16 +958,19 @@ void test_provisional_cell_keeps_the_smaller_sample() {
            "the second sample leaves the cell at the smaller value, Measured");
 }
 
-void test_copy_overlap_does_not_fit_round_time() {
+void test_nonsteady_rounds_do_not_fit_round_time() {
     rt::AdaptiveRoundTimeModel model;
     constexpr std::uint32_t kRows   = 4;
     constexpr std::uint32_t kLength = 512;
     using Sample                    = rt::AdaptiveTimingSample;
     for (const std::uint32_t arm : {0U, 3U}) {
-        rt::adaptive_observe_round_time(model, kRows, arm, 0.060F, kLength, Sample::KvCopyOverlap);
-        expect(rt::adaptive_round_time(model, kRows, arm, kLength).source ==
-                   rt::AdaptiveTimeSource::Unknown,
-               "a replay submitted during KV copies cannot train even the root-only arm");
+        for (const auto sample :
+             {Sample::KvCopyOverlap, Sample::GraphPreparation, Sample::Clamped}) {
+            rt::adaptive_observe_round_time(model, kRows, arm, 0.060F, kLength, sample);
+            expect(rt::adaptive_round_time(model, kRows, arm, kLength).source ==
+                       rt::AdaptiveTimeSource::Unknown,
+                   "a nonsteady round cannot train even the root-only arm");
+        }
         rt::adaptive_observe_round_time(model, kRows, arm, 0.010F, kLength, Sample::Clean);
         expect_near(rt::adaptive_round_time(model, kRows, arm, kLength).seconds, 0.010F, 1e-6F,
                     "the clean replay is the first timing sample");
@@ -1008,17 +1011,35 @@ void test_expired_cell_falls_back_to_the_model() {
            "an unknown tree arm is measured");
 }
 
-void test_seeded_timing_expires() {
+void test_timing_priors_do_not_fit_live_context() {
     rt::AdaptiveRoundTimeModel timing;
-    auto& c1          = timing.by_batch.front();
-    c1.keep_confirmed = true;
-    rt::adaptive_seed_time(c1, 7, 0.014, 4096);
-    for (int i = 0; i < 210; ++i) { rt::adaptive_observe_round_time(timing, 1, 1, 0.008F, 4096); }
-    expect(rt::adaptive_round_time(timing, 1, 7, 4096).source == rt::AdaptiveTimeSource::Measured,
-           "previously measured cell stays measured while fresh");
-    for (int i = 0; i < 900; ++i) { rt::adaptive_observe_round_time(timing, 1, 1, 0.008F, 4096); }
-    expect(rt::adaptive_round_time(timing, 1, 7, 4096).source != rt::AdaptiveTimeSource::Measured,
-           "unused seeded cell expires");
+    auto& c4               = timing.by_batch.at(3);
+    c4.fit_first_live_pair = true;
+    rt::adaptive_seed_time(c4, 1, 0.0182012);
+    rt::adaptive_seed_time(c4, 2, 0.022411);
+    const rt::AdaptiveDraftState row;
+    const std::array<const rt::AdaptiveDraftState*, 4> rows{&row, &row, &row, &row};
+    constexpr std::array row_caps{2U, 2U, 2U, 2U};
+    constexpr std::array arms{1U, 2U};
+    rt::AdaptiveBatchKState batch;
+    expect(rt::adaptive_batch_next(batch, rows, row_caps, arms, &timing, 1200, nullptr, 0.0F) ==
+                   1 &&
+               !batch.measuring,
+           "a startup prior can establish the incumbent without becoming a live observation");
+    rt::adaptive_observe_round_time(timing, 4, 1, 0.040F, 2000);
+    expect_near(rt::adaptive_round_time(timing, 4, 1, 1200).seconds, 0.040F, 1e-7F,
+                "one observation cannot fit a length slope against the prior");
+    expect_near(rt::adaptive_round_time(timing, 4, 2, 1200).seconds, 0.022411F, 1e-7F,
+                "an unseen arm keeps its prior after the first live sample of another arm");
+    rt::adaptive_observe_round_time(timing, 4, 1, 0.030F, 1600);
+    expect_near(rt::adaptive_round_time(timing, 4, 1, 1200).seconds, 0.020F, 1e-7F,
+                "two different live lengths can establish a slope");
+    expect_near(rt::adaptive_round_time(timing, 4, 2, 1200).seconds, 0.022411F, 1e-7F,
+                "an unseen arm's offline prior has no live intercept");
+    for (int i = 0; i < 1100; ++i) { rt::adaptive_observe_round_time(timing, 4, 0, 0.013F, 1600); }
+    const auto expired = rt::adaptive_round_time(timing, 4, 1, 1200);
+    expect(expired.source == rt::AdaptiveTimeSource::Prior, "an expired cell returns to its prior");
+    expect_near(expired.seconds, 0.0182012F, 1e-7F, "that prior was not modified by live data");
 }
 
 void test_chain_probe_roles() {
@@ -1101,7 +1122,7 @@ void test_tail_and_turn_evidence() {
 } // namespace
 
 int main() {
-    test_seeded_timing_expires();
+    test_timing_priors_do_not_fit_live_context();
     test_chain_probe_roles();
     test_causal_hop_pool();
     test_tail_and_turn_evidence();
@@ -1149,7 +1170,7 @@ int main() {
     test_cold_engine_runs_two_bracket_rounds_then_selects();
     test_new_batch_size_transfers_the_nearest_line();
     test_provisional_cell_keeps_the_smaller_sample();
-    test_copy_overlap_does_not_fit_round_time();
+    test_nonsteady_rounds_do_not_fit_round_time();
     test_expired_cell_falls_back_to_the_model();
     if (failures != 0) {
         std::cerr << failures << " adaptive draft host checks failed\n";

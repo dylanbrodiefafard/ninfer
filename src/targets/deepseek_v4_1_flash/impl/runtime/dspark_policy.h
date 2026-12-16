@@ -52,17 +52,36 @@ dspark_turn_prior(const runtime::AdaptiveDraftState& previous, runtime::Adaptive
     return {.law = law};
 }
 
+// An SSD restore can still scatter pages after its staged DMA transfers have drained.
+[[nodiscard]] constexpr runtime::AdaptiveTimingSample
+dspark_kv_timing_sample(std::uint64_t disk_restore_ticket, bool copy_stream_busy) noexcept {
+    return disk_restore_ticket != 0 || copy_stream_busy
+               ? runtime::AdaptiveTimingSample::KvCopyOverlap
+               : runtime::AdaptiveTimingSample::Clean;
+}
+
+// One Program transaction, not the intervening executor publication decision. Plain decode
+// settles inside its forward call; DSpark settles in a separate call after publication.
+struct DsparkRoundTiming {
+    double forward_seconds               = 0.0;
+    double settlement_seconds            = 0.0;
+    runtime::AdaptiveTimingSample sample = runtime::AdaptiveTimingSample::Clean;
+
+    [[nodiscard]] double settled_seconds() const noexcept {
+        return forward_seconds + settlement_seconds;
+    }
+};
+
 // Engine-local timing and pooled hazards. The caller supplies the compact membership after
 // failed rows have been removed, and retains the chosen arm and role until publication.
 class DsparkDraftPicker {
 public:
     DsparkDraftPicker() {
         for (std::size_t row = 0; row < kDsparkRoundMs.size(); ++row) {
-            auto& table          = time_.by_batch.at(row);
-            table.keep_confirmed = true;
+            auto& table               = time_.by_batch.at(row);
+            table.fit_first_live_pair = true;
             for (const auto arm : kArms) {
-                runtime::adaptive_seed_time(table, arm, kDsparkRoundMs.at(row).at(arm) * 1e-3,
-                                            1600);
+                runtime::adaptive_seed_time(table, arm, kDsparkRoundMs.at(row).at(arm) * 1e-3);
             }
         }
         // Pool the same sweep's p-less 1.5 hazards over reached hops, both panels and all arms.
@@ -102,8 +121,10 @@ public:
     }
 
     void observe_time(std::uint32_t rows, std::uint32_t arm, std::uint32_t length_tokens,
-                      float seconds, runtime::AdaptiveTimingSample sample) {
-        runtime::adaptive_observe_round_time(time_, rows, arm, seconds, length_tokens, sample);
+                      const DsparkRoundTiming& timing) {
+        runtime::adaptive_observe_round_time(time_, rows, arm,
+                                             static_cast<float>(timing.settled_seconds()),
+                                             length_tokens, timing.sample);
     }
 
     // Observe only fully published, unclamped walks. Budget-limited rows still predict with

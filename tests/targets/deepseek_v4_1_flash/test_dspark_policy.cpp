@@ -39,16 +39,19 @@ void test_selection() {
     require(selected() > 0, "selected walks must not change the pool for a fresh request");
     // A slower live placement for verification must displace the pair startup estimates.
     for (int i = 0; i < 64; ++i) {
-        picker.observe_time(1, 0, 1600, 0.01F, rt::AdaptiveTimingSample::Clean);
+        picker.observe_time(1, 0, 1600, {.forward_seconds = 0.01});
         for (std::uint32_t arm = 1; arm <= 5; ++arm) {
-            picker.observe_time(1, arm, 1600, 0.10F, rt::AdaptiveTimingSample::Clean);
+            picker.observe_time(1, arm, 1600, {.forward_seconds = 0.10});
         }
     }
     require(selected() == 0, "live K0 throughput should overtake the prior at C1");
     for (int i = 0; i < 64; ++i) {
-        picker.observe_time(1, 0, 1600, 1.0F, rt::AdaptiveTimingSample::KvCopyOverlap);
+        picker.observe_time(
+            1, 0, 1600, {.forward_seconds = 1.0, .sample = ds::dspark_kv_timing_sample(0, true)});
+        picker.observe_time(
+            1, 0, 1600, {.forward_seconds = 1.0, .sample = ds::dspark_kv_timing_sample(17, false)});
     }
-    require(selected() == 0, "KV DMA must not move the timing estimate");
+    require(selected() == 0, "neither busy KV DMA nor a parked SSD scatter may train timing");
 
     std::array<const rt::AdaptiveDraftState*, ds::kMaxLanes> wide{};
     wide.fill(&row);
@@ -62,6 +65,28 @@ void test_selection() {
     require(ds::dspark_draft_limit(3, 6) == 2 && ds::dspark_draft_limit(6, 3) == 2 &&
                 ds::dspark_draft_limit(9, 9) == 5 && ds::dspark_draft_limit(1, 6) == 0,
             "row's funded extent must leave room for its root");
+}
+
+void test_selection_prices_speculative_settlement() {
+    ds::DsparkDraftPicker forward_only;
+    ds::DsparkDraftPicker settled;
+    rt::AdaptiveDraftState row{.law = rt::AdaptiveDraftLaw::PLess};
+    const std::array<const rt::AdaptiveDraftState*, 4> rows{&row, &row, &row, &row};
+    constexpr std::array limits{1U, 1U, 1U, 1U};
+    for (auto* picker : {&forward_only, &settled}) {
+        picker->observe_time(4, 0, 1600, {.forward_seconds = 0.010});
+    }
+    forward_only.observe_time(4, 1, 1600, {.forward_seconds = 0.014});
+    settled.observe_time(4, 1, 1600, {.forward_seconds = 0.014, .settlement_seconds = 0.008});
+    const auto selected = [&](ds::DsparkDraftPicker& picker) {
+        for (int i = 0; i < 10; ++i) {
+            const auto choice = picker.choose(rows, limits, 1, 1600);
+            if (choice.role == rt::AdaptiveRoundRole::Selected) { return choice.arm; }
+        }
+        throw std::runtime_error("no selected arm between probes");
+    };
+    require(selected(forward_only) == 1 && selected(settled) == 0,
+            "settling the verified state must be charged before choosing by throughput");
 }
 
 void test_observation_and_resume() {
@@ -126,6 +151,7 @@ void test_observation_and_resume() {
 int main() {
     try {
         test_selection();
+        test_selection_prices_speculative_settlement();
         test_observation_and_resume();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

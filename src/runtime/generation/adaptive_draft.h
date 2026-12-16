@@ -58,13 +58,15 @@
 // Every round at a batch size discounts every cell of its table by kAdaptiveTimeDiscount, so a
 // cell's weight says how recent its evidence is; a cell below kAdaptiveTimeFreshWeight has
 // expired. A cell with weight at least kAdaptiveTimeMeasuredWeight is Measured. A fresh cell
-// below it (one sample's worth) is Provisional: delays are one-sided, so its second sample keeps
-// the smaller of the two, and until then it may not exclude an arm that the batch size's own line
-// through its other cells predicts faster. An arm without a fresh cell is Modelled from the
-// evidence of every batch size: an unweighted least-squares line T = alpha + beta v through the
-// batch size's fresh drafting chain cells, v = k + 1 verify tokens per row (round time is close
-// to linear in verify tokens at a fixed batch size); without two such cells, the nearest batch
-// size with a line (ties to the larger) evaluated at the same total verify tokens C v / C',
+// below it (one sample's worth) is Provisional and may not exclude an arm that the batch size's
+// own line through its other cells predicts faster. By default its second sample keeps the
+// smaller of the two (delays are one-sided); a target that filters those delays can instead
+// fit both samples. An arm without a fresh cell uses its offline Prior if available. Priors
+// are constant fallbacks, never samples in either live regression. Otherwise the arm is Modelled
+// from the evidence of every batch size: an unweighted least-squares line T = alpha + beta v
+// through the batch size's fresh drafting chain cells, v = k + 1 verify tokens per row (round time
+// is close to linear in verify tokens at a fixed batch size); without two such cells, the nearest
+// batch size with a line (ties to the larger) evaluated at the same total verify tokens C v / C',
 // shifted by the residual of this batch size's one fresh drafting chain cell when it has one.
 // Arm 0 takes the line at v = 1 minus the tracked drafter pass that it skips. Selection divides by
 // a Modelled value times (1 - kAdaptiveTimeOptimismSigmas sigma), sigma the root mean square of
@@ -75,9 +77,9 @@
 // yet, or a tree arm without a fresh cell) is Unknown and runs first, in bootstrap order: the
 // smallest drafting chain arm within the cap, then the largest (two cells that bracket the
 // others), then the rest in arm order. A cold engine therefore runs two forced rounds, a new batch
-// size none, and an expired cell falls back to the model. Then argmax E[Y]/T, where E[Y] sums
-// every row's expected published tokens (a row whose cap allows no draft still publishes its
-// root). A round whose arm is not Measured has no incumbency in the next selection. Every arm but
+// size none, and an expired cell falls back to its prior or the model. Then argmax E[Y]/T, where
+// E[Y] sums every row's expected published tokens (a row whose cap allows no draft still publishes
+// its root). An arm chosen with a Prior or Measured time can be the next incumbent. Every arm but
 // the incumbent has the Program's switch margin added to its T, a hysteresis against changing arms
 // on a coin-flip lead that each Program sizes to what changing arms costs it and to its round
 // times. Ties keep the smaller arm id.
@@ -165,7 +167,7 @@ struct AdaptiveHopRates {
 
 struct AdaptiveDraftState {
     std::uint32_t live_k = kAdaptiveNoArm;
-    // live_k's round time is not Measured, so it is not the incumbent of the next selection.
+    // live_k still needs timing confirmation, so it is not the incumbent of the next selection.
     bool measuring                = false;
     std::uint32_t rounds_at_k     = 0;
     std::uint32_t observed        = 0;
@@ -182,13 +184,14 @@ struct AdaptiveDraftState {
 // Exponentially forgetting least-squares statistics per arm: n is the discounted observation
 // weight, Sxx/Sxy the discounted centred sums. Double keeps L^2 at long contexts exact enough.
 struct AdaptiveRoundTimeState {
-    double n[kAdaptiveTBins]       = {};
-    double mean_L[kAdaptiveTBins]  = {};
-    double mean_T[kAdaptiveTBins]  = {};
-    double Sxx[kAdaptiveTBins]     = {};
-    double Sxy[kAdaptiveTBins]     = {};
-    bool confirmed[kAdaptiveTBins] = {};
-    bool keep_confirmed            = false;
+    double n[kAdaptiveTBins]      = {};
+    double mean_L[kAdaptiveTBins] = {};
+    double mean_T[kAdaptiveTBins] = {};
+    double Sxx[kAdaptiveTBins]    = {};
+    double Sxy[kAdaptiveTBins]    = {};
+    // Offline timings are fallbacks only, never observations in either live regression.
+    double prior_seconds[kAdaptiveTBins] = {};
+    bool fit_first_live_pair             = false;
 };
 
 // Round-time evidence of one Program: one table per batch size (index rows - 1), the model's
@@ -206,7 +209,7 @@ struct AdaptiveRoundTimeModel {
     double drafter_weight      = 0.0;
 };
 
-enum class AdaptiveTimeSource : std::uint8_t { Unknown, Modelled, Provisional, Measured };
+enum class AdaptiveTimeSource : std::uint8_t { Unknown, Prior, Modelled, Provisional, Measured };
 
 struct AdaptiveTimeEstimate {
     float seconds             = 0.0f; // point estimate
@@ -216,7 +219,7 @@ struct AdaptiveTimeEstimate {
 
 struct AdaptiveBatchKState {
     std::uint32_t live_k = kAdaptiveNoArm;
-    // live_k's round time is not Measured, so it is not the incumbent of the next selection.
+    // live_k still needs timing confirmation, so it is not the incumbent of the next selection.
     bool measuring            = false;
     std::uint32_t rounds_at_k = 0;
 };
@@ -502,8 +505,8 @@ struct TimeLine {
 }
 
 // Records one round in a table: every cell decays by one round, then the round joins its cell;
-// an expired cell restarts from it, and a Provisional cell keeps the smaller of its two samples
-// at equal context length and becomes Measured.
+// an expired cell restarts from it. Unless this table fits its first pair of live samples, a
+// Provisional cell keeps the faster sample (at the sample's length) and becomes Measured.
 inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double seconds,
                          std::uint32_t length_tokens) {
     for (std::uint32_t bin = 0; bin < kAdaptiveTBins; ++bin) {
@@ -513,23 +516,21 @@ inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double s
     }
     const double L = static_cast<double>(length_tokens);
     if (!(st.n[arm] >= kAdaptiveTimeFreshWeight)) {
-        st.confirmed[arm] = false;
-        st.n[arm]         = 1.0;
-        st.mean_L[arm]    = L;
-        st.mean_T[arm]    = seconds;
-        st.Sxx[arm]       = 0.0;
-        st.Sxy[arm]       = 0.0;
+        st.n[arm]      = 1.0;
+        st.mean_L[arm] = L;
+        st.mean_T[arm] = seconds;
+        st.Sxx[arm]    = 0.0;
+        st.Sxy[arm]    = 0.0;
         return;
     }
-    if (!(st.keep_confirmed && st.confirmed[arm]) && st.n[arm] < kAdaptiveTimeMeasuredWeight) {
+    if (!st.fit_first_live_pair && st.n[arm] < kAdaptiveTimeMeasuredWeight) {
         if (seconds < cell_seconds(st, arm, length_tokens)) {
             st.mean_L[arm] = L;
             st.mean_T[arm] = seconds;
         }
-        st.n[arm]         = 2.0;
-        st.confirmed[arm] = true;
-        st.Sxx[arm]       = 0.0;
-        st.Sxy[arm]       = 0.0;
+        st.n[arm]   = 2.0;
+        st.Sxx[arm] = 0.0;
+        st.Sxy[arm] = 0.0;
         return;
     }
     // Exponentially weighted Welford update on the discounted weight.
@@ -594,8 +595,7 @@ inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double s
         if (t > 0.0) {
             estimate.seconds            = static_cast<float>(t);
             estimate.optimistic_seconds = estimate.seconds;
-            if ((table.keep_confirmed && table.confirmed[arm]) ||
-                table.n[arm] >= kAdaptiveTimeMeasuredWeight) {
+            if (table.n[arm] >= kAdaptiveTimeMeasuredWeight) {
                 estimate.source = AdaptiveTimeSource::Measured;
                 return estimate;
             }
@@ -610,6 +610,12 @@ inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double s
             }
             return estimate;
         }
+    }
+    if (table.prior_seconds[arm] > 0.0) {
+        estimate.seconds            = static_cast<float>(table.prior_seconds[arm]);
+        estimate.optimistic_seconds = estimate.seconds;
+        estimate.source             = AdaptiveTimeSource::Prior;
+        return estimate;
     }
     const double t = detail::modelled_seconds(model, rows, arm, length_tokens);
     if (!(t > 0.0)) { return estimate; }
@@ -641,14 +647,11 @@ struct AdaptiveTailTiming {
     }
 };
 
-// A prior is a weak confirmed cell, not a synthetic first probe. The next real sample joins
-// the usual discounted mean and the cell expires when it has no recent evidence.
-inline void adaptive_seed_time(AdaptiveRoundTimeState& table, std::uint32_t arm, double seconds,
-                               std::uint32_t length_tokens) noexcept {
-    table.n[arm]         = 2.0;
-    table.mean_T[arm]    = seconds;
-    table.mean_L[arm]    = static_cast<double>(length_tokens);
-    table.confirmed[arm] = true;
+// Use the offline timing until the arm has a fresh live sample. In particular, an
+// unobserved arm has no live context-length intercept to which a pooled slope could apply.
+inline void adaptive_seed_time(AdaptiveRoundTimeState& table, std::uint32_t arm,
+                               double seconds) noexcept {
+    table.prior_seconds[arm] = seconds;
 }
 
 // A new turn keeps only a fraction of the preceding turn's content evidence, not its sampling
@@ -666,7 +669,7 @@ inline void adaptive_seed_time(AdaptiveRoundTimeState& table, std::uint32_t arm,
     return next;
 }
 
-enum class AdaptiveTimingSample : std::uint8_t { Clean, KvCopyOverlap };
+enum class AdaptiveTimingSample : std::uint8_t { Clean, KvCopyOverlap, GraphPreparation, Clamped };
 
 // Only clean replays fit the round-time model. Keep arm 0 eligible: against the batch's own
 // line its replay can also measure the cost of the drafter pass.
@@ -674,7 +677,7 @@ inline void adaptive_observe_round_time(AdaptiveRoundTimeModel& model, std::uint
                                         std::uint32_t arm, float seconds,
                                         std::uint32_t length_tokens,
                                         AdaptiveTimingSample sample = AdaptiveTimingSample::Clean) {
-    if (sample == AdaptiveTimingSample::KvCopyOverlap || rows == 0 || rows > kMaximumConcurrency ||
+    if (sample != AdaptiveTimingSample::Clean || rows == 0 || rows > kMaximumConcurrency ||
         arm >= kAdaptiveTBins || !(seconds > 0.0f)) {
         return;
     }
@@ -902,7 +905,7 @@ namespace detail {
 
 struct ArmChoice {
     std::uint32_t arm = 0;
-    // The arm's round time is not Measured: the round has no incumbency in the next selection.
+    // The round has no incumbency in the next selection while its timing needs confirmation.
     bool measuring = false;
 };
 
@@ -957,7 +960,10 @@ struct ArmChoice {
         }
     }
     if (!best) { return {.arm = cfg.captured_ks.front()}; }
-    return {.arm = *best, .measuring = times[*best].source != AdaptiveTimeSource::Measured};
+    const auto source = times[*best].source;
+    return {.arm = *best,
+            .measuring =
+                source != AdaptiveTimeSource::Measured && source != AdaptiveTimeSource::Prior};
 }
 
 } // namespace detail
@@ -988,7 +994,7 @@ adaptive_select_batch_k(std::span<const AdaptiveDraftState* const> states,
 }
 
 // The batch's arm for its next round: the selection against the incumbent (none after a round
-// whose arm was not Measured).
+// whose arm needed timing confirmation).
 [[nodiscard]] inline std::uint32_t
 adaptive_batch_next(AdaptiveBatchKState& batch, std::span<const AdaptiveDraftState* const> states,
                     std::span<const std::uint32_t> row_k,

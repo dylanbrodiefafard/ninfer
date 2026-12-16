@@ -309,6 +309,9 @@ public:
 
     [[nodiscard]] std::int32_t lanes() const noexcept { return options_.lanes; }
 
+    // Changes on capture or reinstantiation, not on replay. Inspect on the Program's host thread.
+    [[nodiscard]] std::uint64_t graph_preparations() const noexcept { return graph_preparations_; }
+
     [[nodiscard]] const ProgramOptions& options() const noexcept { return options_; }
 
     // Tooling: switches later decode and verify forwards between graph replay (graphs not yet
@@ -872,7 +875,8 @@ private:
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> draft_graphs_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> speculative_graphs_;
     // Increments at every graph prepare and launch (GraphVersion::last_use).
-    std::uint64_t graph_clock_ = 0;
+    std::uint64_t graph_clock_        = 0;
+    std::uint64_t graph_preparations_ = 0;
     // Round buffers use SpecLayout and SpecViews. The pinned staging holds the pending round's
     // extents and licensed counts until resolve_speculation() consumes them.
     DeviceBuffer spec_device_;

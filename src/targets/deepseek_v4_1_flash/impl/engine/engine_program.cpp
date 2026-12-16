@@ -508,12 +508,19 @@ public:
     [[nodiscard]] runtime::AdaptiveTimingSample timing_sample() const {
         if (picker && tiers) {
             const cudaError_t status = cudaStreamQuery(device.copy_stream);
-            if (status == cudaErrorNotReady) {
-                return runtime::AdaptiveTimingSample::KvCopyOverlap;
-            }
-            CUDA_CHECK(status);
+            if (status != cudaErrorNotReady) { CUDA_CHECK(status); }
+            return dspark_kv_timing_sample(tiers->pending_disk_ticket(),
+                                           status == cudaErrorNotReady);
         }
         return runtime::AdaptiveTimingSample::Clean;
+    }
+
+    void note_decode_forward(double seconds, runtime::AdaptiveTimingSample sample,
+                             std::uint64_t graph_preparations) noexcept {
+        round_timing = {.forward_seconds = seconds,
+                        .sample          = graph_preparations != program.graph_preparations()
+                                               ? runtime::AdaptiveTimingSample::GraphPreparation
+                                               : sample};
     }
 
     [[nodiscard]] LaneRecord& record(std::uint32_t lane) {
@@ -757,6 +764,7 @@ public:
                 return width;
             }};
         const auto sample             = timing_sample();
+        const auto graph_preparations = program.graph_preparations();
         const auto started            = Clock::now();
         const SpeculativeRound result = program.speculate(
             std::span<const Lane>(decode_lanes).first(live),
@@ -764,7 +772,6 @@ public:
             std::span<const std::int32_t>(spec_extents).first(live),
             std::span<const float>(spec_temperatures).first(live), any_masked ? &masks : nullptr);
         const double seconds       = seconds_since(started);
-        round_seconds              = seconds;
         const auto width           = static_cast<std::size_t>(result.width);
         const std::size_t k        = width - 1;
         const bool logprobs        = !result.logprobs.empty();
@@ -812,10 +819,8 @@ public:
             pending_members.at(i) = lanes[row];
             ++i;
         }
-        if (picker && !any_clamped) {
-            picker->observe_time(static_cast<std::uint32_t>(live), static_cast<std::uint32_t>(k),
-                                 round_length_tokens, static_cast<float>(seconds), sample);
-        }
+        note_decode_forward(seconds, any_clamped ? runtime::AdaptiveTimingSample::Clamped : sample,
+                            graph_preparations);
         pending_size        = live;
         pending_speculative = true;
         spec_width          = result.width;
@@ -1019,12 +1024,13 @@ public:
             std::copy_n(entry.round_top1.begin(), k, item.top1.begin());
             logged.at(row) = item;
         }
-        logged.at(lanes.size()) = spec::LoggedRoundTiming{.batch       = batch,
-                                                          .concurrency = lanes.size(),
-                                                          .k           = k,
-                                                          .helper      = helper,
-                                                          .replay_ms   = round_seconds * 1e3,
-                                                          .transfers   = false};
+        logged.at(lanes.size()) =
+            spec::LoggedRoundTiming{.batch       = batch,
+                                    .concurrency = lanes.size(),
+                                    .k           = k,
+                                    .helper      = helper,
+                                    .replay_ms   = round_timing.settled_seconds() * 1e3,
+                                    .transfers   = false};
         speculation_log->submit(std::span(logged).first(lanes.size() + 1));
     }
 
@@ -1037,11 +1043,10 @@ public:
     std::optional<DsparkDraftPicker> picker;
     // --kv-ram-system-prompts: the RAM tier's system-prompt entries at most (0: none).
     const std::uint32_t system_prompt_limit;
-    // --speculation-log (null without it); its batch counter, and the wall time of the pending
-    // round's Program call.
+    // --speculation-log (null without it) and its batch counter.
     std::unique_ptr<runtime::speculation::SpeculationLog> speculation_log;
     std::uint64_t logged_batch = 0;
-    double round_seconds       = 0.0;
+    DsparkRoundTiming round_timing;
     Program program;
     // The host KV tiers (kv_tiers_impl.h), with --kv-ram-capacity only. The images outlive the
     // tiers, whose copies read and write them; the disk tier reads the RAM tier.
@@ -1526,18 +1531,18 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
             return *round;
         }
     }
-    const auto sample  = self.timing_sample();
-    const auto started = Clock::now();
     // Plain rounds skip the exchange; a round with any constrained row fills its masks on the
     // host while the forward runs.
     const RoundMasks masks{.masked = std::span<const std::uint8_t>(self.decode_masked).first(batch),
                            .fill   = self.mask_fill(lanes)};
+    const auto sample             = self.timing_sample();
+    const auto graph_preparations = self.program.graph_preparations();
+    const auto started            = Clock::now();
     self.program.decode(std::span<const Lane>(self.decode_lanes).first(batch),
                         std::span<const TokenId>(self.decode_inputs).first(batch),
                         std::span<SampledToken>(self.decode_next).first(batch),
                         any_masked ? &masks : nullptr);
     const double seconds = seconds_since(started);
-    self.round_seconds   = seconds;
     runtime::BatchedGeneratedRound round;
     // A mask failure other than a RequestError is a broken invariant: it fails the Engine before
     // any record changes.
@@ -1575,10 +1580,9 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
                           static_cast<std::ptrdiff_t>(row * kMaximumTopLogprobs));
         }
     }
-    if (self.picker && pending == batch) {
-        self.picker->observe_time(static_cast<std::uint32_t>(batch), 0, self.round_length_tokens,
-                                  static_cast<float>(seconds), sample);
-    }
+    self.note_decode_forward(seconds,
+                             pending != batch ? runtime::AdaptiveTimingSample::Clamped : sample,
+                             graph_preparations);
     self.pending_size = pending;
     std::copy_n(excluded.begin(), batch, round.cycle_exclusions.begin());
     round.tokens     = std::span<const TokenId>(self.round_tokens).first(batch);
@@ -1687,17 +1691,27 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
         }
     }
     const bool speculative = std::exchange(self.pending_speculative, false);
-    if (self.speculation_log) { self.log_round(lanes, accepted_tokens, speculative); }
-    self.pending_size = 0;
+    self.pending_size      = 0;
     if (speculative) {
         std::array<std::int32_t, kMaxLanes> published{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             published.at(row) = static_cast<std::int32_t>(accepted_tokens[row]);
         }
+        const auto started = Clock::now();
         self.program.resolve_speculation(
             std::span<const std::int32_t>(published).first(lanes.size()));
+        self.round_timing.settlement_seconds = seconds_since(started);
+    }
+    if (self.picker) {
+        const auto arm = speculative ? static_cast<std::uint32_t>(self.spec_width - 1) : 0U;
+        self.picker->observe_time(static_cast<std::uint32_t>(lanes.size()), arm,
+                                  self.round_length_tokens, self.round_timing);
+    }
+    if (self.speculation_log) { self.log_round(lanes, accepted_tokens, speculative); }
+    if (speculative) {
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             Impl::LaneRecord& entry = self.record(lanes[row]);
+            entry.timings.decode_seconds += self.round_timing.settlement_seconds;
             if (accepted_tokens[row] != 0) {
                 entry.generated.insert(entry.generated.end(), entry.round_tokens.begin(),
                                        entry.round_tokens.begin() + accepted_tokens[row]);

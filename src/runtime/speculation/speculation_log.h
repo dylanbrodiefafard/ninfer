@@ -55,9 +55,9 @@ struct LoggedSpeculationRequest {
 
 // The timing and exchange volume of one settled batch: times in milliseconds, link payloads in
 // megabytes. `replay_ms` is the target's round time (Flash-Next: the 5090 stream time of the round,
-// round_timing.h RoundSides; DeepSeek: the wall time of the round's Program call). The transfer
-// fields (tail_misses, link_5090_mb and, with `helper`, the per-card helper fields) are meaningful
-// only with `transfers`, the per-card times only when `valid`.
+// round_timing.h RoundSides; DeepSeek: the wall time of the settled Program transaction). The
+// transfer fields (tail_misses, link_5090_mb and, with `helper`, the per-card helper fields) are
+// meaningful only with `transfers`, the per-card times only when `valid`.
 struct LoggedRoundTiming {
     std::uint64_t batch     = 0;
     std::size_t concurrency = 0;
