@@ -124,7 +124,7 @@ bool valid_referer_host_port(std::string_view authority) {
         const auto host = authority.substr(0, authority.find(':'));
         if (host.empty() || !std::ranges::all_of(host, [](char c) {
                 return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || ascii_digit(c) ||
-                       c == '.' || c == '-' || c == '_';
+                       c == '.' || c == '-';
             })) {
             return false;
         }
@@ -139,42 +139,40 @@ struct HeaderValue {
     bool truncated;
 };
 
-HeaderValue bounded_header_value(std::string_view prefix, std::string_view value) {
-    const auto limit = kMaxHeaderValueBytes - prefix.size();
-    auto bytes       = std::min(limit, value.size());
+HeaderValue bounded_header_value(std::string_view value) {
+    auto bytes = std::min(kMaxHeaderValueBytes, value.size());
     // Avoid replacing a valid UTF-8 character just because the byte cap bisects it.
     if (bytes < value.size()) {
         while (bytes > 0 && (static_cast<unsigned char>(value[bytes]) & 0xc0U) == 0x80U) {
             --bytes;
         }
     }
-    return {std::string(prefix).append(value.substr(0, bytes)), bytes < value.size()};
+    return {std::string(value.substr(0, bytes)), bytes < value.size()};
 }
 
-std::optional<HeaderValue> referer_identity(std::string_view url) {
-    const auto scheme_end = url.find("://");
-    if (scheme_end == std::string_view::npos) { return std::nullopt; }
+std::string_view referer_identity(std::string_view url) {
+    constexpr std::string_view unparsed = "unparsed";
+    const auto scheme_end               = url.find("://");
+    if (scheme_end == std::string_view::npos) { return unparsed; }
     const auto scheme      = url.substr(0, scheme_end);
     const auto ascii_lower = [](char c) {
         return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
     };
     if (!std::ranges::equal(scheme, std::string_view("http"), {}, ascii_lower) &&
         !std::ranges::equal(scheme, std::string_view("https"), {}, ascii_lower)) {
-        return std::nullopt;
+        return unparsed;
     }
-    const auto prefix = url.substr(0, scheme_end + 3);
-    url.remove_prefix(prefix.size());
-    url = url.substr(0, url.find_first_of("?#"));
-    // Reject ambiguous authority separators and combined Referer values rather than guessing.
-    if (std::ranges::any_of(
-            url, [](unsigned char c) { return c <= ' ' || c == 0x7fU || c == '\\' || c == ','; })) {
-        return std::nullopt;
+    // httplib decodes header values before logging, so a delimiter in decoded userinfo
+    // can look like the end of the authority. Reject '@' even beyond that boundary.
+    const auto authority_start = scheme_end + 3;
+    if (std::ranges::any_of(url.substr(authority_start), [](unsigned char c) {
+            return c == '@' || c <= ' ' || c == 0x7fU || c == '\\' || c == ',';
+        })) {
+        return unparsed;
     }
-    const auto authority = url.substr(0, url.find('/'));
-    const auto user_end  = authority.rfind('@');
-    if (user_end != std::string_view::npos) { url.remove_prefix(user_end + 1); }
-    if (!valid_referer_host_port(url.substr(0, url.find('/')))) { return std::nullopt; }
-    return bounded_header_value(prefix, url);
+    const auto origin    = url.substr(0, url.find_first_of("/?#", authority_start));
+    const auto authority = origin.substr(authority_start);
+    return valid_referer_host_port(authority) ? origin : unparsed;
 }
 
 Json leading_instruction_json(const GenerationRequest& request) {
@@ -483,10 +481,9 @@ std::string build_client_json(const httplib::Headers& headers, const GenerationR
                 break;
             }
             ++inspected;
-            auto value = name == "http-referer" ? referer_identity(it->second)
-                                                : bounded_header_value({}, it->second);
-            if (!value) { continue; }
-            auto encoded = dump_submission_log(Json(value->text));
+            const std::string_view raw = it->second;
+            auto value = bounded_header_value(name == "http-referer" ? referer_identity(raw) : raw);
+            auto encoded = dump_submission_log(Json(value.text));
             // Count each value independently, including array commas and a first value's key
             // and brackets. The allowlisted keys need no escaping.
             const std::size_t framing = values.empty() ? name.size() + 5 + !first_header : 1;
@@ -495,8 +492,8 @@ std::string build_client_json(const httplib::Headers& headers, const GenerationR
                 break;
             }
             remaining -= framing + encoded.size();
-            truncated |= value->truncated;
-            values.emplace_back(std::move(value->text), std::move(encoded));
+            truncated |= value.truncated;
+            values.emplace_back(std::move(value.text), std::move(encoded));
         }
         if (!values.empty()) {
             std::ranges::sort(values);

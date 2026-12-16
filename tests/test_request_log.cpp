@@ -44,9 +44,11 @@ int check_client_log() {
     httplib::Request http;
     http.headers = {{"USER-agent", "agent/1\t\"\\"},
                     {"X-Title", "Four Tools"},
-                    {"HTTP-Referer", "https://private-user:private-password@localhost:8123/agent"
+                    {"HTTP-Referer", "https://private-user:private-password@localhost:8123/agent"},
+                    {"HTTP-Referer", "HTTPS://local-host.example:8123/private-path"
                                      "?key=private-query#private-fragment"},
                     {"HTTP-Referer", "http://[::1]/agent"},
+                    {"HTTP-Referer", "http://not_a_host/agent"},
                     {"HTTP-Referer", "//private-relative/path"},
                     {"x-LiteLLM-Call-ID", "b"},
                     {"x-litellm-call-id", "a"},
@@ -76,7 +78,8 @@ int check_client_log() {
         {"headers",
          {{"user-agent", {"agent/1\t\"\\"}},
           {"x-title", {"Four Tools"}},
-          {"http-referer", {"http://[::1]/agent", "https://localhost:8123/agent"}},
+          {"http-referer",
+           {"HTTPS://local-host.example:8123", "http://[::1]", "unparsed", "unparsed", "unparsed"}},
           {"x-litellm-call-id", {"a", "b"}},
           {"x-litellm-model-group", {"local"}},
           {"anthropic-version", {"2023-06-01"}},
@@ -94,6 +97,28 @@ int check_client_log() {
     failures +=
         check(line.find(escaped) != std::string::npos && jsonl.find(escaped) != std::string::npos,
               "client instruction controls were not escaped on both sinks");
+    return failures;
+}
+
+int check_wire_referer_log() {
+    int failures = 0;
+    for (const std::string_view wire :
+         {"HTTP-Referer: https://private-user%2Fprivate-password@localhost/agent",
+          "HTTP-Referer: https://localhost/agent@private-path",
+          "HTTP-Referer: https://localhost?account=private%40example.org"}) {
+        httplib::Request http;
+        // Use the same header parser as the server, including percent decoding.
+        const bool parsed = httplib::detail::parse_header(
+            wire.data(), wire.data() + wire.size(),
+            [&http](const std::string& name, const std::string& value) {
+                http.headers.emplace(name, value);
+            });
+        if (!parsed) { return failures + check(false, "could not parse the wire Referer fixture"); }
+        const auto client  = RequestClientLog::build(http, GenerationRequest{});
+        const auto headers = Json::parse(client.json()).at("headers");
+        failures += check(headers.value("http-referer", Json::array()) == Json::array({"unparsed"}),
+                          "Referer containing '@' was not replaced with the unparsed marker");
+    }
     return failures;
 }
 
@@ -146,7 +171,7 @@ int check_client_log_limits() {
 } // namespace
 
 int main() {
-    int failures = check_client_log() + check_client_log_limits();
+    int failures = check_client_log() + check_wire_referer_log() + check_client_log_limits();
 
     ninfer::RecoveryEvent recovery_event{.kind = ninfer::RecoveryEventKind::RetryTriggered,
                                          .attempt_cycle_exclusions   = 17,

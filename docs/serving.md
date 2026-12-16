@@ -1538,10 +1538,12 @@ The submission line on stderr includes `client=<compact JSON>`, the same object 
 
 - `headers`: only `User-Agent`, `X-Title`, `HTTP-Referer`, `X-LiteLLM-Call-ID`,
   `X-LiteLLM-Model-Group`, `Anthropic-Version`, and `Anthropic-Beta` (exact, case-insensitive
-  names). `HTTP-Referer` records only the scheme, host, optional port, and path of an absolute
-  HTTP(S) URL. Userinfo, query, and fragment are discarded; ambiguous or unrecognized URLs are
-  omitted. Names are lowercase, values are sorted arrays, and repeated values each count toward
-  the limits. With no matching headers the object is `{}`.
+  names). `HTTP-Referer` records only the scheme, host, and optional port of an unambiguous
+  absolute HTTP(S) URL. The decoded value must contain no `@` anywhere, and the host must
+  contain only ASCII letters, digits, dots, and hyphens, or be a bracketed IPv6 literal.
+  Path, query, and fragment are never logged. Other values are recorded as `"unparsed"`.
+  Names are lowercase, values are sorted arrays, and repeated values each count toward the
+  limits. With no matching headers the object is `{}`.
 - `tool_names`: the first 12 declared names in lexicographic order, or `[]` for no tools. Names
   longer than 48 bytes are displayed as their first 45 bytes followed by `...`.
 - `system_instruction`: `null` when the first message has no system/developer text; otherwise
@@ -1554,10 +1556,9 @@ The submission line on stderr includes `client=<compact JSON>`, the same object 
   if building the metadata runs out of memory. The object limits include repeated values and
   preserve room for the tool and instruction excerpts.
 
-Client metadata is escaped as ASCII JSON, not redacted. The system/developer excerpt is logged
-in clear text on both stderr and JSONL. Values from allowlisted headers (including the retained
-URL path), tool names, and the excerpt are self-reported and can contain private text or secrets.
-Keep both logs local and private.
+Client metadata is escaped as ASCII JSON. The system/developer excerpt is logged in clear text
+on both stderr and JSONL. Logged header values, tool names, and the excerpt are self-reported
+and can contain private text or secrets. Keep both logs local and private.
 
 By default the server also reports aggregate activity every five seconds. `prefill` counts prompt
 suffix tokens actually computed during the interval, excluding prefix-cache hits; `decode` counts
