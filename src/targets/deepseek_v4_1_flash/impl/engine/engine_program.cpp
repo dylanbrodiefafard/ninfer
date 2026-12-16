@@ -1730,11 +1730,12 @@ bool EngineProgram::copy_reusable_prompt(std::uint32_t lane, std::uint32_t promp
     tokens.clear();
     rewrite_frontier              = 0;
     const Impl::LaneRecord& entry = impl_->record(lane);
-    if (entry.phase != Impl::Phase::Retained || !entry.lane ||
-        entry.tokens.size() < prompt_tokens) {
-        return false;
-    }
-    tokens.assign(entry.tokens.begin(), entry.tokens.begin() + prompt_tokens);
+    const bool retained           = entry.phase == Impl::Phase::Retained;
+    const bool active = entry.phase == Impl::Phase::Ready || entry.phase == Impl::Phase::Sampled;
+    if ((!retained && !active) || !entry.lane || !entry.allow_reuse) { return false; }
+    const auto& ledger = retained ? entry.tokens : entry.prompt;
+    if (ledger.size() < prompt_tokens) { return false; }
+    tokens.assign(ledger.begin(), ledger.begin() + prompt_tokens);
     if (const std::optional<std::int64_t> checkpoint = impl_->program.checkpoint(*entry.lane);
         checkpoint && *checkpoint <= prompt_tokens) {
         rewrite_frontier = static_cast<std::uint32_t>(*checkpoint);

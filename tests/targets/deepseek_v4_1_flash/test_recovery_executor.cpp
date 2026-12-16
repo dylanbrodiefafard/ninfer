@@ -92,6 +92,7 @@ public:
     std::uint32_t lane_count                          = 1;
     std::uint32_t kv_pages                            = 1;
     bool paged_context                                = false;
+    std::uint32_t context_capacity                    = kContextCapacity;
     std::vector<Tokens> attempts;
     std::vector<std::vector<std::size_t>> exclusions;
     // A row-local sampling failure after the specified number of committed tokens in its script.
@@ -103,7 +104,7 @@ public:
     std::latch* retry_prefill_gate  = nullptr;
     std::latch* rejected_retry_gate = nullptr;
     std::atomic<bool> settling_rejected_retry{false};
-    // At this script/cursor, return a four-token verification row beside the peer.
+    // At this script/cursor, sample up to four tokens per row.
     std::optional<std::pair<std::size_t, std::size_t>> verification;
     bool peer_settled_with_aborted_row = false;
 
@@ -111,6 +112,7 @@ public:
     std::vector<Tokens> prefilled;
     std::vector<std::uint32_t> reused;
     std::vector<std::uint32_t> prefill_output_tokens;
+    std::vector<bool> prefill_cache_writes;
     // Every cycle-exit gate the executor set.
     std::vector<bool> cycle_gates;
 
@@ -150,8 +152,11 @@ public:
         rt::RequestPlanSummary& fields = plan.fields;
         fields.prompt_tokens           = static_cast<std::uint32_t>(prompt.token_ids().size());
         fields.requested_output_tokens = options.requested_output_tokens;
-        fields.effective_output_tokens = options.requested_output_tokens;
-        fields.effective_limit_reason  = ninfer::FinishReason::OutputLimit;
+        const auto capacity_output     = context_capacity - fields.prompt_tokens + 1;
+        fields.effective_output_tokens = std::min(options.requested_output_tokens, capacity_output);
+        fields.effective_limit_reason  = options.requested_output_tokens <= capacity_output
+                                             ? ninfer::FinishReason::OutputLimit
+                                             : ninfer::FinishReason::ContextCapacity;
         // Pressure scripts use one slot per retained image. The page-growth cases use the
         // DeepSeek completion geometry, in which the last generated token is not appended.
         const auto pages =
@@ -328,6 +333,7 @@ public:
         prefilled.push_back(state.prompt);
         reused.push_back(reuse);
         prefill_output_tokens.push_back(plan.fields.effective_output_tokens);
+        prefill_cache_writes.push_back(plan.cache_write);
         prefill_lanes.push_back(lane);
         if (ram && lane == ram->capture_lane && !ram->capture_ready.load()) {
             ram->released_while_reading.store(true);
@@ -403,6 +409,7 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 state.sampled.front() =
                     ram->finish_peer.load() ? fi::kEosToken : attempts.at(state.script).front();
+                row_counts_[row] = 1;
             } else {
                 const auto licensed = std::min<std::size_t>(
                     {round.row_stride, budgets[row].generated_tokens_remaining,
@@ -439,6 +446,11 @@ public:
                 !terminal[row]) {
                 settling_rejected_retry.store(true, std::memory_order_release);
                 rejected_retry_gate->wait();
+            }
+            if (verifying_) {
+                // The next round starts at the first token that did not survive settlement.
+                states_[lanes[row]].cursor -=
+                    static_cast<std::size_t>(row_counts_[row]) - accepted[row];
             }
             resolve(lanes[row], accepted[row], terminal[row] != 0);
         }
@@ -484,8 +496,10 @@ public:
         tokens.clear();
         rewrite_frontier  = 0;
         const auto& state = states_.at(lane);
-        if (!state.retained || state.tokens.size() < prompt_tokens) { return false; }
-        tokens.assign(state.tokens.begin(), state.tokens.begin() + prompt_tokens);
+        if (!state.open) { return false; }
+        const auto& ledger = state.retained ? state.tokens : state.prompt;
+        if (ledger.size() < prompt_tokens) { return false; }
+        tokens.assign(ledger.begin(), ledger.begin() + prompt_tokens);
         rewrite_frontier = static_cast<std::uint32_t>(state.checkpoint);
         return true;
     }
@@ -783,18 +797,24 @@ struct Outcome {
     std::string error;
     std::optional<ninfer::RequestErrorKind> error_kind;
     std::vector<ninfer::RecoveryEvent> events;
+    std::vector<ninfer::OutputDelta> deltas;
+    std::uint32_t widest_decode_round_tokens = 0;
 };
 
 class RecoverySink final : public ninfer::OutputSink {
 public:
-    explicit RecoverySink(std::vector<ninfer::RecoveryEvent>& events) : events_(events) {}
+    explicit RecoverySink(Outcome& outcome) : outcome_(outcome) {}
 
-    void publish(ninfer::OutputDelta) override {}
+    void publish(ninfer::OutputDelta delta) override {
+        outcome_.deltas.push_back(std::move(delta));
+    }
 
-    void recovery_event(const ninfer::RecoveryEvent& event) override { events_.push_back(event); }
+    void recovery_event(const ninfer::RecoveryEvent& event) override {
+        outcome_.events.push_back(event);
+    }
 
 private:
-    std::vector<ninfer::RecoveryEvent>& events_;
+    Outcome& outcome_;
 };
 
 enum class CancelRetry { No, Prefill, Settlement };
@@ -802,7 +822,8 @@ enum class CancelRetry { No, Prefill, Settlement };
 Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::PromptInput& input,
             rt::ReasoningLimitAction action, std::optional<std::uint32_t> thinking_budget = {},
             const ninfer::PromptInput* follow_up = nullptr, const ninfer::StopPolicy& stop = {},
-            std::uint32_t output_tokens = 20000, CancelRetry cancel_retry = CancelRetry::No) {
+            std::uint32_t output_tokens = 20000, CancelRetry cancel_retry = CancelRetry::No,
+            ninfer::OutputDelivery delivery = ninfer::OutputDelivery::TerminalOnly) {
     std::latch retry_gate(1);
     if (cancel_retry == CancelRetry::Prefill) { program.retry_prefill_gate = &retry_gate; }
     if (cancel_retry == CancelRetry::Settlement) { program.rejected_retry_gate = &retry_gate; }
@@ -814,7 +835,7 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
     options.max_concurrency      = program.lane_count;
     options.max_pending_requests = 2;
     options.pending_timeout_ms   = 30000;
-    options.max_context          = kContextCapacity;
+    options.max_context          = program.context_capacity;
     options.generation_recovery  = true;
     rt::ConcurrentExecutor<ScriptInstance> executor(instance, options, action);
 
@@ -844,17 +865,19 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
         return requested;
     });
 
-    RecoverySink sink(outcome.events);
+    RecoverySink sink(outcome);
 
     const auto submit = [&](const ninfer::PromptInput& chat, ninfer::OutputSink* output) {
         auto prompt        = frontend.prepare(chat);
         const auto summary = prompt.summary();
         return executor
-            .submit(std::move(prompt), summary, 0.0, request, ninfer::OutputDelivery::TerminalOnly)
+            .submit(std::move(prompt), summary, 0.0, request,
+                    output ? delivery : ninfer::OutputDelivery::TerminalOnly)
             .wait(output, cancel);
     };
     try {
-        outcome.result = submit(input, &sink);
+        outcome.result                     = submit(input, &sink);
+        outcome.widest_decode_round_tokens = executor.runtime_stats().widest_decode_round_tokens;
         if (follow_up) { static_cast<void>(submit(*follow_up, nullptr)); }
     } catch (const ninfer::RequestError& error) {
         outcome.error                  = error.what();
@@ -1075,6 +1098,11 @@ void retry_respects_admission_frontier(const ds::Frontend& frontend,
                                        std::optional<std::uint32_t> thinking_budget,
                                        const ninfer::PromptInput* unedited_next = nullptr);
 
+void retry_capture_pressure(const ds::Frontend& frontend, const ninfer::PromptInput& input,
+                            const Tokens& first, const Tokens& answer,
+                            rt::GenerationRecoveryNotice notice, std::uint32_t cap,
+                            std::span<const ninfer::ToolCall> rejected = {});
+
 void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
     std::string thought;
     for (int word = 0; word < 70; ++word) { thought += "step" + std::to_string(word) + " "; }
@@ -1125,15 +1153,6 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                                  true),
                   "duplicate tool call", true);
 
-    ScriptProgram capped;
-    capped.attempts = program.attempts;
-    const auto rejected =
-        run(frontend, capped, input, rt::ReasoningLimitAction::Close, thought_tokens);
-    check(rejected.error.find("clean retry is disabled by the reasoning limit") !=
-                  std::string::npos &&
-              rejected.result.reasoning_limit.forced_closes == 1 && capped.prefilled.size() == 1,
-          "duplicate tool call after a forced close is rejected without another prefill");
-
     const auto answer =
         concat({tokenizer.encode_trusted("Result pending."), Tokens{fi::kEosToken}});
     const auto trigger_count = [](const Outcome& response, std::string_view cause) {
@@ -1141,6 +1160,107 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
             return event.kind == ninfer::RecoveryEventKind::RetryTriggered && event.cause == cause;
         });
     };
+    {
+        ScriptProgram edited;
+        edited.lane_count = 2;
+        edited.kv_pages   = 2;
+        // The first attempt closes naturally and proves a duplicate. Only the edited
+        // replacement hits the cap, with evidence for the second ordinary retry.
+        auto capped_thought = tokenizer.encode_trusted(thought);
+        capped_thought.push_back(capped_thought.back());
+        edited.attempts   = {program.attempts.front(), std::move(capped_thought),
+                             program.attempts.back()};
+        edited.exclusions = {{}, {2}};
+        const auto recovered =
+            run(frontend, edited, input, rt::ReasoningLimitAction::Close, thought_tokens + 1);
+        check(recovered.error.empty() && recovered.result.content == "Done." &&
+                  recovered.result.recovery.attempts == 2 &&
+                  trigger_count(recovered, "duplicate_tool_call") == 1 &&
+                  trigger_count(recovered, "repeated_reasoning") == 1 &&
+                  recovered.result.reasoning_limit.forced_closes == 0 &&
+                  edited.prefill_cache_writes == std::vector{true, false, false},
+              "a cap retry of a disposable edited branch must not write a checkpoint: " +
+                  recovered.error);
+    }
+    const auto first_attempt_tokens = static_cast<std::uint32_t>(program.attempts.front().size());
+    const auto repeat = concat({tokenizer.encode_trusted(call), Tokens{fi::kEosToken}});
+    auto changed_call = call;
+    changed_call.replace(changed_call.find("main.cpp"), std::string_view("main.cpp").size(),
+                         "build.cpp");
+    const auto different = concat({tokenizer.encode_trusted(changed_call), Tokens{fi::kEosToken}});
+    {
+        ScriptProgram capped;
+        const std::string prose = "I'll check again.";
+        const auto first  = concat({tokenizer.encode_trusted(thought), Tokens{fi::kThinkCloseToken},
+                                    tokenizer.encode_trusted(prose), repeat});
+        capped.attempts   = {first, different};
+        const auto budget = static_cast<std::uint32_t>(first.size() + different.size());
+        const auto recovered =
+            run(frontend, capped, input, rt::ReasoningLimitAction::Close, thought_tokens, nullptr,
+                {}, budget, CancelRetry::No, ninfer::OutputDelivery::Streaming);
+        const auto& recovery = recovered.result.recovery;
+        const auto& limit    = recovered.result.reasoning_limit;
+        std::string streamed_reasoning;
+        for (const auto& delta : recovered.deltas) {
+            if (delta.channel == ninfer::OutputChannel::Reasoning) streamed_reasoning += delta.text;
+        }
+        check(recovered.error.empty() && recovered.result.content.starts_with(prose) &&
+                  recovered.result.tool_calls.size() == 1 &&
+                  recovered.result.tool_calls.front().arguments_json.find("build.cpp") !=
+                      std::string::npos &&
+                  recovered.result.reasoning == thought && streamed_reasoning == thought &&
+                  limit.forced_closes == 1 && limit.used_tokens == 0 &&
+                  limit.total_used_tokens() == thought_tokens && recovery.attempts == 1 &&
+                  recovery.discarded_tool_calls == 1 && !recovery.tool_free_retry &&
+                  recovery.outcome == ninfer::RecoveryOutcome::Nudged &&
+                  recovery.cause == "tool_loop_nudge" && recovery.period == 1 &&
+                  recovery.count == 2 && trigger_count(recovered, "tool_loop_nudge") == 1 &&
+                  trigger_count(recovered, "tool_loop_escalation") == 0,
+              "a capped duplicate must nudge without resuming analysis or disabling tools: " +
+                  recovered.error);
+        require_retry(capped,
+                      expected_retry(frontend, input, std::span(&repeated, 1),
+                                     rt::GenerationRecoveryNotice::ToolLoopNudge, false),
+                      "capped nudge");
+        check(capped.prefill_output_tokens ==
+                  std::vector{budget, static_cast<std::uint32_t>(different.size())},
+              "the capped nudge must use exactly the original remaining output budget");
+    }
+
+    {
+        ScriptProgram capped;
+        // Two clean retries run at the cap. The third attempt has the same cycle evidence
+        // but must close; its native correction keeps tools but cannot reason again.
+        capped.attempts   = {program.attempts.front(), program.attempts.front(),
+                             program.attempts.front(), repeat, answer};
+        capped.exclusions = {{2}, {2}, {2}};
+        const auto recovered =
+            run(frontend, capped, input, rt::ReasoningLimitAction::Close, thought_tokens);
+        const auto& recovery = recovered.result.recovery;
+        const auto& limit    = recovered.result.reasoning_limit;
+        check(recovered.error.empty() && recovered.result.content == "Result pending." &&
+                  recovered.result.tool_calls.empty() && recovery.attempts == 4 &&
+                  recovery.discarded_tool_calls == 2 && recovery.tool_free_retry &&
+                  recovery.outcome == ninfer::RecoveryOutcome::ToolFreeAnswer &&
+                  recovery.cause == "tool_loop_escalation" && recovery.period == 1 &&
+                  recovery.count == 2 && trigger_count(recovered, "repeated_reasoning") == 2 &&
+                  trigger_count(recovered, "tool_loop_nudge") == 1 &&
+                  trigger_count(recovered, "tool_loop_escalation") == 1 &&
+                  limit.forced_closes == 1 && limit.total_used_tokens() == 3ULL * thought_tokens,
+              "a capped nudge that repeats a reasoning-backed duplicate must escalate once: " +
+                  recovered.error);
+    }
+
+    ScriptProgram unfunded;
+    unfunded.attempts    = {program.attempts.front()};
+    const auto no_budget = run(frontend, unfunded, input, rt::ReasoningLimitAction::Close,
+                               thought_tokens, nullptr, {}, first_attempt_tokens);
+    check(no_budget.error.find("no retry or output-token budget remains") != std::string::npos &&
+              no_budget.result.recovery.outcome == ninfer::RecoveryOutcome::Exhausted &&
+              no_budget.result.recovery.cause == "tool_loop_nudge" &&
+              no_budget.result.recovery.attempts == 0 && unfunded.prefilled.size() == 1,
+          "an unfunded capped nudge must exhaust without starting a replacement: " +
+              no_budget.error);
     ScriptProgram exhausted;
     exhausted.attempts = {program.attempts[0], program.attempts[0], program.attempts[0], answer};
     const auto backed  = run(frontend, exhausted, input, rt::ReasoningLimitAction::Close);
@@ -1169,6 +1289,11 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                                            tokenizer.encode_trusted(call), Tokens{fi::kEosToken}});
             nudge_page_funding(frontend, poll, candidate);
             queued_tool_retries(frontend, poll, candidate);
+            const auto capped_candidate =
+                concat({Tokens{program.attempts.front().front()}, candidate});
+            retry_capture_pressure(frontend, poll, capped_candidate, answer,
+                                   rt::GenerationRecoveryNotice::ToolLoopNudge, 1,
+                                   std::span(&repeated, 1));
             ScriptProgram unrelated_failure;
             unrelated_failure.attempts = {candidate, concat({Tokens{fi::kThinkCloseToken}, prose})};
             const auto failed =
@@ -1190,14 +1315,50 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                   "explicit exhaustion must emit exactly one terminal recovery event");
 
             ScriptProgram capped_nudge;
-            capped_nudge.attempts = {program.attempts.front()};
+            capped_nudge.attempts = {program.attempts.front(), repeat};
             const auto weak =
                 run(frontend, capped_nudge, poll, rt::ReasoningLimitAction::Close, thought_tokens);
-            check(weak.result.recovery.outcome == ninfer::RecoveryOutcome::Exhausted &&
-                      weak.result.recovery.cause == "tool_loop_nudge" &&
+            const auto& stats_after_close = weak.result.recovery;
+            check(weak.error.empty() && weak.result.tool_calls.size() == 1 &&
+                      stats_after_close.outcome == ninfer::RecoveryOutcome::AffirmedRepeat &&
+                      stats_after_close.cause == "tool_loop_nudge" &&
+                      stats_after_close.period == 1 && stats_after_close.count == 3 &&
+                      stats_after_close.attempts == 1 && !stats_after_close.tool_free_retry &&
                       weak.result.reasoning_limit.forced_closes == 1 &&
-                      capped_nudge.prefilled.size() == 1,
-                  "a forced close still forbids the weak-evidence polling nudge");
+                      trigger_count(weak, "tool_loop_escalation") == 0 &&
+                      trigger_count(weak, "tool_loop_nudge") == 1 &&
+                      capped_nudge.prefilled.size() == 2,
+                  "a capped poll must still publish an affirmed repeat after its nudge: " +
+                      weak.error);
+
+            const auto first_thought = tokenizer.encode_trusted("Check once.");
+            ScriptProgram affirmed_after_close;
+            affirmed_after_close.attempts = {concat({first_thought, candidate}),
+                                             program.attempts.front()};
+            const auto affirmed           = run(frontend, affirmed_after_close, poll,
+                                                rt::ReasoningLimitAction::Close, thought_tokens);
+            const auto& affirmed_result   = affirmed.result;
+            const auto& affirmed_stats    = affirmed_result.reasoning_limit;
+            check(affirmed.error.empty() && affirmed_result.tool_calls.size() == 1 &&
+                      affirmed_result.tool_calls.front().name == repeated.name &&
+                      affirmed_result.tool_calls.front().arguments_json ==
+                          repeated.arguments_json &&
+                      affirmed_result.recovery.outcome == ninfer::RecoveryOutcome::AffirmedRepeat &&
+                      affirmed_result.recovery.attempts == 1 &&
+                      affirmed_result.recovery.discarded_tool_calls == 1 &&
+                      trigger_count(affirmed, "tool_loop_nudge") == 1 &&
+                      trigger_count(affirmed, "tool_loop_escalation") == 0 &&
+                      affirmed_after_close.prefilled.size() == 2,
+                  "a nudge that reaches its reasoning cap must still publish the affirmed poll: " +
+                      affirmed.error);
+            check(affirmed_stats.forced_closes == 1 &&
+                      affirmed_stats.used_tokens == thought_tokens &&
+                      affirmed_stats.prior_attempt_tokens == first_thought.size() &&
+                      affirmed_stats.total_used_tokens() == first_thought.size() + thought_tokens &&
+                      affirmed_result.reasoning_tokens == affirmed_stats.total_used_tokens() &&
+                      affirmed_result.recovery.discarded_reasoning_tokens == first_thought.size() &&
+                      affirmed_result.reasoning == "Check once.\n\n" + thought,
+                  "the nudged attempt must get a fresh allowance and account for both attempts");
             auto next = poll;
             next.messages.push_back(text_message(ninfer::ChatRole::Assistant, "Result pending."));
             next.messages.push_back(
@@ -1251,6 +1412,41 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
     }
     const auto candidate = concat(
         {Tokens{fi::kThinkCloseToken}, tokenizer.encode_trusted(call), Tokens{fi::kEosToken}});
+    // Prose before the rejected DSML batch closes the reasoning item in streaming clients.
+    const auto prose_before_call =
+        concat({tokenizer.encode_trusted(thought), Tokens{fi::kThinkCloseToken},
+                tokenizer.encode_trusted("I'll check again."), tokenizer.encode_trusted(call),
+                Tokens{fi::kEosToken}});
+    for (const auto cap : {std::optional<std::uint32_t>{}, std::optional{thought_tokens}}) {
+        ScriptProgram streaming;
+        streaming.attempts = {prose_before_call};
+        if (cap) streaming.attempts.push_back(repeat);
+        streaming.attempts.push_back(answer);
+        const auto streamed =
+            run(frontend, streaming, poll, rt::ReasoningLimitAction::Close, cap, nullptr, {}, 20000,
+                CancelRetry::No, ninfer::OutputDelivery::Streaming);
+        std::string reasoning;
+        std::string content;
+        bool reasoning_after_prose = false;
+        for (const auto& delta : streamed.deltas) {
+            if (delta.channel == ninfer::OutputChannel::Reasoning) {
+                reasoning_after_prose |= !content.empty();
+                reasoning += delta.text;
+            } else {
+                content += delta.text;
+            }
+        }
+        check(streamed.error.empty() && streamed.result.tool_calls.empty() &&
+                  streamed.result.recovery.outcome == ninfer::RecoveryOutcome::ToolFreeAnswer &&
+                  streamed.result.reasoning_limit.forced_closes == (cap ? 1U : 0U) &&
+                  trigger_count(streamed, "tool_loop_nudge") == (cap ? 1 : 0) &&
+                  content.starts_with("I'll check again.") &&
+                  content.ends_with("Result pending.") && !reasoning_after_prose &&
+                  reasoning == thought && streamed.result.reasoning == reasoning &&
+                  streamed.result.content == content,
+              "tool-free escalation must continue streamed prose without resuming reasoning: " +
+                  streamed.error);
+    }
     const auto escalated_prompt =
         expected_retry(frontend, poll, poll.messages[1].tool_calls,
                        rt::GenerationRecoveryNotice::ToolLoopEscalation, false);
@@ -1283,7 +1479,7 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
         ScriptProgram escalation;
         escalation.lane_count = 2;
         escalation.kv_pages   = pages;
-        escalation.attempts   = {program.attempts.front(), answer, program.attempts[1]};
+        escalation.attempts   = {program.attempts.front(), repeat, answer, program.attempts[1]};
         auto next             = poll;
         next.messages.push_back(text_message(ninfer::ChatRole::Assistant, "Result pending."));
         next.messages.push_back(text_message(ninfer::ChatRole::User, "Continue."));
@@ -1300,15 +1496,15 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
               "terminal escalation after a forced close must preserve published reasoning and its "
               "ledger");
         const auto checkpoint_reuse = pages == 2 ? escalation.prefilled.front().size() - 1 : 0;
-        check(escalation.reused.size() == 3 && escalation.reused[1] == 0 &&
-                  escalation.reused[2] == checkpoint_reuse &&
-                  (escalation.prefill_lanes[0] != escalation.prefill_lanes[1]) == (pages == 2),
+        check(escalation.reused.size() == 4 && escalation.reused[1] != 0 &&
+                  escalation.reused[2] == 0 && escalation.reused[3] == checkpoint_reuse &&
+                  (escalation.prefill_lanes[0] != escalation.prefill_lanes[2]) == (pages == 2),
               "edited retry must preserve exact next-turn reuse if both lanes fit");
     }
     ninfer::StopPolicy stop;
     stop.strings.push_back({.text = "pending."});
     ScriptProgram stop_answer;
-    stop_answer.attempts = {program.attempts.front(), answer};
+    stop_answer.attempts = {program.attempts.front(), repeat, answer};
     const auto stopped   = run(frontend, stop_answer, poll, rt::ReasoningLimitAction::Close,
                                thought_tokens, nullptr, stop);
     check(stopped.error.empty() &&
@@ -1363,22 +1559,166 @@ void repeated_reasoning(const ds::Frontend& frontend, const fi::Tokenizer& token
           "repeated reasoning: the cycle exit is armed in reasoning only");
 }
 
+TokenId incomplete_utf8_token(const fi::Tokenizer& tokenizer) {
+    // The byte-level base vocabulary includes isolated lead bytes.
+    for (TokenId token = 0; token < 256; ++token) {
+        if (tokenizer.token_bytes(token) == "\xe4") { return token; }
+    }
+    throw std::logic_error("fixture is missing the UTF-8 lead byte");
+}
+
+void cycle_at_reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    const auto thought = tokenizer.encode_trusted("First check which number is the larger one.");
+    const auto cap     = static_cast<std::uint32_t>(thought.size());
+    const auto answer  = concat({tokenizer.encode_trusted("4"), Tokens{fi::kEosToken}});
+    const auto first   = concat({thought, Tokens{fi::kThinkCloseToken}, answer});
+    const auto fresh   = tokenizer.encode_trusted("Four is larger.");
+    const auto second  = concat({fresh, Tokens{fi::kThinkCloseToken}, answer});
+    const auto input   = thinking_question();
+    const auto retry =
+        expected_retry(frontend, input, {}, rt::GenerationRecoveryNotice::RepeatedReasoning, true);
+
+    ScriptProgram program;
+    program.attempts   = {first, second};
+    program.exclusions = {{2}};
+    const auto result = run(frontend, program, input, rt::ReasoningLimitAction::Close, cap, nullptr,
+                            {}, 20000, CancelRetry::No, ninfer::OutputDelivery::Streaming);
+    const auto& limit = result.result.reasoning_limit;
+    std::string streamed_reasoning;
+    for (const auto& delta : result.deltas) {
+        if (delta.channel == ninfer::OutputChannel::Reasoning) streamed_reasoning += delta.text;
+    }
+    check(result.error.empty() && result.result.content == "4" &&
+              result.result.recovery.attempts == 1 &&
+              result.result.recovery.cause == "repeated_reasoning" &&
+              result.result.recovery.discarded_reasoning_tokens == cap &&
+              limit.forced_closes == 0 && limit.forced_tokens.empty() &&
+              limit.used_tokens == fresh.size() && limit.prior_attempt_tokens == cap &&
+              result.result.generated_token_ids.size() == cap + second.size() &&
+              streamed_reasoning ==
+                  "First check which number is the larger one.\n\nFour is larger." &&
+              result.result.reasoning == streamed_reasoning,
+          "a cycle exclusion at the cap must cleanly retry with a refunded reasoning allowance: " +
+              result.error);
+    require_retry(program, retry, "cycle at the reasoning cap");
+
+    ScriptProgram unfunded;
+    unfunded.attempts      = {first};
+    unfunded.exclusions    = {{2}};
+    unfunded.paged_context = true;
+    // Two body tokens reach the cap; the proposed close and first answer token must be
+    // trimmed, then sampled again after the funding check leaves the lane active.
+    unfunded.verification = std::pair{0U, cap - 2};
+    const auto growth =
+        retry_page_growth(frontend.prepare(input).summary().prompt_tokens, retry, cap);
+    unfunded.kv_pages = growth.original_pages;
+    const auto closed = run(frontend, unfunded, input, rt::ReasoningLimitAction::Close, cap,
+                            nullptr, {}, growth.original_output);
+    check(closed.error.empty() && closed.result.content == "4" &&
+              closed.result.recovery.attempts == 0 && unfunded.prefilled.size() == 1 &&
+              closed.result.reasoning_limit.forced_closes == 1 &&
+              closed.result.reasoning_limit.used_tokens == cap &&
+              closed.widest_decode_round_tokens == 4 &&
+              closed.result.generated_token_ids == first &&
+              closed.result.reasoning_limit.forced_tokens.size() == 1 &&
+              closed.result.reasoning_limit.forced_tokens.front().generated_token_index == cap,
+          "verification across an unfunded cap must trim its suffix and sample the close next: " +
+              closed.error);
+
+    ScriptProgram stopped;
+    stopped.attempts   = {first, second};
+    stopped.exclusions = {{2}};
+    const ninfer::StopPolicy stop{.token_ids = {fi::kThinkCloseToken}};
+    const auto stopped_at_close =
+        run(frontend, stopped, input, rt::ReasoningLimitAction::Close, cap, nullptr, stop);
+    check(stopped_at_close.error.empty() &&
+              stopped_at_close.result.finish_reason == ninfer::FinishReason::StopToken &&
+              stopped_at_close.result.generated_token_ids ==
+                  concat({thought, Tokens{fi::kThinkCloseToken}}) &&
+              stopped_at_close.result.reasoning_limit.forced_closes == 0 &&
+              stopped_at_close.result.reasoning_limit.forced_tokens.empty() &&
+              stopped.prefilled.size() == 1 &&
+              std::ranges::none_of(stopped_at_close.events,
+                                   [](const auto& event) {
+                                       return event.kind ==
+                                              ninfer::RecoveryEventKind::RetryTriggered;
+                                   }),
+          "a caller stop on the canonical close must win over the cap retry: " +
+              stopped_at_close.error);
+
+    auto pending              = thought;
+    pending.back()            = incomplete_utf8_token(tokenizer);
+    const auto stopped_prefix = concat({pending, Tokens{fi::kThinkCloseToken}});
+    ScriptProgram flushed;
+    flushed.attempts   = {concat({stopped_prefix, answer}), second};
+    flushed.exclusions = {{2}};
+    const ninfer::StopPolicy reasoning_stop{
+        .strings = {{.text = "\ufffd", .channel = ninfer::OutputChannel::Reasoning}}};
+    const auto stopped_on_flush = run(frontend, flushed, input, rt::ReasoningLimitAction::Close,
+                                      cap, nullptr, reasoning_stop);
+    check(stopped_on_flush.error.empty() &&
+              stopped_on_flush.result.finish_reason == ninfer::FinishReason::StopString &&
+              stopped_on_flush.result.generated_token_ids == stopped_prefix &&
+              stopped_on_flush.result.content.empty() &&
+              stopped_on_flush.result.reasoning.find("\ufffd") == std::string::npos &&
+              stopped_on_flush.result.recovery.cycle_exclusions == 1 &&
+              stopped_on_flush.result.recovery.attempts == 0 && flushed.prefilled.size() == 1 &&
+              std::ranges::none_of(stopped_on_flush.events,
+                                   [](const auto& event) {
+                                       return event.kind ==
+                                              ninfer::RecoveryEventKind::RetryTriggered;
+                                   }),
+          "a reasoning stop completed by the close flushing pending UTF-8 must win over the cap "
+          "retry: " +
+              stopped_on_flush.error);
+}
+
 void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
     constexpr auto threshold = rt::kReasoningCycleRetryExclusions;
     Tokens thought;
     for (std::uint32_t word = 0; word < threshold + 3; ++word) {
         thought.push_back(static_cast<TokenId>(1000 + word));
     }
+    const auto cap   = threshold + 1;
+    const auto input = thinking_question();
+    // The first generated token comes from prefill, so the twentieth exclusion lands
+    // on the twenty-first token, exactly where either length limit wins over the cap retry.
+    for (const auto reason :
+         {ninfer::FinishReason::OutputLimit, ninfer::FinishReason::ContextCapacity}) {
+        ScriptProgram limited;
+        limited.attempts = {Tokens(thought.begin(), thought.begin() + cap)};
+        limited.exclusions.resize(1);
+        for (std::size_t token = 2; token <= cap; ++token) {
+            limited.exclusions[0].push_back(token);
+        }
+        auto output_tokens = cap;
+        if (reason == ninfer::FinishReason::ContextCapacity) {
+            limited.context_capacity = frontend.prepare(input).summary().prompt_tokens + cap - 1;
+            ++output_tokens;
+        }
+        const auto outcome = run(frontend, limited, input, rt::ReasoningLimitAction::Close, cap,
+                                 nullptr, {}, output_tokens);
+        check(outcome.error.empty() && outcome.result.finish_reason == reason &&
+                  outcome.result.generated_token_ids == limited.attempts.front() &&
+                  outcome.result.reasoning_limit.limit_reached &&
+                  outcome.result.recovery.cycle_exclusions == threshold &&
+                  outcome.result.recovery.discarded_reasoning_tokens == 0 &&
+                  outcome.result.recovery.attempts == 0 &&
+                  std::ranges::none_of(outcome.events,
+                                       [](const auto& event) {
+                                           return event.kind ==
+                                                  ninfer::RecoveryEventKind::RetryTriggered;
+                                       }),
+              "the final output/context token must keep its length finish at the cap: " +
+                  outcome.error);
+    }
+
     ScriptProgram program;
     const auto response = concat({thought, Tokens{fi::kThinkCloseToken},
                                   tokenizer.encode_trusted("4"), Tokens{fi::kEosToken}});
     program.attempts    = {response, response};
-    // Byte-level base tokens include an isolated UTF-8 lead byte. Put it on the
-    // round that proves the retry, before a normal close could flush it.
-    TokenId lead_byte = 0;
-    while (lead_byte < 256 && tokenizer.token_bytes(lead_byte) != "\xe4") { ++lead_byte; }
-    if (lead_byte == 256) { throw std::logic_error("fixture is missing the UTF-8 lead byte"); }
-    program.attempts.front()[threshold] = lead_byte;
+    // Put a pending UTF-8 lead byte on the round that proves the retry.
+    program.attempts.front()[threshold] = incomplete_utf8_token(tokenizer);
     program.exclusions.resize(2);
     for (std::size_t token = 2; token <= threshold + 1; ++token) {
         program.exclusions[0].push_back(token);
@@ -1701,7 +2041,7 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
     auto peer         = submit(peer_input, false);
     release.reset();
     Outcome verified;
-    RecoverySink sink(verified.events);
+    RecoverySink sink(verified);
     verified.result                = branch.wait(&sink, {});
     const auto other               = peer.wait(nullptr, {});
     const auto* verification_issue = get_issue(verified);
@@ -1927,17 +2267,25 @@ void disposable_notice_retry(const ds::Frontend& frontend, const Tokens& reasoni
     }
 }
 
-void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning,
-                           const Tokens& answer) {
-    const auto input = thinking_question();
-    const auto expected =
-        expected_retry(frontend, input, {}, rt::GenerationRecoveryNotice::ReasoningLimit, false);
+void retry_capture_pressure(const ds::Frontend& frontend, const ninfer::PromptInput& input,
+                            const Tokens& first, const Tokens& answer,
+                            rt::GenerationRecoveryNotice notice, std::uint32_t cap,
+                            std::span<const ninfer::ToolCall> rejected) {
+    using rt::GenerationRecoveryNotice;
+    const bool before_close  = notice == GenerationRecoveryNotice::RepeatedReasoning;
+    const bool capped_nudge  = notice == GenerationRecoveryNotice::ToolLoopNudge;
+    const auto action        = notice == GenerationRecoveryNotice::ReasoningLimit
+                                   ? rt::ReasoningLimitAction::Retry
+                                   : rt::ReasoningLimitAction::Close;
+    const auto expected      = expected_retry(frontend, input, rejected, notice, before_close);
     const auto prompt_tokens = frontend.prepare(input).summary().prompt_tokens;
-    const auto growth        = retry_page_growth(prompt_tokens, expected, 1);
-    const auto peer          = plain_question("Work independently.");
-    const auto competing     = plain_question("May I enter while the capture waits?");
-    const auto follow_up     = plain_question("Use the entire available pool.");
-    const auto peer_output   = 1024U;
+    const auto committed     = capped_nudge ? static_cast<std::uint32_t>(first.size()) : cap;
+    const auto growth        = retry_page_growth(prompt_tokens, expected, committed);
+    const auto replacement = before_close ? concat({Tokens{fi::kThinkCloseToken}, answer}) : answer;
+    const auto peer        = plain_question("Work independently.");
+    const auto competing   = plain_question("May I enter while the capture waits?");
+    const auto follow_up   = plain_question("Use the entire available pool.");
+    const auto peer_output = 1024U;
     const auto peer_pages =
         pages_for(frontend.prepare(peer).summary().prompt_tokens + peer_output - 1);
     std::string cached_text;
@@ -1956,6 +2304,10 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
 
     enum class Case { ActiveShortage, Captured, Cancelled };
     for (const auto test_case : {Case::ActiveShortage, Case::Captured, Case::Cancelled}) {
+        if ((before_close && test_case == Case::ActiveShortage) ||
+            (capped_nudge && test_case != Case::Captured)) {
+            continue;
+        }
         const bool with_victim = test_case != Case::ActiveShortage;
         ScriptProgram::RamProbe ram;
         ram.peer_submitted.store(true);
@@ -1966,8 +2318,12 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
         program.lane_count    = test_case == Case::Captured ? 4 : (with_victim ? 3 : 2);
         program.kv_pages = growth.original_pages + peer_pages + (with_victim ? victim_pages : 0);
         if (with_victim) { program.attempts.push_back(answer); }
-        program.attempts.insert(program.attempts.end(), {{answer.front()}, reasoning, answer});
+        program.attempts.insert(program.attempts.end(), {{answer.front()}, first, replacement});
         if (test_case == Case::Captured) { program.attempts.push_back(answer); }
+        if (before_close) {
+            program.exclusions = {{}, {}, {2}};
+            if (test_case == Case::Cancelled) { program.attempts.back() = replacement; }
+        }
         ScriptLoaded loaded{frontend};
         ScriptInstance instance;
         instance.program = &program;
@@ -1977,19 +2333,18 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
         options.max_context         = kContextCapacity;
         options.generation_recovery = true;
         options.pending_timeout_ms  = 500;
-        rt::ConcurrentExecutor<ScriptInstance> executor(instance, options,
-                                                        rt::ReasoningLimitAction::Retry);
+        rt::ConcurrentExecutor<ScriptInstance> executor(instance, options, action);
         const auto deadline  = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         const auto timed_out = [&] { return std::chrono::steady_clock::now() >= deadline; };
         const ninfer::CancellationView cancel(timed_out);
         if (with_victim) {
             check(submit_paged(executor, frontend, victim, answer_tokens)
                           .wait(nullptr, cancel)
-                          .content == "Four.",
+                          .finish_reason == ninfer::FinishReason::StopToken,
                   "the pressure victim must finish and retain its pages");
         }
         auto working = submit_paged(executor, frontend, peer, peer_output);
-        auto source  = submit_paged(executor, frontend, input, growth.original_output, true, 1);
+        auto source  = submit_paged(executor, frontend, input, growth.original_output, true, cap);
         if (!with_victim) {
             try {
                 (void)source.wait(nullptr, cancel);
@@ -2025,15 +2380,30 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
                           "the competing head must time out while the capture is pending");
                 }
                 ram.capture_ready.store(true);
-                const auto replacement = source.wait(nullptr, cancel);
-                check(replacement.content == "Four." && replacement.recovery.attempts == 1,
-                      "the settled capture must fund growth without ending the active peer");
+                const auto recovered = source.wait(nullptr, cancel);
+                const auto cause     = capped_nudge   ? "tool_loop_nudge"
+                                       : before_close ? "repeated_reasoning"
+                                                      : "reasoning_limit";
+                check(!recovered.content.empty() && recovered.recovery.attempts == 1 &&
+                          recovered.recovery.cause == cause &&
+                          recovered.reasoning_limit.forced_closes == (capped_nudge ? 1U : 0U) &&
+                          recovered.generated_token_ids.size() == committed + replacement.size() &&
+                          program.prefilled.size() == 4 && program.prefilled.back() == expected &&
+                          program.prefill_output_tokens.back() == growth.remaining_output,
+                      "the settled capture must fund the queued replacement with its exact "
+                      "prompt and remaining budget");
             } else {
                 const auto cancelled =
                     source.wait(nullptr, ninfer::CancellationView([] { return true; }));
                 check(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
                           ram.captures.load() == 1 && !ram.released_while_reading.load(),
                       "cancelling growth must not release pages that a capture is reading");
+                if (before_close) {
+                    check(cancelled.generated_token_ids.size() == cap &&
+                              cancelled.recovery.cycle_exclusions == 1 &&
+                              cancelled.recovery.attempts == 0,
+                          "cancel the settled reasoning attempt before its replacement starts");
+                }
                 ram.capture_ready.store(true);
             }
         }
@@ -2041,13 +2411,19 @@ void notice_retry_pressure(const ds::Frontend& frontend, const Tokens& reasoning
         ram.finish_peer.store(true);
         check(working.wait(nullptr, cancel).finish_reason == ninfer::FinishReason::StopToken,
               "the active peer must survive the retry transaction");
-        const auto admitted = submit_paged(executor, frontend, follow_up,
-                                           output_for_pages(frontend, follow_up, program.kv_pages))
+        const bool check_checkpoint = before_close && test_case == Case::Cancelled;
+        const auto& next            = check_checkpoint ? input : follow_up;
+        const auto admitted = submit_paged(executor, frontend, next,
+                                           output_for_pages(frontend, next, program.kv_pages))
                                   .wait(nullptr, cancel);
         const auto expected_prefills = with_victim ? (test_case == Case::Captured ? 5U : 4U) : 3U;
-        check(admitted.content == "Four." && program.prefilled.size() == expected_prefills &&
+        check(!admitted.content.empty() && program.prefilled.size() == expected_prefills &&
                   !ram.released_while_reading.load(),
               "a subsequent full-pool admission must not lose pages after retry settlement");
+        if (check_checkpoint) {
+            check(admitted.reused_prompt_tokens == prompt_tokens - 1,
+                  "cancelling a pre-close retry must retain its exact turn checkpoint");
+        }
     }
 }
 
@@ -2156,7 +2532,10 @@ void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenize
               program.prefill_output_tokens.back() == growth.remaining_output,
           "the reasoning-limit notice must retain the exact unspent output allowance");
     disposable_notice_retry(frontend, program.attempts[0], program.attempts[1]);
-    notice_retry_pressure(frontend, program.attempts[0], program.attempts[1]);
+    retry_capture_pressure(frontend, input, program.attempts[0], program.attempts[1],
+                           rt::GenerationRecoveryNotice::ReasoningLimit, 1);
+    retry_capture_pressure(frontend, input, program.attempts[0], program.attempts[1],
+                           rt::GenerationRecoveryNotice::RepeatedReasoning, 2);
     cancel_funded_retry(frontend, input, program.attempts[0], program.attempts[1], growth,
                         thinking_limit);
     retry_respects_admission_frontier(frontend, input, program.attempts[0], program.attempts[1],
@@ -2174,6 +2553,7 @@ int main() {
         std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     duplicate_tool_call(frontend, *tokenizer);
     repeated_reasoning(frontend, *tokenizer);
+    cycle_at_reasoning_limit(frontend, *tokenizer);
     sustained_exclusions(frontend, *tokenizer);
     reasoning_limit(frontend, *tokenizer);
     invalid_tool_output(frontend, *tokenizer);

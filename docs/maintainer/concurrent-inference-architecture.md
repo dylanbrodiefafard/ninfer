@@ -379,11 +379,13 @@ the incremental interval union counts overlapping windows only once. This is evi
 of repeated work, not a generated-reasoning length limit.
 The state resets on retry and cannot use original prompt tokens or another attempt.
 The frontend owns the original chat for recovery. A notice-only retry splices onto the resident
-prompt and closes the open think turn. A tool-loop retry re-renders history without the proved
-cycles' reasoning. Qwen and Flash-Next request a rewrite image at the exact last matching token
-before that edit, if reached during prefill. Planning reserves service work for two ordinary
-retries and at most one final tool-loop intervention. The spliced prompt must fit the context
-limit with the exact unspent output allowance. Qwen and Flash-Next keep their original retry
+prompt and closes the open think turn. Reasoning-backed tool retries and terminal escalation
+re-render history without the selected proof's reasoning. A polling nudge adds feedback without
+removing any historical reasoning; it preserves edits made by earlier attempts. Qwen and Flash-Next
+request a rewrite image at the exact last matching token before a history edit, if reached during
+prefill. Planning reserves service work for two ordinary retries, at most one capped nudge and at
+most one terminal tool-free attempt. The spliced prompt must fit the context limit with the exact
+unspent output allowance. Qwen and Flash-Next keep their original retry
 funding: without RAM they keep the admitted reservation as the retry's upper bound; with RAM they
 keep the lifetime completion envelope and fund a replacement window. Only DeepSeek opts into
 replacing its completion reservation against the shared pool. Before reclaiming pages, it checks
@@ -411,9 +413,9 @@ RAM or disk image copies, and a failed host restore cold-prefills the same lane.
 Calls remain unpublished until recovery accepts the terminal result. Already streamed prose
 and reasoning cannot be retracted. All generated attempts consume the original token budget;
 additional prefill tokens/time are reported separately, without changing original prompt
-usage. A nudge uses an ordinary retry and may publish an affirmed poll, disarming the proof for
-that request. A matching six-cycle proof, or an unnudged matching proof after both ordinary
-retries, selects a final attempt whose grammar only admits text. If it cannot complete an answer, exhaustion is a request error, not EOS injection
+usage. An uncapped nudge uses an ordinary retry and may publish an affirmed poll, disarming the
+proof for that request. Without a forced close, a matching six-cycle proof or an unnudged matching
+proof after both ordinary retries selects a final attempt whose grammar only admits text. If it cannot complete an answer, exhaustion is a request error, not EOS injection
 or an engine shutdown. Cancellation uses the normal boundary-owned lane cleanup.
 
 ---
@@ -425,10 +427,19 @@ A speculative path charges only accepted IDs, and mask construction forks each h
 the committed phase. At exhaustion the canonical close is an explicit token-domain policy;
 its unmasked target logprob is retained separately from channel confidence records. Runtime
 preserves this OutputSession through KV suspension and records the forced token against the
-cumulative generated-token index. A discarded attempt's allowance is refunded, without refunding
-completion tokens. After a forced close the production policy forbids clean retries; explicit stops,
-cancellation and output/context ceilings remain authoritative. The internal
-Retry comparator is available to focused policy qualification and has no request-visible selector.
+cumulative generated-token index. Before forcing a close, the executor checks for cycle evidence
+in the current attempt (the reasoning detector or at least one committed exclusion). If an ordinary
+retry remains, it stages a repeated-reasoning replacement without retiring the active continuation
+until funding succeeds. If the replacement cannot fit, the active lane samples the forced close.
+A clean retry refunds the discarded attempt's reasoning allowance, without refunding completion
+tokens. After a forced close the production policy forbids ordinary clean retries. A selected tool
+intervention first nudges in native mode with thinking off and tools still enabled, preserving the
+published analysis and forced-close record. If the replacement repeats and does not qualify for
+publication, the final escalation disables tools. A repeat of the same reasoning-backed batch
+does not require fresh reasoning on that replacement. Affirmed polls are unchanged. Both attempts
+share the remaining original output budget and cannot start without funding. Explicit stops, cancellation and output/context
+ceilings remain authoritative. The internal Retry comparator is available to focused policy
+qualification and has no request-visible selector.
 
 Replay recovery withholds a proved initial answer replay and keeps generated IDs charged.
 A repaired close cannot be replay evidence for another repair. Replacement prose is withheld

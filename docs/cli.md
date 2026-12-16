@@ -253,9 +253,9 @@ not response-text deletion or an automatic retry.
 
 With declared tools, Engine separately withholds a batch that repeats a cycle with identical
 calls and unchanged associated results. Two cycles require repeated reasoning; three do not. A
-one-time polling nudge lets the model affirm a repeat while an ordinary retry remains. A matching
-six-cycle proof, or an unnudged matching proof after both ordinary retries, triggers one final
-text-only attempt with no tool calls. Rejected calls
+one-time polling nudge lets the model affirm a repeat while an ordinary retry remains. Without
+a forced reasoning close, a matching six-cycle proof or an unnudged matching proof after both
+ordinary retries triggers one final text-only attempt with no tool calls. Rejected calls
 are not printed or executed, and already printed reasoning and prose are not retracted.
 For text-only thinking requests, twenty cycle exclusions in one attempt can trigger a reasoning
 retry. Alternatively, three non-overlapping occurrences of the same exact 256-token reasoning passage must
@@ -272,8 +272,8 @@ retries and terminal escalation remove the selected cycle's historical reasoning
 reasoning, original user content and actual tool results subject to the native render. The nudge
 can reuse a matching turn checkpoint and prefill just the suffix; edited retries may need to
 prefill from an older continuation or from scratch. Ordinary recovery
-shares two retries, plus at most one final tool-cycle intervention within the original output
-budget and resource reservation. Exhaustion is a request error, not an engine shutdown.
+shares two retries, plus at most one capped tool-loop nudge and one terminal tool-free attempt
+within the original output budget and resource reservation. Exhaustion is a request error, not an engine shutdown.
 Raw output and media inputs do not use these internal retries. See the serving reference
 for the detector's conservative scope and recovery usage fields.
 
@@ -281,10 +281,13 @@ for the detector's conservative scope and recovery usage fields.
 body tokens in the current attempt. Historical input and framing do not count. KV suspension
 preserves the count. A clean retry refunds the discarded reasoning allowance but does not refund
 total output tokens or completion usage. Parsed thinking output is required. Caller stops,
-cancellation and total output/context limits retain precedence. Once the cap forces the native
-reasoning close, the request preserves published analysis and disables ordinary clean retries and
-the polling nudge. Terminal tool-free escalation is the only retry exception. Cycle escape and
-framing repair remain active.
+cancellation and total output/context limits retain precedence. At the cap, a detected reasoning
+cycle or any committed cycle exclusion in the attempt prefers a funded ordinary clean retry over
+forcing the native close. After a forced close, the request preserves published analysis and
+disables ordinary clean retries. A selected tool-cycle intervention first nudges with tools still
+enabled but no fresh reasoning. If the replacement repeats and the proof does not allow the call
+to publish as an affirmed poll, the terminal tool-free attempt is the last resort. Cycle escape
+and framing repair remain active.
 Omitting the option leaves reasoning unlimited within the total output/context budget.
 
 Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions. Use

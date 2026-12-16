@@ -2369,6 +2369,86 @@ private:
     std::int32_t count_ = 0;
 };
 
+int run_capped_tool_nudge(Frontend& frontend) {
+    const auto call = [](char name) {
+        const auto markup =
+            std::string("<tool_call>\n<function=") + name + ">\n\n</function>\n</tool_call>";
+        std::vector<TokenId> tokens;
+        for (const unsigned char byte : markup) {
+            tokens.push_back(byte == '\n' ? 32 : 1000 + byte);
+        }
+        tokens.push_back(6); // Model EOS, not a caller stop.
+        return tokens;
+    };
+    const auto repeat = call('f');
+    enum class Case { Changed, Affirmed, Escalated };
+    int failures = 0;
+    for (const auto test_case : {Case::Changed, Case::Affirmed, Case::Escalated}) {
+        const unsigned count     = test_case == Case::Affirmed ? 3 : 6;
+        auto input               = thinking_input();
+        input.options.tool_jsons = {
+            R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}})",
+            R"({"type":"function","function":{"name":"g","parameters":{"type":"object","properties":{}}}})"};
+        for (unsigned i = 0; i < count; ++i) {
+            const auto id = "poll_" + std::to_string(i);
+            ninfer::ChatMessage turn;
+            turn.role = ninfer::ChatRole::Assistant;
+            turn.tool_calls.push_back({.id = id, .name = "f", .arguments_json = "{}"});
+            input.messages.push_back(std::move(turn));
+            ninfer::ChatMessage tool;
+            tool.role         = ninfer::ChatRole::Tool;
+            tool.tool_call_id = id;
+            tool.parts.push_back({.kind = ninfer::MessagePartKind::Text, .text = "pending"});
+            input.messages.push_back(std::move(tool));
+        }
+        ReasoningBoundaryProgram program;
+        program.lifecycle_retries = true;
+        program.script            = CacheCase::AdmitRamHit;
+        program.first_attempt     = {0, 248069};
+        program.first_attempt.insert(program.first_attempt.end(), repeat.begin(), repeat.end());
+        program.retry_attempts = {test_case == Case::Changed ? call('g') : repeat, {15, 6}};
+        ProbeLoaded loaded{frontend};
+        RecoveryProbe instance{.program = &program, .loaded = &loaded};
+        auto engine = engine_options();
+        // Both native feedback turns must fit beside the six-cycle tool history.
+        engine.max_context = 16384;
+        ninfer::runtime::ConcurrentExecutor<RecoveryProbe> executor(instance, engine);
+        auto prompt        = frontend.prepare(std::move(input));
+        const auto summary = prompt.summary();
+        ninfer::runtime::ResolvedRequestOptions options;
+        options.execution.allow_prefix_reuse      = false;
+        options.execution.requested_output_tokens = 256;
+        options.output.thinking_token_budget      = 1;
+        auto submission   = executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                                            ninfer::OutputDelivery::TerminalOnly);
+        const auto result = submission.wait(nullptr, {});
+        using ninfer::RecoveryOutcome;
+        const auto& recovery = result.recovery;
+        failures += check(result.finish_reason == FinishReason::StopToken &&
+                              result.generated_token_ids.back() == 6 && result.reasoning == "x" &&
+                              result.reasoning_limit.forced_closes == 1 && recovery.period == 1 &&
+                              recovery.count == count,
+                          "Qwen capped tool recovery lost EOS, analysis or its cycle proof");
+        if (test_case == Case::Escalated) {
+            failures += check(result.tool_calls.empty() && result.content == "answer" &&
+                                  recovery.outcome == RecoveryOutcome::ToolFreeAnswer &&
+                                  recovery.cause == "tool_loop_escalation" &&
+                                  recovery.attempts == 2 && recovery.discarded_tool_calls == 2,
+                              "Qwen capped nudge must escalate a six-cycle repeat at EOS");
+        } else {
+            const bool changed = test_case == Case::Changed;
+            failures += check(result.tool_calls.size() == 1 &&
+                                  result.tool_calls.front().name == (changed ? "g" : "f") &&
+                                  result.content.empty() &&
+                                  recovery.outcome == (changed ? RecoveryOutcome::Nudged
+                                                               : RecoveryOutcome::AffirmedRepeat) &&
+                                  recovery.attempts == 1 && recovery.discarded_tool_calls == 1,
+                              "Qwen capped nudge must publish changed or affirmed calls at EOS");
+        }
+    }
+    return failures;
+}
+
 int run_split_reasoning_marker_scores(Frontend& frontend) {
     class Sink final : public ninfer::OutputSink {
     public:
@@ -5115,6 +5195,163 @@ int run_chunked_reasoning_boundary(Frontend& frontend) {
     return failures;
 }
 
+// The peer holds seven pages, the capped lane four, and the idle retained lane one.
+// The replacement needs five pages: it fits only after the retained capture releases its source.
+class ChunkedRetryCaptureProgram final : public ChunkedProgram {
+public:
+    ChunkedRetryCaptureProgram() {
+        physical_concurrency = 3;
+        physical_pages       = 12;
+        initial_window       = 6;
+        wait_for_queue       = true;
+        seed_retained_lane(kVictimLane, 1);
+    }
+
+    static constexpr std::uint32_t kPeerLane   = 0;
+    static constexpr std::uint32_t kCappedLane = 1;
+    std::uint32_t captures                     = 0;
+    std::uint32_t replacement_budget           = 0;
+    bool peer_decoded_during_capture           = false;
+    bool victim_released_after_fence           = false;
+
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane,
+                                      const ProbePlan& plan) const noexcept override {
+        return lane == plan.execution.sampling.seed && ChunkedProgram::can_admit_lane(lane, plan);
+    }
+
+    [[nodiscard]] PrefillStepResult start_prefill_lane(std::uint32_t lane, PreparedPrompt prompt,
+                                                       ProbePlan plan, TransientRegion region,
+                                                       PrefillPace pace,
+                                                       const OutputSession* output) override {
+        if (lane == kCappedLane && ++capped_attempts_ == 2) {
+            if (!victim_released_after_fence) {
+                throw std::logic_error("retry prefilled before its capture fenced");
+            }
+            replacement_budget   = plan.fields.effective_output_tokens;
+            capped_decode_round_ = 0;
+        }
+        auto first =
+            ChunkedProgram::start_prefill_lane(lane, std::move(prompt), plan, region, pace, output);
+        tokens_.front()    = lane == kCappedLane ? 0 : 15;
+        first.round.tokens = std::span(tokens_).first(1);
+        return first;
+    }
+
+    void set_typical_cycle_reasoning_lane(std::uint32_t lane, bool enabled) override {
+        if (lane == kCappedLane) cycle_escape_enabled_ = enabled;
+    }
+
+    [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* id, bool may_block,
+                                             bool* deferred,
+                                             std::span<const std::uint64_t>) override {
+        if (lane != kVictimLane || may_block || !has_retained_lane(lane)) {
+            throw std::logic_error("retry did not capture its idle victim beside a decoding peer");
+        }
+        ++captures;
+        if (id != nullptr) *id = 0;
+        if (deferred != nullptr) *deferred = false;
+        return true;
+    }
+
+    [[nodiscard]] bool kv_ram_copies_ready() const override {
+        return captures == 0 || capture_ready_;
+    }
+
+    void evict_retained_lane(std::uint32_t lane) noexcept override {
+        if (lane == kVictimLane) victim_released_after_fence = captures == 1 && capture_ready_;
+        ChunkedProgram::evict_retained_lane(lane);
+    }
+
+    [[nodiscard]] BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t> lanes,
+                 std::span<const RoundBudget> budgets) override {
+        // The base probe gates decode until both requests are queued and checks the windows.
+        (void)ChunkedProgram::decode_batch(lanes, budgets);
+        const bool pending = !kv_ram_copies_ready();
+        BatchedGeneratedRound round{.tokens     = std::span(tokens_).first(lanes.size()),
+                                    .row_counts = std::span(counts_).first(lanes.size()),
+                                    .row_stride = 1};
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            if (lanes[row] == kPeerLane) {
+                peer_decoded_during_capture |= pending;
+                tokens_[row] = 15;
+            } else {
+                if (pending) {
+                    throw std::logic_error(
+                        "original lane decoded before the retry's capture fenced");
+                }
+                constexpr std::array<TokenId, 4> original{0, 248069, 15, 6};
+                constexpr std::array<TokenId, 3> replacement{248069, 15, 6};
+                const bool first = capped_attempts_ == 1;
+                round.cycle_exclusions[row] =
+                    first && capped_decode_round_ == 0 && cycle_escape_enabled_;
+                tokens_[row] = first ? original.at(capped_decode_round_)
+                                     : replacement.at(capped_decode_round_);
+                ++capped_decode_round_;
+            }
+        }
+        // A peer decode round advances the simulated DMA fence. The next boundary can reclaim.
+        capture_ready_ |= peer_decoded_during_capture;
+        return round;
+    }
+
+private:
+    static constexpr std::uint32_t kVictimLane = 2;
+    bool capture_ready_                        = false;
+    bool cycle_escape_enabled_                 = false;
+    std::uint32_t capped_attempts_             = 0;
+    std::size_t capped_decode_round_           = 0;
+    std::array<TokenId, 2> tokens_{};
+    std::array<std::int32_t, 2> counts_{1, 1};
+};
+
+int run_chunked_retry_capture(Frontend& frontend) {
+    ChunkedRetryCaptureProgram program;
+    ProbeLoaded loaded{frontend};
+    ChunkedProbe instance{.program = &program, .loaded = &loaded};
+    auto engine                = engine_options();
+    engine.max_concurrency     = 3;
+    engine.generation_recovery = true;
+    ninfer::runtime::ConcurrentExecutor<ChunkedProbe> executor(instance, engine);
+    constexpr std::uint32_t outputs = 6;
+    constexpr std::uint32_t cap     = 2;
+    const auto submit               = [&](std::uint32_t lane) {
+        const bool capped             = lane == ChunkedRetryCaptureProgram::kCappedLane;
+        auto input                    = thinking_input();
+        input.options.enable_thinking = capped;
+        auto prompt                   = frontend.prepare(std::move(input));
+        const auto summary            = prompt.summary();
+        ninfer::runtime::ResolvedRequestOptions options;
+        options.execution.allow_prefix_reuse        = false;
+        options.execution.sampling.seed             = lane;
+        options.execution.requested_output_tokens   = outputs;
+        options.execution.reservation_window_tokens = capped ? cap + 1 : outputs;
+        options.output.raw                          = !capped;
+        if (capped) options.output.thinking_token_budget = cap;
+        return executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                               ninfer::OutputDelivery::TerminalOnly);
+    };
+    auto peer   = submit(ChunkedRetryCaptureProgram::kPeerLane);
+    auto capped = submit(ChunkedRetryCaptureProgram::kCappedLane);
+    program.peer_submitted.store(true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const ninfer::CancellationView cancellation(
+        [deadline] { return std::chrono::steady_clock::now() >= deadline; });
+    const auto result      = capped.wait(nullptr, cancellation);
+    const auto peer_result = peer.wait(nullptr, cancellation);
+    return check(program.captures == 1 && program.peer_decoded_during_capture &&
+                     program.victim_released_after_fence,
+                 "chunked cap retry: the peer must decode before the victim capture fences") +
+           check(program.replacement_budget == outputs - cap && result.recovery.attempts == 1 &&
+                     result.recovery.cause == "repeated_reasoning" &&
+                     result.reasoning_limit.forced_closes == 0 && result.content == "answer" &&
+                     result.generated_token_ids == std::vector<TokenId>{0, 0, 0, 248069, 15, 6},
+                 "chunked cap retry: the fence must fund a replacement, not a forced close") +
+           check(peer_result.finish_reason == FinishReason::OutputLimit &&
+                     peer_result.generated_token_ids == std::vector<TokenId>(outputs, 15),
+                 "chunked cap retry: waiting for the fence interrupted the decoding peer");
+}
+
 int run_chunked_lifecycle(Frontend& frontend) {
     int failures = 0;
     for (const auto phase : {ChunkedProgram::HoldPhase::Capture, ChunkedProgram::HoldPhase::Restore,
@@ -5676,6 +5913,7 @@ int main(int argc, char** argv) {
         failures += run_retained_reclaim(frontend, RetainedReclaimProgram::Case::PartialReuse);
         failures += run_admission_credit_eviction(frontend);
         failures += run_reasoning_budget_close(frontend);
+        failures += run_capped_tool_nudge(frontend);
         failures += run_split_reasoning_marker_scores(frontend);
         failures += run_reasoning_scores_across_retry(frontend);
         failures += run_limited_recovery_policy(frontend);
@@ -5685,6 +5923,7 @@ int main(int argc, char** argv) {
         failures += run_withheld_reasoning_replay(frontend);
         failures += run_replay_replacement_publication(frontend);
         failures += run_chunked_reasoning_boundary(frontend);
+        failures += run_chunked_retry_capture(frontend);
         failures += run_chunked_lifecycle(frontend);
         failures += run_chunked_transfer_failure(frontend);
         failures += run_chunked_finite_ram_and_queued(frontend);

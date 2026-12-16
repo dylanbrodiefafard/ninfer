@@ -24,7 +24,7 @@
 //                                              completing step
 //   prefill_suspendable / resume_prefill_lane  true while prefilling / nothing to restage
 //   revert_cancelled_prefill_lane              Program::retain_at_checkpoint of a continuation
-//   copy_reusable_prompt                       the retained lane's prompt tokens
+//   copy_reusable_prompt                       the settled active or retained lane's prompt tokens
 //   decode_batch                               cycle-exit and mask arming, then one compact
 //                                              Program::decode, or with DSpark one
 //                                              Program::speculate round whose verify columns
