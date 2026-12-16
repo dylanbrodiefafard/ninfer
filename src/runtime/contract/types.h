@@ -70,6 +70,7 @@ struct ResolvedRequestOptions {
     ResolvedExecutionOptions execution;
     StopPolicy stop;
     OutputOptions output;
+    std::optional<ResolvedSamplingParameters> plain_retry_sampling;
 };
 
 struct OutputDecision {

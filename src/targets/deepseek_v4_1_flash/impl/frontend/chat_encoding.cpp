@@ -424,7 +424,9 @@ RenderedPrompt render_recovery_suffix(bool reasoning_open, std::span<const ToolC
     if (reasoning_open) { suffix.framing(kThinkClose); }
     if (!closing_calls.empty()) { render_tool_calls(suffix, closing_calls); }
     suffix.framing(kEos);
-    for (const Merged& message : merge_messages(following)) {
+    const auto merged = merge_messages(following);
+    bool has_reminder = false;
+    for (const Merged& message : merged) {
         switch (message.role) {
         case MessageRole::System:
             suffix.framing(kSystem).literal(message.content);
@@ -432,14 +434,21 @@ RenderedPrompt render_recovery_suffix(bool reasoning_open, std::span<const ToolC
         case MessageRole::User:
             render_user_turn(suffix, message);
             break;
-        case MessageRole::Assistant:
         case MessageRole::LatestReminder:
+            if (&message != &merged.back()) {
+                throw std::invalid_argument("a recovery reminder must be the final turn");
+            }
+            render_generation_header(suffix, thinking == ThinkingMode::Thinking);
+            suffix.framing(kLatestReminder).literal(message.content);
+            has_reminder = true;
+            break;
+        case MessageRole::Assistant:
         case MessageRole::Tool:
             throw std::invalid_argument(
                 "a recovery suffix renders only system, user and tool turns after the closed one");
         }
     }
-    render_generation_header(suffix, thinking == ThinkingMode::Thinking);
+    if (!has_reminder) { render_generation_header(suffix, thinking == ThinkingMode::Thinking); }
     return suffix.take();
 }
 

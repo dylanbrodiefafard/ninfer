@@ -68,6 +68,37 @@ bool same_result(const ChatMessage& a, const ChatMessage& b) {
     return true;
 }
 
+// A suffix proof establishes repeated cycles, not a count of identical results over the whole
+// user turn. Only give the progress notice when the latter holds for every proposed call.
+std::optional<std::size_t> unchanged_call_count(std::span<const ChatMessage> history,
+                                                std::span<const ToolCall> calls) {
+    std::optional<std::size_t> common_count;
+    for (const auto& candidate : calls) {
+        const ChatMessage* observed = nullptr;
+        std::size_t count           = 0;
+        for (std::size_t end = history.size(); end != 0;) {
+            const auto tool_end = end;
+            while (end != 0 && history[end - 1].role == ChatRole::Tool) { --end; }
+            if (end == 0 || history[end - 1].role != ChatRole::Assistant) { break; }
+            const auto& assistant = history[end - 1];
+            const auto tools      = history.subspan(end, tool_end - end);
+            for (const auto& call : assistant.tool_calls) {
+                if (!same_call(candidate, call)) { continue; }
+                const auto result = std::ranges::find(tools, call.id, &ChatMessage::tool_call_id);
+                if (result == tools.end() || (observed && !same_result(*observed, *result))) {
+                    return std::nullopt;
+                }
+                observed = &*result;
+                ++count;
+            }
+            --end;
+        }
+        if (count == 0 || (common_count && *common_count != count)) { return std::nullopt; }
+        common_count = count;
+    }
+    return common_count;
+}
+
 std::string normalize_digits(std::string_view text) {
     std::string normalized;
     normalized.reserve(text.size());
@@ -147,7 +178,7 @@ bool GenerationRecoveryContext::repeated_reasoning(std::string_view a, std::stri
 }
 
 std::shared_ptr<const GenerationRecoveryContext>
-GenerationRecoveryContext::analyze(const PromptInput& input) {
+GenerationRecoveryContext::analyze(const PromptInput& input, LoopProgressArms arms) {
     if (!input.options.add_generation_prompt ||
         (!input.options.enable_thinking && input.options.tool_jsons.empty())) {
         return {};
@@ -157,7 +188,8 @@ GenerationRecoveryContext::analyze(const PromptInput& input) {
             if (part.kind != MessagePartKind::Text) { return {}; }
         }
     }
-    auto result = std::make_shared<GenerationRecoveryContext>();
+    auto result   = std::make_shared<GenerationRecoveryContext>();
+    result->arms_ = arms;
     if (input.options.tool_jsons.empty()) {
         result->input_ = input;
         return result;
@@ -263,7 +295,7 @@ ToolCycleMask GenerationRecoveryContext::proved_periods() const noexcept {
 
 ToolCycleDecision GenerationRecoveryContext::tool_cycle_action(
     std::span<const ToolCall> calls, std::string_view reasoning, std::uint32_t attempts,
-    ToolCycleMask nudged, std::uint32_t capped_nudge_period) const {
+    ToolCycleMask nudged, std::uint32_t capped_nudge_period, bool copied_poll_retried) const {
     ToolCycleDecision best;
     for (std::size_t i = 0; i < proofs_.size(); ++i) {
         const auto& proof = proofs_[i];
@@ -278,9 +310,16 @@ ToolCycleDecision GenerationRecoveryContext::tool_cycle_action(
              !repeated_reasoning(reasoning, next.reasoning_content, proof.match))) {
             continue;
         }
+        const auto poll_match  = proof.count == 2              ? proof.match
+                                 : i == 0 && calls.size() == 1 ? ReasoningMatch::Passage
+                                                               : ReasoningMatch::WholeOrLongPassage;
+        const bool copied_poll = nudged[i] && enabled(LoopProgressArm::RejectCopiedPoll) &&
+                                 repeated_reasoning(reasoning, next.reasoning_content, poll_match);
         const auto action = proof.count >= tool_escalation_repeat_count || capped_duplicate
                                 ? ToolCycleAction::Escalate
-                            : nudged[i]                    ? ToolCycleAction::Affirm
+                            : copied_poll ? (copied_poll_retried ? ToolCycleAction::Escalate
+                                                                 : ToolCycleAction::CopiedPollRetry)
+                            : nudged[i]   ? ToolCycleAction::Affirm
                             : attempts >= maximum_attempts ? ToolCycleAction::Escalate
                             : proof.count == 2             ? ToolCycleAction::Retry
                                                            : ToolCycleAction::Nudge;
@@ -293,6 +332,8 @@ ToolCycleDecision GenerationRecoveryContext::tool_cycle_action(
         const auto priority = [](ToolCycleAction candidate) {
             switch (candidate) {
             case ToolCycleAction::Escalate:
+                return 5;
+            case ToolCycleAction::CopiedPollRetry:
                 return 4;
             case ToolCycleAction::Affirm:
                 return 3;
@@ -321,8 +362,11 @@ void append_recovery_feedback(std::vector<ChatMessage>& messages,
     messages.insert(messages.end(), insert.begin(), insert.end());
 }
 
-PromptInput GenerationRecoveryContext::without_cycle_reasoning(ToolCycleMask edits) const {
+PromptInput
+GenerationRecoveryContext::without_cycle_reasoning(ToolCycleMask edits,
+                                                   std::span<const std::size_t> copied) const {
     PromptInput input = input_;
+    for (const auto index : copied) { input.messages.at(index).reasoning_content.clear(); }
     for (std::size_t i = 0; i < proofs_.size(); ++i) {
         if (!edits[i]) { continue; }
         for (const auto index : proofs_[i].assistants) {
@@ -332,18 +376,19 @@ PromptInput GenerationRecoveryContext::without_cycle_reasoning(ToolCycleMask edi
     return input;
 }
 
-std::optional<PromptInput>
-GenerationRecoveryContext::rewrite_recovery_chat(std::span<const ChatMessage> prior_feedback,
-                                                 std::span<const ChatMessage> insert,
-                                                 ToolCycleMask edits) const {
-    if (!has_repeated_tool_history() || insert.empty()) { return std::nullopt; }
+std::optional<PromptInput> GenerationRecoveryContext::rewrite_recovery_chat(
+    std::span<const ChatMessage> prior_feedback, std::span<const ChatMessage> insert,
+    ToolCycleMask edits, std::span<const std::size_t> copied, bool force_rewrite) const {
+    if (insert.empty()) { return std::nullopt; }
     const auto rejected_batch = [](const ChatMessage& message) {
         return message.role == ChatRole::Assistant && !message.tool_calls.empty();
     };
-    if (!rejected_batch(insert.front()) && !std::ranges::any_of(prior_feedback, rejected_batch)) {
+    if (!force_rewrite &&
+        (!has_repeated_tool_history() || (!rejected_batch(insert.front()) &&
+                                          !std::ranges::any_of(prior_feedback, rejected_batch)))) {
         return std::nullopt;
     }
-    auto input = without_cycle_reasoning(edits);
+    auto input = without_cycle_reasoning(edits, copied);
     input.messages.insert(input.messages.end(), prior_feedback.begin(), prior_feedback.end());
     append_recovery_feedback(input.messages, insert);
     return input;
@@ -415,11 +460,28 @@ std::vector<ChatMessage> GenerationRecoveryContext::recovery_insert(std::span<co
             "ninfer_rejected_" + std::to_string(attempt) + "_" + std::to_string(i);
     }
     inserted.push_back(std::move(candidate));
+    const bool progress_nudge =
+        reason == GenerationRecoveryNotice::ToolLoopNudge &&
+        (enabled(LoopProgressArm::NudgeProgress) || enabled(LoopProgressArm::LatestReminder));
+    const auto unchanged =
+        progress_nudge ? unchanged_call_count(input_.messages, repeated_calls) : std::nullopt;
     const auto feedback = [&]() -> std::string {
+        if (reason == GenerationRecoveryNotice::CopiedToolPoll) {
+            return "Not executed. The proposed call and its reasoning repeated an earlier round. "
+                   "Use the results already available to make a different tool call or complete "
+                   "the answer.";
+        }
         if (reason == GenerationRecoveryNotice::ToolLoopEscalation) {
             return "NInfer did not execute this proposed call. The conversation is stuck in a "
                    "tool loop with unchanged results. End this turn with a text answer using "
                    "the results already available. Do not call any tools.";
+        }
+        if (unchanged) {
+            return "Not executed. This exact call has already run " + std::to_string(*unchanged) +
+                   " times in this turn and returned byte-identical output, shown above; running "
+                   "it again cannot add information. Do not re-verify points you already checked. "
+                   "Now do one of: (a) call a tool with different arguments that reads something "
+                   "not yet inspected; (b) if the task is complete, write your final answer now.";
         }
         if (reason == GenerationRecoveryNotice::ToolLoopNudge) {
             return "NInfer did not execute this proposed call. The same calls returned identical "
@@ -436,13 +498,21 @@ std::vector<ChatMessage> GenerationRecoveryContext::recovery_insert(std::span<co
                "proposed batch matches the observed completed cycle. If a repeat is genuinely "
                "necessary, identify what changed or what new information it obtains.";
     }();
-    const auto& proposed = inserted.back().tool_calls;
-    for (const auto& call : proposed) {
+    const bool reminder = unchanged && enabled(LoopProgressArm::LatestReminder);
+    inserted.reserve(inserted.front().tool_calls.size() + (reminder ? 2 : 1));
+    const auto& rejected = inserted.front().tool_calls;
+    for (const auto& call : rejected) {
         ChatMessage message;
         message.role         = ChatRole::Tool;
         message.tool_call_id = call.id;
-        message.parts.push_back(MessagePart{.kind = MessagePartKind::Text, .text = feedback});
+        message.parts.push_back(MessagePart{.kind = MessagePartKind::Text,
+                                            .text = reminder ? "Not executed." : feedback});
         inserted.push_back(std::move(message));
+    }
+    if (reminder) {
+        inserted.push_back(
+            ChatMessage{.role  = ChatRole::LatestReminder,
+                        .parts = {MessagePart{.kind = MessagePartKind::Text, .text = feedback}}});
     }
     return inserted;
 }
@@ -462,6 +532,10 @@ GenerationRecoveryContext::recovery_insert_variants(std::uint32_t attempt) const
         if (proof.count == 2) {
             variants.push_back(recovery_insert(
                 calls, attempt, GenerationRecoveryNotice::RepeatedReasoning, period));
+        }
+        if (enabled(LoopProgressArm::RejectCopiedPoll)) {
+            variants.push_back(
+                recovery_insert(calls, attempt, GenerationRecoveryNotice::CopiedToolPoll, period));
         }
         variants.push_back(
             recovery_insert(calls, attempt, GenerationRecoveryNotice::ToolLoopNudge, period));

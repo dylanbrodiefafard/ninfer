@@ -139,6 +139,7 @@ public:
     // Committed reasoning-body tokens (the close excluded).
     [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept;
     [[nodiscard]] bool in_reasoning() const noexcept;
+    [[nodiscard]] bool serial_retry_reasoning() const noexcept;
     [[nodiscard]] ReasoningLimitStats reasoning_limit_stats() const noexcept;
 
     // A non-terminal session whose budget-reaching token requested a clean retry (Retry only).
@@ -192,6 +193,12 @@ private:
     friend class Frontend;
 };
 
+// An optional replacement allowance and a single-column sampler until reasoning closes.
+struct RetryReasoningPolicy {
+    std::optional<std::uint32_t> allowance;
+    bool plain_sampling = false;
+};
+
 /**
  * The DeepSeek-V4.1-Flash frontend: the identity's tokenizer, chat encoding and grammar compiler.
  * Copies share the immutable tokenizer and the compiler, and are safe to use from several
@@ -223,6 +230,10 @@ public:
     // identity's vocabulary.
     explicit Frontend(std::string_view bpe_vocabulary_json);
 
+    // Matches the failed attempt against separately tokenized historical reasoning bodies.
+    [[nodiscard]] std::vector<std::size_t>
+    copied_reasoning_indices(const PromptInput& input, std::string_view failed_reasoning) const;
+
     /**
      * Renders and tokenizes a chat (render_chat_prompt, client text as literal spans): thinking
      * follows enable_thinking with the budget of reasoning_effort (low and medium 50, high 75,
@@ -235,7 +246,7 @@ public:
      * RequestError(InvalidOutputConstraint) for an unsupported constraint or one combined with
      * tools.
      */
-    [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
+    [[nodiscard]] PreparedPrompt prepare(PromptInput input, LoopProgressArms arms = {}) const;
     /**
      * A generation-recovery retry prompt: `prefix` (the failed attempt's prompt, ending with its
      * open generation header), the failed turn closed with empty reasoning and content, the
@@ -248,19 +259,20 @@ public:
      * closed one instead of being followed by the reasoning close. The exception is such a
      * conversation ending with tool results, whose native render would also drop reasoning inside
      * the resident prefix: it keeps the reasoning-kept splice. The prompt carries `recovery` and
-     * is a recovery_splice(). Rejected tool batches instead re-render the edited chat with
-     * `prior_feedback` holding closed turns from accepted retries. TextOnly keeps those native
-     * messages and declarations but replaces the output grammar with free text excluding DSML;
-     * it requires a non-thinking generation header. Returns nullopt if the required framing or
-     * insert cannot be rendered.
+     * is a recovery_splice(). Rejected tool batches or `force_rewrite` re-render the edited chat
+     * with earlier closed turns in `prior_feedback` and reasoning removed by `edits` and `copied`.
+     * A final latest-reminder turn follows the replacement's generation header. TextOnly keeps
+     * those native messages and declarations but replaces the output grammar with free text
+     * excluding DSML; it requires a non-thinking generation header. Returns nullopt if the required
+     * framing or insert cannot be rendered.
      */
-    [[nodiscard]] std::optional<PreparedPrompt>
-    splice_recovery_prompt(std::vector<TokenId> prefix, const PromptInput& source,
-                           std::span<const ChatMessage> insert,
-                           std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
-                           std::span<const ChatMessage> prior_feedback = {},
-                           runtime::RecoveryOutputMode mode = runtime::RecoveryOutputMode::Native,
-                           runtime::ToolCycleMask edits     = {}) const;
+    [[nodiscard]] std::optional<PreparedPrompt> splice_recovery_prompt(
+        std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
+        std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
+        std::span<const ChatMessage> prior_feedback = {},
+        runtime::RecoveryOutputMode mode            = runtime::RecoveryOutputMode::Native,
+        runtime::ToolCycleMask edits = {}, std::span<const std::size_t> copied = {},
+        bool force_rewrite = false) const;
     // An upper bound of the prompt tokens of `prompt` after `maximum_attempts` splices with the
     // context's feedback variants (the generated tokens a splice drops are not counted).
     // std::invalid_argument for more attempts than the context allows or a prompt without an open
@@ -268,7 +280,7 @@ public:
     [[nodiscard]] std::uint32_t recovery_prompt_token_bound(
         const PreparedPrompt& prompt, const RecoveryContext& context,
         std::uint32_t maximum_attempts = RecoveryContext::maximum_attempts) const;
-    [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
+    [[nodiscard]] std::uint32_t count_tokens(PromptInput input, LoopProgressArms arms = {}) const;
     // A token prompt; it opens reasoning when its last token is the think-open token. No tools.
     // std::invalid_argument for an empty prompt or a token outside the vocabulary.
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids) const;
@@ -278,11 +290,12 @@ public:
     // reasoning. The generation-recovery flag has no session policy in this identity (it has no
     // reasoning replay). std::invalid_argument for a thinking budget without a thinking prompt or
     // a source, and for raw output of a constrained prompt.
-    [[nodiscard]] OutputSession make_output_session(
-        const PreparedPrompt& prompt, const StopPolicy& caller_stop,
-        const OutputOptions& output = {}, bool generation_recovery = false,
-        const OutputSession* recovery_source = nullptr,
-        runtime::ReasoningLimitAction action = runtime::ReasoningLimitAction::Close) const;
+    [[nodiscard]] OutputSession
+    make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
+                        const OutputOptions& output = {}, bool generation_recovery = false,
+                        const OutputSession* recovery_source = nullptr,
+                        runtime::ReasoningLimitAction action = runtime::ReasoningLimitAction::Close,
+                        RetryReasoningPolicy retry           = {}) const;
     // The model's stops: EOS.
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     // The exact bytes of one token; std::out_of_range outside the vocabulary.
@@ -294,6 +307,7 @@ public:
     }
 
 private:
+    void strip_intake_reasoning(PromptInput& input) const;
     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer_;
     // Shared by copies; compilation is serialized inside it.
     std::shared_ptr<frontend_internal::TokenGrammarCompiler> grammar_;

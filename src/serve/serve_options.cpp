@@ -2,6 +2,8 @@
 #include "core/expert_helper_pci.h"
 #include "product/speculative_options.h"
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -13,6 +15,29 @@
 
 namespace ninfer::serve {
 namespace {
+
+LoopProgressArms parse_loop_progress_arms(std::string_view list) {
+    constexpr std::array names{"M1", "M1i", "M2", "M3", "M3r", "M4", "M5", "M6", "M7"};
+    static_assert(names.size() == static_cast<std::size_t>(LoopProgressArm::Count));
+    LoopProgressArms arms;
+    if (list == "none") { return arms; }
+    while (true) {
+        const auto delimiter = list.find(',');
+        const auto name      = list.substr(0, delimiter);
+        const auto found     = std::ranges::find(names, name);
+        if (found == names.end()) {
+            throw std::invalid_argument("unknown --loop-progress-arms value: " + std::string(name));
+        }
+        const auto index = static_cast<std::size_t>(found - names.begin());
+        if (arms.test(index)) {
+            throw std::invalid_argument("duplicate --loop-progress-arms value: " +
+                                        std::string(name));
+        }
+        arms.set(index);
+        if (delimiter == std::string_view::npos) { return arms; }
+        list.remove_prefix(delimiter + 1);
+    }
+}
 
 int parse_nonnegative_int(const char* text, const char* label) {
     char* end        = nullptr;
@@ -127,7 +152,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--kv-idle-headroom TOKENS] (Flash-Next idle expiry: default 200000) "
            "[--kv-ram-capacity off|N] [--kv-ram-system-prompts N] "
            "[--kv-disk-capacity off|N] [--kv-disk-location PATH] [--kv-disk-compress off|zstd] "
-           "[--max-concurrency N] [--no-generation-recovery] "
+           "[--max-concurrency N] [--no-generation-recovery] [--loop-progress-arms LIST] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
            "[--prefill-chunk N] [--mixed-forward N] [--mixed-forward-rounds N] "
            "[--mixed-forward-min-tokens N] "
@@ -220,6 +245,9 @@ std::string serve_usage_text(const char* argv0) {
            "prompt tokens, with sliding windows truncated at the first of them; experimental, "
            "approximate and about half the prefill work of a long prompt. Supports zero or two "
            "expert helpers; one helper is unsupported.\n"
+           "       --loop-progress-arms is a branch-local DeepSeek experiment: none (default) or "
+           "a\n"
+           "       comma list of M1,M1i,M2,M3,M3r,M4,M5,M6,M7; requires generation recovery.\n"
            "       --max-concurrency supports 1..16 for DeepSeek and 1..12 for Qwen.\n"
            "       DeepSeek supports up to 1048576 tokens per request and 3000000 shared KV\n"
            "       tokens. Auto reserves --max-context rounded up to 64-token pages per lane.\n"
@@ -332,6 +360,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.kv_disk_location = require_value("--kv-disk-location");
         } else if (arg == "--kv-disk-compress") {
             options.kv_disk_compress = parse_kv_disk_compress(require_value("--kv-disk-compress"));
+        } else if (arg == "--loop-progress-arms") {
+            options.loop_progress_arms =
+                parse_loop_progress_arms(require_value("--loop-progress-arms"));
         } else if (arg == "--no-generation-recovery") {
             options.generation_recovery = false;
         } else if (arg == "--max-concurrency") {
@@ -523,6 +554,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
         options.kv_capacity.automatic_headroom_bytes =
             static_cast<std::size_t>(*kv_capacity_headroom_mib * mib);
+    }
+    if (options.loop_progress_arms.any() && !options.generation_recovery) {
+        throw std::invalid_argument("--loop-progress-arms requires generation recovery");
     }
     if (options.port <= 0 || options.port > 65535) {
         throw std::invalid_argument("--port must be in [1,65535]");

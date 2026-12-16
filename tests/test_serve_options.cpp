@@ -33,7 +33,28 @@ ninfer::RequestOptions test_request_options(const GenerationRequest& request,
 } // namespace
 
 int main() {
-    int failures      = 0;
+    int failures = 0;
+    const auto progress =
+        parse({"ninfer-serve", "model.ninfer", "--loop-progress-arms", "M1,M2,M3r"});
+    using ninfer::LoopProgressArm;
+    failures += check(progress.loop_progress_arms.count() == 3 &&
+                          ninfer::loop_progress_enabled(progress.loop_progress_arms,
+                                                        LoopProgressArm::StripRecovery) &&
+                          ninfer::loop_progress_enabled(progress.loop_progress_arms,
+                                                        LoopProgressArm::RejectCopiedPoll) &&
+                          ninfer::loop_progress_enabled(progress.loop_progress_arms,
+                                                        LoopProgressArm::LatestReminder),
+                      "server lost a selected loop-progress arm");
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).loop_progress_arms.none(),
+                      "server enabled a loop-progress experiment by default");
+    for (const char* value : {"M1,", "M8", "M2,M2"}) {
+        bool rejected = false;
+        try {
+            static_cast<void>(
+                parse({"ninfer-serve", "model.ninfer", "--loop-progress-arms", value}));
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid arm list");
+    }
     bool mtp_rejected = false;
     failures += check(parse({"ninfer-serve", "model.ninfer", "--speculation-log", "spec.jsonl"})
                               .speculation_log_path == "spec.jsonl",

@@ -327,6 +327,7 @@ public:
     // Whether the lane's next decode rounds arm the cycle exit (the executor's generation
     // recovery while the request is in reasoning); decode_batch reports each armed row in
     // cycle_exclusions.
+    void set_sampling_lane(std::uint32_t lane, const ResolvedSamplingParameters& sampling);
     void set_typical_cycle_reasoning_lane(std::uint32_t lane, bool enabled);
 
     void resolve_prefill_lane(std::uint32_t lane, bool terminal);

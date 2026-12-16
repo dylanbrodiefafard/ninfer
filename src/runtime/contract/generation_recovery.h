@@ -30,11 +30,19 @@ enum class GenerationRecoveryNotice : std::uint8_t {
     RepeatedContent,
     ToolSchemaRejected,
     ToolLoopNudge,
+    CopiedToolPoll,
     ToolLoopEscalation
 };
 
 enum class RecoveryOutputMode : std::uint8_t { Native, TextOnly };
-enum class ToolCycleAction : std::uint8_t { Publish, Affirm, Retry, Nudge, Escalate };
+enum class ToolCycleAction : std::uint8_t {
+    Publish,
+    Affirm,
+    Retry,
+    CopiedPollRetry,
+    Nudge,
+    Escalate
+};
 inline constexpr std::size_t kMaximumToolCyclePeriod = 4;
 // Bit period - 1 identifies a proof in the immutable recovery context.
 using ToolCycleMask = std::bitset<kMaximumToolCyclePeriod>;
@@ -61,7 +69,7 @@ public:
     // Null unless the input is a text-only chat with a generation prompt and either thinking
     // is enabled or a reasoning-free tool proof exists.
     [[nodiscard]] static std::shared_ptr<const GenerationRecoveryContext>
-    analyze(const PromptInput& input);
+    analyze(const PromptInput& input, LoopProgressArms arms = {});
 
     [[nodiscard]] bool has_repeated_tool_history() const noexcept { return proved_periods().any(); }
 
@@ -69,27 +77,37 @@ public:
     [[nodiscard]] ToolCycleDecision tool_cycle_action(std::span<const ToolCall> calls,
                                                       std::string_view reasoning,
                                                       std::uint32_t attempts, ToolCycleMask nudged,
-                                                      std::uint32_t capped_nudge_period = 0) const;
+                                                      std::uint32_t capped_nudge_period = 0,
+                                                      bool copied_poll_retried = false) const;
+
+    [[nodiscard]] bool enabled(LoopProgressArm arm) const {
+        return loop_progress_enabled(arms_, arm);
+    }
 
     [[nodiscard]] std::uint32_t attempt_bound() const noexcept {
-        return has_repeated_tool_history() ? maximum_tool_attempts : maximum_attempts;
+        return has_repeated_tool_history() ? maximum_tool_attempts + copied_poll_retry_slots()
+                                           : maximum_attempts;
     }
 
     // Without a policy-forced close, tool recovery has only the terminal extra attempt.
     [[nodiscard]] std::uint32_t uncapped_attempt_bound() const noexcept {
-        return has_repeated_tool_history() ? maximum_attempts + 1 : maximum_attempts;
+        return has_repeated_tool_history() ? maximum_attempts + 1 + copied_poll_retry_slots()
+                                           : maximum_attempts;
     }
 
     [[nodiscard]] const PromptInput& input() const noexcept { return input_; }
 
     // Clears only reasoning covered by the selected trailing proofs.
-    [[nodiscard]] PromptInput without_cycle_reasoning(ToolCycleMask edits) const;
+    [[nodiscard]] PromptInput
+    without_cycle_reasoning(ToolCycleMask edits, std::span<const std::size_t> copied = {}) const;
 
     // A rejected tool batch must render in the native conversation format. Prior feedback
     // includes its closed assistant turns; edits also include any earlier interventions.
     [[nodiscard]] std::optional<PromptInput>
     rewrite_recovery_chat(std::span<const ChatMessage> prior_feedback,
-                          std::span<const ChatMessage> insert, ToolCycleMask edits) const;
+                          std::span<const ChatMessage> insert, ToolCycleMask edits,
+                          std::span<const std::size_t> copied = {},
+                          bool force_rewrite                  = false) const;
 
     // All supported feedback variants at this attempt, including the known
     // repeated-call batch when proof context exists. Used to bound suffix growth.
@@ -114,6 +132,11 @@ private:
         ReasoningMatch match = ReasoningMatch::Passage;
     };
 
+    [[nodiscard]] std::uint32_t copied_poll_retry_slots() const {
+        return enabled(LoopProgressArm::RejectCopiedPoll) ? 1U : 0U;
+    }
+
+    LoopProgressArms arms_;
     PromptInput input_;
     std::array<Proof, kMaximumToolCyclePeriod> proofs_;
     [[nodiscard]] static bool repeated_reasoning(std::string_view a, std::string_view b,

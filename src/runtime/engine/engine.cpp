@@ -26,10 +26,17 @@ namespace ninfer {
 namespace {
 
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,
-                                                        SamplingMode mode, RequestOptions options) {
+                                                        SamplingMode mode, RequestOptions options,
+                                                        LoopProgressArms arms) {
     runtime::ResolvedRequestOptions resolved;
     resolved.execution.sampling =
         runtime::resolve_sampling(defaults, mode, options.execution.sampling);
+    if (loop_progress_enabled(arms, LoopProgressArm::PlainRetryReasoning) &&
+        resolved.execution.sampling.p_less) {
+        auto plain                    = options.execution.sampling;
+        plain.p_less                  = false;
+        resolved.plain_retry_sampling = runtime::resolve_sampling(defaults, mode, plain);
+    }
     resolved.execution.requested_output_tokens    = options.execution.requested_output_tokens;
     resolved.execution.allow_prefix_reuse         = options.execution.allow_prefix_reuse;
     resolved.execution.cache_write                = options.execution.cache_write;
@@ -45,6 +52,14 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 
 EngineOptions checked_startup_options(EngineOptions options) {
     targets::validate_expert_helper_build(options.expert_helper_pcis, options.expert_helper_roles);
+    if (options.loop_progress_arms.any()) {
+        const artifact::Reader metadata(options.artifact_path);
+        if (!options.generation_recovery ||
+            metadata.identity().model_id != targets::DeepSeekV4_1Flash::model_id) {
+            throw std::invalid_argument(
+                "--loop-progress-arms requires DeepSeek generation recovery");
+        }
+    }
     if (options.expert_helper_pcis.size() == kMaxExpertHelpers) {
         // Two-address admission is host-only, even for callers bypassing CLI/server preflight.
         const artifact::Reader metadata(options.artifact_path);
@@ -373,7 +388,7 @@ PreparedPrompt Engine::prepare(PromptInput input) const {
                 return targets::qwen3_6::EncodedHistoryPrepare::prepare(
                     *frontend, std::move(input), impl_->host_encode_cache, system_prompt_frontier);
             } else {
-                return frontend->prepare(std::move(input));
+                return frontend->prepare(std::move(input), impl_->options.loop_progress_arms);
             }
         },
         impl_->frontend());
@@ -404,7 +419,7 @@ std::uint32_t Engine::count_tokens(PromptInput input) const {
                 return targets::qwen3_6::EncodedHistoryPrepare::count_tokens(
                     *frontend, std::move(input), impl_->host_encode_cache);
             } else {
-                return frontend->count_tokens(std::move(input));
+                return frontend->count_tokens(std::move(input), impl_->options.loop_progress_arms);
             }
         },
         impl_->frontend());
@@ -447,8 +462,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         }
     } host_input_guard{&prompt, &host_input};
 
-    runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
-        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
+    runtime::ResolvedRequestOptions resolved_options =
+        resolve_request_options(impl_->sampling_defaults, prompt.impl_->sampling_mode,
+                                std::move(options), impl_->options.loop_progress_arms);
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
 
     const PromptSummary prompt_summary = prompt.impl_->summary;

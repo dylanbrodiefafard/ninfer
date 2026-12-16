@@ -110,6 +110,10 @@ public:
     }();
     using RecoveryContext = typename detail::RecoveryVocabulary<Frontend>::Context;
     using RecoveryNotice  = typename detail::RecoveryVocabulary<Frontend>::Notice;
+    static constexpr bool kLoopProgress =
+        requires(const Frontend& frontend, const PromptInput& input) {
+            frontend.copied_reasoning_indices(input, std::string_view{});
+        };
 
     ConcurrentExecutor(Instance& instance, const EngineOptions& options,
                        ReasoningLimitAction reasoning_limit_action = ReasoningLimitAction::Close)
@@ -670,8 +674,11 @@ private:
         ToolCycleMask nudged_tool_proofs;
         std::uint32_t capped_nudge_period = 0;
         ToolCycleMask tool_history_edits;
-        bool tool_escalation   = false;
-        bool edited_tool_retry = false;
+        std::vector<std::size_t> copied_history_turns;
+        bool copied_poll_retried   = false;
+        bool plain_retry_reasoning = false;
+        bool tool_escalation       = false;
+        bool edited_tool_retry     = false;
         // The request still occupies the retained source while reclaim may be reading its KV.
         bool recovery_source_retained = false;
 
@@ -1451,7 +1458,7 @@ private:
             if (generation_recovery_ && request.recovery_context) {
                 return request.recovery_context->tool_cycle_action(
                     calls, reasoning, request.recovery.attempts, request.nudged_tool_proofs,
-                    request.capped_nudge_period);
+                    request.capped_nudge_period, request.copied_poll_retried);
             }
         }
         return {};
@@ -1561,49 +1568,100 @@ private:
                                    instance_.program->retain_reusable_lane(lane);
         release_planning_state(request);
 
-        const auto started = Clock::now();
-        const auto calls =
-            cause == "duplicate_tool_call" || cause == "tool_loop_nudge" || request->tool_escalation
-                ? request->output.tool_calls()
-                : std::span<const ToolCall>{};
+        const auto started     = Clock::now();
+        const bool copied_poll = cause == "copied_tool_poll";
+        const auto calls       = cause == "duplicate_tool_call" || cause == "tool_loop_nudge" ||
+                                         copied_poll || request->tool_escalation
+                                     ? request->output.tool_calls()
+                                     : std::span<const ToolCall>{};
+        const auto& context    = *request->recovery_context;
+        bool enable_thinking =
+            context.input().options.enable_thinking && !request->nonthinking_recovery;
+        auto edits         = request->tool_history_edits;
+        auto copied        = request->copied_history_turns;
+        bool force_rewrite = false;
+        std::optional<std::uint32_t> retry_allowance;
+        bool plain_retry_reasoning = false;
+        if constexpr (kLoopProgress) {
+            const bool strip =
+                context.enabled(LoopProgressArm::StripRecovery) || copied_poll ||
+                (request->tool_escalation && context.enabled(LoopProgressArm::StripTerminal));
+            if (strip) {
+                const auto period = request->recovery_tool_cycle.period;
+                edits |= period == 0 ? context.proved_periods() : ToolCycleMask{1} << (period - 1);
+                const auto failed =
+                    std::string_view(request->reasoning).substr(request->recovery_reasoning_begin);
+                const auto matched =
+                    instance_.loaded->frontend.copied_reasoning_indices(context.input(), failed);
+                copied.insert(copied.end(), matched.begin(), matched.end());
+                std::ranges::sort(copied);
+                const auto duplicates = std::ranges::unique(copied);
+                copied.erase(duplicates.begin(), duplicates.end());
+            }
+            force_rewrite =
+                (strip || request->copied_poll_retried) && (edits.any() || !copied.empty());
+            if (before_close && force_rewrite) { execution.cache_write = false; }
+            if (cause == "tool_loop_nudge" && context.enabled(LoopProgressArm::NoNudgeThinking)) {
+                enable_thinking = false;
+            }
+            if (enable_thinking && context.enabled(LoopProgressArm::SmallerAllowance)) {
+                const auto bound = context.attempt_bound();
+                retry_allowance =
+                    std::min(2048U, request->budget->remaining() / (bound - attempt + 1));
+                enable_thinking = *retry_allowance != 0;
+            }
+            plain_retry_reasoning =
+                enable_thinking && request->options.plain_retry_sampling.has_value();
+            if (plain_retry_reasoning) {
+                execution.sampling = *request->options.plain_retry_sampling;
+            }
+        }
         std::vector<TokenId> prefix;
-        // The frontends re-render rejected batches in their native format. A first nudge
-        // retains the original history, so the normal exact suffix path can reuse its KV.
-        if (calls.empty()) {
+        // Native rejected batches and edited history are re-rendered. An untouched prefix
+        // can instead take the exact suffix splice.
+        if (calls.empty() && !force_rewrite) {
             std::uint32_t ignored_frontier = 0;
-            const bool copied              = instance_.program->copy_reusable_prompt(
+            const bool resident_copied     = instance_.program->copy_reusable_prompt(
                 lane, request->resident_prompt_tokens, prefix, ignored_frontier);
             std::vector<TokenId> original_prefix;
-            if (!copied) {
+            if (!resident_copied) {
                 auto rebuilt =
                     instance_.loaded->frontend.prepare(request->recovery_context->input());
                 if (!rebuilt) { throw std::logic_error("recovery rebuilt an empty prompt"); }
                 const std::span<const TokenId> rebuilt_ids = rebuilt.token_ids();
                 original_prefix.assign(rebuilt_ids.begin(), rebuilt_ids.end());
             }
-            const auto selected = recovery_splice_prefix(copied ? std::span<const TokenId>(prefix)
-                                                                : std::span<const TokenId>{},
-                                                         original_prefix);
+            const auto selected = recovery_splice_prefix(
+                resident_copied ? std::span<const TokenId>(prefix) : std::span<const TokenId>{},
+                original_prefix);
             if (selected.data() != prefix.data()) { prefix = std::move(original_prefix); }
         }
         const auto insert = request->recovery_context->recovery_insert(
             calls, attempt,
             request->tool_escalation         ? RecoveryNotice::ToolLoopEscalation
             : cause == "tool_loop_nudge"     ? RecoveryNotice::ToolLoopNudge
+            : copied_poll                    ? RecoveryNotice::CopiedToolPoll
             : cause == "reasoning_limit"     ? RecoveryNotice::ReasoningLimit
             : cause == "reasoning_replay"    ? RecoveryNotice::ReasoningReplay
             : cause == "repeated_content"    ? RecoveryNotice::RepeatedContent
             : cause == "tool_schema_invalid" ? RecoveryNotice::ToolSchemaRejected
                                              : RecoveryNotice::RepeatedReasoning,
             before_close ? 0 : request->recovery_tool_cycle.period);
-        auto spliced = instance_.loaded->frontend.splice_recovery_prompt(
-            std::move(prefix), request->recovery_context->input(), insert,
-            request->recovery_context,
-            request->recovery_context->input().options.enable_thinking &&
-                !request->nonthinking_recovery,
-            request->prior_recovery_feedback,
-            request->tool_escalation ? RecoveryOutputMode::TextOnly : RecoveryOutputMode::Native,
-            request->tool_history_edits);
+        const auto mode =
+            request->tool_escalation ? RecoveryOutputMode::TextOnly : RecoveryOutputMode::Native;
+        auto spliced = [&] {
+            const auto& frontend = instance_.loaded->frontend;
+            if constexpr (kLoopProgress) {
+                return frontend.splice_recovery_prompt(std::move(prefix), context.input(), insert,
+                                                       request->recovery_context, enable_thinking,
+                                                       request->prior_recovery_feedback, mode,
+                                                       edits, copied, force_rewrite);
+            } else {
+                return frontend.splice_recovery_prompt(
+                    std::move(prefix), context.input(), insert, request->recovery_context,
+                    enable_thinking, request->prior_recovery_feedback, mode, edits);
+            }
+        }();
         request->recovery.prepare_seconds +=
             std::chrono::duration<double>(Clock::now() - started).count();
 
@@ -1636,16 +1694,26 @@ private:
             return;
         }
 
-        auto session = instance_.loaded->frontend.make_output_session(
-            *spliced, request->options.stop, request->options.output, generation_recovery_,
-            &request->output, reasoning_limit_action_);
+        auto session = [&] {
+            const auto& frontend = instance_.loaded->frontend;
+            if constexpr (kLoopProgress) {
+                return frontend.make_output_session(
+                    *spliced, request->options.stop, request->options.output, generation_recovery_,
+                    &request->output, reasoning_limit_action_,
+                    {.allowance = retry_allowance, .plain_sampling = plain_retry_reasoning});
+            } else {
+                return frontend.make_output_session(*spliced, request->options.stop,
+                                                    request->options.output, generation_recovery_,
+                                                    &request->output, reasoning_limit_action_);
+            }
+        }();
         configure_output_suppression(session, execution, !session.model_stop_tokens_allowed());
         auto base               = instance_.program->plan_request_base(*spliced, execution);
         bool isolate_tool_retry = false;
         std::optional<Plan> lane_plan;
         if constexpr (requires { Program::isolate_edited_tool_retries; }) {
             if (Program::isolate_edited_tool_retries && !before_close &&
-                (request->edited_tool_retry || !calls.empty())) {
+                (request->edited_tool_retry || !calls.empty() || force_rewrite)) {
                 // A retry with an exact resident suffix can keep the source's turn checkpoint.
                 // Otherwise do not let the edited conversation replace the original cache entry.
                 isolate_tool_retry = request->edited_tool_retry || !lane_retained ||
@@ -1877,13 +1945,19 @@ private:
         request->previous_decode_seconds += previous.decode_seconds;
         add_speculative(request->previous_speculative, speculative);
         request->previous_reasoning_tokens += request->output.reasoning_tokens();
-        if (request->recovery_context->has_repeated_tool_history() &&
-            attempt < request->recovery_context->attempt_bound() && !request->tool_escalation) {
+        if ((context.has_repeated_tool_history() ||
+             context.enabled(LoopProgressArm::StripRecovery)) &&
+            attempt < context.attempt_bound() && !request->tool_escalation) {
             append_recovery_feedback(request->prior_recovery_feedback, insert);
         }
-        request->prompt                   = std::move(*spliced);
-        request->output                   = std::move(session);
-        request->resident_prompt_tokens   = spliced_tokens;
+        request->prompt                 = std::move(*spliced);
+        request->output                 = std::move(session);
+        request->resident_prompt_tokens = spliced_tokens;
+        request->tool_history_edits     = edits;
+        request->copied_history_turns   = std::move(copied);
+        request->copied_poll_retried |= copied_poll;
+        request->plain_retry_reasoning = plain_retry_reasoning;
+        request->edited_tool_retry |= before_close && force_rewrite;
         request->recovery.attempts        = attempt;
         request->recovery.tool_free_retry = request->tool_escalation;
         set_recovery_outcome(*request,
@@ -1896,10 +1970,11 @@ private:
         request->attempt_cycle_exclusions = 0;
         request->exclusion_positions      = {};
         publish_recovery(request, RecoveryEventKind::RetryStarted, request->recovery_cause);
-        // Neither the capped nudge nor the terminal text-only attempt resumes analysis.
-        // Already published prose may have closed the reasoning item.
+        // Capped nudges, terminal answers and experimental no-thinking nudges do not resume
+        // analysis. Already published prose may have closed the reasoning item.
         if (!request->tool_escalation && request->capped_nudge_period == 0 &&
-            !request->reasoning.empty()) {
+            !(cause == "tool_loop_nudge" && context.enabled(LoopProgressArm::NoNudgeThinking)) &&
+            retry_allowance != 0U && !request->reasoning.empty()) {
             PublishedOutput separator;
             separator.push_back(OutputDelta{OutputChannel::Reasoning, "\n\n"});
             append_output(request, std::move(separator));
@@ -2192,7 +2267,9 @@ private:
         auto proof        = tool_cycle_action(*request, calls, reasoning);
         const bool capped = clean_retries_forbidden(*request);
         if (capped && proof.action != ToolCycleAction::Publish &&
-            proof.action != ToolCycleAction::Affirm) {
+            proof.action != ToolCycleAction::Affirm &&
+            proof.action != ToolCycleAction::CopiedPollRetry &&
+            !(request->copied_poll_retried && proof.action == ToolCycleAction::Escalate)) {
             // Give a capped attempt one native correction, even if it used both ordinary
             // retries. Never nudge the replacement again or disarm an affirmed poll.
             proof.action = request->capped_nudge_period == 0 ? ToolCycleAction::Nudge
@@ -2209,7 +2286,9 @@ private:
             request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
             request->recovery_cause = action == ToolCycleAction::Escalate ? "tool_loop_escalation"
                                       : action == ToolCycleAction::Nudge  ? "tool_loop_nudge"
-                                                                          : "duplicate_tool_call";
+                                      : action == ToolCycleAction::CopiedPollRetry
+                                          ? "copied_tool_poll"
+                                          : "duplicate_tool_call";
             publish_recovery(request, RecoveryEventKind::RetryTriggered, request->recovery_cause);
             if (request->budget->remaining() == 0) {
                 recovery_exhausted(request, "no retry or output-token budget remains");
@@ -2413,6 +2492,12 @@ private:
                 instance_.program->set_suppressed_tokens_lane(
                     lane, std::span<const TokenId>(execution.suppressed_token_ids)
                               .first(execution.suppressed_token_count));
+            }
+        }
+        if constexpr (kLoopProgress) {
+            if (request->plain_retry_reasoning && !request->output.in_reasoning()) {
+                instance_.program->set_sampling_lane(lane, execution.sampling);
+                request->plain_retry_reasoning = false;
             }
         }
         instance_.program->set_typical_cycle_reasoning_lane(

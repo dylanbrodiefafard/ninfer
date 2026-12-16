@@ -12,6 +12,8 @@
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <ranges>
+#include <unordered_map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -56,6 +58,8 @@ fi::MessageRole encoder_role(ChatRole role) {
         return fi::MessageRole::Assistant;
     case ChatRole::Tool:
         return fi::MessageRole::Tool;
+    case ChatRole::LatestReminder:
+        return fi::MessageRole::LatestReminder;
     }
     throw std::invalid_argument("DeepSeek frontend: unknown chat role");
 }
@@ -199,6 +203,58 @@ PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input
     return data;
 }
 
+constexpr std::size_t kCopiedPassageTokens = 256;
+
+std::vector<TokenId> reasoning_ids(const fi::Tokenizer& tokenizer, std::string_view text) {
+    if (text.empty()) { return {}; }
+    const std::array literal{fi::ByteSpan{0, text.size()}};
+    return tokenizer.encode(text, literal);
+}
+
+// Hash each window in constant time and confirm candidates in the represented token domain.
+class ReasoningPassages {
+public:
+    ReasoningPassages(std::span<const TokenId> ids, std::size_t width) : ids_(ids), width_(width) {
+        visit(ids, [&](std::uint64_t hash, std::size_t offset) {
+            starts_.emplace(hash, offset);
+            return false;
+        });
+    }
+
+    [[nodiscard]] bool shares_passage(std::span<const TokenId> ids) const {
+        return !starts_.empty() && visit(ids, [&](std::uint64_t hash, std::size_t offset) {
+            const auto [begin, end] = starts_.equal_range(hash);
+            return std::ranges::any_of(std::ranges::subrange(begin, end), [&](const auto& entry) {
+                return std::ranges::equal(ids.subspan(offset, width_),
+                                          ids_.subspan(entry.second, width_));
+            });
+        });
+    }
+
+private:
+    template <class Visitor>
+    bool visit(std::span<const TokenId> ids, Visitor visitor) const {
+        if (ids.size() < width_) { return false; }
+        constexpr std::uint64_t base = 0x100000001b3ULL;
+        std::uint64_t hash = 0, power = 1;
+        for (const TokenId id : ids.first(width_)) {
+            hash = hash * base + static_cast<std::uint64_t>(id);
+            power *= base;
+        }
+        if (visitor(hash, 0)) { return true; }
+        for (std::size_t i = width_; i < ids.size(); ++i) {
+            hash = hash * base + static_cast<std::uint64_t>(ids[i]) -
+                   power * static_cast<std::uint64_t>(ids[i - width_]);
+            if (visitor(hash, i + 1 - width_)) { return true; }
+        }
+        return false;
+    }
+
+    std::span<const TokenId> ids_;
+    std::size_t width_;
+    std::unordered_multimap<std::uint64_t, std::size_t> starts_;
+};
+
 // The longest suffix of `text` that is a proper prefix of `stop`.
 std::size_t held_suffix(std::string_view text, std::string_view stop) {
     for (std::size_t size = std::min(text.size(), stop.size() - 1); size != 0; --size) {
@@ -298,6 +354,7 @@ public:
         ReasoningLimitStats limit;
         std::uint32_t reasoning_tokens = 0;
         bool in_reasoning              = false;
+        bool plain_retry_reasoning     = false;
         bool has_content               = false;
         bool terminal                  = false;
         // Retry: the token that used up the budget requested a clean retry.
@@ -655,6 +712,10 @@ std::uint32_t OutputSession::reasoning_tokens() const noexcept {
     return impl_ == nullptr ? 0 : impl_->state.reasoning_tokens;
 }
 
+bool OutputSession::serial_retry_reasoning() const noexcept {
+    return in_reasoning() && impl_->state.plain_retry_reasoning;
+}
+
 bool OutputSession::in_reasoning() const noexcept {
     return impl_ != nullptr && impl_->state.in_reasoning;
 }
@@ -809,11 +870,59 @@ Frontend::Frontend(std::string_view bpe_vocabulary_json)
     default_stop_.token_ids = {fi::kEosToken};
 }
 
-PreparedPrompt Frontend::prepare(PromptInput input) const {
+std::vector<std::size_t>
+Frontend::copied_reasoning_indices(const PromptInput& input,
+                                   std::string_view failed_reasoning) const {
+    std::vector<std::size_t> copied;
+    const auto failed = reasoning_ids(*tokenizer_, failed_reasoning);
+    if (failed.size() < kCopiedPassageTokens) { return copied; }
+    const ReasoningPassages passages(failed, kCopiedPassageTokens);
+    for (std::size_t i = 0; i < input.messages.size(); ++i) {
+        const auto& message = input.messages[i];
+        if (message.role == ChatRole::Assistant &&
+            passages.shares_passage(reasoning_ids(*tokenizer_, message.reasoning_content))) {
+            copied.push_back(i);
+        }
+    }
+    return copied;
+}
+
+void Frontend::strip_intake_reasoning(PromptInput& input) const {
+    std::vector<std::vector<TokenId>> previous;
+    for (auto& message : input.messages) {
+        if (message.role != ChatRole::Assistant || message.reasoning_content.empty()) { continue; }
+        std::string normalized;
+        normalized.reserve(message.reasoning_content.size());
+        bool in_digits = false;
+        for (const char byte : message.reasoning_content) {
+            const bool digit = runtime::ascii_digit(byte);
+            if (!digit || !in_digits) { normalized.push_back(digit ? '0' : byte); }
+            in_digits = digit;
+        }
+        auto ids = reasoning_ids(*tokenizer_, normalized);
+        if (ids.size() < kCopiedPassageTokens) { continue; }
+        // Compare with earlier original turns only. Appending another turn cannot change
+        // which earlier reasoning was retained, even if it matches a stripped turn.
+        if (std::ranges::any_of(previous, [&](const auto& prior) {
+                const auto longer = std::max(prior.size(), ids.size());
+                const auto width  = std::max(kCopiedPassageTokens, longer - longer / 8);
+                return std::min(prior.size(), ids.size()) >= width &&
+                       ReasoningPassages(prior, width).shares_passage(ids);
+            })) {
+            message.reasoning_content.clear();
+        }
+        previous.push_back(std::move(ids));
+    }
+}
+
+PreparedPrompt Frontend::prepare(PromptInput input, LoopProgressArms arms) const {
+    if (loop_progress_enabled(arms, LoopProgressArm::StripIntake)) {
+        strip_intake_reasoning(input);
+    }
     const auto start                                 = std::chrono::steady_clock::now();
     const std::optional<OutputConstraint> constraint = input.options.output_constraint;
     std::shared_ptr<const runtime::GenerationRecoveryContext> recovery =
-        runtime::GenerationRecoveryContext::analyze(input);
+        runtime::GenerationRecoveryContext::analyze(input, arms);
     auto data = std::make_unique<PreparedPromptData>(encode_chat(*tokenizer_, std::move(input)));
     data->recovery = std::move(recovery);
     // The grammar's reasoning prologue follows the rendered generation header.
@@ -828,19 +937,29 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     std::vector<TokenId> prefix, const PromptInput& source, std::span<const ChatMessage> insert,
     std::shared_ptr<const RecoveryContext> recovery, bool enable_thinking,
     std::span<const ChatMessage> prior_feedback, runtime::RecoveryOutputMode mode,
-    runtime::ToolCycleMask edits) const {
+    runtime::ToolCycleMask edits, std::span<const std::size_t> copied, bool force_rewrite) const {
     const bool text_only = mode == runtime::RecoveryOutputMode::TextOnly;
     if (text_only && enable_thinking) {
         throw std::invalid_argument("text-only retry cannot think");
     }
     if (recovery) {
-        if (auto rewritten = recovery->rewrite_recovery_chat(prior_feedback, insert, edits)) {
+        if (auto rewritten = recovery->rewrite_recovery_chat(prior_feedback, insert, edits, copied,
+                                                             force_rewrite)) {
             const auto start = std::chrono::steady_clock::now();
             auto data        = std::make_unique<PreparedPromptData>(
                 encode_chat(*tokenizer_, std::move(*rewritten)));
-            if (!open_generation_header(data->token_ids)) { return std::nullopt; }
+            auto header = std::span(data->token_ids);
+            if (insert.back().role == ChatRole::LatestReminder) {
+                const auto marker =
+                    std::ranges::find(header | std::views::reverse, fi::kLatestReminderToken);
+                if (marker == (header | std::views::reverse).end()) { return std::nullopt; }
+                header = header.first(static_cast<std::size_t>(marker.base() - header.begin() - 1));
+            }
+            const auto reasoning_open = open_generation_header(header);
+            if (!reasoning_open) { return std::nullopt; }
+            data->starts_in_reasoning = *reasoning_open;
             if (data->starts_in_reasoning && !enable_thinking) {
-                data->token_ids.back() = fi::kThinkCloseToken;
+                header.back() = fi::kThinkCloseToken;
             }
             if (!data->starts_in_reasoning && enable_thinking) { return std::nullopt; }
             data->starts_in_reasoning = enable_thinking;
@@ -938,7 +1057,10 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
     return static_cast<std::uint32_t>(bound);
 }
 
-std::uint32_t Frontend::count_tokens(PromptInput input) const {
+std::uint32_t Frontend::count_tokens(PromptInput input, LoopProgressArms arms) const {
+    if (loop_progress_enabled(arms, LoopProgressArm::StripIntake)) {
+        strip_intake_reasoning(input);
+    }
     return checked_token_count(encode_chat(*tokenizer_, std::move(input)).token_ids.size());
 }
 
@@ -968,12 +1090,10 @@ PromptCapabilities Frontend::prompt_capabilities() const noexcept {
     return capabilities;
 }
 
-OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
-                                            const StopPolicy& caller_stop,
-                                            const OutputOptions& output,
-                                            bool /*generation_recovery*/,
-                                            const OutputSession* recovery_source,
-                                            runtime::ReasoningLimitAction action) const {
+OutputSession Frontend::make_output_session(
+    const PreparedPrompt& prompt, const StopPolicy& caller_stop, const OutputOptions& output,
+    bool /*generation_recovery*/, const OutputSession* recovery_source,
+    runtime::ReasoningLimitAction action, RetryReasoningPolicy retry) const {
     if (!prompt) { throw std::invalid_argument("output session of an empty prompt"); }
     const PreparedPromptData& data = *prompt.data_;
     StopPolicy policy;
@@ -1008,16 +1128,21 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         .raw_pending = {},
         .calls       = {},
         .limit = ReasoningLimitStats{.budget_tokens = output.thinking_token_budget.value_or(0)},
-        .reasoning_tokens = 0,
-        .in_reasoning     = reasoning,
-        .has_content      = false,
-        .terminal         = false,
+        .reasoning_tokens      = 0,
+        .in_reasoning          = reasoning,
+        .plain_retry_reasoning = retry.plain_sampling,
+        .has_content           = false,
+        .terminal              = false,
     };
     // A replacement refunds the body tokens but retains budget intervention provenance.
     if (continued) {
         const OutputSession::Impl::State& source = recovery_source->impl_->state;
         initial.limit                            = source.limit;
         runtime::refund_reasoning_attempt(initial.limit, source.limit_retry_pending);
+    }
+    if (retry.allowance) {
+        initial.limit.budget_tokens =
+            std::min(*retry.allowance, output.thinking_token_budget.value_or(*retry.allowance));
     }
     return OutputSession(std::make_unique<OutputSession::Impl>(
         tokenizer_, std::move(policy), output.raw, std::move(initial), data.grammar, data.recovery,

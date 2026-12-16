@@ -69,6 +69,7 @@ void check(bool condition, const std::string& message) {
 
 struct ScriptPlan {
     rt::RequestPlanSummary fields;
+    ninfer::ResolvedSamplingParameters sampling;
     bool reuse       = false;
     bool cache_write = true;
 
@@ -114,6 +115,8 @@ public:
 
     // Every prefilled prompt, its reused prefix length and its output allowance.
     std::vector<Tokens> prefilled;
+    std::vector<ninfer::ResolvedSamplingParameters> prefill_sampling;
+    std::vector<ninfer::ResolvedSamplingParameters> sampling_changes;
     std::vector<std::uint32_t> reused;
     std::vector<std::uint32_t> prefill_output_tokens;
     std::vector<bool> prefill_cache_writes;
@@ -153,6 +156,7 @@ public:
     [[nodiscard]] ScriptPlan plan_request_base(const ds::PreparedPrompt& prompt,
                                                const rt::ResolvedExecutionOptions& options) const {
         ScriptPlan plan;
+        plan.sampling                  = options.sampling;
         rt::RequestPlanSummary& fields = plan.fields;
         fields.prompt_tokens           = static_cast<std::uint32_t>(prompt.token_ids().size());
         fields.requested_output_tokens = options.requested_output_tokens;
@@ -335,6 +339,7 @@ public:
         state.script = prefilled.size();
         if (state.script == 1 && retry_prefill_gate) { retry_prefill_gate->wait(); }
         prefilled.push_back(state.prompt);
+        prefill_sampling.push_back(plan.sampling);
         reused.push_back(reuse);
         prefill_output_tokens.push_back(plan.fields.effective_output_tokens);
         prefill_cache_writes.push_back(plan.cache_write);
@@ -489,6 +494,10 @@ public:
     void set_suppressed_tokens_lane(std::uint32_t, std::span<const TokenId>) {}
 
     void clear_suppressed_tokens_lane(std::uint32_t) {}
+
+    void set_sampling_lane(std::uint32_t, const ninfer::ResolvedSamplingParameters& sampling) {
+        sampling_changes.push_back(sampling);
+    }
 
     void set_typical_cycle_reasoning_lane(std::uint32_t, bool enabled) {
         cycle_gates.push_back(enabled);
@@ -849,7 +858,8 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
             rt::ReasoningLimitAction action, std::optional<std::uint32_t> thinking_budget = {},
             const ninfer::PromptInput* follow_up = nullptr, const ninfer::StopPolicy& stop = {},
             std::uint32_t output_tokens = 20000, CancelRetry cancel_retry = CancelRetry::No,
-            ninfer::OutputDelivery delivery = ninfer::OutputDelivery::TerminalOnly) {
+            ninfer::OutputDelivery delivery = ninfer::OutputDelivery::TerminalOnly,
+            ninfer::LoopProgressArms arms   = {}) {
     std::latch retry_gate(1);
     if (cancel_retry == CancelRetry::Prefill) { program.retry_prefill_gate = &retry_gate; }
     if (cancel_retry == CancelRetry::Settlement) { program.rejected_retry_gate = &retry_gate; }
@@ -870,7 +880,11 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
     request.execution.sampling.temperature    = 1.5F;
     request.execution.requested_output_tokens = output_tokens;
     request.output.thinking_token_budget      = thinking_budget;
-    request.stop                              = stop;
+    if (ninfer::loop_progress_enabled(arms, ninfer::LoopProgressArm::PlainRetryReasoning)) {
+        request.plain_retry_sampling =
+            ninfer::ResolvedSamplingParameters{.temperature = 0.8F, .top_p = 0.9F};
+    }
+    request.stop        = stop;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     Outcome outcome;
     bool cancellation_sent = false;
@@ -894,7 +908,7 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
     RecoverySink sink(outcome);
 
     const auto submit = [&](const ninfer::PromptInput& chat, ninfer::OutputSink* output) {
-        auto prompt        = frontend.prepare(chat);
+        auto prompt        = frontend.prepare(chat, arms);
         const auto summary = prompt.summary();
         return executor
             .submit(std::move(prompt), summary, 0.0, request,
@@ -1129,6 +1143,12 @@ void retry_capture_pressure(const ds::Frontend& frontend, const ninfer::PromptIn
                             rt::GenerationRecoveryNotice notice, std::uint32_t cap,
                             std::span<const ninfer::ToolCall> rejected = {});
 
+auto trigger_count(const Outcome& response, std::string_view cause) {
+    return std::ranges::count_if(response.events, [cause](const auto& event) {
+        return event.kind == ninfer::RecoveryEventKind::RetryTriggered && event.cause == cause;
+    });
+}
+
 void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
     std::string thought;
     for (int word = 0; word < 70; ++word) { thought += "step" + std::to_string(word) + " "; }
@@ -1181,11 +1201,6 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
 
     const auto answer =
         concat({tokenizer.encode_trusted("Result pending."), Tokens{fi::kEosToken}});
-    const auto trigger_count = [](const Outcome& response, std::string_view cause) {
-        return std::ranges::count_if(response.events, [cause](const auto& event) {
-            return event.kind == ninfer::RecoveryEventKind::RetryTriggered && event.cause == cause;
-        });
-    };
     {
         ScriptProgram edited;
         edited.lane_count = 2;
@@ -2616,6 +2631,180 @@ void cancel_completing_prefill(const ds::Frontend& frontend) {
           "cancelling a completing step must leave the old frontier reusable");
 }
 
+void loop_progress_arms(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    using ninfer::ChatRole;
+    using ninfer::LoopProgressArm;
+    ninfer::PromptInput input;
+    input.messages.push_back(text_message(ChatRole::User, "Check whether the build has finished."));
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"status","parameters":{"type":"object"}}})"};
+    std::string passage = "Archived analysis: ";
+    for (int i = 0; i < 90; ++i) {
+        passage += "worker " + std::to_string(i) + " checked the outstanding compile unit. ";
+    }
+    input.messages.push_back(
+        ninfer::ChatMessage{.role = ChatRole::Assistant, .reasoning_content = passage});
+    input.messages.push_back(text_message(ChatRole::User, "Continue."));
+    input.messages.push_back(ninfer::ChatMessage{
+        .role = ChatRole::Assistant, .reasoning_content = "Keep this unrelated thought."});
+    input.messages.push_back(text_message(ChatRole::User, "Use the status tool."));
+    const auto add_poll = [&](ninfer::PromptInput& chat, int round, const std::string& result) {
+        const std::string id = "status_" + std::to_string(round);
+        chat.messages.push_back(ninfer::ChatMessage{
+            .role              = ChatRole::Assistant,
+            .reasoning_content = "Proof turn. " + passage,
+            .tool_calls = {ninfer::ToolCall{.id = id, .name = "status", .arguments_json = "{}"}}});
+        auto tool         = text_message(ChatRole::Tool, result);
+        tool.tool_call_id = id;
+        chat.messages.push_back(std::move(tool));
+    };
+    for (int i = 1; i <= 3; ++i) { add_poll(input, i, "Pending."); }
+    const auto body = tokenizer.encode_trusted(passage);
+    const auto call =
+        tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"status\">\n"
+                                 "</｜DSML｜ invoke>\n</｜DSML｜ calls>");
+    const auto repeat = concat({Tokens{fi::kThinkCloseToken}, call, Tokens{fi::kEosToken}});
+    const auto copied = concat({body, repeat});
+    const auto answer =
+        concat({tokenizer.encode_trusted("It is still pending."), Tokens{fi::kEosToken}});
+    const auto thinking_answer = concat({Tokens{fi::kThinkCloseToken}, answer});
+    const auto fresh =
+        concat({tokenizer.encode_trusted("The job may have just finished."), repeat});
+    const auto render = [&](std::span<const TokenId> ids) {
+        std::string text;
+        for (auto id : ids) { text += tokenizer.token_bytes(id); }
+        return text;
+    };
+    const auto run_arm = [&](ScriptProgram& program, const ninfer::PromptInput& chat,
+                             LoopProgressArm arm, std::uint32_t output = 20000,
+                             std::optional<std::uint32_t> cap = std::nullopt) {
+        return run(frontend, program, chat, rt::ReasoningLimitAction::Close, cap, nullptr, {},
+                   output, CancelRetry::No, ninfer::OutputDelivery::TerminalOnly,
+                   ninfer::LoopProgressArms{1} << static_cast<std::size_t>(arm));
+    };
+    const auto has = [](std::string_view text, std::string_view passage_text) {
+        return text.find(passage_text) != std::string_view::npos;
+    };
+    const auto stripped = [&](const ScriptProgram& program, std::size_t attempt) {
+        if (program.prefilled.size() <= attempt) { return false; }
+        const auto retry = render(program.prefilled[attempt]);
+        return !has(retry, "Archived analysis:") && !has(retry, "Proof turn.") &&
+               has(retry, "Keep this unrelated thought.");
+    };
+
+    ScriptProgram m1;
+    m1.attempts               = {copied, thinking_answer};
+    const auto stripped_nudge = run_arm(m1, input, LoopProgressArm::StripRecovery);
+    check(stripped_nudge.error.empty() && stripped_nudge.result.recovery.attempts == 1 &&
+              stripped(m1, 1) && m1.reused[1] == 0 && !m1.prefill_cache_writes[1],
+          "M1 nudge must clear proof and nonproof copied history, not unrelated reasoning");
+
+    ScriptProgram cap;
+    cap.attempts         = {copied, thinking_answer};
+    cap.exclusions       = {{body.size() - 2}};
+    const auto cap_retry = run_arm(cap, input, LoopProgressArm::StripRecovery, 20000,
+                                   static_cast<std::uint32_t>(body.size()));
+    check(cap_retry.error.empty() && trigger_count(cap_retry, "repeated_reasoning") == 1 &&
+              stripped(cap, 1),
+          "M1 pre-close clean retry must rewrite even without a rejected batch");
+
+    ScriptProgram intake;
+    intake.attempts = {thinking_answer};
+    auto deduped    = input;
+    for (auto& message : std::span(deduped.messages).subspan(5)) {
+        message.reasoning_content.clear();
+    }
+    const auto expected_intake = frontend.prepare(std::move(deduped));
+    const auto intake_result   = run_arm(intake, input, LoopProgressArm::StripIntake);
+    check(intake_result.error.empty() && !intake.prefilled.empty() &&
+              std::ranges::equal(intake.prefilled.front(), expected_intake.token_ids()),
+          "M1i keeps the first long reasoning and strips later near-duplicates before encoding");
+
+    ScriptProgram m2;
+    m2.attempts         = {repeat, copied, thinking_answer};
+    const auto rejected = run_arm(m2, input, LoopProgressArm::RejectCopiedPoll);
+    check(rejected.error.empty() && rejected.result.tool_calls.empty() &&
+              trigger_count(rejected, "copied_tool_poll") == 1 && stripped(m2, 2) &&
+              !rejected.result.recovery.tool_free_retry,
+          "M2 rejects the copied parsed poll once and funds a native M1 attempt");
+
+    ScriptProgram poller;
+    poller.attempts   = {repeat, fresh};
+    const auto fourth = run_arm(poller, input, LoopProgressArm::RejectCopiedPoll);
+    check(fourth.error.empty() && fourth.result.tool_calls.size() == 1 &&
+              fourth.result.recovery.outcome == ninfer::RecoveryOutcome::AffirmedRepeat,
+          "M2 must affirm a fresh short poll");
+    if (fourth.result.tool_calls.size() == 1) {
+        auto ready = input;
+        ready.messages.push_back(ninfer::ChatMessage{.role              = ChatRole::Assistant,
+                                                     .reasoning_content = fourth.result.reasoning,
+                                                     .tool_calls = fourth.result.tool_calls});
+        auto result         = text_message(ChatRole::Tool, "Finished.");
+        result.tool_call_id = fourth.result.tool_calls.front().id;
+        ready.messages.push_back(std::move(result));
+        ScriptProgram after_change;
+        after_change.attempts = {
+            concat({Tokens{fi::kThinkCloseToken}, tokenizer.encode_trusted("The build finished."),
+                    Tokens{fi::kEosToken}})};
+        const auto done = run_arm(after_change, ready, LoopProgressArm::RejectCopiedPoll);
+        check(done.error.empty() && done.result.recovery.attempts == 0 &&
+                  done.result.content == "The build finished.",
+              "the fourth poll's changed result ends the unchanged proof");
+    }
+
+    for (const auto arm : {LoopProgressArm::NudgeProgress, LoopProgressArm::LatestReminder}) {
+        ScriptProgram nudge;
+        nudge.attempts    = {repeat, thinking_answer};
+        const auto result = run_arm(nudge, input, arm);
+        const auto prompt =
+            nudge.prefilled.size() == 2 ? render(nudge.prefilled[1]) : std::string{};
+        const bool reminder = arm == LoopProgressArm::LatestReminder;
+        check(result.error.empty() && has(prompt, "This exact call has already run 3 times") &&
+                  !has(prompt, "only when polling") &&
+                  (reminder
+                       ? has(prompt, "<｜Assistant｜><think><｜latest_reminder｜>Not executed.")
+                       : has(prompt, "<tool_result>Not executed. This exact call")),
+              "M3/M3r render the same progress notice in the selected native placement");
+    }
+
+    ScriptProgram m4;
+    constexpr std::uint32_t allowance = 40;
+    const auto budget                 = static_cast<std::uint32_t>(repeat.size()) + 4 * allowance;
+    m4.attempts = {repeat,
+                   concat({Tokens(body.begin(), body.begin() + allowance), thinking_answer})};
+    const auto limited = run_arm(m4, input, LoopProgressArm::SmallerAllowance, budget);
+    check(limited.error.empty() && limited.result.reasoning_limit.budget_tokens == allowance &&
+              limited.result.reasoning_limit.used_tokens == allowance &&
+              limited.result.reasoning_limit.forced_closes == 1 &&
+              m4.prefill_output_tokens.size() == 2 && m4.prefill_output_tokens[1] == 4 * allowance,
+          "M4 caps committed retry reasoning without reducing its output reservation");
+
+    ScriptProgram m5;
+    m5.attempts            = {repeat, answer};
+    const auto no_thinking = run_arm(m5, input, LoopProgressArm::NoNudgeThinking);
+    check(no_thinking.error.empty() && no_thinking.result.reasoning_tokens == 0 &&
+              m5.prefilled.size() == 2 && m5.prefilled.back().back() == fi::kThinkCloseToken &&
+              !no_thinking.result.content.empty(),
+          "M5 closes the uncapped nudge's prompt header");
+
+    ScriptProgram m6;
+    m6.attempts = {repeat, concat({tokenizer.encode_trusted("Fresh thought."), thinking_answer})};
+    const auto plain = run_arm(m6, input, LoopProgressArm::PlainRetryReasoning);
+    check(plain.error.empty() && m6.prefill_sampling.size() == 2 && m6.prefill_sampling[0].p_less &&
+              !m6.prefill_sampling[1].p_less && m6.prefill_sampling[1].temperature == 0.8F &&
+              m6.prefill_sampling[1].top_p == 0.9F && m6.sampling_changes.size() == 1 &&
+              m6.sampling_changes.front().p_less,
+          "M6 uses request plain sampling for replacement reasoning and restores p-less at close");
+
+    auto terminal = input;
+    for (int i = 4; i <= 6; ++i) { add_poll(terminal, i, "Pending."); }
+    ScriptProgram m7;
+    m7.attempts          = {copied, answer};
+    const auto escalated = run_arm(m7, terminal, LoopProgressArm::StripTerminal);
+    check(escalated.error.empty() && escalated.result.recovery.tool_free_retry && stripped(m7, 1),
+          "M7 also clears copied reasoning outside the selected proof on terminal escalation");
+}
+
 } // namespace
 
 int main() {
@@ -2626,6 +2815,7 @@ int main() {
     const ds::Frontend frontend(
         std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     duplicate_tool_call(frontend, *tokenizer);
+    loop_progress_arms(frontend, *tokenizer);
     repeated_reasoning(frontend, *tokenizer);
     cycle_at_reasoning_limit(frontend, *tokenizer);
     sustained_exclusions(frontend, *tokenizer);

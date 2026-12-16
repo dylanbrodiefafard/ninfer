@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bitset>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -303,6 +304,25 @@ inline void parse_expert_residency_flag(ExpertResidencyOptions& options, std::st
     }
 }
 
+// Branch-local DeepSeek loop-progress experiments; an empty set runs the baseline policy.
+enum class LoopProgressArm : std::uint8_t {
+    StripRecovery,
+    StripIntake,
+    RejectCopiedPoll,
+    NudgeProgress,
+    LatestReminder,
+    SmallerAllowance,
+    NoNudgeThinking,
+    PlainRetryReasoning,
+    StripTerminal,
+    Count
+};
+using LoopProgressArms = std::bitset<static_cast<std::size_t>(LoopProgressArm::Count)>;
+
+[[nodiscard]] inline bool loop_progress_enabled(LoopProgressArms arms, LoopProgressArm arm) {
+    return arms.test(static_cast<std::size_t>(arm));
+}
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     int device                         = 0;
@@ -394,6 +414,7 @@ struct EngineOptions {
     // Diagnostic baseline: disable repetition exclusions and internal regeneration,
     // without disabling tool grammar or changing the requested sampling law.
     bool generation_recovery = true;
+    LoopProgressArms loop_progress_arms;
     LoadProgress load_progress;
 };
 
@@ -602,6 +623,7 @@ enum class ChatRole : std::uint8_t {
     User,
     Assistant,
     Tool,
+    LatestReminder, // Internal DeepSeek recovery turn, not a serving role.
 };
 
 enum class MessagePartKind : std::uint8_t {

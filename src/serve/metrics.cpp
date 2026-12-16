@@ -177,6 +177,7 @@ constexpr const char* kRecoveryCauses[] = {
     "repeated_reasoning",
     "duplicate_tool_call",
     "tool_loop_nudge",
+    "copied_tool_poll",
     "tool_loop_escalation",
     "repeated_content",
     "reasoning_replay",

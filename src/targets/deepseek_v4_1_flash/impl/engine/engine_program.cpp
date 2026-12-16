@@ -515,6 +515,8 @@ public:
     [[nodiscard]] DsparkRowWidth dspark_width(
         const LaneRecord& entry, std::uint32_t budget,
         const runtime::speculation::SpeculativeBatchPolicy<kDsparkBlock>& reference) const {
+        // A verification suffix cannot cross into content with the reasoning sampler.
+        if (entry.output != nullptr && entry.output->serial_retry_reasoning()) { return {}; }
         const std::int32_t arm   = adaptive ? reference.measured_arm_at_most(std::min(
                                                   {entry.policy.ceiling, reference.k, ceiling}))
                                             : ceiling;
@@ -1615,6 +1617,15 @@ void EngineProgram::resume_prefill_lane(std::uint32_t lane) const {
     if (impl_->record(lane).phase != Impl::Phase::Prefill) {
         throw std::logic_error("deepseek-v4.1-flash resumed a lane that is not prefilling");
     }
+}
+
+void EngineProgram::set_sampling_lane(std::uint32_t lane,
+                                      const ResolvedSamplingParameters& sampling) {
+    Impl::LaneRecord& entry = impl_->record(lane);
+    if (!entry.lane) { throw std::logic_error("deepseek-v4.1-flash lane is not open"); }
+    entry.sampling =
+        lane_sampling(sampling, entry.sampling.suppressed_tokens, entry.token_logprobs);
+    impl_->program.set_sampling(*entry.lane, entry.sampling);
 }
 
 void EngineProgram::set_typical_cycle_reasoning_lane(std::uint32_t lane, bool enabled) {
