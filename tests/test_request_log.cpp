@@ -30,16 +30,33 @@ int check(bool condition, std::string_view message) {
     return 1;
 }
 
+std::string_view console_client_json(std::string_view line) {
+    constexpr std::string_view marker = " client=";
+    constexpr std::string_view suffix = " → submitted";
+    const auto begin                  = line.find(marker);
+    if (begin == std::string_view::npos || !line.ends_with(suffix)) { return {}; }
+    line.remove_prefix(begin + marker.size());
+    line.remove_suffix(suffix.size());
+    return line;
+}
+
 int check_client_log() {
     httplib::Request http;
     http.headers = {{"USER-agent", "agent/1\t\"\\"},
                     {"X-Title", "Four Tools"},
-                    {"HTTP-Referer", "https://localhost/agent"},
+                    {"HTTP-Referer", "https://private-user:private-password@localhost:8123/agent"
+                                     "?key=private-query#private-fragment"},
+                    {"HTTP-Referer", "http://[::1]/agent"},
+                    {"HTTP-Referer", "//private-relative/path"},
                     {"x-LiteLLM-Call-ID", "b"},
                     {"x-litellm-call-id", "a"},
+                    {"X-LiteLLM-Model-Group", "local"},
                     {"Anthropic-Version", "2023-06-01"},
                     {"anthropic-beta", "client-feature"},
                     {"x-litellm-api-key", "must-not-appear"},
+                    {"X-LiteLLM-Proxy-Credential", "must-not-appear"},
+                    {"Anthropic-Cookie", "must-not-appear"},
+                    {"Anthropic-Beta-Extra", "must-not-appear"},
                     {"Authorization", "must-not-appear"}};
     GenerationRequest request;
     const std::string first_part = "A\n\t\"\x1b\x7f\u2028" + std::string(72, 'x');
@@ -51,7 +68,7 @@ int check_client_log() {
     }
     request.tools.push_back(ToolDefinition{.name = std::string(60, 'a')});
 
-    const auto client = make_request_client_log_context(http, request);
+    const auto client = RequestClientLog::build(http, request);
     const RequestLogContext context;
     const std::string jsonl = format_request_start_json("serve-test", 0, context, client);
     const std::string line  = format_request_start(context, client);
@@ -59,8 +76,9 @@ int check_client_log() {
         {"headers",
          {{"user-agent", {"agent/1\t\"\\"}},
           {"x-title", {"Four Tools"}},
-          {"http-referer", {"https://localhost/agent"}},
+          {"http-referer", {"http://[::1]/agent", "https://localhost:8123/agent"}},
           {"x-litellm-call-id", {"a", "b"}},
+          {"x-litellm-model-group", {"local"}},
           {"anthropic-version", {"2023-06-01"}},
           {"anthropic-beta", {"client-feature"}}}},
         {"tool_names",
@@ -68,14 +86,10 @@ int check_client_log() {
         {"system_instruction", {{"prefix", first_part + "é"}, {"hash64", "93561cf2236ecce7"}}}};
     int failures = check(Json::parse(jsonl).at("request").at("client") == expected,
                          "request start lost client headers, sorted tool names or instruction");
-    constexpr std::string_view marker = " client=";
-    constexpr std::string_view suffix = " → submitted";
-    const auto begin                  = line.find(marker);
-    failures += check(
-        begin != std::string::npos && line.ends_with(suffix) &&
-            Json::parse(line.substr(begin + marker.size(), line.size() - begin - marker.size() -
-                                                               suffix.size())) == expected,
-        "console client metadata does not match request_start");
+    const auto console_client = console_client_json(line);
+    failures += check(Json::parse(console_client) == expected &&
+                          jsonl.find(console_client) != std::string::npos,
+                      "console client metadata does not match request_start");
     constexpr std::string_view escaped = R"(A\n\t\"\u001b\u007f\u2028)";
     failures +=
         check(line.find(escaped) != std::string::npos && jsonl.find(escaped) != std::string::npos,
@@ -83,10 +97,56 @@ int check_client_log() {
     return failures;
 }
 
+int check_client_log_limits() {
+    const RequestLogContext context;
+    GenerationRequest request;
+    httplib::Request http;
+    const std::string prefix(255, 'a');
+    http.headers.emplace("User-Agent", prefix + "éhidden tail");
+    const auto per_value = RequestClientLog::build(http, request);
+    const auto clipped = Json::parse(console_client_json(format_request_start(context, per_value)));
+    int failures       = check(clipped.at("truncated") == true &&
+                                   clipped.at("headers").at("user-agent") == Json::array({prefix}),
+                               "header byte limit split UTF-8 or omitted the truncation marker");
+
+    // Exercise escaped-byte accounting with duplicate headers and the largest instruction and
+    // tool excerpts. One value fits; a second would push the entire object over 2 KiB.
+    std::string astral;
+    for (int i = 0; i < 80; ++i) { astral += "🌍"; }
+    request.messages.push_back(
+        ChatTurn{.role = ninfer::ChatRole::System, .content = {{.text = astral}}});
+    for (int i = 0; i < 12; ++i) {
+        request.tools.push_back(ToolDefinition{.name = std::string(48, 't') + std::to_string(i)});
+    }
+    http.headers.clear();
+    const auto duplicate = astral.substr(0, 116);
+    for (int i = 0; i < 100; ++i) { http.headers.emplace("X-Title", duplicate); }
+    const auto aggregate = RequestClientLog::build(http, request);
+    const auto jsonl     = format_request_start_json("serve-test", 0, context, aggregate);
+    const auto line      = format_request_start(context, aggregate);
+    const auto emitted   = console_client_json(line);
+    const auto parsed    = Json::parse(jsonl).at("request").at("client");
+    failures += check(emitted.size() <= 2048 && jsonl.find(emitted) != std::string::npos &&
+                          parsed.at("truncated") == true &&
+                          parsed.at("headers").at("x-title") == Json::array({duplicate}) &&
+                          parsed.at("tool_names").size() == 12 &&
+                          parsed.at("system_instruction").at("prefix") == astral,
+                      "aggregate client JSON cap did not count escaped duplicate headers");
+
+    http.headers.clear();
+    for (int i = 0; i < 100; ++i) { http.headers.emplace("User-Agent", ""); }
+    const auto entries = RequestClientLog::build(http, GenerationRequest{});
+    const auto limited = Json::parse(entries.json());
+    failures += check(limited.at("truncated") == true &&
+                          limited.at("headers").at("user-agent").size() == 32,
+                      "client log did not cap the number of short duplicate headers");
+    return failures;
+}
+
 } // namespace
 
 int main() {
-    int failures = check_client_log();
+    int failures = check_client_log() + check_client_log_limits();
 
     ninfer::RecoveryEvent recovery_event{.kind = ninfer::RecoveryEventKind::RetryTriggered,
                                          .attempt_cycle_exclusions   = 17,
@@ -330,7 +390,7 @@ int main() {
         format_request_prepare(preparing) ==
             "[req 7] openai_chat_completions preparing msgs=2 tools=8 body_bytes=8192 parse=31ms",
         "human preparation log mismatch");
-    const auto no_client = make_request_client_log_context(httplib::Request{}, request);
+    const auto no_client = RequestClientLog::build(httplib::Request{}, request);
     const Json started =
         Json::parse(format_request_start_json("serve-test", 2000, context, no_client));
     failures += check(started.at("request").at("client") == Json{{"headers", Json::object()},

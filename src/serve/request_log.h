@@ -11,11 +11,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <vector>
+#include <string_view>
 
 namespace httplib {
 struct Request;
@@ -106,20 +105,17 @@ struct RequestPreparationLogContext {
     double parse_seconds      = 0;
 };
 
-// Used only at submission; the generation and stream workers do not retain client metadata.
-struct RequestClientLogContext {
-    struct Instruction {
-        std::string prefix;
-        std::uint64_t hash = 0;
-    };
+// Owns the bounded ASCII JSON object shared by both submission sinks. An allocation failure
+// while building the metadata is represented by empty metadata with the truncation marker.
+class RequestClientLog {
+public:
+    [[nodiscard]] static RequestClientLog build(const httplib::Request& http,
+                                                const GenerationRequest& request);
+    [[nodiscard]] std::string_view json() const noexcept;
 
-    std::map<std::string, std::vector<std::string>> headers;
-    std::vector<std::string> tool_names;
-    std::optional<Instruction> system_instruction;
+private:
+    std::string json_;
 };
-
-[[nodiscard]] RequestClientLogContext
-make_request_client_log_context(const httplib::Request& http, const GenerationRequest& request);
 
 struct RequestLogContext {
     std::uint64_t id = 0;
@@ -204,8 +200,7 @@ RequestRejectionLogContext make_request_rejection_log_context(std::uint64_t id,
 
 // Compact console records retained for operator visibility.
 std::string format_request_prepare(const RequestPreparationLogContext& context);
-std::string format_request_start(const RequestLogContext& context,
-                                 const RequestClientLogContext& client);
+std::string format_request_start(const RequestLogContext& context, const RequestClientLog& client);
 std::string format_recovery_event(std::uint64_t request_id, const ninfer::RecoveryEvent& event);
 std::string format_request_rejected(const RequestRejectionLogContext& context);
 std::string format_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
@@ -236,7 +231,7 @@ std::string format_request_prepare_json(const std::string& server_instance_id,
 std::string format_request_start_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp_unix_ms,
                                       const RequestLogContext& context,
-                                      const RequestClientLogContext& client);
+                                      const RequestClientLog& client);
 std::string format_request_rejected_json(const std::string& server_instance_id,
                                          std::uint64_t timestamp_unix_ms,
                                          const RequestRejectionLogContext& context);
@@ -277,8 +272,7 @@ public:
                             const std::string& public_model_id, const ninfer::LoadSummary& load,
                             const ninfer::MemorySummary& memory);
     void write_request_prepare(const RequestPreparationLogContext& context);
-    void write_request_start(const RequestLogContext& context,
-                             const RequestClientLogContext& client);
+    void write_request_start(const RequestLogContext& context, const RequestClientLog& client);
     void write_request_rejected(const RequestRejectionLogContext& context);
     void write_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
     void write_request_error(const RequestLogContext& context, const std::string& message,

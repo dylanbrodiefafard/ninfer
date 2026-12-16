@@ -1474,7 +1474,9 @@ is also rejected if it resolves to the model artifact.
   --request-log-jsonl profiles/bench/run/server.requests.jsonl
 ```
 
-Every line is one `ninfer_serve_request_log` schema-v24 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` JSON event. `schema_version` applies to each event;
+this server writes v24. Appending to an older file mixes versions without rewriting its existing
+events. Use a new file if a consumer requires a uniform version. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance.
 
@@ -1516,7 +1518,8 @@ of enqueue through settlement (`helper_settle`). Helper timings overlap the forw
 to them.
 
 The JSONL file contains no generated response text. The server API key in `argv` is replaced
-with `<redacted>`, and HTTP authorization and API-key headers are not logged as client metadata.
+with `<redacted>`. Client metadata uses the exact HTTP header allowlist below, not authorization,
+cookie, or API-key header fields.
 The existing stderr summaries remain available for operators
 but are rounded and are not the aggregation source. Console lines use local
 `[YYYY-MM-DD HH:MM:SS.mmm] [level]` timestamps. A tools-off completion whose answer contains
@@ -1533,10 +1536,12 @@ and do not receive request IDs.
 The submission line on stderr includes `client=<compact JSON>`, the same object as
 `request_start.request.client` for all three generation protocols:
 
-- `headers`: `User-Agent`, `X-Title`, `HTTP-Referer`, and `x-litellm-*` and `anthropic-*`
-  metadata headers when present. Names are lowercase and values are sorted arrays so repeated
-  headers are retained. Within the two prefix families, names containing `key`, `auth`, `token`,
-  `secret`, or `password` are excluded. No matching headers produces `{}`.
+- `headers`: only `User-Agent`, `X-Title`, `HTTP-Referer`, `X-LiteLLM-Call-ID`,
+  `X-LiteLLM-Model-Group`, `Anthropic-Version`, and `Anthropic-Beta` (exact, case-insensitive
+  names). `HTTP-Referer` records only the scheme, host, optional port, and path of an absolute
+  HTTP(S) URL. Userinfo, query, and fragment are discarded; ambiguous or unrecognized URLs are
+  omitted. Names are lowercase, values are sorted arrays, and repeated values each count toward
+  the limits. With no matching headers the object is `{}`.
 - `tool_names`: the first 12 declared names in lexicographic order, or `[]` for no tools. Names
   longer than 48 bytes are displayed as their first 45 bytes followed by `...`.
 - `system_instruction`: `null` when the first message has no system/developer text; otherwise
@@ -1544,10 +1549,15 @@ The submission line on stderr includes `client=<compact JSON>`, the same object 
   hash of its complete UTF-8 text. Text parts of that message are concatenated without a
   separator. This uses the parsed conversation before server-side system prepending, including
   Responses `instructions` as a leading developer message when present.
+- `truncated: true` appears if a header value is shortened to at most 256 bytes before escaping,
+  if the 32-header inspection limit or the 2 KiB escaped client-object limit omits values, or
+  if building the metadata runs out of memory. The object limits include repeated values and
+  preserve room for the tool and instruction excerpts.
 
-Client metadata is escaped as ASCII JSON on both sinks. It is self-reported, not authenticated;
-header values, tool names, and the instruction excerpt can contain private text. Keep these
-logs local.
+Client metadata is escaped as ASCII JSON, not redacted. The system/developer excerpt is logged
+in clear text on both stderr and JSONL. Values from allowlisted headers (including the retained
+URL path), tool names, and the excerpt are self-reported and can contain private text or secrets.
+Keep both logs local and private.
 
 By default the server also reports aggregate activity every five seconds. `prefill` counts prompt
 suffix tokens actually computed during the interval, excluding prefix-cache hits; `decode` counts

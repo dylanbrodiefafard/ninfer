@@ -221,7 +221,7 @@ void HttpServer::log_request_prepare(std::uint64_t id, std::string protocol,
 
 void HttpServer::log_request_start(const RequestLogContext& context, const httplib::Request& http,
                                    const GenerationRequest& request) {
-    const RequestClientLogContext client = make_request_client_log_context(http, request);
+    const auto client = RequestClientLog::build(http, request);
     log_line(format_request_start(context, client));
     request_jsonl_.write_request_start(context, client);
 }

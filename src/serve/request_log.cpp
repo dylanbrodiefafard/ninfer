@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <format>
 #include <iomanip>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <sstream>
@@ -23,7 +24,9 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
+#include <arpa/inet.h>
 #include <unistd.h>
 
 namespace ninfer::serve {
@@ -101,33 +104,94 @@ Json event_base(const std::string& server_instance_id, std::uint64_t timestamp, 
                 {"server_instance_id", server_instance_id}};
 }
 
-bool is_client_header(std::string_view name) {
-    if (name == "user-agent" || name == "x-title" || name == "http-referer") { return true; }
-    // Prefix families carry client metadata, but may also carry credentials.
-    return (name.starts_with("x-litellm-") || name.starts_with("anthropic-")) &&
-           name.find("key") == std::string_view::npos &&
-           name.find("auth") == std::string_view::npos &&
-           name.find("token") == std::string_view::npos &&
-           name.find("secret") == std::string_view::npos &&
-           name.find("password") == std::string_view::npos;
+constexpr std::size_t kMaxClientJsonBytes    = 2048;
+constexpr std::size_t kMaxHeaderValueBytes   = 256;
+constexpr std::size_t kMaxHeaderValues       = 32;
+constexpr std::string_view kTruncationMember = R"(,"truncated":true)";
+
+bool ascii_digit(char c) { return c >= '0' && c <= '9'; }
+
+bool valid_referer_host_port(std::string_view authority) {
+    if (authority.starts_with('[')) {
+        const auto close = authority.find(']');
+        if (close == std::string_view::npos || close > INET6_ADDRSTRLEN) { return false; }
+        std::array<char, INET6_ADDRSTRLEN> address{};
+        authority.copy(address.data(), close - 1, 1);
+        in6_addr parsed{};
+        if (::inet_pton(AF_INET6, address.data(), &parsed) != 1) { return false; }
+        authority.remove_prefix(close + 1);
+    } else {
+        const auto host = authority.substr(0, authority.find(':'));
+        if (host.empty() || !std::ranges::all_of(host, [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || ascii_digit(c) ||
+                       c == '.' || c == '-' || c == '_';
+            })) {
+            return false;
+        }
+        authority.remove_prefix(host.size());
+    }
+    return authority.empty() || (authority.starts_with(':') && authority.size() > 1 &&
+                                 std::ranges::all_of(authority.substr(1), ascii_digit));
 }
 
-std::optional<RequestClientLogContext::Instruction>
-leading_instruction(const GenerationRequest& request) {
-    if (request.messages.empty()) { return std::nullopt; }
-    const ChatTurn& first = request.messages.front();
-    if (first.role != ChatRole::System && first.role != ChatRole::Developer) {
+struct HeaderValue {
+    std::string text;
+    bool truncated;
+};
+
+HeaderValue bounded_header_value(std::string_view prefix, std::string_view value) {
+    const auto limit = kMaxHeaderValueBytes - prefix.size();
+    auto bytes       = std::min(limit, value.size());
+    // Avoid replacing a valid UTF-8 character just because the byte cap bisects it.
+    if (bytes < value.size()) {
+        while (bytes > 0 && (static_cast<unsigned char>(value[bytes]) & 0xc0U) == 0x80U) {
+            --bytes;
+        }
+    }
+    return {std::string(prefix).append(value.substr(0, bytes)), bytes < value.size()};
+}
+
+std::optional<HeaderValue> referer_identity(std::string_view url) {
+    const auto scheme_end = url.find("://");
+    if (scheme_end == std::string_view::npos) { return std::nullopt; }
+    const auto scheme      = url.substr(0, scheme_end);
+    const auto ascii_lower = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    if (!std::ranges::equal(scheme, std::string_view("http"), {}, ascii_lower) &&
+        !std::ranges::equal(scheme, std::string_view("https"), {}, ascii_lower)) {
         return std::nullopt;
     }
+    const auto prefix = url.substr(0, scheme_end + 3);
+    url.remove_prefix(prefix.size());
+    url = url.substr(0, url.find_first_of("?#"));
+    // Reject ambiguous authority separators and combined Referer values rather than guessing.
+    if (std::ranges::any_of(
+            url, [](unsigned char c) { return c <= ' ' || c == 0x7fU || c == '\\' || c == ','; })) {
+        return std::nullopt;
+    }
+    const auto authority = url.substr(0, url.find('/'));
+    const auto user_end  = authority.rfind('@');
+    if (user_end != std::string_view::npos) { url.remove_prefix(user_end + 1); }
+    if (!valid_referer_host_port(url.substr(0, url.find('/')))) { return std::nullopt; }
+    return bounded_header_value(prefix, url);
+}
+
+Json leading_instruction_json(const GenerationRequest& request) {
+    if (request.messages.empty()) { return nullptr; }
+    const ChatTurn& first = request.messages.front();
+    if (first.role != ChatRole::System && first.role != ChatRole::Developer) { return nullptr; }
 
     constexpr std::size_t kPrefixCodePoints = 80;
     constexpr std::uint64_t kFnvOffset64    = 14695981039346656037ULL;
     constexpr std::uint64_t kFnvPrime64     = 1099511628211ULL;
-    std::optional<RequestClientLogContext::Instruction> result;
+    bool has_text                           = false;
+    std::string prefix;
+    std::uint64_t hash    = kFnvOffset64;
     std::size_t remaining = kPrefixCodePoints;
     for (const ContentPart& part : first.content) {
         if (part.kind != ContentKind::Text) { continue; }
-        if (!result) { result.emplace().hash = kFnvOffset64; }
+        has_text = true;
         // Request JSON supplies valid UTF-8. Count only leading bytes and retain continuation
         // bytes of the final code point. No separator is inserted between text parts.
         std::size_t end = 0;
@@ -138,27 +202,17 @@ leading_instruction(const GenerationRequest& request) {
                 if (remaining == 0) { break; }
                 --remaining;
             }
-            result->prefix.append(part.text, 0, end);
+            prefix.append(part.text, 0, end);
         }
         for (const char byte : part.text) {
-            result->hash = (result->hash ^ static_cast<unsigned char>(byte)) * kFnvPrime64;
+            hash = (hash ^ static_cast<unsigned char>(byte)) * kFnvPrime64;
         }
     }
-    return result;
+    if (!has_text) { return nullptr; }
+    return Json{{"prefix", std::move(prefix)}, {"hash64", std::format("{:016x}", hash)}};
 }
 
-Json client_json(const RequestClientLogContext& client) {
-    Json instruction = nullptr;
-    if (client.system_instruction) {
-        instruction = Json{{"prefix", client.system_instruction->prefix},
-                           {"hash64", std::format("{:016x}", client.system_instruction->hash)}};
-    }
-    return Json{{"headers", client.headers},
-                {"tool_names", client.tool_names},
-                {"system_instruction", std::move(instruction)}};
-}
-
-std::string dump_client_log(const Json& record) {
+std::string dump_submission_log(const Json& record) {
     // HTTP headers may contain non-UTF-8 bytes. Keep logging non-throwing for those values,
     // and escape terminal controls and line separators on both sinks.
     return record.dump(-1, ' ', true, Json::error_handler_t::replace);
@@ -374,20 +428,7 @@ format_kv_disk_live(const ninfer::MemorySummary& memory, std::uint64_t restores,
     return out.str();
 }
 
-} // namespace
-
-RequestClientLogContext make_request_client_log_context(const httplib::Request& http,
-                                                        const GenerationRequest& request) {
-    RequestClientLogContext client;
-    for (const auto& [name, value] : http.headers) {
-        std::string lower = name;
-        for (char& c : lower) {
-            if (c >= 'A' && c <= 'Z') { c = static_cast<char>(c - 'A' + 'a'); }
-        }
-        if (is_client_header(lower)) { client.headers[std::move(lower)].push_back(value); }
-    }
-    for (auto& [name, values] : client.headers) { std::ranges::sort(values); }
-
+Json logged_tool_names(const GenerationRequest& request) {
     constexpr std::size_t kMaxToolNames     = 12;
     constexpr std::size_t kMaxToolNameBytes = 48;
     constexpr std::string_view kEllipsis    = "...";
@@ -396,17 +437,102 @@ RequestClientLogContext make_request_client_log_context(const httplib::Request& 
                        });
     std::array<std::string_view, kMaxToolNames> sorted;
     const auto result = std::ranges::partial_sort_copy(names, sorted);
+    Json tools        = Json::array();
     for (const std::string_view name : std::ranges::subrange(sorted.begin(), result.out)) {
         // Wire tool names are ASCII. Sort on full names before shortening them for display.
         if (name.size() > kMaxToolNameBytes) {
-            client.tool_names.emplace_back(name.substr(0, kMaxToolNameBytes - kEllipsis.size()))
-                .append(kEllipsis);
+            tools.push_back(std::string(name.substr(0, kMaxToolNameBytes - kEllipsis.size()))
+                                .append(kEllipsis));
         } else {
-            client.tool_names.emplace_back(name);
+            tools.push_back(name);
         }
     }
-    client.system_instruction = leading_instruction(request);
+    return tools;
+}
+
+std::string build_client_json(const httplib::Headers& headers, const GenerationRequest& request) {
+    // Keep this list exact: LiteLLM can forward arbitrary X-* request headers.
+    static const std::array<std::string, 7> kClientHeaders{"user-agent",
+                                                           "x-title",
+                                                           "http-referer",
+                                                           "x-litellm-call-id",
+                                                           "x-litellm-model-group",
+                                                           "anthropic-version",
+                                                           "anthropic-beta"};
+    // The tool and instruction limits leave room for headers even at maximum JSON escape expansion.
+    const auto tail =
+        dump_submission_log(Json{{"tool_names", logged_tool_names(request)},
+                                 {"system_instruction", leading_instruction_json(request)}});
+    std::string result     = R"({"headers":{)";
+    const auto fixed_bytes = result.size() + 1 + tail.size() + kTruncationMember.size();
+    std::size_t remaining  = kMaxClientJsonBytes - fixed_bytes;
+    std::size_t inspected  = 0;
+    bool truncated         = false;
+    bool budget_exhausted  = false;
+    bool first_header      = true;
+    for (const auto& name : kClientHeaders) {
+        // Walk only this key's bucket. equal_range would traverse all duplicates up front,
+        // even when the log budget only permits the first few.
+        const auto bucket = headers.bucket(name);
+        const auto end    = headers.end(bucket);
+        std::vector<std::pair<std::string, std::string>> values;
+        for (auto it = headers.begin(bucket); it != end; ++it) {
+            if (!headers.key_eq()(it->first, name)) { continue; }
+            if (inspected == kMaxHeaderValues) {
+                budget_exhausted = true;
+                break;
+            }
+            ++inspected;
+            auto value = name == "http-referer" ? referer_identity(it->second)
+                                                : bounded_header_value({}, it->second);
+            if (!value) { continue; }
+            auto encoded = dump_submission_log(Json(value->text));
+            // Count each value independently, including array commas and a first value's key
+            // and brackets. The allowlisted keys need no escaping.
+            const std::size_t framing = values.empty() ? name.size() + 5 + !first_header : 1;
+            if (framing + encoded.size() > remaining) {
+                budget_exhausted = true;
+                break;
+            }
+            remaining -= framing + encoded.size();
+            truncated |= value->truncated;
+            values.emplace_back(std::move(value->text), std::move(encoded));
+        }
+        if (!values.empty()) {
+            std::ranges::sort(values);
+            if (!first_header) { result += ','; }
+            first_header = false;
+            result.append("\"").append(name).append("\":[");
+            for (const auto& value : values) { result.append(value.second).append(","); }
+            result.back() = ']';
+        }
+        if (budget_exhausted) { break; }
+    }
+    result.append("},").append(tail, 1);
+    if (truncated || budget_exhausted) {
+        result.pop_back();
+        result.append(kTruncationMember).append("}");
+    }
+    return result;
+}
+
+} // namespace
+
+RequestClientLog RequestClientLog::build(const httplib::Request& http,
+                                         const GenerationRequest& request) {
+    RequestClientLog client;
+    try {
+        client.json_ = build_client_json(http.headers, request);
+    } catch (const std::bad_alloc&) {
+        // A diagnostic allocation must not fail an already submitted request.
+        return {};
+    }
     return client;
+}
+
+std::string_view RequestClientLog::json() const noexcept {
+    if (!json_.empty()) { return json_; }
+    return R"({"headers":{},"tool_names":[],"system_instruction":null,"truncated":true})";
 }
 
 RequestLogContext make_request_log_context(std::uint64_t id, std::string protocol,
@@ -465,8 +591,7 @@ std::string format_request_prepare(const RequestPreparationLogContext& context) 
     return out.str();
 }
 
-std::string format_request_start(const RequestLogContext& context,
-                                 const RequestClientLogContext& client) {
+std::string format_request_start(const RequestLogContext& context, const RequestClientLog& client) {
     std::ostringstream out;
     out << "[req " << context.id << "] " << context.protocol << ' '
         << (context.stream ? "stream" : "non-stream") << " msgs=" << context.message_count
@@ -481,7 +606,7 @@ std::string format_request_start(const RequestLogContext& context,
         << " prepare_sync=" << std::fixed << std::setprecision(0)
         << context.synchronous_prepare_seconds * 1000.0 << "ms"
         << " sampler=[" << sampler_str(context.sampling) << "]"
-        << " client=" << dump_client_log(client_json(client)) << " \xE2\x86\x92 submitted";
+        << " client=" << client.json() << " \xE2\x86\x92 submitted";
     return out.str();
 }
 
@@ -924,12 +1049,16 @@ std::string format_request_prepare_json(const std::string& server_instance_id,
 std::string format_request_start_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp_unix_ms,
                                       const RequestLogContext& context,
-                                      const RequestClientLogContext& client) {
-    Json record       = event_base(server_instance_id, timestamp_unix_ms, "request_start");
-    record["request"] = request_json(context);
-    record["request"]["client"] = client_json(client);
+                                      const RequestClientLog& client) {
+    Json record               = event_base(server_instance_id, timestamp_unix_ms, "request_start");
     record["timings_seconds"] = Json{{"synchronous_prepare", context.synchronous_prepare_seconds}};
-    return dump_client_log(record);
+    record["request"]         = request_json(context);
+    auto line                 = dump_submission_log(record);
+    // Ordered JSON ends with the request object's closing brace and the event's closing brace.
+    // Splice in the same serialized client object already used for stderr.
+    line.resize(line.size() - 2);
+    line.append(R"(,"client":)").append(client.json()).append("}}");
+    return line;
 }
 
 std::string format_request_rejected_json(const std::string& server_instance_id,
@@ -1187,7 +1316,7 @@ void JsonlRequestLog::write_request_prepare(const RequestPreparationLogContext& 
 }
 
 void JsonlRequestLog::write_request_start(const RequestLogContext& context,
-                                          const RequestClientLogContext& client) {
+                                          const RequestClientLog& client) {
     if (!enabled()) { return; }
     append(format_request_start_json(server_instance_id_, unix_time_ms(), context, client));
 }
