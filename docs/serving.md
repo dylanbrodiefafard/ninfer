@@ -1099,7 +1099,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
 | `--spec none\|dflash` | explicit backend override; MTP execution is disabled | DFlash2 if present, otherwise off |
 | `--draft-tokens N` | 27B DFlash2 `1..7`; Flash-Next `0..3` | automatic: `7` for 27B, ceiling `3` for Flash-Next; otherwise `0` |
-| `--adaptive-draft` | Flash-Next: measured seconds per published token over K0..N per batch size, bounded exploration. 27B: pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
+| `--adaptive-draft` | DeepSeek: [online DSpark K0–5](cli.md#context-and-memory), bounded by `--draft-tokens`, using current batch size, round times and request acceptance. Flash-Next: measured seconds per published token over K0..N per batch size, bounded exploration. 27B: pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatically selected companions; otherwise off |
 | `--dflash-verify-width N` | 27B only: pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | 27B optimized proposal head; unsupported on Flash-Next | on with automatic 27B DFlash2; otherwise off |
@@ -1215,8 +1215,8 @@ one card's own clock: `wait_5090_ms` (the 5090 waiting for R9700 partials), `bus
 `wait_r9700_ms` (the R9700 waiting for 5090 requests) and `lead_r9700_ms` (its wait for the
 round's first request). DeepSeek measures no transfer counters: its timing record holds `batch`,
 `c`, `k`, `helper`, `split: false`, `valid: true` and `replay_ms`, the wall time of the round's
-Program call (drafting, the verify forward, acceptance and their read-back), which is the round
-cost its adaptive table prices; `c` reaches 16.
+Program call (drafting, the verify forward, acceptance and their read-back), which the online
+picker fits for clean rounds by batch size and context length; `c` reaches 16.
 
 A `request` record reports `id`, `prompt_tokens`, `output_tokens`, initial `sampler` and
 `temperature`, and `outcome` (0 completed, 1 cancelled, 2 failed). Per-round sampler can differ
@@ -1594,16 +1594,18 @@ then least recently used, when it needs their lane or pages.
 DeepSeek's RAM tier is opt-in: `--kv-ram-capacity N` (8192 MiB recommended, at most 16384) stores
 a cache-writing retained lane in pinned host RAM before admission releases it, as its pages, its
 tokens and two continuation images of 5.8 MB (5.4 MB without DSpark: the lane's slot and DSpark
-rings with its Engram history and DSpark calibration, at the frontier and at the turn
-checkpoint). A later prompt that extends the stored frontier or turn checkpoint by at least one
-token restores it into an empty lane and continues exactly as the retained lane would
-(`reuse_source` `host_ram`). A full RAM tier evicts its oldest unclaimed entry, after writing it to
+rings with its Engram history, at the frontier and at the turn checkpoint). A later prompt that
+extends either by at least one token restores the stored state into an empty lane (`reuse_source`
+`host_ram`). The frontier image also carries DSpark hazard evidence. A same-sampling-law append
+inherits one quarter of that evidence whether restored from VRAM, RAM or SSD. Checkpoint and
+system-prefix reuse inherit none, and draft-temperature calibration resets on every request.
+Future arm choices also depend on the live Engine's timing model. A full RAM tier evicts its oldest unclaimed entry, after writing it to
 the SSD tier when there is one. `--kv-disk-capacity` with `--kv-disk-location` adds that SSD tier
 behind RAM (`host_disk`), keyed by the artifact's tensor content (hashed at every start with the
 tier, which reads the whole artifact), the page geometry, the continuation layout, full versus
-replay prefill and the Engram tier's content identity. Entries are written behind while the
-Engine is idle or RAM needs room,
-and the rest at shutdown, so the tier survives restarts. Execution windows stay off.
+replay prefill and the Engram tier's content identity. Use a fresh SSD directory when upgrading
+from the static DSpark policy: its continuation layout is incompatible. Entries are written
+behind while the Engine is idle or RAM needs room, and the rest at shutdown. Execution windows stay off.
 Disposable lanes are not stored. DeepSeek has no idle eviction (`--kv-idle-timeout` is rejected),
 live suspension or context-checkpoint ladder. With helpers, retained and restored state is still
 owned by the primary. Changing expert placement, including via flex mirrors, can change the

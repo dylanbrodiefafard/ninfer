@@ -176,7 +176,7 @@ The RTX 5090 tree investigation is in
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
 | `--spec none\|dflash\|dspark` | explicit backend override; MTP execution is disabled; `dspark` is DeepSeek-V4.1-Flash's drafter | DFlash2 or DSpark if present, otherwise off |
 | `--draft-tokens N` | DFlash2 `1..7`; DSpark `1..5` (the drafter's block; `0` selects 5) | `7` with automatic DFlash2, `5` with automatic DSpark; otherwise unset |
-| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
+| `--adaptive-draft` | DeepSeek DSpark: [online K0–5 selection](#context-and-memory), bounded by `--draft-tokens`. Qwen 27B: pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatically selected companions; otherwise off |
 | `--dflash-verify-width N` | pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | optimized proposal head | on with automatic DFlash2; otherwise off |
@@ -386,23 +386,25 @@ context rounded up to 64-token pages for each lane (one lane in the CLI). In
 Qwen remains at `1..12`. If the total exceeds 46,875 pages (3,000,000 tokens), choose an
 explicit pool from `--max-context` through 3,000,000, or lower concurrency or context. An explicit
 pool is rounded up once to 64-token pages. DeepSeek admits requests only when it can reserve their
-output through completion. Adaptive DSpark gives each request the widest measured arm of the
-running batch size's table under its own ceiling, with the request-local acceptance step-down
-described for Flash-Next below. A round drafts the widest extent any row's own arm, output limit and
-reservation allow, and every row drafts that width as far as its own limit allows. Dense projections
-and the drafter still cover padding columns; without helpers the router also suppresses their
-routed-expert work. Helper-enabled forwards still route padding. Only a row that ran
-its own unclipped arm observes the table. The table follows the helper count: with two
-`--expert-helper-pci` addresses adaptive DSpark defaults to K5 at batch size 1 and K3 at 2–3 and
-runs without drafting from 4 up, where served prose lost 10–19% to plain decode (served on the
-pair: code +42%/+30%/+18% and prose +3%/−3%/−3% at batch sizes 1/2/3); otherwise it uses the
-bring-up table and runs K0 at the unmeasured batch sizes 13–16. An explicit fixed K1–5 is not
-limited by the adaptive table.
+output through completion.
+
+Adaptive DSpark picks one arm in K0–5 (bounded by `--draft-tokens`) for the current decode
+batch. It predicts published tokens from law-specific hop acceptance and each row's own output
+limit and KV reservation, and divides by the measured round-time estimate for the batch size and
+context length. The December 14 pair measurements seed all 16 batch sizes, not fixed arm choices.
+Uniform probes train shared hop hazards; adjacent probes refresh timing without training those
+hazards. Each row drafts only its funded extent. Dense projections and the drafter still cover
+padding columns; the router skips them only without helpers. Mask clamps and partly published
+walks do not count as acceptance observations. An explicit `--spec dspark --draft-tokens N`
+without `--adaptive-draft` keeps fixed K1–5, subject to the same row limits. Pair performance
+qualification of the online picker is pending.
 A request that allows prefix reuse leaves its lane retained at the exact state of its prompt and
 output; a later prompt that extends exactly those tokens by at least one token prefills only the
 extension. The lane also keeps a turn checkpoint one token before its prompt's end, so a prompt
 that diverges at the previous prompt's last token (a re-rendered reply, dropped reasoning, a
-regenerated reply) prefills from there; one that diverges earlier runs cold.
+regenerated reply) prefills from there; one that diverges earlier runs cold. Draft-temperature
+calibration starts fresh on every request. A same-sampling-law append at the exact frontier carries
+one quarter of the preceding turn's hazard evidence; checkpoint and system-prefix reuse carry none.
 The RAM tier is opt-in: `--kv-ram-capacity N` (8192 MiB recommended, at most 16384) stores a
 retained lane in pinned host RAM before admission releases it, and a later prompt that extends its
 frontier or turn checkpoint restores it exactly; `--kv-disk-capacity` and `--kv-disk-location` add

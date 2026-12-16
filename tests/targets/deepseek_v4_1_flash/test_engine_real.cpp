@@ -1080,9 +1080,9 @@ ninfer::RuntimeStats settled_stats(ninfer::Engine& engine) {
     throw std::runtime_error("requests still hold lanes after their results");
 }
 
-// A p-less DSpark reply continued by a disposable turn that forks the retained lane, then, once
-// that lane has been evicted, from the RAM tier: the same tokens and per-position acceptance.
-void dspark_calibration(ninfer::Engine& engine, bool same_placement) {
+// Exercise same-law hazard carry from both a retained fork and a RAM image. The online timing
+// fit can choose different arms on the two requests, so a sampled trajectory is not an oracle.
+void dspark_adaptive_reuse(ninfer::Engine& engine) {
     const Tokens first                = prompt_tokens(2000, 1050);
     ninfer::RequestOptions reply      = p_less(64, 51);
     reply.stop.include_model_defaults = false;
@@ -1100,13 +1100,12 @@ void dspark_calibration(ninfer::Engine& engine, bool same_placement) {
     const ninfer::GenerationResult restored = run(engine, continued, next, "DSpark RAM turn 2");
     require_host_reuse(restored, ninfer::PrefixReuseSource::HostRam,
                        ninfer::PrefixReusePath::AppendAtFrontier, frontier, "DSpark RAM turn 2");
-    if (!same_placement) { return; }
-    require_equal(restored.generated_token_ids, resident.generated_token_ids,
-                  "DSpark RAM turn 2 against its VRAM fork");
-    require(restored.speculative.accepted_per_position ==
-                    resident.speculative.accepted_per_position &&
-                restored.speculative.rounds == resident.speculative.rounds,
-            "DSpark RAM turn 2 accepted differently from its VRAM fork");
+    for (const auto* result : {&resident, &restored}) {
+        const auto& spec = result->speculative;
+        require(result->generated_token_ids.size() == kShortOutputs && spec.enabled &&
+                    spec.accepted_tokens + spec.rounds + spec.fallback_steps == kShortOutputs - 1,
+                "adaptive DSpark continuation did not settle its output budget");
+    }
 }
 
 void cancelled_eviction(ninfer::Engine& engine, const TierPrompts& prompts,
@@ -1442,10 +1441,10 @@ void kv_tiers(const char* artifact, const char* engram) {
         const Tokens checkpoint =
             run(engine, prompts.checkpoint_prompt, cold, "DSpark cold checkpoint prompt")
                 .generated_token_ids;
-        ram_tier(engine, prompts, whole, checkpoint, stable_arithmetic(options), 1040);
-        dspark_calibration(engine, stable_arithmetic(options));
-        std::cout << "DSpark RAM tier: frontier, turn checkpoint and p-less continuation restored"
-                  << (stable_arithmetic(options) ? ", equal to their references\n" : "\n");
+        ram_tier(engine, prompts, whole, checkpoint, false, 1040);
+        dspark_adaptive_reuse(engine);
+        std::cout << "Adaptive DSpark RAM tier: frontier, turn checkpoint and p-less "
+                     "continuation restored\n";
     }
     {
         ninfer::EngineOptions options = tier_options(artifact, engram, {});
@@ -1455,13 +1454,12 @@ void kv_tiers(const char* artifact, const char* engram) {
     }
 }
 
-// DSpark Engine options: adaptive drafting under a K5 ceiling.
+// Numerical comparisons use fixed K5; the online picker can change the arithmetic route.
 ninfer::EngineOptions dspark_options(const char* artifact, const char* engram,
                                      ninfer::PrefillMode mode = ninfer::PrefillMode::Full) {
-    ninfer::EngineOptions options      = engine_options(artifact, engram, kLanes * kContext, mode);
-    options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
-    options.speculative.draft_tokens   = 5;
-    options.speculative.adaptive_draft = true;
+    ninfer::EngineOptions options    = engine_options(artifact, engram, kLanes * kContext, mode);
+    options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
+    options.speculative.draft_tokens = 5;
     return options;
 }
 
@@ -1496,9 +1494,10 @@ void telemetry(const char* artifact, const char* engram, const std::filesystem::
             "--telemetry needs an existing directory without a speculation log");
     std::uint64_t requests = 0;
     {
-        ninfer::EngineOptions options     = dspark_options(artifact, engram);
-        options.speculation_log_path      = log;
-        options.expert_route_profile_path = stem;
+        ninfer::EngineOptions options      = dspark_options(artifact, engram);
+        options.speculative.adaptive_draft = true;
+        options.speculation_log_path       = log;
+        options.expert_route_profile_path  = stem;
         ninfer::Engine engine(options);
         (void)run(engine, prompt_tokens(kShortPrompt, 960), greedy(64), "logged solo request");
         ++requests;

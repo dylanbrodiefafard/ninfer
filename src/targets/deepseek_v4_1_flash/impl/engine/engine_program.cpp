@@ -16,7 +16,6 @@
 #include "runtime/contract/typical_cycle.h"
 #include "runtime/kv_tiers/host_tiers.h"
 #include "runtime/kv_tiers/prefix_identity.h"
-#include "runtime/speculation/batch_policy.h"
 #include "runtime/speculation/chain_round.h"
 #include "runtime/speculation/p_less_calibration.h"
 #include "runtime/speculation/speculation_log.h"
@@ -288,6 +287,7 @@ public:
         struct Revert {
             std::uint32_t frontier = 0;
             TokenId next_input     = 0;
+            runtime::AdaptiveDraftState draft;
         };
 
         std::optional<Revert> revert;
@@ -295,17 +295,16 @@ public:
         // so each decode round excludes the continuation of a near-square suffix of its output.
         bool typical_cycle_reasoning = false;
         GenerationTimings timings;
-        // DSpark: the request-local width policy and proposal calibration, its statistics, and
-        // the pending round's drafted extent, licensed tokens and adaptive arm (0: the round is
-        // not an observation of the table).
-        runtime::speculation::SpeculativeRequestPolicy<kDsparkBlock> policy;
+        // Only hazard evidence survives exact-frontier reuse. Proposal calibration and
+        // statistics belong to the current request.
+        runtime::AdaptiveDraftState draft;
         runtime::speculation::PLessRequestCalibration calibration;
         SpeculativeStats stats;
-        std::int32_t round_extent     = 0;
-        std::int32_t round_arm        = 0;
-        std::int32_t round_count      = 0;
-        std::int32_t round_accepted   = 0;
-        float round_draft_temperature = 0.0F;
+        std::int32_t round_extent         = 0;
+        std::int32_t round_planned_extent = 0;
+        std::int32_t round_count          = 0;
+        std::int32_t round_accepted       = 0;
+        float round_draft_temperature     = 0.0F;
         std::array<TokenId, kDsparkBlock + 1> round_tokens{};
         std::array<float, std::size_t{kDsparkBlock} * runtime::speculation::kPLessCalibrationGrid>
             round_calibration{};
@@ -316,11 +315,8 @@ public:
     Impl(const LoadedModel& model, const EngineOptions& options, DeviceContext& device_context)
         : device(device_context), capacity(options.max_context),
           dspark(options.speculative.backend == SpeculativeBackend::DSpark),
-          adaptive(options.speculative.adaptive_draft),
-          ceiling(options.speculative.draft_tokens == 0
-                      ? kDsparkBlock
-                      : static_cast<std::int32_t>(options.speculative.draft_tokens)),
-          batch_policy(dspark_batch_policy(options.expert_helper_pcis.size())),
+          ceiling(options.speculative.draft_tokens == 0 ? kDsparkBlock
+                                                        : options.speculative.draft_tokens),
           system_prompt_limit(options.kv_ram_system_prompts),
           // Opened before the Program loads, so an unusable path fails fast.
           speculation_log(options.speculation_log_path.empty()
@@ -328,6 +324,7 @@ public:
                               : std::make_unique<runtime::speculation::SpeculationLog>(
                                     options.speculation_log_path)),
           program(model, program_options(options), device_context) {
+        if (dspark && options.speculative.adaptive_draft) { picker.emplace(); }
         if (options.kv_ram_capacity_bytes != 0) { open_tiers(options); }
     }
 
@@ -404,11 +401,9 @@ public:
         return *entry.lane;
     }
 
-    // Loads Restored record `entry`'s image as its lane's live state and returns its DSpark
-    // calibration. The executor has waited for the entry's page copies on the device stream
-    // (wait_kv_ram_copies_on_compute); the image's fence covers the tier's copy into it.
-    [[nodiscard]] runtime::speculation::PLessRequestCalibration
-    load_restored_image(LaneRecord& entry) {
+    // Loads the restored lane image and its hazard evidence. The executor orders the entry's
+    // page copies on the compute stream; this fence covers the tier's copy into the image.
+    [[nodiscard]] runtime::AdaptiveDraftState load_restored_image(LaneRecord& entry) {
         TierLane& images = tier_lanes.at(entry_lane(entry));
         CUDA_CHECK(cudaEventSynchronize(images.fence.get()));
         return load_continuation_image(program, entry.lane.value(), images.live,
@@ -455,10 +450,11 @@ public:
                 }
                 // On the device stream: the lane's later writes follow the copies without
                 // waiting for unrelated copy-stream work such as a disk restore's windows.
-                save_continuation_image(program, lane, SlotImage::Live, entry.calibration,
-                                        images.live, device.stream);
+                save_continuation_image(program, lane, SlotImage::Live, entry.draft, images.live,
+                                        device.stream);
                 if (with_checkpoint) {
-                    save_continuation_image(program, lane, SlotImage::Checkpoint, entry.calibration,
+                    // The checkpoint predates this request's acceptance evidence.
+                    save_continuation_image(program, lane, SlotImage::Checkpoint, {},
                                             images.checkpoint, device.stream);
                 }
                 CUDA_CHECK(cudaEventRecord(images.fence.get(), device.stream));
@@ -509,22 +505,15 @@ public:
         }
     }
 
-    // The row's own DSpark arm and draft limit this round (DsparkRowWidth): the arm is the
-    // adaptive table's default under the request's ceiling, or the fixed width; every verified
-    // draft is a token the row may still produce (budget, which also counts the root) and append
-    // (its reservation, which also holds the appended input).
-    [[nodiscard]] DsparkRowWidth dspark_width(
-        const LaneRecord& entry, std::uint32_t budget,
-        const runtime::speculation::SpeculativeBatchPolicy<kDsparkBlock>& reference) const {
-        const std::int32_t arm   = adaptive ? reference.measured_arm_at_most(std::min(
-                                                  {entry.policy.ceiling, reference.k, ceiling}))
-                                            : ceiling;
-        const Lane lane          = entry.lane.value();
-        const std::int64_t room  = program.reserved(lane) - program.position(lane) - 1;
-        const std::int64_t limit = std::min<std::int64_t>(std::int64_t{budget} - 1, room);
-        return {.arm   = arm,
-                .limit = static_cast<std::int32_t>(
-                    std::clamp<std::int64_t>(limit, 0, std::int64_t{kDsparkBlock}))};
+    [[nodiscard]] runtime::AdaptiveTimingSample timing_sample() const {
+        if (picker && tiers) {
+            const cudaError_t status = cudaStreamQuery(device.copy_stream);
+            if (status == cudaErrorNotReady) {
+                return runtime::AdaptiveTimingSample::KvCopyOverlap;
+            }
+            CUDA_CHECK(status);
+        }
+        return runtime::AdaptiveTimingSample::Clean;
     }
 
     [[nodiscard]] LaneRecord& record(std::uint32_t lane) {
@@ -674,30 +663,45 @@ public:
     speculative_round(std::span<const std::uint32_t> lanes,
                       std::span<const runtime::RoundBudget> budgets) {
         const std::size_t batch = lanes.size();
-        spec_reference          = batch - 1;
-        const auto& reference   = batch_policy[spec_reference];
         runtime::BatchedGeneratedRound round;
-        // Settle each constrained row's root domain first; the failures close only once the
-        // round is known to draft, since a plain round re-derives them from its own masks. A
-        // failed row neither drafts nor sets the round's width (DsparkRowWidth{}).
+        std::array<const runtime::AdaptiveDraftState*, kMaxLanes> states{};
+        std::array<std::uint32_t, kMaxLanes> limits{};
+        std::size_t eligible    = 0;
+        std::uint32_t max_limit = 0;
+        round_length_tokens     = 0;
+        // Settle constrained roots before pricing the compact verify rectangle. If the picker
+        // selects plain decode, that path re-derives the row errors under its own masks.
         for (std::size_t row = 0; row < batch; ++row) {
             const LaneRecord& entry = records.at(lanes[row]);
-            spec_widths.at(row) =
-                dspark_width(entry, budgets[row].generated_tokens_remaining, reference);
             if (masked(entry)) {
                 try {
                     fill_root_mask(*entry.output, entry.sampling.suppressed_tokens, root_words);
                 } catch (const RequestError&) {
                     round.row_errors.at(row) = std::current_exception();
-                    spec_widths.at(row)      = {};
+                    continue;
                 }
             }
+            const Lane lane     = entry.lane.value();
+            const auto position = program.position(lane);
+            const auto limit    = dspark_draft_limit(budgets[row].generated_tokens_remaining,
+                                                     program.reserved(lane) - position);
+            limits.at(eligible) = limit;
+            max_limit           = std::max(max_limit, limit);
+            if (picker) {
+                states.at(eligible) = &entry.draft;
+                round_length_tokens =
+                    std::max(round_length_tokens, static_cast<std::uint32_t>(position));
+            }
+            ++eligible;
         }
-        // Every row drafts the round's hops as far as its limit allows, even past its own arm
-        // (DsparkRowWidth): its columns are verified whether it drafts them or not.
-        const std::int32_t hops =
-            dspark_round_hops(std::span<const DsparkRowWidth>(spec_widths).first(batch));
-        if (hops == 0) { return std::nullopt; }
+        const auto row_limits = std::span<const std::uint32_t>(limits).first(eligible);
+        round_choice =
+            picker && eligible != 0
+                ? picker->choose(std::span(states).first(eligible), row_limits, ceiling,
+                                 round_length_tokens)
+                : runtime::AdaptiveChainProbe{.arm  = std::min(ceiling, max_limit),
+                                              .role = runtime::AdaptiveRoundRole::Selected};
+        if (round_choice.arm == 0) { return std::nullopt; }
         std::size_t live = 0;
         for (std::size_t row = 0; row < batch; ++row) {
             LaneRecord& entry = records.at(lanes[row]);
@@ -705,14 +709,14 @@ public:
                 close(entry);
                 continue;
             }
-            const DsparkRowWidth row_width = spec_widths.at(row);
-            const std::int32_t extent      = dspark_row_extent(row_width, hops);
-            entry.round_arm                = adaptive ? dspark_observed_arm(row_width, extent) : 0;
-            spec_members.at(live)          = lanes[row];
-            decode_lanes.at(live)          = entry.lane.value();
-            decode_inputs.at(live)         = entry.sampled.token;
-            spec_extents.at(live)          = extent;
-            spec_masked.at(live)           = masked(entry) ? 1U : 0U;
+            const auto extent =
+                static_cast<std::int32_t>(std::min(round_choice.arm, row_limits[live]));
+            entry.round_planned_extent = extent;
+            spec_members.at(live)      = lanes[row];
+            decode_lanes.at(live)      = entry.lane.value();
+            decode_inputs.at(live)     = entry.sampled.token;
+            spec_extents.at(live)      = extent;
+            spec_masked.at(live)       = masked(entry) ? 1U : 0U;
             entry.round_draft_temperature =
                 entry.sampling.p_less ? entry.calibration.draft_temperature : 0.0F;
             spec_temperatures.at(live) = entry.round_draft_temperature;
@@ -752,6 +756,7 @@ public:
                 }
                 return width;
             }};
+        const auto sample             = timing_sample();
         const auto started            = Clock::now();
         const SpeculativeRound result = program.speculate(
             std::span<const Lane>(decode_lanes).first(live),
@@ -765,6 +770,7 @@ public:
         const bool logprobs        = !result.logprobs.empty();
         constexpr std::size_t kTop = kMaximumTopLogprobs;
         std::size_t i              = 0;
+        bool any_clamped           = false;
         for (std::size_t row = 0; row < batch; ++row) {
             if (round.row_errors.at(row)) {
                 round_counts.at(row) = 0;
@@ -772,9 +778,8 @@ public:
             }
             LaneRecord& entry = records.at(lanes[row]);
             entry.timings.decode_seconds += seconds;
-            entry.round_extent = result.extents[i];
-            // A mask clamp shortened the arm: the round observes no table arm.
-            if (entry.round_extent != spec_extents.at(i)) { entry.round_arm = 0; }
+            entry.round_extent   = result.extents[i];
+            any_clamped          = any_clamped || entry.round_extent != entry.round_planned_extent;
             entry.round_count    = result.counts[i];
             entry.round_accepted = result.accepted[i];
             std::copy_n(result.tokens.begin() + static_cast<std::ptrdiff_t>(i * width),
@@ -807,6 +812,10 @@ public:
             pending_members.at(i) = lanes[row];
             ++i;
         }
+        if (picker && !any_clamped) {
+            picker->observe_time(static_cast<std::uint32_t>(live), static_cast<std::uint32_t>(k),
+                                 round_length_tokens, static_cast<float>(seconds), sample);
+        }
         pending_size        = live;
         pending_speculative = true;
         spec_width          = result.width;
@@ -834,13 +843,11 @@ public:
         runtime::speculation::trim_chain_round_to_commit(entry.stats, extent, count, published);
         ++entry.stats.rounds_per_draft.at(extent);
         entry.stats.live_draft_tokens = extent;
-        if (published == count && entry.round_arm > 0) {
-            entry.policy.observe(batch_policy[spec_reference], entry.round_arm, entry.round_extent,
-                                 entry.round_accepted);
+        if (picker && entry.sampling.typical_exclude < 0) {
+            picker->observe_row(entry.draft, round_choice,
+                                static_cast<std::uint32_t>(entry.round_planned_extent), extent,
+                                accepted, count, published);
         }
-        // Every published round advances the policy, so a ceiling stepped down to K0 still
-        // reaches its probe.
-        if (adaptive) { entry.policy.advance(); }
         if (published == count) {
             if (entry.sampling.p_less && extent > 0) {
                 entry.calibration.observe(entry.round_calibration, extent);
@@ -853,7 +860,7 @@ public:
 
     // Stores the lane's state at its system-prefix frontier F (its position now) as a system-prompt
     // RAM entry: the pages of positions [0, F), the ledger (the prompt's first F tokens and the
-    // user token after them) and the live image with a fresh DSpark calibration, which is exactly
+    // user token after them) and the live image with no draft evidence, which is exactly
     // the state a cold prefill of the prefix leaves (prefill splits at F either way). Nothing is
     // stored for a request that may not write the cache, for one that resumed a reused prefix
     // (its state at F is not a cold prefill's), or when the tier holds the prefix; a failed store
@@ -877,9 +884,7 @@ public:
             // The tier's host copy of the lane's previous image must be done before it is
             // overwritten.
             CUDA_CHECK(cudaEventSynchronize(images.fence.get()));
-            save_continuation_image(program, lane, SlotImage::Live,
-                                    runtime::speculation::PLessRequestCalibration{}, images.live,
-                                    device.stream);
+            save_continuation_image(program, lane, SlotImage::Live, {}, images.live, device.stream);
             CUDA_CHECK(cudaEventRecord(images.fence.get(), device.stream));
             tier::RamCaptureSource source;
             source.system_prompt             = true;
@@ -1028,10 +1033,8 @@ public:
     // The last use_tick handed out.
     std::uint64_t use_clock = 0;
     const bool dspark;
-    const bool adaptive;
-    const std::int32_t ceiling;
-    // The adaptive DSpark table of the configured placement, one row per batch size.
-    const std::span<const DsparkBatchPolicy> batch_policy;
+    const std::uint32_t ceiling;
+    std::optional<DsparkDraftPicker> picker;
     // --kv-ram-system-prompts: the RAM tier's system-prompt entries at most (0: none).
     const std::uint32_t system_prompt_limit;
     // --speculation-log (null without it); its batch counter, and the wall time of the pending
@@ -1047,9 +1050,10 @@ public:
     std::unique_ptr<tier::HostTiers> tiers;
     // The pending round is a DSpark round of verify width spec_width.
     bool pending_speculative = false;
-    // The batch-table row (batch size - 1) of the pending DSpark round.
-    std::size_t spec_reference = 0;
-    std::int32_t spec_width    = 0;
+    runtime::AdaptiveChainProbe round_choice{.arm  = 0,
+                                             .role = runtime::AdaptiveRoundRole::Selected};
+    std::uint32_t round_length_tokens = 0;
+    std::int32_t spec_width           = 0;
     std::array<TokenId, std::size_t{kMaxLanes} * (kDsparkBlock + 1)> spec_tokens{};
     // The pending DSpark round's log probabilities, rows in the executor's order, when a row
     // reports them (RoundLogprobs: [B][width] and [B][width][kMaximumTopLogprobs]).
@@ -1058,7 +1062,6 @@ public:
         spec_top_ids{};
     std::array<float, std::size_t{kMaxLanes} * (kDsparkBlock + 1) * kMaximumTopLogprobs>
         spec_top_logprobs{};
-    std::array<DsparkRowWidth, kMaxLanes> spec_widths{};
     std::array<std::int32_t, kMaxLanes> spec_extents{};
     std::array<float, kMaxLanes> spec_temperatures{};
     std::array<std::uint8_t, kMaxLanes> spec_masked{};
@@ -1364,14 +1367,13 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
         if (!entry.lane) {
             throw std::logic_error("deepseek-v4.1-flash admitted a lane the Program cannot open");
         }
-        entry.calibration = {};
     } else if (host_reuse(owned)) {
         if (entry.phase != Impl::Phase::Restored || !entry.lane || entry.tokens.size() != reuse ||
             !std::equal(entry.tokens.begin(), entry.tokens.end(), tokens.begin())) {
             throw std::logic_error("deepseek-v4.1-flash host restore lost its winning plan");
         }
         try {
-            entry.calibration = impl_->load_restored_image(entry);
+            entry.draft = impl_->load_restored_image(entry);
         } catch (...) {
             impl_->close(entry);
             throw;
@@ -1396,8 +1398,18 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
             throw std::logic_error("deepseek-v4.1-flash admitted a continuation without pages");
         }
     }
-    // The DSpark calibration continues with the lane's state; the width policy and statistics
-    // are the request's.
+    // Preserve the resumed image's evidence for rollback, not the attenuated evidence of the
+    // request that is about to append. Checkpoint rewinds have no frontier evidence.
+    const auto path = owned.summary().disk_reuse_path;
+    const runtime::AdaptiveDraftState resumed_draft =
+        reuse != 0 && path == PrefixReusePath::AppendAtFrontier ? entry.draft
+                                                                : runtime::AdaptiveDraftState{};
+    const auto law = entry.sampling.temperature <= 0.0F ? runtime::AdaptiveDraftLaw::Greedy
+                     : entry.sampling.p_less            ? runtime::AdaptiveDraftLaw::PLess
+                                                        : runtime::AdaptiveDraftLaw::Sampled;
+    entry.draft =
+        impl_->picker ? dspark_turn_prior(resumed_draft, law, path) : runtime::AdaptiveDraftState{};
+    entry.calibration = {};
     entry.prompt.assign(tokens.begin(), tokens.end());
     entry.tokens.clear();
     entry.generated.clear();
@@ -1420,7 +1432,6 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     entry.revert.reset();
     entry.typical_cycle_reasoning = false;
     entry.timings                 = {};
-    entry.policy                  = {};
     entry.stats                   = {};
     if (impl_->dspark) {
         entry.stats.backend      = SpeculativeBackend::DSpark;
@@ -1452,8 +1463,8 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
             if (impl_->program.checkpoint(continued) != std::optional<std::int64_t>(reuse)) {
                 impl_->program.checkpoint_position(continued);
             }
-            entry.revert =
-                Impl::LaneRecord::Revert{.frontier = reuse, .next_input = resumed_next_input};
+            entry.revert = Impl::LaneRecord::Revert{
+                .frontier = reuse, .next_input = resumed_next_input, .draft = resumed_draft};
         }
         return impl_->run_prefill_step(entry);
     } catch (...) {
@@ -1515,6 +1526,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
             return *round;
         }
     }
+    const auto sample  = self.timing_sample();
     const auto started = Clock::now();
     // Plain rounds skip the exchange; a round with any constrained row fills its masks on the
     // host while the forward runs.
@@ -1562,6 +1574,10 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
                       self.round_top_logprobs.begin() +
                           static_cast<std::ptrdiff_t>(row * kMaximumTopLogprobs));
         }
+    }
+    if (self.picker && pending == batch) {
+        self.picker->observe_time(static_cast<std::uint32_t>(batch), 0, self.round_length_tokens,
+                                  static_cast<float>(seconds), sample);
     }
     self.pending_size = pending;
     std::copy_n(excluded.begin(), batch, round.cycle_exclusions.begin());
@@ -1696,7 +1712,9 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
                 runtime::speculation::record_chain_round(entry.stats, 0, 0);
                 ++entry.stats.rounds_per_draft.at(0);
                 entry.stats.live_draft_tokens = 0;
-                if (self.adaptive) { entry.policy.advance(); }
+                if (self.picker) {
+                    self.picker->observe_row(entry.draft, self.round_choice, 0, 0, 0, 1, 1);
+                }
             }
         }
     }
@@ -1762,6 +1780,7 @@ bool EngineProgram::revert_cancelled_prefill_lane(std::uint32_t lane) {
     impl_->program.retain_at_checkpoint(*entry.lane);
     entry.tokens.assign(entry.prompt.begin(), entry.prompt.begin() + revert.frontier);
     entry.next_input = revert.next_input;
+    entry.draft      = revert.draft;
     entry.revert.reset();
     entry.prompt.clear();
     entry.generated.clear();
@@ -1814,8 +1833,8 @@ void EngineProgram::fork_retained_lane(std::uint32_t destination, std::uint32_t 
     }
     to.phase = Impl::Phase::Forked;
     to.tokens.assign(from.tokens.begin(), from.tokens.begin() + frontier);
-    to.calibration = from.calibration;
-    from.use_tick  = ++impl_->use_clock;
+    if (image == SlotImage::Live) { to.draft = from.draft; }
+    from.use_tick = ++impl_->use_clock;
 }
 
 void EngineProgram::evict_retained_lane(std::uint32_t lane) {

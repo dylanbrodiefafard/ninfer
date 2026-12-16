@@ -1,5 +1,4 @@
 #include "runtime/generation/adaptive_draft.h"
-#include "targets/qwen3_8_flash_next/impl/picker_prior.h"
 
 #include "ninfer/types.h"
 
@@ -1009,40 +1008,23 @@ void test_expired_cell_falls_back_to_the_model() {
            "an unknown tree arm is measured");
 }
 
-void test_flash_next_primary_arm_table() {
-    namespace prior = ninfer::targets::qwen3_8_flash_next::picker_prior;
-    for (std::size_t rows = 1; rows <= ninfer::kMaximumConcurrency; ++rows) {
-        const auto fx1_arm = rows <= 2 ? 3 : rows <= 5 ? 2 : 1;
-        for (std::int32_t ceiling = 0; ceiling <= 7; ++ceiling) {
-            expect(prior::primary_arm(rows, ceiling) == std::min(ceiling, fx1_arm),
-                   "primary-only Flash-Next dispatch uses the FX1 compact-batch arm");
-        }
-    }
-}
-
-void test_flash_next_warm_picker() {
-    namespace prior = ninfer::targets::qwen3_8_flash_next::picker_prior;
+void test_seeded_timing_expires() {
     rt::AdaptiveRoundTimeModel timing;
-    rt::AdaptiveHopRates rates;
-    prior::seed_helper(timing, rates, 4, 7);
-    expect(prior::batch_ceiling(7, 1, true) == 7 && prior::batch_ceiling(7, 2, true) == 7 &&
-               prior::batch_ceiling(7, 3, true) == 5 && prior::batch_ceiling(7, 4, true) == 5 &&
-               prior::batch_ceiling(3, 1, false) == 3,
-           "only helper C1/C2 raise the adaptive default ceiling");
-    expect_near(rt::adaptive_round_time(timing, 1, 7, 4096).seconds, 1.80F / 129.5F, 1e-6F,
-                "FX1 helper K7 prior from its measured root cost");
-    expect(rates.pooled_failures[1][0] > 0 && rates.pooled_trials[1][0] == 32 &&
-               rates.pooled_trials[0][0] == 64,
-           "transfer greedy hazard prior to sampled laws with lower weight");
+    auto& c1          = timing.by_batch.front();
+    c1.keep_confirmed = true;
+    rt::adaptive_seed_time(c1, 7, 0.014, 4096);
     for (int i = 0; i < 210; ++i) { rt::adaptive_observe_round_time(timing, 1, 1, 0.008F, 4096); }
     expect(rt::adaptive_round_time(timing, 1, 7, 4096).source == rt::AdaptiveTimeSource::Measured,
            "previously measured cell stays measured while fresh");
     for (int i = 0; i < 900; ++i) { rt::adaptive_observe_round_time(timing, 1, 1, 0.008F, 4096); }
     expect(rt::adaptive_round_time(timing, 1, 7, 4096).source != rt::AdaptiveTimeSource::Measured,
            "unused seeded cell expires");
+}
 
+void test_chain_probe_roles() {
     constexpr std::array<std::uint32_t, 6> kArms{0, 1, 2, 3, 4, 5};
-    auto other = rates;
+    rt::AdaptiveHopRates rates;
+    rt::AdaptiveHopRates other;
     std::array<std::uint32_t, kArms.size()> pooled{};
     bool lower = false;
     bool upper = false;
@@ -1073,7 +1055,27 @@ void test_flash_next_warm_picker() {
            "only the uniform calibration probe trains global chain hazards");
 }
 
-void test_flash_next_tail_and_turn_evidence() {
+void test_causal_hop_pool() {
+    const auto law = rt::AdaptiveDraftLaw::PLess;
+    const auto l   = static_cast<std::uint32_t>(law);
+    rt::AdaptiveHopRates rates{.chain = rt::AdaptiveChainHazards::Causal};
+    rt::AdaptiveDraftState row{.law = law};
+    rt::adaptive_record_round(row, 1, 2, 2, &rates, rt::AdaptiveRoundRole::Selected);
+    rt::adaptive_record_round(row, 1, 2, 2, &rates, rt::AdaptiveRoundRole::TimingProbe);
+    rt::adaptive_record_round(row, 1, 2, 5, &rates, rt::AdaptiveRoundRole::PoolProbe);
+    expect(rates.pooled_trials[l][0] == 0.0F && row.hazard_exposure[0] > 2.0F,
+           "selected and ragged walks only update the request");
+    rt::adaptive_record_round(row, 1, 3, 3, &rates, rt::AdaptiveRoundRole::PoolProbe);
+    expect(rates.pooled_trials[l][0] == 1.0F && rates.pooled_trials[l][1] == 1.0F &&
+               rates.pooled_failures[l][1] == 1.0F && rates.pooled_trials[l][2] == 0.0F &&
+               rates.trials[l][3][0] == 0.0F && rates.pooled_trials[0][0] == 0.0F,
+           "uniform causal probes fit one pool per law, only for reached hops");
+    expect(rt::adaptive_hop_ratio(rates, law, 2, 1) == 1.0F &&
+               rt::adaptive_hop_ratio(rates, law, 5, 1) == 1.0F,
+           "causal hop evidence uses rho=1 at every width");
+}
+
+void test_tail_and_turn_evidence() {
     rt::AdaptiveTailTiming tail;
     constexpr float kCost = 30.0e-6F;
     expect_near(tail.normalize(0.030F, 36, 439, kCost, false), 0.030F, 1e-6F,
@@ -1099,9 +1101,10 @@ void test_flash_next_tail_and_turn_evidence() {
 } // namespace
 
 int main() {
-    test_flash_next_primary_arm_table();
-    test_flash_next_warm_picker();
-    test_flash_next_tail_and_turn_evidence();
+    test_seeded_timing_expires();
+    test_chain_probe_roles();
+    test_causal_hop_pool();
+    test_tail_and_turn_evidence();
     test_y_is_one_plus_product_of_r();
     test_r_updates_only_when_prefix_reached();
     test_pcur_zero_skips_update();

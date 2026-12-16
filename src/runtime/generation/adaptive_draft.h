@@ -1,7 +1,7 @@
 #pragma once
 
-// Host policy for adaptive draft length, shared by the Qwen3.6-family Program (DFlash2 and MTP)
-// and the Qwen4-family Program (DFlash2). No CUDA.
+// Host policy for adaptive draft length, with width-dependent DFlash2 and causal DSpark
+// chain hazards, tree depths, and the legacy MTP model. No CUDA.
 //
 // Objective: match the best captured constant-k policy. Mixing k forks the
 // greedy DFlash/MTP path, so this is not a mixing bandit.
@@ -12,8 +12,8 @@
 // DFlash hop model. DFlash2 block attention makes r depend on the block length k:
 //   r_{k,i} = clamp(1 - c_i * H[law][k][i], 0, kAdaptiveMaxHopRate).
 // H is an engine-global rejection hazard per draft law, block length and hop, learned online
-// only from exploration rounds. A causal drafter, whose hop i does not depend on k, is the case
-// rho_k = 1, which the shrinkage below converges to without a separate model. An exploration round
+// only from exploration rounds. Causal chains use the same model with rho = 1 exactly, learning
+// only the pool P_i rather than separate width cells. An exploration round
 // (a hash of a Program-wide counter, so independent of request content) runs a uniformly drawn
 // captured k as a one-round override; only full-extent rows count. Randomizing k gives every k the
 // same content mix, so H carries no selection bias. Measured per-k differences are at most about a
@@ -47,8 +47,8 @@
 // Arms. A DFlash arm is a draft window k verified as a chain (arm id k; arm 0 drafts nothing and
 // verifies only the root) or, for the packed
 // best-first draft tree, arm id kAdaptiveTreeArmBase + k. A tree round accepts the deepest
-// target-licensed root path, so its depth hazard H_tree[law][i] is learned from exploration rounds
-// like the chain cells and shrinks toward the chain hazard of the same block length. Chain and
+// target-licensed root path, so its depth hazard H_tree[law][i] is learned from full tree rounds
+// and shrinks toward the chain hazard of the same block length. Chain and
 // tree arms share the request's hazard evidence. Which arm wins at a batch size is learned:
 // round time differs by batch size and the tree's extra verify tokens are cheap only while the
 // packed verify stays memory-bound.
@@ -148,9 +148,12 @@ inline constexpr double kAdaptiveTimeOptimismFloor   = 0.5;
 enum class AdaptiveDraftLaw : std::uint8_t { Greedy, PLess, Sampled };
 inline constexpr std::uint32_t kAdaptiveDraftLaws = 3;
 
-// Engine-global DFlash hop hazards learned from exploration rounds (see the header).
-// Block lengths above kAdaptiveHopTableMaxK share its row.
+enum class AdaptiveChainHazards : std::uint8_t { WidthDependent, Causal };
+
+// Engine-global hop hazards learned from exploration rounds (see the header). Width-dependent
+// blocks above kAdaptiveHopTableMaxK share its row. Causal chains use only the pooled cells.
 struct AdaptiveHopRates {
+    AdaptiveChainHazards chain = AdaptiveChainHazards::WidthDependent;
     float failures[kAdaptiveDraftLaws][kAdaptiveHopTableMaxK + 1][kAdaptiveHopTableMaxK] = {};
     float trials[kAdaptiveDraftLaws][kAdaptiveHopTableMaxK + 1][kAdaptiveHopTableMaxK]   = {};
     float pooled_failures[kAdaptiveDraftLaws][kAdaptiveHopTableMaxK]                     = {};
@@ -289,6 +292,9 @@ inline void seed_adaptive_draft_state(AdaptiveDraftState& state, std::uint32_t l
 [[nodiscard]] inline float adaptive_chain_hop_hazard(const AdaptiveHopRates& rates,
                                                      AdaptiveDraftLaw law, std::uint32_t k,
                                                      std::uint32_t hop) {
+    if (rates.chain == AdaptiveChainHazards::Causal) {
+        return adaptive_pooled_hazard(rates, law, hop);
+    }
     const auto l           = static_cast<std::uint32_t>(law);
     const std::uint32_t kk = std::clamp(k, 1U, kAdaptiveHopTableMaxK);
     const std::uint32_t i  = std::min(hop, kk - 1U);
@@ -316,6 +322,7 @@ inline void seed_adaptive_draft_state(AdaptiveDraftState& state, std::uint32_t l
 // rho: an arm's hop-i hazard over the pooled hazard of the hop its block length reads.
 [[nodiscard]] inline float adaptive_hop_ratio(const AdaptiveHopRates& rates, AdaptiveDraftLaw law,
                                               std::uint32_t arm, std::uint32_t hop) {
+    if (rates.chain == AdaptiveChainHazards::Causal && !adaptive_arm_is_tree(arm)) { return 1.0F; }
     const std::uint32_t kk = std::clamp(adaptive_arm_k(arm), 1U, kAdaptiveHopTableMaxK);
     return adaptive_hop_hazard(rates, law, arm, hop) /
            adaptive_pooled_hazard(rates, law, std::min(hop, kk - 1U));
@@ -735,10 +742,12 @@ inline void adaptive_observe_hazards(AdaptiveDraftState& state, AdaptiveHopRates
     }
     if (explored && !adaptive_arm_is_tree(round_arm) && round_k != 0 && drafted == round_k &&
         round_k <= kAdaptiveHopTableMaxK) {
-        for (std::uint32_t k = 0; k <= kAdaptiveHopTableMaxK; ++k) {
-            for (std::uint32_t i = 0; i < kAdaptiveHopTableMaxK; ++i) {
-                rates.failures[l][k][i] *= kAdaptiveCellDiscount;
-                rates.trials[l][k][i] *= kAdaptiveCellDiscount;
+        if (rates.chain == AdaptiveChainHazards::WidthDependent) {
+            for (std::uint32_t k = 0; k <= kAdaptiveHopTableMaxK; ++k) {
+                for (std::uint32_t i = 0; i < kAdaptiveHopTableMaxK; ++i) {
+                    rates.failures[l][k][i] *= kAdaptiveCellDiscount;
+                    rates.trials[l][k][i] *= kAdaptiveCellDiscount;
+                }
             }
         }
         for (std::uint32_t i = 0; i < kAdaptiveHopTableMaxK; ++i) {
@@ -747,8 +756,10 @@ inline void adaptive_observe_hazards(AdaptiveDraftState& state, AdaptiveHopRates
         }
         for (std::uint32_t i = 0; i < n; ++i) {
             const float x = accepted > i ? 0.0f : 1.0f;
-            rates.failures[l][round_k][i] += x;
-            rates.trials[l][round_k][i] += 1.0f;
+            if (rates.chain == AdaptiveChainHazards::WidthDependent) {
+                rates.failures[l][round_k][i] += x;
+                rates.trials[l][round_k][i] += 1.0f;
+            }
             rates.pooled_failures[l][i] += x;
             rates.pooled_trials[l][i] += 1.0f;
         }

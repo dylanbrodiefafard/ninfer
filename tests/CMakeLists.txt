@@ -372,7 +372,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   set_tests_properties(ninfer_deepseek_v4_1_flash_pair_residency_test PROPERTIES LABELS cpu)
 endif()
 
-# The DSpark round width: per-row extents under the shared verify width. Host only.
+ninfer_add_test(ninfer_adaptive_draft_test SOURCES test_adaptive_draft.cpp)
+set_tests_properties(ninfer_adaptive_draft_test PROPERTIES LABELS cpu)
+
+# DSpark online selection, ragged observations and the host-tier continuation codec.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_dspark_policy_test
   SOURCES targets/deepseek_v4_1_flash/test_dspark_policy.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash)

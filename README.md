@@ -438,9 +438,9 @@ production-readiness claim is made. Ordinary Flash-Next measurements above are C
 model). DeepSeek supports up to 1,048,576 tokens per request and 3,000,000 tokens in its shared
 KV pool. Auto reserves one max context per lane, rounded up to 64-token pages; if that exceeds
 3,000,000 tokens, select an explicit `--kv-capacity` within the limit. Admission reserves each request through completion, so 16 lanes
-do not imply room for 16 maximum-length requests. With the DSpark companion, the helper pair
-adapts from K5 at batch size 1, K3 at 2–3 and K0 at 4–16. Other layouts run adaptive K0 at 13–16;
-fixed K1–5 remain available in every layout.
+do not imply room for 16 maximum-length requests. With the DSpark companion, adaptive drafting
+selects K0–5 online at every batch size using live round times and predicted acceptance.
+Fixed K1–5 remain available in every layout; GPU qualification of the online picker is pending.
 C16 and the 3M pool await qualification on the product path. A finished request keeps its lane in
 VRAM at the exact state of its prompt and every output token but the last, so an agent's next turn that extends the
 conversation prefills only its new tokens (`cached_tokens` in the usage reports the reused
