@@ -2218,13 +2218,16 @@ Balance first with additional copies, then change durable ownership over longer 
 improves the critical path. A swap is not required to redirect a route to a card that already
 has its record.
 
-**Mirrors first.** Fill startup-budgeted H1 slack with the top-ranked records owned by H2. Copy
-both destinations from the same upload staging pass; do not read records back across the chipset
-just to seed the mirrors. H1 packs aligned slots by actual IQ class; no slack means no mirrors.
-The S10 nominal budget leaves about 16 GB, mostly on H1, not on the full P or H2 banks. Every
-record has one durable owner; only a published, checked copy can serve it elsewhere. A single
-P partition decision assigns a record to exactly one eligible side per layer and round; all
-its columns use that side. No helper chooses independently or races the other helper.
+**Mirrors first.** The S31 static path fills both helpers' startup-budgeted slack with copies
+of nonlocal GPU records ranked by modelled service relieved at the durable owner per encoded
+byte. Each bank skips records that do not fit and packs aligned slots by actual IQ class. A
+single upload staging pass seeds the owner and all stocked destinations; only a checked,
+published copy can serve. Each record keeps one durable owner. A single P partition decision
+assigns each active record and all its columns to one eligible side per decode or verify layer.
+It compares the durable assignment and directed prefixes of eligible moves, pricing distinct
+reads, compact columns and first-packet service. Prefill always uses the durable assignment.
+The following alternatives describe the older H1-from-H2-only design exploration, not the
+static startup or dispatch contract.
 
 - **Always H1** dispatches mirrored H2 experts to H1. A single-copy H1-full band with the
   same P map and the same ranked prefix moved from H2 is its effective-placement control.
@@ -2267,8 +2270,9 @@ P's local/address table and both helpers' bank address and exclusion tables. Dec
 use ring 0 on each helper, not two rings on one helper: start both sequences, launch H1, enqueue
 P, launch H2, join both HIP paths and settle P. Each bank gets its own compact request or SKIP.
 Prefill sends both participating A8 packets before local work, using independent dense ticket
-lists and two entries per helper. Acquire and add present BF16 partials in FP32, H1 then H2,
-with no absent add. Follow S10's cross-abort, root-fault precedence, no state/output publication
+lists and two entries per helper. Add present BF16 partials in FP32: decode and verify add H1
+then H2 to the local routed sum before Shared; pair DMA prefill adds H1 before Shared and H2
+after Shared. Skip absent partials. Follow S10's cross-abort, root-fault precedence, no state/output publication
 on failure, and retention of undrainable backing. CPU mocks cannot qualify mapping, DMA or
 watchdog behavior on the installed hardware.
 
@@ -5120,7 +5124,10 @@ helper mirrors. P5 can select the static candidate with `--pair-placement ranked
 This is not a claim that the new static placement beats the incumbent:
 production's same-layer map already won 0–10% on matched C1–C4 decode against ranked M0, with
 2–9% prefill cost. Qualify S31 with the [pair Engine and served ABBA gate](../out/tmp-s31/RUN.md)
-against `/build/deepseek-morning`, code and prose C1/C4/C8/C12/C16, production sampler.
+against `/build/deepseek-morning` with control map `same_layer-be5b9edda07bdaee`, code and prose
+C1/C4/C8/C12/C16, production sampler, replay prefill and 2,970,000 pooled KV tokens on both arms.
+Before the served comparison, require a real Primary-to-helper stocked route to meet the P5
+route floor against the same placement with durable-only dispatch.
 
 **S32, merge the integration branch into the pair (2026-12-14; GPU gates pending).** The pair's
 multi-bank helper paths coexist with S20 bounded replay, S21 retention and RAM/SSD tiers, S24

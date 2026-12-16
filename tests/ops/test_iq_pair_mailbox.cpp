@@ -48,6 +48,7 @@ constexpr ExpertMailboxGeometry kGeometry{kLayer + 1,
                                           true};
 
 enum class Routes { Both, Mixed, Local, Hot, Cold };
+enum class Copy { None, ToPrimary, ToHot, ToCold };
 enum class Fault { None, HotInvalidCrossAbort, ColdInvalid, HotSealed };
 enum class Publish { Separate, Pair, RankedPair };
 
@@ -62,19 +63,26 @@ int durable_owner(int expert) {
     return expert == 2 || expert == ops::kIqExpertsPerLayer - 1 ? 2 : 0;
 }
 
-// The mirrored fixture has one candidate (expert 2, to the primary) which strictly improves
-// the bottleneck when routed: cold saves 10,000 ns, and the primary remains below that floor.
-int owner(int expert, bool mirror) { return mirror && expert == 2 ? 0 : durable_owner(expert); }
+// Each copy fixture stocks exactly one candidate and makes the durable owner the bottleneck.
+// Moving it saves 10,000 ns in record reads; wire costs cannot erase the saving.
+int owner(int expert, Copy copy) {
+    if (expert == 2 && copy == Copy::ToPrimary) { return 0; }
+    if (expert == 0 && copy == Copy::ToHot) { return 1; }
+    if (expert == 0 && copy == Copy::ToCold) { return 2; }
+    return durable_owner(expert);
+}
+
+bool primary_offload(Copy copy) { return copy == Copy::ToHot || copy == Copy::ToCold; }
 
 struct Input {
     int tokens, group_stride;
-    bool mirror;
+    Copy copy;
     std::vector<std::int8_t> codes;
     std::vector<float> params, weights, local;
     std::vector<std::int32_t> ids;
 
-    Input(int columns, Routes pattern, bool copies)
-        : tokens(columns), group_stride(columns + 3), mirror(copies),
+    Input(int columns, Routes pattern, Copy copies)
+        : tokens(columns), group_stride(columns + 3), copy(copies),
           codes(static_cast<std::size_t>(group_stride) * kHidden),
           params(static_cast<std::size_t>(group_stride) * kGroups * 2),
           weights(static_cast<std::size_t>(tokens) * kRoutes),
@@ -130,13 +138,16 @@ RouterInput rank_fixture(Input& in) {
     router.bias[62] = -0x1p24F + 4.0F;
     router.bias[65] = -10.0F;
     router.bias[97] = router.bias[129] = router.bias[161] = -12.0F;
+    if (primary_offload(in.copy)) { router.bias[0] = 0.0F; }
     for (int t = 0; t < in.tokens; ++t) {
         std::array<float, kExperts> score{};
         std::array<int, kExperts> order{};
         const auto offset = static_cast<std::size_t>(t) * kExperts;
         for (int e = 0; e < kExperts; ++e) {
             float s = 0.0F;
-            if (t % 6 == 1 && e % 31 == 0) {
+            if (e == 0 && primary_offload(in.copy)) {
+                s = 32.0F;
+            } else if (t % 6 == 1 && e % 31 == 0) {
                 s = 0x1p24F;
             } else if (t % 6 == 1 && e % 32 == 1) {
                 s = 13.0F;
@@ -181,11 +192,14 @@ Mask excluded(int bank) {
     return mask;
 }
 
-std::uint16_t partial(int bank, int compact, int hidden) {
+std::uint16_t partial(int bank, int compact, int hidden, bool includes_primary) {
     // (+1 + 2^24) - 2^24 is +0, not +1. Other elements encode the compact row and bank.
     if (hidden == 0) { return bank == 0 ? 0x4b80 : 0xcb80; }
-    return static_cast<std::uint16_t>(
-        0x3e00U + (static_cast<unsigned>(compact * 5 + hidden) % 256) + (bank == 0 ? 0 : 0x8000U));
+    // Encode the offloaded primary route in the returned BF16 value, not just the row map.
+    const auto offloaded = includes_primary ? 0x100U : 0U;
+    return static_cast<std::uint16_t>(0x3e00U + offloaded +
+                                      (static_cast<unsigned>(compact * 5 + hidden) % 256) +
+                                      (bank == 0 ? 0 : 0x8000U));
 }
 
 float widened(std::uint16_t bits) { return std::bit_cast<float>(std::uint32_t{bits} << 16U); }
@@ -208,7 +222,7 @@ Packet expected_packet(const Input& in, int bank) {
     for (int t = 0; t < in.tokens; ++t) {
         const auto row = static_cast<std::size_t>(t) * kRoutes;
         const std::span column(in.ids.data() + row, kRoutes);
-        const auto owned = [&](int id) { return owner(index_of(id), in.mirror) == bank + 1; };
+        const auto owned = [&](int id) { return owner(index_of(id), in.copy) == bank + 1; };
         if (!std::ranges::any_of(column, owned)) {
             out.map.push_back(-1);
             continue;
@@ -225,6 +239,10 @@ Packet expected_packet(const Input& in, int bank) {
             out.scales.push_back(in.params[from * 2]);
         }
     }
+    if (in.copy == (bank == 0 ? Copy::ToHot : Copy::ToCold)) {
+        require(std::ranges::find(out.ids, 0) != out.ids.end(),
+                "fixture must route the primary record to the stocked helper");
+    }
     return out;
 }
 
@@ -240,8 +258,11 @@ std::vector<float> expected_output(const Input& in, const std::array<Packet, 2>&
             const auto token = static_cast<std::size_t>(t);
             const auto row   = packets[bank].map[token];
             if (row < 0) { continue; }
+            const std::span ids(packets[bank].ids.data() + static_cast<std::size_t>(row) * kRoutes,
+                                kRoutes);
+            const bool includes_primary = std::ranges::find(ids, 0) != ids.end();
             for (int h = 0; h < kHidden; ++h) {
-                out[token * kHidden + h] += widened(partial(bank, row, h));
+                out[token * kHidden + h] += widened(partial(bank, row, h, includes_primary));
             }
         }
     }
@@ -254,7 +275,8 @@ void check_cpu(const Input& in, const std::array<Packet, 2>& packets) {
     auto y = in.local;
     for (int bank = 0; bank < 2; ++bank) {
         auto mask = excluded(bank);
-        if (in.mirror && bank == 1) { mask[0] |= 1U << 2; }
+        if (in.copy == Copy::ToPrimary && bank == 1) { mask[0] |= 1U << 2; }
+        if (in.copy == (bank == 0 ? Copy::ToHot : Copy::ToCold)) { mask[0] &= ~1U; }
         const auto& want = packets[bank];
         int compact      = 0;
         for (int t = 0; t < in.tokens; ++t) {
@@ -278,6 +300,7 @@ void check_cpu(const Input& in, const std::array<Packet, 2>& packets) {
                             std::bit_cast<std::uint32_t>(want.weights[row * kRoutes + r]),
                         "CPU weight bits");
             }
+            const bool includes_primary = std::ranges::find(ids, 0) != ids.end();
             for (int h = 0; h < kHidden; ++h) {
                 const auto g            = static_cast<std::size_t>(h / 32);
                 const auto group_column = g * in.group_stride + token;
@@ -285,7 +308,7 @@ void check_cpu(const Input& in, const std::array<Packet, 2>& packets) {
                         "CPU activation bits");
                 require(in.params[group_column * 2] == want.scales[row * kGroups + g],
                         "CPU scale bits");
-                y[token * kHidden + h] += widened(partial(bank, compact, h));
+                y[token * kHidden + h] += widened(partial(bank, compact, h, includes_primary));
             }
             ++compact;
         }
@@ -389,9 +412,12 @@ struct MockBank {
     void respond(const Packet& expected, int role, bool invalid) const {
         const auto& control = host->control;
         for (std::uint32_t row = 0; row < expected.count && !invalid; ++row) {
+            const std::span published_ids(host->ids.data() + std::size_t{row} * kRoutes, kRoutes);
+            const bool includes_primary =
+                std::ranges::find(published_ids, 0) != published_ids.end();
             for (int h = 0; h < kHidden; ++h) {
-                host->partial[static_cast<std::size_t>(row) * kHidden + h] =
-                    partial(role, static_cast<int>(row), h);
+                host->partial[std::size_t{row} * kHidden + h] =
+                    partial(role, static_cast<int>(row), h, includes_primary);
             }
         }
         const auto word = invalid
@@ -481,10 +507,17 @@ void check_device(const DeviceContext& device, const Input& in,
         upload(weights, in.weights);
     }
     std::array<std::uint32_t, kStride * ops::kIqPairEligibilityPlanes> copies{};
-    copies[0]                                      = 1U << 1;
-    copies[kStride]                                = 1U << 2;
-    copies[kStride + kMask - 1]                    = 1U << 31;
-    copies[ops::kIqPairPrimaryCopyPlane * kStride] = 1U << 2;
+    copies[0]                   = 1U << 1;
+    copies[kStride]             = 1U << 2;
+    copies[kStride + kMask - 1] = 1U << 31;
+    auto costs                  = kCosts;
+    const bool mirror           = in.copy != Copy::None;
+    if (in.copy == Copy::ToPrimary) { copies[ops::kIqPairPrimaryCopyPlane * kStride] = 1U << 2; }
+    if (primary_offload(in.copy)) {
+        const std::size_t plane = in.copy == Copy::ToHot ? 2 : 3;
+        copies[plane * kStride] = 1U;
+        costs                   = {{10'000, 1, 1}, {2, 2, 2}, {3, 3, 3}};
+    }
     upload(eligibility, copies);
     const auto mask = [&](std::size_t plane) {
         return Tensor(static_cast<std::int32_t*>(partition.data) + plane * kStride, DType::I32,
@@ -496,9 +529,8 @@ void check_device(const DeviceContext& device, const Input& in,
     const ops::IqPairMailbox views{mock[0].bank(), mock[1].bank()};
     const auto primary = mask(0);
     const ops::IqPairMailboxDispatch dispatch =
-        in.mirror
-            ? ops::IqPairMailboxDispatch{ops::IqPairMirrorDispatch{eligibility, kCosts, primary}}
-            : ops::IqPairMailboxDispatch{ops::IqPairDurableMasks{durable}};
+        mirror ? ops::IqPairMailboxDispatch{ops::IqPairMirrorDispatch{eligibility, costs, primary}}
+               : ops::IqPairMailboxDispatch{ops::IqPairDurableMasks{durable}};
     const auto stream = device.stream;
     const auto reject = [](const auto& call, const char* what) {
         try {
@@ -506,7 +538,7 @@ void check_device(const DeviceContext& device, const Input& in,
         } catch (const std::invalid_argument&) { return; }
         throw std::runtime_error(what);
     };
-    if (publish == Publish::Pair && in.mirror && in.tokens == 47) {
+    if (publish == Publish::Pair && in.copy == Copy::ToPrimary && in.tokens == 47) {
         auto aliased   = views;
         aliased[1].map = aliased[0].map;
         reject(
@@ -549,8 +581,8 @@ void check_device(const DeviceContext& device, const Input& in,
             },
             "ranked pair publish accepted T above the fused width limit");
     }
-    if (publish == Publish::RankedPair && in.mirror && in.tokens == ops::kIqPairRouteMaxTokens &&
-        fault == Fault::None) {
+    if (publish == Publish::RankedPair && in.copy == Copy::ToPrimary &&
+        in.tokens == ops::kIqPairRouteMaxTokens && fault == Fault::None) {
         Tensor aliased_weights(ids.data, DType::FP32, {kRoutes, in.tokens});
         reject(
             [&] {
@@ -581,14 +613,14 @@ void check_device(const DeviceContext& device, const Input& in,
             if (router != nullptr) {
                 ops::sqrt_softplus_route(logits, bias, kRouteScale, ids, weights, stream);
             }
-            if (in.mirror) {
-                ops::iq_pair_round_partition(ids, eligibility, kCosts, partition, stream);
+            if (mirror) {
+                ops::iq_pair_round_partition(ids, eligibility, costs, partition, stream);
             }
             for (int bank = 0; bank < 2; ++bank) {
                 auto& m = mock[bank];
-                ops::iq_expert_partition(x, ids, weights,
-                                         in.mirror ? mask(bank + 1) : durable[bank], m.local, m.map,
-                                         m.count, m.codes, m.scales, m.ids, m.weights, stream);
+                ops::iq_expert_partition(x, ids, weights, mirror ? mask(bank + 1) : durable[bank],
+                                         m.local, m.map, m.count, m.codes, m.scales, m.ids,
+                                         m.weights, stream);
                 expert_mailbox_cuda_publish(m.view, kLayer, m.codes.data, m.scales.data, m.ids.data,
                                             m.weights.data, views[bank].count, in.tokens, stream);
             }
@@ -665,10 +697,10 @@ void check_device(const DeviceContext& device, const Input& in,
                    : fault == Fault::ColdInvalid ? ExpertWireError::Protocol
                                                  : ExpertWireError::None,
                    false);
-        if (in.mirror) {
+        if (mirror) {
             Mask want{}, actual{};
             for (int e = 0; e < ops::kIqExpertsPerLayer; ++e) {
-                if (owner(e, true) == 0) { want[e / 32] |= 1U << (e % 32); }
+                if (owner(e, in.copy) == 0) { want[e / 32] |= 1U << (e % 32); }
             }
             CUDA_CHECK(
                 cudaMemcpy(actual.data(), primary.data, primary.bytes(), cudaMemcpyDeviceToHost));
@@ -713,26 +745,28 @@ void run(bool cpu) {
     struct Case {
         int tokens;
         Routes routes;
-        bool mirror;
+        Copy copy;
         Fault fault = Fault::None;
     };
 
-    constexpr std::array cases{Case{1, Routes::Both, false},
-                               Case{4, Routes::Local, false},
-                               Case{7, Routes::Hot, false},
-                               Case{12, Routes::Cold, false},
-                               Case{33, Routes::Mixed, false},
-                               Case{47, Routes::Mixed, true},
-                               Case{48, Routes::Both, false},
-                               Case{96, Routes::Mixed, true},
-                               Case{128, Routes::Mixed, true},
-                               Case{128, Routes::Both, false},
-                               Case{17, Routes::Both, false, Fault::HotInvalidCrossAbort},
-                               Case{19, Routes::Both, false, Fault::ColdInvalid},
-                               Case{48, Routes::Both, false, Fault::HotSealed}};
+    constexpr std::array cases{Case{1, Routes::Both, Copy::None},
+                               Case{4, Routes::Local, Copy::None},
+                               Case{7, Routes::Hot, Copy::None},
+                               Case{12, Routes::Cold, Copy::None},
+                               Case{33, Routes::Mixed, Copy::None},
+                               Case{47, Routes::Mixed, Copy::ToPrimary},
+                               Case{48, Routes::Both, Copy::None},
+                               Case{48, Routes::Both, Copy::ToHot},
+                               Case{48, Routes::Both, Copy::ToCold},
+                               Case{96, Routes::Mixed, Copy::ToPrimary},
+                               Case{128, Routes::Mixed, Copy::ToPrimary},
+                               Case{128, Routes::Both, Copy::None},
+                               Case{17, Routes::Both, Copy::None, Fault::HotInvalidCrossAbort},
+                               Case{19, Routes::Both, Copy::None, Fault::ColdInvalid},
+                               Case{48, Routes::Both, Copy::None, Fault::HotSealed}};
     const auto check = [&](const DeviceContext* device) {
-        for (const auto& [tokens, pattern, mirror, fault] : cases) {
-            const Input in(tokens, pattern, mirror);
+        for (const auto& [tokens, pattern, copy, fault] : cases) {
+            const Input in(tokens, pattern, copy);
             const std::array packets{expected_packet(in, 0), expected_packet(in, 1)};
             if (device == nullptr) {
                 check_cpu(in, packets);
@@ -742,8 +776,9 @@ void run(bool cpu) {
             }
         }
         for (const int tokens : {1, 4, ops::kIqPairRouteMaxTokens}) {
-            for (const bool mirror : {false, true}) {
-                Input in(tokens, Routes::Both, mirror);
+            for (const Copy copy : {Copy::None, Copy::ToPrimary, Copy::ToHot, Copy::ToCold}) {
+                if (primary_offload(copy) && tokens != ops::kIqPairRouteMaxTokens) { continue; }
+                Input in(tokens, Routes::Both, copy);
                 const auto router = rank_fixture(in);
                 const std::array packets{expected_packet(in, 0), expected_packet(in, 1)};
                 if (device == nullptr) {
@@ -751,7 +786,7 @@ void run(bool cpu) {
                 } else {
                     check_device(*device, in, packets, Publish::Separate, Fault::None, &router);
                     check_device(*device, in, packets, Publish::RankedPair, Fault::None, &router);
-                    if (tokens == ops::kIqPairRouteMaxTokens) {
+                    if (tokens == ops::kIqPairRouteMaxTokens && !primary_offload(copy)) {
                         require(packets[0].count != 0 && packets[1].count != 0,
                                 "ranked fault fixture must reach both banks");
                         for (const Fault fault :

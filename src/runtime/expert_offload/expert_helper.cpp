@@ -1283,6 +1283,25 @@ void ExpertHelper::finish_round() {
     }
 }
 
+std::span<const std::int32_t> ExpertHelper::joined_decode_ids(std::uint32_t layer) const {
+    const auto& geometry = impl_->shape.geometry;
+    if (layer >= geometry.layers) {
+        throw std::invalid_argument("expert helper request layer outside the ring");
+    }
+    if (impl_->round_tokens == 0 || impl_->round_first_tokens != 0) {
+        throw std::logic_error("expert helper request IDs require an unsplit decode round");
+    }
+    check_failure();
+    const auto& slot = impl_->mailbox.host_view(ExpertDecodeRing::Primary).slots[layer];
+    const auto word  = slot.request->word;
+    if (expert_decode_sequence(word) != impl_->round_sequence ||
+        !expert_decode_packet_valid(word, layer, impl_->round_tokens)) {
+        throw HipError("invalid joined expert helper request packet");
+    }
+    return {static_cast<const std::int32_t*>(slot.ids),
+            std::size_t{expert_decode_compact(word)} * geometry.routes};
+}
+
 RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
                                      const TailDemand& tail, float replay_ms,
                                      RoundEnds previous) const noexcept {

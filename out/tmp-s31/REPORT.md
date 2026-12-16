@@ -75,3 +75,30 @@ GSQ-RCO Coder DSpark artifact supplied for host-only inventory and tokenizer che
 The GPU runbook's offline preflight passed; synthetic telemetry exercised all ten ABBA cells
 and correctly rejected an early-finish cell. No GPU workloads, production requests, or GPU
 sanitizer jobs were run for S31.
+
+## Brief 2
+
+- The startup uploader can address and checksum only the packed stocked prefix. Adaptive spares
+  remain allocated and budgeted, but are not startup upload parts. The CPU coverage test checks
+  the exact prefix; the HIP fixture also checks that DMA leaves a spare tail unchanged.
+- The real Engine tests surface early request failures while waiting for prefill or decode
+  progress and fail locally on timeout. The paired suite runs serially, with static residency
+  and replay+DSpark enabled regardless of the inherited environment.
+- Both fused mailbox publishers now force Primary-to-Hot and Primary-to-Cold and check exact
+  packet IDs, Primary inclusion and the FP32 joined result. The real-artifact P5 gate must also
+  observe a Primary-owned record in a joined helper packet and pass the route floor for the
+  affected rounds against a matched durable-only logit reference.
+- The served comparison uses replay prefill and 2,970,000 KV tokens on both arms. The CPU packing
+  fixture credits only one further 8 MiB reduction from the measured 2.99M replay allocation,
+  giving 17,632,606,208 usable Primary bytes. Both the 17,626,152,960-byte control map and the S31
+  static plan fit this budget. Actual startup headroom still needs the pair gate.
+- Offline preflight confirmed the exact compiled IDs in the nominated server binaries: A is
+  `same_layer-be5b9edda07bdaee`; B is `served-ranked-mirrors`. The gate also checks each live arm's
+  startup ID before sending traffic, and uses its own non-production loopback port, 18083.
+
+Rebuilt `/build/deepseek-s31` in `ninfer-builder-dual-gpu` with `nice -n 19` and `-j 4`.
+With all GPU visibility variables empty and the local artifact available for host-only checks,
+`ctest -L cpu` passed all 29 tests. Clang-tidy 22.1.8 `--changed 3becf4495` reported zero
+diagnostics and zero failed runs across 54 translation units. Ruff, Python compilation,
+`git diff --check`, and the gate's `--dry-run` passed. No GPU test, sanitizer, live server, or ABBA run was started; both static
+qualification and adaptive hardware coverage remain pending.

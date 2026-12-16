@@ -353,6 +353,10 @@ public:
     void launch_round();
     [[nodiscard]] bool join_helper_streams() noexcept;
     void finish_round();
+    // Qualification: compact request IDs (including -1 for omitted routes) of `layer` from
+    // the last joined, unsplit decode round. Borrowed until the next round begins. Throws on a
+    // wrong boundary, malformed packet, or out-of-range layer.
+    [[nodiscard]] std::span<const std::int32_t> joined_decode_ids(std::uint32_t layer) const;
     // Both cards' timing of the last decode round finish_round joined, of `shape` (its rows,
     // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
     // mailbox views wrote), demand `tail` and event span replay_ms, with the mailbox's HIP stamps,
