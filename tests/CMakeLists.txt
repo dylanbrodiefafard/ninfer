@@ -1,4 +1,8 @@
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME ninfer_deepseek_v4_1_flash_route_counts_test
+  COMMAND ${Python3_EXECUTABLE} -I
+    ${CMAKE_CURRENT_SOURCE_DIR}/targets/deepseek_v4_1_flash/test_route_counts.py)
+set_tests_properties(ninfer_deepseek_v4_1_flash_route_counts_test PROPERTIES LABELS cpu TIMEOUT 30)
 
 # Optional command prefix for every test, e.g. "compute-sanitizer;--tool;memcheck;--error-exitcode;1".
 # Only test registration depends on it, so changing it re-generates CTest files without

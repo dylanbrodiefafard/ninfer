@@ -1,6 +1,6 @@
 """Compile DeepSeek-V4.1-Flash routed-expert lookup counts into the target's placement header.
 
-One kind of input, summed over its sources (the two count different rounds, a dump one column per
+One kind of input (the two count different rounds, a dump one column per
 token and a served round every column of its batch, so they are not mixed):
 
 - `--dump DIR`: a route dump directory holding `meta.json` (`layers` 40, `topk` 6) and
@@ -11,7 +11,8 @@ token and a served round every column of its batch, so they are not mixed):
 - `--profile PATH`: a served `--expert-route-profile` snapshot of this identity, or a per-start
   snapshot directory (its newest snapshot, the whole start). Its `decode_lookups[40][192]` count
   the distinct hits of each decode or verification round, the quantity the placement prices at
-  any batch width; give one input per serving start.
+  any batch width; give one input per serving start. Each start's volume is discounted by
+  its age relative to the newest snapshot, with a 24-hour half-life by default.
 
 The header holds count[layer][expert]. The counts are placement policy only, not model weights.
 
@@ -23,94 +24,133 @@ The header holds count[layer][expert]. The counts are placement policy only, not
 import argparse
 import hashlib
 import json
+import math
+import re
 import shlex
+import sys
+from array import array
 from pathlib import Path
-
-import numpy as np
 
 LAYERS = 40
 EXPERTS = 192
 TOPK = 6
 IDENTITY = {"model_id": "deepseek-v4.1-flash", "weights_id": "gsq-rco-coder"}
+SNAPSHOT = re.compile(r"routes-(\d+)-(\d+)\.json")
+UINT64_MAX = (1 << 64) - 1
+WEIGHT_SCALE = 1 << 32
 
 
-def read_dump(directory: Path) -> tuple[np.ndarray, str, int]:
+def read_dump(directory: Path) -> tuple[list[int], str, int]:
     meta = json.loads((directory / "meta.json").read_text())
     if meta.get("layers") != LAYERS or meta.get("topk") != TOPK:
         raise ValueError(f"{directory}: expected layers {LAYERS} and topk {TOPK}")
     raw = (directory / "routes.i16").read_bytes()
-    routes = np.frombuffer(raw, dtype="<i2")
-    if routes.size % (LAYERS * TOPK):
+    if not raw or len(raw) % (2 * LAYERS * TOPK):
         raise ValueError(f"{directory}: routes.i16 is not whole [tokens, {LAYERS}, {TOPK}] rows")
-    routes = routes.reshape(-1, LAYERS, TOPK)
-    if routes.min() < 0 or routes.max() >= EXPERTS:
-        raise ValueError(f"{directory}: route id outside [0, {EXPERTS})")
-    counts = np.zeros((LAYERS, EXPERTS), dtype=np.uint64)
-    for layer in range(LAYERS):
-        counts[layer] = np.bincount(routes[:, layer].reshape(-1), minlength=EXPERTS)
-    return counts, hashlib.sha256(raw).hexdigest(), routes.shape[0]
+    routes = array("h", raw)
+    if sys.byteorder != "little":
+        routes.byteswap()
+    counts = [0] * (LAYERS * EXPERTS)
+    for index, expert in enumerate(routes):
+        if not 0 <= expert < EXPERTS:
+            raise ValueError(f"{directory}: route id outside [0, {EXPERTS})")
+        counts[(index // TOPK % LAYERS) * EXPERTS + expert] += 1
+    return counts, hashlib.sha256(raw).hexdigest(), len(routes) // (LAYERS * TOPK)
 
 
-def read_profile(path: Path) -> tuple[np.ndarray, Path, str, int]:
-    """The decode lookups of one route profile snapshot (a directory: its newest snapshot)."""
+def read_profile(path: Path) -> tuple[list[int], Path, str, int, int]:
+    """Read the highest write sequence of one start, or a named snapshot of that start."""
     if path.is_dir():
-        # Zero-padded write sequences order the names; the newest snapshot is cumulative.
-        snapshots = sorted(path.glob("routes-*.json"))
+        snapshots = [p for p in path.iterdir() if SNAPSHOT.fullmatch(p.name)]
         if not snapshots:
             raise ValueError(f"{path}: no route profile snapshot")
-        path = snapshots[-1]
+        path = max(snapshots, key=lambda p: int(p.name.split("-")[1]))
+    match = SNAPSHOT.fullmatch(path.name)
+    if match is None:
+        raise ValueError(f"{path}: expected routes-SEQUENCE-UNIXTIME.json")
     raw = path.read_bytes()
     profile = json.loads(raw)
     matrix = profile.get("decode_lookups")
+    rounds = profile.get("rounds")
     if (
         profile.get("version") != 1
         or profile.get("identity") != IDENTITY
         or not isinstance(matrix, list)
         or len(matrix) != LAYERS
         or any(not isinstance(layer, list) or len(layer) != EXPERTS for layer in matrix)
-        or any(type(n) is not int or n < 0 for layer in matrix for n in layer)
+        or type(rounds) is not int
+        or rounds < 0
+        or any(type(n) is not int or not 0 <= n <= UINT64_MAX for layer in matrix for n in layer)
     ):
         raise ValueError(f"{path}: not a version-1 {IDENTITY['model_id']} route profile")
     return (
-        np.array(matrix, dtype=np.uint64),
+        [n for layer in matrix for n in layer],
         path,
         hashlib.sha256(raw).hexdigest(),
-        int(profile["rounds"]),
+        rounds,
+        int(match[2]),
     )
+
+
+def merge_profiles(paths: list[Path], half_life_hours: float) -> tuple[list[int], list[str]]:
+    if not math.isfinite(half_life_hours) or half_life_hours <= 0:
+        raise ValueError("profile half-life must be finite and positive")
+    profiles = sorted((read_profile(path) for path in paths), key=lambda p: (p[4], p[1]))
+    if len({p[1].resolve().parent for p in profiles}) != len(profiles):
+        raise ValueError("give only one cumulative snapshot per serving start")
+    newest = max(p[4] for p in profiles)
+    total = [0] * (LAYERS * EXPERTS)
+    sources = []
+    for matrix, path, digest, rounds, timestamp in profiles:
+        weight = math.exp2(-(newest - timestamp) / (3600 * half_life_hours))
+        # A fixed-point weight preserves full integer counts at weight 1 and rounds only
+        # once after summing all sources. Use wide integers for intermediate products.
+        fixed_weight = round(weight * WEIGHT_SCALE)
+        for record, count in enumerate(matrix):
+            total[record] += count * fixed_weight
+        sources.extend(
+            (f"// {path}", f"//   {rounds} rounds, weight={weight:.6f}, SHA256={digest}")
+        )
+    total = [(n + WEIGHT_SCALE // 2) // WEIGHT_SCALE for n in total]
+    if max(total) > UINT64_MAX or not any(total):
+        raise ValueError("weighted profiles must have nonzero lookups fitting uint64 per record")
+    return total, sources
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dump", type=Path, action="append", default=[])
     parser.add_argument("--profile", type=Path, action="append", default=[])
+    parser.add_argument("--profile-half-life-hours", type=float, default=24)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if bool(args.dump) == bool(args.profile):
         parser.error("give either --dump directories or --profile snapshots")
 
-    counts = np.zeros((LAYERS, EXPERTS), dtype=np.uint64)
+    counts = [0] * (LAYERS * EXPERTS)
     sources = []
     for directory in args.dump:
         layer_counts, digest, tokens = read_dump(directory)
-        counts += layer_counts
+        counts = [a + b for a, b in zip(counts, layer_counts, strict=True)]
         sources.append(f"// {directory}/routes.i16")
         sources.append(f"//   {tokens} tokens, SHA256={digest}")
-    for given in args.profile:
-        layer_counts, path, digest, rounds = read_profile(given)
-        counts += layer_counts
-        sources.append(f"// {path}")
-        sources.append(f"//   {rounds} served rounds, SHA256={digest}")
+    if args.profile:
+        try:
+            counts, sources = merge_profiles(args.profile, args.profile_half_life_hours)
+        except ValueError as error:
+            parser.error(str(error))
     recipe = " ".join(
         ["python3 -I tools/convert/deepseek_v4_1_flash/route_counts.py"]
         + [f"--dump {shlex.quote(str(d))}" for d in args.dump]
         + [f"--profile {shlex.quote(str(p))}" for p in args.profile]
+        + ([f"--profile-half-life-hours {args.profile_half_life_hours:g}"] if args.profile else [])
         + [f"--output {shlex.quote(str(args.output))}"]
     )
     lines = [
         "#pragma once",
         "",
         "// Compiled routed-expert lookup counts per layer (dump tokens naming each expert, or served",
-        "// rounds' distinct hits); placement policy only, not model weights. Generator:",
+        "// rounds' age-weighted distinct hits); placement policy only, not model weights. Generator:",
         "// tools/convert/deepseek_v4_1_flash/route_counts.py.",
         "// Sources:",
         *sources,
@@ -132,12 +172,12 @@ def main() -> None:
         "",
         f"inline constexpr std::array<std::uint64_t, {LAYERS} * {EXPERTS}> kExpertRouteCounts = {{",
     ]
-    flat = [f"{int(v)}ULL," for v in counts.reshape(-1)]
+    flat = [f"{int(v)}ULL," for v in counts]
     for i in range(0, len(flat), 8):
         lines.append("    " + " ".join(flat[i : i + 8]))
     lines += ["};", "", "} // namespace ninfer::targets::deepseek_v4_1_flash", ""]
     args.output.write_text("\n".join(lines))
-    print(f"wrote {args.output}: {int(counts.sum())} lookups")
+    print(f"wrote {args.output}: {sum(counts)} lookups")
 
 
 if __name__ == "__main__":
