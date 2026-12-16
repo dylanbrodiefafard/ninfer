@@ -5082,12 +5082,14 @@ reached-hop-weighted acceptance priors. DSpark uses the picker's causal chain mo
 hop hazards pool over K, separately by sampling law, and only full uniform drafting probes
 train them. Request evidence predicts but never directly trains the pool. Adjacent probes and
 clean ordinary rounds fit the forgetting least-squares time model by batch size and longest
-active context; the sweep times are fallbacks, not regression samples. All arms are priced at
-Program settlement: the plain decode call for K0, the sum of speculate and resolve for K>0.
-Graph capture and reinstantiation, overlapping KV copies (including SSD scatters), and clamped
-batches are excluded from the fit. K0 ages request evidence. Constraint-clamped and partly
-published walks supply no hazard observations. S28's per-row extents remain funded individually
-even though a single arm sets the verify rectangle.
+active context; the sweep times are fallbacks, not regression samples. The shared context slope
+uses only arms with sufficient discounted sample weight and length spread. Each live estimate
+stays within its arm's observed length range; without slope support it uses the unadjusted live
+mean. All arms are priced at Program settlement: the decode call for K0, the sum of speculate
+and resolve for K>0. Graph capture and reinstantiation, overlapping KV copies (including SSD
+scatters), and clamped batches are excluded from the fit. K0 ages request evidence.
+Constraint-clamped and partly published walks supply no hazard observations. S28's per-row
+extents remain funded individually even though a single arm sets the verify rectangle.
 
 Continuation layout 2 replaces DSpark temperature-calibration bytes with the sampler law and
 hazard sums at the exact frontier. Calibration resets per request; one quarter of the evidence
@@ -5097,10 +5099,12 @@ incompatible even without speculation; keep those directories intact and use a s
 
 Gate: pair Engine suite (including replay's nonempty frontier carry, checkpoint regeneration and
 cancellation) and served ABBA against S31 with a timing-only overlay. Score full-batch settled
-Program throughput and wall throughput at C1/C4/C8/C12/C16, code and prose, p-less with the
-production launcher preset, replay prefill and 2,970,000 KV tokens on both arms. No cell may
-regress beyond noise. See the S30 gate runbook (`out/tmp-s30/RUN.md`); do not qualify or deploy
-from CPU evidence alone.
+Program throughput and wall throughput at C1/C4/C8/C12/C16, code and prose, with the production
+launcher's plain sampler (`--no-p-less-sampling`, registered DeepSeek T=1.0 and top-p=1.0),
+replay prefill and 2,970,000 KV tokens on both arms. The scorer checks sampler ID 2 and the
+resolved settings. The p-less sweep only seeds the picker; live plain acceptance updates the
+plain-law hazards. No cell may regress beyond noise. See the S30 gate runbook
+(`out/tmp-s30/RUN.md`); do not qualify or deploy from CPU evidence alone.
 
 **S31, served expert-route profile for placement and mirrors (CPU candidate; GPU gate pending).**
 `route_counts.py` compiles the latest cumulative snapshot of each of five production starts
