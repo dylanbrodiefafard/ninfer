@@ -732,16 +732,18 @@ int test_streaming_events() {
         .budget_tokens = 4096, .used_tokens = 4096, .forced_closes = 1, .limit_reached = true};
     const ninfer::GenerationRecoveryStats recovery{.outcome =
                                                        ninfer::RecoveryOutcome::AffirmedRepeat,
-                                                   .cause    = "tool_loop_nudge",
-                                                   .period   = 1,
-                                                   .count    = 3,
-                                                   .attempts = 1};
+                                                   .cause                   = "tool_loop_nudge",
+                                                   .period                  = 1,
+                                                   .count                   = 3,
+                                                   .attempts                = 1,
+                                                   .discarded_output_tokens = 2};
     const Json mdelta = parse_sse(make_message_delta("tool_use", 5, cap, recovery), &type);
     const Json expected{{"outcome", "affirmed_repeat"},
                         {"cause", "tool_loop_nudge"},
                         {"period", 1},
                         {"count", 3},
-                        {"attempts", 1}};
+                        {"attempts", 1},
+                        {"discarded_output_tokens", 2}};
     const Json whole = Json::parse(make_messages_response(
         "msg_nudge", "m", "", "", {call}, "tool_use", CompletionUsage{1, 5, cap, recovery}));
     failures += check(mdelta.at("usage").at("ninfer").at("recovery") == expected &&

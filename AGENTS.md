@@ -242,8 +242,12 @@ request output limits and logical identities remain unchanged. RAM-off uses comp
 General preemptive continuous batching, priority/QoS scheduling, additional
 checkpoint targets, and retargeting to another execution platform are outside the current
 product. Optional reasoning-token budgets count newly committed reasoning body IDs in the current attempt and survive KV suspension.
-A clean retry refunds discarded reasoning against that allowance, not against completion usage or
-the output limit. At the cap, any cycle evidence in the current attempt prefers a funded ordinary
+Every replacement refunds discarded, unpublished tokens against the original output and reasoning
+allowances, not against standard completion usage. Retained publications stay charged, including
+streamed prose and analysis. Recoverable analysis streams eagerly only with `preserve_thinking`;
+otherwise it waits for prose, a forced close, or a successful finish. Completion reservations
+are re-funded at the refunded size without clipping for KV or context. At the cap, any cycle
+evidence in the current attempt prefers a funded ordinary
 repeated-reasoning retry; otherwise sampling forces the native close. Total output/context limits
 and caller stops retain precedence. After a forced close, published analysis stays visible and
 ordinary clean retries stop. A selected tool-cycle intervention first nudges with tools enabled
@@ -256,7 +260,7 @@ of reasoning-free proof, recovery nudges once if an ordinary retry remains; an a
 publishes and disarms the proof for the request. Matching proofs are evaluated independently, and
 terminal escalation takes precedence over weaker proofs. Without a forced close, a matching
 six-cycle proof or an unnudged matching proof after both ordinary retries takes the terminal
-attempt directly. That one final attempt admits text but no tool block. It shares the original budget
+attempt directly. That one final attempt admits text but no tool block. It uses the same refund rule
 and returns a normal answer on completion, or an exhausted error if recovery fails. Per-request `cache_write: false` supports disposable turns that fork coherent cached
 state into independent allocations, preserve the original through initialization, suppress reuse
 checkpoint captures and RAM/disk writes for the branch, and prioritize disposable idle state for

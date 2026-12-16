@@ -272,16 +272,19 @@ retries and terminal escalation remove the selected cycle's historical reasoning
 reasoning, original user content and actual tool results subject to the native render. The nudge
 can reuse a matching turn checkpoint and prefill just the suffix; edited retries may need to
 prefill from an older continuation or from scratch. Ordinary recovery
-shares two retries, plus at most one capped tool-loop nudge and one terminal tool-free attempt
-within the original output budget and resource reservation. Exhaustion is a request error, not an engine shutdown.
+allows two ordinary retries, plus at most one capped tool-loop nudge and one terminal tool-free
+attempt. Each replacement starts with the original output allowance minus retained publications;
+discarded, unpublished tokens do not reduce it. The replacement must fit context and obtain
+its KV reservation at that size. Exhaustion is a request error, not an engine shutdown.
 Raw output and media inputs do not use these internal retries. See the serving reference
 for the detector's conservative scope and recovery usage fields.
 
 `--thinking-token-budget N` sets an optional positive uint32 cap on newly committed reasoning
 body tokens in the current attempt. Historical input and framing do not count. KV suspension
-preserves the count. A clean retry refunds the discarded reasoning allowance but does not refund
-total output tokens or completion usage. Parsed thinking output is required. Caller stops,
-cancellation and total output/context limits retain precedence. At the cap, a detected reasoning
+preserves the count. A retry refunds discarded reasoning against the thinking cap, but not against
+completion usage. Already published output cannot be taken back. Parsed thinking output is
+required. Caller stops and cancellation still terminate the request; a concurrent length finish
+wins over the cap intervention. At the cap, a detected reasoning
 cycle or any committed cycle exclusion in the attempt prefers a funded ordinary clean retry over
 forcing the native close. After a forced close, the request preserves published analysis and
 disables ordinary clean retries. A selected tool-cycle intervention first nudges with tools still

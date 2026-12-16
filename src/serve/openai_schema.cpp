@@ -941,7 +941,8 @@ Json recovery_outcome_json(const ninfer::GenerationRecoveryStats& recovery) {
                 {"cause", recovery.cause},
                 {"period", recovery.period},
                 {"count", recovery.count},
-                {"attempts", recovery.attempts}};
+                {"attempts", recovery.attempts},
+                {"discarded_output_tokens", recovery.discarded_output_tokens}};
 }
 
 Json reasoning_limit_json(const ninfer::ReasoningLimitStats& stats) {

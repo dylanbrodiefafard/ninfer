@@ -131,6 +131,8 @@ public:
     // does not end the turn).
     [[nodiscard]] std::span<const std::optional<OutputChannel>>
     preview_token_channels() const noexcept;
+    // Enable attribution of retained output to sampled IDs before the first preview.
+    void enable_publication_accounting() noexcept;
     [[nodiscard]] runtime::PublishedOutput commit_preview() noexcept;
     [[nodiscard]] ReasoningReplayPublication
     filter_reasoning_replay(runtime::PublishedOutput output, FinishReason reason,
@@ -274,15 +276,16 @@ public:
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
     // `recovery_source`: the failed attempt's session. A replacement retains its reasoning-limit
-    // intervention provenance but refunds its reasoning allowance. A limit retry runs without
-    // reasoning. The generation-recovery flag has no session policy in this identity (it has no
-    // reasoning replay). std::invalid_argument for a thinking budget without a thinking prompt or
-    // a source, and for raw output of a constrained prompt.
-    [[nodiscard]] OutputSession make_output_session(
-        const PreparedPrompt& prompt, const StopPolicy& caller_stop,
-        const OutputOptions& output = {}, bool generation_recovery = false,
-        const OutputSession* recovery_source = nullptr,
-        runtime::ReasoningLimitAction action = runtime::ReasoningLimitAction::Close) const;
+    // intervention provenance and charges only `retained_reasoning_tokens`. A limit retry runs
+    // without reasoning. The generation-recovery flag has no session policy in this identity (it
+    // has no reasoning replay). std::invalid_argument for a thinking budget without a thinking
+    // prompt or a source, and for raw output of a constrained prompt.
+    [[nodiscard]] OutputSession
+    make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
+                        const OutputOptions& output = {}, bool generation_recovery = false,
+                        const OutputSession* recovery_source = nullptr,
+                        runtime::ReasoningLimitAction action = runtime::ReasoningLimitAction::Close,
+                        std::uint32_t retained_reasoning_tokens = 0) const;
     // The model's stops: EOS.
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     // The exact bytes of one token; std::out_of_range outside the vocabulary.

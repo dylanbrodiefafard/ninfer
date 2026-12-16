@@ -806,6 +806,7 @@ struct RecoveryEvent {
     std::uint32_t cycle_exclusions           = 0;
     std::uint32_t discarded_tool_calls       = 0;
     std::uint32_t discarded_reasoning_tokens = 0;
+    std::uint64_t discarded_output_tokens    = 0;
     std::uint32_t framing_repairs            = 0;
     std::uint32_t discarded_content_tokens   = 0;
     std::size_t generated_tokens             = 0;
@@ -932,10 +933,12 @@ struct GenerationRecoveryStats {
     // Generated reasoning omitted from internal retry context, not retracted
     // from the published response or removed from completion-token usage.
     std::uint32_t discarded_reasoning_tokens = 0;
-    std::uint32_t prefill_samples            = 0;
-    std::uint64_t prefill_tokens             = 0;
-    double prepare_seconds                   = 0.0;
-    double prefill_seconds                   = 0.0;
+    // Sampled IDs of replaced attempts that did not contribute to retained output.
+    std::uint64_t discarded_output_tokens = 0;
+    std::uint32_t prefill_samples         = 0;
+    std::uint64_t prefill_tokens          = 0;
+    double prepare_seconds                = 0.0;
+    double prefill_seconds                = 0.0;
     // Committed root exclusions for the request. RecoveryEvent CycleExclusion lines
     // only sample this count.
     std::uint32_t cycle_exclusions = 0;
@@ -951,15 +954,16 @@ struct ReasoningLimitForcedToken {
     std::optional<float> target_logprob{};
 };
 
-// Used tokens belong to the current attempt. Prior attempts, interventions and provenance
-// are request-wide.
+// Used tokens are the current allowance charge, including retained reasoning from earlier
+// attempts. Prior attempt work, interventions and provenance are request-wide.
 struct ReasoningLimitStats {
     std::uint32_t budget_tokens        = 0;
     std::uint32_t used_tokens          = 0;
     std::uint64_t prior_attempt_tokens = 0;
+    std::uint32_t retained_tokens      = 0;
 
     [[nodiscard]] std::uint64_t total_used_tokens() const noexcept {
-        return prior_attempt_tokens + used_tokens;
+        return prior_attempt_tokens + (used_tokens - retained_tokens);
     }
 
     std::uint32_t forced_closes = 0;

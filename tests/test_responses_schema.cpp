@@ -648,7 +648,8 @@ int test_sse_sequence() {
                                    {"cause", "tool_loop_nudge"},
                                    {"period", 4},
                                    {"count", 5},
-                                   {"attempts", 1}},
+                                   {"attempts", 1},
+                                   {"discarded_output_tokens", 0}},
                       "completed response lost nudge metadata");
     ResponsesEventStream failed("resp_failed", 123, request, {});
     static_cast<void>(failed.start());

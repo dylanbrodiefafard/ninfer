@@ -82,9 +82,11 @@ public:
     // trimmed by a stop string. Valid from preview() until commit_preview() or discard_preview().
     [[nodiscard]] std::span<const std::optional<OutputChannel>>
     preview_token_channels() const noexcept;
+    // Enable attribution of retained output to sampled IDs before the first preview.
+    void enable_publication_accounting() noexcept;
     // Immediately before committing a scored preview, reconcile its ordered reasoning
     // records with marker-only records held from earlier rounds.
-    void settle_reasoning_logprobs(std::vector<TokenLogprob>& records);
+    void settle_reasoning_logprobs(std::vector<runtime::PositionedLogprob>& records);
     [[nodiscard]] runtime::PublishedOutput commit_preview() noexcept;
     // Once per committed round, after attaching logprobs. Holds only an exact initial
     // answer replay; caller stops/cancellation flush it. Generated tokens stay committed.
@@ -182,13 +184,14 @@ public:
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
-    // A replacement retains the source's intervention provenance but refunds its reasoning
-    // allowance; KV suspension instead keeps the original session and its committed count.
-    [[nodiscard]] OutputSession make_output_session(
-        const PreparedPrompt& prompt, const StopPolicy& caller_stop,
-        const OutputOptions& output = {}, bool generation_recovery = false,
-        const OutputSession* recovery_source = nullptr,
-        runtime::ReasoningLimitAction action = runtime::ReasoningLimitAction::Close) const;
+    // A replacement keeps the source's intervention provenance and charges only
+    // `retained_reasoning_tokens`; KV suspension instead keeps the original session.
+    [[nodiscard]] OutputSession
+    make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
+                        const OutputOptions& output = {}, bool generation_recovery = false,
+                        const OutputSession* recovery_source = nullptr,
+                        runtime::ReasoningLimitAction action = runtime::ReasoningLimitAction::Close,
+                        std::uint32_t retained_reasoning_tokens = 0) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     // The exact bytes of one vocabulary token, special tokens included; valid while a copy of
     // this Frontend lives. Throws std::out_of_range for an id outside the vocabulary.

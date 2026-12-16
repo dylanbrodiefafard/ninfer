@@ -383,19 +383,18 @@ prompt and closes the open think turn. Reasoning-backed tool retries and termina
 re-render history without the selected proof's reasoning. A polling nudge adds feedback without
 removing any historical reasoning; it preserves edits made by earlier attempts. Qwen and Flash-Next
 request a rewrite image at the exact last matching token before a history edit, if reached during
-prefill. Planning reserves service work for two ordinary retries, at most one capped nudge and at
-most one terminal tool-free attempt. The spliced prompt must fit the context limit with the exact
-unspent output allowance. Qwen and Flash-Next keep their original retry
-funding: without RAM they keep the admitted reservation as the retry's upper bound; with RAM they
-keep the lifetime completion envelope and fund a replacement window. Only DeepSeek opts into
-replacing its completion reservation against the shared pool. Before reclaiming pages, it checks
-current peer entitlements and the protected head's shadow budget. A queued retry still holds its
-entitlement after trimming to its retained frontier. While a capture is pending, it also claims
-any growth needed by the replacement. DeepSeek head admission, backfill, and prefill interruption
-check this same entitlement ledger before looking for a physical lane. Physical funding credits
+prefill. Planning reserves prefill and decode service work for two ordinary retries, at most one
+additional capped nudge and at most one terminal tool-free attempt. The spliced prompt must fit the
+context limit with the original effective output allowance less retained publications. Completion-
+reserved execution replaces its entitlement against the shared pool at the settled boundary. It
+checks peer entitlements and the protected head's shadow budget before reclaiming pages. A queued
+retry still holds its entitlement after trimming to its retained frontier. While a capture is
+pending, it also claims the replacement footprint. Head admission, backfill, and prefill
+interruption check this entitlement ledger before looking for a physical lane. Windowed execution
+keeps the lifetime completion envelope and funds a replacement window. Physical funding credits
 the destination's own pages and can reclaim eligible idle retained state. The replacement is
 funded before prefill or a host restore hold; recovery waits for pending captures and distinguishes
-an unfundable KV reservation from loss of the remaining output allowance.
+an unfundable KV reservation from a context limit.
 
 At the committed round boundary the retry leaves the decode-ready set and keeps earlier feedback
 in its replacement prompt. A ready checkpoint whose tokens match that prompt's prefix is restored
@@ -410,10 +409,13 @@ token. Retry queue entries are bounded by admitted slots and checked against cur
 host restore holds its lane in copy-hold like an admission, so they keep decoding while the
 RAM or disk image copies, and a failed host restore cold-prefills the same lane.
 
-Calls remain unpublished until recovery accepts the terminal result. Already streamed prose
-and reasoning cannot be retracted. All generated attempts consume the original token budget;
-additional prefill tokens/time are reported separately, without changing original prompt
-usage. An uncapped nudge uses an ordinary retry and may publish an affirmed poll, disarming the
+Calls remain unpublished until recovery accepts the terminal result. The executor charges each
+sampled token that contributed to retained bytes or published logprobs once, even when bytes
+span deltas or a token contributes to both channels. Frontends carry token positions through
+UTF-8, framing and stop filtering before publication. Unpublished analysis can be discarded;
+`preserve_thinking` retains it eagerly instead. The executor installs the replacement budget
+only after funding. Standard completion usage includes all generated attempts; additional
+prefill tokens/time are reported separately, without changing original prompt usage. An uncapped nudge uses an ordinary retry and may publish an affirmed poll, disarming the
 proof for that request. Without a forced close, a matching six-cycle proof or an unnudged matching
 proof after both ordinary retries selects a final attempt whose grammar only admits text. If it cannot complete an answer, exhaustion is a request error, not EOS injection
 or an engine shutdown. Cancellation uses the normal boundary-owned lane cleanup.
@@ -431,17 +433,19 @@ cumulative generated-token index. Before forcing a close, the executor checks fo
 in the current attempt (the reasoning detector or at least one committed exclusion). If an ordinary
 retry remains, it stages a repeated-reasoning replacement without retiring the active continuation
 until funding succeeds. If the replacement cannot fit, the active lane samples the forced close.
-A clean retry refunds the discarded attempt's reasoning allowance, without refunding completion
-tokens. After a forced close the production policy forbids ordinary clean retries. A selected tool
+A replacement charges the cap for retained reasoning from earlier attempts, but refunds the
+discarded portion. Standard completion usage does not change. After a forced close the
+production policy forbids ordinary clean retries. A selected tool
 intervention first nudges in native mode with thinking off and tools still enabled, preserving the
 published analysis and forced-close record. If the replacement repeats and does not qualify for
 publication, the final escalation disables tools. A repeat of the same reasoning-backed batch
 does not require fresh reasoning on that replacement. Affirmed polls are unchanged. Both attempts
-share the remaining original output budget and cannot start without funding. Explicit stops, cancellation and output/context
+receive the same refunded allowance and cannot start without funding. Explicit stops, cancellation and output/context
 ceilings remain authoritative. The internal Retry comparator is available to focused policy
 qualification and has no request-visible selector.
 
-Replay recovery withholds a proved initial answer replay and keeps generated IDs charged.
+Replay recovery withholds a proved initial answer replay. Its IDs count within that attempt and
+are refunded to a replacement when discarded.
 A repaired close cannot be replay evidence for another repair. Replacement prose is withheld
 until it is accepted, and complete tool calls retain terminal publication. Exact repeated-tool
 proof and canonical feedback use the complete ordered batch, so added novel calls remain valid.

@@ -367,8 +367,7 @@ std::vector<ChatMessage> GenerationRecoveryContext::recovery_insert(std::span<co
                 (reason == GenerationRecoveryNotice::ReasoningLimit
                      ? ": the request reasoning-token allowance was reached. The capped "
                        "generated attempt is omitted from this internal retry. Continue directly "
-                       "with the next relevant tool call or the completed answer using the "
-                       "remaining original output budget. "
+                       "with the next relevant tool call or the completed answer. "
                  : reason == GenerationRecoveryNotice::ReasoningReplay
                      ? ": a framing replay was confirmed earlier in this request: generated "
                        "reasoning was copied into the answer channel and followed by an extra "

@@ -60,7 +60,7 @@ constexpr std::uint32_t kOutputBudget   = 8;
 constexpr std::uint64_t kRamEntryId     = 7;
 constexpr TokenId kCallerStop           = 0;
 
-int check(bool condition, const char* message) {
+int check(bool condition, std::string_view message) {
     if (condition) { return 0; }
     std::cerr << message << '\n';
     return 1;
@@ -526,7 +526,9 @@ public:
         if (lifecycle_retries) {
             plan.fields.prompt_tokens           = prompt.summary().prompt_tokens;
             plan.fields.effective_output_tokens = options.requested_output_tokens;
-            plan.fields.service_work_quanta     = options.requested_output_tokens + 8;
+            const auto& recovery = FrontendTestAccess::inspect(prompt).generation_recovery;
+            plan.fields.service_work_quanta = (1 + (recovery ? recovery->attempt_bound() : 0)) *
+                                              (8ULL + options.requested_output_tokens);
         }
         plan.force_cold  = options.force_cold_prefill;
         plan.allow_reuse = options.allow_prefix_reuse;
@@ -964,12 +966,17 @@ struct ProbeMemory {
     [[nodiscard]] TransientRegion region() const noexcept { return {}; }
 };
 
-struct RecoveryProbe {
-    using Package         = ProbePackage;
-    ProbeProgram* program = nullptr;
-    ProbeLoaded* loaded   = nullptr;
+template <typename ProbePackageT>
+struct ExecutorProbe {
+    using Package                      = ProbePackageT;
+    typename Package::Program* program = nullptr;
+    ProbeLoaded* loaded                = nullptr;
     ProbeMemory request_memory;
+
+    static void bind_worker_device(std::int32_t) noexcept {}
 };
+
+using RecoveryProbe = ExecutorProbe<ProbePackage>;
 
 const char* kExpectedTrace[] = {
     "retain",      "copy",      "plan_base",     "plan_ram",
@@ -1370,6 +1377,7 @@ int drive_scripted_recovery(ConcurrentExecutor<ProbeInstance>& executor) {
                     ninfer::OutputDelivery::TerminalOnly, now + std::chrono::hours(1), now,
                     ninfer::HostInputLease{}, true));
     int failures = check(request->recovery_context != nullptr, "the retry had no recovery context");
+    request->original_output_tokens = kOutputBudget;
     request->budget.emplace(kOutputBudget, FinishReason::OutputLimit);
     request->lane                                    = 0;
     request->recovery_pending                        = true;
@@ -1888,12 +1896,7 @@ struct DeferPackage {
     using RequestPlan     = ProbePlan;
 };
 
-struct DeferProbe {
-    using Package         = DeferPackage;
-    DeferProgram* program = nullptr;
-    ProbeLoaded* loaded   = nullptr;
-    ProbeMemory request_memory;
-};
+using DeferProbe = ExecutorProbe<DeferPackage>;
 
 // A sampler that ranks the close token first after reasoning. Correct exclusion updates must
 // select answer text instead; speculative proposals also include a second close before that update.
@@ -2384,9 +2387,10 @@ int run_capped_tool_nudge(Frontend& frontend) {
     enum class Case { Changed, Affirmed, Escalated };
     int failures = 0;
     for (const auto test_case : {Case::Changed, Case::Affirmed, Case::Escalated}) {
-        const unsigned count     = test_case == Case::Affirmed ? 3 : 6;
-        auto input               = thinking_input();
-        input.options.tool_jsons = {
+        const unsigned count            = test_case == Case::Affirmed ? 3 : 6;
+        auto input                      = thinking_input();
+        input.options.preserve_thinking = true;
+        input.options.tool_jsons        = {
             R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}})",
             R"({"type":"function","function":{"name":"g","parameters":{"type":"object","properties":{}}}})"};
         for (unsigned i = 0; i < count; ++i) {
@@ -2519,15 +2523,17 @@ int run_reasoning_scores_across_retry(Frontend& frontend) {
         std::vector<ninfer::OutputDelta> deltas;
     };
 
-    constexpr auto exclusions = ninfer::runtime::kReasoningCycleRetryExclusions;
-    constexpr auto budget     = exclusions + 2;
-    int failures              = 0;
+    constexpr auto exclusions       = ninfer::runtime::kReasoningCycleRetryExclusions;
+    constexpr auto budget           = exclusions + 2;
+    constexpr auto replacement_body = budget - (exclusions + 1);
+    int failures                    = 0;
     for (const bool rejected_tool : {false, true}) {
         ReasoningBoundaryProgram program;
-        program.lifecycle_retries = true;
-        program.script            = CacheCase::AdmitRamHit;
-        program.capture_logprobs  = true;
-        auto input                = thinking_input();
+        program.lifecycle_retries       = true;
+        program.script                  = CacheCase::AdmitRamHit;
+        program.capture_logprobs        = true;
+        auto input                      = thinking_input();
+        input.options.preserve_thinking = true;
         if (rejected_tool) {
             program.first_attempt.assign(4352, 0);
             program.first_attempt.insert(program.first_attempt.end(), {248069, 22});
@@ -2543,7 +2549,7 @@ int run_reasoning_scores_across_retry(Frontend& frontend) {
             program.first_attempt.assign(exclusions, 0);
             // The retry proof lands on the first byte of a three-byte UTF-8 character.
             program.first_attempt.insert(program.first_attempt.end(), {10, 248069, 15, 6});
-            std::vector<TokenId> replacement(budget, 0);
+            std::vector<TokenId> replacement(replacement_body, 0);
             replacement.insert(replacement.end(), {248069, 15, 6});
             program.retry_attempts = {std::move(replacement)};
         }
@@ -2598,12 +2604,15 @@ int run_reasoning_scores_across_retry(Frontend& frontend) {
         } else {
             auto expected_scores = std::vector<TokenId>(exclusions, 0);
             expected_scores.push_back(10);
-            expected_scores.insert(expected_scores.end(), budget, 0);
-            failures += check(scored_empty && result.reasoning_limit.forced_closes == 1 &&
-                                  reasoning_scores == expected_scores &&
-                                  reasoning == std::string(exclusions, 'x') + "\n\n" +
-                                                   std::string(budget, 'x'),
-                              "retry must discard held UTF-8 text without scoring it twice");
+            expected_scores.insert(expected_scores.end(), replacement_body, 0);
+            failures +=
+                check(scored_empty && result.reasoning_limit.forced_closes == 1 &&
+                          reasoning_scores == expected_scores &&
+                          reasoning == std::string(exclusions, 'x') + "\n\n" +
+                                           std::string(replacement_body, 'x') &&
+                          result.recovery.discarded_output_tokens == 0 &&
+                          result.reasoning_limit.used_tokens == budget,
+                      "a streamed UTF-8 token score stays charged even if its text was held");
         }
     }
     return failures;
@@ -2632,8 +2641,9 @@ int run_reasoning_budget_retry(Frontend& frontend) {
             program.first_attempt = mode == Mode::NaturalClose ? std::vector<TokenId>{248069, 15, 6}
                                                                : std::vector<TokenId>{0};
             program.retry_attempts = {mode == Mode::EmptyReplacement ? std::vector<TokenId>{6}
-                                      : mode == Mode::CappedNonempty ? std::vector<TokenId>{15, 15}
-                                                                     : std::vector<TokenId>{15, 6}};
+                                      : mode == Mode::CappedNonempty
+                                          ? std::vector<TokenId>{15, 15, 15}
+                                          : std::vector<TokenId>{15, 6}};
             ProbeLoaded loaded{frontend};
             RecoveryProbe instance{.program = &program, .loaded = &loaded};
             auto engine                = engine_options();
@@ -2768,9 +2778,9 @@ int run_reasoning_repetition_boundaries(Frontend& frontend) {
             options.execution.requested_output_tokens = mode == Mode::Budget ? 4353 : 6000;
             if (mode == Mode::CallerToken) { options.stop.token_ids = {6}; }
             if (mode == Mode::CallerString) { options.stop.strings.push_back({.text = "answer"}); }
-            const bool should_fail  = mode == Mode::Budget;
             const bool should_retry = mode == Mode::Close || mode == Mode::NaturalStop ||
-                                      mode == Mode::Tool || mode == Mode::Greedy;
+                                      mode == Mode::Tool || mode == Mode::Greedy ||
+                                      mode == Mode::Budget;
             auto submission =
                 executor.submit(std::move(prompt), summary, 0.0, std::move(options), delivery);
             Sink sink;
@@ -2782,7 +2792,12 @@ int run_reasoning_repetition_boundaries(Frontend& frontend) {
                         return mode == Mode::Cancelled ||
                                std::chrono::steady_clock::now() >= deadline;
                     }));
-                failures += check(!should_fail, "proved reasoning returned normal success");
+                if (mode == Mode::Budget) {
+                    failures +=
+                        check(result.recovery.discarded_output_tokens == 4353 &&
+                                  result.generated_token_ids.size() > 4353,
+                              "a proved unpublished loop at the old length limit was not refunded");
+                }
                 failures += check(result.recovery.attempts == (should_retry ? 1U : 0U),
                                   "reasoning boundary used the wrong retry count");
                 failures += check(result.tool_calls.empty(), "abandoned reasoning leaked a tool");
@@ -2826,15 +2841,11 @@ int run_reasoning_repetition_boundaries(Frontend& frontend) {
                 rejected = error.kind() == ninfer::RequestErrorKind::RecoveryExhausted;
                 failures += check(rejected, "unexpected reasoning boundary request error");
             }
-            if (rejected != should_fail) {
+            if (rejected) {
                 std::cerr << "reasoning boundary mode=" << static_cast<int>(mode)
                           << " delivery=" << static_cast<int>(delivery) << '\n';
             }
-            failures += check(rejected == should_fail, "reasoning failure scope is incorrect");
-            if (should_fail) {
-                failures += check(program.prefill_count == 1 && sink.content.empty(),
-                                  "unsupported reasoning recovery published or retried its tail");
-            }
+            failures += check(!rejected, "reasoning recovery rejected a supported replacement");
         }
     }
     return failures;
@@ -2889,12 +2900,16 @@ int run_replay_replacement_publication(Frontend& frontend) {
         for (const auto delivery :
              {ninfer::OutputDelivery::Streaming, ninfer::OutputDelivery::TerminalOnly}) {
             ReasoningBoundaryProgram program;
-            program.lifecycle_retries = true;
-            program.script            = CacheCase::AdmitRamHit;
-            auto input                = thinking_input();
-            if (mode == Mode::Tool || mode == Mode::BudgetTool) {
+            program.lifecycle_retries      = true;
+            program.script                 = CacheCase::AdmitRamHit;
+            auto input                     = thinking_input();
+            constexpr std::uint32_t budget = 778;
+            if (mode == Mode::Tool) {
                 input.options.tool_jsons.push_back(
                     R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{},"additionalProperties":false}}})");
+            } else if (mode == Mode::BudgetTool) {
+                input.options.tool_jsons.push_back(
+                    R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"p":{"type":"string"}},"additionalProperties":false}}})");
             }
             std::vector<TokenId> reference(256, 0);
             program.first_attempt = reference;
@@ -2919,17 +2934,21 @@ int run_replay_replacement_publication(Frontend& frontend) {
             } else if (mode == Mode::Empty) {
                 program.retry_attempts = {{6}, accepted};
             } else if (mode == Mode::BudgetEmpty) {
-                program.retry_attempts = {std::vector<TokenId>(128, 14)};
+                program.retry_attempts = {std::vector<TokenId>(budget, 14)};
             } else if (mode == Mode::Tool || mode == Mode::BudgetTool) {
                 std::vector<TokenId> tool;
                 for (const unsigned char byte :
                      (mode == Mode::BudgetTool
-                          ? std::string_view("<tool_call>\n<function=f>\n")
+                          ? std::string_view("<tool_call>\n<function=f>\n<parameter=p>\n")
                           : std::string_view(
                                 "<tool_call>\n<function=f>\n\n</function>\n</tool_call>"))) {
                     tool.push_back(byte == '\n' ? 32 : 1000 + byte);
                 }
-                if (mode == Mode::Tool) { tool.push_back(6); }
+                if (mode == Mode::Tool) {
+                    tool.push_back(6);
+                } else {
+                    tool.resize(budget, 0);
+                }
                 program.retry_attempts = {tool};
             } else if (mode == Mode::Cancel) {
                 std::vector<TokenId> partial;
@@ -2965,10 +2984,7 @@ int run_replay_replacement_publication(Frontend& frontend) {
             ninfer::runtime::ResolvedRequestOptions options;
             options.execution.allow_prefix_reuse = false;
             options.execution.requested_output_tokens =
-                mode == Mode::BudgetEmpty ? 778
-                : mode == Mode::BudgetTool
-                    ? 770U + static_cast<std::uint32_t>(program.retry_attempts.front().size())
-                    : 20000;
+                mode == Mode::BudgetEmpty || mode == Mode::BudgetTool ? budget : 20000;
             auto& sampling               = options.execution.sampling;
             sampling                     = {.temperature       = mode == Mode::Greedy ? 0.0F : 1.5F,
                                             .top_k             = 19,
@@ -3026,11 +3042,17 @@ int run_replay_replacement_publication(Frontend& frontend) {
                 }
             } catch (const ninfer::RequestError& error) {
                 exhausted = error.kind() == ninfer::RequestErrorKind::RecoveryExhausted;
-                failures += check(
-                    (mode == Mode::Exhaust || mode == Mode::BudgetEmpty ||
-                     mode == Mode::BudgetTool) &&
-                        exhausted && error.recovery().attempts == (mode == Mode::Exhaust ? 2U : 1U),
-                    "replacement exhaustion ignored its bounds");
+                // A framing retry that reaches length with only unpublished whitespace gets
+                // one more clean retry. A truncated selected tool block is not a replay.
+                const auto attempts =
+                    (mode == Mode::Exhaust || mode == Mode::BudgetEmpty) ? 2U : 1U;
+                failures +=
+                    check((mode == Mode::Exhaust || mode == Mode::BudgetEmpty ||
+                           mode == Mode::BudgetTool) &&
+                              exhausted && error.recovery().attempts == attempts,
+                          "replacement exhaustion ignored its bounds (mode " +
+                              std::to_string(static_cast<int>(mode)) + ", attempts " +
+                              std::to_string(error.recovery().attempts) + "): " + error.what());
                 failures +=
                     check(sink.content.empty(), "failed replacement leaked into the stream");
             }
@@ -3141,19 +3163,22 @@ int run_withheld_reasoning_replay(Frontend& frontend) {
             Sink sink;
             const auto deadline    = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             bool exhausted         = false;
-            const bool should_fail = mode == Mode::Exhaust || mode == Mode::Budget;
+            const bool should_fail = mode == Mode::Exhaust;
             try {
                 const auto result = submission.wait(&sink, ninfer::CancellationView([&] {
                     return (mode == Mode::Cancel && program.committed_tokens.load() >= 300) ||
                            std::chrono::steady_clock::now() >= deadline;
                 }));
                 failures += check(!should_fail, "unrecovered replay returned success");
-                const bool retry = mode == Mode::Retry || mode == Mode::Empty;
+                const bool retry =
+                    mode == Mode::Retry || mode == Mode::Empty || mode == Mode::Budget;
                 failures += check(result.recovery.attempts == (retry ? 1U : 0U),
                                   "replay used the wrong retry count");
                 failures += check(result.recovery.framing_repairs == (repair ? 1U : 0U),
                                   "replay lost the actual framing-repair count");
-                const auto discarded = mode == Mode::Retry ? 512U : repair ? 256U : 0U;
+                const auto discarded = (mode == Mode::Retry || mode == Mode::Budget) ? 512U
+                                       : repair                                      ? 256U
+                                                                                     : 0U;
                 failures += check(result.recovery.discarded_content_tokens == discarded,
                                   "withheld tokens were not accounted separately");
                 std::string expected;
@@ -3542,12 +3567,7 @@ struct PrefillSchedulePackage : ProbePackage {
     using Program = PrefillScheduleProgram;
 };
 
-struct PrefillScheduleProbe {
-    using Package = PrefillSchedulePackage;
-    PrefillScheduleProgram* program;
-    ProbeLoaded* loaded;
-    ProbeMemory request_memory;
-};
+using PrefillScheduleProbe = ExecutorProbe<PrefillSchedulePackage>;
 
 // Gates hold complete round boundaries so all admissions and a middle-lane cancellation
 // have deterministic membership, independent of worker/client thread timing.
@@ -4410,12 +4430,7 @@ struct ChunkedPackage {
     using RequestPlan     = ProbePlan;
 };
 
-struct ChunkedProbe {
-    using Package           = ChunkedPackage;
-    ChunkedProgram* program = nullptr;
-    ProbeLoaded* loaded     = nullptr;
-    ProbeMemory request_memory;
-};
+using ChunkedProbe = ExecutorProbe<ChunkedPackage>;
 
 // Scripts the executor's deferred window-growth transactions on four lanes and 13 pages. In
 // WindowGrowth and KvPressure, the save of retained lane 0 stays in flight until a decode round
@@ -4905,12 +4920,7 @@ struct AdmissionEvictionPackage : ProbePackage {
     using Program = AdmissionEvictionProgram;
 };
 
-struct AdmissionEvictionProbe {
-    using Package                     = AdmissionEvictionPackage;
-    AdmissionEvictionProgram* program = nullptr;
-    ProbeLoaded* loaded               = nullptr;
-    ProbeMemory request_memory;
-};
+using AdmissionEvictionProbe = ExecutorProbe<AdmissionEvictionPackage>;
 
 int run_admission_credit_eviction(Frontend& frontend) {
     int failures = 0;
@@ -5201,7 +5211,7 @@ class ChunkedRetryCaptureProgram final : public ChunkedProgram {
 public:
     ChunkedRetryCaptureProgram() {
         physical_concurrency = 3;
-        physical_pages       = 12;
+        physical_pages       = 14;
         initial_window       = 6;
         wait_for_queue       = true;
         seed_retained_lane(kVictimLane, 1);
@@ -5342,7 +5352,8 @@ int run_chunked_retry_capture(Frontend& frontend) {
     return check(program.captures == 1 && program.peer_decoded_during_capture &&
                      program.victim_released_after_fence,
                  "chunked cap retry: the peer must decode before the victim capture fences") +
-           check(program.replacement_budget == outputs - cap && result.recovery.attempts == 1 &&
+           check(program.replacement_budget == outputs && result.recovery.attempts == 1 &&
+                     result.recovery.discarded_output_tokens == cap &&
                      result.recovery.cause == "repeated_reasoning" &&
                      result.reasoning_limit.forced_closes == 0 && result.content == "answer" &&
                      result.generated_token_ids == std::vector<TokenId>{0, 0, 0, 248069, 15, 6},

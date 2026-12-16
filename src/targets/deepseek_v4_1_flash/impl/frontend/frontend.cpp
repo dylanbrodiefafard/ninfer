@@ -207,11 +207,6 @@ std::size_t held_suffix(std::string_view text, std::string_view stop) {
     return 0;
 }
 
-void publish(runtime::PublishedOutput& output, OutputChannel channel, std::string text) {
-    if (text.empty()) { return; }
-    output.push_back(OutputDelta{.channel = channel, .text = std::move(text), .logprobs = {}});
-}
-
 // Whether `prompt` ends with a generation header, and whether that header opened reasoning.
 std::optional<bool> open_generation_header(std::span<const TokenId> prompt) noexcept {
     if (prompt.size() < 2 || prompt[prompt.size() - 2] != fi::kAssistantToken) {
@@ -291,12 +286,13 @@ public:
     struct State {
         fi::OutputParser parser;
         // Text of each channel (reasoning, content) held back because it may begin a stop string.
-        std::array<std::string, 2> held;
+        std::array<runtime::AttributedText, 2> held;
         // Raw output: the bytes of a UTF-8 sequence the last tokens left incomplete.
         std::string raw_pending;
         std::vector<ToolCall> calls;
         ReasoningLimitStats limit;
         std::uint32_t reasoning_tokens = 0;
+        std::uint32_t token_position   = 0;
         bool in_reasoning              = false;
         bool has_content               = false;
         bool terminal                  = false;
@@ -324,62 +320,70 @@ public:
     // true when a stop string matched (the text after it is dropped).
     bool feed(State& s, fi::OutputPublication publication, runtime::PublishedOutput& out) const {
         for (ToolCall& call : publication.tool_calls) { s.calls.push_back(std::move(call)); }
-        for (OutputDelta& delta : publication.deltas) {
-            if (feed_text(s, delta.channel, delta.text, out)) { return true; }
+        for (auto& delta : publication.deltas) {
+            if (feed_text(s, delta.channel, delta.take_text(), out)) { return true; }
         }
         return false;
     }
 
-    bool feed_text(State& s, OutputChannel channel, const std::string& text,
+    bool feed_text(State& s, OutputChannel channel, runtime::AttributedText text,
                    runtime::PublishedOutput& out) const {
-        if (text.empty()) { return false; }
+        if (text.bytes.empty()) { return false; }
         // A channel change ends the previous channel's held text: no stop spans channels.
         const std::size_t other = 1 - channel_index(channel);
-        if (!s.held[other].empty()) {
-            publish(out,
-                    channel == OutputChannel::Content ? OutputChannel::Reasoning
-                                                      : OutputChannel::Content,
-                    std::exchange(s.held[other], {}));
+        if (!s.held[other].bytes.empty()) {
+            out.append_text(channel == OutputChannel::Content ? OutputChannel::Reasoning
+                                                              : OutputChannel::Content,
+                            std::exchange(s.held[other], {}));
         }
-        std::string& held = s.held[channel_index(channel)];
-        held += text;
+        auto& held = s.held[channel_index(channel)];
+        if (held.bytes.empty()) {
+            held = std::move(text);
+        } else {
+            held.append(text);
+        }
         std::size_t best        = std::string::npos;
         const StopString* match = nullptr;
         std::size_t hold        = 0;
         for (const StopString& stop : policy.strings) {
             if (stop.channel != channel || stop.text.empty()) { continue; }
-            if (const std::size_t at = held.find(stop.text); at < best) {
+            if (const std::size_t at = held.bytes.find(stop.text); at < best) {
                 best  = at;
                 match = &stop;
             }
-            hold = std::max(hold, held_suffix(held, stop.text));
+            hold = std::max(hold, held_suffix(held.bytes, stop.text));
         }
         if (match != nullptr) {
-            std::string kept = held.substr(0, best);
-            if (match->include_in_output) { kept += match->text; }
-            held.clear();
-            publish(out, channel, std::move(kept));
+            out.append_text(
+                channel,
+                held.substr(0, best + (match->include_in_output ? match->text.size() : 0)));
+            held = {};
             return true;
         }
         if (channel == OutputChannel::Content &&
-            std::any_of(held.begin(), held.end(),
+            std::any_of(held.bytes.begin(), held.bytes.end(),
                         [](unsigned char c) { return std::isspace(c) == 0; })) {
             s.has_content = true;
         }
-        publish(out, channel, held.substr(0, held.size() - hold));
-        held.erase(0, held.size() - hold);
+        if (hold == 0) {
+            out.append_text(channel, std::exchange(held, {}));
+        } else {
+            const auto ready = held.bytes.size() - hold;
+            out.append_text(channel, held.substr(0, ready));
+            held.erase_prefix(ready);
+        }
         return false;
     }
 
     // Raw output: the complete UTF-8 prefix of the pending bytes, invalid sequences replaced
     // (every byte when `final`).
-    static std::string take_raw_text(State& s, bool final) {
+    static runtime::AttributedText take_raw_text(State& s, bool final) {
         const std::size_t size =
             final ? s.raw_pending.size() : fi::complete_utf8_prefix(s.raw_pending);
         std::string text;
         fi::append_valid_utf8(text, std::string_view(s.raw_pending).substr(0, size));
         s.raw_pending.erase(0, size);
-        return text;
+        return {.bytes = std::move(text), .origins = {}};
     }
 
     // Ends the turn. Flush::Yes (a stop token or a limit) publishes the parser's and every
@@ -403,7 +407,7 @@ public:
             if (!matched) {
                 for (const OutputChannel channel :
                      {OutputChannel::Reasoning, OutputChannel::Content}) {
-                    publish(out, channel, std::exchange(s.held[channel_index(channel)], {}));
+                    out.append_text(channel, std::exchange(s.held[channel_index(channel)], {}));
                 }
             }
         }
@@ -431,7 +435,8 @@ public:
     State preview_state;
     runtime::PublishedOutput preview_output;
     std::vector<std::optional<OutputChannel>> preview_channels;
-    bool preview_ready = false;
+    bool preview_ready     = false;
+    bool track_publication = false;
     std::unique_ptr<ToolGrammarDiagnostic> preview_tool_issue;
     std::shared_ptr<const fi::TokenGrammarData> grammar;
     // The grammar's matcher over committed tokens, with its own pending preview.
@@ -491,7 +496,8 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             throw std::out_of_range("generated token is outside the vocabulary: " +
                                     std::to_string(token));
         }
-        const bool stop = m.stop_token(token);
+        const auto position = m.track_publication ? ++s.token_position : 0;
+        const bool stop     = m.stop_token(token);
         if (token == fi::kEosToken && s.in_reasoning && !m.raw) {
             // The sampler excludes model stops in reasoning; a round sampled before that exclusion
             // (speculation) is rejected.
@@ -513,9 +519,10 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                                                    : std::nullopt);
             if (matched_stop) { return complete(count, FinishReason::StopString); }
             if (published) {
-                std::string text;
-                fi::append_valid_utf8(text, m.tokenizer->token_bytes(token));
-                publish(m.preview_output, OutputChannel::Content, std::move(text));
+                runtime::AttributedText text;
+                text.append(m.tokenizer->token_bytes(token), position);
+                m.preview_output.append_text(OutputChannel::Content,
+                                             fi::valid_utf8_prefix(text, text.bytes.size()));
             }
             return complete(count, FinishReason::StopToken);
         }
@@ -544,7 +551,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                 }
             }
             fi::OutputPublication publication;
-            s.parser.push(std::span(&token, 1), publication);
+            s.parser.push(std::span(&token, 1), publication, position);
             if (publication.tool_issue) {
                 m.preview_tool_issue = std::move(publication.tool_issue);
                 if (m.grammar_state) {
@@ -622,6 +629,8 @@ OutputSession::preview_token_channels() const noexcept {
     if (impl_ == nullptr) { return {}; }
     return impl_->preview_channels;
 }
+
+void OutputSession::enable_publication_accounting() noexcept { impl_->track_publication = true; }
 
 std::unique_ptr<ToolGrammarDiagnostic> OutputSession::take_tool_grammar_diagnostic() noexcept {
     return impl_ ? std::move(impl_->preview_tool_issue) : nullptr;
@@ -968,12 +977,10 @@ PromptCapabilities Frontend::prompt_capabilities() const noexcept {
     return capabilities;
 }
 
-OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
-                                            const StopPolicy& caller_stop,
-                                            const OutputOptions& output,
-                                            bool /*generation_recovery*/,
-                                            const OutputSession* recovery_source,
-                                            runtime::ReasoningLimitAction action) const {
+OutputSession Frontend::make_output_session(
+    const PreparedPrompt& prompt, const StopPolicy& caller_stop, const OutputOptions& output,
+    bool /*generation_recovery*/, const OutputSession* recovery_source,
+    runtime::ReasoningLimitAction action, std::uint32_t retained_reasoning_tokens) const {
     if (!prompt) { throw std::invalid_argument("output session of an empty prompt"); }
     const PreparedPromptData& data = *prompt.data_;
     StopPolicy policy;
@@ -1013,11 +1020,11 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         .has_content      = false,
         .terminal         = false,
     };
-    // A replacement refunds the body tokens but retains budget intervention provenance.
     if (continued) {
         const OutputSession::Impl::State& source = recovery_source->impl_->state;
         initial.limit                            = source.limit;
-        runtime::refund_reasoning_attempt(initial.limit, source.limit_retry_pending);
+        runtime::replace_reasoning_attempt(initial.limit, source.limit_retry_pending,
+                                           retained_reasoning_tokens);
     }
     return OutputSession(std::make_unique<OutputSession::Impl>(
         tokenizer_, std::move(policy), output.raw, std::move(initial), data.grammar, data.recovery,

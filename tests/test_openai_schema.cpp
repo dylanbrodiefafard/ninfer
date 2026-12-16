@@ -450,7 +450,8 @@ int test_reasoning_effort() {
                                {"cause", "tool_loop_escalation"},
                                {"period", 2},
                                {"count", 6},
-                               {"attempts", 1}},
+                               {"attempts", 1},
+                               {"discarded_output_tokens", 0}},
                       "Chat error lost terminal recovery metadata");
     ninfer::RequestError request_error(ninfer::RequestErrorKind::RecoveryExhausted, "capped");
     request_error.set_reasoning_limit(capped_usage.reasoning_limit);
@@ -1150,11 +1151,13 @@ int test_response_serialization() {
     recovery.tool_free_retry            = false;
     recovery.discarded_tool_calls       = 0;
     recovery.discarded_reasoning_tokens = 5;
+    recovery.discarded_output_tokens    = 5;
     recovered = make_completion_timings(10, 8, 0.25, 1.0, 0, 0, 0, 0, 0, recovery);
     const auto reasoning_recovered = Json::parse(make_chat_completion_response(
         "reasoning-recovered", "m", 111, "done", "visible earlier reasoning", "stop",
         CompletionUsage{10, 8}, &recovered));
-    failures += check(reasoning_recovered.at("usage").at("prompt_tokens") == 10 &&
+    failures += check(recovery_outcome_json(recovery).at("discarded_output_tokens") == 5 &&
+                          reasoning_recovered.at("usage").at("prompt_tokens") == 10 &&
                           reasoning_recovered.at("usage").at("completion_tokens") == 8 &&
                           reasoning_recovered.at("usage")
                                   .at("prompt_tokens_details")

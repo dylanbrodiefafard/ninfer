@@ -42,6 +42,7 @@ int main() {
                                          .cycle_exclusions           = 17,
                                          .discarded_tool_calls       = 0,
                                          .discarded_reasoning_tokens = 6568,
+                                         .discarded_output_tokens    = 6568,
                                          .framing_repairs            = 1,
                                          .discarded_content_tokens   = 570,
                                          .generated_tokens           = 7000,
@@ -52,7 +53,8 @@ int main() {
                   " cycle_exclusions=17 attempt_cycle_exclusions=17 exclusion_1=500"
                   " exclusion_10=2000 exclusion_20=0 discarded_tool_calls=0"
                   " discarded_reasoning_tokens=6568"
-                  " framing_repairs=1 discarded_content_tokens=570 gen=7000 remaining=25000",
+                  " framing_repairs=1 discarded_output_tokens=6568 discarded_content_tokens=570"
+                  " gen=7000 remaining=25000",
               "reasoning recovery log lost request identity or accounting");
     for (const auto& [kind, name] : std::vector<std::pair<ninfer::RecoveryEventKind, std::string>>{
              {ninfer::RecoveryEventKind::CycleExclusion, "cycle_exclusion"},
