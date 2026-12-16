@@ -2,6 +2,7 @@
 #include "expert_mailbox_word_fuzz.h"
 #include "ninfer/ops/moe_helper_contract.h"
 #include "runtime/expert_offload/expert_helper_device.h"
+#include "runtime/expert_offload/helper_round_coordination.h"
 
 #include <cuda_runtime_api.h>
 
@@ -1061,6 +1062,150 @@ void prefill_round(bool inject_failure) {
     }
 }
 
+// Two independent DMA rings share one CUDA queue, as on the helper pair. Wrap each ring
+// with distinguishable layer/role payloads, then restart only Cold at request zero. One
+// packet omits its second column; its result DMA must leave that destination untouched.
+void sparse_prefill_spans() {
+    constexpr std::uint32_t kColumns  = 2;
+    constexpr std::uint32_t kRequests = 5;
+    constexpr auto kBytes             = kColumns * kExpertPrefillResultBytes;
+
+    struct Bank {
+        HipStream hip, response;
+        ExpertMailbox box{kGeometry, 1, 0, kColumns};
+        HipBuffer x{kColumns * kExpertActivationBytes}, scales{kColumns * kExpertPrefillScaleBytes},
+            ids{kColumns * kExpertPrefillPlaneBytes}, weights{kColumns * kExpertPrefillPlaneBytes},
+            reply{kExpertPrefillRing * kBytes}, counts{kExpertPrefillRing * sizeof(std::uint32_t)};
+        std::array<HipEvent, kExpertPrefillRing> computed, exported;
+        CudaBuffer result{kRequests * kBytes};
+    };
+
+    CudaStream cuda;
+    std::array<Bank, 2> banks;
+    CudaBuffer x(kColumns * kExpertActivationBytes), ids(kColumns * kExpertPrefillPlaneBytes),
+        weights(kColumns * kExpertPrefillPlaneBytes);
+    cuda_check(cudaMemsetAsync(x.data, 0, kColumns * kExpertActivationBytes, cuda.value));
+    cuda_check(cudaMemsetAsync(ids.data, 0, kColumns * kExpertPrefillPlaneBytes, cuda.value));
+    cuda_check(cudaMemsetAsync(weights.data, 0, kColumns * kExpertPrefillPlaneBytes, cuda.value));
+    for (const bool decoder : {false, true}) {
+        const std::size_t first_bank = decoder ? 1 : 0;
+        const auto first_layer       = decoder ? 20U : 0U;
+        for (auto& bank : std::span(banks).subspan(first_bank)) {
+            cuda_check(cudaMemsetAsync(bank.result.data, 0xcd, kRequests * kBytes, cuda.value));
+            static_cast<void>(
+                bank.box.begin_prefill(kRequests, cuda.value, bank.hip, bank.response));
+        }
+        for (std::uint32_t request = 0; request < kRequests; ++request) {
+            for (std::size_t role = first_bank; role < banks.size(); ++role) {
+                auto& b            = banks[role];
+                const auto slot    = request % kExpertPrefillRing;
+                const auto layer   = first_layer + request;
+                const auto columns = role == 1 && request == 3 ? 1U : kColumns;
+                const auto tag     = 0x3f803f80U + (static_cast<std::uint32_t>(role) << 16) + layer;
+                const ExpertPrefillShape shape{
+                    .request = request,
+                    .layer   = layer,
+                    .tokens  = columns,
+                    .form    = {.activation_bytes = kExpertActivationBytes, .scale_bytes = 0}};
+                auto* count   = static_cast<std::uint32_t*>(b.counts.data()) + slot;
+                auto* partial = static_cast<std::byte*>(b.reply.data()) + slot * kBytes;
+                expert_mailbox_cuda_prefill_publish(b.box.cuda_prefill_view(), shape, x.data,
+                                                    nullptr, ids.data, weights.data, cuda.value);
+                if (request >= kExpertPrefillRing) { b.exported[slot].wait(b.hip); }
+                expert_mailbox_hip_prefill_import(b.box.hip_prefill_view(), shape, b.x.data(),
+                                                  b.scales.data(), b.ids.data(), b.weights.data(),
+                                                  count, b.hip);
+                mailbox_test_prefill_echo(b.x.data(), partial, count, tag, b.hip);
+                b.computed[slot].record(b.hip);
+                b.computed[slot].wait(b.response);
+                expert_mailbox_hip_prefill_export(b.box.hip_prefill_view(), shape, partial, count,
+                                                  b.response);
+                b.exported[slot].record(b.response);
+                expert_mailbox_cuda_prefill_acquire(
+                    b.box.cuda_prefill_view(), shape,
+                    static_cast<std::byte*>(b.result.data) + request * kBytes, cuda.value);
+            }
+        }
+        for (auto& bank : std::span(banks).subspan(first_bank)) {
+            require(bank.box.join_helper_streams(), "sparse prefill HIP join failed");
+        }
+        for (std::size_t role = first_bank; role < banks.size(); ++role) {
+            auto& bank = banks[role];
+            bank.box.finish();
+            std::array<std::uint32_t, kRequests * kBytes / 4> got{};
+            cuda_check(
+                cudaMemcpy(got.data(), bank.result.data, sizeof(got), cudaMemcpyDeviceToHost));
+            for (std::uint32_t request = 0; request < kRequests; ++request) {
+                const auto tag =
+                    0x3f803f80U + (static_cast<std::uint32_t>(role) << 16) + first_layer + request;
+                for (std::size_t i = 0; i < kBytes / 4; ++i) {
+                    const bool omitted = role == 1 && request == 3 && i >= kBytes / 8;
+                    require(got[request * kBytes / 4 + i] == (omitted ? 0xcdcdcdcdU : tag),
+                            "sparse prefill reused a stale or aliased DMA payload");
+                }
+            }
+        }
+    }
+}
+
+// A seal failure with Cold's response missing leaves an acquire on the stream shared by
+// both banks. Even the first (Hot) drain cannot settle until Cold has been aborted.
+void prefill_blocked_acquire() {
+    struct Bank {
+        HipStream import, response;
+        ExpertMailbox box{kIqGeometry, 1, 0, 2};
+
+        void cancel_round() noexcept { box.cancel(); }
+
+        void abort_round(ExpertHostAbort cause) noexcept { box.abort(cause); }
+
+        void cancel_and_drain() noexcept { box.cancel_and_drain(); }
+
+        [[nodiscard]] bool round_poisoned() const noexcept { return box.poisoned(); }
+    };
+
+    struct SealFailure {};
+
+    CudaStream cuda;
+    std::array<Bank, 2> banks;
+    std::array<Bank*, 2> sides{&banks[0], &banks[1]};
+    constexpr std::array requests{1U, 1U};
+    constexpr ExpertPrefillShape shape{
+        .request = 0, .layer = 20, .tokens = 2, .form = kIqGeometry.prefill_a8};
+    CudaBuffer result(std::size_t{shape.tokens} * kIqGeometry.result_bytes);
+    bool causal      = false;
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        runtime::expert_offload::helper_round::prefill(
+            std::span<Bank*>(sides), requests,
+            [&](std::size_t role) {
+                auto& bank = banks[role];
+                static_cast<void>(
+                    bank.box.begin_prefill(requests[role], cuda.value, bank.import, bank.response));
+            },
+            [&] {
+                expert_mailbox_cuda_prefill_acquire(banks[1].box.cuda_prefill_view(), shape,
+                                                    result.data, cuda.value);
+                require(cudaStreamQuery(cuda.value) == cudaErrorNotReady,
+                        "Cold acquire settled despite having no response");
+            },
+            [](Bank&) { throw SealFailure{}; },
+            [](auto, auto) { throw std::logic_error("a failed seal reached normal finish"); });
+    } catch (const SealFailure&) { causal = true; }
+    require(causal, "the blocked acquire displaced the causal seal failure");
+    require(std::chrono::steady_clock::now() - start < std::chrono::seconds(15),
+            "the blocked acquire settled by watchdog rather than host abort");
+    cuda_check(cudaStreamQuery(cuda.value));
+    for (const auto& bank : banks) {
+        const auto failure = bank.box.failure();
+        require(bank.box.drained() && bank.box.poisoned() && bank.import.ready() &&
+                    bank.response.ready() && failure.code == ExpertWireError::Runtime &&
+                    failure.side == ExpertWireSide::Host,
+                "seal failure did not abort and settle both banks");
+    }
+    std::puts("mailbox blocked prefill acquire: seal failure aborted and settled both banks");
+}
+
 // Submit only three of six packets, reusing the first slot with the real grouped helper path.
 // Hold the third export until cancellation, but let its import and compute finish normally.
 void prefill_cancel_mid_round() {
@@ -1751,6 +1896,10 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string(argv[1]) == "prefill") {
             prefill_round(false);
             prefill_round(true);
+        } else if (argc == 2 && std::string_view(argv[1]) == "prefill-sparse") {
+            sparse_prefill_spans();
+        } else if (argc == 2 && std::string_view(argv[1]) == "prefill-blocked-acquire") {
+            prefill_blocked_acquire();
         } else if (argc == 2 && std::string_view(argv[1]) == "prefill-cancel") {
             prefill_cancel_mid_round();
         } else if (argc == 2 && std::string_view(argv[1]) == "prefill-stall") {

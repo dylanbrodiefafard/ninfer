@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -69,6 +70,9 @@ constexpr std::string_view kUsage =
   --continuation DIR      with --prefill-mode: teacher-force DIR/STEM.step-full.tokens.json (a
                           full-mode run's greedy tokens), so both modes' logits condition on the
                           same text
+  --state-taps           with --prefill-mode: dump logical layer-20 rows/keys, live SWA and
+                          DSpark rows, Engram history and live pending pairs (odd frontier)
+                          before decode (DSpark required)
 
 Writes, per panel STEM and run tag TAG (prefill<chunk>, decode, gen, or step-full / step-replay
 with --prefill-mode):
@@ -96,6 +100,7 @@ struct Options {
     std::int32_t max_context       = 65536;
     std::optional<ninfer::PrefillMode> prefill_mode;
     std::int32_t tail = 1;
+    bool state_taps   = false;
     fs::path continuation;
     std::vector<std::string> helper_pcis;
     ninfer::runtime::expert_offload::ExpertResidencyMode residency =
@@ -164,6 +169,8 @@ Options parse(int argc, char** argv) {
             o.prefill_mode = ninfer::parse_prefill_mode_flag(take());
         } else if (a == "--continuation") {
             o.continuation = take();
+        } else if (a == "--state-taps") {
+            o.state_taps = true;
         } else if (a == "--tail") {
             o.tail = static_cast<std::int32_t>(integer_argument(a, next));
             ++i;
@@ -191,7 +198,7 @@ Options parse(int argc, char** argv) {
         o.chunk > ds::kMaxForwardTokens || o.logit_stride < 1 || o.generate < 0 ||
         !(o.temperature > 0.0) || o.tail < 1 ||
         (o.prefill_mode.has_value() && (o.generate > 0 || o.routes || o.logit_stride != 1)) ||
-        (!o.continuation.empty() && !o.prefill_mode.has_value())) {
+        ((!o.continuation.empty() || o.state_taps) && !o.prefill_mode.has_value())) {
         throw std::invalid_argument("missing or invalid options\n" + std::string(kUsage));
     }
     return o;
@@ -282,6 +289,70 @@ double seconds_since(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
+// The image stores layer-major rings in physical slot order, and the pool planes are page
+// major. Export only live rows, in logical position order, with their original codec bytes.
+void write_state(ds::Program& program, ds::Lane lane, cudaStream_t stream, const fs::path& prefix) {
+    constexpr std::size_t kPageTokens = ninfer::kPagedKVPageSize;
+    const auto positions              = static_cast<std::size_t>(program.position(lane));
+    const auto pages                  = program.kv_pages(lane).page_ids();
+    const std::array plane_names{"main", "keys", "key_scales"};
+    for (std::size_t i = 0; i < plane_names.size(); ++i) {
+        const auto& plane = program.kv_pool().plane(3 * ds::kPendingSources + i);
+        const auto width  = static_cast<std::size_t>(plane.ne[0]);
+        ninfer::PinnedHostBuffer bytes(positions * width);
+        for (std::size_t row = 0; row < positions; row += kPageTokens) {
+            const auto take = std::min(positions - row, kPageTokens);
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(bytes.data()) + row * width,
+                                       static_cast<const std::byte*>(plane.data) +
+                                           static_cast<std::size_t>(pages[row / kPageTokens]) *
+                                               plane.nb[3],
+                                       take * width, cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const std::vector<std::int64_t> shape{static_cast<std::int64_t>(positions), plane.ne[0]};
+        ninfer::tools::NpyWriter(prefix.string() + "." + plane_names[i] + ".npy", "|u1", shape)
+            .write(std::span(static_cast<const std::byte*>(bytes.data()), bytes.size()));
+    }
+    constexpr std::size_t kSlots     = ninfer::ops::kSwaRingSlots;
+    constexpr std::size_t kRowBytes  = ds::kKvDim + ds::kKvDim / 32;
+    constexpr std::size_t kRingBytes = kSlots * kRowBytes;
+    const auto rows = std::min(positions, static_cast<std::size_t>(ds::kReplayTokens));
+    ninfer::PinnedHostBuffer image(program.lane_image_bytes());
+    const auto live = program.save_lane_image(lane, ds::SlotImage::Live, image.data(), stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const std::array<std::int64_t, 1> history_shape{static_cast<std::int64_t>(live.history.size())};
+    ninfer::tools::NpyWriter(prefix.string() + ".history.npy", "<i4", history_shape)
+        .write(std::as_bytes(std::span(live.history)));
+    const auto write_rings = [&](std::string_view name, std::size_t offset, std::size_t layers) {
+        const std::vector<std::int64_t> shape{static_cast<std::int64_t>(layers),
+                                              static_cast<std::int64_t>(rows), kRowBytes};
+        ninfer::tools::NpyWriter writer(prefix.string() + "." + std::string(name) + ".npy", "|u1",
+                                        shape);
+        const auto* bytes = static_cast<const std::byte*>(image.data()) + offset;
+        const auto first  = positions - rows;
+        for (std::size_t layer = 0; layer < layers; ++layer) {
+            for (std::size_t position = first; position < positions; ++position) {
+                writer.write(std::span(bytes + layer * kRingBytes + position % kSlots * kRowBytes,
+                                       kRowBytes));
+            }
+        }
+    };
+    write_rings("encoder", 0, ds::kDecoderFirstLayer);
+    write_rings("decoder", ds::kDecoderFirstLayer * kRingBytes,
+                ds::kLayers - ds::kDecoderFirstLayer);
+    write_rings("dspark", ds::State::lane_slot_bytes(), ds::kDsparkStages);
+
+    // At an odd frontier the last position opened each ratio-2 group; at an even frontier
+    // these slots no longer carry live values.
+    if (positions % 2 != 0) {
+        constexpr std::size_t kPendingOffset = ds::kLayers * kRingBytes;
+        const auto* bytes = static_cast<const std::byte*>(image.data()) + kPendingOffset;
+        const std::array<std::int64_t, 3> pending_shape{ds::kPendingSources, 2, ds::kKvDim};
+        ninfer::tools::NpyWriter(prefix.string() + ".pending.npy", "<f4", pending_shape)
+            .write(std::span(bytes, ds::State::lane_slot_bytes() - kPendingOffset));
+    }
+}
+
 // --prefill-mode: prefills the whole panel (P tokens) with prefill_step until it completes, then
 // runs `positions` - 1 decode rounds: greedy (each round's input the previous round's greedy
 // token), or teacher-forced from `continuation` (another run's greedy tokens, so both runs' logits
@@ -292,7 +363,7 @@ double seconds_since(std::chrono::steady_clock::time_point start) {
 // continuation when one is given.
 nlohmann::json step_panel(ds::Program& program, ds::Lane lane, std::span<const std::int32_t> ids,
                           std::int32_t positions, const std::vector<std::int32_t>* continuation,
-                          const fs::path& prefix) {
+                          const fs::path& prefix, cudaStream_t stream, bool state_taps) {
     if (continuation != nullptr && continuation->size() < static_cast<std::size_t>(positions)) {
         throw std::runtime_error("the continuation is shorter than --tail");
     }
@@ -310,14 +381,18 @@ nlohmann::json step_panel(ds::Program& program, ds::Lane lane, std::span<const s
     std::size_t done   = 0;
     std::int32_t steps = 0;
     ds::PrefillStep step;
+    ninfer::PrefillPhaseTimings timing;
     do {
         step = program.prefill_step(lane, ids.subspan(done), ds::TurnCheckpoint::Skip);
         done += static_cast<std::size_t>(step.consumed);
         ++steps;
+        timing += step.timings;
     } while (!step.complete);
     const double prefill_seconds = seconds_since(start);
+    if (state_taps) { write_state(program, lane, stream, prefix); }
     std::vector<float> row(static_cast<std::size_t>(ds::kVocab));
     std::vector<std::int32_t> greedy;
+    std::vector<std::int32_t> inputs(ids.begin(), ids.end());
     std::int32_t agree    = 0;
     ds::SampledToken next = step.next;
     for (std::int32_t i = 0; i < positions; ++i) {
@@ -328,16 +403,31 @@ nlohmann::json step_panel(ds::Program& program, ds::Lane lane, std::span<const s
             continuation != nullptr ? (*continuation)[static_cast<std::size_t>(i)] : next.token;
         agree += input == next.token ? 1 : 0;
         if (i + 1 == positions) { break; }
+        inputs.push_back(input);
         const ds::Lane rows[] = {lane};
         program.decode(rows, std::span(&input, 1), std::span(&next, 1));
     }
-    std::ofstream(prefix.string() + ".tokens.json") << nlohmann::json(greedy).dump();
+    for (const auto& [suffix, tokens] :
+         {std::pair{".tokens.json", &greedy}, std::pair{".inputs.json", &inputs}}) {
+        const auto path = prefix.string() + suffix;
+        std::ofstream file(path);
+        file << nlohmann::json(*tokens).dump();
+        file.close();
+        if (!file) { throw std::runtime_error("cannot write " + path); }
+    }
     nlohmann::json record{
         {"prompt_tokens", prompt},
         {"prefill_steps", steps},
         {"prefill_seconds", prefill_seconds},
         {"prefill_tokens_per_second", static_cast<double>(prompt) / prefill_seconds},
         {"positions", positions},
+        {"prefill_phases_seconds",
+         {{"host_engram", timing.host_engram_seconds},
+          {"full_forward", timing.full_forward_seconds},
+          {"encoder", timing.encoder_seconds},
+          {"tail", timing.tail_seconds},
+          {"helper_wait", timing.helper_wait_seconds},
+          {"helper_settle", timing.helper_settle_seconds}}},
     };
     if (continuation != nullptr) { record["greedy_agreement"] = agree; }
     return record;
@@ -358,13 +448,15 @@ int run(const Options& o) {
         .lanes            = 1,
         .kv_capacity_pages =
             static_cast<std::int32_t>(ds::pages_for(static_cast<std::uint32_t>(o.max_context))),
-        .max_context         = o.max_context,
-        .prefill_chunk       = o.chunk,
-        .head_columns        = all_logits && !o.prefill_mode ? std::min(o.chunk, 256) : 1,
-        .prefill_mode        = o.prefill_mode.value_or(ninfer::PrefillMode::Full),
-        .expert_helper_pcis  = o.helper_pcis,
-        .expert_helper_roles = std::nullopt,
-        .expert_residency    = o.residency,
+        .max_context            = o.max_context,
+        .prefill_chunk          = o.chunk,
+        .head_columns           = all_logits && !o.prefill_mode ? std::min(o.chunk, 256) : 1,
+        .prefill_mode           = o.prefill_mode.value_or(ninfer::PrefillMode::Full),
+        .measure_prefill_phases = o.state_taps,
+        .dspark                 = o.state_taps,
+        .expert_helper_pcis     = o.helper_pcis,
+        .expert_helper_roles    = std::nullopt,
+        .expert_residency       = o.residency,
     };
     ds::Program program(model, program_options, device);
     const double load_seconds        = seconds_since(load_start);
@@ -374,7 +466,18 @@ int run(const Options& o) {
               << memory.expert_helper_bytes << " B host " << memory.expert_host_bytes
               << " B, Engram resident rows " << memory.engram_resident_rows << '\n';
 
+    const auto& placement      = program.experts().plan();
+    std::uint64_t owner_digest = 0xcbf29ce484222325ULL;
+    for (const auto tier : placement.tiers) {
+        owner_digest = (owner_digest ^ static_cast<std::uint8_t>(tier)) * 0x100000001b3ULL;
+    }
     nlohmann::json summary{
+        {"helper_pcis", o.helper_pcis},
+        {"owner_digest", std::to_string(owner_digest)},
+        {"static_residency",
+         o.residency == ninfer::runtime::expert_offload::ExpertResidencyMode::Static},
+        {"hot_bytes", placement.helper_bytes},
+        {"cold_bytes", placement.cold_helper_bytes},
         {"load_seconds", load_seconds},
         {"memory",
          {{"workspace_bytes", memory.workspace_bytes},
@@ -413,7 +516,7 @@ int run(const Options& o) {
             }
             const nlohmann::json record =
                 step_panel(program, lane, ids, o.tail, continuation ? &*continuation : nullptr,
-                           o.out / prefix);
+                           o.out / prefix, device.stream, o.state_taps);
             program.close_lane(lane);
             std::cerr << stem << ": " << record.dump() << '\n';
             summary["panels"].push_back(record);

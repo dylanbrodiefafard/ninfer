@@ -62,11 +62,10 @@ number of token columns in one forward, and "W" the number of columns per lane (
    as optimized together with the builds), llama.cpp itself mixes profiles (batched IQ1_M through
    dequantize plus FP16 cuBLAS, CPU-resident experts against Q8_K activations), and [REF]
    quantizes activations to FP8 E4M3 per 32 ([RC] H2).
-6. **Prefill (D1, decided).** v1 runs the full forward of all 40 layers: it is the faithful
-   forward of the reference model, while bounded replay is an approximation whose quality on this
-   pruned 2-bit build is unmeasured. Decoder bounded replay is revisited later as an opt-in mode,
-   qualified against the full forward on coding prompts; if it holds, it may become the default
-   for about 2× prefill throughput (§4.3).
+6. **Prefill (D1, decided).** Full prefill follows the reference code and remains the default.
+   Decoder bounded replay is DeepSeek's trained-for 8B-active prefill, with 16B-active decode
+   unchanged ([TR] pp. 19–20). Replay is opt-in until qualified on this pruned build (S33, §8.4);
+   it is then a candidate default with the user's approval (§4.3).
 7. **Speculation.** DSpark is the speculation path. Its proposal law at each hop is the softmax at
    the calibrated draft temperature over the 16 top candidates of its logits, recorded exactly in
    the accept Op's selector layout, so block verification keeps the target distribution (§3.3).
@@ -735,17 +734,17 @@ rewrite or occupy checkpoints. A post-v1 alternative to checkpoints is in §4.6.
 
 ### 4.3 Prefill policy (D1, decided)
 
-| | Full forward (v1) | Decoder bounded replay ([MODEL] §7 item 38), later opt-in |
+| | Full forward (default) | Decoder bounded replay ([MODEL] §7 item 38), opt-in |
 |---|---|---|
 | What runs | all 40 layers for every prompt token | layers 0–19 plus layer 20's compressor and index K for all tokens; layers 20–39 only for the last 128 prompt tokens, with SWA truncated to the replay segment |
-| Relation to the oracle | the faithful forward of the reference model, which the oracle evaluates | an approximation that [TR] says was adapted in post-training; [REF] does not implement it |
+| Relation to the oracle | follows the reference code | DeepSeek's trained-for prefill ([TR] pp. 19–20); the independent replay oracle checks replay state |
 | Prefill work | 16 B active params per token | about 8 B per token; about 2× prefill throughput |
 | Decode | unaffected | unaffected |
 | Retention and reuse | a lane's state equals the stream's; prefix reuse is exact | the state after replay differs from decode-only continuation; reuse semantics need their own definition |
-| Qualification | the oracle and the reference FP8 envelope apply directly | qualified against the full forward on coding prompts (KL and top-1 of the first generated positions, and the smoke prompts); none is published for V4.1 |
+| Qualification | the oracle and the reference FP8 envelope apply directly | S33 state/transport, served performance and a matched task-quality A/B; full/replay logit drift is informational |
 
-v1 ships the full forward. Bounded replay is a later `--prefill-mode` (post-v1, §8.2). If its
-qualification holds, it may become the default; that is a contract change at that time.
+Full remains the default. Replay is a candidate default after qualification and only with the
+user's approval.
 
 **Implemented as opt-in `--prefill-mode replay` (S20, §8.4).** Decoder SWA bounded replay ([TR]
 §2.2 and §3.2.2): every prompt append longer than one window runs the encoder (layers 0–19) and
@@ -755,7 +754,7 @@ only on the residual entering layer 20 and layer 19's FFN pre mix, which the enc
 for the tail in a 128-column buffer; both Engram layers and every pending compressor lie in the
 encoder, and mHC carries no state across tokens, so the encoder state and global KV equal the full
 forward's. The decoder rings, the DSpark rings (filled from the tail's layer 37–39 features) and
-the first sampled distribution are the approximation. A prompt whose last super-chunk would hold
+the first sampled distribution can differ from full prefill. A prompt whose last super-chunk would hold
 fewer than 128 tokens ends the previous one early. A lane mid-replay (encoded past its decoder
 state) refuses every forward but the prompt's next step. An append of at least 128 tokens to a
 lane that holds positions replays its own last 128 tokens and reads no older decoder state, so it
@@ -1509,7 +1508,7 @@ for a user decision before S7c (helper work) or S9 (DSpark integration), whichev
 | **S12n** reclaimable primary flex | [KV loan, single-copy refill, and results](#s12n-primary-flex-mirrors): same partition for one or two helpers | CPU and CUDA oracles, P5 pressure/refill, served ABBA | 5090 + one R9700 | correctness passed; opt-in only, pair admission remains closed |
 | **S12o** adaptive pair residency | [Three-side timing and settled same-class exchanges](#s12o-adaptive-pair-residency) | exact CPU decisions, bank and flex mocks, P5 controls | CPU first; hardware qualification needs both R9700s | no change to pair admission or default residency |
 | **S11** speed qualification and levers | per-batch K tables per placement under p-less 1.5 at C1–C12; L2 prefetch; the confidence-scheduler evaluation from S9 logs; the Engram 4 GiB against 16 GiB measurement; adaptive residency | no regression of P3–P5; speed at the claimed scope | per the qualification time budget (1–2 h per run) | after S9 (interim), again after S10 |
-| **Post-v1** | decoder bounded replay as an opt-in `--prefill-mode`, qualified against the full forward on coding prompts (D1); exact truncation reuse (§4.6) after the reference confirms it | its own qualification | | after S11 |
+| **Post-v1** | opt-in decoder bounded replay (`--prefill-mode replay`, D1); S33 state, performance and task-quality qualification; exact truncation reuse (§4.6) after the reference confirms it | its own qualification | | after S11 |
 
 **Immediately startable:** M0 (the llama.cpp build and dumps, the base-file download, the
 prototypes) and, on the CPU, S0 and the S8 frontend code. **Waits:** S1–S5 for M0's exit, S6a for
@@ -5178,23 +5177,44 @@ short-context reasoning at T=1.0. The rule's highest plateau temperature is 1.5,
 arms; production stays at 1.0 unless the user chooses otherwise. Artifacts: `out/tmp-s35/results/` in the
 `deepseek-loops` worktree.
 
-**S33, decoder bounded replay on the helper pair (queued 2026-12-14, user request; ahead of S31).** S20's
-`--prefill-mode replay` runs layers 20–39 only over an append's last 128 tokens. That is about 8 B
-instead of 16 B active parameters per prompt token, so about 2× prefill. S32 rejects it with
-helpers, so production prefills the full forward (1.4–2.2k tok/s on its first served prompts).
+**S33, decoder bounded replay on the helper pair (implemented; requalification pending).**
+DeepSeek-V4.1-Flash was post-trained for 8B-active prefill via 128-token decoder SWA bounded replay
+and 16B-active decode ([TR] pp. 19–20; [MODEL] §7 item 38 and §11 item 55). Full is the reference
+code's path and remains the default. Opt-in `--prefill-mode replay` supports zero or two helpers.
+The encoder runs
+layers 0–19 and layer 20's compression for all appended positions, using one durable-only DMA
+prefill round per sub-chunk. A separate short DMA round runs layers 20–39 over the 128-column tail.
+Tickets start at zero per role and phase, retain absolute layer tags, and omit banks without any
+durable owner for the span. The Hot and Cold join order and decode's padding rules are unchanged.
 
-Scope:
-- Port the replay ticket schedule onto the pair's multi-bank prefill. The encoder layers 0–19 run over every token, through the same per-sub-chunk helper DMA ring as the full forward. The decoder layers 20–39 run over the 128-column tail, whose helper routes take the decode-width pair partition or a short prefill round.
-- Keep replay's state contract. Layer 20's compressed rows and index keys come from the encoder. The decoder and DSpark rings come from the tail. A lane mid-replay refuses every forward but its next prompt step.
-- Make retention, RAM/SSD restore and disposable forks on the pair carry exactly what they carry for a one-helper replay lane.
-- Keep the padding sentinel off the fused pair partition, as S32 does.
+Each completed tail commits decoder and DSpark rings, including at a system-prefix frontier.
+Completing steps remain revocable until cancellation is checked; cancellation retains the resumed
+checkpoint or closes the lane without resolving the sample. An unused checkpoint image is prepared
+in the prefill settlement; replacing a live checkpoint defers its overwrite until acceptance. No
+incomplete state crosses a tier boundary. Opt-in request-log phase timings separate host Engram
+work, encoder, tail and exposed
+CUDA helper acquire waits from total request latency.
 
-Gates:
-- Replay against the full forward on the pair: coding-prompt KL and top-1 of the first generated positions, and the smoke prompts. These are S20's criteria, repeated on the pair, because helper rounding differs from the one-helper build.
-- The Engine `--prefill` and `--kv-tiers` suites with replay on.
-- Served TTFT and prefill tok/s at 2k/16k/64k prompts, plus C1/C8 decode, against the full forward. A decode regression blocks; replay must not slow decode.
+Qualification ([runbook](../out/tmp-s33/RUN.md)) keeps transport, cancellation and Engine behavior
+blocking, including bytewise replay-to-replay RAM and SSD round trips of live pages and opaque
+images at the frontier and turn checkpoint. Gate 3 requires matched-input, matched-geometry
+full/replay equality for layer 20's global rows, keys and SWA rows, encoder SWA rings, live
+compressor pending pairs and Engram history on the same static pair. Deeper decoder and DSpark
+rings use an exact, same-truncation control across cold, full-history and replay-history appends;
+they need not match the untruncated full forward. The independent codec/trajectory envelopes and
+teacher-forced KL(full‖replay) and top-1 are diagnostics, not replay vetoes. Archived `split4146`
+global bytes match despite shared envelope outliers; that archive does not establish the added
+state and provenance checks ([CPU report](../out/tmp-s33/REQUAL-REPORT.md)). Keep the uninstrumented
+pre-S33 vs S33 full-path control with turn checkpoints and the served ABBA for cold 2K/16K/64K
+TTFT/prefill and C1/C8 decode, including the tool/reuse smokes. A repeatable full-path or decode
+regression blocks qualification.
 
-It may become the production default only after those gates; that is a contract change.
+After gates 1–5, run a separate bounded task-quality A/B on one build: full vs replay, 220 matched
+S35/LAD1 items, C16, p-less T=1.0, `thinking_token_budget: 4096`, `max_tokens: 5120`, otherwise
+production. Report macro accuracy and the paired 95% CI for replay minus full. A ±8 pp interval
+only rules out large losses; it is not evidence of equivalence. Gates 4–5 and the ladder together
+use at most 90 GPU minutes. Replay stays opt-in pending qualification; changing the default then
+requires the user's approval.
 
 **Widening past 128 columns (S19, C20 × 8 = 160).** The pair code is written for the C16
 width of 128 and has spots that do not conflict textually. The partition's `kPairThreads = 128`
@@ -6772,7 +6792,8 @@ vacuous (the sink-less append runs no head); fixed with a logits sink and an arg
 the sampled token. A re-review of the fixes found two low items (a NaN-padded log
 line in the reference, a stale test comment), both fixed.
 
-*GPU gates (prepared in `out/worktrees/deepseek-s20/out/tmp-s20`, runbook.txt; about 65–85 min of
+*Original GPU gate proposal (pair qualification uses S33 above; prepared in
+`out/worktrees/deepseek-s20/out/tmp-s20`, runbook.txt; about 65–85 min of
 GPU plus 30–60 min CPU).* Op test + sanitizers; Program replay test (helper-off); Engine replay
 suite; quality legs full/replay/replay-greedy/ref on public CPython 3.12 stdlib coding prompts at
 2K/4K/8K/32K/100K and six smoke prompts (gate proposal: per length mean KL ≤ 0.025 nats and top-1 ≥
@@ -6928,7 +6949,7 @@ Decided (these replace the first version's D-items):
 
 | # | Decision |
 |---|---|
-| D1 | Prefill: the full forward in v1, the faithful forward of the reference model; bounded replay is an approximation whose quality on this pruned 2-bit build is unmeasured. Decoder bounded replay is revisited later as an opt-in mode, qualified against the full forward on coding prompts; if it holds, it may become the default for about 2× prefill |
+| D1 | Prefill: full follows the reference code and defaults on. DeepSeek's trained-for 8B-active decoder bounded replay is opt-in pending S33 qualification on this pruned build; a default change requires the user's approval |
 | D2 | Default reasoning effort 50; `medium` maps to 50 rather than being rejected |
 | D3 | The GGUF and the Engram tier file stay on the SN850X; the user may free about 414 GB there (the BF16 checkpoint and an old GGUF); the converted artifact's location is configurable, defaulting to the SN850X if space allows and otherwise `ssdpool2nvme` |
 | D5 | Engram RAM tier 4 GiB by default, like Flash-Next's n-gram tier; measure hit rate and round time at 4 GiB against a larger tier once, and propose more only if the speedup is big; the ranking comes from corpus counts |

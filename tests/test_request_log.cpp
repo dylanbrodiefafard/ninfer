@@ -479,6 +479,11 @@ int main() {
     outcome.metrics.media_fetch_seconds       = 0.03;
     outcome.metrics.http_tail_seconds         = 0.004;
     outcome.metrics.recovery.cycle_exclusions = 4;
+    outcome.metrics.prefill_phases            = {.host_engram_seconds   = 0.021,
+                                                 .encoder_seconds       = 0.11,
+                                                 .tail_seconds          = 0.042,
+                                                 .helper_wait_seconds   = 0.013,
+                                                 .helper_settle_seconds = 0.099};
     const Json ram_done =
         Json::parse(format_request_done_json("serve-test", 3004, context, outcome));
     failures += check(!ram_done.at("result").contains("kv_ram_capacity_bytes") &&
@@ -494,6 +499,13 @@ int main() {
                           ram_done.at("timings_seconds").at("http_tail") == 0.004 &&
                           ram_done.at("recovery").at("cycle_exclusions") == 4,
                       "request_done JSON still carries process KV or dropped phase clocks");
+    failures += check(ram_done.at("prefill_phases_seconds") == Json{{"host_engram", 0.021},
+                                                                    {"full_forward", 0.0},
+                                                                    {"encoder", 0.11},
+                                                                    {"tail", 0.042},
+                                                                    {"helper_wait", 0.013},
+                                                                    {"helper_settle", 0.099}},
+                      "replay phase attribution missing from request_done");
     outcome.metrics.kv_disk_save_seconds = 0.005;
     outcome.metrics.kv_disk_load_seconds = 0.009;
     outcome.metrics.kv_disk_h2d_seconds  = 0.012;

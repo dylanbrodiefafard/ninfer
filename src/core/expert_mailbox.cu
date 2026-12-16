@@ -82,7 +82,13 @@ __global__ void __launch_bounds__(kCopyThreads)
         }
     }
     __syncthreads();
-    if (!writable) { return; }
+    auto* const times = threadIdx.x == 0 && view.cuda_times != nullptr
+                            ? &view.cuda_times->cuda[static_cast<std::uint32_t>(view.ring)][layer]
+                            : nullptr;
+    if (!writable) {
+        if (times != nullptr) { times->publish_end = 0; }
+        return;
+    }
     const auto n           = *count;
     const auto rows        = min(n, min(tokens, view.capacity));
     const auto route_bytes = 4 * view.geometry.routes;
@@ -101,10 +107,7 @@ __global__ void __launch_bounds__(kCopyThreads)
         expert_wire_cuda::Sequence(view.slots[layer].request->copy_guard)
             .store(0, cuda::memory_order_release);
     }
-    if (view.cuda_times != nullptr) {
-        view.cuda_times->cuda[static_cast<std::uint32_t>(view.ring)][layer].publish_end =
-            expert_wire_cuda::now_ns();
-    }
+    if (times != nullptr) { times->publish_end = expert_wire_cuda::now_ns(); }
 }
 
 // Grid ceil(capacity / kAcquireColumns), block kCopyThreads, kUnitsPerLane =
@@ -158,11 +161,14 @@ __global__ void prefill_publish(ExpertPrefillView view, std::uint32_t request, s
         expert_prefill_ticket(view.control->sequence, request));
 }
 
+template <bool Measure>
 __global__ void prefill_acquire(ExpertPrefillView view, std::uint32_t request, std::uint32_t layer,
-                                std::uint32_t tokens) {
+                                std::uint32_t tokens, std::uint64_t* wait_ns) {
+    const auto start = Measure ? expert_wire_cuda::now_ns() : 0;
     expert_wire_cuda::acquire_prefill_response(
         view, request % kExpertPrefillRing, layer, tokens,
         expert_prefill_ticket(view.control->sequence, request));
+    if constexpr (Measure) { *wait_ns = expert_wire_cuda::now_ns() - start; }
 }
 
 void checked_launch() {
@@ -265,10 +271,16 @@ void expert_mailbox_cuda_prefill_publish(ExpertPrefillView view, const ExpertPre
 }
 
 void expert_mailbox_cuda_prefill_acquire(ExpertPrefillView view, const ExpertPrefillShape& shape,
-                                         void* result, void* stream) {
+                                         void* result, void* stream, std::uint64_t* wait_ns) {
     check_prefill(view, shape);
     const auto queue = static_cast<cudaStream_t>(stream);
-    prefill_acquire<<<1, 1, 0, queue>>>(view, shape.request, shape.layer, shape.tokens);
+    if (wait_ns != nullptr) {
+        prefill_acquire<true>
+            <<<1, 1, 0, queue>>>(view, shape.request, shape.layer, shape.tokens, wait_ns);
+    } else {
+        prefill_acquire<false>
+            <<<1, 1, 0, queue>>>(view, shape.request, shape.layer, shape.tokens, nullptr);
+    }
     checked_launch();
     checked_copy(cudaMemcpyAsync(result, view.slots[shape.request % kExpertPrefillRing].host_result,
                                  std::size_t{shape.tokens} * view.geometry.result_bytes,

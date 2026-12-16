@@ -142,21 +142,26 @@ public:
         // request so a non-zero --device never falls back to the thread-default device 0.
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
-        worker_                   = std::thread([this, device = options.device,
-                                                 startup = std::move(startup)]() mutable {
-            try {
-                const cudaError_t bound = cudaSetDevice(device);
-                if (bound != cudaSuccess) {
-                    throw std::runtime_error(std::string("Engine worker cudaSetDevice failed: ") +
-                                             cudaGetErrorString(bound));
+        worker_ =
+            std::thread([this, device = options.device, startup = std::move(startup)]() mutable {
+                try {
+                    if constexpr (requires { instance_.bind_worker_device(device); }) {
+                        instance_.bind_worker_device(device);
+                    } else {
+                        const cudaError_t bound = cudaSetDevice(device);
+                        if (bound != cudaSuccess) {
+                            throw std::runtime_error(
+                                std::string("Engine worker cudaSetDevice failed: ") +
+                                cudaGetErrorString(bound));
+                        }
+                    }
+                    startup.set_value();
+                } catch (...) {
+                    startup.set_exception(std::current_exception());
+                    return;
                 }
-                startup.set_value();
-            } catch (...) {
-                startup.set_exception(std::current_exception());
-                return;
-            }
-            worker_loop();
-        });
+                worker_loop();
+            });
         try {
             started.get();
         } catch (...) {
@@ -1222,6 +1227,7 @@ private:
         }
         if (request->recovery.attempts != 0) {
             result.timings.prefill_seconds       = request->initial_timings.prefill_seconds;
+            result.timings.prefill_phases        = request->initial_timings.prefill_phases;
             result.timings.vision_seconds        = request->initial_timings.vision_seconds;
             result.timings.prefill_tail_tok_s    = request->initial_timings.prefill_tail_tok_s;
             result.timings.prefill_tail_window_s = request->initial_timings.prefill_tail_window_s;
@@ -2317,20 +2323,10 @@ private:
         }
     }
 
-    bool resolve_round(const std::shared_ptr<Request>& request, const GeneratedRound& round,
-                       bool cancel_at_boundary) {
+    bool resolve_prefill_sample(const std::shared_ptr<Request>& request,
+                                const GeneratedRound& round) {
         const TokenId token      = round.tokens.front();
         const std::uint32_t lane = *request->lane;
-        if (cancel_at_boundary) {
-            (void)request->output.preview_terminal(FinishReason::Cancelled);
-            record_tool_truncation(request);
-            instance_.program->resolve_prefill_lane(lane, true);
-            auto published = commit_output_preview(request);
-            (void)filter_reasoning_replay(request, published, FinishReason::Cancelled);
-            append_output(request, std::move(published), false);
-            complete_success(request, FinishReason::Cancelled);
-            return true;
-        }
 
         const std::span<const TokenId> tokens(&token, 1);
         const OutputDecision decision = request->output.preview(
@@ -3530,7 +3526,9 @@ private:
                 instance_.request_memory.deactivate();
                 prefill_lane_.reset();
             }
-            if (step.complete) {
+            if constexpr (requires(Program& program) { program.cancel_prefill_lane(lane); }) {
+                instance_.program->cancel_prefill_lane(lane);
+            } else if (step.complete) {
                 instance_.program->resolve_prefill_lane(lane, true);
             } else if (!instance_.program->revert_cancelled_prefill_lane(lane)) {
                 instance_.program->abort_lane(lane);
@@ -3559,7 +3557,7 @@ private:
         if (step.round.tokens.size() != 1) {
             throw std::logic_error("prefill did not license exactly one token");
         }
-        if (!resolve_round(request, step.round, false)) { request->decode_ready = true; }
+        if (!resolve_prefill_sample(request, step.round)) { request->decode_ready = true; }
         return true;
     }
 

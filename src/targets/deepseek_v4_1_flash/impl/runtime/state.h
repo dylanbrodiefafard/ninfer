@@ -36,7 +36,8 @@ enum class SlotParts : std::uint8_t { Rings, Pending, All };
  * lane in slot p mod 256), and pending[s] FP32 [512, 2, lanes] the half-group of ratio-2 source s.
  * A lane's slot is therefore one 135,168-byte block per layer and one 4,096-byte block per
  * pending source, each lanes blocks apart. The checkpoint image repeats that layout after the live
- * one; only copies (copy_slot) and the compressor commit into checkpoint_pending touch it.
+ * one. When a revocable prefill must preserve an existing checkpoint, provisional pending pairs
+ * sit outside both images until prefill completion is accepted.
  *
  * The pool is a core PagedKVPool (64 positions per page, one block-table row per lane) of twelve
  * storage planes, source-major: the main, index-code and index-scale planes of each KV source. A
@@ -143,6 +144,14 @@ public:
         return checkpoint_pending_.at(static_cast<std::size_t>(source));
     }
 
+    // Provisional P−1 pending pairs, outside both continuation images, FP32 [512, 2, lanes].
+    [[nodiscard]] Tensor& staged_pending(std::int32_t source) {
+        return staged_pending_.at(static_cast<std::size_t>(source));
+    }
+
+    void stage_pending(std::int32_t lane, cudaStream_t stream);
+    void promote_pending(std::int32_t lane, cudaStream_t stream);
+
     // Device bytes of the fixed slots (both images) and of the pool's page planes.
     [[nodiscard]] std::size_t slot_bytes() const noexcept { return slots_.bytes; }
 
@@ -166,6 +175,7 @@ private:
     std::array<ops::CompressedKvState, kKvSources> compressed_{};
     std::array<Tensor, kPendingSources> pending_{};
     std::array<Tensor, kPendingSources> checkpoint_pending_{};
+    std::array<Tensor, kPendingSources> staged_pending_{};
     std::vector<PagedKVAllocation> allocations_;
     // A table row of unmapped entries, the source of unmap_entries' uploads.
     std::vector<std::int32_t> unmapped_row_;

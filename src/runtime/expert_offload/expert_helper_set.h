@@ -204,9 +204,11 @@ public:
     // exception propagates; the caller then drains the set (cancel_and_drain), which leaves the
     // cold helper poisoned.
     void launch_cold_round();
-    // A prefill round of requests[i] requests for the helper of role index i (one entry per
-    // helper, std::invalid_argument otherwise), started under begin_round's start rule.
-    void begin_prefill_round(std::span<const std::uint32_t> requests);
+    // Starts, enqueues and settles a DMA prefill round. Zero requests excludes that role; the
+    // enqueue still runs when neither participates. Exceptions after start abort every active
+    // mailbox before any blocking drain. The caller owns any staging outside the transaction.
+    void run_prefill_round(std::span<const std::uint32_t> requests,
+                           const std::function<void()>& enqueue);
     // Joins every helper's HIP streams in role order (ExpertHelper::join_helper_streams), then
     // finishes every helper's round in role order (ExpertHelper::finish_round: the CUDA stream and
     // the outcome). A runtime fault in one helper's HIP join aborts every other helper's round
@@ -237,14 +239,16 @@ public:
     // helper fails every later round of the set.
     void check_failure() const;
     // Qualification only, once per injection, for the helper of `role` (std::logic_error for Cold
-    // in a one-helper set): the next begin_round's or begin_prefill_round's start (Start) or the
+    // in a one-helper set): the next decode or prefill start (Start) or the
     // next launch (Launch) throws HipError in place of that call; the next finish_round's join of
     // its HIP streams (Join) reports a runtime fault once the streams have joined, so the set
     // aborts its round (ExpertHostAbort::Runtime, the abort a faulted join makes) and every other
     // helper's round (ExpertHostAbort::OtherHelper). Unlike a real join fault, the injected one
     // leaves the streams joined, so teardown need not retain the helper.
-    enum class RoundFault : std::uint8_t { Start, Launch, Join };
+    enum class RoundFault : std::uint8_t { Start, Launch, Join, PrefillSubmit };
     void inject_round_fault(ExpertHelperRole role, RoundFault fault);
+    // Qualification only: fails before publishing a request for this role.
+    void check_prefill_submit_fault(ExpertHelperRole role);
 
 private:
     struct Plan {
@@ -300,6 +304,8 @@ private:
     bool retain_ = false;
     // Pending qualification faults by role index (inject_round_fault).
     std::array<std::optional<RoundFault>, kMaxExpertHelpers> faults_{};
+    [[nodiscard]] bool join_checked(std::size_t role) noexcept;
+
     std::array<std::unique_ptr<ExpertHelper>, kMaxExpertHelpers> helpers_;
 };
 } // namespace ninfer::runtime::expert_offload

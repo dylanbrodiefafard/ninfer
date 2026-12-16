@@ -74,6 +74,7 @@ struct Inputs {
     const char* artifact = nullptr;
     const char* engram   = nullptr;
     std::string pci; // normalized
+    std::string cold_pci{};
 };
 
 void require(bool condition, const std::string& message) {
@@ -148,7 +149,7 @@ Executor::Submission submit(Executor& executor, const Instance& instance, std::u
 // The registered instance and executor the Engine builds, so the fault can be armed on the
 // Program before the executor's worker runs its first round; a fault armed from this thread
 // while the worker runs would race the helper set's round calls.
-void engine_fault(const Inputs& inputs) {
+void engine_fault(const Inputs& inputs, bool pair_replay) {
     ninfer::EngineOptions options;
     options.artifact_path      = inputs.artifact;
     options.ngram_table_path   = inputs.engram;
@@ -157,6 +158,11 @@ void engine_fault(const Inputs& inputs) {
     options.kv_capacity        = ninfer::KvCapacityPolicy::explicit_capacity(2 * 4096);
     options.mixed_forward      = 0;
     options.expert_helper_pcis = {inputs.pci};
+    if (pair_replay) {
+        options.prefill_mode = ninfer::PrefillMode::DecoderReplay;
+        options.expert_helper_pcis.push_back(inputs.cold_pci);
+        options.expert_helper_roles = ninfer::ExpertHelperRoles::Ordered;
+    }
     ninfer::DeviceContext device(options.device);
     ninfer::targets::ConstructedTarget constructed =
         ninfer::targets::construct_target(options, device);
@@ -164,23 +170,44 @@ void engine_fault(const Inputs& inputs) {
     require(owned != nullptr && *owned != nullptr, "the artifact did not construct DeepSeek");
     Instance& instance           = **owned;
     eo::ExpertHelperSet* helpers = instance.program->program().expert_helpers();
-    require(helpers != nullptr, "the Engine started without its expert helper");
-    // The first finish_round is the first prompt's first prefill round.
-    helpers->inject_round_fault(eo::ExpertHelperRole::Hot, eo::ExpertHelperSet::RoundFault::Join);
+    require(helpers != nullptr && helpers->size() == (pair_replay ? 2U : 1U),
+            "the Engine started without the requested helpers");
+    if (pair_replay) {
+        const auto& placement = instance.program->program().experts();
+        const auto hot =
+            placement.prefill_ticket(ds::LayerSpan::Encoder, eo::ExpertHelperRole::Hot, 0);
+        const auto cold =
+            placement.prefill_ticket(ds::LayerSpan::Encoder, eo::ExpertHelperRole::Cold, 0);
+        require(hot && cold, "fixture needs both owners at layer 0 to fault after Hot publishes");
+        helpers->inject_round_fault(eo::ExpertHelperRole::Cold,
+                                    eo::ExpertHelperSet::RoundFault::PrefillSubmit);
+    } else {
+        helpers->inject_round_fault(eo::ExpertHelperRole::Hot,
+                                    eo::ExpertHelperSet::RoundFault::Join);
+    }
+    const auto started = std::chrono::steady_clock::now();
     {
         Executor executor(instance, options);
         require(executor.available(), "a fresh Engine reports itself unavailable");
         std::vector<Executor::Submission> submissions;
         submissions.push_back(submit(executor, instance, 600, 31));
-        submissions.push_back(submit(executor, instance, 700, 32));
+        if (!pair_replay) { submissions.push_back(submit(executor, instance, 700, 32)); }
         for (std::size_t i = 0; i < submissions.size(); ++i) {
             const std::string label = "request " + std::to_string(i);
-            require(throws_hip_error(label.c_str(),
-                                     [&] {
-                                         static_cast<void>(submissions[i].wait(
-                                             nullptr, ninfer::CancellationView{}));
-                                     }),
-                    label + " did not fail with the helper's HipError");
+            bool causal             = false;
+            try {
+                static_cast<void>(submissions[i].wait(nullptr, ninfer::CancellationView{}));
+            } catch (const ninfer::HipError& error) {
+                causal = !pair_replay ||
+                         std::string_view(error.what())
+                                 .find("injected prefill submit failure of the cold helper") !=
+                             std::string_view::npos;
+            }
+            require(causal, label + " did not fail with the causal helper fault");
+        }
+        if (pair_replay) {
+            require(std::chrono::steady_clock::now() - started < std::chrono::seconds(15),
+                    "partial enqueue drained by deadline rather than aborting at submission");
         }
         require(!executor.available(), "the Engine stayed available after a helper fault");
         bool rejected = false;
@@ -191,11 +218,17 @@ void engine_fault(const Inputs& inputs) {
         }
         require(rejected, "a poisoned Engine accepted a request");
     }
+    if (pair_replay) {
+        require(helpers->hot().round_poisoned() &&
+                    helpers->helper(eo::ExpertHelperRole::Cold).round_poisoned(),
+                "partial enqueue did not poison both started mailboxes");
+    }
     // As Engine teardown: the executor first, then a drain, then the instance.
     device.synchronize_all();
     owned->reset();
-    std::cout << "engine fault: both requests failed with HipError, the Engine is unavailable, "
-                 "a later submit was rejected, teardown completed\n";
+    std::cout
+        << "engine fault: in-flight requests failed with HipError, the Engine is unavailable, "
+           "a later submit was rejected, teardown completed\n";
 }
 
 // ---- --program-fault
@@ -433,10 +466,11 @@ void residency_schedule(const Inputs& inputs) {
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
-    if (mode != "--engine-fault" && mode != "--program-fault" && mode != "--residency-fault" &&
-        mode != "--residency-schedule") {
+    if (mode != "--pair-replay-fault" && mode != "--engine-fault" && mode != "--program-fault" &&
+        mode != "--residency-fault" && mode != "--residency-schedule") {
         std::cerr << "usage: " << argv[0]
-                  << " --engine-fault|--program-fault|--residency-fault|--residency-schedule\n";
+                  << " --engine-fault|--pair-replay-fault|--program-fault|--residency-fault|--"
+                     "residency-schedule\n";
         return 2;
     }
     const char* artifact = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
@@ -449,10 +483,18 @@ int main(int argc, char** argv) {
         return 77;
     }
     try {
-        const Inputs inputs{
-            .artifact = artifact, .engram = engram, .pci = ninfer::normalize_helper_pci(pci)};
-        if (mode == "--engine-fault") {
-            engine_fault(inputs);
+        const char* cold = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI");
+        if (mode == "--pair-replay-fault" && (cold == nullptr || *cold == '\0')) {
+            std::cout
+                << "skip: the replay fault needs NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI\n";
+            return 77;
+        }
+        const Inputs inputs{.artifact = artifact,
+                            .engram   = engram,
+                            .pci      = ninfer::normalize_helper_pci(pci),
+                            .cold_pci = cold != nullptr ? ninfer::normalize_helper_pci(cold) : ""};
+        if (mode == "--engine-fault" || mode == "--pair-replay-fault") {
+            engine_fault(inputs, mode == "--pair-replay-fault");
         } else if (mode == "--program-fault") {
             program_fault(inputs);
         } else if (mode == "--residency-fault") {

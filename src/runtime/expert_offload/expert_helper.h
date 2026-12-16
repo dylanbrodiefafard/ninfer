@@ -372,7 +372,8 @@ public:
     [[nodiscard]] std::uint64_t begin_prefill_round(std::uint32_t requests);
     void submit_prefill(const ExpertPrefillShape& shape, const void* activations,
                         const void* scales, const void* ids, const void* weights);
-    void collect_prefill(const ExpertPrefillShape& shape, void* result);
+    void collect_prefill(const ExpertPrefillShape& shape, void* result,
+                         std::uint64_t* wait_ns = nullptr);
     void seal_prefill_round();
     // Idle-boundary check used by every Forward entry point; poisoned state cannot be reused.
     void check_failure() const;

@@ -87,11 +87,21 @@ void check_deepseek_capacity() {
     rejects(options, "--kv-dtype");
     options.kv_cache = KvCacheStorage::Nvfp4;
 
-    // Bounded replay accepts host retention, but cannot open a helper prefill round.
-    options.prefill_mode = PrefillMode::DecoderReplay;
+    // Bounded replay accepts host retention and either no helper or the ordered pair.
+    options.prefill_mode  = PrefillMode::DecoderReplay;
+    options.prefill_chunk = 127;
+    rejects(options, "--prefill-mode replay needs --prefill-chunk");
+    options.prefill_chunk = 128;
     DeepSeek::validate_options(options);
     options.expert_helper_pcis = {"0000:13:00.0"};
-    rejects(options, "--prefill-mode replay with --expert-helper-pci");
+    rejects(options, "--prefill-mode replay with one --expert-helper-pci");
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    options.prefill_mode = PrefillMode::Full;
+    DeepSeek::validate_options(options); // Pair admission uses the synthetic sysfs role fixture.
+#else
+    options.expert_helper_pcis.emplace_back("0000:16:00.0");
+    rejects(options, "requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
     options.expert_helper_pcis.clear();
     options.prefill_mode.reset();
 
