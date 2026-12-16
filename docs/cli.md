@@ -654,7 +654,8 @@ the DSpark drafter's rings built from them, and the first sampled token. A promp
 to the final super-chunk. An append to a sequence that already holds positions replays its own last
 128 tokens when it has at least that many, and otherwise runs the full forward over the held
 decoder state. With `--kv-ram-system-prompts`, the system prefix completes its own replay at its
-frontier, so the stored entry is the state the cold prefill continues from. Retained lanes, turn
+frontier, so the stored entry is the state the cold prefill continues from. Recovery prefills
+use the same append rules, including that frontier if they start before it. Retained lanes, turn
 checkpoints and RAM/SSD entries hold the replayed state; a turn checkpoint resumes a regenerated
 reply through a one-token forward over the decoder tail's rows, equal to the cold prompt in exact
 arithmetic but not necessarily bit for bit. Expect about half the prefill work for prompts much longer than 128

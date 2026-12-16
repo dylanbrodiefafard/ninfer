@@ -123,6 +123,36 @@ std::optional<std::string> response_format(const std::optional<OutputConstraint>
     throw std::invalid_argument("DeepSeek frontend: unknown output constraint kind");
 }
 
+// A system prefix exists only when the initial system turn (possibly inserted for tools or
+// a response format) is followed immediately by a user turn. The renderer merges adjacent user
+// and tool messages into one user turn; neither kind can hide an intervening non-user turn.
+bool has_system_prefix(const PromptInput& input) noexcept {
+    if (input.messages.empty()) { return false; }
+    const ChatRole first       = input.messages.front().role;
+    const bool explicit_system = first == ChatRole::System || first == ChatRole::Developer;
+    const bool system_extras =
+        !input.options.tool_jsons.empty() ||
+        (input.options.output_constraint &&
+         input.options.output_constraint->kind != OutputConstraintKind::Grammar);
+    const std::size_t user_index = explicit_system ? 1 : 0;
+    if ((!explicit_system && !system_extras) || input.messages.size() <= user_index) {
+        return false;
+    }
+    const ChatRole user = input.messages[user_index].role;
+    return user == ChatRole::User || user == ChatRole::Tool;
+}
+
+std::optional<std::uint32_t> system_prefix_frontier(std::span<const TokenId> tokens,
+                                                    bool has_prefix) {
+    if (!has_prefix) { return std::nullopt; }
+    // Client text never encodes as an added token, so the first user token is the framing.
+    const auto user = std::ranges::find(tokens, fi::kUserToken);
+    if (user == tokens.end()) {
+        throw std::logic_error("DeepSeek frontend: a system prefix without its user turn");
+    }
+    return static_cast<std::uint32_t>(user - tokens.begin());
+}
+
 // Renders and tokenizes a chat input; returns the ids and the data an output session needs.
 PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input) {
     if (!input.options.add_generation_prompt) {
@@ -147,6 +177,7 @@ PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input
     options.drop_thinking    = !input.options.preserve_thinking;
     options.tools            = input.options.tool_jsons;
     options.response_format  = response_format(input.options.output_constraint);
+    const bool system_prefix = has_system_prefix(input);
     const std::vector<fi::EncoderMessage> messages = encoder_messages(std::move(input.messages));
     fi::RenderedPrompt rendered                    = [&] {
         try {
@@ -163,16 +194,8 @@ PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input
     data.token_ids = tokenizer.encode(rendered.text, rendered.literal_spans);
     data.starts_in_reasoning =
         !data.token_ids.empty() && data.token_ids.back() == fi::kThinkOpenToken;
-    data.tools = std::move(options.tools);
-    if (rendered.system_prefix) {
-        // Client text never encodes as an added token, so the first user token is the user
-        // turn's framing.
-        const auto user = std::find(data.token_ids.begin(), data.token_ids.end(), fi::kUserToken);
-        if (user == data.token_ids.end()) {
-            throw std::logic_error("DeepSeek frontend: a system prefix without its user turn");
-        }
-        data.system_prompt_frontier = static_cast<std::uint32_t>(user - data.token_ids.begin());
-    }
+    data.tools                  = std::move(options.tools);
+    data.system_prompt_frontier = system_prefix_frontier(data.token_ids, system_prefix);
     return data;
 }
 
@@ -855,8 +878,11 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
         const auto start = std::chrono::steady_clock::now();
         const std::vector<TokenId> suffix =
             recovery_suffix_tokens(*tokenizer_, *reasoning_open, insert, enable_thinking);
-        auto data       = std::make_unique<PreparedPromptData>();
-        data->token_ids = std::move(prefix);
+        auto data = std::make_unique<PreparedPromptData>();
+        // The splice edits only the generation header and appends feedback. A cold retry
+        // must still complete the system append at the same boundary as the original prompt.
+        data->system_prompt_frontier = system_prefix_frontier(prefix, has_system_prefix(source));
+        data->token_ids              = std::move(prefix);
         data->token_ids.insert(data->token_ids.end(), suffix.begin(), suffix.end());
         static_cast<void>(checked_token_count(data->token_ids.size()));
         data->starts_in_reasoning = enable_thinking;
