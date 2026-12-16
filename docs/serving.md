@@ -716,10 +716,12 @@ than recomputing the affected history. Reasoning-backed retries and tool-free es
 reasoning from the selected proof's trailing cycles. All retries omit the failed attempt from the
 prompt, retain actual tool results and earlier recovery feedback, and reuse only exact matching
 continuations. Qwen and Flash-Next can capture a rewrite image before the potential edits; without
-one, an edit can require a long prefill from an older checkpoint or from scratch. Already
-streamed reasoning and prose remain visible and charged, but rejected calls are never published.
-Tool deltas are emitted only after the terminal attempt is accepted. A novel valid call is not a
-guarantee of progress.
+one, an edit can require a long prefill from an older checkpoint or from scratch. Streamed
+reasoning and prose cannot be retracted, and standard completion usage counts generated tokens
+from every attempt. A replacement still refunds discarded reasoning against both the output and
+thinking allowances, even if it streamed; published answer text and scores stay charged to the
+output allowance. Rejected calls are never published. Tool deltas are emitted only after the
+terminal attempt is accepted. A novel valid call is not a guarantee of progress.
 
 Text-only thinking requests can also retry persistent generated reasoning before a tool call exists.
 Twenty root-token cycle exclusions in one attempt are sufficient to trigger this retry, even when
