@@ -887,9 +887,11 @@ Frontend::copied_reasoning_indices(const PromptInput& input,
     return copied;
 }
 
-void Frontend::strip_intake_reasoning(PromptInput& input) const {
+std::vector<std::size_t> Frontend::intake_reasoning_omissions(const PromptInput& input) const {
+    std::vector<std::size_t> omitted;
     std::vector<std::vector<TokenId>> previous;
-    for (auto& message : input.messages) {
+    for (std::size_t i = 0; i < input.messages.size(); ++i) {
+        const auto& message = input.messages[i];
         if (message.role != ChatRole::Assistant || message.reasoning_content.empty()) { continue; }
         std::string normalized;
         normalized.reserve(message.reasoning_content.size());
@@ -909,20 +911,21 @@ void Frontend::strip_intake_reasoning(PromptInput& input) const {
                 return std::min(prior.size(), ids.size()) >= width &&
                        ReasoningPassages(prior, width).shares_passage(ids);
             })) {
-            message.reasoning_content.clear();
+            omitted.push_back(i);
         }
         previous.push_back(std::move(ids));
     }
+    return omitted;
 }
 
 PreparedPrompt Frontend::prepare(PromptInput input, LoopProgressArms arms) const {
-    if (loop_progress_enabled(arms, LoopProgressArm::StripIntake)) {
-        strip_intake_reasoning(input);
-    }
     const auto start                                 = std::chrono::steady_clock::now();
     const std::optional<OutputConstraint> constraint = input.options.output_constraint;
-    std::shared_ptr<const runtime::GenerationRecoveryContext> recovery =
-        runtime::GenerationRecoveryContext::analyze(input, arms);
+    const auto omitted = loop_progress_enabled(arms, LoopProgressArm::StripIntake)
+                             ? intake_reasoning_omissions(input)
+                             : std::vector<std::size_t>{};
+    auto recovery      = runtime::GenerationRecoveryContext::analyze(input, arms, omitted);
+    for (const auto index : omitted) { input.messages[index].reasoning_content.clear(); }
     auto data = std::make_unique<PreparedPromptData>(encode_chat(*tokenizer_, std::move(input)));
     data->recovery = std::move(recovery);
     // The grammar's reasoning prologue follows the rendered generation header.
@@ -1059,7 +1062,9 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
 
 std::uint32_t Frontend::count_tokens(PromptInput input, LoopProgressArms arms) const {
     if (loop_progress_enabled(arms, LoopProgressArm::StripIntake)) {
-        strip_intake_reasoning(input);
+        for (const auto index : intake_reasoning_omissions(input)) {
+            input.messages[index].reasoning_content.clear();
+        }
     }
     return checked_token_count(encode_chat(*tokenizer_, std::move(input)).token_ids.size());
 }

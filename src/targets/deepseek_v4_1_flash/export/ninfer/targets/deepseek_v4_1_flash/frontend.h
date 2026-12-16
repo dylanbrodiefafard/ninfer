@@ -307,7 +307,8 @@ public:
     }
 
 private:
-    void strip_intake_reasoning(PromptInput& input) const;
+    [[nodiscard]] std::vector<std::size_t>
+    intake_reasoning_omissions(const PromptInput& input) const;
     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer_;
     // Shared by copies; compilation is serialized inside it.
     std::shared_ptr<frontend_internal::TokenGrammarCompiler> grammar_;

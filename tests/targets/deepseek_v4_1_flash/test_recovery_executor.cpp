@@ -70,6 +70,7 @@ void check(bool condition, const std::string& message) {
 struct ScriptPlan {
     rt::RequestPlanSummary fields;
     ninfer::ResolvedSamplingParameters sampling;
+    Tokens suppressed_tokens;
     bool reuse       = false;
     bool cache_write = true;
 
@@ -93,6 +94,7 @@ public:
     std::uint32_t lane_count                          = 1;
     std::uint32_t kv_pages                            = 1;
     bool paged_context                                = false;
+    bool enforce_suppression                          = false;
     std::uint32_t context_capacity                    = kContextCapacity;
     std::vector<Tokens> attempts;
     std::vector<std::vector<std::size_t>> exclusions;
@@ -156,7 +158,10 @@ public:
     [[nodiscard]] ScriptPlan plan_request_base(const ds::PreparedPrompt& prompt,
                                                const rt::ResolvedExecutionOptions& options) const {
         ScriptPlan plan;
-        plan.sampling                  = options.sampling;
+        plan.sampling = options.sampling;
+        const auto suppressed =
+            std::span(options.suppressed_token_ids).first(options.suppressed_token_count);
+        plan.suppressed_tokens.assign(suppressed.begin(), suppressed.end());
         rt::RequestPlanSummary& fields = plan.fields;
         fields.prompt_tokens           = static_cast<std::uint32_t>(prompt.token_ids().size());
         fields.requested_output_tokens = options.requested_output_tokens;
@@ -350,6 +355,7 @@ public:
         state.open           = true;
         state.retained       = false;
         state.cache_write    = plan.cache_write;
+        state.suppressed     = plan.suppressed_tokens;
         state.reserved_pages = plan.fields.admission.main_kv_pages;
         if (!plan.cache_write) {
             state.checkpoint = 0;
@@ -491,9 +497,11 @@ public:
                                    : ninfer::ToolTokenSource::Draft;
     }
 
-    void set_suppressed_tokens_lane(std::uint32_t, std::span<const TokenId>) {}
+    void set_suppressed_tokens_lane(std::uint32_t lane, std::span<const TokenId> tokens) {
+        states_.at(lane).suppressed.assign(tokens.begin(), tokens.end());
+    }
 
-    void clear_suppressed_tokens_lane(std::uint32_t) {}
+    void clear_suppressed_tokens_lane(std::uint32_t lane) { states_.at(lane).suppressed.clear(); }
 
     void set_sampling_lane(std::uint32_t, const ninfer::ResolvedSamplingParameters& sampling) {
         sampling_changes.push_back(sampling);
@@ -750,7 +758,7 @@ private:
     bool fail_next_stats_snapshot_ = false;
 
     struct Lane {
-        Tokens prompt, generated, tokens;
+        Tokens prompt, generated, tokens, suppressed;
         std::size_t checkpoint       = 0;
         std::size_t script           = 0;
         std::size_t cursor           = 0;
@@ -767,7 +775,12 @@ private:
         if (state.cursor >= script.size()) {
             throw std::logic_error("scripted program: the attempt's script ran out");
         }
-        return script[state.cursor++];
+        const auto& token = script[state.cursor++];
+        if (enforce_suppression &&
+            std::ranges::find(state.suppressed, token) != state.suppressed.end()) {
+            throw std::logic_error("scripted program: next token is suppressed");
+        }
+        return token;
     }
 
     void resolve(std::uint32_t lane, std::uint32_t accepted, bool terminal) {
@@ -2699,14 +2712,67 @@ void loop_progress_arms(const ds::Frontend& frontend, const fi::Tokenizer& token
               stripped(m1, 1) && m1.reused[1] == 0 && !m1.prefill_cache_writes[1],
           "M1 nudge must clear proof and nonproof copied history, not unrelated reasoning");
 
-    ScriptProgram cap;
-    cap.attempts         = {copied, thinking_answer};
-    cap.exclusions       = {{body.size() - 2}};
-    const auto cap_retry = run_arm(cap, input, LoopProgressArm::StripRecovery, 20000,
-                                   static_cast<std::uint32_t>(body.size()));
-    check(cap_retry.error.empty() && trigger_count(cap_retry, "repeated_reasoning") == 1 &&
-              stripped(cap, 1),
-          "M1 pre-close clean retry must rewrite even without a rejected batch");
+    const auto cap_body = static_cast<std::uint32_t>(body.size());
+    const auto m1_arm   = ninfer::LoopProgressArms{1}
+                          << static_cast<std::size_t>(LoopProgressArm::StripRecovery);
+    auto empty_history  = input;
+    for (auto& message : empty_history.messages) { message.reasoning_content.clear(); }
+    ScriptProgram no_edit;
+    no_edit.lane_count = no_edit.kv_pages = 2;
+    no_edit.attempts                      = {copied, thinking_answer};
+    no_edit.exclusions                    = {{body.size() - 2}};
+    const auto reused_cap =
+        run_arm(no_edit, empty_history, LoopProgressArm::StripRecovery, 20000, cap_body);
+    check(reused_cap.error.empty() && trigger_count(reused_cap, "repeated_reasoning") == 1 &&
+              no_edit.prefill_cache_writes == std::vector{true, true} &&
+              no_edit.reused ==
+                  std::vector{0U, frontend.prepare(empty_history).summary().prompt_tokens - 1},
+          "M1 pre-close retry with no reasoning to remove keeps its writable turn checkpoint");
+
+    auto next_turn = input;
+    add_poll(next_turn, 4, "Finished.");
+    for (const bool spare : {true, false}) {
+        ScriptProgram program;
+        ScriptProgram::RamProbe ram;
+        ram.peer_submitted.store(true);
+        ram.capture_ready.store(true);
+        ram.peer_script    = 3;
+        program.lane_count = program.kv_pages = spare ? 2 : 1;
+        program.ram                           = spare ? nullptr : &ram;
+        program.attempts                      = {copied, thinking_answer, thinking_answer};
+        program.exclusions                    = {{body.size() - 2}};
+        const auto retry =
+            run(frontend, program, input, rt::ReasoningLimitAction::Close, cap_body, &next_turn, {},
+                20000, CancelRetry::No, ninfer::OutputDelivery::TerminalOnly, m1_arm);
+        check(retry.error.empty() && trigger_count(retry, "repeated_reasoning") == 1 &&
+                  stripped(program, 1) &&
+                  program.prefill_cache_writes == std::vector{true, false, true} &&
+                  program.prefill_lanes ==
+                      (spare ? std::vector{0U, 1U, 0U} : std::vector{0U, 0U, 0U}) &&
+                  program.reused ==
+                      std::vector{0U, 0U, frontend.prepare(input).summary().prompt_tokens - 1} &&
+                  (spare || (ram.captures.load() == 1 && ram.restores == 1)),
+              "M1 pre-close rewrite preserves the original on a spare lane or in RAM: " +
+                  retry.error);
+    }
+
+    auto short_edit                                                       = empty_history;
+    short_edit.messages[short_edit.messages.size() - 2].reasoning_content = "Previous thought.";
+    const auto short_thought   = tokenizer.encode_trusted("Check the current status.");
+    const auto original_tokens = frontend.prepare(short_edit).summary().prompt_tokens;
+    ScriptProgram unfunded_edit;
+    unfunded_edit.paged_context = true;
+    unfunded_edit.kv_pages      = pages_for(original_tokens + 1024);
+    unfunded_edit.attempts      = {concat({short_thought, thinking_answer})};
+    unfunded_edit.exclusions    = {{2}};
+    const auto closed = run_arm(unfunded_edit, short_edit, LoopProgressArm::StripRecovery,
+                                unfunded_edit.kv_pages * kPageTokens - original_tokens + 1,
+                                static_cast<std::uint32_t>(short_thought.size()));
+    check(closed.error.empty() && closed.result.content == "It is still pending." &&
+              closed.result.reasoning_limit.forced_closes == 1 &&
+              trigger_count(closed, "repeated_reasoning") == 0 &&
+              unfunded_edit.prefilled.size() == 1,
+          "an unfunded M1 edit must leave the original lane runnable for the forced close");
 
     ScriptProgram intake;
     intake.attempts = {thinking_answer};
@@ -2719,6 +2785,33 @@ void loop_progress_arms(const ds::Frontend& frontend, const fi::Tokenizer& token
     check(intake_result.error.empty() && !intake.prefilled.empty() &&
               std::ranges::equal(intake.prefilled.front(), expected_intake.token_ids()),
           "M1i keeps the first long reasoning and strips later near-duplicates before encoding");
+
+    auto two_rounds = input;
+    two_rounds.messages.resize(two_rounds.messages.size() - 2);
+    ScriptProgram intake_proof;
+    intake_proof.attempts = {copied, thinking_answer};
+    // The two-round proof compares a passage, not the full lead-in.
+    const auto retained_proof = run_arm(intake_proof, two_rounds, LoopProgressArm::StripIntake);
+    check(retained_proof.error.empty() &&
+              trigger_count(retained_proof, "duplicate_tool_call") == 1 &&
+              intake_proof.prefilled.size() == 2 &&
+              !has(render(intake_proof.prefilled[1]), "Proof turn.") &&
+              has(render(intake_proof.prefilled[1]), "Archived analysis:"),
+          "M1i preserves the two-round proof without putting stripped reasoning back on retry");
+
+    ScriptProgram intake_poll;
+    intake_poll.attempts = {repeat, copied, thinking_answer};
+    const auto intake_m2 = run(
+        frontend, intake_poll, input, rt::ReasoningLimitAction::Close, {}, nullptr, {}, 20000,
+        CancelRetry::No, ninfer::OutputDelivery::TerminalOnly,
+        (ninfer::LoopProgressArms{1} << static_cast<std::size_t>(LoopProgressArm::StripIntake)) |
+            (ninfer::LoopProgressArms{1}
+             << static_cast<std::size_t>(LoopProgressArm::RejectCopiedPoll)));
+    check(intake_m2.error.empty() && trigger_count(intake_m2, "copied_tool_poll") == 1 &&
+              intake_poll.prefilled.size() == 3 &&
+              has(render(intake_poll.prefilled[1]), "Archived analysis:") &&
+              !has(render(intake_poll.prefilled[1]), "Proof turn.") && stripped(intake_poll, 2),
+          "M2 compares with original proof reasoning while both retries render the M1i prompt");
 
     ScriptProgram m2;
     m2.attempts         = {repeat, copied, thinking_answer};
@@ -2752,6 +2845,27 @@ void loop_progress_arms(const ds::Frontend& frontend, const fi::Tokenizer& token
               "the fourth poll's changed result ends the unchanged proof");
     }
 
+    auto batch = input;
+    batch.messages.resize(5);
+    batch.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"queue","parameters":{"type":"object"}}})");
+    for (int i = 1; i <= 5; ++i) {
+        add_poll(batch, i, "Pending.");
+        if (i >= 3) {
+            const auto id = "queue_" + std::to_string(i);
+            batch.messages[batch.messages.size() - 2].tool_calls.push_back(
+                ninfer::ToolCall{.id = id, .name = "queue", .arguments_json = "{}"});
+            auto result         = text_message(ChatRole::Tool, "Two jobs waiting.");
+            result.tool_call_id = id;
+            batch.messages.push_back(std::move(result));
+        }
+    }
+    const auto repeat_batch =
+        concat({Tokens{fi::kThinkCloseToken},
+                tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"status\">\n"
+                                         "</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"queue\">\n"
+                                         "</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
+                Tokens{fi::kEosToken}});
     for (const auto arm : {LoopProgressArm::NudgeProgress, LoopProgressArm::LatestReminder}) {
         ScriptProgram nudge;
         nudge.attempts    = {repeat, thinking_answer};
@@ -2765,6 +2879,21 @@ void loop_progress_arms(const ds::Frontend& frontend, const fi::Tokenizer& token
                        ? has(prompt, "<｜Assistant｜><think><｜latest_reminder｜>Not executed.")
                        : has(prompt, "<tool_result>Not executed. This exact call")),
               "M3/M3r render the same progress notice in the selected native placement");
+
+        ScriptProgram batch_nudge;
+        batch_nudge.attempts    = {repeat_batch, thinking_answer};
+        const auto batch_result = run_arm(batch_nudge, batch, arm);
+        const auto batch_prompt =
+            batch_nudge.prefilled.size() == 2 ? render(batch_nudge.prefilled[1]) : std::string{};
+        const auto first =
+            batch_prompt.find("<tool_result>Not executed. This exact call has already run 5 times");
+        const auto second =
+            batch_prompt.find("<tool_result>Not executed. This exact call has already run 3 times");
+        check(batch_result.error.empty() && !has(batch_prompt, "only when polling") &&
+                  (reminder ? has(batch_prompt, "<｜latest_reminder｜>Not executed. The proposed "
+                                                "calls have already run 5, 3 times")
+                            : first < second && second != std::string::npos),
+              "M3/M3r report each unchanged call's own execution count in batch order");
     }
 
     ScriptProgram m4;
@@ -2786,6 +2915,27 @@ void loop_progress_arms(const ds::Frontend& frontend, const fi::Tokenizer& token
               m5.prefilled.size() == 2 && m5.prefilled.back().back() == fi::kThinkCloseToken &&
               !no_thinking.result.content.empty(),
           "M5 closes the uncapped nudge's prompt header");
+
+    auto schema_poll = input;
+    schema_poll.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{"action":{"type":"string","pattern":"^ready$"}},"required":["action"],"additionalProperties":false}}})");
+    const auto invalid_poll = tokenizer.encode_trusted(
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"check\">\n"
+        "<｜DSML｜ parameter name=\"action\" string=\"true\">wrong</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>");
+    ScriptProgram m5_schema;
+    m5_schema.enforce_suppression = true;
+    m5_schema.attempts = {repeat, concat({invalid_poll, Tokens{fi::kEosToken}}), thinking_answer};
+    const auto resumed_thinking = run_arm(m5_schema, schema_poll, LoopProgressArm::NoNudgeThinking);
+    check(resumed_thinking.error.empty() &&
+              resumed_thinking.result.content == "It is still pending." &&
+              resumed_thinking.result.finish_reason == ninfer::FinishReason::StopToken &&
+              trigger_count(resumed_thinking, "tool_schema_invalid") == 1 &&
+              m5_schema.prefilled.size() == 3 &&
+              m5_schema.prefilled[1].back() == fi::kThinkCloseToken &&
+              m5_schema.prefilled[2].back() == fi::kThinkOpenToken,
+          "M5 then a thinking retry must allow EOS after an immediate reasoning close: " +
+              resumed_thinking.error);
 
     ScriptProgram m6;
     m6.attempts = {repeat, concat({tokenizer.encode_trusted("Fresh thought."), thinking_answer})};

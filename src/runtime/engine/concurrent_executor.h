@@ -1535,7 +1535,7 @@ private:
         const auto cause        = before_close ? std::string_view{"repeated_reasoning"}
                                                : std::string_view{request->recovery_cause};
         const auto reject_retry = [&](std::string_view detail) {
-            if (before_close) {
+            if (before_close && !request->recovery_source_retained) {
                 // No retry was funded. The still-active lane samples its forced close next.
                 request->retry_before_forced_close  = false;
                 request->recovery_pending           = false;
@@ -1599,8 +1599,7 @@ private:
                 copied.erase(duplicates.begin(), duplicates.end());
             }
             force_rewrite =
-                (strip || request->copied_poll_retried) && (edits.any() || !copied.empty());
-            if (before_close && force_rewrite) { execution.cache_write = false; }
+                (strip || request->copied_poll_retried) && context.removes_reasoning(edits, copied);
             if (cause == "tool_loop_nudge" && context.enabled(LoopProgressArm::NoNudgeThinking)) {
                 enable_thinking = false;
             }
@@ -1712,7 +1711,7 @@ private:
         bool isolate_tool_retry = false;
         std::optional<Plan> lane_plan;
         if constexpr (requires { Program::isolate_edited_tool_retries; }) {
-            if (Program::isolate_edited_tool_retries && !before_close &&
+            if (Program::isolate_edited_tool_retries &&
                 (request->edited_tool_retry || !calls.empty() || force_rewrite)) {
                 // A retry with an exact resident suffix can keep the source's turn checkpoint.
                 // Otherwise do not let the edited conversation replace the original cache entry.
@@ -1829,8 +1828,10 @@ private:
             }
             // Terminal peers may have trimmed their pages while waiting to retry, but their
             // entitlements still belong to them. Check both ledgers before reclaiming any pages.
-            if (!post_release_fits(resources, request.get(), {}) ||
-                !recovery_preserves_admission_frontier(*request, resources)) {
+            const bool funded_pre_close = before_close && request->recovery_source_retained;
+            if (!funded_pre_close &&
+                (!post_release_fits(resources, request.get(), {}) ||
+                 !recovery_preserves_admission_frontier(*request, resources))) {
                 reject_retry(kRecoveryKvExhausted);
                 return;
             }
@@ -1838,8 +1839,20 @@ private:
             const bool may_block = nothing_else_runnable();
             RetryDestination dest{lane, RetainedReclaim::Short};
             if (isolate_tool_retry) {
-                dest = fund_edited_tool_retry(lane, resources, !request->edited_tool_retry,
-                                              ancestor, may_block);
+                if (before_close && !funded_pre_close) {
+                    // First fund the replacement without retiring the active source: a shortfall
+                    // must leave it able to sample the forced close. Once funded, its claim
+                    // lasts through any copy needed to preserve the retained source.
+                    dest.reclaim = reclaim_retained_kv(lane, resources, false, may_block, ancestor);
+                    if (dest.reclaim == RetainedReclaim::Fits && reuse_enabled) {
+                        request->recovery_source_retained =
+                            instance_.program->retain_reusable_lane(lane);
+                    }
+                }
+                if (!before_close || request->recovery_source_retained) {
+                    dest = fund_edited_tool_retry(lane, resources, !request->edited_tool_retry,
+                                                  ancestor, may_block);
+                }
             } else {
                 if (!execution.cache_write && lane_retained) {
                     lane_plan = instance_.program->plan_request_for_lane(lane, *spliced, base);
@@ -1896,8 +1909,11 @@ private:
         }
 
         if (before_close) {
+            // A disposable replacement must not consume its source on the same lane.
+            if (!isolate_tool_retry && reuse_enabled && execution.cache_write) {
+                lane_retained = instance_.program->retain_reusable_lane(lane);
+            }
             // Commit the clean retry only after its replacement has KV and output funding.
-            lane_retained = reuse_enabled && instance_.program->retain_reusable_lane(lane);
             request->retry_before_forced_close = false;
             discard_replacement(request);
             request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
@@ -1913,6 +1929,13 @@ private:
             }
             resident  = lane_plan->summary().reusable_prompt_tokens;
             can_admit = forked_retry || instance_.program->can_admit_lane(lane, *lane_plan);
+            if (before_close && !can_admit) {
+                // The full replacement reservation was funded even if the resident plan
+                // cannot reopen this lane. Rebuild rather than exhaust a committed retry.
+                lane_retained = false;
+                resident      = 0;
+                can_admit     = true;
+            }
         }
         auto decision = route_of(true, true, resident, can_admit, 0, 0);
         if (decision.route == RecoveryPrefillRoute::Exhaust) {
@@ -1956,8 +1979,7 @@ private:
         request->tool_history_edits     = edits;
         request->copied_history_turns   = std::move(copied);
         request->copied_poll_retried |= copied_poll;
-        request->plain_retry_reasoning = plain_retry_reasoning;
-        request->edited_tool_retry |= before_close && force_rewrite;
+        request->plain_retry_reasoning    = plain_retry_reasoning;
         request->recovery.attempts        = attempt;
         request->recovery.tool_free_retry = request->tool_escalation;
         set_recovery_outcome(*request,
@@ -1984,6 +2006,10 @@ private:
         request->content_cycle            = {};
         request->guard_repeated_content   = generation_recovery_;
         request->stop_suppression_active  = !request->output.model_stop_tokens_allowed();
+        // The first sampled token can change output mode. Compare its exclusions with
+        // what the replacement prefill installed, not with the abandoned attempt.
+        request->options.execution.suppressed_token_ids   = execution.suppressed_token_ids;
+        request->options.execution.suppressed_token_count = execution.suppressed_token_count;
 
         using Route = RecoveryPrefillRoute;
         switch (decision.route) {

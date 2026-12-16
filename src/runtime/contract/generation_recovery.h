@@ -67,9 +67,11 @@ public:
     // even across separate requests that each affirm the same poll.
     static constexpr std::uint32_t tool_escalation_repeat_count = 6;
     // Null unless the input is a text-only chat with a generation prompt and either thinking
-    // is enabled or a reasoning-free tool proof exists.
+    // is enabled or a reasoning-free tool proof exists. Intake omissions are message indices
+    // in the original input; they change the owned prompt, not the proof.
     [[nodiscard]] static std::shared_ptr<const GenerationRecoveryContext>
-    analyze(const PromptInput& input, LoopProgressArms arms = {});
+    analyze(const PromptInput& input, LoopProgressArms arms = {},
+            std::span<const std::size_t> intake_stripped = {});
 
     [[nodiscard]] bool has_repeated_tool_history() const noexcept { return proved_periods().any(); }
 
@@ -95,9 +97,13 @@ public:
                                            : maximum_attempts;
     }
 
+    // The model-facing history, including any intake omissions. Proofs use the original bodies.
     [[nodiscard]] const PromptInput& input() const noexcept { return input_; }
 
-    // Clears only reasoning covered by the selected trailing proofs.
+    [[nodiscard]] bool removes_reasoning(ToolCycleMask edits,
+                                         std::span<const std::size_t> copied) const;
+
+    // Clears only reasoning covered by the selected trailing proofs or copied passages.
     [[nodiscard]] PromptInput
     without_cycle_reasoning(ToolCycleMask edits, std::span<const std::size_t> copied = {}) const;
 
@@ -128,6 +134,7 @@ private:
 
     struct Proof {
         std::vector<std::size_t> assistants;
+        std::optional<std::string> omitted_next_reasoning;
         std::uint32_t count  = 0;
         ReasoningMatch match = ReasoningMatch::Passage;
     };
