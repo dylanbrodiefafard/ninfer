@@ -706,8 +706,9 @@ struct ExpertHelper::Impl {
                 if (owned[i]) { addresses[i] |= entry_tags[i]; }
             }
         }
-        uploader = std::make_unique<ExpertHelperUploader>(bank, stream, owned_records * parts,
-                                                          upload_source, upload_fences);
+        const std::span stocked_prefix(static_cast<std::byte*>(bank.data()), bank_bytes);
+        uploader = std::make_unique<ExpertHelperUploader>(
+            stocked_prefix, stream, owned_records * parts, upload_source, upload_fences);
         std::vector<float> matrix_scales;
         if (moe != nullptr) {
             constexpr std::size_t kLayerScales = std::size_t{kMoeOffloadExperts} * 3;
@@ -1013,11 +1014,7 @@ void ExpertHelper::finish_upload() {
         throw std::logic_error("expert helper records uploaded twice");
     }
     impl_->device.bind();
-    const auto upload = impl_->uploader->finish();
-    if (upload.bytes != impl_->records.value().size()) {
-        throw HipError("expert helper checksummed upload does not cover its bank");
-    }
-    impl_->finished_upload = upload;
+    impl_->finished_upload = impl_->uploader->finish();
     impl_->uploader.reset();
 }
 

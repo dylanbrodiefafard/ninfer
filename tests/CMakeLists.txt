@@ -1164,6 +1164,9 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     LIBRARIES ninfer_hip_core)
   set_target_properties(ninfer_flash_next_helper_upload_test PROPERTIES LINKER_LANGUAGE CXX)
   set_tests_properties(ninfer_flash_next_helper_upload_test PROPERTIES LABELS hip TIMEOUT 90)
+  add_test(NAME ninfer_expert_helper_upload_cpu_test
+    COMMAND ninfer_flash_next_helper_upload_test --cpu)
+  set_tests_properties(ninfer_expert_helper_upload_cpu_test PROPERTIES LABELS cpu TIMEOUT 10)
 
   ninfer_add_test(ninfer_flash_next_helper_graph_test
     SOURCES targets/test_flash_next_helper_graph.cpp
