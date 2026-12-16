@@ -52,10 +52,10 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
         for (std::size_t bank = 0; bank < count_; ++bank) {
             if (durable[bank][record]) { ++durable_count; }
             if (mirrors[bank].empty() || !mirrors[bank][record]) { continue; }
-            if (!pair || instances_ != ExpertHelperInstances::PerDevice ||
-                !durable[1 - bank][record]) {
+            if (!pair || instances_ != ExpertHelperInstances::PerDevice || durable[bank][record] ||
+                (residency_ == ExpertResidencyMode::Adaptive && !durable[1 - bank][record])) {
                 throw std::invalid_argument(
-                    "expert helper mirror requires a peer owner at record " +
+                    "expert helper mirror has no supported remote owner at record " +
                     std::to_string(record));
             }
             stocked[bank][record] = true;

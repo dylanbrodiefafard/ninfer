@@ -28,7 +28,7 @@ static_assert(kPairThreads >= kIqPartitionMaxTokens && kPairThreads / 32 >= iq_p
 // One CTA computes the assignment for at most 128 columns and 192 experts. A thread gathers one
 // column's routes into shared per-expert incidence masks, and warp ballots form each bank's column
 // reach. After a block barrier, threads rank active mirrored experts from those masks. The
-// block sorts the helper and primary candidates together; lane 0 scans them and emits
+// block sorts both possible move keys per expert together; lane 0 scans them and emits
 // the three 16-byte-aligned mask planes. At 256 threads the sort pads its last 128 keys
 // with sentinels; the prefix scan sees only the first 384. No pass rereads the route array.
 template <int kThreads>
@@ -97,16 +97,16 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
         const int key_index = thread + i * kThreads;
         keys[i]             = pair::kUnusedKey;
         if (key_index >= kPairKeys) { continue; }
-        const bool to_p  = key_index >= kIqExpertsPerLayer;
-        const int expert = key_index % kIqExpertsPerLayer;
-        int side         = -1;
+        const bool second = key_index >= kIqExpertsPerLayer;
+        const int expert  = key_index % kIqExpertsPerLayer;
+        int side          = -1;
         if (pair::any_column(round, expert)) {
             side    = pair::owner(eligibility, expert);
-            keys[i] = pair::candidate(round, eligibility, cost, expert, side, to_p);
+            keys[i] = pair::candidate(round, eligibility, cost, expert, side, second);
         }
         mirrored |= keys[i] != pair::kUnusedKey;
         // kIqExpertsPerLayer is warp-aligned, so all lanes agree on this branch.
-        if (!to_p) {
+        if (!second) {
             for (int card = 0; card < 3; ++card) {
                 const auto active = __ballot_sync(0xffffffffU, side == card);
                 if (lane == 0 && active != 0) { atomicAdd(&round.active[card], __popc(active)); }

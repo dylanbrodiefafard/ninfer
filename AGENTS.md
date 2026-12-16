@@ -148,20 +148,28 @@ FP32 dense tensors, run with int8 activations quantized per 32. It requires its 
 Engram table (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the highest-
 ranked rows in unlocked host RAM. Each routed record has exactly one durable copy, in a primary
 slot, a bank of its optional `--expert-helper-pci` gfx1201 helpers (HIP-enabled build) or a
-startup-pinned host tail. Startup placement balances the participating GPUs' modelled busy times.
-Residency is static by default; `--expert-residency adaptive` in the HIP-enabled zero- and
+startup-pinned host tail. Startup placement balances the participating GPUs' modelled busy times from compiled,
+recency-weighted served decode/verification lookups. Static pair residency packs both helper
+banks' remaining budget with copies of records owned by another GPU, ordered by expected service
+relieved at the durable owner per encoded byte and skipping records that do not fit. Each decode/verify layer starts from its
+durable assignment and picks the directed prefix of eligible active copies that most reduces the
+modelled maximum busy time, or keeps the durable assignment. The model prices distinct record
+reads, compact packet columns and first-packet service with each side's link costs. Prefill
+never uses copies. Residency is static by default; `--expert-residency adaptive` in the HIP-enabled zero- and
 one-helper layouts exchanges same-class records between pinned RAM and either GPU's fixed slots
 at settled boundaries, following volume-decayed counts of distinct routed records per
 decode/verification forward. The intended deployment uses the 5090 and two R9700s. Its
 unqualified no-tail adaptive candidate exchanges same-class records between the three cards via
-pinned staging and refills peer mirrors using the same traffic counts. Two-helper execution
+pinned staging and refills peer mirrors using live traffic counts. Adaptive placement and its
+volume-decayed policy share the served prior; adaptive helper mirrors remain peer-only.
+Two-helper execution
 starts only on independent paths of at least Gen4 x8 primary and hot and Gen4 x4 cold capacity and is not
 yet hardware-qualified (plans/deepseek-v4.1-flash.md Section 8.4). The experimental opt-in
 `--expert-flex-mirrors` lends wholly unreserved KV extents to primary copies of helper records
 with static helper residency or the adaptive pair candidate. KV admission retires those copies
 before mapping the pages. A retained lane keeps its frontier pages mapped; closing or trimming a
-lane lends only whole free extents after their last KV accesses. Prefill uses only durable records. With a helper, earlier traffic can
-change which records contribute to its BF16 partial, so greedy output need not repeat. Decode
+lane lends only whole free extents after their last KV accesses. Prefill uses only durable records. With helpers, different batch shapes or earlier traffic can change which records contribute
+to a BF16 partial, so greedy output need not repeat. Decode
 and verification exchange each layer's helper routes through the decode mailbox; prefill sends
 every sub-chunk through the DMA ring. The primary retains everything else and all request
 state. Each helper returns its FP32 partial rounded to BF16. On the pair, DMA prefill adds Hot

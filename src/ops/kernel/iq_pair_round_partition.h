@@ -16,14 +16,13 @@ namespace ninfer::ops::detail::iq_pair {
 #    define NINFER_IQ_PAIR_HD
 #endif
 
-inline constexpr int kColumnWords        = kIqPartitionMaxTokens / 32;
-inline constexpr int kStride             = kIqPairMaskStrideWords;
-inline constexpr auto kUnusedKey         = std::numeric_limits<std::uint32_t>::max();
-inline constexpr int kDirectionShift     = 30;
-inline constexpr std::int32_t kDeltaBias = kIqPartitionMaxTokens * kIqPairMaxColumnNs;
-static_assert((2U * kDeltaBias << 8) < (1U << kDirectionShift) && kIqExpertsPerLayer <= 256);
-static_assert(((3U << kDirectionShift) | (2U * kDeltaBias << 8) | (kIqExpertsPerLayer - 1U)) <
-              kUnusedKey);
+inline constexpr int kColumnWords = kIqPartitionMaxTokens / 32;
+inline constexpr int kStride      = kIqPairMaskStrideWords;
+inline constexpr auto kUnusedKey  = std::numeric_limits<std::uint32_t>::max();
+// Helper-to-helper deltas are signed; directions involving Primary are one-sided. Give
+// the former two buckets each so every exact delta and expert ID fit a 32-bit sort key.
+inline constexpr int kDeltaSpan = 1 + kIqPartitionMaxTokens * kIqPairMaxColumnNs;
+static_assert((8U * kDeltaSpan - 1U) < (1U << 24) && kIqExpertsPerLayer <= 256);
 
 // Column incidence is exact even when the same expert occurs twice in a single column.
 struct Round {
@@ -81,28 +80,49 @@ helper_cost(const IqPairRoundCost& cost, int bank) {
     return bank == 0 ? cost.hot : cost.cold;
 }
 
-// At most two keys per active expert. The high bits group the four move directions;
-// the low byte resolves equal wire deltas by ID. A move to P adds no packet columns.
+// Directions in tie order: Hot→Cold, Cold→Hot, Hot→Primary, Cold→Primary,
+// Primary→Hot, Primary→Cold. Primary has no packet of its own.
+[[nodiscard]] NINFER_IQ_PAIR_HD inline int source(int direction) {
+    return direction < 4 ? 1 + (direction & 1) : 0;
+}
+
+[[nodiscard]] NINFER_IQ_PAIR_HD inline int destination(int direction) {
+    if (direction < 2) { return 2 - direction; }
+    return direction < 4 ? 0 : direction - 3;
+}
+
+[[nodiscard]] NINFER_IQ_PAIR_HD inline std::uint32_t direction_begin(int direction) {
+    const int bucket = direction < 2 ? 2 * direction : direction + 2;
+    return static_cast<std::uint32_t>(bucket * kDeltaSpan) << 8;
+}
+
+[[nodiscard]] NINFER_IQ_PAIR_HD inline int direction_of(std::uint32_t key) {
+    const int bucket = static_cast<int>((key >> 8) / kDeltaSpan);
+    return bucket < 4 ? bucket / 2 : bucket - 2;
+}
+
+// At most two keys per active expert. The high bits group the directions; the low byte
+// resolves equal wire deltas by ID.
 [[nodiscard]] NINFER_IQ_PAIR_HD inline std::uint32_t candidate(const Round& round,
                                                                const std::uint32_t* eligibility,
                                                                const IqPairRoundCost& cost,
-                                                               int expert, int side, bool to_p) {
-    if (side == 0) { return kUnusedKey; }
+                                                               int expert, int side, bool second) {
+    const int dir   = side == 0 ? 4 + static_cast<int>(second) : side - 1 + 2 * second;
+    const int dst   = destination(dir) - 1;
     const int src   = side - 1;
-    const int dst   = 1 - src;
-    const int plane = to_p ? kIqPairPrimaryCopyPlane : 2 + dst;
+    const int plane = dst < 0 ? kIqPairPrimaryCopyPlane : 2 + dst;
     if (!contains(eligibility + std::ptrdiff_t{plane} * kStride, expert)) { return kUnusedKey; }
     int added   = 0;
     int removed = 0;
     for (int word = 0; word < kColumnWords; ++word) {
         const auto columns = round.columns[expert][word];
-        if (!to_p) { added += pop(columns & ~round.reached[dst][word]); }
-        removed += pop(columns & round.single[src][word]);
+        if (dst >= 0) { added += pop(columns & ~round.reached[dst][word]); }
+        if (src >= 0) { removed += pop(columns & round.single[src][word]); }
     }
-    const auto delta = added * static_cast<int>(helper_cost(cost, dst).column_ns) -
-                       removed * static_cast<int>(helper_cost(cost, src).column_ns);
-    const auto dir   = static_cast<std::uint32_t>(src + (to_p ? 2 : 0));
-    return (dir << kDirectionShift) | (static_cast<std::uint32_t>(delta + kDeltaBias) << 8) |
+    const int delta = (dst >= 0 ? added * static_cast<int>(helper_cost(cost, dst).column_ns) : 0) -
+                      (src >= 0 ? removed * static_cast<int>(helper_cost(cost, src).column_ns) : 0);
+    const int rank  = (dir < 4 ? kDeltaSpan - 1 : 0) + delta;
+    return (direction_begin(dir) + (static_cast<std::uint32_t>(rank) << 8)) |
            static_cast<std::uint32_t>(expert);
 }
 
@@ -139,30 +159,36 @@ helper_cost(const IqPairRoundCost& cost, int bank) {
     int next = 0;
     while (next < key_count && keys[next] != kUnusedKey) {
         const int begin        = next;
-        const auto direction   = keys[next] >> kDirectionShift;
-        const int src          = static_cast<int>(direction & 1U);
-        const int dst          = 1 - src;
-        const bool to_p        = direction >= 2;
+        const int direction    = direction_of(keys[next]);
+        const auto end_key     = direction_begin(direction + 1);
+        const int src          = source(direction);
+        const int dst          = destination(direction);
         std::uint32_t active[] = {round.active[0], round.active[1], round.active[2]};
         std::uint32_t reach[]  = {original[0], original[1]};
-        std::uint32_t destination[kColumnWords];
-        for (int word = 0; word < kColumnWords; ++word) {
-            destination[word] = round.reached[dst][word];
+        std::uint32_t reached[kColumnWords];
+        if (dst != 0) {
+            for (int word = 0; word < kColumnWords; ++word) {
+                reached[word] = round.reached[dst - 1][word];
+            }
         }
-        for (int col = 0; col < tokens; ++col) { remaining[col] = round.degree[src][col]; }
+        if (src != 0) {
+            for (int col = 0; col < tokens; ++col) { remaining[col] = round.degree[src - 1][col]; }
+        }
         do {
             const auto expert = keys[next] & 255U;
-            --active[src + 1];
-            ++active[to_p ? 0 : dst + 1];
+            --active[src];
+            ++active[dst];
             for (int word = 0; word < kColumnWords; ++word) {
                 auto columns = round.columns[expert][word];
-                if (!to_p) {
-                    reach[dst] += static_cast<std::uint32_t>(pop(columns & ~destination[word]));
-                    destination[word] |= columns;
+                if (dst != 0) {
+                    reach[dst - 1] += static_cast<std::uint32_t>(pop(columns & ~reached[word]));
+                    reached[word] |= columns;
                 }
-                for (; columns != 0; columns &= columns - 1U) {
-                    const int col = 32 * word + first_bit(columns);
-                    if (--remaining[col] == 0) { --reach[src]; }
+                if (src != 0) {
+                    for (; columns != 0; columns &= columns - 1U) {
+                        const int col = 32 * word + first_bit(columns);
+                        if (--remaining[col] == 0) { --reach[src - 1]; }
+                    }
                 }
             }
             const auto ns = score(cost, active, reach, round.mapped);
@@ -171,8 +197,7 @@ helper_cost(const IqPairRoundCost& cost, int bank) {
                 best_ns = ns;
                 best    = {begin, next - begin};
             }
-        } while (next < key_count && keys[next] != kUnusedKey &&
-                 (keys[next] >> kDirectionShift) == direction);
+        } while (next < key_count && keys[next] < end_key);
     }
     return best;
 }
@@ -188,18 +213,24 @@ NINFER_IQ_PAIR_HD inline void write_partition(const std::uint32_t* eligibility,
         partition[kStride + word]     = hot;
         partition[2 * kStride + word] = cold;
     }
+    if (best.count == 0) { return; }
+    const auto dir = direction_of(keys[best.begin]);
+    const auto src = source(dir);
+    const auto dst = destination(dir);
     for (int k = best.begin; k < best.begin + best.count; ++k) {
-        const auto key    = keys[k];
-        const auto expert = key & 255U;
+        const auto expert = keys[k] & 255U;
         const auto word   = expert / 32;
         const auto bit    = std::uint32_t{1} << (expert % 32);
-        const auto dir    = key >> kDirectionShift;
-        const auto src    = 1U + (dir & 1U);
-        partition[src * kStride + word] |= bit;
-        if (dir >= 2) {
+        // The primary plane is inclusion; helper planes are exclusion.
+        if (src == 0) {
+            partition[word] &= ~bit;
+        } else {
+            partition[static_cast<unsigned>(src) * kStride + word] |= bit;
+        }
+        if (dst == 0) {
             partition[word] |= bit;
         } else {
-            partition[(3U - src) * kStride + word] &= ~bit;
+            partition[static_cast<unsigned>(dst) * kStride + word] &= ~bit;
         }
     }
 }

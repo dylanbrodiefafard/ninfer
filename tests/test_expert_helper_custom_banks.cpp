@@ -77,10 +77,13 @@ int main() {
         durable[0][1] = true;
         durable[1][5] = true;
         Banks mirrors{std::vector<bool>(records), std::vector<bool>(records)};
-        mirrors[0][5]     = true;
-        mirrors[1][1]     = true;
-        const auto reject = [&](const Banks& owners, const Banks& copies) {
-            eo::ExpertHelperSet set(model, options, nullptr);
+        mirrors[0][5]      = true;
+        mirrors[1][1]      = true;
+        auto adaptive      = options;
+        adaptive.residency = eo::ExpertResidencyMode::Adaptive;
+        const auto reject  = [&](const eo::ExpertHelperSetOptions& setup, const Banks& owners,
+                                 const Banks& copies) {
+            eo::ExpertHelperSet set(model, setup, nullptr);
             bool threw = false;
             try {
                 set.place(model, owners, copies, reserves, source, fences);
@@ -90,18 +93,22 @@ int main() {
         };
         auto overlap  = durable;
         overlap[1][1] = true;
-        reject(overlap, mirrors);
-        auto no_owner  = mirrors;
-        no_owner[0][7] = true;
-        reject(durable, no_owner);
+        reject(options, overlap, mirrors);
+        auto local_copy  = mirrors;
+        local_copy[0][1] = true;
+        reject(options, durable, local_copy);
+        auto primary_copy  = mirrors;
+        primary_copy[0][7] = true;
+        reject(adaptive, durable, primary_copy);
 
-        // The physical bank must contain both records on both devices, while all other
-        // records remain absent there. This overlap represents verified copies, not owners.
+        // Static banks can stock a primary record as well as the peer's.
         eo::ExpertHelperSet set(model, options, nullptr);
-        set.place(model, durable, mirrors, reserves, source, fences);
+        set.place(model, durable, primary_copy, reserves, source, fences);
         auto both = durable[0];
         both[5]   = true;
-        require(allocation.banks == Banks{both, both} && allocation.reserves == reserves &&
+        auto hot  = both;
+        hot[7]    = true;
+        require(allocation.banks == Banks{hot, both} && allocation.reserves == reserves &&
                     allocation.source.data() == source.data() &&
                     allocation.source.size() == source.size() && allocation.fences == fences,
                 "symmetric mirrors did not yield both physical banks and shared upload fences");
@@ -110,9 +117,7 @@ int main() {
         control.place(model, durable, no_mirrors, reserves, source, fences);
         require(allocation.banks == durable && allocation.spare_bytes == 0,
                 "the static control acquired extra records or movement spares");
-        auto adaptive      = options;
-        adaptive.residency = eo::ExpertResidencyMode::Adaptive;
-        const auto spare   = eo::expert_record_bytes(model, 1);
+        const auto spare = eo::expert_record_bytes(model, 1);
         eo::ExpertHelperSet pair(model, adaptive, nullptr);
         pair.place(model, durable, mirrors, reserves, source, fences, spare);
         require(allocation.banks == Banks{both, both} && allocation.spare_bytes == spare,
