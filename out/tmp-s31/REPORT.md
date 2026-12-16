@@ -85,9 +85,8 @@ sanitizer jobs were run for S31.
   progress and fail locally on timeout. The paired suite runs serially, with static residency
   and replay+DSpark enabled regardless of the inherited environment.
 - Both fused mailbox publishers now force Primary-to-Hot and Primary-to-Cold and check exact
-  packet IDs, Primary inclusion and the FP32 joined result. The real-artifact P5 gate must also
-  observe a Primary-owned record in a joined helper packet and pass the route floor for the
-  affected rounds against a matched durable-only logit reference.
+  packet IDs, Primary inclusion and the FP32 joined result. Brief 2 also added a durable-only
+  logit floor for real stocked copies; [Brief 3](#brief-3) replaces that criterion.
 - The served comparison uses replay prefill and 2,970,000 KV tokens on both arms. The CPU packing
   fixture credits only one further 8 MiB reduction from the measured 2.99M replay allocation,
   giving 17,632,606,208 usable Primary bytes. Both the 17,626,152,960-byte control map and the S31
@@ -102,3 +101,45 @@ With all GPU visibility variables empty and the local artifact available for hos
 diagnostics and zero failed runs across 54 translation units. Ruff, Python compilation,
 `git diff --check`, and the gate's `--dry-run` passed. No GPU test, sanitizer, live server, or ABBA run was started; both static
 qualification and adaptive hardware coverage remain pending.
+
+## Brief 3
+
+**Diagnosis: (b), the stocked-copy logit floor was not a valid oracle.** On the RTX 5090 and two
+R9700s, S31 P5 used the failed gate's 16 teacher-forced random-token lanes (512 + 8 × lane prompt
+tokens, 16 decode steps), GSQ-RCO Coder DSpark weights, replay prefill and 2,970,000 KV tokens. The
+control disabled copies and used S31's supported interleaved Hot/Cold placement: exactly the
+same 2,486 Primary records and 2,598 durable moves between the helpers. Scoring the same 176 rows
+(the 11 decode steps in which the copy arm sent a Primary record), both versus ranked durable-only:
+
+| Comparison | Top-1 | Mean KL | Max KL | Max absolute logit delta |
+| --- | ---: | ---: | ---: | ---: |
+| Ranked stocked dispatch vs. ranked durable | 159/176 (90.34%) | 0.01554 | 0.6361 | 6.75 |
+| Interleaved durable vs. ranked durable | 154/176 (87.50%) | 0.02524 | 1.3518 | 9.3125 |
+
+The stock-free control diverged more even though no Primary record changed sides. Both assignments
+legitimately change which terms are grouped before BF16 rounding and FP32 join; the control
+also changes the durable prefill split. It does not isolate BF16 rounding from re-association.
+Ranked durable's mean top-token probability was 3.10%; its mean top-two margin was 0.548 logits
+across the 176 rows, and 0.118 on the 17 stock-dispatch argmax changes. The old check failed even
+at P5's rounded 95% top-1 floor (the source P3 floor was 96.4%).
+
+**Replacement oracle.** P5 checks each bank's compact ID plane against the full router columns,
+including stocked eligibility and cross-bank uniqueness. For every column carrying a copy, it
+replays the exact A8 operands and route weights on the same helper using a scratch bank populated
+by the expert ID's two artifact planes, not the service bank's slot offsets or address table.
+The standalone Op has the same defined per-column BF16 result regardless of packet width; the
+oracle is exact at that boundary and does not reuse the mailbox importer or response path. The
+focused stage passed in 55 seconds: Hot/Cold sent **41 / 2** Primary-owned routes and matched
+**3,572 / 2** copy-bearing BF16 columns bit-for-bit (including peer copies). Startup checked the
+packed uploads and device table, while the original dispatch stage passed the exact mask,
+compaction and Hot-then-Cold FP32 join tests under CUDA memcheck and racecheck. No inference math
+or placement policy was changed.
+
+`/build/deepseek-s31` rebuilt with `nice -n 19 -j 4` in `ninfer-builder-dual-gpu`; all 29 CPU
+CTests passed with the local artifact and GPUs hidden. Clang-tidy 22.1.8 reported zero diagnostics
+and zero failed runs on 47 translation units. Python compilation, the offline gate preflight and
+the commit checks passed.
+
+**Rerun `gpu_gate.py --run` when the hardware is available.** The earlier run ended before the
+Engine and served ABBA stages. Brief 3 ran only the focused control and stocked-copy stage; it did
+not run the full gate or touch production.

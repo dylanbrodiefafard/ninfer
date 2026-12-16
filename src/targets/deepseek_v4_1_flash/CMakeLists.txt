@@ -80,4 +80,9 @@ if(BUILD_TESTING)
   target_link_libraries(ninfer_deepseek_v4_1_flash_p5
     PRIVATE ninfer_deepseek_v4_1_flash ninfer_target_startup)
   ninfer_internal_includes(ninfer_deepseek_v4_1_flash_p5)
+  if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+    target_sources(ninfer_deepseek_v4_1_flash_p5 PRIVATE
+      ${PROJECT_SOURCE_DIR}/tools/parity/deepseek_v4_1_flash/stocked_copy_replay.cpp)
+    target_link_libraries(ninfer_deepseek_v4_1_flash_p5 PRIVATE ninfer_hip_ops hip::host)
+  endif()
 endif()

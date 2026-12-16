@@ -21,6 +21,15 @@ namespace ninfer::runtime::expert_offload {
 struct ExpertOffloadModel;
 struct ExpertSlotPlan;
 
+// Borrowed operands and BF16 result of a settled A8 mailbox packet, in compact-column order.
+struct JoinedA8Packet {
+    std::span<const std::int8_t> codes;
+    std::span<const float> scales;
+    std::span<const std::int32_t> ids;
+    std::span<const float> weights;
+    std::span<const ExpertDecodeResult> partial;
+};
+
 struct ExpertHelperMemory {
     std::size_t free_at_start_bytes = 0, reserve_bytes = 0;
     std::size_t record_bytes = 0, nonrecord_device_bytes = 0;
@@ -155,6 +164,7 @@ public:
                  HelperPipeline pipeline, const ExpertSideTable& sides,
                  ExpertResidencyMode residency, ExpertDecodeStorage decode, void* cuda_stream);
     [[nodiscard]] ExpertHelperRole role() const noexcept;
+    [[nodiscard]] std::string_view pci() const noexcept;
     // This helper's bank budget for planning, with registration_bytes of helper VRAM held for
     // the RAM pool's registration: the free VRAM at construction less foreign use and that
     // registration, at most the device's total VRAM less a fixed 768 MiB (one allocation larger
@@ -353,10 +363,10 @@ public:
     void launch_round();
     [[nodiscard]] bool join_helper_streams() noexcept;
     void finish_round();
-    // Qualification: compact request IDs (including -1 for omitted routes) of `layer` from
-    // the last joined, unsplit decode round. Borrowed until the next round begins. Throws on a
-    // wrong boundary, malformed packet, or out-of-range layer.
-    [[nodiscard]] std::span<const std::int32_t> joined_decode_ids(std::uint32_t layer) const;
+    // Qualification: the request and response of `layer` from the last joined, unsplit A8
+    // decode round. Borrowed until the next round begins. Throws on a wrong boundary, malformed
+    // packet, or out-of-range layer.
+    [[nodiscard]] JoinedA8Packet joined_a8_packet(std::uint32_t layer) const;
     // Both cards' timing of the last decode round finish_round joined, of `shape` (its rows,
     // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
     // mailbox views wrote), demand `tail` and event span replay_ms, with the mailbox's HIP stamps,

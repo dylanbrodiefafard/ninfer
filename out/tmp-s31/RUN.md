@@ -46,7 +46,7 @@ locks quarantined until cleanup completes.
 | Stage | Hard cap | Evidence |
 | --- | ---: | --- |
 | Dispatch | 6 min | Candidate partition and fused mailbox GPU oracles under memcheck and racecheck; both fused publishers must move Primary records to Hot and to Cold |
-| Stocked copy | 5 min | Candidate P5, real static ranked banks: identical teacher-forced replay-prefilled batches with durable-only and copy dispatch; require actual Primary-owned IDs in joined helper packets, and their rounds' logits within the P5 route floor of the durable reference |
+| Stocked copy | 5 min | Candidate P5, real static ranked banks and teacher-forced replay-prefilled decode: check joined compact IDs against router columns, require Primary-to-helper coverage, and match each copy-bearing BF16 partial bitwise against same-packet replay with a fresh artifact bank |
 | Engine suite | 37 min | Candidate pair: base, RAM/SSD KV tiers, prefill scheduling, DSpark logprobs, replay; require all five CTests to pass, not skip |
 | A1 → B1 → B2 → A2 | 10 min per leg | One fresh server per leg; five concurrency cells each for code and prose |
 | Compare | 1 min | Per-leg summary and paired results; any incomplete cell leaves the gate pending |
@@ -56,8 +56,10 @@ scheduling. The stage deadlines reserve time for shutdown. The Engine gate sets 
 addresses, unsets `NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE`, forces
 `NINFER_DEEPSEEK_V4_1_FLASH_REPLAY_DSPARK=1` and uses `ctest --parallel 1`. Its exact CTest selection,
 artifact paths, device filters, and commands are in [`gpu_gate.py`](gpu_gate.py). Only the candidate runs the Engine tests. They exercise the pair
-with real weights, including durable-only prefill. The Op gate separately validates publication
-and partition masks; no cross-placement greedy bit-identity assertion is made.
+with real weights, including durable-only prefill. The Op gate independently checks exact
+publication, partition/column maps and FP32 join order. The stocked-copy gate isolates the bank
+and response path at the same assignment and BF16 boundary, not the logits of two different
+assignments. No cross-placement greedy agreement is required.
 
 ## Served comparison
 
