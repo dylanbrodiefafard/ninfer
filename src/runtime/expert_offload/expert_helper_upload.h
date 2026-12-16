@@ -10,6 +10,14 @@
 #include <vector>
 
 namespace ninfer::runtime::expert_offload {
+struct ExpertUploadPart {
+    std::size_t offset = 0, bytes = 0;
+};
+
+// Verifies that the received parts cover exactly the stocked bytes, in any upload order.
+// Throws std::invalid_argument for a gap, overlap or out-of-prefix part.
+void verify_stocked_upload(std::span<const ExpertUploadPart> parts, std::size_t stocked_bytes);
+
 struct ExpertHelperUploadStats {
     std::size_t bytes = 0, parts = 0;
     // Wall time from the uploader's construction to the end of finish(): the whole record pass
@@ -21,7 +29,8 @@ struct ExpertHelperUploadStats {
 /**
  * Streams the parts of exact immutable expert records (whole records, or the separately stored
  * planes of one) into one helper bank, in any order and from any thread, by DMA straight from the
- * caller's host bytes.
+ * caller's host bytes. `destination` is the packed, stocked prefix of the device allocation;
+ * any reserved tail is outside the span and is neither written nor checksummed.
  *
  * `source` is the host region every record handed to add() lies in (the loader's read slots). The
  * caller registers it with HIP (HipHostRegistration) before constructing the uploader and keeps
@@ -35,7 +44,8 @@ struct ExpertHelperUploadStats {
  * recorded after the add() has completed: fence(key) records event `key` (< fences) after every
  * copy queued so far, and wait_fence(key) blocks until those copies have finished. finish() joins
  * the stream and requires the independently computed CPU and GPU checksums of every record to agree
- * and the destinations to be disjoint. No staging copy, host-store registration, repacking or codec
+ * and the parts to cover the entire prefix exactly once. No staging copy, host-store registration,
+ * repacking or codec
  * conversion.
  *
  * Invalid geometry, a source outside the region, a repeated ordinal or an unfinished upload throw
@@ -49,8 +59,8 @@ struct ExpertHelperUploadStats {
  */
 class ExpertHelperUploader {
 public:
-    ExpertHelperUploader(HipBuffer& destination, const HipStream& stream, std::size_t parts,
-                         std::span<std::byte> source, std::size_t fences);
+    ExpertHelperUploader(std::span<std::byte> destination, const HipStream& stream,
+                         std::size_t parts, std::span<std::byte> source, std::size_t fences);
     ~ExpertHelperUploader();
     ExpertHelperUploader(const ExpertHelperUploader&)            = delete;
     ExpertHelperUploader& operator=(const ExpertHelperUploader&) = delete;
@@ -72,12 +82,7 @@ public:
     [[nodiscard]] ExpertHelperUploadStats finish();
 
 private:
-    struct Placement {
-        std::size_t offset = 0, bytes = 0;
-        bool added = false;
-    };
-
-    HipBuffer& destination_;
+    std::span<std::byte> destination_;
     const HipStream& stream_;
     std::span<std::byte> source_;
     std::vector<HipEvent> fences_;
@@ -85,7 +90,7 @@ private:
     HipBuffer device_checksums_;
     HipPinnedBuffer checksums_;
     std::vector<std::uint64_t> expected_;
-    std::vector<Placement> placements_;
+    std::vector<ExpertUploadPart> placements_;
     std::size_t added_ = 0;
     bool poisoned_     = false;
     std::chrono::steady_clock::time_point started_;
