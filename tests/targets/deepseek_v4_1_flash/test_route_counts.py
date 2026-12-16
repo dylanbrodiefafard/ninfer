@@ -1,0 +1,66 @@
+"""Served route-profile conversion, through the same CLI used to compile the prior."""
+
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parents[3] / "tools/convert/deepseek_v4_1_flash/route_counts.py"
+
+
+class RouteCountsTest(unittest.TestCase):
+    def snapshot(self, start, sequence, timestamp, first, second):
+        directory = self.root / start
+        directory.mkdir(exist_ok=True)
+        path = directory / f"routes-{sequence:06d}-{timestamp}.json"
+        counts = [[0] * 192 for _ in range(40)]
+        counts[0][:2] = [first, second]
+        counts[-1][-1] = first
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "identity": {"model_id": "deepseek-v4.1-flash", "weights_id": "gsq-rco-coder"},
+                    "decode_lookups": counts,
+                    "rounds": 100,
+                }
+            )
+        )
+        return path
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.output = self.root / "counts.h"
+
+    def compile(self, *profiles):
+        args = [sys.executable, "-I", str(TOOL), "--output", str(self.output)]
+        for path in profiles:
+            args += ["--profile", str(path)]
+        return subprocess.run(args, check=False, capture_output=True, text=True, timeout=10)
+
+    def test_latest_snapshot_and_recency(self):
+        newest = self.snapshot("new", 0, 200_000, 1, 10)
+        older = self.snapshot("old", 0, 100_000, 8, 1)
+        latest_of_old = self.snapshot("old", 1, 113_600, 10, 4)
+        completed = self.compile(newest, older.parent)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        header = self.output.read_text()
+        self.assertNotIn(str(older), header)
+        self.assertIn(f"{latest_of_old}\n//   100 rounds, weight=0.500000", header)
+        counts = list(map(int, re.findall(r"(\d+)ULL,", header)))
+        self.assertEqual(counts, [6, 12] + [0] * (40 * 192 - 3) + [6])
+
+    def test_rejects_duplicate_and_invalid_counts(self):
+        older = self.snapshot("one", 0, 100_000, 1, 0)
+        newer = self.snapshot("one", 1, 100_010, 10, 0)
+        self.assertIn("one cumulative snapshot", self.compile(older, newer).stderr)
+        invalid = self.snapshot("two", 0, 100_020, -1, 0)
+        self.assertIn("not a version-1", self.compile(invalid).stderr)
+        self.assertFalse(self.output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
