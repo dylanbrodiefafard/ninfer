@@ -138,7 +138,8 @@ void check_pair_ownership(const ds::PairExpertPlacement& pair, const Inventory& 
     const auto plan  = ds::make_expert_placement_plan(pair);
     const auto table = ds::expert_ownership(plan, 2);
     std::array<std::uint64_t, 3> next_offset{}, durable_bytes{};
-    std::array<std::int32_t, 2> next_request{};
+    const auto schedules = ds::prefill_schedules(table);
+    std::array<std::array<std::uint32_t, 2>, 3> next_request{};
     for (std::size_t layer = 0; layer < inventory.size(); ++layer) {
         std::array<bool, 2> present{};
         for (std::size_t expert = 0; expert < ds::kExperts; ++expert) {
@@ -171,30 +172,40 @@ void check_pair_ownership(const ds::PairExpertPlacement& pair, const Inventory& 
             }
         }
         for (std::size_t bank = 0; bank < table.banks.size(); ++bank) {
-            const auto expected =
-                present[bank] ? next_request[bank]++ : ds::ExpertOwnership::kNoRequest;
-            require(table.banks[bank].requests[layer] == expected, "wrong per-bank prefill index");
+            for (std::size_t phase = 0; phase < schedules.size(); ++phase) {
+                const bool in_span =
+                    phase == 0 || ((layer < ds::kDecoderFirstLayer) == (phase == 1));
+                const auto expected = in_span && present[bank]
+                                          ? static_cast<std::int32_t>(next_request[phase][bank]++)
+                                          : ds::PrefillSchedule::kNoRequest;
+                require(schedules[phase].requests[bank][layer] == expected,
+                        "wrong per-bank span-local prefill index");
+            }
         }
     }
     require(durable_bytes == pair.bytes && next_offset[0] == pair.bytes[0] &&
                 next_offset[1] == pair.bytes[1] + pair.mirror_bytes[0] &&
                 next_offset[2] == pair.bytes[2] + pair.mirror_bytes[1],
             "wrong packed durable or mirror byte extent");
-    for (std::size_t bank = 0; bank < table.banks.size(); ++bank) {
-        require(table.banks[bank].request_count == static_cast<std::uint32_t>(next_request[bank]),
-                "wrong prefill round size");
+    for (std::size_t phase = 0; phase < schedules.size(); ++phase) {
+        require(schedules[phase].counts == next_request[phase], "wrong span prefill round size");
     }
 }
 
 void check_sparse_pair_ownership(const Inventory& inventory) {
-    // Hot spans layers 0/2, cold spans 1/2/39. Layer 2 uses both banks, and neither has layer 3.
+    // Hot spans 0/2/19 and Cold 1/2/20/39. Cold alone owns decoder records, despite a Hot mirror.
     using Tier = ds::PairExpertTier;
     ds::PairExpertPlacement pair{.tiers = std::vector(kRecords, Tier::Primary), .bytes = {}};
     pair.tiers[31]                   = Tier::Hot;
     pair.tiers[ds::kExperts + 32]    = Tier::Cold;
     pair.tiers[2 * ds::kExperts]     = Tier::Cold;
     pair.tiers[3 * ds::kExperts - 1] = Tier::Hot;
+    pair.tiers[19 * ds::kExperts]    = Tier::Hot;
+    pair.tiers[20 * ds::kExperts]    = Tier::Cold;
     pair.tiers.back()                = Tier::Cold;
+    pair.mirrors[0].resize(kRecords);
+    pair.mirrors[0].back() = true;
+    pair.mirror_bytes[0]   = inventory.back();
     for (std::size_t r = 0; r < kRecords; ++r) {
         pair.bytes.at(static_cast<std::size_t>(pair.tiers[r])) += inventory[r / ds::kExperts];
     }
@@ -224,6 +235,14 @@ void check_sparse_pair_ownership(const Inventory& inventory) {
         }
         require(joins == expected[col], "partial presence must match each bank's column routes");
     }
+    pair.mirrors[0].clear();
+    pair.mirror_bytes[0] = 0;
+    for (std::size_t l : {20U, 39U}) {
+        pair.tiers[l == 20 ? l * ds::kExperts : kRecords - 1] = Tier::Primary;
+        pair.bytes[0] += inventory[l];
+        pair.bytes[2] -= inventory[l];
+    }
+    check_pair_ownership(pair, inventory); // Neither bank participates in the decoder span.
 }
 
 void check_pair(const Inventory& inventory, const std::array<std::uint64_t, 3>& budgets,
@@ -358,10 +377,10 @@ void check_legacy_ownership(const ds::ExpertPlacementPlan& plan, std::size_t hel
         }
     }
     if (helper_count != 0) {
-        const auto& bank = table.banks.front();
-        require(bank.request_count == ds::kLayers, "one-helper prefill must send every layer");
+        const auto full = ds::prefill_schedules(table).front();
+        require(full.counts.front() == ds::kLayers, "one-helper prefill must send every layer");
         for (std::int32_t layer = 0; layer < ds::kLayers; ++layer) {
-            require(bank.requests[static_cast<std::size_t>(layer)] == layer,
+            require(full.requests.front()[static_cast<std::size_t>(layer)] == layer,
                     "one-helper prefill request index changed");
         }
     }

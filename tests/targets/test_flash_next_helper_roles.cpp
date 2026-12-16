@@ -4,6 +4,8 @@
 // R9700 #2 on the other. No device runtime is used.
 #include "targets/startup_options.h"
 
+#include <ninfer/targets/deepseek_v4_1_flash/package.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -181,6 +183,14 @@ int main() {
                 validate_expert_helper_option(reversed, {}, "deepseek-v4.1-flash", tree.path());
             check(deepseek && deepseek->hot == 1 && deepseek->cold() == 0,
                   "DeepSeek did not admit a valid two-helper topology with the CPU helper hot");
+            ninfer::EngineOptions options;
+            options.ngram_table_path   = "engram.bin";
+            options.expert_helper_pcis = reversed;
+            for (const auto mode :
+                 {ninfer::PrefillMode::Full, ninfer::PrefillMode::DecoderReplay}) {
+                options.prefill_mode = mode;
+                deepseek_v4_1_flash::Package::validate_options(options, tree.path());
+            }
             check(reject_deepseek(tree.path(), reversed, ExpertHelperRoles::Ordered, "is slower"),
                   "DeepSeek accepted ordered roles with a slower hot helper");
             check(!validate_expert_helper_option({&chipset, 1}, {}, "deepseek-v4.1-flash",

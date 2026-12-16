@@ -201,7 +201,7 @@ set_tests_properties(ninfer_deepseek_v4_1_flash_engine_replay_real_test PROPERTI
 # promises it, refusal of every reader of a lane mid-replay, and continuation semantics.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_prefill_replay_real_test
   SOURCES targets/deepseek_v4_1_flash/test_prefill_replay_real.cpp
-  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact)
+  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_engine ninfer_artifact)
 set_tests_properties(ninfer_deepseek_v4_1_flash_prefill_replay_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_artifact_reader_test
@@ -385,12 +385,13 @@ set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4
 set_property(TEST ninfer_deepseek_v4_1_flash_grammar_test APPEND PROPERTY LABELS slow)
 # Generation recovery through the ConcurrentExecutor with the real DeepSeek frontend and a scripted
 # Program (forced token sequences): duplicate DSML call, repeated reasoning and reasoning-limit
-# retries. The executor's worker binds a CUDA device; skips without the vocabulary's artifact.
+# retries and revocable completing steps. The scripted Program runs on the CPU; skips without
+# the vocabulary's artifact.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_recovery_executor_test
   SOURCES targets/deepseek_v4_1_flash/test_recovery_executor.cpp
   LIBRARIES ninfer_engine ninfer_deepseek_v4_1_flash_frontend ninfer_artifact CUDA::cudart)
 set_tests_properties(ninfer_deepseek_v4_1_flash_recovery_executor_test PROPERTIES
-  SKIP_RETURN_CODE 77)
+  LABELS cpu SKIP_RETURN_CODE 77)
 # The decode-round mask exchange on the GPU (no artifact): eager and graph rounds, row errors and
 # overlap with a stand-in forward.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_mask_exchange_test
@@ -1037,7 +1038,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/export)
   target_link_libraries(ninfer_deepseek_v4_1_flash_helper_real_test PRIVATE
     ninfer_engine ninfer_deepseek_v4_1_flash)
-  foreach(mode IN ITEMS engine-fault program-fault residency-fault residency-schedule)
+  foreach(mode IN ITEMS engine-fault pair-replay-fault program-fault residency-fault residency-schedule)
     string(REPLACE "-" "_" test_mode "${mode}")
     add_test(NAME ninfer_deepseek_v4_1_flash_helper_${test_mode}_real_test
       COMMAND ${NINFER_TEST_LAUNCHER}
@@ -1055,6 +1056,14 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_include_directories(ninfer_expert_mailbox_test PRIVATE
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl)
   set_target_properties(ninfer_expert_mailbox_test PROPERTIES LINKER_LANGUAGE CXX)
+  add_test(NAME ninfer_expert_mailbox_prefill_sparse_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-sparse)
+  set_tests_properties(ninfer_expert_mailbox_prefill_sparse_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 90)
+  add_test(NAME ninfer_expert_mailbox_prefill_blocked_acquire_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-blocked-acquire)
+  set_tests_properties(ninfer_expert_mailbox_prefill_blocked_acquire_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 45)
   add_test(NAME ninfer_expert_mailbox_prefill_cancel_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cancel)
   set_tests_properties(ninfer_expert_mailbox_prefill_cancel_test PROPERTIES
@@ -1133,9 +1142,11 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
 
   # The two-helper role rule over fake sysfs trees; no device runtime.
   add_executable(ninfer_flash_next_helper_roles_test targets/test_flash_next_helper_roles.cpp)
-  target_link_libraries(ninfer_flash_next_helper_roles_test PRIVATE ninfer_target_startup)
+  target_link_libraries(ninfer_flash_next_helper_roles_test PRIVATE ninfer_target_startup ninfer_engine)
   target_include_directories(ninfer_flash_next_helper_roles_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+    ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src/targets/deepseek_v4_1_flash/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
   add_test(NAME ninfer_flash_next_helper_roles_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_flash_next_helper_roles_test>)
   set_tests_properties(ninfer_flash_next_helper_roles_test PROPERTIES LABELS cpu)

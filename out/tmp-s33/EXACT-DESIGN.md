@@ -1,0 +1,35 @@
+# Exact decoder replay: a 2,541-token warm-up tail
+
+**Verdict:** The finite receptive field holds for the decoder **given the full encoder and layer-20 global store**. A single rectangular tail of **2,541 tokens** is sufficient and structurally minimal for the live continuation and final prompt logits. This is exact in the model computation, not a promise of bitwise equality across GPU shapes or placements.
+
+## Why the bound holds
+
+The [artifact geometry](../../docs/maintainer/deepseek-v4.1-flash-artifact.md#2-fixed-target-facts), [`config.h`](../../src/targets/deepseek_v4_1_flash/impl/config.h), and `Forward::run` in [`forward.cpp`](../../src/targets/deepseek_v4_1_flash/impl/runtime/forward.cpp) agree:
+
+- The encoder runs layers 0–19 at every position with normal history. At layer 20 it also writes the ratio-1 compressed main rows, index keys and scales, from the layer-20 attention input (the entering residual read with layer 19's FFN pre mix). This happens **before** any layer-20 attention. No later decoder layer produces global KV. The replay reads those full pages at absolute positions: at query `p`, only rows through `p` are visible, including rows before the tail. Layer 20 ranks them and produces the candidate pool for **that query**; layers 24/28/32/36 rerank that pool with their own query and weights. Other decoder layers reuse the last indexer's selection for that same query. Neither selections nor pools relay a decoder output across positions.
+- Engram is only at layers 1 and 14; the three ratio-2 pending pairs are encoder state too. The decoder's mHC mixes four copies **within** a token; norms, projections, expert routing and FFNs are also per token. RoPE uses absolute positions. The only cross-position edge carrying a **decoder-dependent** value is the [SWA](../../include/ninfer/ops/sparse_mqa.h) read of pre-attention KV at `p−127…p` (clamped at sequence start).
+
+For an interior tail beginning at `s`, layer 20's input and staged KV are exact from `s`. Its output is guaranteed exact from `s+127`; inductively layer `L`'s input, SWA KV and DSpark feature (where present) are exact from `s+(L−20)×127`, its output from `s+(L−19)×127`. For frontier `P` (next input position), layer 39's oldest committed row at `P−128` therefore needs `s ≤ P−128−19×127`; the final logit at `P−1` independently needs `s ≤ P−1−20×127`. Both give `P−s ≥ 2,541`. A tail shorter by one cuts the chain of leftmost SWA dependencies for both; no model guarantee makes that contribution zero. This also predicts layer 21's single exact KV row in the [128-row diagnosis](DIAG-CODE2K.md).
+
+## Schedule and continuation
+
+- In [`Program::prefill_step`](../../src/targets/deepseek_v4_1_flash/impl/runtime/program.cpp), choose at logical append entry, not by the remaining chunk size. Use full forward for appends of at most 2,541, including to a held lane. Otherwise use the existing encoder/`ReplayKeep` split with a 2,541-column residual/pre buffer (about 199 MiB), leaving the whole suffix in the completing step by shortening the preceding super-chunk if needed. Keep encoder chunks at most 4,096; require configured prefill capacity of at least 2,541 for one decoder pass. Stage the suffix with `SwaHistory::Truncated` at its first absolute position; don't read the old decoder rings across the skipped region. The incomplete append is not a readable continuation. At a system-prefix frontier, finish its own append before capture, without sampling; the remainder starts a new append on the same exact state, cold or restored.
+- `swa_ring_commit` writes only `[P−128,P−1]` per layer into the 256 physical slots (clamp at BOS). Decode/verify writes the current row before reading it; the first query at `P` needs only `[P−127,P−1]` of the old rows. DSpark projects the residual means **entering** layers 37–39 and reads all 128 committed feature rows plus its five new block rows. Project only the final 128 valid features: `feature_first(2541)` rounds down and also captures `P−129`, which is not guaranteed exact. Exactness is inductive for the live rows of a held lane reached by full or exact replay and ordinary committed forwards, with matched expert placement and arithmetic profile. It does not require inactive slots to match, nor repair an old approximate lane; even a long replay can inherit errors through that lane's encoder state and global pages.
+- Keep the existing turn checkpoint at `P−1`: the encoder captures pending pairs/history there, and the accepted completion supplies the ring snapshot. The first resumed prefill overwrites row `P−1` and uses `[P−128,P−2]`; DSpark resumes **after** that append, not by drafting directly at the rewound frontier. Future compressed rows remain invisible until rewritten. Keep cancellation, fork and RAM/SSD image transport unchanged. Separate exact replay from truncated replay in the SSD mode fingerprint; scratch is not persistent state.
+- On the static pair, retain independent durable-only DMA rounds: one `Encoder` round per encoder sub-chunk, then one `Decoder` round at width 2,541, with their span-local tickets. Preserve BF16 returns and the Hot-before-Shared, Cold-after-Shared additions. Keep zero or two helpers; no decode mailbox or mirrors in prefill.
+
+## Qualification and cost
+
+Compare against matched full prefill (same tokens, chunk/frontier boundaries and expert ownership), then force identical decode inputs. Check positions, history, pending state, global pages/keys and all **live** SWA and DSpark rows, not inactive storage. Require exact bookkeeping and unchanged global bytes for matched routes; gate decoded rows and last-prompt plus continuation/verify logits against the existing codec and full-vs-full arithmetic-noise envelope. Width can change reductions and perturb quantization or top-k, so that equivalence must be measured; the looser S33 quality pass alone is not evidence. Use code2k, a long case crossing the index-pool limit, and a split suffix; exercise both sides of the cutoff, system-prefix restore, and checkpoint rewind/append with a tier round-trip. The `split4146` layer-20 oracle outliers shared by full and replay are a baseline issue, not grounds to loosen the replay gate.
+
+Using [S33's measured 128-tail rates](REPORT.md#gpu-qualification-2026-12-15-07350747-cst-run-4-head-23fd0ae28) and the brief's ~2,200 tok/s full baseline, interpolate **time**: add `(2541−128)/(N−128)` of the observed full-minus-truncated time to truncated time. This assumes roughly linear marginal decoder cost and comparable fixed costs; DMA round overhead, chunk shapes and context-dependent indexing may shift the crossover. Use full below the measured break-even if it exceeds the exactness cutoff.
+
+| Prompt | Projected tok/s | vs. full |
+|---|---:|---:|
+| 2K (full) | 2,200 | 1.00× |
+| 4K | 2,500 | 1.14× |
+| 8K | 2,925 | 1.33× |
+| 32K | 3,230 | 1.47× |
+| 100K | 3,500 | 1.59× |
+
+These are estimates for a single append, not served measurements; a system-frontier split costs each append separately. No GPU qualification was run for this design.

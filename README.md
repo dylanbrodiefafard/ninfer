@@ -449,11 +449,13 @@ in pinned host RAM first, and a later turn restores it exactly; `--kv-disk-capac
 `--kv-disk-location` add an SSD tier behind it that survives restarts. `--kv-ram-system-prompts N`
 also keeps up to N system prompts (with their tools) in that RAM, so a new agent session that
 shares only the system prompt and tools prefills only its own turns.
-`--prefill-mode replay` (experimental, default `full`) runs DeepSeek's decoder layers only over
-the last 128 tokens of each prompt append (decoder bounded replay,
-[CLI](docs/cli.md#deepseek-v41-flash-bounded-replay-prefill)), about half the prefill work of a
-long prompt. Replay requires helper-free execution; retained lanes and tier entries hold that
-replayed state, and its quality gate against the full forward is pending.
+`--prefill-mode replay` selects DeepSeek's trained-for 8B-active prefill: the decoder runs over
+only the last 128 tokens of a prompt append, with sliding windows truncated there
+([CLI](docs/cli.md#deepseek-v41-flash-bounded-replay-prefill)). An append shorter than 128 tokens
+to a held sequence runs the full forward over its existing decoder state. Replay supports zero
+or two expert helpers, and retained lanes and tier entries hold the replayed state. Replay stays
+opt-in pending state, performance and task-quality qualification; `full` remains the default,
+and changing it requires user approval.
 
 ## Docker
 

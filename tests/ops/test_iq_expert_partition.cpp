@@ -9,16 +9,19 @@
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/iq_clamped_experts.h"
 #include "ninfer/ops/iq_expert_partition.h"
+#include "ninfer/ops/mhc.h"
 #include "ops/op_tester.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <random>
+#include <ranges>
 #include <string>
 #include <vector>
 
@@ -316,6 +319,72 @@ int check_join(int tokens, int columns, bool mapped, std::mt19937_64& rng) {
     return ok ? 0 : 1;
 }
 
+// A prefill packet is full-width, but the two joins must ignore columns without a route.
+// At 2^24 the FP32 shared 1 rounds away if added before the BF16 cancellation term.
+int check_single_role_prefill_join() {
+    constexpr int kTokens  = 3;
+    constexpr int kElems   = kHidden * kTokens;
+    constexpr float kLocal = 0x1p24F;
+    DeviceArena arena(2U << 20);
+    const Tensor ids      = arena.alloc(DType::I32, {kRoutes, kTokens});
+    const Tensor weights  = arena.alloc(DType::FP32, {kRoutes, kTokens});
+    const Tensor excluded = arena.alloc(DType::I32, {kWords});
+    Tensor helper_ids     = arena.alloc(DType::I32, {kRoutes, kTokens});
+    Tensor helper_weights = arena.alloc(DType::FP32, {kRoutes, kTokens});
+    Tensor map            = arena.alloc(DType::I32, {kTokens});
+    Tensor routed         = arena.alloc(DType::FP32, {kHidden, kTokens});
+    const Tensor shared   = arena.alloc(DType::FP32, {kHidden, kTokens});
+    const Tensor remote   = arena.alloc(DType::BF16, {kHidden, kTokens});
+    Tensor residual       = arena.alloc(DType::FP32, {kHidden, ops::kMhcCopies, kTokens});
+    const Tensor post     = arena.alloc(DType::FP32, {ops::kMhcCopies, kTokens});
+    const Tensor comb     = arena.alloc(DType::FP32, {16, kTokens});
+
+    std::vector<std::int32_t> routes(kRoutes * kTokens, ops::kInactiveExpertRoute);
+    // Expert 0 is primary-owned. Expert 1 is owned by the active role for this layer.
+    routes[0]           = 1;
+    routes[kRoutes]     = 0;
+    routes[2 * kRoutes] = 1;
+    std::vector<std::uint32_t> local(kWords, ~0U);
+    local[0] &= ~2U;
+    upload(ids, routes);
+    upload(weights, std::vector<float>(routes.size(), 1.0F));
+    upload(excluded, local);
+    upload(shared, std::vector<float>(kElems, 1.0F));
+    std::vector<std::uint16_t> reply(kElems, bf16_bits(-kLocal));
+    std::fill_n(reply.begin() + 2 * kHidden, kHidden, bf16_bits(-kLocal + 65536.0F));
+    upload(remote, reply);
+    upload(post, std::vector<float>(ops::kMhcCopies * kTokens, 1.0F));
+    upload(comb, std::vector<float>(16 * kTokens, 0.0F));
+
+    int failures = 0;
+    for (const bool hot : {true, false}) {
+        upload(routed, std::vector<float>(kElems, kLocal));
+        upload(residual, std::vector<float>(kElems * ops::kMhcCopies, 0.0F));
+        ops::iq_expert_prefill_routes(ids, weights, excluded, helper_ids, helper_weights, nullptr,
+                                      &map);
+        ops::MhcWritePartials partials{.shared = shared, .remote = {}, .remote_map = {}};
+        if (hot) {
+            ops::iq_expert_join(remote, &map, routed, nullptr);
+        } else {
+            partials.remote     = remote;
+            partials.remote_map = map;
+        }
+        ops::mhc_write(routed, residual, post, comb, residual, nullptr, nullptr, &partials);
+        const auto got = download<float>(residual, kElems * ops::kMhcCopies);
+        const std::array expected{hot ? 1.0F : 0.0F, kLocal, hot ? 65537.0F : 65536.0F};
+        const bool ok =
+            download<std::int32_t>(map, kTokens) == std::vector{0, -1, 2} &&
+            std::ranges::equal(got, std::views::iota(std::size_t{0}, got.size()) |
+                                        std::views::transform([&](std::size_t i) {
+                                            return expected[i / (kHidden * ops::kMhcCopies)];
+                                        }));
+        std::printf("  %s sparse %s-only prefill join\n", ok ? "PASS" : "FAIL",
+                    hot ? "Hot" : "Cold");
+        failures += ok ? 0 : 1;
+    }
+    return failures;
+}
+
 // Route counts of `layers` layers of `tokens` columns, the ids of layer l at element l * stride,
 // counts starting from random values; ids repeat within a layer (a narrow `spread` of experts)
 // and some are out of range (clamped by contract). Layer 0 has one live anchor routing to
@@ -377,7 +446,7 @@ int main() {
     if (const int status = test::require_cuda(); status != 0) { return status; }
     try {
         std::mt19937_64 rng(20261129);
-        int failures = 0;
+        int failures = check_single_role_prefill_join();
         for (const int tokens : {1, 5, 16, 31, 32, 33, 64, 96, ops::kIqPartitionMaxTokens}) {
             for (const int mode : {0, 1, 2}) {
                 failures += check_partition(tokens, tokens, mode, false, rng);

@@ -1,0 +1,36 @@
+# S35's t10 suite (DeepSeek LAD1 levels), with isolated loopback serving and per-arm output.
+schema_version: 1
+targets:
+  pair:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:18082/v1
+    model: deepseek
+    max_concurrency: 16
+    request: {timeout_seconds: 240, retries: 0}
+suites:
+  t10:
+    jobs:
+      - id: t10
+        backend: ladder
+        dataset: core
+        target: pair
+        generation:
+          max_tokens: 5120
+          extra_body: {thinking_token_budget: 4096}
+        backend_args:
+          seed: 20261215
+          families:
+            trace: {levels: [25, 27, 29, 31]}
+            mult: {levels: [20, 24, 28, 32]}
+            hampath: {levels: [14, 16, 18, 20]}
+            subset: {levels: [7, 8]}
+            sat: {levels: [6, 7, 8]}
+          items_per_family: 44
+          arms: [{id: t10, temperature: 1.0}]
+          racing: {enabled: false, round_items: 20}
+          performance: {concurrency: [], settle_seconds: 15, window_seconds: 90}
+          max_wall_seconds: 1840
+runtime:
+  runs_dir: out/tmp-s33/gpu/requal/ladder
+  progress: {enabled: false, heartbeat_seconds: 60}
+  samples: {retention: none}

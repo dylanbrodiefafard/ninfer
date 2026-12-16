@@ -164,19 +164,24 @@ lane lends only whole free extents after their last KV accesses. Prefill uses on
 change which records contribute to its BF16 partial, so greedy output need not repeat. Decode
 and verification exchange each layer's helper routes through the decode mailbox; prefill sends
 every sub-chunk through the DMA ring. The primary retains everything else and all request
-state. The helper returns its FP32 partial rounded to BF16, which the primary adds in FP32 to
-its unrounded sum of the local routed and shared experts. Request state has
+state. Each helper returns its FP32 partial rounded to BF16. On the pair, DMA prefill adds Hot
+to the local routed sum before Shared and Cold after Shared; decode and verification add Hot then
+Cold to the local routed sum before Shared. A single helper's partial joins after Shared. The
+primary performs these additions in FP32. Request state has
 model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (at most
 3,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
 rejects totals above 46,875 pages); `--kv-dtype` accepts only its default `nvfp4`, which selects
 nothing for it. Prefill runs the full forward in
 sub-chunks of at most 4,096 tokens, interrupted only at prefill step boundaries (16,384-token
-super-chunks, and the system-prefix frontier with system-prompt entries); experimental opt-in
-`--prefill-mode replay` instead runs decoder SWA bounded replay (layers 20–39 only over the last
-128 tokens of each prompt append, their windows truncated there; the system-prefix frontier ends
-one append, and an append shorter than 128 to a held lane runs the full forward), pending its
-quality gate. Replay rejects expert helpers; retention, turn checkpoints and the tiers then hold
-the replayed state. It
+super-chunks, and the system-prefix frontier with system-prompt entries). `--prefill-mode replay`
+selects DeepSeek's trained-for 8B-active prefill: decoder SWA bounded replay runs layers 20–39 only
+on the last 128 tokens of each prompt append, with their windows truncated there. The system-prefix
+frontier ends one append, and an append shorter than 128 to a held lane runs the full forward.
+Decode remains 16B-active. Replay stays opt-in pending S33 state, performance and task-quality
+qualification; it is then a candidate default only with the user's approval. Replay supports zero
+or two expert helpers; one helper is unsupported. On the pair,
+each encoder sub-chunk and the decoder tail use independent, durable-only prefill DMA rounds.
+Retention, turn checkpoints and the tiers hold the replayed state. It
 serves one to sixteen requests under the same Engine scheduling and reserves output KV to
 completion. A request that allows prefix reuse leaves its lane retained at the exact state of the
 tokens it appended (sliding-window rings, compressor pending pairs, its compressed-KV pages,

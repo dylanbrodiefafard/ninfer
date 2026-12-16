@@ -307,6 +307,8 @@ class Trace:
     layer_rms: list = field(default_factory=list)  # [layer] -> rms of X after the block, per token
     finite: list = field(default_factory=list)
     dspark_features: list = field(default_factory=list)  # means of the inputs to layers 37-39
+    replay_source: SourceState | None = None
+    decoder_swa: list = field(default_factory=list)
 
 
 class Reference:
@@ -411,7 +413,7 @@ class Reference:
             topk[q0:q1, :kmax] = np.where(order == np.iinfo(np.int64).max, -1, order)
         return topk, pool
 
-    def _attention(self, L, x, positions, state, own_source=True):
+    def _attention(self, L, x, positions, state, own_source=True, capture=None):
         """Layer L's attention output for rows x at the consecutive positions `positions`; each
         row's window is truncated at positions[0] (0 for a full forward, the replay start for a
         decoder tail). own_source=False keeps the source state the caller already set."""
@@ -428,6 +430,8 @@ class Reference:
             self.w.vec(pre + "attn_kv_a_norm.weight"),
         )
         kv = state_codecs.fp8_ue8m0(rope(kv, positions, freqs), 32)
+        if capture is not None:
+            capture.decoder_swa.append(kv[-WINDOW:].astype(np.float32))
 
         main = None
         topk = None
@@ -435,6 +439,8 @@ class Reference:
             if L in KV_SOURCES and own_source:
                 state["source"] = self._source(L, x, positions, freqs)
             source = state["source"]
+            if capture is not None and L == DECODER_FIRST_LAYER:
+                capture.replay_source = source
             if L in INDEX_SOURCES:
                 topk, pool = self._index_select(
                     L, x, qr, positions, freqs, source, state.get("candidates")
@@ -550,7 +556,9 @@ class Reference:
 
     # ---------------------------------------------------------------- full forward
 
-    def forward(self, token_ids, log=print, logit_positions=None, replay_prompt=None):
+    def forward(
+        self, token_ids, log=print, logit_positions=None, replay_prompt=None, state_taps=False
+    ):
         """Logits [P, vocab] at `logit_positions` (every position when None) and the trace; the
         DSpark features are kept at the same positions. With replay_prompt, the decoder runs
         bounded replay of that prompt length (module docstring); logit positions must then lie
@@ -592,7 +600,10 @@ class Reference:
                 self.w.vec(pre + "hc_attn_base.weight"),
             )
             x = rmsnorm(hc_pre(X, pre_prev), self.w.vec(pre + "attn_norm.weight"))
-            X = hc_post(self._attention(L, x, positions, state, own_source), X, a_post, a_comb)
+            capture = trace if state_taps and L >= DECODER_FIRST_LAYER else None
+            X = hc_post(
+                self._attention(L, x, positions, state, own_source, capture), X, a_post, a_comb
+            )
             f_pre, f_post, f_comb = hc_mixes(
                 X,
                 self.w.mat(pre + "hc_ffn_fn.weight").astype(np.float64),
@@ -644,6 +655,35 @@ def _top_indices(score, k):
     return order[:, :k]
 
 
+def dspark_window(artifact_path, features, positions):
+    """Project the reference features from the represented DSpark weights, then apply SWA's codec."""
+    from tools.artifact.container import Artifact
+
+    from .ninfer_decode import decode_w8_row_split
+
+    def weight(artifact, name, rows, cols):
+        return decode_w8_row_split(
+            np.frombuffer(artifact.payload(name), dtype=np.uint8), rows, cols
+        )
+
+    def norm(artifact, name):
+        return np.frombuffer(artifact.payload(name), dtype="<f4").copy()
+
+    with Artifact(artifact_path) as artifact:
+        x = features.reshape(len(features), 3 * DIM).astype(np.float32)
+        x = x @ weight(artifact, "dspark/main_proj", DIM, 3 * DIM).T
+        x = rmsnorm(x, norm(artifact, "dspark/main_norm"))
+        rings = []
+        for stage in range(3):
+            prefix = f"dspark/stages/{stage}/attention/"
+            kv = rmsnorm(
+                x @ weight(artifact, prefix + "kv", HEAD_DIM, DIM).T,
+                norm(artifact, prefix + "kv_norm"),
+            )
+            rings.append(state_codecs.fp8_ue8m0(rope(kv, positions, rope_freqs(0)), 32))
+        return np.asarray(rings, dtype=np.float32)
+
+
 def main():
     parser = argparse.ArgumentParser(description="DeepSeek-V4.1-Flash CPU reference forward")
     parser.add_argument("--gguf-dir", type=Path, required=True)
@@ -664,6 +704,7 @@ def main():
         type=int,
         help="decoder bounded replay of a prompt of this many tokens (module docstring)",
     )
+    parser.add_argument("--state-artifact", type=Path, help="DSpark .ninfer for replay state taps")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -681,9 +722,28 @@ def main():
     t0 = time.time()
     first = 0 if args.replay_prompt is None else max(0, args.replay_prompt - WINDOW)
     logit_positions = np.arange(first, len(ids), args.logit_stride)
+    if args.state_artifact is not None and (
+        args.replay_prompt != len(ids) or args.logit_stride != 1
+    ):
+        parser.error(
+            "--state-artifact needs --replay-prompt of exactly the input length and stride 1"
+        )
     logits, trace = ref.forward(
-        ids, logit_positions=logit_positions, replay_prompt=args.replay_prompt
+        ids,
+        logit_positions=logit_positions,
+        replay_prompt=args.replay_prompt,
+        state_taps=args.state_artifact is not None,
     )
+    features = np.stack(trace.dspark_features, axis=1)
+    state = {}
+    if args.state_artifact is not None:
+        source = trace.replay_source
+        state = {
+            "main": source.main.astype(np.float32),
+            "keys": source.index_k.astype(np.float32),
+            "decoder": np.stack(trace.decoder_swa),
+            "dspark": dspark_window(args.state_artifact, features, logit_positions),
+        }
     print(f"forward of {len(ids)} tokens in {time.time() - t0:.0f} s")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
@@ -694,10 +754,11 @@ def main():
         route_ids=np.stack([r[0] for r in trace.routes]),
         route_weights=np.stack([r[1] for r in trace.routes]),
         layer_rms=np.stack(trace.layer_rms),
-        dspark_features=np.stack(trace.dspark_features, axis=1),
+        dspark_features=features,
         profile=np.array(args.profile),
         replay_prompt=np.array(-1 if args.replay_prompt is None else args.replay_prompt),
         matmul_dtype=np.array(args.matmul_dtype),
+        **state,
     )
     if args.logit_stride == 1 and args.replay_prompt is None:
         summarize(ids, logits, tok)

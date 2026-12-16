@@ -892,7 +892,16 @@ std::string format_request_done_json(const std::string& server_instance_id,
                                      {"kv_disk_load", outcome.metrics.kv_disk_load_seconds},
                                      {"kv_disk_h2d", outcome.metrics.kv_disk_h2d_seconds},
                                      {"http_tail", outcome.metrics.http_tail_seconds}};
-    record["speculative"]     = speculative_json(outcome.metrics);
+    const auto& phases        = outcome.metrics.prefill_phases;
+    if (phases.full_forward_seconds > 0.0 || phases.encoder_seconds > 0.0) {
+        record["prefill_phases_seconds"] = Json{{"host_engram", phases.host_engram_seconds},
+                                                {"full_forward", phases.full_forward_seconds},
+                                                {"encoder", phases.encoder_seconds},
+                                                {"tail", phases.tail_seconds},
+                                                {"helper_wait", phases.helper_wait_seconds},
+                                                {"helper_settle", phases.helper_settle_seconds}};
+    }
+    record["speculative"] = speculative_json(outcome.metrics);
     return record.dump();
 }
 

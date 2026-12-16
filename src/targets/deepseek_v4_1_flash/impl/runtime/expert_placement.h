@@ -244,13 +244,11 @@ struct ExpertOwnership {
     using Masks                            = std::array<std::uint32_t, kLayers * kMaskStrideWords>;
     using Eligibility =
         std::array<std::uint32_t, kLayers * kMaskStrideWords * ops::kIqPairEligibilityPlanes>;
-    static constexpr std::int32_t kNoRequest = -1;
 
     struct Bank {
         std::vector<bool> durable;
         Masks excluded{};
-        std::array<std::int32_t, kLayers> requests{};
-        std::uint32_t request_count = 0;
+        std::array<bool, kLayers> prefill_layers{};
     };
 
     std::vector<std::uint64_t> offsets;
@@ -258,6 +256,20 @@ struct ExpertOwnership {
     Eligibility eligibility{};
     std::array<Bank, kMaxExpertHelpers> banks;
 };
+
+enum class LayerSpan : std::uint8_t { All, Encoder, Decoder };
+
+// Bank-local request sequences, indexed by span and absolute model layer. A phase never
+// depends on which columns route to the bank or on the presence of mirror copies.
+struct PrefillSchedule {
+    static constexpr std::int32_t kNoRequest = -1;
+    std::array<std::array<std::int32_t, kLayers>, kMaxExpertHelpers> requests{};
+    std::array<std::uint32_t, kMaxExpertHelpers> counts{};
+
+    bool operator==(const PrefillSchedule&) const = default;
+};
+
+[[nodiscard]] std::array<PrefillSchedule, 3> prefill_schedules(const ExpertOwnership& ownership);
 
 [[nodiscard]] ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan,
                                                std::size_t helper_count);
@@ -338,10 +350,12 @@ public:
     // A request number is local to its helper role and this sub-chunk. An unowned layer has
     // no ticket. Throws for a role or layer outside this placement.
     [[nodiscard]] std::optional<PrefillTicket>
-    prefill_ticket(runtime::expert_offload::ExpertHelperRole role, std::int32_t layer) const;
+    prefill_ticket(LayerSpan span, runtime::expert_offload::ExpertHelperRole role,
+                   std::int32_t layer) const;
 
-    [[nodiscard]] std::span<const std::uint32_t> prefill_request_counts() const noexcept {
-        return std::span(prefill_counts_).first(helper_count_);
+    [[nodiscard]] std::span<const std::uint32_t> prefill_request_counts(LayerSpan span) const {
+        return std::span(prefill_schedules_.at(static_cast<std::size_t>(span)).counts)
+            .first(helper_count_);
     }
 
     [[nodiscard]] const ExpertPlacementPlan& plan() const noexcept { return plan_; }
@@ -461,8 +475,7 @@ private:
     DeviceBuffer addresses_;
     DeviceBuffer local_experts_;
     std::array<DeviceBuffer, kMaxExpertHelpers> helper_excluded_;
-    std::array<std::array<std::int32_t, kLayers>, kMaxExpertHelpers> prefill_requests_{};
-    std::array<std::uint32_t, kMaxExpertHelpers> prefill_counts_{};
+    std::array<PrefillSchedule, 3> prefill_schedules_{};
     std::size_t helper_count_ = 0;
     std::array<ops::IqExpertTable, kLayers> tables_{};
     std::optional<std::array<ops::IqExpertTable, kDsparkStages>> dspark_tables_;

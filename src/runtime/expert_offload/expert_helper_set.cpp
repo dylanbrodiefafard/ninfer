@@ -424,26 +424,41 @@ void ExpertHelperSet::launch_cold_round() {
     hot().bind_device();
 }
 
-void ExpertHelperSet::begin_prefill_round(std::span<const std::uint32_t> requests) {
+void ExpertHelperSet::run_prefill_round(std::span<const std::uint32_t> requests,
+                                        const std::function<void()>& enqueue) {
     if (requests.size() != count_) {
         throw std::invalid_argument("expert helper set: a prefill round needs one request count "
                                     "per helper");
     }
-    helper_round::start_all(std::span(helpers_).first(count_), [&](std::size_t index) {
-        check_start_fault(index);
-        static_cast<void>(helpers_[index]->begin_prefill_round(requests[index]));
-    });
+    check_failure();
+    std::array<ExpertHelper*, kMaxExpertHelpers> participants{};
+    for (std::size_t i = 0; i < count_; ++i) { participants[i] = helpers_[i].get(); }
+    helper_round::prefill(
+        std::span(participants).first(count_), requests,
+        [&](std::size_t role) {
+            check_start_fault(role);
+            static_cast<void>(helpers_[role]->begin_prefill_round(requests[role]));
+        },
+        enqueue, [](ExpertHelper& helper) { helper.seal_prefill_round(); },
+        [&](auto active, auto roles) {
+            helper_round::finish(
+                active, [&](std::size_t index) noexcept { return join_checked(roles[index]); });
+            if (count_ == kMaxExpertHelpers) { hot().bind_device(); }
+        });
 }
 
 void ExpertHelperSet::finish_round() {
-    helper_round::finish(std::span(helpers_).first(count_), [&](std::size_t index) noexcept {
-        const bool joined  = helpers_[index]->join_helper_streams();
-        const bool faulted = take_fault(index, RoundFault::Join);
-        // Give the simulated join fault the same local abort as a runtime failure.
-        if (faulted) { helpers_[index]->abort_round(ExpertHostAbort::Runtime); }
-        return joined && !faulted;
-    });
+    helper_round::finish(std::span(helpers_).first(count_),
+                         [&](std::size_t role) noexcept { return join_checked(role); });
     if (count_ == kMaxExpertHelpers) { hot().bind_device(); }
+}
+
+bool ExpertHelperSet::join_checked(std::size_t role) noexcept {
+    const bool joined  = helpers_[role]->join_helper_streams();
+    const bool faulted = take_fault(role, RoundFault::Join);
+    // Give the simulated join fault the same local abort as a runtime failure.
+    if (faulted) { helpers_[role]->abort_round(ExpertHostAbort::Runtime); }
+    return joined && !faulted;
 }
 
 void ExpertHelperSet::cancel_and_drain() noexcept {
@@ -474,6 +489,13 @@ void ExpertHelperSet::check_start_fault(std::size_t index) {
     if (take_fault(index, RoundFault::Start)) { throw injected_failure(index, RoundFault::Start); }
 }
 
+void ExpertHelperSet::check_prefill_submit_fault(ExpertHelperRole role) {
+    const auto index = static_cast<std::size_t>(role);
+    if (take_fault(index, RoundFault::PrefillSubmit)) {
+        throw injected_failure(index, RoundFault::PrefillSubmit);
+    }
+}
+
 void ExpertHelperSet::launch_checked(std::size_t index) {
     if (take_fault(index, RoundFault::Launch)) {
         throw injected_failure(index, RoundFault::Launch);
@@ -489,9 +511,10 @@ bool ExpertHelperSet::take_fault(std::size_t index, RoundFault fault) noexcept {
 
 HipError ExpertHelperSet::injected_failure(std::size_t index, RoundFault fault) {
     return HipError(std::string("expert helper set: injected ") +
-                    (fault == RoundFault::Start    ? "start"
-                     : fault == RoundFault::Launch ? "launch"
-                                                   : "join") +
+                    (fault == RoundFault::Start           ? "start"
+                     : fault == RoundFault::Launch        ? "launch"
+                     : fault == RoundFault::PrefillSubmit ? "prefill submit"
+                                                          : "join") +
                     " failure of the " + (index == kHot ? "hot" : "cold") + " helper");
 }
 

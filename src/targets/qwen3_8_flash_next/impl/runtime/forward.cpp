@@ -1099,11 +1099,10 @@ void Forward::run_super_chunk(std::int32_t lane, std::span<const std::int32_t> t
             options_.max_chunk_tokens;
         try {
             const std::array requests{static_cast<std::uint32_t>(kLayers * sub_chunk_count)};
-            helpers_->begin_prefill_round(requests);
-            enqueue_super_chunk(lane, tokens, next_tokens, final_super_chunk, sink, observer,
-                                score_targets);
-            helper_->seal_prefill_round();
-            helpers_->finish_round();
+            helpers_->run_prefill_round(requests, [&] {
+                enqueue_super_chunk(lane, tokens, next_tokens, final_super_chunk, sink, observer,
+                                    score_targets);
+            });
         } catch (...) {
             drain_helper_round();
             throw;

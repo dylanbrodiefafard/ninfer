@@ -69,26 +69,27 @@ ProgramOptions program_options(const EngineOptions& options) {
         .engram_tier = options.ngram_table_path,
         .engram_ram_bytes =
             options.ngram_ram_capacity_bytes.value_or(ProgramOptions{}.engram_ram_bytes),
-        .lanes                = static_cast<std::int32_t>(options.max_concurrency),
-        .kv_capacity_pages    = static_cast<std::int32_t>(kv_capacity_pages(options)),
-        .max_context          = static_cast<std::int32_t>(options.max_context),
-        .prefill_chunk        = static_cast<std::int32_t>(options.prefill_chunk),
-        .head_columns         = 1,
-        .max_verify_width     = 1,
-        .execution            = DecodeExecution::Graph,
-        .prefill_mode         = options.prefill_mode.value_or(PrefillMode::Full),
-        .dspark               = options.speculative.backend == SpeculativeBackend::DSpark,
-        .expert_helper_pcis   = options.expert_helper_pcis,
-        .expert_helper_roles  = options.expert_helper_roles,
-        .pair_placement       = adaptive && options.expert_helper_pcis.size() == kMaxExpertHelpers
-                                    ? ExpertPairPlacementMode::SymmetricMirrors
-                                    : ExpertPairPlacementMode::RankedBand,
-        .expert_flex_mirrors  = options.expert_flex_mirrors,
-        .expert_residency     = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
-                                         : runtime::expert_offload::ExpertResidencyMode::Static,
-        .expert_movement      = resolve_expert_movement(options.expert_residency),
-        .proposal_telemetry   = !options.speculation_log_path.empty(),
-        .expert_route_profile = options.expert_route_profile_path,
+        .lanes                  = static_cast<std::int32_t>(options.max_concurrency),
+        .kv_capacity_pages      = static_cast<std::int32_t>(kv_capacity_pages(options)),
+        .max_context            = static_cast<std::int32_t>(options.max_context),
+        .prefill_chunk          = static_cast<std::int32_t>(options.prefill_chunk),
+        .head_columns           = 1,
+        .max_verify_width       = 1,
+        .execution              = DecodeExecution::Graph,
+        .prefill_mode           = options.prefill_mode.value_or(PrefillMode::Full),
+        .measure_prefill_phases = options.measure_prefill_phases,
+        .dspark                 = options.speculative.backend == SpeculativeBackend::DSpark,
+        .expert_helper_pcis     = options.expert_helper_pcis,
+        .expert_helper_roles    = options.expert_helper_roles,
+        .pair_placement         = adaptive && options.expert_helper_pcis.size() == kMaxExpertHelpers
+                                      ? ExpertPairPlacementMode::SymmetricMirrors
+                                      : ExpertPairPlacementMode::RankedBand,
+        .expert_flex_mirrors    = options.expert_flex_mirrors,
+        .expert_residency       = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
+                                           : runtime::expert_offload::ExpertResidencyMode::Static,
+        .expert_movement        = resolve_expert_movement(options.expert_residency),
+        .proposal_telemetry     = !options.speculation_log_path.empty(),
+        .expert_route_profile   = options.expert_route_profile_path,
     };
 }
 
@@ -220,7 +221,9 @@ public:
         Idle,
         // Prompt tokens remain to append.
         Prefill,
-        // A sampled token awaits the executor's resolution.
+        // The prompt completed, but its first sample and checkpoint are still revocable.
+        PrefillSampled,
+        // A decode or verification result awaits the executor's resolution.
         Sampled,
         // The last published token is the next decode input.
         Ready,
@@ -904,8 +907,8 @@ public:
     // early at the system-prefix frontier F, a prefill boundary. Ending the step there, not only
     // splitting it, makes every later step start at F plus whole super-chunks, as the prefill of
     // a request restored from the system entry does, so both run the same sub-chunk and
-    // super-chunk boundaries and a system hit is bitwise its cold prefill; under decoder bounded
-    // replay the prefix also completes its own replay at F, so the stored state is complete.
+    // super-chunk boundaries. With matched ownership a hit continues the same state as cold
+    // prefill. Under bounded replay the prefix completes its own replay at F.
     [[nodiscard]] runtime::PrefillStepResult run_prefill_step(LaneRecord& entry) {
         if (entry.phase != Phase::Prefill || !entry.lane || entry.appended >= entry.prompt.size()) {
             throw std::logic_error("deepseek-v4.1-flash lane has no prompt left to prefill");
@@ -922,9 +925,10 @@ public:
         prefill_rows.at(0)              = entry_lane(entry);
         const RoundMasks masks{.masked = row_masked,
                                .fill   = mask_fill(std::span(prefill_rows).first(1))};
-        const PrefillStep step = program.prefill_step(
-            *entry.lane, std::span<const TokenId>(entry.prompt).subspan(begin),
-            entry.turn_checkpoint, row_masked[0] != 0 ? &masks : nullptr, boundary);
+        const PrefillStep step =
+            program.prefill_step(*entry.lane, std::span<const TokenId>(entry.prompt).subspan(begin),
+                                 entry.turn_checkpoint, row_masked[0] != 0 ? &masks : nullptr,
+                                 boundary, Program::PrefillCompletion::Revocable);
         entry.appended += static_cast<std::size_t>(step.consumed);
         if (entry.system_frontier && entry.appended == *entry.system_frontier) {
             capture_system_prefix(entry);
@@ -936,8 +940,9 @@ public:
             }
         }
         entry.timings.prefill_seconds += seconds_since(started);
-        // The completing step replaced the turn checkpoint that held the resumed state.
-        if (step.complete) { entry.revert.reset(); }
+        if (program.options().measure_prefill_phases) {
+            entry.timings.prefill_phases += step.timings;
+        }
 
         runtime::PrefillStepResult result;
         result.summary                 = entry.begin;
@@ -946,7 +951,7 @@ public:
         result.host_input_consumed = true;
         result.complete            = step.complete;
         if (!step.complete) { return result; }
-        entry.phase         = Phase::Sampled;
+        entry.phase         = Phase::PrefillSampled;
         entry.sampled       = step.next;
         result.round.tokens = std::span<const TokenId>(&entry.sampled.token, 1);
         if (entry.token_logprobs) {
@@ -1630,15 +1635,14 @@ void EngineProgram::clear_suppressed_tokens_lane(std::uint32_t lane) {
 
 void EngineProgram::resolve_prefill_lane(std::uint32_t lane, bool terminal) {
     Impl::LaneRecord& entry = impl_->record(lane);
-    if (entry.phase != Impl::Phase::Sampled) {
+    if (entry.phase != Impl::Phase::PrefillSampled || !entry.lane) {
         throw std::logic_error("deepseek-v4.1-flash prefill lane has no sampled token");
     }
+    entry.timings.prefill_seconds += impl_->program.accept_prefill(*entry.lane);
+    entry.revert.reset();
     entry.generated.push_back(entry.sampled.token);
-    if (terminal) {
-        (void)impl_->retain(entry);
-        return;
-    }
     entry.phase = Impl::Phase::Ready;
+    if (terminal) { (void)impl_->retain(entry); }
 }
 
 void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
@@ -1745,7 +1749,10 @@ bool EngineProgram::copy_reusable_prompt(std::uint32_t lane, std::uint32_t promp
 
 bool EngineProgram::revert_cancelled_prefill_lane(std::uint32_t lane) {
     Impl::LaneRecord& entry = impl_->record(lane);
-    if (entry.phase != Impl::Phase::Prefill || !entry.lane || !entry.revert) { return false; }
+    if ((entry.phase != Impl::Phase::Prefill && entry.phase != Impl::Phase::PrefillSampled) ||
+        !entry.lane || !entry.revert) {
+        return false;
+    }
     const Impl::LaneRecord::Revert revert = *entry.revert;
     if (impl_->program.checkpoint(*entry.lane) != std::optional<std::int64_t>(revert.frontier) ||
         entry.prompt.size() < revert.frontier) {
@@ -1761,6 +1768,10 @@ bool EngineProgram::revert_cancelled_prefill_lane(std::uint32_t lane) {
     entry.phase    = Impl::Phase::Retained;
     entry.use_tick = ++impl_->use_clock;
     return true;
+}
+
+void EngineProgram::cancel_prefill_lane(std::uint32_t lane) {
+    if (!revert_cancelled_prefill_lane(lane)) { abort_lane(lane); }
 }
 
 bool EngineProgram::has_retained_lane(std::uint32_t lane) const noexcept {

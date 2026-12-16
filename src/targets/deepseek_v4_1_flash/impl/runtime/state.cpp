@@ -42,8 +42,8 @@ State::State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_
         throw std::invalid_argument("DeepSeek state: lanes and pages must be positive");
     }
     const auto r = static_cast<std::size_t>(lanes);
-    // The live image, then the checkpoint image.
-    slots_ = DeviceBuffer(2 * kLaneSlotBytes * r);
+    // Two complete images, followed by provisional pending pairs outside both images.
+    slots_ = DeviceBuffer((2 * kLaneSlotBytes + kPendingSources * kPendingBytes) * r);
     slots_.fill(0);
     auto* slot = static_cast<std::byte*>(slots_.p);
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
@@ -55,6 +55,9 @@ State::State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_
         pending_.at(static_cast<std::size_t>(s)) = Tensor(slot, DType::FP32, {kKvDim, 2, lanes});
         checkpoint_pending_.at(static_cast<std::size_t>(s)) =
             Tensor(slot + kLaneSlotBytes * r, DType::FP32, {kKvDim, 2, lanes});
+        staged_pending_.at(static_cast<std::size_t>(s)) =
+            Tensor(slot + (2 * kLaneSlotBytes - kLayers * kRingBytes) * r, DType::FP32,
+                   {kKvDim, 2, lanes});
         slot += kPendingBytes * r;
     }
 
@@ -223,6 +226,27 @@ void State::copy_slot(SlotImage to, std::int32_t to_lane, SlotImage from, std::i
     if (parts != SlotParts::Rings) {
         copy_blocks(kLayers * kRingBytes * r, kPendingBytes, kPendingSources);
     }
+}
+
+void State::stage_pending(std::int32_t lane, cudaStream_t stream) {
+    static_cast<void>(allocation(lane));
+    const auto r      = static_cast<std::size_t>(lanes_);
+    const auto offset = kPendingBytes * static_cast<std::size_t>(lane);
+    auto* base        = static_cast<std::byte*>(slots_.p);
+    CUDA_CHECK(cudaMemcpy2DAsync(base + 2 * kLaneSlotBytes * r + offset, kPendingBytes * r,
+                                 base + kLayers * kRingBytes * r + offset, kPendingBytes * r,
+                                 kPendingBytes, kPendingSources, cudaMemcpyDeviceToDevice, stream));
+}
+
+void State::promote_pending(std::int32_t lane, cudaStream_t stream) {
+    static_cast<void>(allocation(lane));
+    const auto r      = static_cast<std::size_t>(lanes_);
+    const auto offset = kPendingBytes * static_cast<std::size_t>(lane);
+    auto* base        = static_cast<std::byte*>(slots_.p);
+    CUDA_CHECK(cudaMemcpy2DAsync(base + (kLaneSlotBytes + kLayers * kRingBytes) * r + offset,
+                                 kPendingBytes * r, base + 2 * kLaneSlotBytes * r + offset,
+                                 kPendingBytes * r, kPendingBytes, kPendingSources,
+                                 cudaMemcpyDeviceToDevice, stream));
 }
 
 std::size_t State::lane_slot_bytes() noexcept { return kLaneSlotBytes; }

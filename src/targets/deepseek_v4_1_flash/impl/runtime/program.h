@@ -96,7 +96,8 @@ struct ProgramOptions {
     DecodeExecution execution     = DecodeExecution::Graph;
     // How prefill_step runs a prompt (Program::prefill_step). DecoderReplay needs a prefill chunk
     // of at least 128.
-    PrefillMode prefill_mode = PrefillMode::Full;
+    PrefillMode prefill_mode    = PrefillMode::Full;
+    bool measure_prefill_phases = false;
     // Runs the DSpark drafter (the artifact must carry the companion): every committing forward
     // captures the drafter's features and maintains its rings, and speculate() is available.
     bool dspark = false;
@@ -230,6 +231,7 @@ struct PrefillStep {
     std::int32_t consumed = 0;
     bool complete         = false;
     SampledToken next; // valid when complete
+    PrefillPhaseTimings timings{};
 };
 
 /** Whether the prefill_step that completes a prompt takes the lane's turn checkpoint at the
@@ -498,10 +500,17 @@ public:
      * completing step shorter than the tail. retain_at_checkpoint, a Checkpoint reopen_lane,
      * load_lane_image and close_lane replace the lane's live state and end the replay.
      */
-    [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining,
-                                           TurnCheckpoint turn_checkpoint,
-                                           const RoundMasks* masks              = nullptr,
-                                           std::optional<std::int32_t> boundary = std::nullopt);
+    enum class PrefillCompletion { Accept, Revocable };
+    [[nodiscard]] PrefillStep
+    prefill_step(Lane lane, std::span<const std::int32_t> remaining, TurnCheckpoint turn_checkpoint,
+                 const RoundMasks* masks              = nullptr,
+                 std::optional<std::int32_t> boundary = std::nullopt,
+                 PrefillCompletion completion         = PrefillCompletion::Accept);
+
+    // Revocable completion must be accepted, rewound or closed before another forward of the
+    // lane. Acceptance promotes the provisional P−1 checkpoint without resolving the sample
+    // and returns the deferred device settlement in seconds (zero without a replacement).
+    double accept_prefill(Lane lane);
 
     /**
      * One decode round: lanes[i] (distinct, open, below its reservation) appends tokens[i], and
@@ -654,7 +663,11 @@ private:
         // Mid bounded-replay append: the encoder has appended positions whose decoder tail has not
         // run yet, so the live decoder state lags the position and no forward but the append's
         // next prefill_step may read the lane.
-        bool replay_pending = false;
+        bool replay_pending    = false;
+        bool prefill_revocable = false;
+        // Set after preparing a replacement checkpoint. If there is no published checkpoint,
+        // its device image is already in place; otherwise only the pending pairs are staged.
+        std::optional<std::vector<std::int32_t>> staged_checkpoint_history;
     };
 
     struct GraphVersion {
@@ -729,7 +742,8 @@ private:
     // requests of one sub-chunk. On failure the set's rounds are cancelled and drained
     // before the exception propagates, so no result of the round is used.
     void run_round(std::int32_t rows, std::int32_t width, const std::function<void()>& forward);
-    void run_prefill_round(const std::function<void()>& forward);
+    void pause_prefill_copies();
+    void run_prefill_round(LayerSpan span, const std::function<void()>& forward);
     [[nodiscard]] std::optional<ExpertHelperMemorySummary> helper_memory() const noexcept;
     // The SpecBuffers views of spec_device_ for `rows` rows of width `width`.
     struct SpecViews;
@@ -743,17 +757,14 @@ private:
     // the sub-chunk leaves) and, for a turn-checkpoint capture, the column before it.
     void stage_inputs(Lane lane, std::span<const std::int32_t> tokens);
     // Turn-checkpoint capture of a prompt of P positions (P >= 2) whose last sub-chunk is
-    // `tokens` (see prefill_step). Before that sub-chunk's forward: drops the lane's old
-    // checkpoint, copies its pending pairs into the checkpoint image and returns the Engram
-    // history of position P - 1. After its
-    // forward, before any other: commit_checkpoint_column commits its column t - 2 (t >= 2) into
-    // the image. After the lane's last forward of the prompt: finish_turn_checkpoint copies the
-    // rings and DSpark rings and makes `position` (P - 1) and `history` the lane's checkpoint.
+    // `tokens` (see prefill_step). The pending pairs start as the live pairs; commit column
+    // t−2, if present, updates them to P−1. With no old checkpoint, enqueue the new image in
+    // the prefill step and publish it on acceptance. Otherwise stage the pending pairs and
+    // defer overwriting the old checkpoint until acceptance.
     [[nodiscard]] std::vector<std::int32_t>
     begin_turn_checkpoint(Lane lane, std::span<const std::int32_t> tokens);
-    void commit_checkpoint_column(std::int32_t tokens);
-    void finish_turn_checkpoint(Lane lane, std::int64_t position,
-                                std::vector<std::int32_t> history);
+    void commit_checkpoint_column(Lane lane, std::int32_t tokens);
+    void copy_turn_checkpoint_rings(Lane lane);
     // Samples the lane's next token from forward column `column` of the last Stage forward's head
     // input (the mask exchange's row 0 when `masks_ready` is set), into `out`.
     void sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEvent_t masks_ready,
@@ -766,13 +777,11 @@ private:
                          bool last_logits, SampledToken* sample, TurnCheckpoint turn_checkpoint,
                          const RoundMasks* masks = nullptr);
     // Decoder bounded replay: the encoder forward of `tokens` (at most prefill_chunk) of one lane,
-    // keeping `keep` for the decoder tail, which begins the turn-checkpoint capture when
-    // `turn_checkpoint` is Capture (it then returns the checkpoint's Engram history); and the
-    // decoder forward of the tail, the lane's last 128 positions, which samples the next token
-    // into `sample` when it is set.
-    [[nodiscard]] std::optional<std::vector<std::int32_t>>
-    replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens, const ReplayKeep& keep,
-                           TurnCheckpoint turn_checkpoint);
+    // keeping `keep` for the decoder tail and staging the pending pairs on Capture; and the
+    // decoder forward of the last 128 positions, which always projects DSpark features and
+    // samples the next token only when `sample` is set.
+    void replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens,
+                                const ReplayKeep& keep, TurnCheckpoint turn_checkpoint);
     void replay_decoder_forward(Lane lane, SampledToken* sample, const RoundMasks* masks);
     void advance(LaneControl& control, std::span<const std::int32_t> tokens);
     void emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink);
@@ -875,6 +884,7 @@ private:
     std::int32_t verify_width_ = 0;
     // Logits columns the last head call left (copy_logits).
     std::int32_t last_head_columns_ = 0;
+    PrefillPhaseTimings prefill_timings_{};
     // Adaptive residency's executor, destroyed first: its device drains the movement copies and
     // the helper's x4 copies before the Forward, the helper set and the placement go. The epochs
     // it has logged, and whether tooling holds it.

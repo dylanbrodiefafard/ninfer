@@ -197,15 +197,14 @@ ninfer::EngineOptions engine_options(const char* artifact, const char* engram,
                                      std::uint32_t kv_tokens,
                                      ninfer::PrefillMode mode = ninfer::PrefillMode::Full) {
     ninfer::EngineOptions options;
-    options.artifact_path    = artifact;
-    options.ngram_table_path = engram;
-    options.max_concurrency  = kLanes;
-    options.max_context      = kContext;
-    options.kv_capacity      = ninfer::KvCapacityPolicy::explicit_capacity(kv_tokens);
-    options.mixed_forward    = 0;
-    options.prefill_mode     = mode;
-    // Replay is always qualified without helpers, even when the full-forward suite uses a pair.
-    if (mode == ninfer::PrefillMode::DecoderReplay) { return options; }
+    options.artifact_path          = artifact;
+    options.ngram_table_path       = engram;
+    options.max_concurrency        = kLanes;
+    options.max_context            = kContext;
+    options.kv_capacity            = ninfer::KvCapacityPolicy::explicit_capacity(kv_tokens);
+    options.mixed_forward          = 0;
+    options.prefill_mode           = mode;
+    options.measure_prefill_phases = mode == ninfer::PrefillMode::DecoderReplay;
     if (const char* pci = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI");
         pci != nullptr && *pci != '\0') {
         options.expert_helper_pcis = {pci};
@@ -228,6 +227,9 @@ bool stable_arithmetic(const ninfer::EngineOptions& options) {
     return options.expert_helper_pcis.empty() ||
            options.expert_residency.mode == ninfer::ExpertResidency::Static;
 }
+
+void require_replay_execution(const ninfer::GenerationResult& result,
+                              const ninfer::EngineOptions& options);
 
 Tokens generate(ninfer::Engine& engine, const Tokens& prompt, std::uint32_t outputs,
                 const std::string& label) {
@@ -512,13 +514,13 @@ void turn_checkpoint(ninfer::Engine& engine, bool same_placement,
                                                                     "the cold requests\n");
 }
 
-void prefill_interruption(const char* artifact, const char* engram) {
+void prefill_interruption(const char* artifact, const char* engram, ninfer::PrefillMode mode) {
     constexpr std::uint32_t kOwnerPrompt  = 100000;
     constexpr std::uint32_t kOwnerOutputs = 16;
     constexpr std::uint32_t kInterContext = 102400;
-    ninfer::EngineOptions options         = engine_options(artifact, engram, 2 * kInterContext);
-    options.max_concurrency               = 2;
-    options.max_context                   = kInterContext;
+    ninfer::EngineOptions options = engine_options(artifact, engram, 2 * kInterContext, mode);
+    options.max_concurrency       = 2;
+    options.max_context           = kInterContext;
     // Shared pacing: decode rounds and short prefills run between the owner's super-chunks.
     options.mixed_forward = ninfer::EngineOptions{}.mixed_forward;
     ninfer::Engine engine(options);
@@ -528,6 +530,7 @@ void prefill_interruption(const char* artifact, const char* engram) {
     const Tokens short_prompt = prompt_tokens(kShortPrompt, 901);
     const ninfer::GenerationResult owner_solo =
         run(engine, owner_prompt, cold_greedy(kOwnerOutputs), "solo 100,000-token request");
+    require_replay_execution(owner_solo, options);
     const ninfer::GenerationResult short_solo =
         run(engine, short_prompt, cold_greedy(kShortOutputs), "solo short request");
 
@@ -581,6 +584,25 @@ void cancel_after_first_step(ninfer::Engine& engine, const Tokens& prompt, std::
     require(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
                 cancelled.generated_token_ids.empty() && computed < prompt.size() - reused,
             label + ": the prefill was not cancelled before its prompt completed");
+}
+
+// The CPU executor fixture holds the completing step deterministically. Here use a real second
+// step long enough for the caller's cancellation poll, and insist it actually completed.
+void cancel_completing_step(ninfer::Engine& engine, const Tokens& prompt, std::size_t reused) {
+    using Clock         = std::chrono::steady_clock;
+    const auto previous = engine.runtime_stats().computed_prefill_tokens;
+    std::optional<Clock::time_point> first_boundary;
+    const ninfer::CancellationView cancel([&] {
+        if (engine.runtime_stats().computed_prefill_tokens == previous) { return false; }
+        if (!first_boundary) { first_boundary = Clock::now(); }
+        return Clock::now() - *first_boundary >= std::chrono::milliseconds(50);
+    });
+    const auto result =
+        engine.generate(engine.prepare_tokens(prompt, false), greedy(16), nullptr, cancel);
+    require(result.finish_reason == ninfer::FinishReason::Cancelled &&
+                result.generated_token_ids.empty() &&
+                engine.runtime_stats().computed_prefill_tokens - previous == prompt.size() - reused,
+            "did not cancel a completed prefill step before resolving its sample");
 }
 
 void cancel_revert(const char* artifact, const char* engram, bool dspark,
@@ -650,6 +672,15 @@ void cancel_revert(const char* artifact, const char* engram, bool dspark,
     if (same_placement) {
         require_equal(again.generated_token_ids, regenerated.generated_token_ids,
                       engine_label + " regenerated after the cancelled prefill");
+    }
+    const Tokens final_tail = suffix_tokens(kPrefillStep + 4096, 812);
+    cancel_completing_step(engine, concat({&shared, &final_tail}), kShared);
+    const auto after_final =
+        run(engine, prompt, greedy(kShortOutputs), engine_label + " after final cancellation");
+    require_reused(after_final, kShared, engine_label + " final-step rewind");
+    if (same_placement) {
+        require_equal(after_final.generated_token_ids, regenerated.generated_token_ids,
+                      engine_label + " final-step rewind");
     }
     std::cout << engine_label << ": cancelled prefills returned the lane to its frontier ("
               << frontier << ") and turn checkpoint (" << kShared << ")"
@@ -1204,6 +1235,105 @@ struct TemporaryDirectory {
     std::filesystem::path path;
 };
 
+void require_replay_execution(const ninfer::GenerationResult& result,
+                              const ninfer::EngineOptions& options) {
+    if (options.prefill_mode != ninfer::PrefillMode::DecoderReplay) { return; }
+    const auto& phases = result.timings.prefill_phases;
+    require(phases.encoder_seconds > 0 && phases.tail_seconds > 0,
+            "expected a completed decoder replay");
+    if (options.expert_helper_pcis.size() == 2) {
+        require(phases.helper_wait_seconds > 0, "expected a replay with helper DMA tickets");
+    }
+}
+
+void replay_tiers(const char* artifact, const char* engram) {
+    constexpr auto mode = ninfer::PrefillMode::DecoderReplay;
+    const TemporaryDirectory directory(std::filesystem::temp_directory_path() /
+                                       ("deepseek-replay-tiers-" + std::to_string(::getpid())));
+    auto options                     = tier_options(artifact, engram, directory.path, mode);
+    options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
+    options.speculative.draft_tokens = 3;
+    options.kv_ram_system_prompts    = 2;
+    require(stable_arithmetic(options), "replay tier comparisons need static ownership");
+    const TierPrompts ram(1090), disk(1100);
+    auto fork                  = greedy(kShortOutputs);
+    fork.execution.cache_write = false;
+    const auto same = [&](const ninfer::GenerationResult& a, const ninfer::GenerationResult& b,
+                          const std::string& label) {
+        require_equal(a.generated_token_ids, b.generated_token_ids, label);
+        require(a.speculative.drafted_tokens > 0 && b.speculative.drafted_tokens > 0 &&
+                    a.speculative.accepted_per_position == b.speculative.accepted_per_position,
+                label + ": DSpark continuation differs or did not draft");
+    };
+    ninfer::GenerationResult disk_frontier, disk_checkpoint;
+    {
+        ninfer::Engine engine(options);
+        require_replay_execution(run(engine, ram.head, greedy(1), "replay RAM base"), options);
+        const auto reference = run(engine, ram.whole, fork, "replay VRAM fork");
+        require_host_reuse(reference, ninfer::PrefixReuseSource::VramResident,
+                           ninfer::PrefixReusePath::AppendAtFrontier, TierPrompts::kBoundary,
+                           "replay VRAM fork");
+        evict_all(engine, 1095);
+        const auto from_ram = run(engine, ram.whole, greedy(kShortOutputs), "replay RAM restore");
+        require_host_reuse(from_ram, ninfer::PrefixReuseSource::HostRam,
+                           ninfer::PrefixReusePath::AppendAtFrontier, TierPrompts::kBoundary,
+                           "replay RAM restore (the disposable branch must not have persisted)");
+        same(reference, from_ram, "replay RAM versus the same VRAM frontier");
+        (void)run(engine, ram.checkpoint_prompt, greedy(300), "replay RAM checkpoint seed");
+        const auto checkpoint = run(engine, ram.checkpoint_prompt, fork, "replay VRAM checkpoint");
+        require_host_reuse(checkpoint, ninfer::PrefixReuseSource::VramResident,
+                           ninfer::PrefixReusePath::RestoreTurnCheckpoint, TierPrompts::kBoundary,
+                           "replay VRAM checkpoint");
+        evict_all(engine, 1096);
+        const auto rewind =
+            run(engine, ram.checkpoint_prompt, greedy(kShortOutputs), "replay RAM rewind");
+        require_host_reuse(rewind, ninfer::PrefixReuseSource::HostRam,
+                           ninfer::PrefixReusePath::RestoreTurnCheckpoint, TierPrompts::kBoundary,
+                           "replay RAM rewind");
+        same(checkpoint, rewind, "replay RAM versus the same VRAM checkpoint");
+        system_prompts(engine, true);
+        // Keep the sources cache-writable; their disposable branches never enter RAM or SSD.
+        (void)run(engine, disk.head, greedy(1), "replay SSD frontier seed");
+        disk_frontier = run(engine, disk.whole, fork, "replay SSD frontier reference");
+        (void)run(engine, disk.checkpoint_prompt, greedy(300), "replay SSD checkpoint seed");
+        disk_checkpoint =
+            run(engine, disk.checkpoint_prompt, fork, "replay SSD checkpoint reference");
+        require_host_reuse(disk_frontier, ninfer::PrefixReuseSource::VramResident,
+                           ninfer::PrefixReusePath::AppendAtFrontier, TierPrompts::kBoundary,
+                           "replay SSD frontier reference");
+        require_host_reuse(disk_checkpoint, ninfer::PrefixReuseSource::VramResident,
+                           ninfer::PrefixReusePath::RestoreTurnCheckpoint, TierPrompts::kBoundary,
+                           "replay SSD checkpoint reference");
+    }
+    {
+        ninfer::Engine engine(options);
+        const auto frontier = run(engine, disk.whole, greedy(kShortOutputs), "replay SSD frontier");
+        const auto checkpoint =
+            run(engine, disk.checkpoint_prompt, greedy(kShortOutputs), "replay SSD checkpoint");
+        require_host_reuse(frontier, ninfer::PrefixReuseSource::HostDisk,
+                           ninfer::PrefixReusePath::AppendAtFrontier, TierPrompts::kBoundary,
+                           "replay SSD frontier");
+        require_host_reuse(checkpoint, ninfer::PrefixReuseSource::HostDisk,
+                           ninfer::PrefixReusePath::RestoreTurnCheckpoint, TierPrompts::kBoundary,
+                           "replay SSD checkpoint");
+        same(disk_frontier, frontier, "replay SSD versus the same VRAM frontier");
+        same(disk_checkpoint, checkpoint, "replay SSD versus the same VRAM checkpoint");
+    }
+    // The prefill mode is part of the SSD tier's target-state fingerprint, so a full-prefill Engine
+    // refuses to open the replay directory instead of reusing any entry in it.
+    options.prefill_mode = ninfer::PrefillMode::Full;
+    bool rejected        = false;
+    try {
+        const ninfer::Engine full(options);
+    } catch (const std::runtime_error& error) {
+        rejected =
+            std::string_view(error.what()).find("KV disk fingerprint mismatch: target_state") !=
+            std::string_view::npos;
+        if (!rejected) { throw; }
+    }
+    require(rejected, "full prefill opened a replay SSD directory");
+}
+
 void require_no_windows(ninfer::Engine& engine) {
     require(engine.runtime_stats().kv_execution_window_tokens == 0,
             "a DeepSeek Engine with the RAM tier reports execution windows");
@@ -1440,12 +1570,13 @@ void run_replay(const char* artifact, const char* engram) {
                                     : engine_options(artifact, engram, kLanes * kContext, mode);
         ninfer::Engine engine(options);
         if (drafts) { dspark(engine); }
-        concurrency(engine, true);
-        cancellation(engine, true);
-        replay_super_chunk_tail(engine, true);
-        // Before retention fills the lanes: the checkpoint must win over idle lanes too.
-        turn_checkpoint(engine, true, RegenerationRoute::Different);
-        retention(engine, true);
+        concurrency(engine, stable_arithmetic(options));
+        cancellation(engine, stable_arithmetic(options));
+        replay_super_chunk_tail(engine, stable_arithmetic(options));
+        // Pair tier tests compare matched snapshots rather than different prefill shapes.
+        const bool compare_cold = options.expert_helper_pcis.empty();
+        turn_checkpoint(engine, compare_cold, RegenerationRoute::Different);
+        retention(engine, compare_cold);
         chat(engine);
         score(engine);
         constrained(engine);
@@ -1455,7 +1586,7 @@ void run_replay(const char* artifact, const char* engram) {
         auto options                  = tier_options(artifact, engram, {}, mode);
         options.kv_ram_system_prompts = 2;
         ninfer::Engine engine(options);
-        system_prompts(engine, true);
+        system_prompts(engine, stable_arithmetic(options));
     }
 }
 
@@ -1470,21 +1601,24 @@ int main(int argc, char** argv) {
         return 77;
     }
     const std::string_view mode = argc >= 2 ? std::string_view(argv[1]) : std::string_view();
-    const bool tiers            = argc == 2 && mode == "--kv-tiers";
-    const bool prefill_mode     = argc == 2 && mode == "--prefill";
+    const bool replay_suite     = argc == 4 && std::string_view(argv[2]) == "--prefill-mode" &&
+                                  std::string_view(argv[3]) == "replay";
+    const bool tiers            = (argc == 2 || replay_suite) && mode == "--kv-tiers";
+    const bool prefill_mode     = (argc == 2 || replay_suite) && mode == "--prefill";
     const bool logprob_mode     = argc == 2 && mode == "--dspark-logprobs";
     const bool telemetry_mode   = argc == 3 && mode == "--telemetry";
     const bool replay_mode =
         argc == 3 && mode == "--prefill-mode" && std::string_view(argv[2]) == "replay";
     if (argc > 1 && !tiers && !prefill_mode && !logprob_mode && !telemetry_mode && !replay_mode) {
         std::cerr << "usage: " << argv[0]
-                  << " [--kv-tiers | --prefill | --dspark-logprobs | --telemetry DIR |"
-                     " --prefill-mode replay]\n";
+                  << " [(--kv-tiers | --prefill) [--prefill-mode replay] | --dspark-logprobs |"
+                     " --telemetry DIR | --prefill-mode replay]\n";
         return 2;
     }
     try {
         if (tiers || logprob_mode || telemetry_mode || replay_mode) {
-            if (tiers) { kv_tiers(artifact, engram); }
+            if (tiers && replay_suite) { replay_tiers(artifact, engram); }
+            if (tiers && !replay_suite) { kv_tiers(artifact, engram); }
             if (logprob_mode) { logprobs(artifact, engram); }
             if (telemetry_mode) { telemetry(artifact, engram, argv[2]); }
             if (replay_mode) { run_replay(artifact, engram); }
@@ -1492,9 +1626,11 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (prefill_mode) {
-            prefill_interruption(artifact, engram);
-            cancel_revert(artifact, engram, false, ninfer::PrefillMode::Full);
-            cancel_revert(artifact, engram, true, ninfer::PrefillMode::Full);
+            const auto prefill =
+                replay_suite ? ninfer::PrefillMode::DecoderReplay : ninfer::PrefillMode::Full;
+            prefill_interruption(artifact, engram, prefill);
+            cancel_revert(artifact, engram, false, prefill);
+            cancel_revert(artifact, engram, true, prefill);
             std::cout << "PASS\n";
             return 0;
         }
