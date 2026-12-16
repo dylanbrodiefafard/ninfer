@@ -1056,17 +1056,26 @@ void Program::advance(LaneControl& control, std::span<const std::int32_t> tokens
     }
 }
 
-void Program::emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink) {
-    // Layer L's ids lie at element L * route_stride() of the route buffer.
-    const std::size_t width = static_cast<std::size_t>(kRoutes) * t * sizeof(std::int32_t);
+void Program::copy_route_ids(std::int32_t columns, std::span<std::int32_t> out) {
+    if (columns <= 0 || columns > forward_->max_tokens() ||
+        out.size() != std::size_t{kLayers} * kRoutes * static_cast<std::size_t>(columns)) {
+        throw std::invalid_argument("DeepSeek program: invalid router ID copy extent");
+    }
+    // Layer L's IDs lie at element L * route_stride() of the route buffer.
+    const std::size_t width =
+        std::size_t{kRoutes} * static_cast<std::size_t>(columns) * sizeof(std::int32_t);
     CUDA_CHECK(
-        cudaMemcpy2DAsync(routes_.data(), width, forward_->buffers().route_ids.data,
+        cudaMemcpy2DAsync(out.data(), width, forward_->buffers().route_ids.data,
                           static_cast<std::size_t>(forward_->route_stride()) * sizeof(std::int32_t),
                           width, kLayers, cudaMemcpyDeviceToHost, device_.stream));
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    sink(first, t,
-         {static_cast<const std::int32_t*>(routes_.data()),
-          static_cast<std::size_t>(kLayers) * kRoutes * t});
+}
+
+void Program::emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink) {
+    const std::span ids(static_cast<std::int32_t*>(routes_.data()),
+                        std::size_t{kLayers} * kRoutes * static_cast<std::size_t>(t));
+    copy_route_ids(t, ids);
+    sink(first, t, ids);
 }
 
 void Program::emit_logits(std::int64_t first, std::int32_t count, const LogitsSink& sink) {

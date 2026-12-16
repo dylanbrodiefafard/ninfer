@@ -5126,8 +5126,12 @@ production's same-layer map already won 0–10% on matched C1–C4 decode agains
 2–9% prefill cost. Qualify S31 with the [pair Engine and served ABBA gate](../out/tmp-s31/RUN.md)
 against `/build/deepseek-morning` with control map `same_layer-be5b9edda07bdaee`, code and prose
 C1/C4/C8/C12/C16, production sampler, replay prefill and 2,970,000 pooled KV tokens on both arms.
-Before the served comparison, require a real Primary-to-helper stocked route to meet the P5
-route floor against the same placement with durable-only dispatch.
+Before the served comparison, require real Primary-to-helper stocked routes. On the replay-prefilled
+teacher-forced panel, P5 checks the compact packet IDs against the router's columns and requires
+bit-identical BF16 partials on every copy-bearing column when replayed on the same helper from
+fresh artifact records. The dispatch tests check the CUDA masks and FP32 join separately. Logits
+from durable-only dispatch are not an oracle for copy dispatch: a legal durable-only alternative
+can diverge more on this panel than copy dispatch does (see [Brief 3](../out/tmp-s31/REPORT.md#brief-3)).
 
 **S32, merge the integration branch into the pair (2026-12-14; GPU gates pending).** The pair's
 multi-bank helper paths coexist with S20 bounded replay, S21 retention and RAM/SSD tiers, S24

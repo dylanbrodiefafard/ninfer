@@ -585,6 +585,11 @@ public:
     // [129280, columns]); `columns` at most that call's. Tooling.
     void copy_logits(std::int32_t columns, std::span<float> out);
 
+    // Tooling: copy the last forward's router IDs in [route, column, layer] order. `columns`
+    // must be that forward's column count, and `out` must have room for all IDs. Throws for
+    // invalid extents or transfer failure.
+    void copy_route_ids(std::int32_t columns, std::span<std::int32_t> out);
+
     // Teacher-forced log p(tokens[i] | tokens[0..i)) for i >= 1 (result[i - 1]), computed by the
     // full forward (in either prefill mode: every position's logits need every layer) on a free
     // lane that is closed again; std::runtime_error when no lane or pages are free.

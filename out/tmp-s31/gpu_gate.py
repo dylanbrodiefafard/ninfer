@@ -120,7 +120,7 @@ def check_inputs():
     for path in (WEIGHTS, ENGRAM):
         if not path.is_file() or not os.access(path, os.R_OK):
             raise RuntimeError(f"missing input: {path}")
-    require_compiled_marker(P5, "--stocked-copy-reference")
+    require_compiled_marker(P5, "--check-stocked-copies")
     for arm, build in BUILD.items():
         binary = (build / "apps/ninfer-serve").resolve(strict=True)
         require_compiled_marker(binary, MAPS[arm])
@@ -184,8 +184,8 @@ def dispatch_gate(directory):
 
 
 def stocked_copy_gate(directory):
-    # A fixed teacher-forced batch exercises real routing while keeping both runs' inputs
-    # identical even if changing the card's BF16 partial changes a greedy sample.
+    # Fixed teacher-forced inputs exercise both banks without depending on greedy samples.
+    # P5 checks the joined packets and replays the same per-bank partial from artifact bytes.
     lanes, prompt_tokens, steps = 16, 512, 16
     panels = []
     for lane in range(lanes):
@@ -198,46 +198,46 @@ def stocked_copy_gate(directory):
         panel.write_text(json.dumps(tokens))
         panels.append(panel)
     with (directory / "stocked-copy.log").open("x") as log:
-        for dispatch in ("durable", "use"):
-            subprocess.run(
-                [
-                    P5,
-                    "--weights",
-                    WEIGHTS,
-                    "--engram-tier",
-                    ENGRAM,
-                    "--out",
-                    directory / f"stocked-{dispatch}.json",
-                    "--expert-helper-pci",
-                    PAIR[0],
-                    "--expert-helper-pci",
-                    PAIR[1],
-                    "--pair-placement",
-                    "ranked-mirrors",
-                    "--mirror-dispatch",
-                    dispatch,
-                    "--stocked-copy-reference",
-                    directory / "stocked-reference.bin",
-                    "--prefill-mode",
-                    PREFILL_MODE,
-                    "--kv-capacity",
-                    KV_CAPACITY,
-                    "--lanes",
-                    str(lanes),
-                    "--prompt",
-                    str(prompt_tokens),
-                    "--steps",
-                    str(steps),
-                    "--speed-rounds",
-                    "0",
-                    *panels,
-                ],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=True,
-            )
-    result = json.loads((directory / "stocked-use.json").read_text())
-    if not result["ok"] or not sum(result["primary_copy_routes"]):
+        subprocess.run(
+            [
+                P5,
+                "--weights",
+                WEIGHTS,
+                "--engram-tier",
+                ENGRAM,
+                "--out",
+                directory / "stocked-copy.json",
+                "--expert-helper-pci",
+                PAIR[0],
+                "--expert-helper-pci",
+                PAIR[1],
+                "--pair-placement",
+                "ranked-mirrors",
+                "--check-stocked-copies",
+                "--prefill-mode",
+                PREFILL_MODE,
+                "--kv-capacity",
+                KV_CAPACITY,
+                "--lanes",
+                str(lanes),
+                "--prompt",
+                str(prompt_tokens),
+                "--steps",
+                str(steps),
+                "--speed-rounds",
+                "0",
+                *panels,
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            check=True,
+        )
+    result = json.loads((directory / "stocked-copy.json").read_text())
+    if (
+        not result["ok"]
+        or not sum(result["primary_copy_routes"])
+        or not sum(result["exact_copy_columns"])
+    ):
         raise RuntimeError("no qualified real Primary-to-helper stocked-copy route")
 
 

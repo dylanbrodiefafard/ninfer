@@ -837,6 +837,8 @@ ExpertHelper::ExpertHelper(const ExpertOffloadModel& model, std::string_view pci
 
 ExpertHelperRole ExpertHelper::role() const noexcept { return impl_->role; }
 
+std::string_view ExpertHelper::pci() const noexcept { return impl_->initial.pci; }
+
 std::optional<ExpertBankBudget> ExpertHelper::bank_budget(std::size_t registration_bytes) const {
     return impl_->bank_budget(registration_bytes);
 }
@@ -1283,23 +1285,34 @@ void ExpertHelper::finish_round() {
     }
 }
 
-std::span<const std::int32_t> ExpertHelper::joined_decode_ids(std::uint32_t layer) const {
+JoinedA8Packet ExpertHelper::joined_a8_packet(std::uint32_t layer) const {
     const auto& geometry = impl_->shape.geometry;
     if (layer >= geometry.layers) {
         throw std::invalid_argument("expert helper request layer outside the ring");
     }
-    if (impl_->round_tokens == 0 || impl_->round_first_tokens != 0) {
-        throw std::logic_error("expert helper request IDs require an unsplit decode round");
+    if (impl_->shape.moe || impl_->round_tokens == 0 || impl_->round_first_tokens != 0) {
+        throw std::logic_error("expert helper packet inspection requires an unsplit A8 round");
     }
     check_failure();
-    const auto& slot = impl_->mailbox.host_view(ExpertDecodeRing::Primary).slots[layer];
+    const auto& view = impl_->mailbox.host_view(ExpertDecodeRing::Primary);
+    const auto& slot = view.slots[layer];
     const auto word  = slot.request->word;
     if (expert_decode_sequence(word) != impl_->round_sequence ||
         !expert_decode_packet_valid(word, layer, impl_->round_tokens)) {
         throw HipError("invalid joined expert helper request packet");
     }
-    return {static_cast<const std::int32_t*>(slot.ids),
-            std::size_t{expert_decode_compact(word)} * geometry.routes};
+    const std::size_t compact = expert_decode_compact(word);
+    if (compact != 0 && slot.response->word != word) {
+        throw HipError("invalid joined expert helper response packet");
+    }
+    const auto hidden = geometry.result_bytes / sizeof(ExpertDecodeResult);
+    return {
+        .codes   = {static_cast<const std::int8_t*>(slot.activations), compact * hidden},
+        .scales  = {static_cast<const float*>(expert_slot_scales(slot.activations, view.capacity)),
+                    compact * (geometry.scale_bytes / sizeof(float))},
+        .ids     = {static_cast<const std::int32_t*>(slot.ids), compact * geometry.routes},
+        .weights = {static_cast<const float*>(slot.weights), compact * geometry.routes},
+        .partial = {static_cast<const ExpertDecodeResult*>(slot.partial), compact * hidden}};
 }
 
 RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
