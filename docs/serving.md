@@ -1474,7 +1474,7 @@ is also rejected if it resolves to the model artifact.
   --request-log-jsonl profiles/bench/run/server.requests.jsonl
 ```
 
-Every line is one `ninfer_serve_request_log` schema-v23 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` schema-v24 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance.
 
@@ -1482,7 +1482,7 @@ that server instance.
 |---|---|
 | `server_start` | target/weights identity and artifact, resolved Engine, registered thinking/non-thinking sampler defaults plus process overrides, thinking-history defaults, weights/sequence/workspace/request-transient arenas, KV sizing ledger, pinned-host KV RAM capacity/occupancy, CUDA Graph observed/allowance bytes, CUDA/GPU environment, and redacted argv |
 | `request_prepare` | parsed request ID/protocol, body size, message/tool counts, and handler parse/context-assembly time; emitted before synchronous preparation begins |
-| `request_start` | completed synchronous `timings_seconds.synchronous_prepare`, protocol, resolved sampler and seed (including `p_less`), thinking modes, Responses semantic-change flag, output budget, stream/message/tool shape |
+| `request_start` | completed synchronous `timings_seconds.synchronous_prepare`, protocol, resolved sampler and seed (including `p_less`), thinking modes, Responses semantic-change flag, output budget, stream/message/tool shape and `request.client` |
 | `request_rejected` | parsed request shape, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `reuse_source` (`none` / `vram_resident` / `host_ram` / `host_disk`), `context_checkpoint` (`restored_tokens` / `captured_tokens`), this request's phase clocks, `recovery` (including `cycle_exclusions`), complete speculative-decoding counters, `tool_call_count`, and `ignored_qwen_tool_call_names` (empty unless a tools-off completion contained parseable Qwen `<tool_call>` markup). Process KV occupancy and lifetime counters are not on this event |
 | `recovery` | one line per published engine recovery event: `request.id`, `kind`, raw `cause` (including exhausted detail), attempts, cycle exclusions, discarded tool calls and reasoning tokens, generated tokens, remaining tokens |
@@ -1515,8 +1515,9 @@ CUDA response-acquire time (`helper_wait`, excluding result DMA), and host wall 
 of enqueue through settlement (`helper_settle`). Helper timings overlap the forward phases and must not be added
 to them.
 
-The JSONL file contains no generated response text and never records an API-key value; `argv`
-replaces that value with `<redacted>`. The existing stderr summaries remain available for operators
+The JSONL file contains no generated response text. The server API key in `argv` is replaced
+with `<redacted>`, and HTTP authorization and API-key headers are not logged as client metadata.
+The existing stderr summaries remain available for operators
 but are rounded and are not the aggregation source. Console lines use local
 `[YYYY-MM-DD HH:MM:SS.mmm] [level]` timestamps. A tools-off completion whose answer contains
 parseable Qwen `<tool_call>` markup also writes a `warning` line naming the ignored functions and
@@ -1528,6 +1529,25 @@ A `request_prepare` event precedes synchronous preparation. Successful preparati
 without a matching start. Later generation failures produce `request_error`. Schema/model
 validation rejections before preparation and token-count-only calls are not measurement requests
 and do not receive request IDs.
+
+The submission line on stderr includes `client=<compact JSON>`, the same object as
+`request_start.request.client` for all three generation protocols:
+
+- `headers`: `User-Agent`, `X-Title`, `HTTP-Referer`, and `x-litellm-*` and `anthropic-*`
+  metadata headers when present. Names are lowercase and values are sorted arrays so repeated
+  headers are retained. Within the two prefix families, names containing `key`, `auth`, `token`,
+  `secret`, or `password` are excluded. No matching headers produces `{}`.
+- `tool_names`: the first 12 declared names in lexicographic order, or `[]` for no tools. Names
+  longer than 48 bytes are displayed as their first 45 bytes followed by `...`.
+- `system_instruction`: `null` when the first message has no system/developer text; otherwise
+  `prefix` is its first 80 Unicode code points and `hash64` is the 16-digit lowercase FNV-1a-64
+  hash of its complete UTF-8 text. Text parts of that message are concatenated without a
+  separator. This uses the parsed conversation before server-side system prepending, including
+  Responses `instructions` as a leading developer message when present.
+
+Client metadata is escaped as ASCII JSON on both sinks. It is self-reported, not authenticated;
+header values, tool names, and the instruction excerpt can contain private text. Keep these
+logs local.
 
 By default the server also reports aggregate activity every five seconds. `prefill` counts prompt
 suffix tokens actually computed during the interval, excluding prefix-cache hits; `decode` counts

@@ -5,6 +5,7 @@
 #include "serve/openai_schema.h"
 
 #include <cuda_runtime.h>
+#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -12,11 +13,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <iomanip>
 #include <optional>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -95,6 +99,69 @@ Json event_base(const std::string& server_instance_id, std::uint64_t timestamp, 
                 {"event", event},
                 {"timestamp_unix_ms", timestamp},
                 {"server_instance_id", server_instance_id}};
+}
+
+bool is_client_header(std::string_view name) {
+    if (name == "user-agent" || name == "x-title" || name == "http-referer") { return true; }
+    // Prefix families carry client metadata, but may also carry credentials.
+    return (name.starts_with("x-litellm-") || name.starts_with("anthropic-")) &&
+           name.find("key") == std::string_view::npos &&
+           name.find("auth") == std::string_view::npos &&
+           name.find("token") == std::string_view::npos &&
+           name.find("secret") == std::string_view::npos &&
+           name.find("password") == std::string_view::npos;
+}
+
+std::optional<RequestClientLogContext::Instruction>
+leading_instruction(const GenerationRequest& request) {
+    if (request.messages.empty()) { return std::nullopt; }
+    const ChatTurn& first = request.messages.front();
+    if (first.role != ChatRole::System && first.role != ChatRole::Developer) {
+        return std::nullopt;
+    }
+
+    constexpr std::size_t kPrefixCodePoints = 80;
+    constexpr std::uint64_t kFnvOffset64    = 14695981039346656037ULL;
+    constexpr std::uint64_t kFnvPrime64     = 1099511628211ULL;
+    std::optional<RequestClientLogContext::Instruction> result;
+    std::size_t remaining = kPrefixCodePoints;
+    for (const ContentPart& part : first.content) {
+        if (part.kind != ContentKind::Text) { continue; }
+        if (!result) { result.emplace().hash = kFnvOffset64; }
+        // Request JSON supplies valid UTF-8. Count only leading bytes and retain continuation
+        // bytes of the final code point. No separator is inserted between text parts.
+        std::size_t end = 0;
+        if (remaining != 0) {
+            for (; end < part.text.size(); ++end) {
+                const auto byte = static_cast<unsigned char>(part.text[end]);
+                if ((byte & 0xc0U) == 0x80U) { continue; }
+                if (remaining == 0) { break; }
+                --remaining;
+            }
+            result->prefix.append(part.text, 0, end);
+        }
+        for (const char byte : part.text) {
+            result->hash = (result->hash ^ static_cast<unsigned char>(byte)) * kFnvPrime64;
+        }
+    }
+    return result;
+}
+
+Json client_json(const RequestClientLogContext& client) {
+    Json instruction = nullptr;
+    if (client.system_instruction) {
+        instruction = Json{{"prefix", client.system_instruction->prefix},
+                           {"hash64", std::format("{:016x}", client.system_instruction->hash)}};
+    }
+    return Json{{"headers", client.headers},
+                {"tool_names", client.tool_names},
+                {"system_instruction", std::move(instruction)}};
+}
+
+std::string dump_client_log(const Json& record) {
+    // HTTP headers may contain non-UTF-8 bytes. Keep logging non-throwing for those values,
+    // and escape terminal controls and line separators on both sinks.
+    return record.dump(-1, ' ', true, Json::error_handler_t::replace);
 }
 
 Json sampler_json(const ninfer::ResolvedSamplingParameters& sampling) {
@@ -309,6 +376,39 @@ format_kv_disk_live(const ninfer::MemorySummary& memory, std::uint64_t restores,
 
 } // namespace
 
+RequestClientLogContext make_request_client_log_context(const httplib::Request& http,
+                                                        const GenerationRequest& request) {
+    RequestClientLogContext client;
+    for (const auto& [name, value] : http.headers) {
+        std::string lower = name;
+        for (char& c : lower) {
+            if (c >= 'A' && c <= 'Z') { c = static_cast<char>(c - 'A' + 'a'); }
+        }
+        if (is_client_header(lower)) { client.headers[std::move(lower)].push_back(value); }
+    }
+    for (auto& [name, values] : client.headers) { std::ranges::sort(values); }
+
+    constexpr std::size_t kMaxToolNames     = 12;
+    constexpr std::size_t kMaxToolNameBytes = 48;
+    constexpr std::string_view kEllipsis    = "...";
+    const auto names = request.tools | std::views::transform([](const ToolDefinition& tool) {
+                           return std::string_view(tool.name);
+                       });
+    std::array<std::string_view, kMaxToolNames> sorted;
+    const auto result = std::ranges::partial_sort_copy(names, sorted);
+    for (const std::string_view name : std::ranges::subrange(sorted.begin(), result.out)) {
+        // Wire tool names are ASCII. Sort on full names before shortening them for display.
+        if (name.size() > kMaxToolNameBytes) {
+            client.tool_names.emplace_back(name.substr(0, kMaxToolNameBytes - kEllipsis.size()))
+                .append(kEllipsis);
+        } else {
+            client.tool_names.emplace_back(name);
+        }
+    }
+    client.system_instruction = leading_instruction(request);
+    return client;
+}
+
 RequestLogContext make_request_log_context(std::uint64_t id, std::string protocol,
                                            const GenerationRequest& request,
                                            const PreparedRequest& prepared,
@@ -365,7 +465,8 @@ std::string format_request_prepare(const RequestPreparationLogContext& context) 
     return out.str();
 }
 
-std::string format_request_start(const RequestLogContext& context) {
+std::string format_request_start(const RequestLogContext& context,
+                                 const RequestClientLogContext& client) {
     std::ostringstream out;
     out << "[req " << context.id << "] " << context.protocol << ' '
         << (context.stream ? "stream" : "non-stream") << " msgs=" << context.message_count
@@ -379,7 +480,8 @@ std::string format_request_start(const RequestLogContext& context) {
         << " preserve_change=" << (context.preserve_thinking_semantic_change ? "yes" : "no")
         << " prepare_sync=" << std::fixed << std::setprecision(0)
         << context.synchronous_prepare_seconds * 1000.0 << "ms"
-        << " sampler=[" << sampler_str(context.sampling) << "] \xE2\x86\x92 submitted";
+        << " sampler=[" << sampler_str(context.sampling) << "]"
+        << " client=" << dump_client_log(client_json(client)) << " \xE2\x86\x92 submitted";
     return out.str();
 }
 
@@ -821,11 +923,13 @@ std::string format_request_prepare_json(const std::string& server_instance_id,
 
 std::string format_request_start_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp_unix_ms,
-                                      const RequestLogContext& context) {
-    Json record               = event_base(server_instance_id, timestamp_unix_ms, "request_start");
-    record["request"]         = request_json(context);
+                                      const RequestLogContext& context,
+                                      const RequestClientLogContext& client) {
+    Json record       = event_base(server_instance_id, timestamp_unix_ms, "request_start");
+    record["request"] = request_json(context);
+    record["request"]["client"] = client_json(client);
     record["timings_seconds"] = Json{{"synchronous_prepare", context.synchronous_prepare_seconds}};
-    return record.dump();
+    return dump_client_log(record);
 }
 
 std::string format_request_rejected_json(const std::string& server_instance_id,
@@ -1082,9 +1186,10 @@ void JsonlRequestLog::write_request_prepare(const RequestPreparationLogContext& 
     append(format_request_prepare_json(server_instance_id_, unix_time_ms(), context));
 }
 
-void JsonlRequestLog::write_request_start(const RequestLogContext& context) {
+void JsonlRequestLog::write_request_start(const RequestLogContext& context,
+                                          const RequestClientLogContext& client) {
     if (!enabled()) { return; }
-    append(format_request_start_json(server_instance_id_, unix_time_ms(), context));
+    append(format_request_start_json(server_instance_id_, unix_time_ms(), context, client));
 }
 
 void JsonlRequestLog::write_request_rejected(const RequestRejectionLogContext& context) {

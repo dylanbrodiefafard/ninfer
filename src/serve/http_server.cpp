@@ -219,9 +219,11 @@ void HttpServer::log_request_prepare(std::uint64_t id, std::string protocol,
     request_jsonl_.write_request_prepare(context);
 }
 
-void HttpServer::log_request_start(const RequestLogContext& context) {
-    log_line(format_request_start(context));
-    request_jsonl_.write_request_start(context);
+void HttpServer::log_request_start(const RequestLogContext& context, const httplib::Request& http,
+                                   const GenerationRequest& request) {
+    const RequestClientLogContext client = make_request_client_log_context(http, request);
+    log_line(format_request_start(context, client));
+    request_jsonl_.write_request_start(context, client);
 }
 
 void HttpServer::log_request_rejected(const RequestRejectionLogContext& context) {
@@ -607,7 +609,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
 
     const RequestLogContext log_context = make_request_log_context(
         req_id, "openai_chat_completions", request, prepared, synchronous_prepare_seconds);
-    log_request_start(log_context);
+    log_request_start(log_context, req, request);
 
     if (!request.stream) {
         try {
@@ -876,7 +878,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
 
     const RequestLogContext log_context = make_request_log_context(
         req_id, "anthropic_messages", request, prepared, synchronous_prepare_seconds);
-    log_request_start(log_context);
+    log_request_start(log_context, req, request);
 
     if (!request.stream) {
         try {

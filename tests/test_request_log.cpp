@@ -3,6 +3,7 @@
 #include "serve/translate.h"
 #include "product/context_checkpoint_format.h"
 
+#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -29,10 +30,63 @@ int check(bool condition, std::string_view message) {
     return 1;
 }
 
+int check_client_log() {
+    httplib::Request http;
+    http.headers = {{"USER-agent", "agent/1\t\"\\"},
+                    {"X-Title", "Four Tools"},
+                    {"HTTP-Referer", "https://localhost/agent"},
+                    {"x-LiteLLM-Call-ID", "b"},
+                    {"x-litellm-call-id", "a"},
+                    {"Anthropic-Version", "2023-06-01"},
+                    {"anthropic-beta", "client-feature"},
+                    {"x-litellm-api-key", "must-not-appear"},
+                    {"Authorization", "must-not-appear"}};
+    GenerationRequest request;
+    const std::string first_part = "A\n\t\"\x1b\x7f\u2028" + std::string(72, 'x');
+    request.messages.push_back(
+        ChatTurn{.role    = ninfer::ChatRole::Developer,
+                 .content = {{.text = first_part}, {.text = "éhidden tail"}}});
+    for (const char* name : {"z", "l", "k", "j", "i", "h", "g", "f", "e", "d", "c", "b"}) {
+        request.tools.push_back(ToolDefinition{.name = name});
+    }
+    request.tools.push_back(ToolDefinition{.name = std::string(60, 'a')});
+
+    const auto client = make_request_client_log_context(http, request);
+    const RequestLogContext context;
+    const std::string jsonl = format_request_start_json("serve-test", 0, context, client);
+    const std::string line  = format_request_start(context, client);
+    const Json expected     = {
+        {"headers",
+         {{"user-agent", {"agent/1\t\"\\"}},
+          {"x-title", {"Four Tools"}},
+          {"http-referer", {"https://localhost/agent"}},
+          {"x-litellm-call-id", {"a", "b"}},
+          {"anthropic-version", {"2023-06-01"}},
+          {"anthropic-beta", {"client-feature"}}}},
+        {"tool_names",
+         {std::string(45, 'a') + "...", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"}},
+        {"system_instruction", {{"prefix", first_part + "é"}, {"hash64", "93561cf2236ecce7"}}}};
+    int failures = check(Json::parse(jsonl).at("request").at("client") == expected,
+                         "request start lost client headers, sorted tool names or instruction");
+    constexpr std::string_view marker = " client=";
+    constexpr std::string_view suffix = " → submitted";
+    const auto begin                  = line.find(marker);
+    failures += check(
+        begin != std::string::npos && line.ends_with(suffix) &&
+            Json::parse(line.substr(begin + marker.size(), line.size() - begin - marker.size() -
+                                                               suffix.size())) == expected,
+        "console client metadata does not match request_start");
+    constexpr std::string_view escaped = R"(A\n\t\"\u001b\u007f\u2028)";
+    failures +=
+        check(line.find(escaped) != std::string::npos && jsonl.find(escaped) != std::string::npos,
+              "client instruction controls were not escaped on both sinks");
+    return failures;
+}
+
 } // namespace
 
 int main() {
-    int failures = 0;
+    int failures = check_client_log();
 
     ninfer::RecoveryEvent recovery_event{.kind = ninfer::RecoveryEventKind::RetryTriggered,
                                          .attempt_cycle_exclusions   = 17,
@@ -156,7 +210,7 @@ int main() {
                       "server record artifact type mismatch");
     failures += check(server.at("schema_version") == kRequestLogSchemaVersion,
                       "server record schema mismatch");
-    failures += check(kRequestLogSchemaVersion == 23, "request-log schema is not version 23");
+    failures += check(kRequestLogSchemaVersion == 24, "request-log schema is not version 24");
     failures += check(server.at("event") == "server_start", "server event mismatch");
     failures += check(server.at("server").at("public_model_id") == "deployment-alias",
                       "resolved public model id missing");
@@ -276,11 +330,17 @@ int main() {
         format_request_prepare(preparing) ==
             "[req 7] openai_chat_completions preparing msgs=2 tools=8 body_bytes=8192 parse=31ms",
         "human preparation log mismatch");
-    const Json started = Json::parse(format_request_start_json("serve-test", 2000, context));
-    failures +=
-        check(started.at("timings_seconds").at("synchronous_prepare") == 13.25 &&
-                  format_request_start(context).find("prepare_sync=13250ms") != std::string::npos,
-              "submitted request omits completed preparation duration");
+    const auto no_client = make_request_client_log_context(httplib::Request{}, request);
+    const Json started =
+        Json::parse(format_request_start_json("serve-test", 2000, context, no_client));
+    failures += check(started.at("request").at("client") == Json{{"headers", Json::object()},
+                                                                 {"tool_names", Json::array()},
+                                                                 {"system_instruction", nullptr}},
+                      "request without client metadata did not log empty values");
+    failures += check(started.at("timings_seconds").at("synchronous_prepare") == 13.25 &&
+                          format_request_start(context, no_client).find("prepare_sync=13250ms") !=
+                              std::string::npos,
+                      "submitted request omits completed preparation duration");
     failures += check(started.at("request").at("cache_write") == false,
                       "disposable write policy missing from request log");
     failures +=
@@ -305,7 +365,7 @@ int main() {
     const auto capped_context =
         make_request_log_context(8, "openai_chat_completions", inherited, capped_prepared, 0.0);
     const auto inherited_log =
-        Json::parse(format_request_start_json("serve-test", 2000, capped_context));
+        Json::parse(format_request_start_json("serve-test", 2000, capped_context, no_client));
     failures += check(inherited_log.at("request").at("thinking_token_budget") == 16384 &&
                           inherited_log.at("request").at("enable_thinking") == true,
                       "request log did not retain the effective inherited reasoning cap");
@@ -743,16 +803,18 @@ int main() {
             check(tool_json.at(key) == value, "JSONL tool grammar diagnostic field: " + key);
     }
 
-    failures += check(format_request_start(context).find("thinking=off") != std::string::npos,
-                      "human request log omits resolved thinking mode");
     failures +=
-        check(format_request_start(context).find("preserve_thinking=on") != std::string::npos,
-              "human request log omits preserve-thinking mode");
+        check(format_request_start(context, no_client).find("thinking=off") != std::string::npos,
+              "human request log omits resolved thinking mode");
+    failures += check(format_request_start(context, no_client).find("preserve_thinking=on") !=
+                          std::string::npos,
+                      "human request log omits preserve-thinking mode");
     failures += check(format_request_done(context, outcome).find("reuse_source=vram_resident") !=
                           std::string::npos,
                       "human request log omits reuse_source");
-    failures += check(format_request_start(context).find("submitted") != std::string::npos,
-                      "human request log mislabels a submitted request");
+    failures +=
+        check(format_request_start(context, no_client).find("submitted") != std::string::npos,
+              "human request log mislabels a submitted request");
 
     ThroughputReport throughput;
     throughput.interval_seconds                = 2.0;
@@ -897,7 +959,7 @@ int main() {
     {
         JsonlRequestLog writer(log_path.string());
         writer.write_request_prepare(preparing);
-        writer.write_request_start(context);
+        writer.write_request_start(context, no_client);
     }
     {
         JsonlRequestLog writer(log_path.string());
