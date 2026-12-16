@@ -1133,6 +1133,27 @@ curl http://127.0.0.1:8080/v1/models \
 | `--greedy` | force exact argmax for all requests | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
 
+### DeepSeek loop-progress A/B selector
+
+On this experiment branch only, `--loop-progress-arms` accepts `none` (the default) or a
+comma-separated list of distinct arm IDs. It requires DeepSeek with generation recovery enabled.
+It is a startup choice, not a request field. With no arms, recovery follows the baseline policy.
+
+| Arm | Changed behavior |
+| --- | --- |
+| `M1` | On recovery, omit reasoning from the selected proof turns (all proved suffixes when no particular proof selected the retry) and from any assistant turn sharing an exact passage of 256 DeepSeek tokens with the failed reasoning. This includes terminal recovery. |
+| `M1i` | On intake, omit long later reasoning that shares at least 256 digit-normalized tokens and a contiguous passage covering at least seven eighths of the longer body with an earlier turn. Compare turns in message order so appended history cannot retroactively change earlier decisions. |
+| `M2` | Before affirming a same-call poll, also check its replacement reasoning for the existing repeated-reasoning proof. If copied, keep the batch unpublished and try one native correction with `M1` edits even when `M1` is off. Short fresh polls remain eligible for affirmation. |
+| `M3` | When the proposed calls have had only byte-identical results in the current turn, replace the polling nudge with the observed count and ask for a different inspection or a final answer. Otherwise keep the ordinary nudge. |
+| `M3r` | Use the `M3` notice in DeepSeek's native latest-reminder position after the assistant generation header. The rejected calls still have paired tool results stating they were not executed. |
+| `M4` | A thinking replacement's allowance is at most 2,048 committed reasoning tokens, or the output tokens left divided by the number of bounded attempts including this one, whichever is smaller. A smaller caller cap still wins. This does not change the total output budget. |
+| `M5` | Start the first uncapped polling nudge with thinking off, retaining tools. |
+| `M6` | If the request uses p-less, use its resolved plain sampler preset for replacement reasoning only. The retry reasoning row verifies no suffix that could cross the close; sampling and DSpark resume the original policy for content and tools. |
+| `M7` | Apply the `M1` history edits only at terminal escalation, even when `M1` is off. |
+
+History edits do not change tool results or publish a rejected batch. A changed prompt can reuse
+only a matching continuation, and all replacements spend the unspent original output budget.
+
 ### Speculation and route telemetry
 
 `--expert-route-profile PATH` records unique `(layer, expert)` jobs per packed decode or
