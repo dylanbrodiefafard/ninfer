@@ -117,10 +117,12 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -149,6 +151,42 @@ constexpr std::uint32_t kReasoningBudget = 8;
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
+}
+
+// Consume the handle concurrently so a terminal request error is visible even when the
+// Engine's aggregate progress counter never reaches the threshold.
+std::future<ninfer::GenerationResult> wait_for_progress(ninfer::GenerationHandle handle,
+                                                        const auto& reached,
+                                                        std::chrono::seconds timeout,
+                                                        std::string_view label) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::stop_source cancel;
+    auto result = std::async(
+        std::launch::async, [request = std::move(handle), stop = cancel.get_token()]() mutable {
+            return request.wait(nullptr,
+                                ninfer::CancellationView([stop] { return stop.stop_requested(); }));
+        });
+    for (;;) {
+        const auto poll =
+            std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(5));
+        if (result.wait_until(poll) == std::future_status::ready) {
+            (void)result.get(); // Preserve the actual exception on early failure.
+            throw std::runtime_error(std::string(label) +
+                                     ": request ended before the progress check");
+        }
+        if (reached()) { return result; }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::cerr << label << ": progress timeout after " << timeout.count() << " seconds\n";
+            cancel.request_stop();
+            // A wedged worker cannot acknowledge cancellation; don't block in future or Engine
+            // destruction after reporting the timeout in this standalone test process.
+            if (result.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+                std::quick_exit(EXIT_FAILURE);
+            }
+            (void)result.get();
+            throw std::runtime_error(std::string(label) + ": progress timeout");
+        }
+    }
 }
 
 // Deterministic in-vocabulary tokens after BOS; the content only needs to differ between prompts.
@@ -535,15 +573,14 @@ void prefill_interruption(const char* artifact, const char* engram, ninfer::Pref
         run(engine, short_prompt, cold_greedy(kShortOutputs), "solo short request");
 
     const std::uint64_t base = engine.runtime_stats().computed_prefill_tokens;
-    ninfer::GenerationHandle owner =
-        engine.submit(engine.prepare_tokens(owner_prompt, false), cold_greedy(kOwnerOutputs));
-    while (engine.runtime_stats().computed_prefill_tokens < base + 16384) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
+    auto owner               = wait_for_progress(
+        engine.submit(engine.prepare_tokens(owner_prompt, false), cold_greedy(kOwnerOutputs)),
+        [&] { return engine.runtime_stats().computed_prefill_tokens >= base + kPrefillStep; },
+        std::chrono::seconds(90), "interrupted owner: first prefill step");
     const ninfer::GenerationResult interrupting =
         run(engine, short_prompt, cold_greedy(kShortOutputs), "interrupting request");
     const std::uint64_t computed         = engine.runtime_stats().computed_prefill_tokens - base;
-    const ninfer::GenerationResult owned = owner.wait();
+    const ninfer::GenerationResult owned = owner.get();
     require(owned.finish_reason == ninfer::FinishReason::OutputLimit &&
                 owned.generated_token_ids.size() == kOwnerOutputs,
             "interrupted owner: output limit");
@@ -1079,12 +1116,12 @@ void cancelled_eviction(ninfer::Engine& engine, const TierPrompts& prompts,
     (void)run(engine, victim, greedy(1), "retained victim");
     // A decoding request keeps the next admission's copies off the critical path, so its
     // cancellation can land while its stores and restore are still in flight.
-    const std::uint64_t decoded      = engine.runtime_stats().committed_decode_tokens;
-    ninfer::GenerationHandle decoder = engine.submit(
-        engine.prepare_tokens(prompt_tokens(kShortPrompt, 1101), false), cold_greedy(200));
-    while (engine.runtime_stats().committed_decode_tokens < decoded + 2) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    const std::uint64_t decoded = engine.runtime_stats().committed_decode_tokens;
+    auto decoder                = wait_for_progress(
+        engine.submit(engine.prepare_tokens(prompt_tokens(kShortPrompt, 1101), false),
+                      cold_greedy(200)),
+        [&] { return engine.runtime_stats().committed_decode_tokens >= decoded + 2; },
+        std::chrono::seconds(30), "cancelled eviction: first two decode tokens");
     const std::uint64_t captures = engine.runtime_stats().kv_ram_captures;
     const ninfer::CancellationView stored(
         [&] { return engine.runtime_stats().kv_ram_captures > captures; });
@@ -1092,7 +1129,7 @@ void cancelled_eviction(ninfer::Engine& engine, const TierPrompts& prompts,
         engine.generate(engine.prepare_tokens(prompts.whole, false), greedy(1000), nullptr, stored);
     require(cancelled.finish_reason == ninfer::FinishReason::Cancelled,
             "the request cancelled during its eviction was not cancelled");
-    const ninfer::GenerationResult decoding = decoder.wait();
+    const ninfer::GenerationResult decoding = decoder.get();
     require(decoding.finish_reason == ninfer::FinishReason::OutputLimit &&
                 decoding.generated_token_ids.size() == 200,
             "the request decoding beside a cancelled eviction did not reach its limit");
