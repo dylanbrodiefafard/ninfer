@@ -694,14 +694,19 @@ at least seven eighths of both rounds. Each maximal run of ASCII digits in reaso
 placeholder; arguments and results are not normalized. Overlapping proofs are matched to the
 actual proposal; a matching escalation takes precedence over weaker evidence.
 
-At three to five identical cycles, if an ordinary retry remains, a one-time nudge tells the model
-how many times the same calls returned identical results and asks it to take the next step. If
-the retry repeats the batch, the engine publishes it as an affirmed poll and disarms the proof
-for the rest of that request. Polls whose results change do not prove a loop. With a matching
-six-cycle proof, or an unnudged matching proof after both ordinary retries have been used
-(including retries for unrelated reasoning loops), the engine tries once with tools disabled. It asks for a text answer using the results already available, and
-the token grammar admits no tool-call block. A completed text answer is an ordinary assistant turn
-with `finish_reason: "stop"` in Chat Completions; tools are not executed by recovery.
+At three to five identical cycles, if an ordinary retry remains and no forced reasoning close
+has occurred, a one-time nudge tells the model how many times the same calls returned identical
+results and asks it to take the next step. A repeated poll can publish as affirmed and disarm that
+proof for the rest of the request, including after a forced close. Polls whose results change do
+not prove a loop. Without a forced close, a matching six-cycle proof or an unnudged matching proof
+after both ordinary retries goes directly to the terminal tool-free attempt. After a forced close,
+a selected intervention first nudges with tools available and without new reasoning, even if the
+ordinary retries are spent. If the replacement repeats and the decision is not to affirm or publish,
+it goes to the terminal attempt. This includes an exact repeat of the reasoning-backed batch that
+triggered the capped nudge, even though the replacement did not reason. The terminal attempt asks
+for a text answer using the results already available and admits neither reasoning nor a tool-call
+block. A completed text answer is an ordinary assistant turn with `finish_reason: "stop"` in Chat
+Completions; tools are not executed by recovery.
 
 The first nudge appends native rejected-call feedback and keeps historical reasoning. When the
 native render still matches the turn checkpoint, this means only a short suffix prefill rather
@@ -734,11 +739,12 @@ earlier notice stays. It creates no assistant tool call, tool result, or user me
 A ready checkpoint that is a prefix of the spliced prompt is trimmed and the suffix is
 prefilled. When no complete checkpoint matches that prefix, the spliced prompt is
 prefilled from an empty KV image. The failed attempt's generated tokens are not part of
-the retry prompt. Already streamed reasoning remains visible, separated from
-the retry by a blank line, and charged to
-completion usage. The ordinary retry budget is two attempts; tool-cycle recovery can use one
-final intervention after those two. Requests with media, raw output or disabled thinking do not
-use reasoning retries; parsed thinking with media can still use one-token cycle escape.
+the retry prompt. Already streamed reasoning remains visible and counts toward completion usage.
+When the retry resumes reasoning, a blank line separates the two attempts. A capped tool-cycle
+nudge or terminal tool-free attempt emits no separator. The ordinary retry budget is two attempts,
+and the capped nudge and terminal attempt can each run once beyond it. Requests with media, raw
+output or disabled thinking do not use reasoning retries; parsed thinking with media can still use
+one-token cycle escape.
 
 `deepseek-v4.1-flash/gsq-rco-coder` runs the same recovery in its native chat format. A retry
 closes the open turn as an assistant turn with empty reasoning and content (`</think>` and the
@@ -771,11 +777,14 @@ replacement completion reservation from the shared KV pool at a settled round bo
 use the destination lane's own pages and reclaim idle retained lanes, but cannot take pages
 reserved by active peers, including queued retries that have trimmed their physical pages, or
 spend the protected head's shadow budget. If the pool cannot fund the replacement, recovery
-fails with a distinct KV shortage; neither the prompt nor the output allowance is cut to fit. A
-forced reasoning close preserves published analysis and prevents ordinary clean retries and the
-polling nudge. The only exception is terminal tool-free escalation, which proceeds directly to text
-but keeps the request-wide forced-close record and still needs the remaining original budget. The
-engine remains available.
+fails with a distinct KV shortage; neither the prompt nor the output allowance is cut to fit. At
+the reasoning cap, a detected reasoning cycle or at least one committed cycle exclusion in that
+attempt prefers a repeated-reasoning retry if one remains and can be funded. If not, the lane
+continues with the forced close. Once the close commits, ordinary clean retries are disabled and
+published analysis is preserved. A capped nudge leaves tools enabled but permits no fresh reasoning
+and emits no reasoning separator. The nudge and terminal attempt keep the request-wide forced-close
+record and use only the remaining original output budget. If no budget remains, recovery exhausts
+without starting the replacement. The engine remains available.
 Resending the same input blindly after exhaustion may hit the same proof.
 
 Recovery augments terminal metadata without changing standard stop reasons or usage counts:
@@ -1019,11 +1028,13 @@ A positive uint32 cap is accepted through Chat Completions `thinking_token_budge
 The cap resolves after final thinking and reasoning effort. An inherited cap is inactive when thinking is disabled, while an explicit positive cap with disabled thinking is a 400 error. A positive supported effort can enable thinking and inherit the cap even when the server defaults thinking off. Anthropic adaptive thinking without a budget inherits the server cap. Reasoning effort itself is unchanged. The resolved effective cap is passed to the Engine and request log; server-start logs record the configured default. The deployment Compose command sets this default to `16384`. No public strategy selector is provided.
 
 The policy charges newly committed reasoning body token IDs in the current attempt, excluding
-historical input and framing. KV suspension preserves that count. Clean retries are allowed until
-the cap forces a native close; after that, analysis is preserved and no clean retry is allowed.
-Cycle escape and framing repair remain active. A discarded attempt's reasoning allowance is
-refunded, but all generated tokens still count toward total completion usage and the original
-output limit, and the shared two-retry maximum still applies. Caller stops, cancellation and total
+historical input and framing. KV suspension preserves that count. At the cap, evidence of a
+reasoning cycle prefers a funded ordinary clean retry; otherwise the policy forces the native
+close. A discarded clean attempt gets its reasoning allowance back, but all generated tokens
+still count toward total completion usage and the original output limit, and the shared two-retry
+maximum still applies. Once closed by policy, published analysis is preserved and no further
+reasoning is allowed on the capped tool-loop nudge or terminal attempt. Cycle escape and framing
+repair remain active. Caller stops, cancellation and total
 output/context ceilings retain precedence. A policy-forced close consumes completion/context room
 and carries intervention provenance; it is not a naturally sampled close. The private Retry
 comparator remains separate and bounded.
