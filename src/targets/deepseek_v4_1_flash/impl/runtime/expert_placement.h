@@ -1,7 +1,8 @@
 #pragma once
 
 // Every routed record has one durable owner: a primary slot, helper bank, or pinned host tail.
-// A pair has no host tail and can seed mirrors of peer-owned records. The adaptive pair
+// A pair has no host tail. Static mirrors can copy any other GPU; adaptive helper mirrors
+// copy the peer. The adaptive pair
 // rotates same-class spares and publishes durable and mirror tables at settled boundaries.
 // The DSpark drafter's records, when the artifact carries them, all live in 5090 memory (Section
 // 3.2: drafting needs no host or helper reads) and stay outside residency. With adaptive residency
@@ -160,7 +161,12 @@ model_helper_placement(const ExpertPlacementPlan& plan, std::span<const std::uin
 // The three durable owners of the pair. Mirrors do not change this ownership.
 enum class PairExpertTier : std::uint8_t { Primary, Hot, Cold };
 
-enum class ExpertPairPlacementMode : std::uint8_t { RankedBand, Interleaved, SymmetricMirrors };
+enum class ExpertPairPlacementMode : std::uint8_t {
+    RankedBand,
+    Interleaved,
+    SymmetricMirrors,
+    RankedMirrors,
+};
 
 struct PairExpertPlacement {
     std::vector<PairExpertTier> tiers;    // [40, 192], layer-major
@@ -168,20 +174,6 @@ struct PairExpertPlacement {
     std::array<std::vector<bool>, kMaxExpertHelpers> mirrors;
     std::array<std::uint64_t, kMaxExpertHelpers> mirror_bytes{};
 };
-
-// One bit per compact expert ID, in Primary, Hot, Cold order. The masks must partition
-// the layer, and the source stride must match the layer's packed IQ codecs.
-struct StaticPairLayerOwners {
-    std::uint64_t record_bytes;
-    static_assert(kExperts % 64 == 0);
-    std::array<std::array<std::uint64_t, kExperts / 64>, 3> owners;
-};
-
-// Returns a durable-only plan. Throws std::invalid_argument for incomplete, overlapping,
-// mis-strided or over-budget maps. Budgets use PairExpertTier order.
-[[nodiscard]] PairExpertPlacement
-plan_static_iq_helper_pair(std::span<const StaticPairLayerOwners> layers,
-                           const std::array<std::uint64_t, 3>& budgets);
 
 struct PairExpertPlacementModel {
     struct Helper {
@@ -215,8 +207,9 @@ struct PairExpertPlacementModel {
  * cost/byte order (ties: first layer, then shortest extension), and accept only a feasible
  * split with lower combined cost and at least 6% lower modelled decode time than the band.
  * Interleaved modes keep the ranked seed's primary set and assign remote records in rank
- * order to the less occupied fitting bank (ties to Hot). SymmetricMirrors fills each bank's
- * residual bytes with the longest fitting rank prefix of the peer bank's records.
+ * order to the less occupied fitting bank (ties to Hot). SymmetricMirrors seeds peer-only
+ * copies for movement. RankedMirrors keeps the link-aware durable assignment for prefill
+ * and packs copies of nonlocal records by their expected source service per encoded byte.
  * Throws std::invalid_argument for an invalid model/count shape or infeasible placement.
  */
 [[nodiscard]] PairExpertPlacement

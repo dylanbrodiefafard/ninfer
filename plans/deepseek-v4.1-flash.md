@@ -2211,13 +2211,12 @@ performance gates.
 **Decision (2026-12-02; design, not an execution claim).** DeepSeek deploys on the RTX 5090
 (`P`) and **both** R9700s: `H1` is hot (Gen5 x8); `H2` is cold (Gen4 x4 through the chipset shared
 with the Engram SSD). Start from `plan_iq_helper_pair`; refuse if the durable inventory does not
-fit in VRAM. Static S10 is the control and default until the new paths qualify.
-`NINFER_DEEPSEEK_STATIC_OWNER_MAP=ON` selects the experimental compiled `same_layer`
-map for static pair startup instead of S10. It is checked against the per-role byte budgets
-and the layer IQ strides; a map that does not fit fails startup, with no fallback. See the
-[ABBA runbook](../out/tmp-placement-ab/RUN.md) for the two-build comparison. Balance first
-with additional copies, then change durable ownership over longer periods if it improves the
-critical path. A swap is not required to redirect a route to a card that already has its record.
+fit in VRAM. S10 was the ranked control. The production baseline for S31 uses the measured
+same-layer assignment (see the [placement ABBA result](../out/tmp-placement-ab/REPORT.md)).
+The S31 startup solver and mirror policy replace that fixed map in the candidate build.
+Balance first with additional copies, then change durable ownership over longer periods if it
+improves the critical path. A swap is not required to redirect a route to a card that already
+has its record.
 
 **Mirrors first.** Fill startup-budgeted H1 slack with the top-ranked records owned by H2. Copy
 both destinations from the same upload staging pass; do not read records back across the chipset
@@ -5089,18 +5088,39 @@ one quarter of the hazard evidence on a same-law exact-frontier append), and exp
 `--adaptive-draft`. Gate: served ABBA against the static pair table at C1/C4/C8/C12/C16, code and
 prose, p-less 1.5; it ships only if no cell is slower beyond noise.
 
-**S31, served expert-route profile for placement and mirrors (queued 2026-12-14, user request).**
-The pair and integration branches both write DeepSeek route profiles (`--expert-route-profile`);
-S32 uses the shared writer and integration's format for all placements. The static placement prior
-(`kExpertRouteCounts`) still comes from the M0 coding dumps. On the pair at static residency all
-7,680 records are resident, but unevenly: the 5090 holds 2,384, the cold R9700 3,798 (0.58 GB
-free) and the hot R9700 1,498 (12.9 GB, 20.4 GB free), because the ranked band balances load,
-not bytes. Remaining scope: (1) a converter that merges served snapshots into the compiled
-placement prior and a mirror plan (which records to duplicate on which bank, filling the hot
-bank's spare bytes) for static residency; (2) the same counts seed `--expert-residency
-adaptive`, whose `SymmetricMirrors` pair mode already fills each bank's residual bytes with the
-peer's hottest records. Gate: placement from real traffic against the M0 prior in a served ABBA,
-code and prose, C1–C16.
+**S31, served expert-route profile for placement and mirrors (CPU candidate; GPU gate pending).**
+`route_counts.py` compiles the latest cumulative snapshot of each of five production starts
+(December 14–15 local time), discounting lookup volume by age with a 24-hour half-life. These
+are distinct decode/verification expert hits, not token routes or telemetry about which copy
+served a route. Static startup applies the existing ranked critical-path solver with this prior,
+measured usable byte budgets after registration/reserves, and the links' provisioned capacities.
+It does not equalize durable bytes: the extra Cold work that would impose on the x4 chipset link
+cannot be redirected in DMA prefill. Both helper banks independently pack remaining bytes with
+nonlocal records ranked by potential service relieved at the durable owner per encoded byte
+(expected distinct hits times record-read plus one source link column, if remote). This values
+Cold copies even when the Primary's records are hotter. Expert ID breaks ties. Skip records
+too large for the remaining bytes. Copies come from the same artifact upload
+pass; prefill uses only durable masks and its add order is unchanged.
+
+Decode and verification use the existing fused partition over the actual routed set, extended
+to all six directions between the three devices. For each direction the scan prices every
+prefix ranked by incremental compact-column cost and expert ID. It chooses the assignment
+with the lowest modelled maximum busy time, including distinct reads, fixed packet costs and
+actual per-bank column reach, keeping the durable assignment on a tie. This is a bounded
+single-direction search, not a global assignment optimizer. Only one copy serves a distinct
+record per layer and round. Each helper returns its BF16 partial; primary FP32 join order and
+shared-expert placement are unchanged. The split can alter numerical trajectories.
+
+Keep durable residency static by default. S12n lost 0.4–4.5% in one-helper serving and its dispatch
+contrasts varied in sign by shape. S12o pair movement remains unqualified; the archived pre-fix
+stamp path also discarded nearly every sample. Static copies can balance immediately without
+running a mover or reading records back over the chipset. The adaptive candidate uses the same
+compiled prior, normalized to the policy's existing live half-life, and remains peer-only for
+helper mirrors. P5 can select the static candidate with `--pair-placement ranked-mirrors`.
+This is not a claim that the new static placement beats the incumbent:
+production's same-layer map already won 0–10% on matched C1–C4 decode against ranked M0, with
+2–9% prefill cost. Qualify S31 with the [pair Engine and served ABBA gate](../out/tmp-s31/RUN.md)
+against `/build/deepseek-morning`, code and prose C1/C4/C8/C12/C16, production sampler.
 
 **S32, merge the integration branch into the pair (2026-12-14; GPU gates pending).** The pair's
 multi-bank helper paths coexist with S20 bounded replay, S21 retention and RAM/SSD tiers, S24

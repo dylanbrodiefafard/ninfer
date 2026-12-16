@@ -143,7 +143,9 @@ public:
     [[nodiscard]] std::span<std::byte> iq_readback_staging() const noexcept;
     // The same, once, for IQ banks planned by the target. `durable` supplies one full record
     // mask per role; durable ownership is disjoint. `mirrors` has one mask per role (empty for
-    // none); a copy must name a peer-owned record on a pair of distinct devices. Optional
+    // none); a copy requires a pair of distinct devices and an owner outside its bank.
+    // Adaptive copies require a peer owner; for static IQ an absent owner denotes the primary.
+    // Optional
     // equal-sized IQ spare tails are reserved on both banks for staged moves. The
     // physical bank and upload checks cover the union. Invalid masks throw std::invalid_argument.
     // Each registration reserve covers that role's RAM pool registration (zero unless adaptive);

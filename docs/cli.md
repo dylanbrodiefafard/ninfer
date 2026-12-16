@@ -339,7 +339,14 @@ counts and lets either class replace a less valuable one; a decode/verification 
 mirrored expert runs on the RTX 5090 instead. KV takes the lowest extents back first, whatever
 they hold, so both classes shrink as the KV pool fills. KV/cache pressure does not itself change
 helper ownership; adaptive residency can change it based on live lookups.
-DeepSeek's adaptive pair can exchange durable records and mirror them on the peer bank. With
+DeepSeek's static pair prices the unequal links when choosing durable owners from a
+recency-weighted served prior. Each helper fills its usable bank slack with remote records
+ranked by expected decode service relieved at the durable owner per encoded byte. In each
+layer of decode or verification,
+all columns that route to a distinct expert use exactly one eligible GPU. The partition uses
+actual record and compact-packet counts to minimize the predicted slowest branch over the
+durable assignment and ranked single-direction moves. DeepSeek's adaptive pair seeds from the
+same prior and can exchange durable records and mirror them on the peer bank. With
 `--expert-flex-mirrors`, static helpers or the adaptive pair can also mirror records in wholly
 unreserved primary KV extents. Prefill uses durable records only. `--expert-route-profile PATH`
 writes statistics and is **not** a helper placement input flag.
@@ -358,8 +365,8 @@ capacities. Helper memory is reported separately; its CUDA panels are already in
 workspace. Shared experts, routing, the proposal head and n-gram processing remain on the RTX
 5090. The helper rounds its FP32 sum to BF16 on export; the primary widens that value for the
 FP32 join, and Flash-Next rounds the joined sum to BF16 before injection. The split changes
-reduction association. Mirrors (Flash-Next) or adaptive residency can change which experts
-contribute to the helper partial. Bitwise equivalence across modes is not promised, and with the
+reduction association. Dispatch among mirrors and adaptive residency can change which experts
+contribute to a helper partial. Bitwise equivalence across modes is not promised, and with the
 helper a repeated greedy request can produce different output after earlier traffic. Helper inference and speed qualification are pending; this flag is experimental, not a
 recommendation or a qualified performance result.
 

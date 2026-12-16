@@ -18,7 +18,6 @@ project(ninfer LANGUAGES C CXX CUDA)
 option(NINFER_BUILD_APPS "Build the NInfer CLI and server" ON)
 option(BUILD_TESTING "Build NInfer tests" OFF)
 option(NINFER_BUILD_BENCHMARKS "Build NInfer benchmarks" OFF)
-option(NINFER_DEEPSEEK_STATIC_OWNER_MAP "Use the compiled DeepSeek same-layer pair owner map" OFF)
 option(NINFER_ENABLE_HIP_EXPERT_HELPER
   "Build the Qwen3.8-Flash-Next R9700 (gfx1201) expert-helper HIP Ops" OFF)
 

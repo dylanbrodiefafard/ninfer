@@ -28,6 +28,13 @@ using Owners           = std::array<int, kExperts>;
 
 struct Copies {
     std::array<bool, kExperts> peer{}, primary{}, mapped{};
+    std::array<std::array<bool, kExperts>, 2> from_primary{};
+
+    [[nodiscard]] bool has(std::size_t expert, int src, int dst) const {
+        if (src == dst) { return false; }
+        if (src == 0) { return from_primary.at(static_cast<std::size_t>(dst - 1))[expert]; }
+        return dst == 0 ? primary[expert] : peer[expert];
+    }
 };
 
 using Eligibility = std::array<std::uint32_t, kStride * ops::kIqPairEligibilityPlanes>;
@@ -86,12 +93,13 @@ Owners oracle(std::span<const Column> routes, const Owners& durable, const Copie
     const std::array rates{0U, cost.hot.column_ns, cost.cold.column_ns};
     constexpr std::array directions{
         std::array<std::size_t, 2>{1, 2}, std::array<std::size_t, 2>{2, 1},
-        std::array<std::size_t, 2>{1, 0}, std::array<std::size_t, 2>{2, 0}};
+        std::array<std::size_t, 2>{1, 0}, std::array<std::size_t, 2>{2, 0},
+        std::array<std::size_t, 2>{0, 1}, std::array<std::size_t, 2>{0, 2}};
     for (const auto& [src, dst] : directions) {
         std::vector<std::pair<int, std::size_t>> ranked;
         for (std::size_t e = 0; e < durable.size(); ++e) {
-            if (!(dst == 0 ? mirror.primary[e] : mirror.peer[e]) ||
-                durable[e] != static_cast<int>(src)) {
+            if (durable[e] != static_cast<int>(src) ||
+                !mirror.has(e, static_cast<int>(src), static_cast<int>(dst))) {
                 continue;
             }
             auto moved       = durable;
@@ -124,11 +132,16 @@ Eligibility pack(const Owners& durable, const Copies& mirror) {
     for (std::size_t e = 0; e < durable.size(); ++e) {
         const auto bit = std::uint32_t{1} << (e % 32);
         if (mirror.mapped[e]) { out[ops::kIqPairHostOwnerPlane * kStride + e / 32] |= bit; }
-        if (durable[e] == 0) { continue; }
-        const auto bank = static_cast<std::size_t>(durable[e] - 1);
-        out[bank * kStride + e / 32] |= bit;
-        if (mirror.peer[e]) { out[(3 - bank) * kStride + e / 32] |= bit; }
-        if (mirror.primary[e]) { out[ops::kIqPairPrimaryCopyPlane * kStride + e / 32] |= bit; }
+        for (int dst = 0; dst < 3; ++dst) {
+            if (dst == durable[e] && dst != 0) {
+                out[static_cast<std::size_t>(dst - 1) * kStride + e / 32] |= bit;
+            }
+            if (mirror.has(e, durable[e], dst)) {
+                const auto plane =
+                    static_cast<std::size_t>(dst == 0 ? ops::kIqPairPrimaryCopyPlane : 1 + dst);
+                out[plane * kStride + e / 32] |= bit;
+            }
+        }
     }
     return out;
 }
@@ -162,8 +175,8 @@ Partition run_host(std::span<const Column> routes, const Eligibility& eligibilit
                            e)) {
             ++round.mapped;
         }
-        for (const bool to_p : {false, true}) {
-            const auto key = impl::candidate(round, eligibility.data(), cost, e, side, to_p);
+        for (const bool second : {false, true}) {
+            const auto key = impl::candidate(round, eligibility.data(), cost, e, side, second);
             if (key != impl::kUnusedKey) { keys.push_back(key); }
         }
     }
@@ -189,8 +202,7 @@ void check_consumers(std::span<const Column> routes, const Partition& partition,
         require(std::ranges::count(sides, true) == 1 &&
                     sides[static_cast<std::size_t>(expected[e])],
                 "partition differs from exact prefix oracle");
-        require(expected[e] == durable[e] || (mirror.peer[e] && expected[e] == 3 - durable[e]) ||
-                    (mirror.primary[e] && expected[e] == 0),
+        require(expected[e] == durable[e] || mirror.has(e, durable[e], expected[e]),
                 "routed record dispatched without an eligible copy");
     }
     for (const auto& column : routes) {
@@ -232,9 +244,10 @@ Partition run_device(std::span<const Column> routes, const Eligibility& eligibil
 
 void check(bool cpu) {
     std::mt19937 rng(412);
-    std::array<bool, 4> coverage{};
-    const auto run = [&](std::span<const Column> routes, const Owners& durable,
-                         const Copies& mirror, const ops::IqPairRoundCost& cost) {
+    std::array<std::array<bool, 3>, 3> coverage{};
+    bool kept_durable = false;
+    const auto run    = [&](std::span<const Column> routes, const Owners& durable,
+                            const Copies& mirror, const ops::IqPairRoundCost& cost) {
         const auto expected    = oracle(routes, durable, mirror, cost);
         const auto eligibility = pack(durable, mirror);
         const auto partition =
@@ -243,10 +256,11 @@ void check(bool cpu) {
         bool moved = false;
         for (std::size_t e = 0; e < durable.size(); ++e) {
             if (expected[e] == durable[e]) { continue; }
-            coverage[expected[e] == 0 ? 3 : static_cast<std::size_t>(durable[e])] = true;
-            moved                                                                 = true;
+            coverage[static_cast<std::size_t>(durable[e])][static_cast<std::size_t>(expected[e])] =
+                true;
+            moved = true;
         }
-        coverage[0] |= !moved;
+        kept_durable |= !moved;
         return expected;
     };
     // Identical helper costs: either direction can remove one packet column. A second
@@ -299,6 +313,22 @@ void check(bool cpu) {
     require(run(single_column, one_helper, copies, one_cost) == one_helper,
             "a mapped host read can make the primary critical");
 
+    // Both helpers have identical copies. The link cost alone decides which card may
+    // relieve the saturated primary, and the primary must not also serve the moved record.
+    copies                    = {};
+    copies.from_primary[0][0] = copies.from_primary[1][0] = true;
+    const std::array<Column, 1> local_column{{{0, 1, 2, 3, 4, 5}}};
+    ops::IqPairRoundCost offload_cost{
+        .primary = {5'000, 200, 0}, .hot = {20'000, 10'000, 0}, .cold = {20'000, 600, 0}};
+    wanted    = {};
+    wanted[0] = 2;
+    require(run(local_column, Owners{}, copies, offload_cost) == wanted,
+            "primary copy should go to the faster packet path");
+    std::swap(offload_cost.hot, offload_cost.cold);
+    wanted[0] = 1;
+    require(run(local_column, Owners{}, copies, offload_cost) == wanted,
+            "dispatch must use link cost rather than a preferred helper label");
+
     for (const int width : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 47, 48, 96, 128}) {
         std::vector<Column> routes(static_cast<std::size_t>(width));
         for (int trial = 0; trial < 16; ++trial) {
@@ -309,6 +339,9 @@ void check(bool cpu) {
                 mirror.peer[e]    = trial % 4 != 0 && durable[e] != 0 && rng() % 3U != 0;
                 mirror.primary[e] = trial != 0 && durable[e] != 0 && rng() % 3U != 0;
                 mirror.mapped[e]  = trial % 4 == 0 && durable[e] == 0 && rng() % 8U == 0;
+                for (auto& bank : mirror.from_primary) {
+                    bank[e] = trial % 4 != 0 && durable[e] == 0 && rng() % 3U != 0;
+                }
             }
             for (auto& column : routes) {
                 for (int& e : column) {
@@ -323,8 +356,12 @@ void check(bool cpu) {
             static_cast<void>(run(routes, durable, mirror, cost));
         }
     }
-    require(std::ranges::all_of(coverage, [](bool covered) { return covered; }),
-            "fixtures must retain the baseline, and move from either bank or to primary");
+    require(kept_durable, "fixtures must include a kept durable assignment");
+    for (std::size_t src = 0; src < coverage.size(); ++src) {
+        for (std::size_t dst = 0; dst < coverage[src].size(); ++dst) {
+            require(src == dst || coverage[src][dst], "fixtures must exercise every direction");
+        }
+    }
 }
 } // namespace
 

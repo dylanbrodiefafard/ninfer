@@ -120,7 +120,11 @@ ProgramOptions validated(const ProgramOptions& options) {
     }
     if (options.pair_placement != ExpertPairPlacementMode::RankedBand &&
         options.expert_helper_pcis.size() != kMaxExpertHelpers) {
-        throw std::invalid_argument("DeepSeek program: interleaved placement requires two helpers");
+        throw std::invalid_argument("DeepSeek program: pair placement requires two helpers");
+    }
+    if (options.pair_placement == ExpertPairPlacementMode::RankedMirrors &&
+        options.expert_residency == runtime::expert_offload::ExpertResidencyMode::Adaptive) {
+        throw std::invalid_argument("DeepSeek program: ranked mirrors require static residency");
     }
     if (options.expert_flex_mirrors &&
         (options.expert_helper_pcis.empty() ||

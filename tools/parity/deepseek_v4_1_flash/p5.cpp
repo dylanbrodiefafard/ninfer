@@ -85,7 +85,7 @@ constexpr std::string_view kUsage =
   --teacher-forced-speed  feed R panel continuation tokens per lane, ignoring sampled IDs
   --prefill-mode full|replay  run prompt steps in the selected mode (default full)
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
-  --pair-placement MODE        band (default), interleaved, or symmetric-mirrors
+  --pair-placement MODE        band (default), interleaved, symmetric-mirrors, or ranked-mirrors
   --expert-flex-mirrors        seed primary KV-backed mirrors of helper records
   --mirror-dispatch MODE       use (default), durable, or partition-only; keeps the seeded copies
   --live-flex-speed            service flex at each timed decode boundary (default holds refill)
@@ -173,9 +173,11 @@ Options parse(int argc, char** argv) {
                 o.pair_placement = ds::ExpertPairPlacementMode::Interleaved;
             } else if (mode == "symmetric-mirrors") {
                 o.pair_placement = ds::ExpertPairPlacementMode::SymmetricMirrors;
+            } else if (mode == "ranked-mirrors") {
+                o.pair_placement = ds::ExpertPairPlacementMode::RankedMirrors;
             } else {
-                throw std::invalid_argument(
-                    "--pair-placement must be band, interleaved, or symmetric-mirrors");
+                throw std::invalid_argument("--pair-placement must be band, interleaved, "
+                                            "symmetric-mirrors, or ranked-mirrors");
             }
         } else if (a == "--expert-flex-mirrors") {
             o.flex_mirrors = true;
@@ -216,7 +218,10 @@ Options parse(int argc, char** argv) {
     if (o.exchange_test) { o.adaptive = true; }
     const bool use_pair = o.helper_pcis.size() == 2;
     if (!use_pair && o.pair_placement != ds::ExpertPairPlacementMode::RankedBand) {
-        throw std::invalid_argument("interleaved placement requires two helpers");
+        throw std::invalid_argument("pair placement requires two helpers");
+    }
+    if (o.adaptive && o.pair_placement == ds::ExpertPairPlacementMode::RankedMirrors) {
+        throw std::invalid_argument("ranked mirrors require static residency");
     }
     if (use_pair && (o.exchange_test || o.hysteresis)) {
         throw std::invalid_argument(
@@ -227,9 +232,11 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument(
             "P5 needs static helpers or an adaptive pair for flex; the flex tests require flex");
     }
+    const bool startup_mirrors =
+        o.pair_placement == ds::ExpertPairPlacementMode::SymmetricMirrors ||
+        o.pair_placement == ds::ExpertPairPlacementMode::RankedMirrors;
     if (o.mirror_dispatch != ds::MirrorDispatch::UseCopies &&
-        ((o.pair_placement != ds::ExpertPairPlacementMode::SymmetricMirrors && !o.flex_mirrors) ||
-         o.adaptive || o.live_flex_speed)) {
+        ((!startup_mirrors && !o.flex_mirrors) || o.adaptive || o.live_flex_speed)) {
         throw std::invalid_argument("the P5 mirror dispatch controls need held, static copies");
     }
     if (o.kv_capacity &&
@@ -268,7 +275,9 @@ std::vector<Stream> read_streams(const Options& o) {
     for (std::size_t l = 0; l < o.panels.size(); ++l) {
         std::ifstream file(o.panels[l]);
         if (!file) { throw std::runtime_error("cannot read " + o.panels[l].string()); }
-        const auto ids    = nlohmann::json::parse(file).get<std::vector<std::int32_t>>();
+        const auto ids    = nlohmann::json::parse(file, /*cb=*/nullptr, /*allow_exceptions=*/true,
+                                                  /*ignore_comments=*/false)
+                                .get<std::vector<std::int32_t>>();
         const auto prompt = static_cast<std::size_t>(o.prompt) + 8 * l;
         if (ids.size() < prompt + required) {
             throw std::runtime_error(o.panels[l].string() + ": panel too short");

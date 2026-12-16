@@ -415,8 +415,11 @@ in `rocminfo`) and `HIP_VISIBLE_DEVICES=0` in the environment: the HIP runtime a
 primary hides the R9700 unless `HIP_VISIBLE_DEVICES` is set, and startup then fails naming this
 cause. The dual-card container script sets both.
 
-Startup placement uses a compiled routing profile, not a runtime JSON sidecar. It stays fixed by
-default. `--expert-residency adaptive` follows live decode/verification traffic. DeepSeek trades
+Startup placement uses a compiled routing profile, not a runtime JSON sidecar. DeepSeek's
+static pair uses a recency-weighted served prior and fills both helper banks' usable slack with
+expert copies. Decode and verification balance live routes across eligible copies; prefill keeps
+using the fixed durable owners. `--expert-residency adaptive` can change durable placement from
+live decode/verification traffic. DeepSeek trades
 same-class records between host RAM and GPU slots with zero or one helper, or among device banks
 through pinned staging with the adaptive pair. `--expert-flex-mirrors` can lend wholly unreserved
 KV extents to primary expert mirrors. See the [CLI options](docs/cli.md#common-options). Startup copies original

@@ -61,19 +61,19 @@ struct IqPairRoundCost {
  * `expert_ids`: aligned I32 [6,T], 1 <= T <= 128; IDs are clamped to [0,191]. `eligibility`:
  * aligned I32 [8,6], U32 bit planes for Hot owner, Cold owner, Hot copy, Cold copy,
  * Primary copy and mapped host owner. The owner planes are disjoint; records on the host
- * execute on the primary, as do experts in none of the owner planes. A helper copy requires
- * the peer's durable owner; a primary copy requires either helper owner. A record may be
- * eligible on all three devices. Clear all Cold bits with one helper.
+ * execute on the primary, as do experts in none of the owner planes. A copy cannot also be
+ * the durable owner or copy a mapped host record. A record may be eligible on all three
+ * devices. Clear all Cold bits with one helper.
  * Consider the durable assignment and every directed prefix of the distinct active mirrored
- * experts of one source bank, towards either the peer or the primary. Rank once per direction
+ * experts of one source device toward one destination. Rank once per direction
  * by (added destination packet columns * destination column_ns - removed source packet columns
  * * source column_ns, expert ID), evaluating each move alone against the durable assignment.
  * Walk the prefixes without rescanning routes and score their exact record and packet widths.
  * Cost is the maximum of P/H1/H2: P pays fixed + reads + both links' columns at P's rate,
  * plus host_extra_record_ns per distinct mapped record; a helper pays reads, its columns and
  * fixed cost iff reached. Retain the durable assignment unless strictly improved. Ties visit
- * Hot to Cold, Cold to Hot, Hot to Primary, Cold to Primary, then the shortest prefix in a
- * direction. A layer uses at most one direction.
+ * Hot to Cold, Cold to Hot, Hot to Primary, Cold to Primary, Primary to Hot, Primary to Cold;
+ * within a direction prefer the shortest prefix. A layer uses at most one direction.
  *
  * `partition`: aligned I32 [8,3], bit planes for primary inclusion, Hot exclusion and Cold
  * exclusion, padding zero. That vector drives all local work, packets and column presence.

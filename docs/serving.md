@@ -1179,8 +1179,13 @@ policy over such a series and sets the measured serving shares beside the static
 the same counts; its `--startup-flex-slots` is the `flex-slots-F3=` field of the server's
 `expert-helper tiers` line, which the startup placement's bank order depends on. DeepSeek's
 snapshots carry no `movement` object (its adaptive residency logs each epoch to stderr), and
-`tools/convert/deepseek_v4_1_flash/route_counts.py --profile` turns them into its compiled
-placement counts.
+`tools/convert/deepseek_v4_1_flash/route_counts.py --profile PATH ... --output HEADER` turns them
+into its compiled placement counts. Pass one cumulative snapshot (or the entire snapshot directory)
+per serving start, not the history files of one start as separate inputs. The converter takes the
+highest write sequence in each directory and discounts each start's lookup volume relative to the
+newest snapshot timestamp (`--profile-half-life-hours`, default 24). The prior drives durable
+placement, startup mirror selection against live byte budgets, and adaptive policy seeding; the
+running server does not read the snapshots.
 
 `--speculation-log PATH` requires DFlash2 or, for DeepSeek-V4.1-Flash, DSpark (including its
 K0 rounds). It records no tokens,

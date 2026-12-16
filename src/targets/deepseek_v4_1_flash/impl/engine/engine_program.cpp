@@ -81,9 +81,10 @@ ProgramOptions program_options(const EngineOptions& options) {
         .dspark                 = options.speculative.backend == SpeculativeBackend::DSpark,
         .expert_helper_pcis     = options.expert_helper_pcis,
         .expert_helper_roles    = options.expert_helper_roles,
-        .pair_placement         = adaptive && options.expert_helper_pcis.size() == kMaxExpertHelpers
-                                      ? ExpertPairPlacementMode::SymmetricMirrors
-                                      : ExpertPairPlacementMode::RankedBand,
+        .pair_placement         = options.expert_helper_pcis.size() != kMaxExpertHelpers
+                                      ? ExpertPairPlacementMode::RankedBand
+                                  : adaptive ? ExpertPairPlacementMode::SymmetricMirrors
+                                             : ExpertPairPlacementMode::RankedMirrors,
         .expert_flex_mirrors    = options.expert_flex_mirrors,
         .expert_residency       = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
                                            : runtime::expert_offload::ExpertResidencyMode::Static,
