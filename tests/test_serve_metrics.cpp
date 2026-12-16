@@ -195,6 +195,33 @@ int main() {
                           contains(fresh, "k=\"1\"}") && contains(fresh, "k=\"15\"}"),
                       "fresh render is missing a closed label");
 
+    const auto recovery_events = [](const ServeMetrics& source) {
+        return nlohmann::json::parse(source.snapshot({}).json()).at("recovery").at("events");
+    };
+    failures +=
+        check(!contains(text, "copied_tool_poll") &&
+                  !recovery_events(metrics).at("retry_triggered").contains("copied_tool_poll"),
+              "default-off scrapes emitted the experimental copied poll cause");
+    ServeMetrics copied_poll_metrics;
+    auto copied_poll_options = options;
+    copied_poll_options.loop_progress_arms.set(
+        static_cast<std::size_t>(ninfer::LoopProgressArm::RejectCopiedPoll));
+    copied_poll_metrics.attach(copied_poll_options, load, {}, "deepseek", "13.1", "13.1");
+    constexpr auto copied_poll_sample =
+        "ninfer_recovery_events_total{cause=\"copied_tool_poll\",kind=\"retry_triggered\"} ";
+    failures += check(
+        contains(copied_poll_metrics.snapshot({}).prometheus_text(),
+                 std::string(copied_poll_sample) + "0\n") &&
+            recovery_events(copied_poll_metrics).at("retry_triggered").at("copied_tool_poll") == 0,
+        "M2 scrapes did not expose the idle copied poll series");
+    copied_poll_metrics.observe_recovery_event(
+        {.kind = ninfer::RecoveryEventKind::RetryTriggered, .cause = "copied_tool_poll"});
+    const auto triggered = recovery_events(copied_poll_metrics).at("retry_triggered");
+    failures += check(contains(copied_poll_metrics.snapshot({}).prometheus_text(),
+                               std::string(copied_poll_sample) + "1\n") &&
+                          triggered.at("copied_tool_poll") == 1 && triggered.at("other") == 0,
+                      "copied poll event was not counted under its direct cause");
+
     GenerationOutcome outcome                         = success_outcome();
     outcome.metrics.speculative_accepted_per_position = {1, 2};
     outcome.metrics.speculative_rounds_per_draft      = {0, 3};

@@ -160,16 +160,15 @@ constexpr const char* kRecoveryKinds[] = {
     "cycle_exclusion",  "retry_triggered", "retry_started", "retry_prefill_complete",
     "replay_discarded", "finished",        "exhausted",
 };
+constexpr char kCopiedPollCause[] = "copied_tool_poll";
 // Direct causes carried verbatim by recovery events.
 constexpr const char* kDirectRecoveryCauses[] = {
-    "reasoning_limit",    "reasoning_cycle",
-    "repeated_reasoning", "duplicate_tool_call",
-    "tool_loop_nudge",    "tool_loop_escalation",
-    "reasoning_replay",   "tool_schema_invalid",
-    "repeated_content",   "cancelled",
-    "tool_calls",         "output_limit",
-    "context_capacity",   "stop",
-    "request_error",      "engine_error",
+    "reasoning_limit",     "reasoning_cycle",  "repeated_reasoning",
+    "duplicate_tool_call", "tool_loop_nudge",  "tool_loop_escalation",
+    kCopiedPollCause,      "reasoning_replay", "tool_schema_invalid",
+    "repeated_content",    "cancelled",        "tool_calls",
+    "output_limit",        "context_capacity", "stop",
+    "request_error",       "engine_error",
 };
 constexpr const char* kRecoveryCauses[] = {
     "reasoning_limit",
@@ -177,7 +176,7 @@ constexpr const char* kRecoveryCauses[] = {
     "repeated_reasoning",
     "duplicate_tool_call",
     "tool_loop_nudge",
-    "copied_tool_poll",
+    kCopiedPollCause,
     "tool_loop_escalation",
     "repeated_content",
     "reasoning_replay",
@@ -369,6 +368,12 @@ struct Startup {
     double max_pending_requests       = 0;
     double response_max_records       = 0;
     double response_max_bytes         = 0;
+    bool reject_copied_poll           = false;
+
+    [[nodiscard]] bool reports_recovery_cause(std::string_view cause) const noexcept {
+        return reject_copied_poll || cause != kCopiedPollCause;
+    }
+
     // Sorted by key.
     std::vector<std::pair<const char*, std::string>> engine_labels;
     std::vector<std::pair<const char*, std::string>> build_labels;
@@ -975,6 +980,7 @@ std::string render_text(const MetricsSnapshotData& data) {
     w.family("ninfer_recovery_events_total", "Published recovery events.", "counter");
     for (std::size_t kind = 0; kind < kKindCount; ++kind) {
         for (std::size_t cause = 0; cause < kCauseCount; ++cause) {
+            if (!startup.reports_recovery_cause(kRecoveryCauses[cause])) { continue; }
             w.sample(
                 label_text({{"cause", kRecoveryCauses[cause]}, {"kind", kRecoveryKinds[kind]}}),
                 series.recovery_events[kind][cause]);
@@ -1081,6 +1087,7 @@ Json render_json(const MetricsSnapshotData& data) {
     for (std::size_t kind = 0; kind < kKindCount; ++kind) {
         Json causes = Json::object();
         for (std::size_t cause = 0; cause < kCauseCount; ++cause) {
+            if (!startup.reports_recovery_cause(kRecoveryCauses[cause])) { continue; }
             causes[kRecoveryCauses[cause]] = series.recovery_events[kind][cause];
         }
         events[kRecoveryKinds[kind]] = std::move(causes);
@@ -1258,7 +1265,9 @@ void ServeMetrics::attach(const ServeOptions& options, const ninfer::LoadSummary
     startup->max_pending_requests = options.max_pending_requests;
     startup->response_max_records = static_cast<double>(options.response_store_max_records);
     startup->response_max_bytes   = static_cast<double>(options.response_store_max_bytes);
-    const char* checkpoints       = "custom";
+    startup->reject_copied_poll =
+        loop_progress_enabled(options.loop_progress_arms, LoopProgressArm::RejectCopiedPoll);
+    const char* checkpoints = "custom";
     if (options.context_checkpoint_marks.empty()) {
         checkpoints = "off";
     } else if (std::ranges::equal(options.context_checkpoint_marks,
