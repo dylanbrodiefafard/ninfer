@@ -195,8 +195,10 @@ lists the mapping) with completion reservation and chunked execution off:
   to the shared online picker (`runtime/generation/adaptive_draft.h`). Its DSpark adapter seeds
   round times and causal (width-independent) hop hazards from the December 14 pair sweep. The
   selected arm sets the rectangular width; per-row limits and constraints bound the actual
-  extents. Times fit the executed batch at its longest position, without KV-copy overlap or
-  mask clamps. Only full uniform probes update the law-specific pool; other fully published,
+  extents. Clean, settled times fit the executed batch at its longest position. The shared
+  length slope uses only arms with sufficient discounted sample weight and within-arm spread;
+  an arm's estimate interpolates over its observed lengths or uses its unadjusted live mean.
+  Only full uniform probes update the law-specific pool; other fully published,
   unclamped walks can update request evidence, and K0 ages it. The model and probe counter are
   Engine-local. Proposal temperature calibration resets on each request; same-law frontier
   appends carry a quarter of the preceding hazard evidence, checkpoints none.

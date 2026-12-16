@@ -228,7 +228,9 @@ law-specific pooled DSpark hop hazards only from uniform drafting probes, with n
 request evidence only predicts. Live rounds fit settled Program time by compact batch size and
 context length, excluding graph capture or reinstantiation, KV-copy overlap (including SSD
 restore scatters), and clamped rounds. Offline timings are fallbacks, not regression samples.
-Clamped or partially published walks do not train hazard evidence. Draft-temperature calibration
+Context adjustment requires enough live samples and within-arm length spread to fit a shared
+slope and stays within each arm's observed range. Clamped or partially published walks do not
+train hazard evidence. Draft-temperature calibration
 resets for each request. Same-law exact-frontier appends inherit one quarter of the hop-hazard
 evidence, including through RAM/SSD. Turn and system checkpoints carry no hazard evidence. S30
 GPU qualification is pending.

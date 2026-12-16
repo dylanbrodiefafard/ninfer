@@ -60,8 +60,10 @@
 // expired. A cell with weight at least kAdaptiveTimeMeasuredWeight is Measured. A fresh cell
 // below it (one sample's worth) is Provisional and may not exclude an arm that the batch size's
 // own line through its other cells predicts faster. By default its second sample keeps the
-// smaller of the two (delays are one-sided); a target that filters those delays can instead
-// fit both samples. An arm without a fresh cell uses its offline Prior if available. Priors
+// smaller of the two (delays are one-sided). A target that filters those delays can retain
+// both samples and use a bounded context fit: require enough within-arm evidence for a slope
+// and interpolate only within each cell's observed lengths. An arm without a fresh cell uses
+// its offline Prior if available. Priors
 // are constant fallbacks, never samples in either live regression. Otherwise the arm is Modelled
 // from the evidence of every batch size: an unweighted least-squares line T = alpha + beta v
 // through the batch size's fresh drafting chain cells, v = k + 1 verify tokens per row (round time
@@ -181,9 +183,19 @@ struct AdaptiveDraftState {
     float hazard_exposure[kAdaptiveMaxHops] = {};
 };
 
+enum class AdaptiveContextFit : std::uint8_t { Extrapolating, Bounded };
+
 // Exponentially forgetting least-squares statistics per arm: n is the discounted observation
 // weight, Sxx/Sxy the discounted centred sums. Double keeps L^2 at long contexts exact enough.
 struct AdaptiveRoundTimeState {
+    struct ContextRange {
+        std::uint32_t min_tokens = 0;
+        std::uint32_t max_tokens = 0;
+    };
+
+    AdaptiveContextFit context_fit = AdaptiveContextFit::Extrapolating;
+    // Bounded fits track the lengths observed since each live cell last restarted.
+    std::array<ContextRange, kAdaptiveTBins> context_ranges{};
     double n[kAdaptiveTBins]      = {};
     double mean_L[kAdaptiveTBins] = {};
     double mean_T[kAdaptiveTBins] = {};
@@ -191,7 +203,6 @@ struct AdaptiveRoundTimeState {
     double Sxy[kAdaptiveTBins]    = {};
     // Offline timings are fallbacks only, never observations in either live regression.
     double prior_seconds[kAdaptiveTBins] = {};
-    bool fit_first_live_pair             = false;
 };
 
 // Round-time evidence of one Program: one table per batch size (index rows - 1), the model's
@@ -396,11 +407,19 @@ namespace detail {
 }
 
 [[nodiscard]] inline double pooled_slope(const AdaptiveRoundTimeState& st) {
-    double sxx = 0.0;
-    double sxy = 0.0;
-    // An arm contributes once it has two observations; forgetting keeps n just below 2 there.
+    // Require at least four recent observations and a weighted RMS length spread of 128
+    // tokens for a bounded fit. Nearby decode steps mostly distinguish timing noise, not
+    // the cost of a longer context. Use within-arm spread so width changes cannot qualify.
+    constexpr double kMinWeight       = 3.5;
+    constexpr double kMinSpreadTokens = 128.0;
+    const bool bounded                = st.context_fit == AdaptiveContextFit::Bounded;
+    double sxx                        = 0.0;
+    double sxy                        = 0.0;
     for (std::uint32_t arm = 0; arm < kAdaptiveTBins; ++arm) {
-        if (st.n[arm] > 1.5) {
+        const double weight = st.n[arm];
+        if (bounded ? weight >= kMinWeight &&
+                          st.Sxx[arm] >= weight * kMinSpreadTokens * kMinSpreadTokens
+                    : weight > kAdaptiveTimeMeasuredWeight) {
             sxx += st.Sxx[arm];
             sxy += st.Sxy[arm];
         }
@@ -413,11 +432,16 @@ namespace detail {
     return arm < kAdaptiveTBins && st.n[arm] >= kAdaptiveTimeFreshWeight;
 }
 
-// A cell's seconds at context length L: its mean moved along the table's shared slope (the mean
-// alone when that is not positive); 0 when the cell has no weight.
+// Move the cell mean along the supported shared slope; a bounded fit only interpolates over
+// lengths this arm observed. Keep the mean if the prediction is nonpositive.
 [[nodiscard]] inline double cell_seconds(const AdaptiveRoundTimeState& st, std::uint32_t arm,
                                          std::uint32_t length_tokens) {
     if (arm >= kAdaptiveTBins || !(st.n[arm] > 0.0)) { return 0.0; }
+    if (st.context_fit == AdaptiveContextFit::Bounded) {
+        const auto& range = st.context_ranges[arm];
+        if (range.min_tokens == range.max_tokens) { return st.mean_T[arm]; }
+        length_tokens = std::clamp(length_tokens, range.min_tokens, range.max_tokens);
+    }
     const double t =
         st.mean_T[arm] + pooled_slope(st) * (static_cast<double>(length_tokens) - st.mean_L[arm]);
     return t > 0.0 ? t : st.mean_T[arm];
@@ -505,8 +529,8 @@ struct TimeLine {
 }
 
 // Records one round in a table: every cell decays by one round, then the round joins its cell;
-// an expired cell restarts from it. Unless this table fits its first pair of live samples, a
-// Provisional cell keeps the faster sample (at the sample's length) and becomes Measured.
+// an expired cell restarts from it. An extrapolating fit keeps the faster confirmation sample
+// (at its own length); a bounded fit retains both live samples.
 inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double seconds,
                          std::uint32_t length_tokens) {
     for (std::uint32_t bin = 0; bin < kAdaptiveTBins; ++bin) {
@@ -521,9 +545,16 @@ inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double s
         st.mean_T[arm] = seconds;
         st.Sxx[arm]    = 0.0;
         st.Sxy[arm]    = 0.0;
+        if (st.context_fit == AdaptiveContextFit::Bounded) {
+            st.context_ranges[arm] = {length_tokens, length_tokens};
+        }
         return;
     }
-    if (!st.fit_first_live_pair && st.n[arm] < kAdaptiveTimeMeasuredWeight) {
+    if (st.context_fit == AdaptiveContextFit::Bounded) {
+        auto& range      = st.context_ranges[arm];
+        range.min_tokens = std::min(range.min_tokens, length_tokens);
+        range.max_tokens = std::max(range.max_tokens, length_tokens);
+    } else if (st.n[arm] < kAdaptiveTimeMeasuredWeight) {
         if (seconds < cell_seconds(st, arm, length_tokens)) {
             st.mean_L[arm] = L;
             st.mean_T[arm] = seconds;

@@ -78,8 +78,8 @@ class DsparkDraftPicker {
 public:
     DsparkDraftPicker() {
         for (std::size_t row = 0; row < kDsparkRoundMs.size(); ++row) {
-            auto& table               = time_.by_batch.at(row);
-            table.fit_first_live_pair = true;
+            auto& table       = time_.by_batch.at(row);
+            table.context_fit = runtime::AdaptiveContextFit::Bounded;
             for (const auto arm : kArms) {
                 runtime::adaptive_seed_time(table, arm, kDsparkRoundMs.at(row).at(arm) * 1e-3);
             }

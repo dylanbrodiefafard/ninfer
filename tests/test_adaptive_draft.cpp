@@ -1013,8 +1013,8 @@ void test_expired_cell_falls_back_to_the_model() {
 
 void test_timing_priors_do_not_fit_live_context() {
     rt::AdaptiveRoundTimeModel timing;
-    auto& c4               = timing.by_batch.at(3);
-    c4.fit_first_live_pair = true;
+    auto& c4       = timing.by_batch.at(3);
+    c4.context_fit = rt::AdaptiveContextFit::Bounded;
     rt::adaptive_seed_time(c4, 1, 0.0182012);
     rt::adaptive_seed_time(c4, 2, 0.022411);
     const rt::AdaptiveDraftState row;
@@ -1032,14 +1032,44 @@ void test_timing_priors_do_not_fit_live_context() {
     expect_near(rt::adaptive_round_time(timing, 4, 2, 1200).seconds, 0.022411F, 1e-7F,
                 "an unseen arm keeps its prior after the first live sample of another arm");
     rt::adaptive_observe_round_time(timing, 4, 1, 0.030F, 1600);
+    rt::adaptive_observe_round_time(timing, 4, 1, 0.020F, 1200);
+    rt::adaptive_observe_round_time(timing, 4, 1, 0.010F, 800);
     expect_near(rt::adaptive_round_time(timing, 4, 1, 1200).seconds, 0.020F, 1e-7F,
-                "two different live lengths can establish a slope");
+                "well-spread live samples establish a slope");
     expect_near(rt::adaptive_round_time(timing, 4, 2, 1200).seconds, 0.022411F, 1e-7F,
                 "an unseen arm's offline prior has no live intercept");
-    for (int i = 0; i < 1100; ++i) { rt::adaptive_observe_round_time(timing, 4, 0, 0.013F, 1600); }
+    for (int i = 0; i < 1600; ++i) { rt::adaptive_observe_round_time(timing, 4, 0, 0.013F, 1600); }
     const auto expired = rt::adaptive_round_time(timing, 4, 1, 1200);
     expect(expired.source == rt::AdaptiveTimeSource::Prior, "an expired cell returns to its prior");
     expect_near(expired.seconds, 0.0182012F, 1e-7F, "that prior was not modified by live data");
+}
+
+void test_bounded_context_fit_requires_support_and_interpolates() {
+    rt::AdaptiveRoundTimeModel timing;
+    timing.by_batch.at(3).context_fit = rt::AdaptiveContextFit::Bounded;
+    const auto seconds                = [&](std::uint32_t arm, std::uint32_t length_tokens) {
+        return rt::adaptive_round_time(timing, 4, arm, length_tokens).seconds;
+    };
+    // A wide pair alone is not enough to estimate a slope.
+    rt::adaptive_observe_round_time(timing, 4, 0, 0.010F, 1200);
+    rt::adaptive_observe_round_time(timing, 4, 0, 0.018F, 2000);
+    expect_near(seconds(0, 1200), seconds(0, 2000), 1e-7F,
+                "a wide pair still has insufficient live weight");
+    // Even many samples in a narrow decode window cannot establish a slope.
+    for (int i = 0; i < 8; ++i) {
+        rt::adaptive_observe_round_time(timing, 4, 1, 0.030F, 1500);
+        rt::adaptive_observe_round_time(timing, 4, 1, 0.031F, 1502);
+    }
+    expect_near(seconds(1, 1500), seconds(1, 1502), 1e-7F,
+                "many near-coincident observations still lack within-arm spread");
+    rt::adaptive_observe_round_time(timing, 4, 0, 0.012F, 1400);
+    rt::adaptive_observe_round_time(timing, 4, 0, 0.016F, 1800);
+    rt::adaptive_observe_round_time(timing, 4, 2, 0.030F, 1600);
+    expect_near(seconds(0, 1600), 0.014F, 1e-7F, "a supported slope interpolates");
+    expect_near(seconds(0, 100), 0.010F, 1e-7F, "short contexts clamp at the observed minimum");
+    expect_near(seconds(0, 8192), 0.018F, 1e-7F, "long contexts clamp at the observed maximum");
+    expect_near(seconds(2, 8192), 0.030F, 1e-7F,
+                "even a supported slope cannot move a one-sample arm");
 }
 
 void test_chain_probe_roles() {
@@ -1123,6 +1153,7 @@ void test_tail_and_turn_evidence() {
 
 int main() {
     test_timing_priors_do_not_fit_live_context();
+    test_bounded_context_fit_requires_support_and_interpolates();
     test_chain_probe_roles();
     test_causal_hop_pool();
     test_tail_and_turn_evidence();

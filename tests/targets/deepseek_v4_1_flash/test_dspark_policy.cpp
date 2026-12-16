@@ -89,6 +89,24 @@ void test_selection_prices_speculative_settlement() {
             "settling the verified state must be charged before choosing by throughput");
 }
 
+void test_selection_ignores_unsupported_context_slope() {
+    ds::DsparkDraftPicker picker;
+    picker.observe_time(4, 0, 2000, {.forward_seconds = 0.012363});
+    picker.observe_time(4, 0, 2002, {.forward_seconds = 0.012291});
+    picker.observe_time(4, 1, 1200, {.forward_seconds = 0.030});
+    const rt::AdaptiveDraftState row{.law = rt::AdaptiveDraftLaw::Sampled};
+    const std::array<const rt::AdaptiveDraftState*, 4> rows{&row, &row, &row, &row};
+    constexpr std::array limits{1U, 1U, 1U, 1U};
+    for (int i = 0; i < 10; ++i) {
+        const auto choice = picker.choose(rows, limits, 1, 2000);
+        if (choice.role != rt::AdaptiveRoundRole::Selected) { continue; }
+        // Even accepting every draft, K1 takes more than two K0 rounds to publish two tokens.
+        require(choice.arm == 0, "two nearby K0 samples must not price K1 at 1.2 ms");
+        return;
+    }
+    throw std::runtime_error("no selected arm between probes");
+}
+
 void test_observation_and_resume() {
     ds::DsparkDraftPicker picker;
     rt::AdaptiveDraftState row{.law = rt::AdaptiveDraftLaw::PLess};
@@ -152,6 +170,7 @@ int main() {
     try {
         test_selection();
         test_selection_prices_speculative_settlement();
+        test_selection_ignores_unsupported_context_slope();
         test_observation_and_resume();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
