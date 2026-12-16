@@ -1021,6 +1021,7 @@ public:
                 .published   = count,
                 .full_walk   = count == (speculative ? entry.round_count : 1),
                 .sampler = spec::logged_sampler(entry.sampling.temperature, entry.sampling.p_less)};
+            if (picker) { item.draft_hop0_exposure = entry.draft.hazard_exposure[0]; }
             std::copy_n(entry.round_top1.begin(), k, item.top1.begin());
             logged.at(row) = item;
         }

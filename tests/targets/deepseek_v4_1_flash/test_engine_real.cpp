@@ -65,8 +65,7 @@
 //   - cancelled-prefill revert: on one-lane Engines (one plain, one with adaptive DSpark), a
 //     request that continues a retained lane at its frontier, or at its turn checkpoint, and is
 //     cancelled after its first super-chunk returns the lane to that state; the next continuation
-//     reuses it there and equals, bitwise, the same continuation computed before the cancellation
-//     from an identical state.
+//     reuses it there. The plain Engine's continuation equals the reference bitwise.
 //
 // With --dspark-logprobs it checks log probabilities under DSpark: a plain Engine's greedy run
 // with five alternatives per token is the reference. Two cold requests on an adaptive DSpark
@@ -83,8 +82,8 @@
 //
 // The disk directory is created under TMPDIR (the disk tier tests run on the NVMe project pool).
 //
-// With --prefill-mode replay, the Engines run decoder bounded-replay prefill (with adaptive DSpark
-// unless NINFER_DEEPSEEK_V4_1_FLASH_REPLAY_DSPARK=0):
+// With --prefill-mode replay, the Engines run decoder bounded-replay prefill (with DSpark unless
+// NINFER_DEEPSEEK_V4_1_FLASH_REPLAY_DSPARK=0):
 //
 //   - one Engine of four lanes: the DSpark, concurrency, cancellation (a two-step prompt cancelled
 //     mid-replay), chat, score and constrained-output cases; a prompt whose last super-chunk would
@@ -94,7 +93,8 @@
 //     regeneration at the checkpoint reads exactly the tail's decoder rows);
 //   - the cancelled-prefill revert on a one-lane Engine: a continuation cancelled mid-replay
 //     returns the lane to its frontier or turn checkpoint, and the next continuation reuses it
-//     there and equals its reference bitwise;
+//     there. The adaptive case checks the exact first-hop evidence entering each continuation:
+//     quarter-weight at the frontier, including after cancellation, and none at a checkpoint;
 //   - the system-prompt entries with the RAM tier: the prefix completes its own replay at the
 //     system-prefix frontier, so a restored entry continues exactly as its cold conversation.
 //
@@ -642,28 +642,21 @@ void cancel_completing_step(ninfer::Engine& engine, const Tokens& prompt, std::s
             "did not cancel a completed prefill step before resolving its sample");
 }
 
-void cancel_revert(const char* artifact, const char* engram, bool dspark,
-                   ninfer::PrefillMode prefill_mode) {
-    ninfer::EngineOptions options = engine_options(artifact, engram, kCancelContext, prefill_mode);
-    options.max_concurrency       = 1;
-    options.max_context           = kCancelContext;
-    if (dspark) {
-        options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
-        options.speculative.draft_tokens   = 5;
-        options.speculative.adaptive_draft = true;
-    }
+void exercise_cancel_revert(const ninfer::EngineOptions& options) {
     ninfer::Engine engine(options);
-    const bool same_placement = stable_arithmetic(options);
+    const bool adaptive       = options.speculative.adaptive_draft;
+    const bool compare_tokens = !adaptive && stable_arithmetic(options);
     const std::string engine_label =
-        std::string(prefill_mode == ninfer::PrefillMode::DecoderReplay ? "replay " : "") +
-        (dspark ? "DSpark revert" : "revert");
+        std::string(options.prefill_mode == ninfer::PrefillMode::DecoderReplay ? "replay " : "") +
+        (adaptive ? "DSpark revert" : "revert");
+    const auto seed_outputs = adaptive ? 96U : kShortOutputs;
 
     // Frontier: the reference continuation runs from the first turn's retained state; the first
     // turn then runs again (cold: the lane holds the reference turn) to rebuild that same state,
     // which the cancelled request continues.
     const Tokens head = prompt_tokens(kShortPrompt, 800);
     const Tokens reply =
-        run(engine, head, greedy(kShortOutputs), engine_label + " first turn").generated_token_ids;
+        run(engine, head, greedy(seed_outputs), engine_label + " first turn").generated_token_ids;
     const std::size_t frontier = head.size() + reply.size() - 1;
     const Tokens next_tail     = suffix_tokens(300, 801);
     const Tokens next          = concat({&head, &reply, &next_tail});
@@ -671,19 +664,24 @@ void cancel_revert(const char* artifact, const char* engram, bool dspark,
         run(engine, next, greedy(kShortOutputs), engine_label + " reference continuation");
     require_reused(reference, frontier, engine_label + " reference continuation");
     const ninfer::GenerationResult rebuilt =
-        run(engine, head, greedy(kShortOutputs), engine_label + " rebuilt first turn");
+        run(engine, head, greedy(seed_outputs), engine_label + " rebuilt first turn");
     require(rebuilt.reused_prompt_tokens == 0,
             engine_label + ": the first turn did not rerun cold");
-    if (same_placement) {
-        require_equal(rebuilt.generated_token_ids, reply, engine_label + " rebuilt first turn");
+    const Tokens& rebuilt_reply = rebuilt.generated_token_ids;
+    if (compare_tokens) {
+        require_equal(rebuilt_reply, reply, engine_label + " rebuilt first turn");
     }
     const Tokens long_tail = suffix_tokens(kCancelSuffix, 802);
-    cancel_after_first_step(engine, concat({&head, &reply, &long_tail}), frontier,
+    cancel_after_first_step(engine, concat({&head, &rebuilt_reply, &long_tail}), frontier,
                             engine_label + " frontier");
     const ninfer::GenerationResult resumed =
-        run(engine, next, greedy(kShortOutputs), engine_label + " continuation after revert");
+        run(engine, concat({&head, &rebuilt_reply, &next_tail}), greedy(kShortOutputs),
+            engine_label + " continuation after revert");
     require_reused(resumed, frontier, engine_label + " continuation after the cancelled prefill");
-    if (same_placement) {
+    require(reference.prefix_reuse_path == ninfer::PrefixReusePath::AppendAtFrontier &&
+                resumed.prefix_reuse_path == ninfer::PrefixReusePath::AppendAtFrontier,
+            engine_label + ": a continuation did not append at its exact frontier");
+    if (compare_tokens) {
         require_equal(resumed.generated_token_ids, reference.generated_token_ids,
                       engine_label + " continuation after the cancelled prefill");
     }
@@ -706,7 +704,7 @@ void cancel_revert(const char* artifact, const char* engram, bool dspark,
     const ninfer::GenerationResult again =
         run(engine, prompt, greedy(kShortOutputs), engine_label + " regenerated after revert");
     require_reused(again, kShared, engine_label + " regenerated after the cancelled prefill");
-    if (same_placement) {
+    if (compare_tokens) {
         require_equal(again.generated_token_ids, regenerated.generated_token_ids,
                       engine_label + " regenerated after the cancelled prefill");
     }
@@ -715,13 +713,13 @@ void cancel_revert(const char* artifact, const char* engram, bool dspark,
     const auto after_final =
         run(engine, prompt, greedy(kShortOutputs), engine_label + " after final cancellation");
     require_reused(after_final, kShared, engine_label + " final-step rewind");
-    if (same_placement) {
+    if (compare_tokens) {
         require_equal(after_final.generated_token_ids, regenerated.generated_token_ids,
                       engine_label + " final-step rewind");
     }
     std::cout << engine_label << ": cancelled prefills returned the lane to its frontier ("
               << frontier << ") and turn checkpoint (" << kShared << ")"
-              << (same_placement ? "; continuations equal to their references\n" : "\n");
+              << (compare_tokens ? "; continuations equal to their references\n" : "\n");
 }
 
 void chat(ninfer::Engine& engine) {
@@ -1485,6 +1483,73 @@ std::vector<nlohmann::json> jsonl(const std::filesystem::path& path) {
         rows.push_back(nlohmann::json::parse(line));
     }
     return rows;
+}
+
+void require_replay_hazard_reuse(const std::filesystem::path& log) {
+    const auto trace = jsonl(log);
+    std::vector<std::uint64_t> requests;
+    for (const auto& row : trace) {
+        if (row.at("type") == "request") { requests.push_back(row.at("id").get<std::uint64_t>()); }
+        if (row.at("type") == "drops") {
+            require(row.at("count") == 0, "replay hazard trace dropped records");
+        }
+    }
+    require(requests.size() == 11, "replay hazard trace lacks a cancellation or continuation");
+    const auto rounds = [&](std::size_t index) {
+        std::vector<const nlohmann::json*> result;
+        for (const auto& row : trace) {
+            if (row.at("type") == "round" && row.at("id") == requests.at(index)) {
+                result.push_back(&row);
+            }
+        }
+        require(!result.empty(), "replay hazard trace lacks decode for request " +
+                                     std::to_string(requests.at(index)));
+        return result;
+    };
+    const auto exposure = [](const nlohmann::json& row) {
+        return row.at("draft_hop0_exposure").get<double>();
+    };
+    const auto final_exposure = [&](std::size_t index) {
+        const auto& last = *rounds(index).back();
+        require(last.at("full_walk") == true, "replay seed did not settle its final walk");
+        // In a causal chain hop zero has ratio one and is reached by every nonempty draft.
+        // Even K0 discounts the previous evidence (EWMA span 32).
+        const double settled = exposure(last) * (31.0 / 33.0) + (last.at("extent") != 0 ? 1 : 0);
+        require(settled > 0, "replay seed has no hop evidence to inherit");
+        return settled;
+    };
+    const auto require_quarter = [&](std::size_t seed, std::size_t continued) {
+        require(std::abs(exposure(*rounds(continued).front()) - 0.25 * final_exposure(seed)) < 1e-5,
+                "exact-frontier append did not inherit one quarter of the seed's evidence");
+    };
+    require_quarter(0, 1); // The first turn and its exact-frontier continuation.
+    require_quarter(2, 4); // Rebuilt turn, cancelled prefill, then its exact-frontier continuation.
+    (void)final_exposure(5); // The long reply being regenerated must have evidence to clear.
+    for (const auto retry : {6U, 8U, 10U}) {
+        require(exposure(*rounds(retry).front()) == 0,
+                "checkpoint regeneration inherited live-frontier evidence");
+    }
+}
+
+void cancel_revert(const char* artifact, const char* engram, bool dspark,
+                   ninfer::PrefillMode prefill_mode) {
+    auto options            = engine_options(artifact, engram, kCancelContext, prefill_mode);
+    options.max_concurrency = 1;
+    options.max_context     = kCancelContext;
+    if (dspark) {
+        options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
+        options.speculative.draft_tokens   = 5;
+        options.speculative.adaptive_draft = true;
+    }
+    if (!dspark || prefill_mode != ninfer::PrefillMode::DecoderReplay) {
+        exercise_cancel_revert(options);
+        return;
+    }
+    const TemporaryDirectory directory(std::filesystem::temp_directory_path() /
+                                       ("deepseek-replay-hazards-" + std::to_string(::getpid())));
+    options.speculation_log_path = directory.path / "speculation.jsonl";
+    exercise_cancel_revert(options);
+    require_replay_hazard_reuse(options.speculation_log_path);
 }
 
 void telemetry(const char* artifact, const char* engram, const std::filesystem::path& directory) {

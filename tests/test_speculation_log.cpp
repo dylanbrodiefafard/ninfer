@@ -57,6 +57,8 @@ void check_log(const std::filesystem::path& path) {
                                                                 .full_walk   = true,
                                                                 .sampler     = LoggedSampler::PLess,
                                                                 .top1        = {0.75F, 0.625F}};
+    auto draft_round                   = std::get<LoggedSpeculationRound>(round);
+    draft_round.draft_hop0_exposure    = 0.0F;
     const SpeculationLogRecord request = LoggedSpeculationRequest{.request       = opaque_id,
                                                                   .prompt_tokens = 50,
                                                                   .output_tokens = 12,
@@ -100,7 +102,8 @@ void check_log(const std::filesystem::path& path) {
         check(rejected, "a second writer acquired the same path");
         log.submit(too_many);
         check(log.dropped() == too_many.size(), "writer drop count is not in records");
-        const std::array batch{round, timing, request, primary, untimed};
+        const std::array batch{round,  SpeculationLogRecord{draft_round}, timing, request, primary,
+                               untimed};
         log.submit(batch);
     }
     {
@@ -115,13 +118,15 @@ void check_log(const std::filesystem::path& path) {
         rows.push_back(json::parse(line));
     }
     check(input.eof(), "failed to read the log");
-    const json header       = {{"type", "session"}, {"version", 1}};
-    const json want_round   = {{"type", "round"}, {"id", opaque_id},
-                               {"batch", 3},      {"c", 1},
-                               {"helper", true},  {"k", 2},
-                               {"extent", 2},     {"accepted", 1},
-                               {"published", 2},  {"full_walk", true},
-                               {"sampler", 1},    {"top1", {0.75, 0.625}}};
+    const json header                       = {{"type", "session"}, {"version", 1}};
+    const json want_round                   = {{"type", "round"}, {"id", opaque_id},
+                                               {"batch", 3},      {"c", 1},
+                                               {"helper", true},  {"k", 2},
+                                               {"extent", 2},     {"accepted", 1},
+                                               {"published", 2},  {"full_walk", true},
+                                               {"sampler", 1},    {"top1", {0.75, 0.625}}};
+    json want_draft_round                   = want_round;
+    want_draft_round["draft_hop0_exposure"] = 0.0;
     const json want_request = {{"type", "request"},   {"id", opaque_id}, {"prompt_tokens", 50},
                                {"output_tokens", 12}, {"sampler", 1},    {"temperature", 1.5},
                                {"outcome", 0}};
@@ -162,8 +167,8 @@ void check_log(const std::filesystem::path& path) {
     }
     check(counted && rows.back() == json{{"type", "drops"}, {"count", 0}},
           "drops were not reported per append session");
-    check(data == std::vector{header, want_round, want_timing, want_request, want_primary,
-                              want_untimed, header, want_request},
+    check(data == std::vector{header, want_round, want_draft_round, want_timing, want_request,
+                              want_primary, want_untimed, header, want_request},
           "wire data lost precision/shape, shutdown lost records, or restart overwrote data");
 }
 

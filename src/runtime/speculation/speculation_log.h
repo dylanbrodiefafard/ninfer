@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
 #include <variant>
@@ -42,6 +43,8 @@ struct LoggedSpeculationRound {
     bool full_walk          = false;
     LoggedSampler sampler   = LoggedSampler::Greedy;
     std::array<float, kLoggedMaxDraftTokens> top1{};
+    // Request-local first-hop exposure entering the round (adaptive DSpark only).
+    std::optional<float> draft_hop0_exposure = std::nullopt;
 };
 
 struct LoggedSpeculationRequest {
