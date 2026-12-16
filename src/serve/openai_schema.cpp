@@ -448,7 +448,10 @@ void parse_logprobs(const Json& body, GenerationRequest& out) {
     if (alternatives && !enabled) {
         bad_request("top_logprobs requires logprobs to be true", "top_logprobs");
     }
-    if (enabled) { out.top_logprobs = alternatives.value_or(0); }
+    if (enabled) {
+        out.top_logprobs     = alternatives.value_or(0);
+        out.logprob_channels = ninfer::LogprobChannels::ContentAndReasoning;
+    }
 }
 
 // Valid UTF-8 for a JSON string: each maximal ill-formed subpart of `bytes` becomes U+FFFD

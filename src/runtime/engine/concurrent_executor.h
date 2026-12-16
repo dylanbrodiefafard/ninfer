@@ -688,23 +688,19 @@ private:
         bool nonthinking_recovery     = false;
         bool reasoning_limit_recovery = false;
         PublishedOutput withheld_replacement;
-        PublishedOutput withheld_reasoning;
-        bool streamed_attempt                 = false;
         std::uint32_t withheld_content_tokens = 0;
         std::size_t recovery_reasoning_begin  = 0;
         std::vector<ChatMessage> prior_recovery_feedback;
         RepeatedChannelSpan reasoning_cycle;
         RepeatedChannelSpan content_cycle;
-        bool guard_repeated_reasoning             = false;
-        bool guard_repeated_content               = false;
-        std::uint32_t previous_reasoning_tokens   = 0;
-        std::size_t attempt_begin                 = 0;
-        std::uint32_t original_output_tokens      = 0;
-        std::uint32_t retained_output_tokens      = 0;
-        std::uint32_t retained_reasoning_tokens   = 0;
-        std::uint32_t attempt_published_tokens    = 0;
-        std::uint32_t attempt_published_reasoning = 0;
-        // A token may contribute to several deltas or to both channels; charge it once.
+        bool guard_repeated_reasoning           = false;
+        bool guard_repeated_content             = false;
+        std::uint32_t previous_reasoning_tokens = 0;
+        std::size_t attempt_begin               = 0;
+        std::uint32_t original_output_tokens    = 0;
+        std::uint32_t retained_output_tokens    = 0;
+        std::uint32_t attempt_published_tokens  = 0;
+        // A token may contribute to several content deltas or to both text and scores.
         std::vector<std::uint8_t> attempt_publication;
         GenerationTimings initial_timings;
         double previous_decode_seconds = 0.0;
@@ -883,7 +879,10 @@ private:
         const std::uint32_t top_count = *request.options.output.top_logprobs;
         for (std::size_t i = 0; i < tokens.size(); ++i) {
             const std::optional<OutputChannel> channel = channels[i];
-            if (!channel) { continue; }
+            if (!channel || (*channel == OutputChannel::Reasoning &&
+                             request.options.output.logprob_channels == LogprobChannels::Content)) {
+                continue;
+            }
             auto& channel_records =
                 *channel == OutputChannel::Reasoning ? records.reasoning : records.content;
             const auto position =
@@ -913,10 +912,12 @@ private:
             if (tokens.empty()) { return; }
             const auto add = [&](PublishedDelta& delta) {
                 delta.logprobs.reserve(tokens.size());
-                delta.scored_positions.reserve(tokens.size());
-                for (const auto& token : tokens) {
-                    delta.logprobs.push_back(token.value);
-                    delta.scored_positions.push_back(token.position);
+                for (const auto& token : tokens) { delta.logprobs.push_back(token.value); }
+                if (channel == OutputChannel::Content) {
+                    delta.scored_positions.reserve(tokens.size());
+                    for (const auto& token : tokens) {
+                        delta.scored_positions.push_back(token.position);
+                    }
                 }
             };
             for (auto& delta : output) {
@@ -936,7 +937,8 @@ private:
     [[nodiscard]] PublishedOutput commit_output_preview(const std::shared_ptr<Request>& request,
                                                         ChannelLogprobs records = {}) {
         if constexpr (requires { request->output.settle_reasoning_logprobs(records.reasoning); }) {
-            if (request->options.output.top_logprobs) {
+            if (request->options.output.top_logprobs &&
+                request->options.output.logprob_channels == LogprobChannels::ContentAndReasoning) {
                 request->output.settle_reasoning_logprobs(records.reasoning);
             }
         }
@@ -946,18 +948,9 @@ private:
         return published;
     }
 
-    [[nodiscard]] static bool preserves_thinking(const Request& request) noexcept {
-        if constexpr (kGenerationRecovery) {
-            return request.recovery_context &&
-                   request.recovery_context->input().options.preserve_thinking;
-        }
-        return false;
-    }
-
     static void configure_publication_accounting(const Request& request, OutputSession& output) {
         if constexpr (kGenerationRecovery) {
-            if (request.recovery_context &&
-                (request.delivery == OutputDelivery::Streaming || preserves_thinking(request))) {
+            if (request.recovery_context && request.delivery == OutputDelivery::Streaming) {
                 output.enable_publication_accounting();
             }
         }
@@ -968,11 +961,7 @@ private:
     }
 
     static void count_retained_delta(Request& request, const PublishedDelta& delta) {
-        const bool reasoning = delta.channel == OutputChannel::Reasoning;
-        if (!request.recovery_context || (request.delivery == OutputDelivery::TerminalOnly &&
-                                          !(reasoning && preserves_thinking(request)))) {
-            return;
-        }
+        if (!request.recovery_context || delta.channel != OutputChannel::Content) { return; }
         const auto record = [&](std::uint32_t position) {
             if (position == 0 || position > request.generated.size() - request.attempt_begin) {
                 throw std::logic_error("output attribution escaped the committed attempt");
@@ -980,14 +969,9 @@ private:
             if (request.attempt_publication.size() < position) {
                 request.attempt_publication.resize(position);
             }
-            auto& channels = request.attempt_publication[position - 1];
-            if (channels == 0) { ++request.attempt_published_tokens; }
-            constexpr std::uint8_t reasoning_bit = 1;
-            constexpr std::uint8_t content_bit   = 2;
-            if (reasoning && (channels & reasoning_bit) == 0) {
-                ++request.attempt_published_reasoning;
+            if (std::exchange(request.attempt_publication[position - 1], 1) == 0) {
+                ++request.attempt_published_tokens;
             }
-            channels |= reasoning ? reasoning_bit : content_bit;
         };
         for (const auto& origin : delta.origins) { record(origin.position); }
         for (const auto position : delta.scored_positions) { record(position); }
@@ -1003,38 +987,16 @@ private:
             request.generated.size() - request.attempt_begin - request.attempt_published_tokens;
         request.attempt_begin = request.generated.size();
         request.retained_output_tokens += std::exchange(request.attempt_published_tokens, 0);
-        request.retained_reasoning_tokens += std::exchange(request.attempt_published_reasoning, 0);
         request.attempt_publication.clear();
-        request.streamed_attempt = false;
-        if (!request.withheld_reasoning.empty()) {
-            const auto& delta = request.withheld_reasoning.back();
-            request.reasoning.resize(request.reasoning.size() - delta.text.size());
-            request.reasoning_logprobs.resize(request.reasoning_logprobs.size() -
-                                              delta.logprobs.size());
-            request.withheld_reasoning.clear();
-        }
+        // The streaming transcript cannot be retracted, but reasoning in it is not charged
+        // to the replacement. A terminal-only caller sees only the surviving attempt.
         if (request.delivery == OutputDelivery::TerminalOnly) {
             request.content.clear();
             request.content_logprobs.clear();
-            if (!preserves_thinking(request)) {
-                request.reasoning.clear();
-                request.reasoning_logprobs.clear();
-            }
+            request.reasoning.clear();
+            request.reasoning_logprobs.clear();
         }
         request.budget.emplace(plan.effective_output_tokens, plan.effective_limit_reason);
-    }
-
-    static void stream_output(Request& request, PublishedOutput output, bool notify) {
-        if (output.empty()) { return; }
-        {
-            std::lock_guard lock(request.mutex);
-            for (auto& delta : output) {
-                count_retained_delta(request, delta);
-                request.events.push_back(std::move(delta));
-            }
-        }
-        request.streamed_attempt = true;
-        if (notify) { request.cv.notify_one(); }
     }
 
     void append_output(const std::shared_ptr<Request>& request, PublishedOutput output,
@@ -1058,27 +1020,15 @@ private:
             auto& logprobs = reasoning ? request->reasoning_logprobs : request->content_logprobs;
             logprobs.insert(logprobs.end(), delta.logprobs.begin(), delta.logprobs.end());
         }
-        if (request->delivery == OutputDelivery::TerminalOnly) {
-            for (const auto& delta : output) { count_retained_delta(*request, delta); }
-            return;
+        if (request->delivery != OutputDelivery::Streaming || output.empty()) { return; }
+        {
+            std::lock_guard lock(request->mutex);
+            for (auto& delta : output) {
+                count_retained_delta(*request, delta);
+                request->events.push_back(std::move(delta));
+            }
         }
-
-        // Until prose commits publication (or the policy forces a close), recoverable
-        // analysis can be replaced without exposing a failed attempt. Keep protocol ordering:
-        // once prose streams, earlier analysis must already have streamed or been discarded.
-        const bool hold_reasoning =
-            !request->streamed_attempt && request->recovery_context &&
-            (generation_recovery_ || reasoning_limit_action_ == ReasoningLimitAction::Retry) &&
-            !preserves_thinking(*request) && !release_replacement &&
-            request->output.reasoning_limit_stats().forced_closes == 0 &&
-            std::none_of(output.begin(), output.end(),
-                         [](const auto& delta) { return delta.channel == OutputChannel::Content; });
-        if (hold_reasoning) {
-            for (auto& delta : output) { request->withheld_reasoning.push_back(std::move(delta)); }
-            return;
-        }
-        stream_output(*request, std::move(request->withheld_reasoning), notify && output.empty());
-        stream_output(*request, std::move(output), notify);
+        if (notify) { request->cv.notify_one(); }
     }
 
     void release_reserved_capacity() noexcept {
@@ -1673,14 +1623,10 @@ private:
             reject_retry(kRecoveryOutputSpent);
             return;
         }
-        const auto retained_reasoning =
-            request->retained_reasoning_tokens + request->attempt_published_reasoning;
-        const auto limit = request->options.output.thinking_token_budget;
         // Protocols with a reasoning item followed by a text item cannot reopen analysis.
         const bool streamed_content_scores =
             request->delivery == OutputDelivery::Streaming && !request->content_logprobs.empty();
-        const bool can_reason = !has_streamed_prose(*request) && !streamed_content_scores &&
-                                (!limit || retained_reasoning < *limit);
+        const bool can_reason = !has_streamed_prose(*request) && !streamed_content_scores;
         execution.requested_output_tokens   = replacement_tokens;
         execution.reservation_window_tokens = 8192;
         // Keep the request's reuse setting. capture stays off so a retry does not
@@ -1774,7 +1720,7 @@ private:
 
         auto session = instance_.loaded->frontend.make_output_session(
             *spliced, request->options.stop, request->options.output, generation_recovery_,
-            &request->output, reasoning_limit_action_, retained_reasoning);
+            &request->output, reasoning_limit_action_);
         configure_publication_accounting(*request, session);
         configure_output_suppression(session, execution, !session.model_stop_tokens_allowed());
         auto base               = instance_.program->plan_request_base(*spliced, execution);

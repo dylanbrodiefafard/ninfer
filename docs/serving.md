@@ -82,7 +82,9 @@ The endpoint supports:
 - `system`, `developer`, `user`, `assistant`, and `tool` history;
 - string content and ordered text, `image_url`, and `video_url` parts; tool messages accept a
   string or text parts only;
-- `max_completion_tokens` and the legacy `max_tokens` spelling;
+- `max_completion_tokens` and the legacy `max_tokens` spelling; these bound the output allowance
+  (including reasoning), not cumulative work reported as `usage.completion_tokens`, which can
+  exceed the limit after recovery;
 - `temperature`, `top_p`, `top_k`, presence/frequency penalties, and a nonnegative `seed`
   (top-p/top-k/penalties are ignored by default p-less; `--no-p-less-sampling` opts out);
 - one stop string or an array of stop strings;
@@ -238,8 +240,8 @@ and echoed in either serving protocol.
 
 A deferred assertion failure can use the bounded clean recovery while no answer has been
 published, with a supported recovery context, before a forced reasoning close and subject to
-caller stops and limits. The retry refunds the unpublished failed prefix, omits the invalid
-block, and resumes only an exact prompt continuation.
+caller stops and limits. The retry refunds the failed prefix, including streamed reasoning,
+omits the invalid block, and resumes only an exact prompt continuation.
 Exhaustion is `generation_recovery_exhausted`; a grammar/parser framing mismatch instead fails
 with `tool_grammar_mismatch` and never retries. Neither becomes answer text. A caller limit or
 stop withholds an unfinished block from the complete `\n\n<｜DSML｜` trigger onward, including
@@ -527,7 +529,7 @@ wire response contains typed `output` Items.
 | `input` | required string or non-empty typed Item array |
 | `instructions` | optional string, inserted before the reconstructed conversation for this request only |
 | `previous_response_id` | optional ID of a retained local Response |
-| `max_output_tokens` | integer at least `16`; default is `--default-max-tokens` |
+| `max_output_tokens` | integer at least `16`; default is `--default-max-tokens`. It bounds the output allowance, including reasoning; after recovery, cumulative `usage.output_tokens` can exceed it. |
 | `stream` | boolean; `true` selects Responses SSE rather than a JSON body |
 | `store` | boolean, default `true`; controls local retrieval and continuation state |
 | `temperature` | finite number in `[0,2]` |
@@ -740,11 +742,11 @@ earlier notice stays. It creates no assistant tool call, tool result, or user me
 A ready checkpoint that is a prefix of the spliced prompt is trimmed and the suffix is
 prefilled. When no complete checkpoint matches that prefix, the spliced prompt is
 prefilled from an empty KV image. The failed attempt's generated tokens are not part of
-the retry prompt. With `preserve_thinking: true`, analysis streams as it becomes available and is
-kept across attempts (also in non-streaming responses). Otherwise, recoverable streaming analysis
-is held until prose is published, the policy forces a reasoning close, or the attempt succeeds.
-A replaced attempt's unpublished analysis is omitted. When a retry resumes reasoning after
-retained analysis, a blank line separates the attempts and costs no model tokens. A capped
+the retry prompt. Reasoning streams as soon as the decoder makes it available, regardless of
+`preserve_thinking`, which controls historical prompt rendering. Reasoning from replaced
+attempts is omitted in non-streaming replies. Streamed analysis cannot be retracted, but its
+tokens are refunded. When a retry resumes reasoning after streamed analysis, a blank line
+separates the attempts and costs no model tokens. A capped
 nudge or terminal tool-free attempt emits no separator. After prose streams a replacement does
 not reopen reasoning. At most two ordinary replacements, one
 additional capped nudge, and one terminal tool-free attempt can run: at most five attempts
@@ -778,9 +780,11 @@ A natural model end-of-turn can still expose a confirmed duplicate call and trig
 If a repeated-reasoning or framing retry cannot recover, or the final tool-free attempt fails to
 complete a text answer, the request fails with `generation_recovery_exhausted` (`server_error`,
 HTTP 500 before streaming headers, or the protocol's stream error after headers). A retry must
-fit the original context-limited `max_tokens` allowance minus only the sampled tokens that
-contributed to retained output. Its thinking budget is reduced only by retained reasoning-body
-tokens. Within a running attempt, all sampled tokens still consume output and context room.
+fit the original context-limited output allowance minus only sampled IDs already published
+as answer text, answer logprobs, or tool-call deltas. Tool calls currently publish only after
+acceptance. Reasoning from a replaced attempt is refunded against both allowances, even if its
+text or scores already streamed. The replacement gets a fresh thinking budget if its mode
+permits thinking. Within a running attempt, all sampled tokens still consume output and context room.
 At a settled round boundary the Engine re-funds the replacement completion reservation from
 its shared KV pool, or funds its new execution window when windowed KV is enabled. It can
 use the destination lane's own pages and reclaim idle retained lanes, but cannot take pages
@@ -812,9 +816,11 @@ and milliseconds, and whether a `tool_free_retry` started. On all three protocol
 `discarded_output_tokens` counts sampled IDs refunded by started replacements. Standard completion
 usage (`completion_tokens` in Chat Completions, `output_tokens` in Responses and Messages) still
 reports all generated work, including discarded attempts and hidden reasoning, rather than
-re-tokenizing visible text or under-reporting inference work. Usage can therefore exceed the
-request's output allowance after recovery. Original prompt usage is unchanged. Raw output does
-not use internal recovery.
+re-tokenizing visible text or under-reporting inference work. Usage can therefore exceed
+`max_completion_tokens` (or `max_tokens`) in Chat Completions, `max_output_tokens` in Responses,
+or `max_tokens` in Messages. `ninfer.recovery.discarded_output_tokens` in the usage details is the
+refunded portion, not a separate amount to add to standard usage. Original prompt usage is
+unchanged. Raw output does not use internal recovery.
 
 For an unintervened diagnostic baseline, launch with `--no-generation-recovery`.
 This startup-only option disables both repetition-driven token exclusions and internal
@@ -1008,6 +1014,8 @@ Mid-conversation system messages remain at their `messages` array position and a
 the top-level system instruction. A system section must follow a user/tool-result message and be
 final or immediately precede an assistant message; it cannot interrupt a tool-use/tool-result pair.
 Consecutive system messages remain separate ordered turns.
+`max_tokens` bounds the output allowance, including thinking. After recovery, cumulative
+`usage.output_tokens` can exceed it because usage counts discarded attempts too.
 
 `thinking.type: "disabled"` disables thinking; other supported values enable it. Returned thinking
 blocks carry the message id as a non-empty opaque `signature` (a `signature_delta` just before the
@@ -1045,9 +1053,9 @@ The cap resolves after final thinking and reasoning effort. An inherited cap is 
 The policy charges newly committed reasoning body token IDs in the current attempt, excluding
 historical input and framing. KV suspension preserves that count. At the cap, evidence of a
 reasoning cycle prefers a funded ordinary clean retry; otherwise the policy forces the native
-close. Every replacement refunds discarded reasoning-body tokens and unpublished output tokens
-against their respective allowances, but all generated work still counts toward total completion
-usage. The fixed retry bounds still apply. Once closed by policy, published analysis is preserved and no further
+close. Every replacement refunds discarded reasoning-body tokens against both allowances,
+including reasoning that was streamed. Unpublished answer and tool tokens also refund the output
+allowance. All generated work still counts toward total completion usage. The fixed retry bounds still apply. Once closed by policy, published analysis is preserved and no further
 reasoning is allowed on the capped tool-loop nudge or terminal attempt. Cycle escape and framing
 repair remain active. Caller stops and cancellation still terminate the request. If a length
 finish coincides with the reasoning cap, the length finish takes precedence. A policy-forced close consumes completion/context room
@@ -1056,7 +1064,7 @@ comparator remains separate and bounded.
 
 Final usage adds `ninfer.reasoning_limit` when a cap is active on all three protocols, including
 final streaming usage. `budget_tokens` is the allowance and `used_tokens` is the charge to that
-allowance in the current attempt, including retained reasoning from earlier attempts.
+allowance in the current attempt only.
 `total_used_tokens` counts each attempt's policy work once,
 including discarded ones; the Prometheus `ninfer_reasoning_limit_tokens_total` counter aggregates
 that total. This policy count is distinct from standard reasoning-token usage. `forced_closes`,
@@ -1464,8 +1472,8 @@ escalation triggers; `cause="tool_loop_nudge"` counts polling nudges.
 count is `ninfer_recovery_cycle_exclusions_total`. Exhaustion labels include `retry_budget`,
 `output_budget` (the replacement cannot preserve the refunded allowance within its context, or a
 reasoning-limit retry or an incomplete nonthinking replacement reaches the
-output or context limit), `kv_shortage` (DeepSeek cannot fund the retry without exceeding the
-pool or the protected head's shadow budget),
+output or context limit), `kv_shortage` (a completion-reserved target cannot fund the retry
+without exceeding the pool or the protected head's shadow budget),
 `prologue`, and `lane_rebuild`. A tool-free escalation that exhausts its output or context limit
 emits `tool_loop_escalation`. The JSONL `recovery` event records the symbolic cause when supplied,
 otherwise the raw exhaustion detail.

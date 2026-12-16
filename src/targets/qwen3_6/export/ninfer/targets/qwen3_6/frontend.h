@@ -184,14 +184,13 @@ public:
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
-    // A replacement keeps the source's intervention provenance and charges only
-    // `retained_reasoning_tokens`; KV suspension instead keeps the original session.
-    [[nodiscard]] OutputSession
-    make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
-                        const OutputOptions& output = {}, bool generation_recovery = false,
-                        const OutputSession* recovery_source = nullptr,
-                        runtime::ReasoningLimitAction action = runtime::ReasoningLimitAction::Close,
-                        std::uint32_t retained_reasoning_tokens = 0) const;
+    // A replacement keeps the source's intervention provenance and starts with a fresh
+    // allowance; KV suspension instead keeps the original session.
+    [[nodiscard]] OutputSession make_output_session(
+        const PreparedPrompt& prompt, const StopPolicy& caller_stop,
+        const OutputOptions& output = {}, bool generation_recovery = false,
+        const OutputSession* recovery_source = nullptr,
+        runtime::ReasoningLimitAction action = runtime::ReasoningLimitAction::Close) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     // The exact bytes of one vocabulary token, special tokens included; valid while a copy of
     // this Frontend lives. Throws std::out_of_range for an id outside the vocabulary.

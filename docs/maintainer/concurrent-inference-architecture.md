@@ -385,7 +385,7 @@ removing any historical reasoning; it preserves edits made by earlier attempts. 
 request a rewrite image at the exact last matching token before a history edit, if reached during
 prefill. Planning reserves prefill and decode service work for two ordinary retries, at most one
 additional capped nudge and at most one terminal tool-free attempt. The spliced prompt must fit the
-context limit with the original effective output allowance less retained publications. Completion-
+context limit with the original effective output allowance less already published answer or tool IDs. Completion-
 reserved execution replaces its entitlement against the shared pool at the settled boundary. It
 checks peer entitlements and the protected head's shadow budget before reclaiming pages. A queued
 retry still holds its entitlement after trimming to its retained frontier. While a capture is
@@ -410,10 +410,11 @@ host restore holds its lane in copy-hold like an admission, so they keep decodin
 RAM or disk image copies, and a failed host restore cold-prefills the same lane.
 
 Calls remain unpublished until recovery accepts the terminal result. The executor charges each
-sampled token that contributed to retained bytes or published logprobs once, even when bytes
-span deltas or a token contributes to both channels. Frontends carry token positions through
-UTF-8, framing and stop filtering before publication. Unpublished analysis can be discarded;
-`preserve_thinking` retains it eagerly instead. The executor installs the replacement budget
+sampled token that contributed to streamed answer bytes or scores once, even when its bytes span
+deltas. Frontends carry token positions through UTF-8, framing and stop filtering. The protocol
+selects the Engine's score channels before submission: Responses reports only output-text scores.
+Reasoning streams when decoded and is refunded on replacement even if published. Terminal-only
+replies omit discarded reasoning. The executor installs the replacement budget
 only after funding. Standard completion usage includes all generated attempts; additional
 prefill tokens/time are reported separately, without changing original prompt usage. An uncapped nudge uses an ordinary retry and may publish an affirmed poll, disarming the
 proof for that request. Without a forced close, a matching six-cycle proof or an unnudged matching
@@ -433,8 +434,8 @@ cumulative generated-token index. Before forcing a close, the executor checks fo
 in the current attempt (the reasoning detector or at least one committed exclusion). If an ordinary
 retry remains, it stages a repeated-reasoning replacement without retiring the active continuation
 until funding succeeds. If the replacement cannot fit, the active lane samples the forced close.
-A replacement charges the cap for retained reasoning from earlier attempts, but refunds the
-discarded portion. Standard completion usage does not change. After a forced close the
+A replacement gets the full thinking allowance if its mode permits thinking. Standard completion
+usage counts all generated IDs, including refunded reasoning. After a forced close the
 production policy forbids ordinary clean retries. A selected tool
 intervention first nudges in native mode with thinking off and tools still enabled, preserving the
 published analysis and forced-close record. If the replacement repeats and does not qualify for

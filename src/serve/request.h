@@ -256,8 +256,9 @@ struct GenerationRequest {
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;
     SamplingParams sampling;
-    // Set to report every content token's logprob with this many ranked alternatives (0..20).
+    // Set to report logprobs for the selected channels with this many ranked alternatives.
     std::optional<int> top_logprobs;
+    ninfer::LogprobChannels logprob_channels = ninfer::LogprobChannels::Content;
     std::optional<ninfer::OutputConstraint> output_constraint;
     std::string output_constraint_param = "response_format";
     bool cache_write                    = true;

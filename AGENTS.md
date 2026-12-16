@@ -242,10 +242,10 @@ request output limits and logical identities remain unchanged. RAM-off uses comp
 General preemptive continuous batching, priority/QoS scheduling, additional
 checkpoint targets, and retargeting to another execution platform are outside the current
 product. Optional reasoning-token budgets count newly committed reasoning body IDs in the current attempt and survive KV suspension.
-Every replacement refunds discarded, unpublished tokens against the original output and reasoning
-allowances, not against standard completion usage. Retained publications stay charged, including
-streamed prose and analysis. Recoverable analysis streams eagerly only with `preserve_thinking`;
-otherwise it waits for prose, a forced close, or a successful finish. Completion reservations
+Every replacement refunds discarded reasoning against both allowances, even if it streamed,
+and unpublished answer and tool tokens against the output allowance, not against standard
+completion usage. Streamed answer text and scores or tool calls stay charged. Reasoning streams
+eagerly regardless of `preserve_thinking`. Completion reservations
 are re-funded at the refunded size without clipping for KV or context. At the cap, any cycle
 evidence in the current attempt prefers a funded ordinary
 repeated-reasoning retry; otherwise sampling forces the native close. Total output/context limits

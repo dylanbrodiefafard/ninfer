@@ -158,8 +158,9 @@ In "The workload is one NVIDIA primary, at most that one startup-selected helper
 "at most that one startup-selected helper" with "the startup-selected helpers (up to one for
 Flash-Next and exactly two for DeepSeek-V4.1-Flash)". At the reasoning cap, a detected cycle or
 any committed cycle exclusion in the attempt prefers a funded ordinary repeated-reasoning retry.
-Every replacement refunds discarded, unpublished tokens against the original output and reasoning
-allowances, not against completion usage. It re-funds its completion reservation at the refunded
+Every replacement refunds discarded reasoning against both allowances even if it streamed, and
+unpublished answer and tool tokens against the output allowance, not against completion usage.
+It re-funds its completion reservation at the refunded
 size, subject to the context limit and peer entitlements. Otherwise the policy forces the native
 close, preserves published analysis and forbids ordinary clean retries. A selected
 tool-cycle intervention then nudges in native DSML with tools enabled and no new reasoning. If the

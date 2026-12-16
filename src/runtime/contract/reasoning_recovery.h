@@ -38,13 +38,10 @@ inline constexpr std::uint32_t kReasoningCycleRetryExclusions = 20;
     return false;
 }
 
-// Only retained reasoning carries forward as an allowance charge. Work and intervention
-// provenance remain request-wide regardless of publication.
-inline void replace_reasoning_attempt(ReasoningLimitStats& stats, bool limit_retry,
-                                      std::uint32_t retained_tokens) noexcept {
+// Refund the failed attempt's allowance while retaining its work and intervention provenance.
+inline void replace_reasoning_attempt(ReasoningLimitStats& stats, bool limit_retry) noexcept {
     stats.prior_attempt_tokens = stats.total_used_tokens();
-    stats.retained_tokens      = retained_tokens;
-    stats.used_tokens          = retained_tokens;
+    stats.used_tokens          = 0;
     if (limit_retry) { ++stats.retries; }
 }
 

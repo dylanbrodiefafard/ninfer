@@ -514,8 +514,13 @@ int test_logprobs() {
                       "the include alone reports tokens without alternatives");
     const ResponsesRequest ranked = parse_with(
         Json{{"include", Json::array({"message.output_text.logprobs"})}, {"top_logprobs", 3}});
-    failures += check(ranked.generation.top_logprobs == 3 && ranked.top_logprobs == 3,
-                      "top_logprobs sets the alternatives per token");
+    const ServeOptions server;
+    const auto semantics =
+        resolve_request_semantics(ranked.generation, server, effort_capabilities());
+    const auto output = to_request_options(ranked.generation, server, semantics).output;
+    failures += check(ranked.top_logprobs == 3 && output.top_logprobs == 3U &&
+                          output.logprob_channels == ninfer::LogprobChannels::Content,
+                      "Responses requests scores only for output text");
     failures += check(parse_with(Json{{"top_logprobs", 2}}).generation.top_logprobs == 2,
                       "a positive top_logprobs enables the report");
     failures +=

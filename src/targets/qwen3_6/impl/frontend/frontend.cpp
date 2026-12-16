@@ -2200,8 +2200,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const StopPolicy& caller_stop,
                                             const OutputOptions& output, bool generation_recovery,
                                             const OutputSession* recovery_source,
-                                            runtime::ReasoningLimitAction action,
-                                            std::uint32_t retained_reasoning_tokens) const {
+                                            runtime::ReasoningLimitAction action) const {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     if (output.thinking_token_budget &&
         (*output.thinking_token_budget == 0 || output.raw ||
@@ -2220,7 +2219,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         session.impl_->state.reasoning_limit = recovery_source->impl_->state.reasoning_limit;
         runtime::replace_reasoning_attempt(
             session.impl_->state.reasoning_limit,
-            recovery_source->impl_->state.reasoning_limit_retry_pending, retained_reasoning_tokens);
+            recovery_source->impl_->state.reasoning_limit_retry_pending);
     }
     if (generation_recovery && recovery_source && recovery_source->impl_ &&
         recovery_source->impl_->replay.repaired && recovery_source->impl_->replay.reference &&

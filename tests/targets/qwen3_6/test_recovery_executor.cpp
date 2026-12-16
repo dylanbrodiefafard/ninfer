@@ -2428,11 +2428,15 @@ int run_capped_tool_nudge(Frontend& frontend) {
         const auto result = submission.wait(nullptr, {});
         using ninfer::RecoveryOutcome;
         const auto& recovery = result.recovery;
-        failures += check(result.finish_reason == FinishReason::StopToken &&
-                              result.generated_token_ids.back() == 6 && result.reasoning == "x" &&
-                              result.reasoning_limit.forced_closes == 1 && recovery.period == 1 &&
-                              recovery.count == count,
-                          "Qwen capped tool recovery lost EOS, analysis or its cycle proof");
+        failures +=
+            check(result.finish_reason == FinishReason::StopToken &&
+                      result.generated_token_ids.back() == 6 && result.reasoning.empty() &&
+                      result.reasoning_limit.forced_closes == 1 &&
+                      result.reasoning_limit.used_tokens == 0 &&
+                      result.reasoning_limit.total_used_tokens() == 1 &&
+                      recovery.discarded_output_tokens >= program.first_attempt.size() &&
+                      recovery.period == 1 && recovery.count == count,
+                  "Qwen capped tool recovery must refund analysis and keep EOS and its proof");
         if (test_case == Case::Escalated) {
             failures += check(result.tool_calls.empty() && result.content == "answer" &&
                                   recovery.outcome == RecoveryOutcome::ToolFreeAnswer &&
@@ -2469,6 +2473,7 @@ int run_split_reasoning_marker_scores(Frontend& frontend) {
         std::vector<TokenId> script;
         std::vector<TokenId> expected;
         std::string_view released_text;
+        ninfer::LogprobChannels channels = ninfer::LogprobChannels::ContentAndReasoning;
     };
 
     const std::array cases{
@@ -2477,6 +2482,10 @@ int run_split_reasoning_marker_scores(Frontend& frontend) {
              {0, 1000 + '<', 1000 + '/', 26, 0},
              "</thinkx"},
         Case{{0, 1000 + '<', 1000 + '/', 26}, {0, 1000 + '<', 1000 + '/', 26}, "</think"},
+        Case{{0, 1000 + '<', 1000 + '/', 26, 0, 248069, 15, 6},
+             {},
+             "</thinkx",
+             ninfer::LogprobChannels::Content},
     };
     int failures = 0;
     for (const auto& test : cases) {
@@ -2497,6 +2506,7 @@ int run_split_reasoning_marker_scores(Frontend& frontend) {
         options.execution.allow_prefix_reuse      = false;
         options.execution.requested_output_tokens = static_cast<std::uint32_t>(test.script.size());
         options.output.top_logprobs               = 0;
+        options.output.logprob_channels           = test.channels;
         auto submission = executor.submit(std::move(prompt), summary, 0.0, std::move(options),
                                           ninfer::OutputDelivery::Streaming);
         Sink sink;
@@ -2504,12 +2514,14 @@ int run_split_reasoning_marker_scores(Frontend& frontend) {
         std::vector<TokenId> scores;
         scores.reserve(result.reasoning_logprobs.size());
         for (const auto& record : result.reasoning_logprobs) { scores.push_back(record.token); }
+        const auto last_scores = test.expected.empty() || test.released_text.empty()
+                                     ? test.expected.size()
+                                     : test.expected.size() - 1;
         failures += check(scores == test.expected &&
                               sink.reasoning.size() == (test.released_text.empty() ? 1U : 2U) &&
                               sink.reasoning.back().text ==
                                   (test.released_text.empty() ? "x" : test.released_text) &&
-                              sink.reasoning.back().logprobs.size() ==
-                                  (test.released_text.empty() ? 1U : test.expected.size() - 1),
+                              sink.reasoning.back().logprobs.size() == last_scores,
                           "split marker scores did not wait for the commit that resolved them");
     }
     return failures;
@@ -2523,11 +2535,13 @@ int run_reasoning_scores_across_retry(Frontend& frontend) {
         std::vector<ninfer::OutputDelta> deltas;
     };
 
-    constexpr auto exclusions       = ninfer::runtime::kReasoningCycleRetryExclusions;
-    constexpr auto budget           = exclusions + 2;
-    constexpr auto replacement_body = budget - (exclusions + 1);
-    int failures                    = 0;
-    for (const bool rejected_tool : {false, true}) {
+    enum class Case { AllScores, ContentScoresOnly, RejectedTool };
+    constexpr auto exclusions = ninfer::runtime::kReasoningCycleRetryExclusions;
+    constexpr auto budget     = exclusions + 2;
+    int failures              = 0;
+    for (const auto scenario : {Case::AllScores, Case::ContentScoresOnly, Case::RejectedTool}) {
+        const bool rejected_tool    = scenario == Case::RejectedTool;
+        const bool scores_reasoning = scenario != Case::ContentScoresOnly;
         ReasoningBoundaryProgram program;
         program.lifecycle_retries       = true;
         program.script                  = CacheCase::AdmitRamHit;
@@ -2549,7 +2563,7 @@ int run_reasoning_scores_across_retry(Frontend& frontend) {
             program.first_attempt.assign(exclusions, 0);
             // The retry proof lands on the first byte of a three-byte UTF-8 character.
             program.first_attempt.insert(program.first_attempt.end(), {10, 248069, 15, 6});
-            std::vector<TokenId> replacement(replacement_body, 0);
+            std::vector<TokenId> replacement(budget, 0);
             replacement.insert(replacement.end(), {248069, 15, 6});
             program.retry_attempts = {std::move(replacement)};
         }
@@ -2564,6 +2578,9 @@ int run_reasoning_scores_across_retry(Frontend& frontend) {
         options.execution.allow_prefix_reuse      = false;
         options.execution.requested_output_tokens = 6000;
         options.output.top_logprobs               = 0;
+        if (!scores_reasoning) {
+            options.output.logprob_channels = ninfer::LogprobChannels::Content;
+        }
         if (!rejected_tool) { options.output.thinking_token_budget = budget; }
         auto submission = executor.submit(std::move(prompt), summary, 0.0, std::move(options),
                                           ninfer::OutputDelivery::Streaming);
@@ -2602,17 +2619,19 @@ int run_reasoning_scores_across_retry(Frontend& frontend) {
                                   reasoning_scores == std::vector<TokenId>(4353, 0),
                               "rejected tool or native framing entered reasoning scores");
         } else {
-            auto expected_scores = std::vector<TokenId>(exclusions, 0);
-            expected_scores.push_back(10);
-            expected_scores.insert(expected_scores.end(), replacement_body, 0);
-            failures +=
-                check(scored_empty && result.reasoning_limit.forced_closes == 1 &&
-                          reasoning_scores == expected_scores &&
-                          reasoning == std::string(exclusions, 'x') + "\n\n" +
-                                           std::string(replacement_body, 'x') &&
-                          result.recovery.discarded_output_tokens == 0 &&
-                          result.reasoning_limit.used_tokens == budget,
-                      "a streamed UTF-8 token score stays charged even if its text was held");
+            std::vector<TokenId> expected_scores;
+            if (scores_reasoning) {
+                expected_scores.assign(exclusions, 0);
+                expected_scores.push_back(10);
+                expected_scores.insert(expected_scores.end(), budget, 0);
+            }
+            failures += check(
+                scored_empty == scores_reasoning && result.reasoning_limit.forced_closes == 1 &&
+                    reasoning_scores == expected_scores &&
+                    reasoning == std::string(exclusions, 'x') + "\n\n" + std::string(budget, 'x') &&
+                    result.recovery.discarded_output_tokens == exclusions + 1 &&
+                    result.reasoning_limit.used_tokens == budget,
+                "reasoning scores must follow channel intent without affecting refunds");
         }
     }
     return failures;

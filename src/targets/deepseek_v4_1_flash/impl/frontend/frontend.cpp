@@ -977,10 +977,12 @@ PromptCapabilities Frontend::prompt_capabilities() const noexcept {
     return capabilities;
 }
 
-OutputSession Frontend::make_output_session(
-    const PreparedPrompt& prompt, const StopPolicy& caller_stop, const OutputOptions& output,
-    bool /*generation_recovery*/, const OutputSession* recovery_source,
-    runtime::ReasoningLimitAction action, std::uint32_t retained_reasoning_tokens) const {
+OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
+                                            const StopPolicy& caller_stop,
+                                            const OutputOptions& output,
+                                            bool /*generation_recovery*/,
+                                            const OutputSession* recovery_source,
+                                            runtime::ReasoningLimitAction action) const {
     if (!prompt) { throw std::invalid_argument("output session of an empty prompt"); }
     const PreparedPromptData& data = *prompt.data_;
     StopPolicy policy;
@@ -1023,8 +1025,7 @@ OutputSession Frontend::make_output_session(
     if (continued) {
         const OutputSession::Impl::State& source = recovery_source->impl_->state;
         initial.limit                            = source.limit;
-        runtime::replace_reasoning_attempt(initial.limit, source.limit_retry_pending,
-                                           retained_reasoning_tokens);
+        runtime::replace_reasoning_attempt(initial.limit, source.limit_retry_pending);
     }
     return OutputSession(std::make_unique<OutputSession::Impl>(
         tokenizer_, std::move(policy), output.raw, std::move(initial), data.grammar, data.recovery,

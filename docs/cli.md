@@ -273,16 +273,18 @@ reasoning, original user content and actual tool results subject to the native r
 can reuse a matching turn checkpoint and prefill just the suffix; edited retries may need to
 prefill from an older continuation or from scratch. Ordinary recovery
 allows two ordinary retries, plus at most one capped tool-loop nudge and one terminal tool-free
-attempt. Each replacement starts with the original output allowance minus retained publications;
-discarded, unpublished tokens do not reduce it. The replacement must fit context and obtain
-its KV reservation at that size. Exhaustion is a request error, not an engine shutdown.
+attempt. Each replacement starts with the original output allowance minus tokens already
+published as answer text, answer scores, or tool calls. Reasoning streams as it becomes available
+and a failed attempt's reasoning is refunded even if streamed. The replacement must fit context
+and obtain its KV reservation at that size. Exhaustion is a request error, not an engine shutdown.
 Raw output and media inputs do not use these internal retries. See the serving reference
 for the detector's conservative scope and recovery usage fields.
 
 `--thinking-token-budget N` sets an optional positive uint32 cap on newly committed reasoning
 body tokens in the current attempt. Historical input and framing do not count. KV suspension
-preserves the count. A retry refunds discarded reasoning against the thinking cap, but not against
-completion usage. Already published output cannot be taken back. Parsed thinking output is
+preserves the count. A retry starts with a fresh thinking cap if it permits reasoning. Reasoning
+refunded from the allowance still counts toward completion usage; already streamed output cannot
+be taken back. Parsed thinking output is
 required. Caller stops and cancellation still terminate the request; a concurrent length finish
 wins over the cap intervention. At the cap, a detected reasoning
 cycle or any committed cycle exclusion in the attempt prefers a funded ordinary clean retry over

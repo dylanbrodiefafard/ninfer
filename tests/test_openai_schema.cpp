@@ -1288,7 +1288,9 @@ int test_logprobs() {
                       "logprobs=true without top_logprobs reports no alternatives");
     const GenerationRequest five = parse_with(Json{{"logprobs", true}, {"top_logprobs", 5}});
     failures += check(five.top_logprobs == 5, "top_logprobs carried");
-    failures += check(test_request_options(five, default_server()).output.top_logprobs == 5U,
+    const auto output = test_request_options(five, default_server()).output;
+    failures += check(output.top_logprobs == 5U &&
+                          output.logprob_channels == ninfer::LogprobChannels::ContentAndReasoning,
                       "top_logprobs reaches Engine output options");
     failures += check(
         !test_request_options(parse_with(Json::object()), default_server()).output.top_logprobs,
