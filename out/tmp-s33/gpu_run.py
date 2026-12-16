@@ -132,11 +132,11 @@ def host_preflight(deadline, lock_fds):
     print(output.strip(), flush=True)
 
 
-def check_port():
-    with socket.socket() as port:
-        port.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        port.bind(("127.0.0.1", PORT))
-        port.listen(1)
+def check_port(port=PORT):
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen(1)
 
 
 def exited(child):
@@ -242,12 +242,12 @@ def supervise(deadline, control):
     print("S33 GPU collection complete; analyze the ladder on CPU", flush=True)
 
 
-def ready(server, model):
+def ready(server, model, port):
     deadline = time.monotonic() + 240
     while server.poll() is None and (remaining := deadline - time.monotonic()) > 0:
         # Connect directly, without environment proxies or redirects. Both the baseline and S33
         # report the unique public model ID configured on this child in /v1/models.
-        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=min(2, remaining))
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(2, remaining))
         try:
             conn.request("GET", "/v1/models")
             response = conn.getresponse()
@@ -265,13 +265,13 @@ def ready(server, model):
     raise RuntimeError("launched server exited or did not become ready; see server.log")
 
 
-def serve(directory, binary, server_args, driver):
-    check_port()
+def serve(directory, binary, server_args, driver, *, port=PORT):
+    check_port(port)
     directory.mkdir()
     model = f"deepseek-v4.1-flash-s33-{uuid.uuid4().hex}"
     with (directory / "server.log").open("wb") as log:
         server = subprocess.Popen(
-            [binary, *server_args, "--host", "127.0.0.1", "--port", str(PORT), "--model-id", model],
+            [binary, *server_args, "--host", "127.0.0.1", "--port", str(port), "--model-id", model],
             stdout=log,
             stderr=subprocess.STDOUT,
         )
@@ -284,7 +284,7 @@ def serve(directory, binary, server_args, driver):
             signal.pidfd_send_signal(pidfd, sig)
 
     try:
-        ready(server, model)
+        ready(server, model, port)
         subprocess.run(driver, check=True, env={**os.environ, "S33_MODEL_ID": model})
     finally:
         try:

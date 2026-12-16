@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import http.client
 import json
+import mmap
 import os
 import re
 import runpy
@@ -24,11 +25,15 @@ CHECKOUT = Path("/src/out/worktrees/deepseek-s31")
 GATE = CHECKOUT / "out/tmp-s31/gpu_gate.py"
 CONTAINER = "ninfer-builder-dual-gpu"
 BUILD = {"A": Path("/build/deepseek-morning"), "B": Path("/build/deepseek-s31")}
+MAPS = {"A": "same_layer-be5b9edda07bdaee", "B": "served-ranked-mirrors"}
+P5 = BUILD["B"] / "src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_p5"
+KV_CAPACITY = "2970000"
+PREFILL_MODE = "replay"
 ASSETS = Path("/ai/deepseek-v4.1-flash-ninfer")
 WEIGHTS = ASSETS / "deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer"
 ENGRAM = ASSETS / "deepseek-v4.1-engram-iq4nl.bin"
 PAIR = ("0000:03:00.0", "0000:16:00.0")
-PORT = 18082
+PORT = 18083
 SMALLEST_RECORD_BYTES = 7_741_440  # IQ1_M gate|up and down in the GSQ-RCO Coder inventory.
 ENGINE_CASES = (
     "ninfer_deepseek_v4_1_flash_engine_real_test",
@@ -70,7 +75,9 @@ def server_args(directory):
         "--max-context",
         "262144",
         "--kv-capacity",
-        "3000000",
+        KV_CAPACITY,
+        "--prefill-mode",
+        PREFILL_MODE,
         "--kv-ram-capacity",
         "6144",
         "--kv-ram-system-prompts",
@@ -91,25 +98,35 @@ def server_args(directory):
 
 
 def engine_command(*args):
-    return ["ctest", "--test-dir", str(BUILD["B"]), "-R", ENGINE_REGEX, *args]
+    return ["ctest", "--test-dir", str(BUILD["B"]), "--parallel", "1", "-R", ENGINE_REGEX, *args]
+
+
+def require_compiled_marker(binary, marker):
+    with binary.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as elf:
+        if elf[:4] != b"\x7fELF" or elf.find(marker.encode() + b"\0") < 0:
+            raise RuntimeError(f"{binary} lacks compiled marker {marker}")
 
 
 def check_inputs():
-    common()["check_port"]()
+    common()["check_port"](PORT)
     if shutil.which("compute-sanitizer") is None:
         raise RuntimeError("missing compute-sanitizer")
     commands = [path / "apps/ninfer-serve" for path in BUILD.values()]
     commands += [BUILD["B"] / "tests" / case for case in DISPATCH_CASES]
-    commands += [BUILD["B"] / "tests" / ENGINE_CASES[0]]
+    commands += [BUILD["B"] / "tests" / ENGINE_CASES[0], P5]
     for path in commands:
         if not os.access(path, os.X_OK):
             raise RuntimeError(f"missing executable: {path}")
     for path in (WEIGHTS, ENGRAM):
         if not path.is_file() or not os.access(path, os.R_OK):
             raise RuntimeError(f"missing input: {path}")
-    for arm in BUILD:
+    require_compiled_marker(P5, "--stocked-copy-reference")
+    for arm, build in BUILD.items():
+        binary = (build / "apps/ninfer-serve").resolve(strict=True)
+        require_compiled_marker(binary, MAPS[arm])
+        print(f"{arm}: {binary} contains {MAPS[arm]}", flush=True)
         help_text = subprocess.check_output(
-            [BUILD[arm] / "apps/ninfer-serve", "--help"],
+            [binary, "--help"],
             text=True,
             stderr=subprocess.STDOUT,
             timeout=5,
@@ -130,7 +147,9 @@ def engine_gate(directory):
         "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM": str(ENGRAM),
         "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI": PAIR[0],
         "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI": PAIR[1],
+        "NINFER_DEEPSEEK_V4_1_FLASH_REPLAY_DSPARK": "1",
     }
+    env.pop("NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE", None)
     with (directory / "engine.log").open("x+") as log:
         subprocess.run(
             engine_command("--output-on-failure", "--no-tests=error"),
@@ -164,6 +183,64 @@ def dispatch_gate(directory):
                 )
 
 
+def stocked_copy_gate(directory):
+    # A fixed teacher-forced batch exercises real routing while keeping both runs' inputs
+    # identical even if changing the card's BF16 partial changes a greedy sample.
+    lanes, prompt_tokens, steps = 16, 512, 16
+    panels = []
+    for lane in range(lanes):
+        state = 6100 + lane
+        tokens = [0]
+        for _ in range(prompt_tokens + 8 * lane + steps - 1):
+            state = (1664525 * state + 1013904223) & 0xFFFFFFFF
+            tokens.append(1000 + (state >> 8) % 100000)
+        panel = directory / f"lane-{lane}.json"
+        panel.write_text(json.dumps(tokens))
+        panels.append(panel)
+    with (directory / "stocked-copy.log").open("x") as log:
+        for dispatch in ("durable", "use"):
+            subprocess.run(
+                [
+                    P5,
+                    "--weights",
+                    WEIGHTS,
+                    "--engram-tier",
+                    ENGRAM,
+                    "--out",
+                    directory / f"stocked-{dispatch}.json",
+                    "--expert-helper-pci",
+                    PAIR[0],
+                    "--expert-helper-pci",
+                    PAIR[1],
+                    "--pair-placement",
+                    "ranked-mirrors",
+                    "--mirror-dispatch",
+                    dispatch,
+                    "--stocked-copy-reference",
+                    directory / "stocked-reference.bin",
+                    "--prefill-mode",
+                    PREFILL_MODE,
+                    "--kv-capacity",
+                    KV_CAPACITY,
+                    "--lanes",
+                    str(lanes),
+                    "--prompt",
+                    str(prompt_tokens),
+                    "--steps",
+                    str(steps),
+                    "--speed-rounds",
+                    "0",
+                    *panels,
+                ],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=True,
+            )
+    result = json.loads((directory / "stocked-use.json").read_text())
+    if not result["ok"] or not sum(result["primary_copy_routes"]):
+        raise RuntimeError("no qualified real Primary-to-helper stocked-copy route")
+
+
 def prompt(panel, rows, row):
     if panel == "code":
         example = "".join(
@@ -189,7 +266,21 @@ def prompt(panel, rows, row):
     return f"Expedition {rows}-{row + 1}\n\n{example}\n{task}"
 
 
+def check_startup(directory, arm):
+    log = (directory / "server.log").read_text()
+    maps = re.findall(r"^deepseek expert owner map=(\S+)\s", log, re.MULTILINE)
+    if maps != [MAPS[arm]]:
+        raise RuntimeError(f"{arm} started with {maps!r}, expected {MAPS[arm]}")
+    if arm == "B":
+        totals = re.findall(
+            r"deepseek expert mirrors hot=(\d+)B cold=(\d+)B unused=(\d+)B/(\d+)B", log
+        )
+        if len(totals) != 1 or max(map(int, totals[0][2:])) >= SMALLEST_RECORD_BYTES:
+            raise RuntimeError("candidate helper banks did not pack to within one smallest record")
+
+
 def drive(directory, leg):
+    check_startup(directory, leg[0])
     model = os.environ["S33_MODEL_ID"]  # Passed by the shared exact-child server launcher.
     cells = CELLS if leg.endswith("1") else CELLS[::-1]
     with (directory / "cells.jsonl").open("x", buffering=1) as manifest:
@@ -247,20 +338,10 @@ def jsonl(path):
         return [json.loads(line) for line in stream]
 
 
-def summarize(directory, leg):
+def summarize(directory):
     cells = jsonl(directory / "cells.jsonl")
     if {(c["panel"], c["rows"], c["budget"]) for c in cells} != set(CELLS):
         raise RuntimeError("missing ABBA cells")
-    log = (directory / "server.log").read_text()
-    expected = "same_layer-" if leg.startswith("A") else "served-ranked-mirrors"
-    if f"deepseek expert owner map={expected}" not in log:
-        raise RuntimeError("wrong placement arm")
-    if leg.startswith("B"):
-        totals = re.findall(
-            r"deepseek expert mirrors hot=(\d+)B cold=(\d+)B unused=(\d+)B/(\d+)B", log
-        )
-        if len(totals) != 1 or max(map(int, totals[0][2:])) >= SMALLEST_RECORD_BYTES:
-            raise RuntimeError("candidate helper banks did not pack to within one smallest record")
     spec = jsonl(directory / "speculation.jsonl")
     if (
         not spec
@@ -430,7 +511,13 @@ def supervise(deadline, control):
         "S31_GPU_SUPERVISED": "1",
     }
     env.pop("NINFER_DEEPSEEK_ROUND_TIMING", None)
-    stages = [("dispatch", 8), ("engine", 38), *((leg, 10) for leg in LEGS), ("report", 1)]
+    stages = [
+        ("dispatch", 6),
+        ("stocked-copy", 5),
+        ("engine", 37),
+        *((leg, 10) for leg in LEGS),
+        ("report", 1),
+    ]
     for name, minutes in stages:
         end = min(deadline, time.monotonic() + minutes * 60)
 
@@ -460,6 +547,8 @@ def stage(name):
         engine_gate(directory)
     elif name == "dispatch":
         dispatch_gate(directory)
+    elif name == "stocked-copy":
+        stocked_copy_gate(directory)
     elif name == "report":
         report(directory)
     elif name in LEGS:
@@ -469,8 +558,9 @@ def stage(name):
             BUILD[name[0]] / "apps/ninfer-serve",
             server_args(work),
             [sys.executable, "-I", str(GATE), "--drive", name],
+            port=PORT,
         )
-        summarize(work, name)
+        summarize(work)
     else:
         raise ValueError(f"unknown GPU stage: {name}")
 
@@ -496,6 +586,9 @@ def launch(dry_run):
             check=False,
             timeout=30,
         ).returncode
+    preflight = launch(dry_run=True)
+    if preflight:
+        return preflight
     deadline = time.monotonic() + 90 * 60
     locked = runpy.run_path(str(HERE.parent / "tmp-placement-ab/locked_exec.py"))
     return locked["locked_exec"](

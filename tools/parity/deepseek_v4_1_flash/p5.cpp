@@ -36,6 +36,9 @@
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
 #include "runtime/expert_offload/expert_movement.h"
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "runtime/expert_offload/expert_helper_set.h"
+#endif
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
 #include "targets/startup_options.h"
@@ -66,6 +69,7 @@
 namespace {
 
 namespace ds = ninfer::targets::deepseek_v4_1_flash;
+namespace eo = ninfer::runtime::expert_offload;
 namespace fs = std::filesystem;
 
 constexpr std::string_view kUsage =
@@ -94,6 +98,10 @@ constexpr std::string_view kUsage =
   --expert-residency adaptive  move records while serving (default static)
   --half-life LOOKUPS, --hysteresis RATIO  the adaptive policy's (default the identity's)
   --exchange-test  scripted exchanges and their byte and logit checks only (adaptive)
+  --stocked-copy-reference FILE  focused ranked-mirror check at the specified batch shape.
+                       Durable dispatch writes a teacher-forced logit reference; use dispatch
+                       compares the rounds that actually sent Primary stock through the mailbox.
+                       Run both with the same static pair, panels and --speed-rounds 0.
   --logit-output FILE  exact FP32 bytes of decode and verify logits, in run/round/column order
                      for cross-build comparisons; requires --speed-rounds 0 and static residency
 )";
@@ -112,6 +120,7 @@ struct Options {
     fs::path tier;
     fs::path out;
     fs::path logit_output;
+    fs::path stocked_copy_reference;
     std::int32_t lanes               = kBaselineLanes;
     std::int32_t prompt              = 1100;
     std::int32_t steps               = 32;
@@ -150,6 +159,11 @@ Options parse(int argc, char** argv) {
             o.logit_output = take();
             if (o.logit_output.empty()) {
                 throw std::invalid_argument("--logit-output needs a nonempty path");
+            }
+        } else if (a == "--stocked-copy-reference") {
+            o.stocked_copy_reference = take();
+            if (o.stocked_copy_reference.empty()) {
+                throw std::invalid_argument("--stocked-copy-reference needs a nonempty path");
             }
         } else if (a == "--lanes") {
             o.lanes = std::stoi(take());
@@ -238,6 +252,14 @@ Options parse(int argc, char** argv) {
     if (o.mirror_dispatch != ds::MirrorDispatch::UseCopies &&
         ((!startup_mirrors && !o.flex_mirrors) || o.adaptive || o.live_flex_speed)) {
         throw std::invalid_argument("the P5 mirror dispatch controls need held, static copies");
+    }
+    if (!o.stocked_copy_reference.empty() &&
+        (o.pair_placement != ds::ExpertPairPlacementMode::RankedMirrors || o.adaptive ||
+         o.flex_mirrors || o.mirror_dispatch == ds::MirrorDispatch::PartitionOnly ||
+         o.speed_rounds != 0 || !o.logit_output.empty() || o.stocked_copy_reference == o.out)) {
+        throw std::invalid_argument(
+            "the stocked-copy check needs held ranked mirrors, durable or "
+            "use dispatch, no speed or logit dump, and its own reference path");
     }
     if (o.kv_capacity &&
         (*o.kv_capacity < 4096 || *o.kv_capacity > std::int64_t{o.lanes} * ds::kMaxContext ||
@@ -429,6 +451,107 @@ struct Distance {
     }
 };
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+int check_stocked_copies(ds::Program& program, const Options& o, const std::vector<Stream>& streams,
+                         nlohmann::json& summary) {
+    const bool durable = o.mirror_dispatch == ds::MirrorDispatch::DurableOnly;
+    const auto& plan   = program.experts().plan();
+    std::string stock;
+    stock.reserve(plan.tiers.size());
+    for (std::size_t r = 0; r < plan.tiers.size(); ++r) {
+        const auto tier  = static_cast<unsigned>(plan.tiers[r]);
+        const auto flags = (static_cast<unsigned>(plan.mirrors[0][r]) << 2U) |
+                           (static_cast<unsigned>(plan.mirrors[1][r]) << 3U);
+        stock.push_back("0123456789abcdef"[tier | flags]);
+    }
+    // Include the exact placement in the reference, so a budget or role change cannot be
+    // mistaken for a numerical comparison of two dispatch choices on the same stocked pair.
+    std::fstream reference;
+    reference.exceptions(std::ios::badbit | std::ios::failbit);
+    reference.open(o.stocked_copy_reference,
+                   std::ios::binary | (durable ? std::ios::out : std::ios::in));
+    if (durable) {
+        reference.write(stock.data(), static_cast<std::streamsize>(stock.size()));
+    } else {
+        std::string placement(stock.size(), '\0');
+        reference.read(placement.data(), static_cast<std::streamsize>(placement.size()));
+        if (placement != stock) {
+            throw std::runtime_error("stocked-copy reference used a different placement");
+        }
+    }
+    std::vector<ds::Lane> lanes;
+    lanes.reserve(streams.size());
+    for (const auto& stream : streams) { lanes.push_back(open_and_prefill(program, stream, 0)); }
+    std::vector<std::int32_t> tokens(lanes.size());
+    std::vector<ds::SampledToken> next(lanes.size());
+    std::vector<float> logits(lanes.size() * ds::kVocab), ref(logits.size());
+    const auto& helpers = *program.expert_helpers();
+    const std::array banks{&helpers.hot(), &helpers.helper(eo::ExpertHelperRole::Cold)};
+    constexpr std::array kBankOwners{ds::ExpertTier::Helper, ds::ExpertTier::ColdHelper};
+    std::array<std::size_t, 2> primary_routes{};
+    Distance floor;
+    for (std::int32_t step = 0; step < o.steps; ++step) {
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            tokens[i] = streams[i].inputs[static_cast<std::size_t>(step)];
+        }
+        program.decode(lanes, tokens, next);
+        program.copy_logits(o.lanes, logits);
+        bool witnessed = false;
+        for (std::size_t bank = 0; bank < banks.size(); ++bank) {
+            for (std::uint32_t layer = 0; layer < ds::kLayers; ++layer) {
+                for (const auto id : banks[bank]->joined_decode_ids(layer)) {
+                    if (id == -1) { continue; }
+                    if (id < 0 || id >= ds::kExperts) {
+                        throw std::runtime_error("invalid expert ID in joined packet");
+                    }
+                    const auto record =
+                        std::size_t{layer} * ds::kExperts + static_cast<std::size_t>(id);
+                    const auto owner = plan.tiers[record];
+                    if (owner == kBankOwners[bank]) { continue; }
+                    if (durable || !plan.mirrors[bank][record]) {
+                        throw std::runtime_error("joined packet used a nonstocked assignment");
+                    }
+                    if (owner == ds::ExpertTier::Device) {
+                        if (primary_routes[0] == 0 && primary_routes[1] == 0) {
+                            summary["first_primary_copy"] = {
+                                {"step", step}, {"bank", bank}, {"layer", layer}, {"id", id}};
+                        }
+                        ++primary_routes[bank];
+                        witnessed = true;
+                    }
+                }
+            }
+        }
+        const auto bytes = static_cast<std::streamsize>(std::span(logits).size_bytes());
+        if (durable) {
+            reference.write(reinterpret_cast<const char*>(logits.data()), bytes);
+        } else {
+            reference.read(reinterpret_cast<char*>(ref.data()), bytes);
+            if (witnessed) {
+                for (std::size_t i = 0; i < lanes.size(); ++i) {
+                    const auto offset = i * ds::kVocab;
+                    floor.add(std::span(ref).subspan(offset, ds::kVocab),
+                              std::span(logits).subspan(offset, ds::kVocab));
+                }
+            }
+        }
+    }
+    reference.close();
+    for (const auto lane : lanes) { program.close_lane(lane); }
+    summary["primary_copy_routes"] = primary_routes;
+    if (!durable) { summary["stocked_copy_floor"] = floor.json(); }
+    const bool ok = durable || floor.within_route_floor();
+    summary["ok"] = ok;
+    std::ofstream file;
+    file.exceptions(std::ios::badbit | std::ios::failbit);
+    file.open(o.out);
+    file << summary.dump(1) << '\n';
+    file.close();
+    std::cout << summary.dump(1) << '\n';
+    return ok ? 0 : 1;
+}
+#endif
+
 Distance compare(const Run& ref, std::span<const std::int32_t> ids, const Run& run) {
     Distance d;
     for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -568,8 +691,6 @@ void held(ds::Program& program, F&& cells) {
     }
     program.hold_expert_movement(false);
 }
-
-namespace eo = ninfer::runtime::expert_offload;
 
 // Teacher-forced decode of `stream` (one decode forward per input, AppendRoute::Decode) with
 // movement held: the logits after every input and how often each record was routed.
@@ -766,7 +887,9 @@ void check_weight_prologue_edges(const ds::Program& program, std::int32_t column
 
 int run(const Options& o) {
 #ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (o.adaptive) { throw std::invalid_argument("P5 adaptive residency requires a HIP build"); }
+    if (o.adaptive || !o.stocked_copy_reference.empty()) {
+        throw std::invalid_argument("P5 adaptive residency and stocked-copy checks require HIP");
+    }
 #endif
     static_cast<void>(
         ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
@@ -807,7 +930,6 @@ int run(const Options& o) {
         }
     }
     ds::Program program(model, options, device);
-    for (const auto columns : {1, 12}) { check_weight_prologue_edges(program, columns); }
     nlohmann::json summary;
     const ds::Program::Memory memory = program.memory();
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
@@ -816,6 +938,12 @@ int run(const Options& o) {
     if (o.helper_pcis.size() == 2) {
         summary["experts"]["mirror_bytes_by_bank"] = program.experts().plan().mirror_bytes;
     }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (!o.stocked_copy_reference.empty()) {
+        return check_stocked_copies(program, o, streams, summary);
+    }
+#endif
+    for (const auto columns : {1, 12}) { check_weight_prologue_edges(program, columns); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (o.exchange_test) {
         const int status = exchange_test(program, streams, summary);

@@ -285,12 +285,20 @@ void check_interleaved_pair(const Inventory& inventory) {
 
 void check_ranked_mirrors(const Inventory& inventory) {
     using Mode = ds::ExpertPairPlacementMode;
-    constexpr std::array<std::uint64_t, 3> budgets{17'630'000'000, 32'800'000'000, 32'800'000'000};
+    // Replay on the production pair left 17,624,217,600 primary bytes at 2.99M
+    // tokens, 8 MiB more than at 3.0M. At 2.97M credit only one more such step:
+    // the 312 fewer pages free ~17.8 MB of payload before CUDA allocation rounding.
+    constexpr std::uint64_t kReplayPrimaryBudget = 17'624'217'600 + (std::uint64_t{8} << 20);
+    constexpr std::uint64_t kControlMapBytes     = 17'626'152'960;
+    constexpr std::array<std::uint64_t, 3> budgets{kReplayPrimaryBudget, 32'800'000'000,
+                                                   32'800'000'000};
+    require(kControlMapBytes <= budgets[0], "production control map exceeds the 2.97M budget");
     const auto band = ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets);
     const auto plan =
         ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets, {}, Mode::RankedMirrors);
     require(plan.tiers == band.tiers && plan.bytes == band.bytes,
             "static copies must not move durable owners or change prefill routing");
+    require(plan.bytes[0] <= budgets[0], "S31 static map exceeds the 2.97M replay budget");
     auto density = weighted_hits({});
     std::vector<std::size_t> sorted(kRecords);
     std::iota(sorted.begin(), sorted.end(), std::size_t{0});
