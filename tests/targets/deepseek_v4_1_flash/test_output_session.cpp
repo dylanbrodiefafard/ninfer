@@ -572,10 +572,12 @@ void system_prefix(const ds::Frontend& frontend) {
         }
         input.options.enable_thinking = true;
         input.options.tool_jsons      = {tool};
-        return frontend.prepare(std::move(input));
+        return input;
     };
-    const ds::PreparedPrompt first  = agent({"List the files."});
-    const ds::PreparedPrompt second = agent({"Fix the build.", "Done.", "Now the tests."});
+    const auto first_input         = agent({"List the files."});
+    const ds::PreparedPrompt first = frontend.prepare(first_input);
+    const ds::PreparedPrompt second =
+        frontend.prepare(agent({"Fix the build.", "Done.", "Now the tests."}));
     const std::optional<std::uint32_t> frontier = first.system_prompt_frontier();
     check(frontier.has_value() && *frontier > 2 && first.token_ids()[*frontier] == fi::kUserToken &&
               second.system_prompt_frontier() == frontier &&
@@ -584,14 +586,33 @@ void system_prefix(const ds::Frontend& frontend) {
           "two conversations of one system turn and tools share the prefix before the user");
     ninfer::PromptInput tools_only        = user_prompt("List the files.", true);
     tools_only.options.tool_jsons         = {tool};
-    const ds::PreparedPrompt inserted     = frontend.prepare(std::move(tools_only));
+    const ds::PreparedPrompt inserted     = frontend.prepare(tools_only);
     const std::optional<std::uint32_t> at = inserted.system_prompt_frontier();
     check(at.has_value() && inserted.token_ids()[*at] == fi::kUserToken,
           "the system turn inserted to carry tools is a system prefix");
-    check(!frontend.prepare(user_prompt("Hi", true)).system_prompt_frontier() &&
+    const auto user_only               = user_prompt("Hi", true);
+    const ds::PreparedPrompt no_system = frontend.prepare(user_only);
+    check(!no_system.system_prompt_frontier() &&
               !frontend.prepare_tokens({fi::kBosToken, fi::kUserToken, 100, fi::kAssistantToken})
                    .system_prompt_frontier(),
           "a chat without a system turn and a token prompt have no system prefix");
+    const auto check_notice_frontier = [&](const ninfer::PromptInput& input,
+                                           const ds::PreparedPrompt& original) {
+        const auto recovery = original.generation_recovery_context();
+        const auto notice   = recovery->recovery_insert(
+            {}, 1, ninfer::runtime::GenerationRecoveryNotice::RepeatedReasoning);
+        const auto ids      = original.token_ids();
+        const auto retry    = frontend.splice_recovery_prompt(Tokens(ids.begin(), ids.end()), input,
+                                                              notice, recovery, true);
+        const auto boundary = original.system_prompt_frontier();
+        check(retry && retry->system_prompt_frontier() == boundary &&
+                  (!boundary ||
+                   std::equal(ids.begin(), ids.begin() + *boundary, retry->token_ids().begin())),
+              "a notice-only retry keeps the system-prefix boundary and its exact tokens");
+    };
+    check_notice_frontier(first_input, first);
+    check_notice_frontier(tools_only, inserted);
+    check_notice_frontier(user_only, no_system);
     ninfer::PromptInput assistant_first;
     assistant_first.messages = {text_message(ninfer::ChatRole::System, "Be brief."),
                                 text_message(ninfer::ChatRole::Assistant, "Hello."),
