@@ -225,11 +225,13 @@ companion supports fixed K1–5 or online adaptive K0–5 at all batch sizes. `-
 uses the December 14 pair sweep as startup priors, then selects a common batch arm by predicted
 published tokens per second with each row's own funded extent. The shared picker learns
 law-specific pooled DSpark hop hazards only from uniform drafting probes, with no width factor;
-request evidence only predicts. Adjacent probes fit forgetting round-time estimates by compact
-batch size and context length, excluding KV-copy overlap and clamped rounds. Clamped or partially
-published walks do not train hazard evidence. Draft-temperature calibration resets for each
-request; same-law exact-frontier appends inherit one quarter of its evidence, including through
-RAM/SSD. Turn and system checkpoints carry no evidence. S30 GPU qualification is pending.
+request evidence only predicts. Live rounds fit settled Program time by compact batch size and
+context length, excluding graph capture or reinstantiation, KV-copy overlap (including SSD
+restore scatters), and clamped rounds. Offline timings are fallbacks, not regression samples.
+Clamped or partially published walks do not train hazard evidence. Draft-temperature calibration
+resets for each request. Same-law exact-frontier appends inherit one quarter of the hop-hazard
+evidence, including through RAM/SSD. Turn and system checkpoints carry no hazard evidence. S30
+GPU qualification is pending.
 DSpark reports published tokens' log probabilities from their live verify columns. The router
 skips padding routes only without helpers.
 `--speculation-log` (DSpark) and `--expert-route-profile` write the Flash-Next formats. JSON-schema, `json_object` and grammar output constraints and declared tool schemas

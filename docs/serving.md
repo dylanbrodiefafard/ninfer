@@ -1202,7 +1202,9 @@ lane-round records:
 - `sampler` (0 greedy, 1 p-less, 2 filtered) and `top1`, one maximum probability from the
   16-way Markov selector's actual proposal law per executed draft column, including columns
   clipped by extent (DeepSeek: the DSpark drafter's 16-candidate law). Greedy proposal laws are
-  one-hot; K0 has no confidence values.
+  one-hot; K0 has no confidence values. Adaptive DSpark also records `draft_hop0_exposure`,
+  the request-local discounted first-hop exposure entering the round. It can be nonzero in a
+  K0 round or at the first decode round after an exact-frontier append.
 
 Each settled batch also records one `type: "timing"` record with its `batch`, `c`, executed `k`,
 `helper` placement flag, `split` (the round's helper exchange ran as two pipelined halves),
@@ -1214,9 +1216,12 @@ the [round timing](maintainer/qwen3.8-flash-next-expert-helper.md#round-timing),
 one card's own clock: `wait_5090_ms` (the 5090 waiting for R9700 partials), `busy_r9700_ms`,
 `wait_r9700_ms` (the R9700 waiting for 5090 requests) and `lead_r9700_ms` (its wait for the
 round's first request). DeepSeek measures no transfer counters: its timing record holds `batch`,
-`c`, `k`, `helper`, `split: false`, `valid: true` and `replay_ms`, the wall time of the round's
-Program call (drafting, the verify forward, acceptance and their read-back), which the online
-picker fits for clean rounds by batch size and context length; `c` reaches 16.
+`c`, `k`, `helper`, `split: false`, `valid: true` and `replay_ms`, wall time inside the settled
+Program transaction. K0 is one decode call; K>0 sums drafting and verification with accepted-state
+settlement. Neither includes the executor's intervening publication decision or lane retention.
+The timing log includes graph preparation, but the online picker fits only rounds without graph
+capture or reinstantiation, overlapping KV copies (including SSD restore scatters), or clamped
+extents. It fits by batch size, up to 16, and context length.
 
 A `request` record reports `id`, `prompt_tokens`, `output_tokens`, initial `sampler` and
 `temperature`, and `outcome` (0 completed, 1 cancelled, 2 failed). Per-round sampler can differ
@@ -1603,8 +1608,9 @@ Future arm choices also depend on the live Engine's timing model. A full RAM tie
 the SSD tier when there is one. `--kv-disk-capacity` with `--kv-disk-location` adds that SSD tier
 behind RAM (`host_disk`), keyed by the artifact's tensor content (hashed at every start with the
 tier, which reads the whole artifact), the page geometry, the continuation layout, full versus
-replay prefill and the Engram tier's content identity. Use a fresh SSD directory when upgrading
-from the static DSpark policy: its continuation layout is incompatible. Entries are written
+replay prefill and the Engram tier's content identity. All DeepSeek SSD directories from before
+continuation layout 2 are incompatible, even with `--spec none` or fixed K. Use a separate new
+`--kv-disk-location` and keep the old directory intact for rollback. Entries are written
 behind while the Engine is idle or RAM needs room, and the rest at shutdown. Execution windows stay off.
 Disposable lanes are not stored. DeepSeek has no idle eviction (`--kv-idle-timeout` is rejected),
 live suspension or context-checkpoint ladder. With helpers, retained and restored state is still

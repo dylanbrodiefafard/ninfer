@@ -5080,21 +5080,27 @@ served-ranked placement base, `--adaptive-draft` uses the shared online picker f
 (`out/tmp-pair/runs/table-pair`, p-less 1.5) supplies the code/prose mean round times at C1–C16 and
 reached-hop-weighted acceptance priors. DSpark uses the picker's causal chain model (rho = 1):
 hop hazards pool over K, separately by sampling law, and only full uniform drafting probes
-train them. Request evidence predicts but never directly trains the pool; adjacent probes and
+train them. Request evidence predicts but never directly trains the pool. Adjacent probes and
 clean ordinary rounds fit the forgetting least-squares time model by batch size and longest
-active context. K0 ages request evidence. Constraint-clamped and partly published walks supply
-no hazard observations; times exclude clamped batches and overlapping KV copies. S28's per-row
-extents remain funded individually even though a single arm sets the verify rectangle.
+active context; the sweep times are fallbacks, not regression samples. All arms are priced at
+Program settlement: the plain decode call for K0, the sum of speculate and resolve for K>0.
+Graph capture and reinstantiation, overlapping KV copies (including SSD scatters), and clamped
+batches are excluded from the fit. K0 ages request evidence. Constraint-clamped and partly
+published walks supply no hazard observations. S28's per-row extents remain funded individually
+even though a single arm sets the verify rectangle.
 
 Continuation layout 2 replaces DSpark temperature-calibration bytes with the sampler law and
 hazard sums at the exact frontier. Calibration resets per request; one quarter of the evidence
 survives a same-law exact-frontier append through VRAM, RAM or SSD. Checkpoints carry none and
-cancelled prefill restores the original evidence. The layout bump invalidates old SSD images.
+cancelled prefill restores the original evidence. All pre-layout-2 DeepSeek SSD directories are
+incompatible even without speculation; keep those directories intact and use a separate location.
 
-Gate: pair Engine suite and served ABBA against `/build/deepseek-s31` at C1/C4/C8/C12/C16, code
-and prose, p-less with the production launcher preset, replay prefill and 2,970,000 KV tokens on
-both arms. No cell may regress beyond noise. See the S30 gate runbook (`out/tmp-s30/RUN.md`); do
-not qualify or deploy from CPU evidence alone.
+Gate: pair Engine suite (including replay's nonempty frontier carry, checkpoint regeneration and
+cancellation) and served ABBA against S31 with a timing-only overlay. Score full-batch settled
+Program throughput and wall throughput at C1/C4/C8/C12/C16, code and prose, p-less with the
+production launcher preset, replay prefill and 2,970,000 KV tokens on both arms. No cell may
+regress beyond noise. See the S30 gate runbook (`out/tmp-s30/RUN.md`); do not qualify or deploy
+from CPU evidence alone.
 
 **S31, served expert-route profile for placement and mirrors (CPU candidate; GPU gate pending).**
 `route_counts.py` compiles the latest cumulative snapshot of each of five production starts
@@ -6368,7 +6374,7 @@ GPUs, GPU-STOP set).
     them per token, so logprob lanes keep speculation on for their batch.
   - Telemetry: `--speculation-log` (requires DSpark) writes round records (top-1 of the DSpark
     16-candidate law per drafted column), a timing record per batch with the wall time of the
-    Program call as `replay_ms` and no transfer counters, and request records;
+    Program transaction as `replay_ms` and no transfer counters, and request records;
     `--expert-route-profile` writes `[40][192]` snapshots with one `iq` codec. Misses are lookups
     of host-tail records, exact with static residency and attributed per movement epoch with
     adaptive residency. `route_counts.py --profile` compiles served snapshots into placement

@@ -391,7 +391,9 @@ output through completion.
 Adaptive DSpark picks one arm in K0–5 (bounded by `--draft-tokens`) for the current decode
 batch. It predicts published tokens from law-specific hop acceptance and each row's own output
 limit and KV reservation, and divides by the measured round-time estimate for the batch size and
-context length. The December 14 pair measurements seed all 16 batch sizes, not fixed arm choices.
+context length. The December 14 pair measurements supply fallback times at all 16 batch sizes,
+not fixed arm choices or live regression samples. Only clean, settled rounds train timing;
+rounds that prepare graphs, overlap KV copies or clamp an extent are excluded.
 Uniform probes train shared hop hazards; adjacent probes refresh timing without training those
 hazards. Each row drafts only its funded extent. Dense projections and the drafter still cover
 padding columns; the router skips them only without helpers. Mask clamps and partly published
@@ -408,10 +410,12 @@ one quarter of the preceding turn's hazard evidence; checkpoint and system-prefi
 The RAM tier is opt-in: `--kv-ram-capacity N` (8192 MiB recommended, at most 16384) stores a
 retained lane in pinned host RAM before admission releases it, and a later prompt that extends its
 frontier or turn checkpoint restores it exactly; `--kv-disk-capacity` and `--kv-disk-location` add
-the SSD tier behind it ([serving](serving.md#execution-behavior)). `--kv-ram-system-prompts N`
-keeps up to N RAM-only system-prefix entries, so a new conversation that shares only the system
-turn and tools prefills only its own turns. `--kv-idle-timeout` and `--kv-idle-headroom` are
-rejected.
+the SSD tier behind it ([serving](serving.md#execution-behavior)). DeepSeek SSD directories from
+before continuation layout 2 are incompatible, even with `--spec none` or fixed K. Set
+`--kv-disk-location` to a separate new directory and keep the old one for rollback.
+`--kv-ram-system-prompts N` keeps up to N RAM-only system-prefix entries, so a new conversation
+that shares only the system turn and tools prefills only its own turns. `--kv-idle-timeout` and
+`--kv-idle-headroom` are rejected.
 
 **qwen3.8-27b.** `--kv-capacity N` controls the shared physical Main Text KV pool independently
 and is rounded up to the 64-token page size. `--kv-capacity auto` loads the selected weights,
