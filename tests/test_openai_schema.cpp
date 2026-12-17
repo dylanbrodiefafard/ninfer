@@ -247,6 +247,36 @@ int test_replay_assistant_reasoning() {
     return failures;
 }
 
+int test_longer_reasoning_sources() {
+    Json body     = Json::parse(R"({"model":"m", "messages":[
+        {"role":"assistant", "content":"answer", "reasoning_content":""}
+    ]})");
+    Json& message = body.at("messages").at(0);
+
+    struct LengthCase {
+        std::size_t winner_bytes;
+        std::size_t loser_bytes;
+        std::size_t expected_count;
+    };
+
+    int failures = 0;
+    for (const auto& [winner_bytes, loser_bytes, expected_count] :
+         {LengthCase{0, 2048, 0}, LengthCase{4, 259, 0}, LengthCase{4, 260, 1},
+          LengthCase{1024, 1280, 1}, LengthCase{1025, 1281, 0}, LengthCase{1025, 1282, 1}}) {
+        const std::string winner(winner_bytes, 'w');
+        const std::string loser(loser_bytes, 'l');
+        message["reasoning"]      = winner;
+        message["reasoning_text"] = loser;
+        const auto req            = parse_chat_completion_request(body, default_limits());
+        failures +=
+            check(req.history_reasoning_longer_loser_count == expected_count &&
+                      req.messages.at(0).reasoning_content == (winner.empty() ? loser : winner),
+                  "longer source requires both length thresholds and does not change precedence: " +
+                      std::to_string(winner_bytes) + '/' + std::to_string(loser_bytes));
+    }
+    return failures;
+}
+
 int test_ninfer_capture_object() {
     const Json base = {{"model", "m"},
                        {"messages", Json::array({Json{{"role", "user"}, {"content", "hello"}}})}};
@@ -1913,6 +1943,7 @@ int main() {
     int failures = 0;
     failures += test_parse_string_content();
     failures += test_replay_assistant_reasoning();
+    failures += test_longer_reasoning_sources();
     failures += test_ninfer_capture_object();
     failures += test_preserve_thinking_options();
     failures += test_reasoning_effort();

@@ -557,14 +557,15 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
         if (!context.history_reasoning_fields.empty()) { context.history_reasoning_fields += ','; }
         context.history_reasoning_fields += field;
     }
-    context.history_reasoning_conflict_count  = request.history_reasoning_conflict_count;
-    context.thinking_token_budget             = prepared.thinking_token_budget;
-    context.thinking_token_budget_param       = request.thinking_token_budget_param;
-    context.enable_thinking                   = prepared.enable_thinking;
-    context.preserve_thinking                 = prepared.preserve_thinking;
-    context.preserve_thinking_semantic_change = prepared.preserve_thinking_semantic_change;
-    context.sampling                          = prepared.sampling;
-    context.synchronous_prepare_seconds       = synchronous_prepare_seconds;
+    context.history_reasoning_conflict_count     = request.history_reasoning_conflict_count;
+    context.history_reasoning_longer_loser_count = request.history_reasoning_longer_loser_count;
+    context.thinking_token_budget                = prepared.thinking_token_budget;
+    context.thinking_token_budget_param          = request.thinking_token_budget_param;
+    context.enable_thinking                      = prepared.enable_thinking;
+    context.preserve_thinking                    = prepared.preserve_thinking;
+    context.preserve_thinking_semantic_change    = prepared.preserve_thinking_semantic_change;
+    context.sampling                             = prepared.sampling;
+    context.synchronous_prepare_seconds          = synchronous_prepare_seconds;
     return context;
 }
 
@@ -614,6 +615,9 @@ std::string format_request_start(const RequestLogContext& context, const Request
         if (context.history_reasoning_conflict_count != 0) {
             out << ";conflicts=" << context.history_reasoning_conflict_count;
         }
+        if (context.history_reasoning_longer_loser_count != 0) {
+            out << ";longer_loser=" << context.history_reasoning_longer_loser_count;
+        }
         out << ')';
     }
     out << " thinking=" << (context.enable_thinking ? "on" : "off")
@@ -624,6 +628,21 @@ std::string format_request_start(const RequestLogContext& context, const Request
         << " sampler=[" << sampler_str(context.sampling) << "]"
         << " client=" << client.json() << " \xE2\x86\x92 submitted";
     return out.str();
+}
+
+void log_longer_reasoning_sources(std::uint64_t request_id, const GenerationRequest& request) {
+    if (request.history_reasoning_longer_loser_count == 0) { return; }
+    std::ostringstream out;
+    out << "[req " << request_id << "] assistant reasoning replay: longer_loser="
+        << request.history_reasoning_longer_loser_count;
+    for (const auto& message : request.history_reasoning_longer_sources) {
+        out << "; messages[" << message.message_index << "] winner=" << message.winner.field << '('
+            << message.winner.bytes << " bytes)";
+        for (const auto& source : message.longer_sources) {
+            out << " longer=" << source.field << '(' << source.bytes << " bytes)";
+        }
+    }
+    write_console_log(ConsoleLogLevel::Warning, out.str());
 }
 
 namespace {

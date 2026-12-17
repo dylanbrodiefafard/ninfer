@@ -266,16 +266,33 @@ std::string parse_reasoning_details(const Json& details, const std::string& loca
 
 void parse_assistant_reasoning(const Json& item, std::size_t index, ChatTurn& turn,
                                GenerationRequest& out) {
-    const std::string location = "assistant message " + std::to_string(index) + ' ';
-    bool conflict              = false;
-    const auto accept          = [&](std::string_view field, std::string_view text) {
+    const std::string location                = "assistant message " + std::to_string(index) + ' ';
+    constexpr std::size_t max_listed_messages = 8;
+    bool conflict                             = false;
+    ReasoningReplayFieldLength winner{};
+    const auto accept = [&](std::string_view field, std::string_view text) {
         if (text.empty()) { return; }
+        out.history_reasoning_fields.emplace(field);
         if (turn.reasoning_content.empty()) {
             turn.reasoning_content = text;
-        } else if (turn.reasoning_content != text) {
-            conflict = true;
+            winner                 = {field, text.size()};
+            return;
         }
-        out.history_reasoning_fields.emplace(field);
+        if (turn.reasoning_content == text) { return; }
+        conflict = true;
+        if (text.size() <= winner.bytes) { return; }
+        const std::size_t extra_bytes = text.size() - winner.bytes;
+        // Round up the required 25% increase without multiplying the byte count.
+        const std::size_t quarter_bytes = winner.bytes / 4 + (winner.bytes % 4 != 0 ? 1 : 0);
+        if (extra_bytes < 256 || extra_bytes < quarter_bytes) { return; }
+
+        ++out.history_reasoning_longer_loser_count;
+        auto& listed = out.history_reasoning_longer_sources;
+        if (listed.empty() || listed.back().message_index != index) {
+            if (listed.size() >= max_listed_messages) { return; }
+            listed.push_back({index, winner, {}});
+        }
+        listed.back().longer_sources.push_back({field, text.size()});
     };
     // Visit sources in precedence order, validating even those that cannot win.
     for (const char* field : {"reasoning_content", "reasoning", "reasoning_text"}) {

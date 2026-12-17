@@ -1547,12 +1547,19 @@ without a matching start. Later generation failures produce `request_error`. Sch
 validation rejections before preparation and token-count-only calls are not measurement requests
 and do not receive request IDs.
 
-The submission line on stderr includes `history_reasoning=12/40(reasoning_content,reasoning_details;conflicts=3)`:
+The submission line on stderr includes `history_reasoning=12/40(reasoning_content,reasoning_details;conflicts=3;longer_loser=1)`:
 the number of assistant messages with nonempty reasoning out of all assistant messages in the
 assembled request. For Chat Completions the optional parenthetical lists the distinct fields that
 carried text, including ignored sources. The `;conflicts=N` suffix appears only when nonzero and
 counts assistant messages with at least one ignored source whose text differs exactly (including
-whitespace) from the winner. This field does not log reasoning text.
+whitespace) from the winner. The `;longer_loser=N` suffix appears only when nonzero and counts
+ignored sources, not messages, whose decoded text is both at least 1.25 times as long as the
+winner and at least 256 bytes longer, measured in UTF-8 bytes. For `reasoning_details`, only
+concatenated `reasoning.text` entries count toward the length. Each affected Chat Completions
+request emits one stderr `warning` before preparation, with the request ID and up to the first
+8 affected messages (zero-based `messages` indices). For each listed message the warning gives
+the winning field and all qualifying longer fields, with their byte lengths. Neither log line
+includes reasoning text as part of this diagnostic. Precedence is unchanged.
 
 The same line includes `client=<compact JSON>`, the same object as `request_start.request.client`
 for all three generation protocols:
