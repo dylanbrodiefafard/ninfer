@@ -567,8 +567,21 @@ def summarize(directory):
     )
 
 
+def wait_for_port(port, seconds=90):
+    """Wait for the previous arm's listener to close; its server can still be unwinding."""
+    until = time.monotonic() + seconds
+    while True:
+        try:
+            shared()["check_port"](port)
+            return
+        except OSError:
+            if time.monotonic() >= until:
+                raise
+            time.sleep(1)
+
+
 def serve(work, stage, locks, stop_by):
-    shared()["check_port"](PORT)
+    wait_for_port(PORT)
     arm = "B" if stage == "smoke" else stage
     model = f"deepseek-1214-gate-{uuid.uuid4().hex}"
     args = server_args(arm, work, model)
