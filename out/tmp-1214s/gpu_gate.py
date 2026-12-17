@@ -76,7 +76,7 @@ PLAIN_PRESET = {
     "frequency_penalty": 0.0,
     "p_less": False,
 }
-BUILDS = {"A": Path("/build/deepseek-prod-1217"), "B": Path("/build/deepseek-1214")}
+BUILDS = {"A": Path("/build/deepseek-prod-1217"), "B": Path("/build/deepseek-1214-prod")}
 SERVERS = {arm: build / "apps/ninfer-serve" for arm, build in BUILDS.items()}
 PORT = 18088
 LEGS = ("A1", "B1", "B2", "A2")
