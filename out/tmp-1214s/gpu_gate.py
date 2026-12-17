@@ -28,7 +28,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 WORKTREES = HERE.parents[2]
 MOUNT = Path("/src/out/worktrees")
-RUNNER = MOUNT / "deepseek-1214/out/tmp-1214s/gpu_gate.py"
+RUNNER = MOUNT / "deepseek-1214-prod/out/tmp-1214s/gpu_gate.py"
 REFERENCE = WORKTREES / "deepseek-prod-1217/out"
 CONTAINER = "ninfer-builder-dual-gpu"
 ART = Path("/ai/deepseek-v4.1-flash-ninfer")
@@ -260,7 +260,7 @@ def kept_ids(path, expected_sha256=None):
 
 
 def prior_inputs():
-    runtime = WORKTREES / "deepseek-1214" / PRIOR_DIRECTORY
+    runtime = WORKTREES / "deepseek-1214-prod" / PRIOR_DIRECTORY
     kept = {
         "A": kept_ids(ASSETS["A"][0]),
         "B": kept_ids(ASSETS["B"][0], CAL1_KEEP_SHA256),
@@ -319,7 +319,7 @@ def check_inputs():
     priors, kept = prior_inputs()
     for arm, binary in SERVERS.items():
         packed = struct.pack(f"<{LAYERS * EXPERTS}Q", *(n for row in priors[arm] for n in row))
-        expected_tree = MOUNT / ("deepseek-prod-1217" if arm == "A" else "deepseek-1214")
+        expected_tree = MOUNT / ("deepseek-prod-1217" if arm == "A" else "deepseek-1214-prod")
         cache = (BUILDS[arm] / "CMakeCache.txt").read_text().splitlines()
         expected_settings = {
             f"CMAKE_HOME_DIRECTORY:INTERNAL={expected_tree}",
