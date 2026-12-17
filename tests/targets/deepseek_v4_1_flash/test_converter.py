@@ -133,7 +133,13 @@ def test_dspark_refuses_mixed_checkpoints(tmp_path, base, draft):
         pytest.skip(f"set {variable} to the unappended checkpoint artifact")
     output = tmp_path / "mixed.ninfer"
     with pytest.raises(ValueError, match=f"checkpoint {base} does not match --checkpoint {draft}"):
-        append_dspark.append(Path(path), tmp_path / "unused-draft-dir", output, checkpoint=draft)
+        append_dspark.append(
+            Path(path),
+            tmp_path / "unused-draft-dir",
+            output,
+            kept_path=tmp_path / "unused-stage-keep.json",
+            checkpoint=draft,
+        )
     assert not output.exists()
 
 

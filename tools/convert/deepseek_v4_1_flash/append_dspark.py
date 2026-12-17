@@ -12,6 +12,7 @@ hyper-connection, sink, router-bias and Markov tensors copied. The objects and t
     python3 -m tools.convert.deepseek_v4_1_flash.append_dspark \\
       --base-artifact /home/battlefront/ai/deepseek-v4.1-flash-ninfer/deepseek-v4.1-flash-gsq-rco-coder.ninfer \\
       --dspark-dir /home/battlefront/ai/deepseek-v4.1-flash-dspark \\
+      --kept-experts tools/convert/deepseek_v4_1_flash/dspark_kept_experts.json \\
       --out /home/battlefront/ai/deepseek-v4.1-flash-ninfer/deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer
 
 Only config JSON and safetensors data are read from the checkpoint; its Python code is never
@@ -53,7 +54,6 @@ KEPT_EXPERTS = 64
 MARKOV_RANK = 256
 HC_MIX = 24
 HC_COLUMNS = 4 * HIDDEN
-KEPT_EXPERTS_JSON = Path(__file__).with_name("dspark_kept_experts.json")
 
 # The releases share geometry and lengths but have different published LFS SHA-256s.
 SHARDS = (
@@ -229,7 +229,7 @@ def inventory() -> tuple[DrafterObject, ...]:
     return tuple(out)
 
 
-def read_kept_experts(path: Path = KEPT_EXPERTS_JSON) -> list[list[int]]:
+def read_kept_experts(path: Path) -> list[list[int]]:
     stages = json.loads(path.read_text())["stages"]
     if set(stages) != {str(s) for s in range(STAGES)}:
         raise ValueError("kept experts must list stages 0, 1 and 2")
@@ -425,7 +425,7 @@ def _chunks(data: memoryview) -> Iterator[memoryview]:
         yield raw[start : start + (16 << 20)]
 
 
-def append(base: Path, dspark_dir: Path, output: Path, checkpoint: str = "1017") -> None:
+def append(base: Path, dspark_dir: Path, output: Path, *, kept_path: Path, checkpoint: str) -> None:
     if output.exists():
         raise FileExistsError(f"output already exists: {output}")
     with Artifact.open(base) as source:
@@ -436,14 +436,15 @@ def append(base: Path, dspark_dir: Path, output: Path, checkpoint: str = "1017")
             )
         if any(obj.name.startswith("dspark/") for obj in source.objects):
             raise ValueError("the base already contains a DSpark drafter")
-        _append(source, dspark_dir, output, checkpoint)
+        _append(source, dspark_dir, output, checkpoint, read_kept_experts(kept_path))
 
 
-def _append(source: Artifact, dspark_dir: Path, output: Path, checkpoint: str) -> None:
+def _append(
+    source: Artifact, dspark_dir: Path, output: Path, checkpoint: str, kept: list[list[int]]
+) -> None:
     torch.set_num_threads(8)
     validate_config(dspark_dir / "inference" / "config.json")
     shards = check_shards(dspark_dir, checkpoint)
-    kept = read_kept_experts()
     plans = inventory()
     readers = [ShardReader.from_file(dspark_dir / name) for name, _ in SHARDS]
     try:
@@ -487,8 +488,17 @@ def main() -> None:
     parser.add_argument("--dspark-dir", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--checkpoint", choices=SHARD_DIGESTS, default="1017")
+    parser.add_argument(
+        "--kept-experts", type=Path, required=True, help="Independent DSpark stage keep JSON"
+    )
     args = parser.parse_args()
-    append(args.base_artifact, args.dspark_dir, args.out, args.checkpoint)
+    append(
+        args.base_artifact,
+        args.dspark_dir,
+        args.out,
+        kept_path=args.kept_experts,
+        checkpoint=args.checkpoint,
+    )
 
 
 if __name__ == "__main__":

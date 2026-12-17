@@ -3,11 +3,12 @@
 Ingest is value-exact: Q5_K, BF16 and F32 tensors are copied unchanged, Q8_0 blocks become
 `W8G32_F16S` codes and scales (canonicalized per `tensor-formats.md` Section 3.6), and the routed
 experts are rearranged bit for bit into `iq-lane-tiles-v1` planes. The Engram table (shard 6) is
-not part of the artifact; `engram_tier.py` writes it as the external tier file. The 1214 dry
+not part of the artifact; `engram_tier.py` writes it as the external tier file. The 1214 Coder-layout
 input uses the same tensor and execution contract, with the Engram table supplied separately.
 
     python3 -m tools.convert.deepseek_v4_1_flash.convert \\
       --gguf-dir /home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf \\
+      --kept-experts /path/to/1017-coder-kept-experts.json \\
       --out /home/battlefront/ai/deepseek-v4.1-flash-ninfer/deepseek-v4.1-flash-gsq-rco-coder.ninfer
 
 The output must not exist. Every source tensor, metadata key and scale is validated before or
@@ -53,9 +54,6 @@ from .inventory import (
     check_tensors,
 )
 
-KEPT_EXPERTS_JSON = (
-    "expert-selection/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json"
-)
 BASE_EXPERTS = 384
 _BLOCK = {name: (block_bytes, elems) for name, block_bytes, elems in GGML_TYPES.values()}
 
@@ -256,21 +254,19 @@ def _revision(repo: Path) -> str:
     return result.stdout.strip() or "unknown"
 
 
-def convert(gguf_dir: Path, output: Path, source: str = "1017-coder") -> Path:
+def convert(gguf_dir: Path, output: Path, *, kept_path: Path, source: str = "1017-coder") -> Path:
     started = time.perf_counter()
     if source == "1017-coder":
         paths = coder_shard_paths(gguf_dir)
-        kept_path = gguf_dir / KEPT_EXPERTS_JSON
         model = GgufModel(paths)
-    elif source == "1214-dry":
+    elif source == "1214":
         stem = "DeepSeek-V4.1-Flash-1214-Coder-layout-IQ2_XXS-{:05d}-of-00006.gguf"
         paths = [gguf_dir / stem.format(i) for i in range(1, 6)]
-        kept_path = gguf_dir / "kept-experts.json"
         model = GgufModel(paths, split_count=6)
     else:
         raise ValueError(f"unknown text source: {source}")
     engram = check_metadata([shard.metadata for shard in model.shards])
-    check_tensors(model.tensors, external_engram=source == "1214-dry")
+    check_tensors(model.tensors, external_engram=source == "1214")
     checkpoint = gguf_checkpoint(memoryview(model.raw("output_norm.weight")))
     if checkpoint != source.split("-", 1)[0]:
         raise ValueError(f"GGUF checkpoint {checkpoint} does not match --source {source}")
@@ -301,7 +297,7 @@ def convert(gguf_dir: Path, output: Path, source: str = "1017-coder") -> Path:
                 {"name": p.name, "bytes": s.file_bytes}
                 for p, s in zip(paths, model.shards, strict=True)
             ],
-            "kept_experts": str(kept_path.relative_to(gguf_dir)),
+            "kept_experts": str(kept_path.resolve()),
         },
         "converter_revision": _revision(Path(__file__).resolve().parents[3]),
         "objects": len(objects),
@@ -323,11 +319,14 @@ def main() -> None:
     parser.add_argument(
         "--gguf-dir", type=Path, required=True, help="the local split GGUF input directory"
     )
-    parser.add_argument("--source", choices=("1017-coder", "1214-dry"), default="1017-coder")
+    parser.add_argument("--source", choices=("1017-coder", "1214"), default="1017-coder")
+    parser.add_argument(
+        "--kept-experts", type=Path, required=True, help="Source GGUF expert IDs in packed order"
+    )
     parser.add_argument("--out", type=Path, required=True, help="artifact path (create-only)")
     args = parser.parse_args()
     torch.set_num_threads(8)
-    convert(args.gguf_dir, args.out, args.source)
+    convert(args.gguf_dir, args.out, kept_path=args.kept_experts, source=args.source)
 
 
 if __name__ == "__main__":

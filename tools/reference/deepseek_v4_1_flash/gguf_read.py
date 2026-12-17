@@ -243,13 +243,8 @@ def coder_shards(gguf_dir) -> list[Path]:
     return shards
 
 
-def kept_experts(gguf_dir, *, dry_1214=False) -> list[list[int]]:
+def kept_experts(path: Path) -> list[list[int]]:
     """kept_experts[L][j]: the base-model expert id of GGUF expert j in layer L (provenance)."""
-    path = Path(gguf_dir) / (
-        "kept-experts.json"
-        if dry_1214
-        else "expert-selection/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json"
-    )
     data = json.loads(path.read_text())
     table = data.get("kept_experts", data)
     return [list(map(int, table[str(layer)])) for layer in range(40)]

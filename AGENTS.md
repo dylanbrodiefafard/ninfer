@@ -144,9 +144,10 @@ Helper-enabled inference/performance qualification remains pending; default exec
 The third is `deepseek-v4.1-flash/gsq-rco-coder`, text only, in development: DeepSeek-V4.1-Flash
 as ISTA-DASLab's GSQ-RCO Coder GGUF quantized and pruned it (192 of 384 routed experts per layer),
 ingested losslessly, with GGUF IQ1_M, IQ2_XXS and IQ2_XS routed experts and Q5_K, Q8_0, BF16 and
-FP32 dense tensors, run with int8 activations quantized per 32. The experimental 1214 dry
-artifact uses the same execution identity, codecs and keep list, but different checkpoint weights
-quantized with a flat importance matrix. The artifact's exact output-norm identity selects the
+FP32 dense tensors, run with int8 activations quantized per 32. The experimental 1214 artifacts
+use the same execution identity and codecs with native 1214 weights. The dry build uses the 1017
+keep list and flat importance; the calibrated build uses an explicit 1214 keep list and matching
+importance statistics. The artifact's exact output-norm identity selects the
 checkpoint's frontend profile and expected Engram source SHA-256; the DSpark appender also
 requires the base and drafter checkpoints to match. Each uses its checkpoint's external IQ4_NL
 Engram table (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the highest-

@@ -17,7 +17,7 @@ artifact side is decoded by `ninfer_decode.py` (written from `storage-layouts.md
 - the base objects: descriptors equal and payloads byte-identical to the base artifact's.
 
     python3 -m tools.reference.deepseek_v4_1_flash.verify_dspark \\
-        --dspark-dir DIR --base-artifact PATH --artifact PATH [--workers 8]
+        --dspark-dir DIR --kept-experts STAGES.json --base-artifact PATH --artifact PATH [--workers 8]
 
 Writes `<artifact>.dspark.p1.json` and exits non-zero on any difference.
 """
@@ -37,7 +37,6 @@ from .ninfer_decode import decode_mxfp4_e2m1_plane, iq_plane_bytes
 
 HIDDEN, INTER, VOCAB, STAGES, KEPT, RANK = 5120, 2304, 129_280, 3, 64, 256
 SHARDS = tuple(f"model-000{n}-of-00048.safetensors" for n in (44, 45, 46))
-KEPT_JSON = Path(__file__).parents[2] / "convert/deepseek_v4_1_flash/dspark_kept_experts.json"
 
 
 def expected_objects() -> list:
@@ -196,13 +195,13 @@ def mxfp4_stored_scales(plane: np.ndarray, n: int, k: int) -> np.ndarray:
 _STATE = {}
 
 
-def _init(dspark_dir: str, artifact: str, base: str):
+def _init(dspark_dir: str, artifact: str, base: str, kept: dict):
     from tools.artifact.container import Artifact
 
     _STATE["src"] = Safetensors(Path(dspark_dir))
     _STATE["artifact"] = Artifact(artifact)
     _STATE["base"] = Artifact(base)
-    _STATE["kept"] = json.loads(KEPT_JSON.read_text())["stages"]
+    _STATE["kept"] = kept
 
 
 def _payload(name: str, which: str = "artifact") -> np.ndarray:
@@ -286,6 +285,7 @@ def _task(task):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--dspark-dir", required=True)
+    parser.add_argument("--kept-experts", type=Path, required=True)
     parser.add_argument("--base-artifact", required=True)
     parser.add_argument("--artifact", required=True)
     parser.add_argument("--workers", type=int, default=8)
@@ -332,10 +332,11 @@ def main():
         parts = range(KEPT) if kind in ("gate_up", "down") else (0,)
         tasks += [(kind, name, fmt, shape, stage, source, part) for part in parts]
     totals: dict[str, list[int]] = {}
+    kept = json.loads(args.kept_experts.read_text())["stages"]
     with multiprocessing.get_context("fork").Pool(
         args.workers,
         initializer=_init,
-        initargs=(args.dspark_dir, args.artifact, args.base_artifact),
+        initargs=(args.dspark_dir, args.artifact, args.base_artifact, kept),
     ) as pool:
         for done, (name, fmt, values, differ) in enumerate(pool.imap_unordered(_task, tasks), 1):
             entry = totals.setdefault(fmt, [0, 0])

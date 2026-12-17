@@ -21,8 +21,10 @@ The source is ISTA-DASLab's `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF`, IQ2_X
 `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` (shard 6), plus
 `expert-selection/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json`. It is
 DeepSeek-V4.1-Flash-1017 with 192 of 384 routed experts kept per layer, GSQ/RCO-quantized.
-The experimental 1214 dry conversion uses the same execution identity and storage map, the
-1017 expert selection, and llama.cpp quantization with a flat importance matrix, not GSQ/RCO.
+The experimental 1214 conversions use the same execution identity and storage map. The dry
+build uses the 1017 expert selection and a flat importance matrix; the calibrated build takes
+its 1214 expert selection and matching importance statistics as explicit inputs. Both use
+llama.cpp quantization, not GSQ/RCO.
 The loader and conversion tools identify the checkpoint by the registered `tensor-sha256-v1`
 identity of `text/output_norm`, an unquantized FP32 tensor copied from each release. An unknown
 fingerprint is rejected rather than inferred from a filename, receipt, vocabulary or Engram hash.
@@ -238,6 +240,7 @@ total.
 ```text
 python3 -m tools.convert.deepseek_v4_1_flash.convert \
   --gguf-dir /home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf \
+  --kept-experts /path/to/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json \
   --out /home/battlefront/ai/deepseek-v4.1-flash-ninfer/deepseek-v4.1-flash-gsq-rco-coder.ninfer
 
 python3 -m tools.convert.deepseek_v4_1_flash.engram_tier \
@@ -256,9 +259,14 @@ array (tokenizer, Engram constants) or a named descriptive key (names, licence, 
 the Jinja template, shard bookkeeping), and an unknown key is an error. Each writes a descriptive
 `<out>.conversion.json` receipt.
 
-For the dry 1214 model, pass `--source 1214-dry --gguf-dir DRY` to both `convert` and
-`verify_artifact`. `DRY` holds the five `DeepSeek-V4.1-Flash-1214-Coder-layout-IQ2_XXS` text
-shards (of a six-shard inventory) and `kept-experts.json`. For both Engram commands, replace
+For either 1214 build, pass `--source 1214 --gguf-dir TEXT --kept-experts TEXT/kept-experts.json`
+to both `convert` and `verify_artifact`. `pack_1214` creates the five
+`DeepSeek-V4.1-Flash-1214-Coder-layout-IQ2_XXS` text shards (of a six-shard inventory) from native
+1214 safetensors, using one explicit `--keep` list for expert tensors and all router rows and
+biases. It publishes that order as `kept-experts.json`. Omit `--imatrix` for uniform importance;
+for calibration supply both the llama.cpp collector GGUF and the keep list used to collect it
+(`--imatrix-kept`). The GGUF statistics contain local expert slots, not checkpoint expert IDs.
+For both Engram commands, replace
 `--gguf-dir` with `--engram-1214-dir` pointing to ggml-org's 1214 Q2_K shards 1 (metadata) and 5
 (the IQ4_NL table). The tier writer checks the source hash arrays against `--artifact` exactly.
 The tier writer accepts only the selected checkpoint's source and records its source SHA-256.
@@ -267,7 +275,8 @@ Use the 1214 tier with 1214 weights and the 1017 tier with 1017 weights; either 
 The P1 codec gate is independent of both writers:
 
 ```text
-python3 -m tools.reference.deepseek_v4_1_flash.verify_artifact --gguf-dir DIR --artifact PATH
+python3 -m tools.reference.deepseek_v4_1_flash.verify_artifact \
+  --gguf-dir DIR --kept-experts KEEP.json --artifact PATH
 python3 -m tools.reference.deepseek_v4_1_flash.verify_engram_tier \
   --gguf-dir DIR --artifact PATH --counts DIR --tier PATH
 ```
@@ -305,12 +314,13 @@ The drafter is the `mtp.0`..`mtp.2` namespace of official DeepSeek-V4.1-Flash-10
 the 1214 drafter to a 1214 base; the default uses 1017. The appender checks the base checkpoint
 before opening the native draft shards. Both use the form decision D4
 of plans/deepseek-v4.1-flash.md Section 3.2 selected: 64 of the 128 routed experts per stage
-(`tools/convert/deepseek_v4_1_flash/dspark_kept_experts.json`), stored exactly in
+(pass `tools/convert/deepseek_v4_1_flash/dspark_kept_experts.json` as `--kept-experts`), stored exactly in
 `MXFP4_E2M1`; every dense FP8 matrix (E4M3 with UE8M0 32x32 block scales, decoded exactly) requantized
 once to `W8G32_F16S` by the registered encoder (`tensor-formats.md` Section 7); BF16 norm vectors
 widened exactly to FP32; the router restricted to the kept rows. Not stored: the 64 other experts
 per stage and the vision-span router bias `ffn.gate.bias_vl` (drafts are text). The stages share
-the target's token embedding and head.
+the target's token embedding and head. The stage keep list is independent of the main model's
+40-layer keep list and calibration.
 
 The objects follow the base objects in this order (`s` = stage 0, 1, 2; W8 = `W8G32_F16S`
 `row-split-k128-v1`, MXFP4 = `MXFP4_E2M1` `iq-lane-tiles-v1`, others `contiguous-le-v1`):
@@ -348,9 +358,11 @@ gate_up plane followed by its down plane (18,800,640 bytes).
 
 ```text
 python3 -m tools.convert.deepseek_v4_1_flash.append_dspark \
-  --base-artifact BASE.ninfer --dspark-dir DIR --out OUT.ninfer
+  --base-artifact BASE.ninfer --dspark-dir DIR --out OUT.ninfer \
+  --kept-experts tools/convert/deepseek_v4_1_flash/dspark_kept_experts.json
 python3 -m tools.reference.deepseek_v4_1_flash.verify_dspark \
-  --dspark-dir DIR --base-artifact BASE.ninfer --artifact OUT.ninfer
+  --dspark-dir DIR --base-artifact BASE.ninfer --artifact OUT.ninfer \
+  --kept-experts tools/convert/deepseek_v4_1_flash/dspark_kept_experts.json
 ```
 
 The converter checks the checkpoint closed (every tensor consumed or one of the excluded ones) and
