@@ -418,6 +418,13 @@ def smoke(work, model):
         tool_choice={"type": "function", "function": {"name": "check_code"}},
     )
     (choice,) = response["choices"]
+    if len(choice["message"].get("tool_calls") or []) != 1:
+        raise RuntimeError(
+            "forced tool call did not publish exactly one call: "
+            + json.dumps(
+                {"finish_reason": choice.get("finish_reason"), "message": choice["message"]}
+            )[:1500]
+        )
     (call,) = choice["message"]["tool_calls"]
     if (
         choice["finish_reason"] != "tool_calls"
