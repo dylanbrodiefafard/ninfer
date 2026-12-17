@@ -132,6 +132,7 @@ struct RequestLogContext {
     std::size_t assistant_message_count   = 0;
     std::size_t assistant_reasoning_count = 0;
     std::string history_reasoning_fields;
+    std::size_t history_reasoning_conflict_count = 0;
     std::optional<std::uint32_t> thinking_token_budget;
     std::string thinking_token_budget_param;
     bool enable_thinking                   = true;

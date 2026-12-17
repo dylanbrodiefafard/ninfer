@@ -557,6 +557,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
         if (!context.history_reasoning_fields.empty()) { context.history_reasoning_fields += ','; }
         context.history_reasoning_fields += field;
     }
+    context.history_reasoning_conflict_count  = request.history_reasoning_conflict_count;
     context.thinking_token_budget             = prepared.thinking_token_budget;
     context.thinking_token_budget_param       = request.thinking_token_budget_param;
     context.enable_thinking                   = prepared.enable_thinking;
@@ -609,7 +610,11 @@ std::string format_request_start(const RequestLogContext& context, const Request
         << " history_reasoning=" << context.assistant_reasoning_count << '/'
         << context.assistant_message_count;
     if (!context.history_reasoning_fields.empty()) {
-        out << '(' << context.history_reasoning_fields << ')';
+        out << '(' << context.history_reasoning_fields;
+        if (context.history_reasoning_conflict_count != 0) {
+            out << ";conflicts=" << context.history_reasoning_conflict_count;
+        }
+        out << ')';
     }
     out << " thinking=" << (context.enable_thinking ? "on" : "off")
         << " preserve_thinking=" << (context.preserve_thinking ? "on" : "off")

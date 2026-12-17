@@ -272,9 +272,10 @@ index uses the entry's zero-based array position. Ties preserve array order. Sum
 reasoning, and other detail types are ignored; every entry must still be an object with a string
 `type`.
 
-Missing, null, or empty sources do not override one that carries text. There is no precedence
-between nonempty sources: if more than one is supplied, their resulting texts must match exactly
-(including whitespace), and the text is replayed once. Conflicts and invalid types return HTTP 400.
+The first nonempty source wins, in this order: `reasoning_content`, `reasoning`, `reasoning_text`,
+`reasoning_details`. Missing, null, or empty sources are skipped. The winning text is replayed once;
+other nonempty sources are ignored even if their text differs. Invalid types still return HTTP 400,
+including in lower-priority sources.
 Responses and Anthropic Messages use their native reasoning Items and thinking blocks, respectively.
 
 Chat output allows one structural reasoning close. Requests with thinking disabled already start
@@ -1546,11 +1547,12 @@ without a matching start. Later generation failures produce `request_error`. Sch
 validation rejections before preparation and token-count-only calls are not measurement requests
 and do not receive request IDs.
 
-The submission line on stderr includes `history_reasoning=12/40(reasoning_details)`: the number
-of assistant messages with nonempty reasoning out of all assistant messages in the assembled
-request. For Chat Completions the optional parenthetical lists the distinct fields that contributed
-text, comma-separated, even when multiple fields agreed on one message. This field does not log
-reasoning text.
+The submission line on stderr includes `history_reasoning=12/40(reasoning_content,reasoning_details;conflicts=3)`:
+the number of assistant messages with nonempty reasoning out of all assistant messages in the
+assembled request. For Chat Completions the optional parenthetical lists the distinct fields that
+carried text, including ignored sources. The `;conflicts=N` suffix appears only when nonzero and
+counts assistant messages with at least one ignored source whose text differs exactly (including
+whitespace) from the winner. This field does not log reasoning text.
 
 The same line includes `client=<compact JSON>`, the same object as `request_start.request.client`
 for all three generation protocols:

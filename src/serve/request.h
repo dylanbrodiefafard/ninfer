@@ -239,8 +239,9 @@ requested_reasoning_effort_name(RequestedReasoningEffort effort) noexcept {
 struct GenerationRequest {
     std::string model;
     std::vector<ChatTurn> messages;
-    // Wire field names only, for logging Chat Completions history without logging its text.
+    // Chat Completions history metadata for logging without reasoning text.
     std::set<std::string> history_reasoning_fields;
+    std::size_t history_reasoning_conflict_count = 0; // Assistant messages, not fields.
     std::vector<ToolDefinition> tools;
     std::size_t tool_name_max_length = 64;
     ToolChoice tool_choice;

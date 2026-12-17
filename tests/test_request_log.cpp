@@ -46,22 +46,26 @@ int check_history_reasoning_log() {
         "model":"m",
         "messages":[
             {"role":"user", "content":"ask"},
-            {"role":"assistant", "content":"answer", "reasoning":"private thought one",
-             "reasoning_details":[{"type":"reasoning.text", "text":"private thought one"}]},
+            {"role":"assistant", "content":"answer", "reasoning_content":"private thought one",
+             "reasoning":"private alternate", "reasoning_details":[
+                {"type":"reasoning.text", "text":"private gateway text"}]},
             {"role":"assistant", "content":"answer", "reasoning_details":[
                 {"type":"reasoning.summary", "summary":"private summary"},
                 {"type":"reasoning.encrypted", "data":"private payload"}]},
-            {"role":"assistant", "content":"answer", "reasoning":"private thought two"}
+            {"role":"assistant", "content":"answer", "reasoning_content":"private thought two",
+             "reasoning":"private alternate two"}
         ]
     })");
     const auto request = parse_chat_completion_request(body, RequestLimits{});
     const auto context = make_request_log_context(1, "openai", request, PreparedRequest{}, 0.0);
     const auto line    = format_request_start(context, RequestClientLog{});
-    return check(line.find(" history_reasoning=2/3(reasoning,reasoning_details) ") !=
-                         std::string::npos &&
-                     line.find("private") == std::string::npos,
-                 "submission log should count assistant reasoning once per message and show only "
-                 "field names");
+    return check(
+        line.find(
+            " history_reasoning=2/3(reasoning,reasoning_content,reasoning_details;conflicts=2) ") !=
+                std::string::npos &&
+            line.find("private") == std::string::npos,
+        "submission log should count conflicts once per message and include ignored field names "
+        "without reasoning text");
 }
 
 int check_client_log() {

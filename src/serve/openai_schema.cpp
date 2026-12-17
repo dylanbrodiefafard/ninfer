@@ -267,19 +267,17 @@ std::string parse_reasoning_details(const Json& details, const std::string& loca
 void parse_assistant_reasoning(const Json& item, std::size_t index, ChatTurn& turn,
                                GenerationRequest& out) {
     const std::string location = "assistant message " + std::to_string(index) + ' ';
-    std::string_view first_field;
-    const auto accept = [&](std::string_view field, std::string_view text) {
+    bool conflict              = false;
+    const auto accept          = [&](std::string_view field, std::string_view text) {
         if (text.empty()) { return; }
-        if (first_field.empty()) {
-            first_field            = field;
+        if (turn.reasoning_content.empty()) {
             turn.reasoning_content = text;
         } else if (turn.reasoning_content != text) {
-            bad_request(location + "has conflicting reasoning fields: " + std::string(first_field) +
-                            " and " + std::string(field),
-                        "messages", "reasoning_history_conflict");
+            conflict = true;
         }
         out.history_reasoning_fields.emplace(field);
     };
+    // Visit sources in precedence order, validating even those that cannot win.
     for (const char* field : {"reasoning_content", "reasoning", "reasoning_text"}) {
         const auto value = item.find(field);
         if (value == item.end() || value->is_null()) { continue; }
@@ -293,6 +291,7 @@ void parse_assistant_reasoning(const Json& item, std::size_t index, ChatTurn& tu
         accept("reasoning_details",
                parse_reasoning_details(*details, location + "reasoning_details"));
     }
+    if (conflict) { ++out.history_reasoning_conflict_count; }
 }
 
 void parse_messages(const Json& body, GenerationRequest& out) {

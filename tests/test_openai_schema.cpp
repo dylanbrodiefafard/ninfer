@@ -190,28 +190,26 @@ int test_replay_assistant_reasoning() {
     for (const char* field : {"reasoning_content", "reasoning", "reasoning_text"}) {
         message[field] = thought;
     }
-    failures += check(
-        parse_chat_completion_request(body, default_limits()).messages.at(1).reasoning_content ==
-            thought,
-        "agreeing reasoning spellings are not concatenated");
-    message["reasoning_content"] = nullptr;
-    message["reasoning"]         = "";
+    const auto agreeing = parse_chat_completion_request(body, default_limits());
+    failures += check(agreeing.messages.at(1).reasoning_content == thought &&
+                          agreeing.history_reasoning_conflict_count == 0,
+                      "agreeing reasoning spellings are not concatenated or counted as conflicts");
+
+    message["reasoning_content"] = "native text";
+    message["reasoning"]         = "vendor text";
     message["reasoning_text"]    = thought + ' ';
-    try {
-        (void)parse_chat_completion_request(body, default_limits());
-        failures += fail("conflicting reasoning spellings accepted");
-    } catch (const ApiException& error) {
-        failures += check(error.error().status == 400 &&
-                              error.error().code == "reasoning_history_conflict" &&
-                              error.error().message.find("reasoning_text and reasoning_details") !=
-                                  std::string::npos,
-                          "conflict reports the two fields without trimming text");
+    for (const char* field : {"reasoning_content", "reasoning", "reasoning_text"}) {
+        const auto req = parse_chat_completion_request(body, default_limits());
+        failures += check(req.messages.at(1).reasoning_content ==
+                                  message.at(field).get_ref<const std::string&>() &&
+                              req.history_reasoning_conflict_count == 1,
+                          std::string(field) + " wins and disagreement is counted once");
+        message[field] = std::string_view(field) == "reasoning" ? Json("") : Json();
     }
-    message["reasoning_text"] = nullptr;
-    failures += check(
-        parse_chat_completion_request(body, default_limits()).messages.at(1).reasoning_content ==
-            thought,
-        "null and empty fields do not override reasoning details");
+    const auto fallback = parse_chat_completion_request(body, default_limits());
+    failures += check(fallback.messages.at(1).reasoning_content == thought &&
+                          fallback.history_reasoning_conflict_count == 0,
+                      "null and empty fields neither override details nor count as conflicts");
 
     message["reasoning_details"] = Json::parse(R"([
         {"type":"reasoning.text", "text":"first", "index":1},
@@ -235,7 +233,8 @@ int test_replay_assistant_reasoning() {
         R"({"reasoning_details": [{"type": "reasoning.text", "text": "a", "index": -1}]})",
         R"({"reasoning_details": [{"type": "reasoning.text", "text": "a", "index": "0"}]})"};
     for (const char* input : invalid) {
-        message = assistant;
+        message                      = assistant;
+        message["reasoning_content"] = thought;
         message.update(Json::parse(input));
         try {
             (void)parse_chat_completion_request(body, default_limits());
