@@ -548,13 +548,24 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.tool_count                         = request.tools.size();
     context.tool_choice                        = request.tool_choice;
     context.has_tool_history                   = request.has_tool_history();
-    context.thinking_token_budget              = prepared.thinking_token_budget;
-    context.thinking_token_budget_param        = request.thinking_token_budget_param;
-    context.enable_thinking                    = prepared.enable_thinking;
-    context.preserve_thinking                  = prepared.preserve_thinking;
-    context.preserve_thinking_semantic_change  = prepared.preserve_thinking_semantic_change;
-    context.sampling                           = prepared.sampling;
-    context.synchronous_prepare_seconds        = synchronous_prepare_seconds;
+    for (const ChatTurn& turn : request.messages) {
+        if (turn.role != ChatRole::Assistant) { continue; }
+        ++context.assistant_message_count;
+        if (!turn.reasoning_content.empty()) { ++context.assistant_reasoning_count; }
+    }
+    for (const std::string& field : request.history_reasoning_fields) {
+        if (!context.history_reasoning_fields.empty()) { context.history_reasoning_fields += ','; }
+        context.history_reasoning_fields += field;
+    }
+    context.history_reasoning_conflict_count     = request.history_reasoning_conflict_count;
+    context.history_reasoning_longer_loser_count = request.history_reasoning_longer_loser_count;
+    context.thinking_token_budget                = prepared.thinking_token_budget;
+    context.thinking_token_budget_param          = request.thinking_token_budget_param;
+    context.enable_thinking                      = prepared.enable_thinking;
+    context.preserve_thinking                    = prepared.preserve_thinking;
+    context.preserve_thinking_semantic_change    = prepared.preserve_thinking_semantic_change;
+    context.sampling                             = prepared.sampling;
+    context.synchronous_prepare_seconds          = synchronous_prepare_seconds;
     return context;
 }
 
@@ -597,7 +608,19 @@ std::string format_request_start(const RequestLogContext& context, const Request
         << " tools=" << context.tool_count
         << " tool_choice=" << tool_choice_name(context.tool_choice)
         << " tool_history=" << (context.has_tool_history ? "yes" : "no")
-        << " thinking=" << (context.enable_thinking ? "on" : "off")
+        << " history_reasoning=" << context.assistant_reasoning_count << '/'
+        << context.assistant_message_count;
+    if (!context.history_reasoning_fields.empty()) {
+        out << '(' << context.history_reasoning_fields;
+        if (context.history_reasoning_conflict_count != 0) {
+            out << ";conflicts=" << context.history_reasoning_conflict_count;
+        }
+        if (context.history_reasoning_longer_loser_count != 0) {
+            out << ";longer_loser=" << context.history_reasoning_longer_loser_count;
+        }
+        out << ')';
+    }
+    out << " thinking=" << (context.enable_thinking ? "on" : "off")
         << " preserve_thinking=" << (context.preserve_thinking ? "on" : "off")
         << " preserve_change=" << (context.preserve_thinking_semantic_change ? "yes" : "no")
         << " prepare_sync=" << std::fixed << std::setprecision(0)
@@ -605,6 +628,21 @@ std::string format_request_start(const RequestLogContext& context, const Request
         << " sampler=[" << sampler_str(context.sampling) << "]"
         << " client=" << client.json() << " \xE2\x86\x92 submitted";
     return out.str();
+}
+
+void log_longer_reasoning_sources(std::uint64_t request_id, const GenerationRequest& request) {
+    if (request.history_reasoning_longer_loser_count == 0) { return; }
+    std::ostringstream out;
+    out << "[req " << request_id << "] assistant reasoning replay: longer_loser="
+        << request.history_reasoning_longer_loser_count;
+    for (const auto& message : request.history_reasoning_longer_sources) {
+        out << "; messages[" << message.message_index << "] winner=" << message.winner.field << '('
+            << message.winner.bytes << " bytes)";
+        for (const auto& source : message.longer_sources) {
+            out << " longer=" << source.field << '(' << source.bytes << " bytes)";
+        }
+    }
+    write_console_log(ConsoleLogLevel::Warning, out.str());
 }
 
 namespace {
