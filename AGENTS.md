@@ -155,8 +155,8 @@ ranked rows in unlocked host RAM. Each routed record has exactly one durable cop
 slot, a bank of its optional `--expert-helper-pci` gfx1201 helpers (HIP-enabled build) or a
 startup-pinned host tail. Startup placement balances the participating GPUs' modelled busy times
 from compiled routing counts. The 1017 prior uses recency-weighted served decode/verification
-lookups; 1214 uses teacher-forced pruned counts when its packed keep IDs match the calibration,
-and uniform counts otherwise. The counts are placement policy, not artifact metadata or
+lookups; 1214 uses pruned counts from assistant-generated positions when its packed keep IDs
+match those of the routing summary, and uniform counts otherwise. The counts are placement policy, not artifact metadata or
 continuation state. Static pair residency packs both helper
 banks' remaining budget with copies of records owned by another GPU, ordered by expected service
 relieved at the durable owner per encoded byte and skipping records that do not fit. Each decode/verify layer starts from its

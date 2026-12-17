@@ -1224,11 +1224,13 @@ into the 1017 compiled placement counts. Pass one cumulative snapshot (or the en
 per serving start, not the history files of one start as separate inputs. The converter takes the
 highest write sequence in each directory and discounts each start's lookup volume relative to the
 newest snapshot timestamp (`--profile-half-life-hours`, default 24). The 1214 prior is compiled
-with `--calibration DIR --kept-experts PATH` and counts all teacher-forced positions under its
-pruning mask, rather than distinct hits per decode or verification round. Only 1214 artifacts with
-the same ordered keep IDs use it; other 1214 artifacts use uniform counts. The selected prior
-seeds durable placement, startup mirrors against live byte budgets, and the adaptive policy. The
-server does not read the calibration files or served snapshots.
+with `--generated-routing SUMMARY`. It counts six pruned routes per layer at positions predicting
+assistant-generated reasoning, visible text, or tool calls in recorded sessions, excluding
+non-generated positions. These are per-position counts, not distinct hits per decode or
+verification round. Only 1214 artifacts with the same ordered keep IDs use it; other 1214
+artifacts use uniform counts. The selected prior seeds durable placement, startup mirrors against
+live byte budgets, and the adaptive policy. The server does not read the routing summary or served
+snapshots.
 
 `--speculation-log PATH` requires DFlash2 or, for DeepSeek-V4.1-Flash, DSpark (including its
 K0 rounds). It records no tokens,

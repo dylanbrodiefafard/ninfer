@@ -17,7 +17,7 @@ Use one input kind; token counts and distinct served-round lookups are not mixed
   There is no served-round deduplication or recency weighting.
 - `--generated-routing SUMMARY`: the 1214 pruned routing-pass summary. Only rows predicting
   assistant reasoning, visible text or a tool call are compiled, in the summary's packed keep
-  order. The result is also a one-column teacher-forced prior.
+  order. This is the deployed one-column 1214 prior.
 
 The header holds count[layer][expert]. The counts are placement policy only, not model weights.
 
@@ -276,10 +276,12 @@ def main() -> None:
         )
         + [f"--output {shlex.quote(str(args.output))}"]
     )
+    position_kind = "assistant-generated" if args.generated_routing else "teacher-forced"
     description = (
         [
-            "// 1214 pruned expert counts in packed order. Each teacher-forced position contributes",
-            "// six routes per layer; unlike the served prior, these are not distinct hits per round.",
+            "// 1214 pruned expert counts in packed order.",
+            f"// Each {position_kind} position contributes six routes per layer, not distinct",
+            "// hits per served decode or verification round.",
             "// The keep IDs bind these policy counts to the calibrated artifact's local slot order.",
         ]
         if kept
