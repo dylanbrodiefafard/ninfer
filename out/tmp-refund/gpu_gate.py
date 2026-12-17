@@ -127,7 +127,7 @@ def engine_stage(directory, locks):
                 "engine",
                 *DEVICES.values(),
                 str(ENGRAM),
-                str(BASE_WEIGHTS),
+                str(WEIGHTS),
                 str(BUILD),
                 REGEX,
                 str(report),
