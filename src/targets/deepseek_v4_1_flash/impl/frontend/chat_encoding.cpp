@@ -270,11 +270,15 @@ std::vector<Merged> merge_messages(std::span<const EncoderMessage> messages) {
     std::vector<Merged> merged;
     for (const EncoderMessage& message : messages) {
         if (message.role == MessageRole::Tool || message.role == MessageRole::User) {
-            Block block{message.role == MessageRole::Tool, message.content, message.tool_call_id};
-            if (!merged.empty() && merged.back().role == MessageRole::User) {
-                merged.back().blocks.push_back(std::move(block));
-            } else {
-                merged.push_back(Merged{.role = MessageRole::User, .blocks = {std::move(block)}});
+            if (merged.empty() || merged.back().role != MessageRole::User) {
+                // Only the first message can supply the fallback for an empty merged list.
+                merged.push_back(
+                    Merged{.role    = MessageRole::User,
+                           .content = message.empty_user_blocks ? message.content : ""});
+            }
+            if (!message.empty_user_blocks) {
+                merged.back().blocks.push_back(Block{message.role == MessageRole::Tool,
+                                                     message.content, message.tool_call_id});
             }
             continue;
         }
@@ -320,9 +324,11 @@ void sort_tool_results(std::vector<Merged>& messages) {
     }
 }
 
-// A merged user turn: its text and tool-result blocks, "\n\n" apart.
+// A merged user turn: its text and tool-result blocks, "\n\n" apart, or the first message's
+// fallback string if no blocks survived the merge.
 void render_user_turn(PromptBuilder& out, const Merged& message) {
     out.framing(kUser);
+    if (message.blocks.empty()) { out.literal(message.content); }
     for (std::size_t block = 0; block < message.blocks.size(); ++block) {
         if (block != 0) { out.framing("\n\n"); }
         if (message.blocks[block].tool_result) {
@@ -344,7 +350,7 @@ void render_generation_header(PromptBuilder& out, bool open_reasoning) {
 std::ptrdiff_t last_user_index(const std::vector<Merged>& messages) {
     for (auto index = static_cast<std::ptrdiff_t>(messages.size()) - 1; index >= 0; --index) {
         const Merged& message = messages[static_cast<std::size_t>(index)];
-        if (message.role == MessageRole::User &&
+        if (message.role == MessageRole::User && !message.blocks.empty() &&
             std::none_of(message.blocks.begin(), message.blocks.end(),
                          [](const Block& block) { return !block.tool_result; })) {
             continue;

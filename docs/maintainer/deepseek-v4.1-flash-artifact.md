@@ -51,12 +51,14 @@ The following boundaries apply to 1214:
 - Embedded DSML JSON still escapes U+FF5C as `\uff5c` in keys and values to exclude DSML
   delimiters. Unlike `encoding.py`, a grounding spelling inside serialized JSON does not become
   an added token. The decoded JSON value is unchanged.
-- In local `--messages` JSON, nonempty user `content_blocks` take precedence, with `content` as
-  the fallback for empty blocks. On other roles a `content` string wins. Missing or null `text`
-  in a text block is treated as empty.
-- The adapter rejects `<｜deepseek_image｜>` in an original `content` string even if the selected
-  blocks shadow it, as `encoding.py` does. The text-only frontend also rejects it in selected
-  text parts and in reasoning, and does not accept native media blocks.
+- In local `--messages` JSON, consecutive user and tool messages merge into one user turn.
+  An explicit empty user `content_blocks` list adds no block. Only if the merged list is empty
+  does the first user message's `content` string render as a fallback. A merged list with only
+  tool results does not start a new user turn for reasoning retention. On other roles a `content`
+  string wins. In rendered text blocks, missing `text` means empty text, but explicit null is rejected.
+- The adapter rejects `<｜deepseek_image｜>` in both the original `content` string and text blocks,
+  even if one shadows the other. The text-only frontend also rejects it in reasoning and does
+  not accept native media blocks.
 - Native mixed user `tool_result`/text blocks are outside the local adapter. Use separate `tool`
   messages with `tool_call_id` and string or multi-part text results. The OpenAI and Anthropic
   input schemas are unchanged.

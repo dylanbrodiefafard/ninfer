@@ -66,6 +66,8 @@ struct EncoderMessage {
     std::vector<ToolCall> tool_calls;
     // Tool results: the id of the call this result answers.
     std::string tool_call_id;
+    // An explicit empty user block list contributes no block. Its content is a turn fallback.
+    bool empty_user_blocks = false;
 };
 
 struct ChatEncodingOptions {

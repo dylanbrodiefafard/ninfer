@@ -118,8 +118,7 @@ std::vector<MessagePart> parse_content(const Json& content, std::size_t message_
             const auto text = item.find("text");
             if (text != item.end() && text->is_string()) {
                 part.text = text->get<std::string>();
-            } else if (profile != MessageJsonProfile::DeepSeek1214 ||
-                       (text != item.end() && !text->is_null())) {
+            } else if (profile != MessageJsonProfile::DeepSeek1214 || text != item.end()) {
                 throw std::invalid_argument("text content part must contain string text");
             }
         } else if (type == "image" || type == "image_url" || item.contains("image") ||
@@ -209,19 +208,32 @@ ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabl
     const auto content   = item.find("content");
     const Json* selected = content == item.end() ? nullptr : &*content;
     if (native_blocks) {
-        // encoding.py validates the original string even when nonempty user blocks shadow it.
-        if (selected != nullptr && selected->is_string() &&
-            selected->get_ref<const std::string&>().find("<｜deepseek_image｜>") !=
-                std::string::npos) {
-            throw std::invalid_argument("DeepSeek chat text cannot contain an image placeholder");
-        }
+        // The native encoder checks both sources for image placeholders before rendering.
+        const auto reject_image_placeholder = [](const Json& text) {
+            if (text.is_string() && text.get_ref<const std::string&>().find(
+                                        "<｜deepseek_image｜>") != std::string::npos) {
+                throw std::invalid_argument(
+                    "DeepSeek chat text cannot contain an image placeholder");
+            }
+        };
+        if (selected != nullptr) { reject_image_placeholder(*selected); }
         const auto blocks = item.find("content_blocks");
-        if (blocks != item.end() && !blocks->is_null() && !blocks->is_array()) {
-            throw std::invalid_argument("content_blocks must be an array");
-        }
-        if (blocks != item.end() && blocks->is_array() && !blocks->empty() &&
-            (message.role == ChatRole::User || selected == nullptr || !selected->is_string())) {
-            selected = &*blocks;
+        if (blocks != item.end() && !blocks->is_null()) {
+            if (!blocks->is_array()) {
+                throw std::invalid_argument("content_blocks must be an array");
+            }
+            for (const auto& block : *blocks) {
+                if (!block.is_object()) { continue; }
+                const auto text = block.find("text");
+                if (text != block.end()) { reject_image_placeholder(*text); }
+            }
+            const bool has_string = selected != nullptr && selected->is_string();
+            if (message.role == ChatRole::User && blocks->empty()) {
+                message.empty_user_blocks_fallback = has_string ? selected->get<std::string>() : "";
+                selected                           = nullptr;
+            } else if (!blocks->empty() && (message.role == ChatRole::User || !has_string)) {
+                selected = &*blocks;
+            }
         }
     }
     if (selected != nullptr) {
@@ -246,7 +258,8 @@ ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabl
         }
         message.tool_call_id = item.at("tool_call_id").get<std::string>();
     }
-    if (message.parts.empty() && message.tool_calls.empty()) {
+    if (message.parts.empty() && message.tool_calls.empty() &&
+        !message.empty_user_blocks_fallback) {
         throw std::invalid_argument("message " + std::to_string(index) + " has empty content");
     }
     return message;

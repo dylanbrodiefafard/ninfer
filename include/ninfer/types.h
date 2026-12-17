@@ -621,6 +621,9 @@ struct ChatMessage {
     std::string reasoning_content;
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;
+    // DeepSeek 1214 local user messages with explicit empty blocks have no parts. This
+    // string (possibly empty) is only rendered if the merged user turn still has no blocks.
+    std::optional<std::string> empty_user_blocks_fallback;
 };
 
 enum class ReasoningEffort : std::uint8_t {

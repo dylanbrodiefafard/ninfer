@@ -56,8 +56,9 @@ combined with Vision when both are selected at startup. The
 `--messages` accepts either a non-empty JSON message array or an object containing `messages`
 and an optional `tools` array. The standard message format requires `content`; text parts must
 contain a string `text`. For the DeepSeek 1214 checkpoint only, `content_blocks` is also accepted
-for text parts. Nonempty user blocks override `content`; empty blocks fall back to `content`.
-On other roles a `content` string takes precedence. DeepSeek joins text blocks with blank lines.
+for text parts. Consecutive user and tool messages merge their blocks first. Only if the merged
+list is empty does the first user message's `content` string render as a fallback. On other roles
+a `content` string takes precedence. DeepSeek joins text blocks with blank lines.
 Use separate `tool` roles with `tool_call_id` for tool results; user arrays mixing native
 `tool_result` blocks with text are not accepted. See the [DeepSeek frontend contract](maintainer/deepseek-v4.1-flash-artifact.md#checkpoint-frontend-profiles)
 for image placeholder and grounding rules.

@@ -87,6 +87,13 @@ std::vector<fi::EncoderMessage> encoder_messages(std::vector<ChatMessage> messag
             if (i != 0) { encoded.content += "\n\n"; }
             encoded.content += message.parts[i].text;
         }
+        auto& fallback = message.empty_user_blocks_fallback;
+        if (checkpoint == Checkpoint::V1214 && message.role == ChatRole::User &&
+            message.parts.empty() && fallback.has_value()) {
+            reject_image_placeholder(*fallback);
+            encoded.content           = std::move(*fallback);
+            encoded.empty_user_blocks = true;
+        }
         encoded.reasoning_content = std::move(message.reasoning_content);
         encoded.tool_calls        = std::move(message.tool_calls);
         encoded.tool_call_id      = std::move(message.tool_call_id);

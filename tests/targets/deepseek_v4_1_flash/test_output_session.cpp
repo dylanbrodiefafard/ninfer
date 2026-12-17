@@ -205,10 +205,29 @@ void check_chat_profiles(std::string_view vocabulary, const fi::Tokenizer& token
     auto next = messages;
     next.push_back({{"role", "system"}, {"content", "New task."}});
     verify(native, expected, parse(next, true, native_json), "reasoning-dropped");
-    verify(native, expected,
-           parse(Json::parse(R"([{"role":"user","content":"fallback","content_blocks":[]}])"),
-                 false, native_json),
+    const auto empty_blocks =
+        Json::parse(R"({"role":"user","content":"fallback","content_blocks":[]})");
+    verify(native, expected, parse(Json::array({empty_blocks}), false, native_json),
            "empty-blocks-fallback");
+    verify(native, expected,
+           parse(Json::array({empty_blocks, {{"role", "user"}, {"content", "second"}}}), false,
+                 native_json),
+           "empty-blocks-before-text");
+    auto empty_after_tool = messages;
+    empty_after_tool.push_back(empty_blocks);
+    // The official encoder leaves the last turn tool-result-only, retaining the same reasoning.
+    verify(native, expected, parse(empty_after_tool, true, native_json),
+           "tool-lists-and-grounded-reasoning");
+    verify(native, expected,
+           parse(Json::parse(R"([{"role":"user","content_blocks":[{"type":"text"}]}])"), false,
+                 native_json),
+           "missing-block-text");
+    reject(Json::parse(R"([{"role":"user","content_blocks":[{"type":"text","text":null}]}])"),
+           native_json, "must contain string text");
+    reject(
+        Json::parse(
+            R"([{"role":"assistant","content":"answer","content_blocks":[{"type":"text","text":"<｜deepseek_image｜>"}]},{"role":"user","content":"next"}])"),
+        native_json, "image placeholder");
     reject(
         Json::parse(
             R"([{"role":"user","content":"<｜deepseek_image｜>","content_blocks":[{"type":"text","text":"ignored"}]}])"),
