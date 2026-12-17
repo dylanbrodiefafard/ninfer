@@ -24,6 +24,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <optional>
 #include <span>
@@ -61,6 +62,21 @@ using Clock = std::chrono::steady_clock;
 
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+std::uint32_t dspark_ceiling(const EngineOptions& options) {
+    const char* fixed_k0 = std::getenv("NINFER_DEEPSEEK_FIXED_K0");
+    if (fixed_k0 != nullptr) {
+        const auto& spec = options.speculative;
+        if (std::string_view(fixed_k0) != "1" || spec.backend != SpeculativeBackend::DSpark ||
+            spec.adaptive_draft || spec.draft_tokens != 0) {
+            throw std::invalid_argument("NINFER_DEEPSEEK_FIXED_K0=1 requires DSpark without "
+                                        "--draft-tokens or --adaptive-draft");
+        }
+        // Keep DSpark's allocations and the expert placement identical to the wider arms.
+        return 0;
+    }
+    return options.speculative.draft_tokens == 0 ? kDsparkBlock : options.speculative.draft_tokens;
 }
 
 ProgramOptions program_options(const EngineOptions& options) {
@@ -316,9 +332,7 @@ public:
     Impl(const LoadedModel& model, const EngineOptions& options, DeviceContext& device_context)
         : device(device_context), capacity(options.max_context),
           dspark(options.speculative.backend == SpeculativeBackend::DSpark),
-          ceiling(options.speculative.draft_tokens == 0 ? kDsparkBlock
-                                                        : options.speculative.draft_tokens),
-          system_prompt_limit(options.kv_ram_system_prompts),
+          ceiling(dspark_ceiling(options)), system_prompt_limit(options.kv_ram_system_prompts),
           // Opened before the Program loads, so an unusable path fails fast.
           speculation_log(options.speculation_log_path.empty()
                               ? nullptr

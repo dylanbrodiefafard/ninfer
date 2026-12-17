@@ -7,6 +7,10 @@
 #include "artifact/reader.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_offload/expert_helper_placement.h"
+#    include "targets/deepseek_v4_1_flash/impl/runtime/decode_round_timing.h"
+
+#    include <iostream>
+#    include <sstream>
 #endif
 
 
@@ -1022,6 +1026,38 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
     }
     auto ownership = expert_ownership(plan_, helper_count_);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (DecodeRoundTiming::attribution_enabled()) {
+        if (adaptive || flex_pool != nullptr || helper_count_ != kMaxExpertHelpers ||
+            counts.size() != kRecords) {
+            throw std::invalid_argument("round attribution requires static pair placement");
+        }
+        std::ostringstream report;
+        report << "round-attribution-prior";
+        for (const auto count : counts) { report << ' ' << count; }
+        report << "\nround-attribution-owners ";
+        for (const auto tier : plan_.tiers) {
+            switch (tier) {
+            case ExpertTier::Device:
+                report << 'P';
+                break;
+            case ExpertTier::Helper:
+                report << 'H';
+                break;
+            case ExpertTier::ColdHelper:
+                report << 'C';
+                break;
+            case ExpertTier::Host:
+                report << 'R';
+                break;
+            }
+        }
+        report << "\nround-attribution-record-bytes";
+        for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+            report << ' ' << record_bytes(layer);
+        }
+        report << '\n';
+        std::clog << report.str();
+    }
     if (flex_pool != nullptr) {
         std::vector<FlexExtentRanges> ranges;
         ranges.reserve(flex_pool->flex_extent_count());
