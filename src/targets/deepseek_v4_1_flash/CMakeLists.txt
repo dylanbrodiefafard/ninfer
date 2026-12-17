@@ -1,3 +1,9 @@
+add_library(ninfer_deepseek_v4_1_flash_checkpoint STATIC impl/load/checkpoint.cpp)
+ninfer_internal_includes(ninfer_deepseek_v4_1_flash_checkpoint)
+target_include_directories(ninfer_deepseek_v4_1_flash_checkpoint PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/export)
+target_link_libraries(ninfer_deepseek_v4_1_flash_checkpoint PRIVATE ninfer_artifact)
+
 # The DeepSeek-V4.1-Flash frontend: tokenizer, chat encoding, reasoning effort, output semantics
 # and the constrained-output grammars. CPU only. The Engine's prompt and output-session vocabulary over it (export/,
 # impl/frontend/frontend.cpp) compiles into ninfer_engine, which owns the published-output type.
@@ -35,7 +41,7 @@ add_library(ninfer_deepseek_v4_1_flash STATIC
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash)
 target_link_libraries(ninfer_deepseek_v4_1_flash
   PUBLIC ninfer_artifact ninfer_core ninfer_ops ninfer_deepseek_v4_1_flash_engram
-         ninfer_expert_offload ninfer_speculation_log
+         ninfer_expert_offload ninfer_speculation_log ninfer_deepseek_v4_1_flash_checkpoint
   PRIVATE ninfer_target_startup)
 # R9700 expert helpers and legacy adaptive residency use the shared expert-offload runtime.
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)

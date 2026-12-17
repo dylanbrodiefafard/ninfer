@@ -34,7 +34,8 @@ struct TierHeader {
     std::string content_identity;
 };
 
-TierHeader parse_header(const PagedRowFile& file, const std::string& binding) {
+TierHeader parse_header(const PagedRowFile& file, const std::string& binding,
+                        Checkpoint checkpoint) {
     const std::array<std::uint8_t, kRowStorePageBytes> page = file.read_first_page();
     try {
         const auto* text = reinterpret_cast<const char*>(page.data());
@@ -55,6 +56,13 @@ TierHeader parse_header(const PagedRowFile& file, const std::string& binding) {
             throw std::runtime_error("artifact_binding " +
                                      json.at("artifact_binding").get<std::string>() +
                                      " does not match the artifact's " + binding);
+        }
+        const auto expected_digest = engram_source_sha256(checkpoint);
+        const auto digest          = json.at("source").at("sha256").get<std::string>();
+        if (digest != expected_digest) {
+            throw std::runtime_error("source SHA-256 " + digest + " does not match checkpoint " +
+                                     std::string(checkpoint_name(checkpoint)) + " (expected " +
+                                     std::string(expected_digest) + ")");
         }
         TierHeader header{
             .layout = PagedRowLayout{.rows              = kRows,
@@ -88,27 +96,43 @@ TierHeader parse_header(const PagedRowFile& file, const std::string& binding) {
     }
 }
 
-} // namespace
-
-EngramFeeder::EngramFeeder(const std::filesystem::path& tier, const std::string& binding,
-                           const EngramHash& hash, std::uint64_t ram_capacity_bytes,
-                           std::int32_t max_tokens)
-    : hash_(hash), max_tokens_(max_tokens),
-      staging_(static_cast<std::size_t>(kEngramLayers) * static_cast<std::size_t>(max_tokens) *
-               kEngramColumnBytes) {
+std::size_t staging_bytes(std::int32_t max_tokens) {
     if (max_tokens <= 0) {
         throw std::invalid_argument("Engram feeder: max_tokens must be positive");
     }
-    PagedRowFile file(tier);
-    TierHeader header{};
-    try {
-        header = parse_header(file, binding);
-    } catch (const std::runtime_error& error) {
-        throw std::runtime_error("Engram tier " + file.name() + ": " + error.what());
-    }
+    return static_cast<std::size_t>(kEngramLayers) * static_cast<std::size_t>(max_tokens) *
+           kEngramColumnBytes;
+}
+
+} // namespace
+
+struct EngramFeeder::OpenedTier {
+    PagedRowFile file;
+    TierHeader header;
+
+    OpenedTier(const std::filesystem::path& tier, const std::string& binding, Checkpoint checkpoint)
+        : file(tier), header([&] {
+              try {
+                  return parse_header(file, binding, checkpoint);
+              } catch (const std::runtime_error& error) {
+                  throw std::runtime_error("Engram tier " + file.name() + ": " + error.what());
+              }
+          }()) {}
+};
+
+EngramFeeder::EngramFeeder(const std::filesystem::path& tier, const std::string& binding,
+                           Checkpoint checkpoint, const EngramHash& hash,
+                           std::uint64_t ram_capacity_bytes, std::int32_t max_tokens)
+    : EngramFeeder(OpenedTier(tier, binding, checkpoint), hash, ram_capacity_bytes, max_tokens) {}
+
+EngramFeeder::EngramFeeder(OpenedTier tier, const EngramHash& hash,
+                           std::uint64_t ram_capacity_bytes, std::int32_t max_tokens)
+    : hash_(hash), max_tokens_(max_tokens), staging_(staging_bytes(max_tokens)) {
+    auto& header      = tier.header;
     content_identity_ = std::move(header.content_identity);
     store_            = std::make_unique<PagedRowStore>(
-        std::move(file), PagedRowStore::Options{.layout = header.layout, .io_threads = kIoThreads});
+        std::move(tier.file),
+        PagedRowStore::Options{.layout = header.layout, .io_threads = kIoThreads});
     if (ram_capacity_bytes > 0 && header.hot.entries > 0) {
         resident_rows_ = std::min(store_->resident_slots(ram_capacity_bytes), header.hot.entries);
         if (!store_->load_resident_ranked(header.hot, resident_rows_)) {

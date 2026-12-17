@@ -389,7 +389,8 @@ int main(int argc, char** argv) {
             prompt = engine.prepare_tokens(std::move(ids), false);
         } else {
             ninfer::PromptInput input = ninfer::product::prompt_from_messages(
-                messages_path, enable_thinking, enable_vision);
+                messages_path, enable_thinking, enable_vision,
+                ninfer::product::message_json_profile(weights));
             if (score_last_message) {
                 if (input.messages.size() < 2 ||
                     input.messages.back().role != ninfer::ChatRole::Assistant) {

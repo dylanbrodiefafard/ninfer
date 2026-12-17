@@ -34,7 +34,6 @@ import torch
 
 from tools.artifact.container import (
     Artifact,
-    ArtifactIdentity,
     ArtifactWriter,
     ResourceObject,
     ResourceSpec,
@@ -45,7 +44,8 @@ from tools.artifact.layouts import encode_direct
 from tools.convert.common.quantize import quantize_and_encode
 from tools.convert.common.safetensors import ShardReader
 
-from .inventory import HIDDEN, INTERMEDIATE, MODEL_ID, VOCAB, WEIGHTS_ID
+from .checkpoint import artifact_checkpoint
+from .inventory import HIDDEN, INTERMEDIATE, VOCAB
 
 STAGES = 3
 BASE_EXPERTS = 128
@@ -428,6 +428,18 @@ def _chunks(data: memoryview) -> Iterator[memoryview]:
 def append(base: Path, dspark_dir: Path, output: Path, checkpoint: str = "1017") -> None:
     if output.exists():
         raise FileExistsError(f"output already exists: {output}")
+    with Artifact.open(base) as source:
+        actual = artifact_checkpoint(source)
+        if actual != checkpoint:
+            raise ValueError(
+                f"base artifact checkpoint {actual} does not match --checkpoint {checkpoint}"
+            )
+        if any(obj.name.startswith("dspark/") for obj in source.objects):
+            raise ValueError("the base already contains a DSpark drafter")
+        _append(source, dspark_dir, output, checkpoint)
+
+
+def _append(source: Artifact, dspark_dir: Path, output: Path, checkpoint: str) -> None:
     torch.set_num_threads(8)
     validate_config(dspark_dir / "inference" / "config.json")
     shards = check_shards(dspark_dir, checkpoint)
@@ -436,30 +448,25 @@ def append(base: Path, dspark_dir: Path, output: Path, checkpoint: str = "1017")
     readers = [ShardReader.from_file(dspark_dir / name) for name, _ in SHARDS]
     try:
         check_inventory(readers, kept)
-        with Artifact.open(base) as source:
-            if source.identity != ArtifactIdentity(MODEL_ID, WEIGHTS_ID):
-                raise ValueError("the base must be deepseek-v4.1-flash/gsq-rco-coder")
-            if any(obj.name.startswith("dspark/") for obj in source.objects):
-                raise ValueError("the base already contains a DSpark drafter")
-            specs = [
-                ResourceSpec(obj.name, obj.encoding, obj.bytes)
-                if isinstance(obj, ResourceObject)
-                else TensorSpec(obj.name, obj.shape, obj.format, obj.layout)
-                for obj in source.objects
-            ]
-            specs.extend(plan.spec for plan in plans)
-            output.parent.mkdir(parents=True, exist_ok=True)
-            with ArtifactWriter(output, source.identity, specs) as writer:
-                for obj in source.objects:
-                    writer.write(obj.name, _chunks(source.payload(obj)))
-                for plan in plans:
-                    writer.write(plan.spec.name, payload(plan, readers, kept))
-                    print(plan.spec.name, flush=True)
+        specs = [
+            ResourceSpec(obj.name, obj.encoding, obj.bytes)
+            if isinstance(obj, ResourceObject)
+            else TensorSpec(obj.name, obj.shape, obj.format, obj.layout)
+            for obj in source.objects
+        ]
+        specs.extend(plan.spec for plan in plans)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with ArtifactWriter(output, source.identity, specs) as writer:
+            for obj in source.objects:
+                writer.write(obj.name, _chunks(source.payload(obj)))
+            for plan in plans:
+                writer.write(plan.spec.name, payload(plan, readers, kept))
+                print(plan.spec.name, flush=True)
     finally:
         for reader in readers:
             reader.close()
     report = {
-        "base": str(base.resolve()),
+        "base": str(source.path.resolve()),
         "checkpoint": checkpoint,
         "dspark_dir": str(dspark_dir.resolve()),
         "shards": shards,

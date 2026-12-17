@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/targets/deepseek_v4_1_flash/checkpoint.h"
+
 // The DeepSeek-V4.1-Flash frontend vocabulary of the Engine's ConcurrentExecutor: prepared prompts
 // (the native chat encoding, plans/deepseek-v4.1-flash.md Section 2.4), output sessions (reasoning,
 // content and DSML tool calls, stops, the reasoning-token budget, constrained output), the
@@ -221,7 +223,7 @@ public:
 
     // The artifact's frontend/bpe_vocabulary.json; std::invalid_argument when it is not this
     // identity's vocabulary.
-    explicit Frontend(std::string_view bpe_vocabulary_json);
+    Frontend(std::string_view bpe_vocabulary_json, Checkpoint checkpoint);
 
     /**
      * Renders and tokenizes a chat (render_chat_prompt, client text as literal spans): thinking
@@ -294,6 +296,7 @@ public:
     }
 
 private:
+    Checkpoint checkpoint_;
     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer_;
     // Shared by copies; compilation is serialized inside it.
     std::shared_ptr<frontend_internal::TokenGrammarCompiler> grammar_;

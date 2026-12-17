@@ -390,8 +390,9 @@ int main(int argc, char** argv) {
         ninfer::PromptInput input =
             cli.messages_path.empty()
                 ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)
-                : ninfer::product::prompt_from_messages(cli.messages_path, cli.enable_thinking,
-                                                        cli.enable_vision);
+                : ninfer::product::prompt_from_messages(
+                      cli.messages_path, cli.enable_thinking, cli.enable_vision,
+                      ninfer::product::message_json_profile(cli.artifact_path));
         input.options.reasoning_effort = cli.reasoning_effort;
         if (cli.json_object || !cli.json_schema_path.empty() || !cli.grammar_path.empty()) {
             ninfer::OutputConstraint constraint;

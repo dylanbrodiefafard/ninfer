@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/targets/deepseek_v4_1_flash/checkpoint.h"
+
 // Loads a deepseek-v4.1-flash/gsq-rco-coder .ninfer artifact
 // (docs/maintainer/deepseek-v4.1-flash-artifact.md) into the storage behind a ModelView.
 
@@ -65,6 +67,8 @@ public:
 
     [[nodiscard]] const ModelView& view() const noexcept { return view_; }
 
+    [[nodiscard]] Checkpoint checkpoint() const noexcept { return checkpoint_; }
+
     [[nodiscard]] const EngramHash& engram_hash() const noexcept { return engram_hash_; }
 
     // The content identity an Engram tier file must name as its artifact_binding.
@@ -83,6 +87,7 @@ private:
     LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                 artifact::LoadProgress* progress, BoundModel bound);
 
+    Checkpoint checkpoint_;
     artifact::MaterializedArtifact dense_;
     ModelView view_{};
     EngramHash engram_hash_;

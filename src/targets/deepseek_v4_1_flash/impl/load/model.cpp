@@ -412,7 +412,8 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                          artifact::LoadProgress* progress, BoundModel bound)
-    : dense_(artifact::materialize(reader, bound.plan, device, progress)),
+    : checkpoint_(artifact_checkpoint(reader)),
+      dense_(artifact::materialize(reader, bound.plan, device, progress)),
       engram_hash_(std::move(bound.token_map), bound.multipliers, bound.head_sizes,
                    bound.head_offsets),
       experts_(std::move(bound.experts)) {

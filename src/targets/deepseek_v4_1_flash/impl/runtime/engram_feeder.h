@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/targets/deepseek_v4_1_flash/checkpoint.h"
+
 // The Engram row feeder (plans/deepseek-v4.1-flash.md Section 4.4): the host hash of each column's
 // 48 table rows (24 per Engram layer), gathered from the external IQ4_NL tier file through the
 // core row store with an optional RAM tier of its highest-ranked rows, staged in pinned host
@@ -31,9 +33,9 @@ namespace ninfer::targets::deepseek_v4_1_flash {
  *
  * Construction reads the header page (docs/maintainer/deepseek-v4.1-flash-artifact.md Section 7)
  * and requires the documented format, version, codec and geometry, a body that fits the file, and
- * an `artifact_binding` equal to `binding` (LoadedModel::engram_binding), so a table built for
- * other hash constants is rejected before any row is read; violations throw std::runtime_error
- * naming the file. With ram_capacity_bytes > 0 it then loads the first
+ * the model's addressing `binding` and checkpoint's source SHA-256. A mismatched table is
+ * rejected before CUDA allocation or row reads, with a std::runtime_error naming the file. With
+ * ram_capacity_bytes > 0 it then loads the first
  * min(PagedRowStore::resident_slots(ram_capacity_bytes), hot rows) entries of the hot-row section
  * as the resident tier (one sequential read). The hash is borrowed and must outlive the object.
  *
@@ -45,7 +47,8 @@ namespace ninfer::targets::deepseek_v4_1_flash {
 class EngramFeeder {
 public:
     EngramFeeder(const std::filesystem::path& tier, const std::string& binding,
-                 const EngramHash& hash, std::uint64_t ram_capacity_bytes, std::int32_t max_tokens);
+                 Checkpoint checkpoint, const EngramHash& hash, std::uint64_t ram_capacity_bytes,
+                 std::int32_t max_tokens);
 
     EngramFeeder(const EngramFeeder&)            = delete;
     EngramFeeder& operator=(const EngramFeeder&) = delete;
@@ -88,6 +91,10 @@ public:
     [[nodiscard]] const std::string& content_identity() const noexcept { return content_identity_; }
 
 private:
+    struct OpenedTier;
+    EngramFeeder(OpenedTier tier, const EngramHash& hash, std::uint64_t ram_capacity_bytes,
+                 std::int32_t max_tokens);
+
     struct Gather {
         EngramFeeder* feeder;
         std::size_t rows_per_module;

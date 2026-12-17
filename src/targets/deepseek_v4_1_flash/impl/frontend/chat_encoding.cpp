@@ -53,6 +53,8 @@ constexpr std::string_view kResponseFormatHead =
 // request and never encodes as an added token, except for native assistant grounding markers.
 class PromptBuilder {
 public:
+    explicit PromptBuilder(Checkpoint checkpoint) : checkpoint_(checkpoint) {}
+
     PromptBuilder& framing(std::string_view text) {
         prompt_.text.append(text);
         return *this;
@@ -73,6 +75,7 @@ public:
     // Only these markers can be passed back as added tokens in historical assistant text
     // and DSML arguments. Other spellings, including turn and DSML controls, stay literal.
     PromptBuilder& assistant_text(std::string_view text) {
+        if (checkpoint_ == Checkpoint::V1017) { return literal(text); }
         constexpr std::array<std::string_view, 8> grounding{
             "<｜polygon｜>", "<｜/polygon｜>", "<｜point｜>", "<｜/point｜>",
             "<｜box｜>",     "<｜/box｜>",     "<｜ref｜>",   "<｜/ref｜>",
@@ -98,6 +101,7 @@ public:
     [[nodiscard]] RenderedPrompt take() { return std::move(prompt_); }
 
 private:
+    Checkpoint checkpoint_;
     RenderedPrompt prompt_;
 };
 
@@ -266,11 +270,15 @@ std::vector<Merged> merge_messages(std::span<const EncoderMessage> messages) {
     std::vector<Merged> merged;
     for (const EncoderMessage& message : messages) {
         if (message.role == MessageRole::Tool || message.role == MessageRole::User) {
-            Block block{message.role == MessageRole::Tool, message.content, message.tool_call_id};
-            if (!merged.empty() && merged.back().role == MessageRole::User) {
-                merged.back().blocks.push_back(std::move(block));
-            } else {
-                merged.push_back(Merged{.role = MessageRole::User, .blocks = {std::move(block)}});
+            if (merged.empty() || merged.back().role != MessageRole::User) {
+                // Only the first message can supply the fallback for an empty merged list.
+                merged.push_back(
+                    Merged{.role    = MessageRole::User,
+                           .content = message.empty_user_blocks ? message.content : ""});
+            }
+            if (!message.empty_user_blocks) {
+                merged.back().blocks.push_back(Block{message.role == MessageRole::Tool,
+                                                     message.content, message.tool_call_id});
             }
             continue;
         }
@@ -316,9 +324,11 @@ void sort_tool_results(std::vector<Merged>& messages) {
     }
 }
 
-// A merged user turn: its text and tool-result blocks, "\n\n" apart.
+// A merged user turn: its text and tool-result blocks, "\n\n" apart, or the first message's
+// fallback string if no blocks survived the merge.
 void render_user_turn(PromptBuilder& out, const Merged& message) {
     out.framing(kUser);
+    if (message.blocks.empty()) { out.literal(message.content); }
     for (std::size_t block = 0; block < message.blocks.size(); ++block) {
         if (block != 0) { out.framing("\n\n"); }
         if (message.blocks[block].tool_result) {
@@ -340,7 +350,7 @@ void render_generation_header(PromptBuilder& out, bool open_reasoning) {
 std::ptrdiff_t last_user_index(const std::vector<Merged>& messages) {
     for (auto index = static_cast<std::ptrdiff_t>(messages.size()) - 1; index >= 0; --index) {
         const Merged& message = messages[static_cast<std::size_t>(index)];
-        if (message.role == MessageRole::User &&
+        if (message.role == MessageRole::User && !message.blocks.empty() &&
             std::none_of(message.blocks.begin(), message.blocks.end(),
                          [](const Block& block) { return !block.tool_result; })) {
             continue;
@@ -379,7 +389,7 @@ RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
     const bool drop_thinking       = options.drop_thinking && options.tools.empty();
     const std::ptrdiff_t last_user = last_user_index(full);
 
-    PromptBuilder prompt;
+    PromptBuilder prompt(options.checkpoint);
     prompt.framing(kBos);
     for (std::size_t index = 0; index < full.size(); ++index) {
         const Merged& message = full[index];
@@ -437,11 +447,11 @@ RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
 
 RenderedPrompt render_recovery_suffix(bool reasoning_open, std::span<const ToolCall> closing_calls,
                                       std::span<const EncoderMessage> following,
-                                      ThinkingMode thinking) {
+                                      ThinkingMode thinking, Checkpoint checkpoint) {
     if (following.empty()) {
         throw std::invalid_argument("a recovery suffix needs a turn after the closed one");
     }
-    PromptBuilder suffix;
+    PromptBuilder suffix(checkpoint);
     // The open turn closes as an assistant turn with empty reasoning and content.
     if (reasoning_open) { suffix.framing(kThinkClose); }
     if (!closing_calls.empty()) { render_tool_calls(suffix, closing_calls); }
