@@ -15,11 +15,14 @@ Use one input kind; token counts and distinct served-round lookups are not mixed
 - `--calibration DIR --kept-experts PATH`: 1214 teacher-forced pruned counts at every
   position (one column per position), joined by source expert ID to the packed keep order.
   There is no served-round deduplication or recency weighting.
+- `--generated-routing SUMMARY`: the 1214 pruned routing-pass summary. Only rows predicting
+  assistant reasoning, visible text or a tool call are compiled, in the summary's packed keep
+  order. The result is also a one-column teacher-forced prior.
 
 The header holds count[layer][expert]. The counts are placement policy only, not model weights.
 
     python3 -I tools/convert/deepseek_v4_1_flash/route_counts.py \
-        (--dump DIR ... | --profile PATH ... | --calibration DIR --kept-experts PATH) \
+        (--dump DIR ... | --profile PATH ... | --generated-routing SUMMARY) \
         --output src/targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h
 """
 
@@ -41,6 +44,9 @@ IDENTITY = {"model_id": "deepseek-v4.1-flash", "weights_id": "gsq-rco-coder"}
 SNAPSHOT = re.compile(r"routes-(\d+)-(\d+)\.json")
 UINT64_MAX = (1 << 64) - 1
 WEIGHT_SCALE = 1 << 32
+GENERATED_ROLES = ("assistant_reasoning", "assistant_text", "assistant_tool_call")
+ROLES = ("non_generated", *GENERATED_ROLES)
+RoutingPass = dict[str, tuple[int, list[int]]]
 
 
 def read_dump(directory: Path) -> tuple[list[int], str, int]:
@@ -156,17 +162,70 @@ def read_calibration(directory: Path, keep_path: Path) -> tuple[list[int], list[
     return counts, kept, sources
 
 
+def read_generated_routing(path: Path) -> tuple[list[RoutingPass], list[int]]:
+    """Validate counts and their packed-slot binding before selecting generated roles."""
+    summary = json.loads(path.read_text())
+    routing = summary["routing"]
+    if summary["status"] != "complete" or routing["version"] != 1:
+        raise ValueError(f"{path}: expected a complete version-1 routing summary")
+    keep = routing["kept_experts"]
+    if len(keep) != LAYERS or any(
+        len(ids) != EXPERTS
+        or any(type(i) is not int or not 0 <= i < SOURCE_EXPERTS for i in ids)
+        or sorted(set(ids)) != ids
+        for ids in keep
+    ):
+        raise ValueError(f"{path}: invalid packed keep IDs")
+    passes = []
+    for sweep in routing["passes"]:
+        if set(sweep) != set(ROLES):
+            raise ValueError(f"{path}: unexpected routing roles")
+        roles = {}
+        for role in ROLES:
+            n = sweep[role]["positions"]
+            rows = sweep[role]["counts_by_source_expert"]
+            if type(n) is not int or n < 0 or len(rows) != LAYERS:
+                raise ValueError(f"{path}: invalid {role} position count or layer count")
+            counts = []
+            for row, ids in zip(rows, keep, strict=True):
+                if len(row) != SOURCE_EXPERTS or any(
+                    type(c) is not int or not 0 <= c <= n for c in row
+                ):
+                    raise ValueError(f"{path}: invalid {role} expert counts")
+                packed = [row[i] for i in ids]
+                if sum(packed) != sum(row) or sum(packed) != n * TOPK:
+                    raise ValueError(f"{path}: expected six kept routes per {role} position")
+                counts.extend(packed)
+            roles[role] = n, counts
+        passes.append(roles)
+    if not passes or sum(n for sweep in passes for n, _ in sweep.values()) != summary["tokens"]:
+        raise ValueError(f"{path}: route counts do not cover the sample")
+    return passes, [i for ids in keep for i in ids]
+
+
+def generated_counts(passes: list[RoutingPass]) -> tuple[int, list[int]]:
+    n = sum(sweep[role][0] for sweep in passes for role in GENERATED_ROLES)
+    counts = [
+        sum(hits)
+        for hits in zip(
+            *(sweep[role][1] for sweep in passes for role in GENERATED_ROLES), strict=True
+        )
+    ]
+    return n, counts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dump", type=Path, action="append", default=[])
     parser.add_argument("--profile", type=Path, action="append", default=[])
     parser.add_argument("--profile-half-life-hours", type=float, default=24)
     parser.add_argument("--calibration", type=Path)
+    parser.add_argument("--generated-routing", type=Path)
     parser.add_argument("--kept-experts", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if sum(map(bool, (args.dump, args.profile, args.calibration))) != 1:
-        parser.error("give one of --dump, --profile or --calibration")
+    if sum(map(bool, (args.dump, args.profile, args.calibration, args.generated_routing))) != 1:
+        parser.error("give one of --dump, --profile, --calibration or --generated-routing")
     if bool(args.calibration) != bool(args.kept_experts):
         parser.error("--calibration and --kept-experts must be given together")
 
@@ -188,6 +247,15 @@ def main() -> None:
             counts, kept, sources = read_calibration(args.calibration, args.kept_experts)
         except (ValueError, OSError, KeyError, TypeError) as error:
             parser.error(str(error))
+    if args.generated_routing:
+        try:
+            passes, kept = read_generated_routing(args.generated_routing)
+            positions, counts = generated_counts(passes)
+            if not positions or max(counts) > UINT64_MAX:
+                raise ValueError("generated positions must contribute nonzero uint64 counts")
+            sources = [f"// {args.generated_routing}: {positions} assistant-generated positions"]
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            parser.error(str(error))
     recipe = " ".join(
         ["python3 -I tools/convert/deepseek_v4_1_flash/route_counts.py"]
         + [f"--dump {shlex.quote(str(d))}" for d in args.dump]
@@ -199,6 +267,11 @@ def main() -> None:
                 f"--kept-experts {shlex.quote(str(args.kept_experts))}",
             ]
             if args.calibration
+            else []
+        )
+        + (
+            [f"--generated-routing {shlex.quote(str(args.generated_routing))}"]
+            if args.generated_routing
             else []
         )
         + [f"--output {shlex.quote(str(args.output))}"]
