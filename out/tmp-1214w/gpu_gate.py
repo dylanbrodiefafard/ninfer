@@ -35,16 +35,25 @@ SERVERS = {
     "B": BUILD / "apps/ninfer-serve",
 }
 ART = Path("/ai/deepseek-v4.1-flash-ninfer")
-DRY = Path("/ai/deepseek-v4.1-flash-1214-ninfer")
+CAL1 = Path("/models/deepseek-v4.1-flash-1214-cal1")
+ENGRAM_1214 = Path(
+    "/ai/deepseek-v4.1-flash-1214-ninfer/engram/deepseek-v4.1-flash-1214-engram-iq4nl.bin"
+)
+# Arm B is the calibrated 1214 set (1214 keep list and 1214 imatrix; out/tmp-1214c/RUN.md).
 ASSETS = {
     "A": (
         ART / "deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer",
         ART / "deepseek-v4.1-engram-iq4nl.bin",
     ),
     "B": (
-        DRY / "dry/deepseek-v4.1-flash-1214-dry-dspark.ninfer",
-        DRY / "engram/deepseek-v4.1-flash-1214-engram-iq4nl.bin",
+        CAL1 / "deepseek-v4.1-flash-1214-cal1-dspark.ninfer",
+        ENGRAM_1214,
     ),
+}
+# Exact byte sizes guard against a partial or wrong publication.
+ASSET_BYTES = {
+    "A": (76_478_166_016, 129_530_646_528),
+    "B": (76_478_166_016, 129_530_646_528),
 }
 ENGINE_CASE = "ninfer_deepseek_v4_1_flash_engine_real_test"
 HELPERS = ("0000:03:00.0", "0000:16:00.0")
@@ -159,7 +168,7 @@ def check_inputs():
         if cache.get(key) != value:
             raise RuntimeError(f"{BUILD}: {key} must be {value}; see RUN.md")
     for arm, pair in ASSETS.items():
-        for path, size in zip(pair, (76_478_166_016, 129_530_646_528), strict=True):
+        for path, size in zip(pair, ASSET_BYTES[arm], strict=True):
             if not path.is_file() or not os.access(path, os.R_OK) or path.stat().st_size != size:
                 raise RuntimeError(f"wrong size or unreadable artifact: {path}")
         help_text = subprocess.check_output([SERVERS[arm], "--help"], text=True, timeout=5)
