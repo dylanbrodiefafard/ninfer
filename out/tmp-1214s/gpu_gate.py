@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import ctypes
+import hashlib
 import http.client
 import json
 import math
@@ -46,11 +47,14 @@ ASSETS = {
         ENGRAM_1214,
     ),
 }
-# Exact byte sizes guard against a partial or wrong publication.
+# Byte sizes detect truncated inputs; they do not distinguish the dry and cal1 builds.
 ASSET_BYTES = {
     "A": (76_478_166_016, 129_530_646_528),
     "B": (76_478_166_016, 129_530_646_528),
 }
+# Published cal1 kept-experts.json (calibration-1m-12170234 router weight mass),
+# encoded as the artifact's layer-major little-endian I32 tensor.
+CAL1_KEEP_SHA256 = "a489b87c3403f9ab0b625b04d74f2ead7f661cd85ec1dd317c9f8ae8a5ec5393"
 HOT, COLD = "0000:03:00.0", "0000:16:00.0"
 LOCK_NAMES = {"ninfer-gpu-queue.lock", "gpu.lock"}
 VISIBILITY = {
@@ -86,6 +90,9 @@ CELLS = tuple(
     for rows, budget in ((1, 2048), (4, 768), (12, 512))
 )
 LAYERS, EXPERTS, ROUTES = 40, 192, 6
+MIN_MATCHED_ROUNDS = 32  # Per physical shape, in each arm and both banks.
+MIN_MATCHED_COVERAGE = 0.60  # Fraction of each diagnostic's forwards.
+MAX_MIX_DISTANCE = 0.20  # Total variation between diagnostic and speed (C,K) mixes.
 PRIOR_FILE = "src/targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h"
 TIMING_ENV = "NINFER_DEEPSEEK_ROUND_TIMING"
 
@@ -108,6 +115,8 @@ def key(cell):
 
 
 def server_args(arm, work, model):
+    # Execution settings are shared. Only the executable and artifacts, private log paths,
+    # and the per-server readiness identity differ between invocations.
     weights, engram = ASSETS[arm]
     return [
         str(SERVERS[arm]),
@@ -222,7 +231,7 @@ def ready(pid_watch, model, seconds=600):
     raise RuntimeError("owned server exited or did not become ready; see server.log")
 
 
-def kept_ids(path):
+def kept_ids(path, expected_sha256=None):
     # Read only the v2 directory and the tiny I32 keep tensor, not the weight payloads.
     with path.open("rb") as stream:
         magic, size = struct.unpack("<8sQ", stream.read(16))
@@ -240,7 +249,10 @@ def kept_ids(path):
             raise RuntimeError(f"{path}: unexpected keep tensor")
         payload_start = (16 + size + 4095) // 4096 * 4096
         stream.seek(payload_start + tensor["offset"])
-        flat = struct.unpack(f"<{LAYERS * EXPERTS}i", stream.read(tensor["bytes"]))
+        payload = stream.read(tensor["bytes"])
+        if expected_sha256 is not None and hashlib.sha256(payload).hexdigest() != expected_sha256:
+            raise RuntimeError(f"{path}: kept-experts SHA-256 does not match cal1")
+        flat = struct.unpack(f"<{LAYERS * EXPERTS}i", payload)
     result = [flat[i : i + EXPERTS] for i in range(0, len(flat), EXPERTS)]
     if any(tuple(sorted(set(row))) != row or row[0] < 0 or row[-1] >= 384 for row in result):
         raise RuntimeError(f"{path}: invalid source expert IDs")
@@ -253,7 +265,10 @@ def prior_inputs():
     if len(prior) != LAYERS * EXPERTS:
         raise RuntimeError("unexpected compiled prior shape")
     counts = [prior[i : i + EXPERTS] for i in range(0, len(prior), EXPERTS)]
-    return counts, {arm: kept_ids(pair[0]) for arm, pair in ASSETS.items()}
+    return counts, {
+        "A": kept_ids(ASSETS["A"][0]),
+        "B": kept_ids(ASSETS["B"][0], CAL1_KEEP_SHA256),
+    }
 
 
 def prior_displacement(prior, kept):
@@ -325,7 +340,7 @@ def check_inputs():
     if sum(STAGES.values()) + 30 >= TOTAL_SECONDS:
         raise RuntimeError("stage budgets leave no room for idle preflight and handoff")
     print(
-        f"Offline preflight passed: {len(CELLS)} cells/leg, port {PORT}; "
+        f"Offline preflight passed: cal1 keep SHA-256 verified; {len(CELLS)} cells/leg, port {PORT}; "
         f"{total['shared_ids']}/{displacement['slots']} shared expert IDs, "
         f"{total['same_slot']} unchanged slots, "
         f"{displacement['misassigned_prior_mass_fraction']:.2%} displaced prior mass, "
@@ -593,9 +608,11 @@ def prior_fit(prior, kept, arm, counts):
     }
 
 
-def helper_shares(log):
+def helper_shares(log, expected_rounds):
     # The ledger reports mean helper assignments per valid timed forward by physical shape.
     # Each forward routes 6 jobs per physical column per layer, including helper-mode padding.
+    if "round-timing report failed:" in log:
+        raise RuntimeError("server failed to write its round-timing report")
     banks = {"hot": {}, "cold": {}}
     bank = None
     for line in log.splitlines():
@@ -604,7 +621,13 @@ def helper_shares(log):
         elif line.startswith("round-timing rows="):
             fields = dict(re.findall(r"([\w-]+)=([^ ]+)", line))
             shape = tuple(int(fields[name]) for name in ("rows", "width", "split"))
-            if bank not in banks or shape in banks[bank] or fields["helper"] != "1":
+            rows, width, split = shape
+            if (
+                bank not in banks
+                or shape in banks[bank]
+                or fields["helper"] != "1"
+                or not (1 <= rows <= 16 and 1 <= width <= 6 and split in (0, 1))
+            ):
                 raise RuntimeError("unexpected helper timing report")
             banks[bank][shape] = fields
     if not banks["hot"] or banks["hot"].keys() != banks["cold"].keys():
@@ -635,6 +658,13 @@ def helper_shares(log):
             }
         if len(forwards) != 1:
             raise RuntimeError("helper ledgers disagree on submitted rounds")
+    # The final route profile covers every counted forward, including startup warmup.
+    for bank, total in totals.items():
+        observed = total["valid"] + total["invalid"]
+        if observed != expected_rounds:
+            raise RuntimeError(
+                f"{bank} timing ledger covers {observed} of {expected_rounds} counted forwards"
+            )
     shares = {bank: ratio(t["routes"], t["jobs"]) for bank, t in totals.items()}
     combined = sum(shares.values()) if not any(t["invalid"] for t in totals.values()) else None
     if combined is not None and not 0 <= combined <= 1.00001:
@@ -706,7 +736,7 @@ def serve(work, arm, cells, locks, stop_by, *, diagnostic=False):
     if diagnostic:
         (entry,) = summary.values()
         entry["routing"] = route
-        entry["helpers"] = helper_shares((work / "server.log").read_text())
+        entry["helpers"] = helper_shares((work / "server.log").read_text(), route["rounds"])
         # The diagnostic timers alter execution. Never feed these wall samples into the verdict.
         del entry["wall_tok_s"], entry["wall_seconds"]
     dump(work / "route-total.json", route)
@@ -753,16 +783,11 @@ def arm_summary(samples):
     }
 
 
-def compare(directory):
+def compare_speed(directory):
     legs = {leg: read_json(directory / leg / "summary.json") for leg in LEGS}
     keys = {key(cell) for cell in CELLS}
     if any(summary.keys() != keys for summary in legs.values()):
         raise RuntimeError("incomplete ABBA")
-    diagnostic = {}
-    for stage in ROUTE_STAGES:
-        path = directory / stage / "summary.json"
-        if path.exists():
-            diagnostic[stage[-1]] = read_json(path)
     result = {}
     for name in sorted(keys):
         samples = {leg: summary[name] for leg, summary in legs.items()}
@@ -783,32 +808,103 @@ def compare(directory):
             drift[arm] = max(rates) / min(rates)
             if drift[arm] > 1.10:
                 issues.append(f"{arm}: within-arm wall drift over 10%")
-        evidence = {arm: data[name] for arm, data in diagnostic.items()}
-        routing_comparable = len(evidence) == 2 and all(
-            not cell["issues"]
-            and cell["helpers"]["combined_route_share"] is not None
-            and cell["prompt_by_seed"] == samples[f"{arm}1"]["prompt_by_seed"]
-            and abs(cell["output_tokens"] / samples[f"{arm}1"]["output_tokens"] - 1) <= 0.05
-            for arm, cell in evidence.items()
-        )
-        if routing_comparable:
-            routing_comparable = evidence["A"]["prompt_by_seed"] == evidence["B"][
-                "prompt_by_seed"
-            ] and (abs(evidence["B"]["output_tokens"] / evidence["A"]["output_tokens"] - 1) <= 0.05)
         result[name] = {
             "speed_comparable": not issues,
             "speed_pass": not issues and min(ratios) >= 0.97,
             "b_over_a": ratios,
             "wall_drift_ratio": drift,
             "issues": issues,
-            "routing_comparable": routing_comparable,
             "arms": arms,
             "legs": samples,
-            "routing_diagnostic": evidence,
         }
+        print(f"{name}: B/A={ratios}, drift={drift} {issues}", flush=True)
+    dump(directory / "speed-comparison.json", result)
+
+
+def mix_distance(left, right):
+    # Normalize by forwards, not tokens: adaptive width and occupancy change tokens per round.
+    a, b = sum(left.values()), sum(right.values())
+    if not a or not b:
+        return None
+    return (
+        math.fsum(
+            abs(left.get(shape, 0) / a - right.get(shape, 0) / b)
+            for shape in left.keys() | right.keys()
+        )
+        / 2
+    )
+
+
+def routing_comparison(evidence, samples):
+    issues, matched, coverage, distances = [], [], {}, {}
+    # Aggregate helper shares and miss MB/round describe the observed workloads only.
+    # Compare placement and service in the physical shapes with support on both sides.
+    supported = {}
+    for arm, cell in evidence.items():
+        issues.extend(f"route-{arm}: {issue}" for issue in cell["issues"])
+        helpers = cell["helpers"]
+        if helpers["combined_route_share"] is None:
+            issues.append(f"route-{arm}: invalid helper timing")
+        supported[arm] = {
+            shape: rounds
+            for shape, sides in helpers["by_c_k_split"].items()
+            if (rounds := min(side["valid_rounds"] for side in sides.values()))
+            >= MIN_MATCHED_ROUNDS
+        }
+        first_leg = samples[f"{arm}1"]
+        if cell["prompt_by_seed"] != first_leg["prompt_by_seed"]:
+            issues.append(f"route-{arm}/{arm}1: prompt tokens differ by seed")
+        if (
+            not first_leg["output_tokens"]
+            or abs(cell["output_tokens"] / first_leg["output_tokens"] - 1) > 0.05
+        ):
+            issues.append(f"route-{arm}/{arm}1: output counts differ by more than 5%")
+        mix = cell["speculation"]["c_k_distribution"]
+        for pair in (1, 2):
+            leg = f"{arm}{pair}"
+            distance = mix_distance(mix, samples[leg]["speculation"]["c_k_distribution"])
+            distances[leg] = distance
+            if distance is None or distance > MAX_MIX_DISTANCE:
+                issues.append(
+                    f"route-{arm}/{leg}: diagnostic (C,K) mix does not represent speed leg"
+                )
+    if len(evidence) != 2:
+        issues.append("missing paired routing diagnostics")
+    else:
+        a, b = evidence["A"], evidence["B"]
+        if a["prompt_by_seed"] != b["prompt_by_seed"]:
+            issues.append("routing diagnostics: prompt tokens differ by seed")
+        if not a["output_tokens"] or abs(b["output_tokens"] / a["output_tokens"] - 1) > 0.05:
+            issues.append("routing diagnostics: output counts differ by more than 5%")
+        matched = sorted(supported["A"].keys() & supported["B"].keys())
+        for arm, cell in evidence.items():
+            coverage[arm] = (
+                sum(supported[arm][shape] for shape in matched) / cell["routing"]["rounds"]
+            )
+            if coverage[arm] < MIN_MATCHED_COVERAGE:
+                issues.append(f"route-{arm}: insufficient matched physical shape coverage")
+    return {
+        "routing_comparable": not issues,
+        "routing_issues": issues,
+        "routing_matched_c_k_split": matched,
+        "routing_matched_forward_fraction": coverage,
+        "routing_mix_distance_by_leg": distances,
+        "routing_diagnostic": evidence,
+    }
+
+
+def compare(directory):
+    result = read_json(directory / "speed-comparison.json")
+    diagnostic = {}
+    for stage in ROUTE_STAGES:
+        path = directory / stage / "summary.json"
+        if path.exists():
+            diagnostic[stage[-1]] = read_json(path)
+    for name, cell in result.items():
+        evidence = {arm: data[name] for arm, data in diagnostic.items() if name in data}
+        cell.update(routing_comparison(evidence, cell["legs"]))
         print(
-            f"{name}: B/A={ratios}, drift={drift}, comparable routing={routing_comparable} "
-            f"{issues}",
+            f"{name}: comparable routing={cell['routing_comparable']} {cell['routing_issues']}",
             flush=True,
         )
     dump(directory / "comparison.json", result)
@@ -916,6 +1012,8 @@ def supervise(deadline, control, skipped):
             continue
         if not run(name, min(deadline, time.monotonic() + seconds)):
             raise RuntimeError(f"{name} failed; see {directory}")
+        if name == LEGS[-1] and "compare" not in skipped:
+            compare_speed(directory)
 
 
 def launch(live, skipped):
