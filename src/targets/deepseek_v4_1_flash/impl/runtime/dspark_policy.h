@@ -65,6 +65,8 @@ dspark_kv_timing_sample(std::uint64_t disk_restore_ticket, bool copy_stream_busy
 struct DsparkRoundTiming {
     double forward_seconds               = 0.0;
     double settlement_seconds            = 0.0;
+    double draft_seconds                 = 0.0;
+    std::uint64_t graph_preparations     = 0;
     runtime::AdaptiveTimingSample sample = runtime::AdaptiveTimingSample::Clean;
 
     [[nodiscard]] double settled_seconds() const noexcept {
@@ -114,7 +116,13 @@ public:
             runtime::adaptive_select_k(config, states, limits, cap, runtime::kAdaptiveNoArm);
         if (cap != 0) {
             if (const auto probe = runtime::adaptive_probe_chain(hops_, arms, cap, arm)) {
-                return *probe;
+                // A timing-only probe need not pay for a measured arm that cannot beat
+                // K0 even with perfect acceptance. Expired timings make it eligible again.
+                // The uniform hazard probes must not use this filter.
+                if (probe->role != runtime::AdaptiveRoundRole::TimingProbe || arm != 0 ||
+                    !cannot_beat_plain(*probe, limits, length_tokens)) {
+                    return *probe;
+                }
             }
         }
         return {.arm = arm, .role = runtime::AdaptiveRoundRole::Selected};
@@ -138,6 +146,22 @@ public:
     }
 
 private:
+    [[nodiscard]] bool cannot_beat_plain(runtime::AdaptiveChainProbe probe,
+                                         std::span<const std::uint32_t> limits,
+                                         std::uint32_t length_tokens) const {
+        const auto rows       = static_cast<std::uint32_t>(limits.size());
+        const auto plain      = runtime::adaptive_round_time(time_, rows, 0, length_tokens);
+        const auto challenger = runtime::adaptive_round_time(time_, rows, probe.arm, length_tokens);
+        if (plain.source != runtime::AdaptiveTimeSource::Measured ||
+            challenger.source != runtime::AdaptiveTimeSource::Measured) {
+            return false;
+        }
+        std::uint32_t max_tokens = rows;
+        for (const auto limit : limits) { max_tokens += std::min(limit, probe.arm); }
+        return static_cast<float>(max_tokens) * plain.seconds <=
+               static_cast<float>(rows) * challenger.seconds;
+    }
+
     static constexpr std::array<std::uint32_t, kDsparkBlock + 1> kArms{0, 1, 2, 3, 4, 5};
     runtime::AdaptiveHopRates hops_{.chain = runtime::AdaptiveChainHazards::Causal};
     runtime::AdaptiveRoundTimeModel time_;

@@ -5074,7 +5074,7 @@ Results on head + that change (static pair, ranked band):
   and every committed token feeds the drafter's feature rings. A picker cannot recover that
   share; a placement that prices the companion's records against the routed ones can.
 
-**S30, online adaptive DSpark drafting (CPU implementation; pair gate pending).** On S31's
+**S30, online adaptive DSpark drafting (first pair gate failed; rerun pending).** On S31's
 served-ranked placement base, `--adaptive-draft` uses the shared online picker from
 `qwen3.8-flash-next` (`src/runtime/generation/adaptive_draft.h`). The December 14 pair sweep
 (`out/tmp-pair/runs/table-pair`, p-less 1.5) supplies the code/prose mean round times at C1–C16 and
@@ -5082,7 +5082,10 @@ reached-hop-weighted acceptance priors. DSpark uses the picker's causal chain mo
 hop hazards pool over K, separately by sampling law, and only full uniform drafting probes
 train them. Request evidence predicts but never directly trains the pool. Adjacent probes and
 clean ordinary rounds fit the forgetting least-squares time model by batch size and longest
-active context; the sweep times are fallbacks, not regression samples. The shared context slope
+active context; the sweep times are fallbacks, not regression samples. A timing-only probe from
+K0 skips a measured arm that cannot win even at perfect acceptance; uniform hazard probes are
+unchanged. Draft and verify graphs of the active shape cannot evict each other just to enforce
+the best-effort free-memory floor. The shared context slope
 uses only arms with sufficient discounted sample weight and length spread. Each live estimate
 stays within its arm's observed length range; without slope support it uses the unadjusted live
 mean. All arms are priced at Program settlement: the decode call for K0, the sum of speculate
@@ -5103,8 +5106,10 @@ Program throughput and wall throughput at C1/C4/C8/C12/C16, code and prose, with
 launcher's plain sampler (`--no-p-less-sampling`, registered DeepSeek T=1.0 and top-p=1.0),
 replay prefill and 2,970,000 KV tokens on both arms. The scorer checks sampler ID 2 and the
 resolved settings. The p-less sweep only seeds the picker; live plain acceptance updates the
-plain-law hazards. No cell may regress beyond noise. See the S30 gate runbook
-(`out/tmp-s30/RUN.md`); do not qualify or deploy from CPU evidence alone.
+plain-law hazards. The first gate found a repeatable prose-C1 regression dominated by same-arm
+round time; seven other cells were inconclusive from candidate drift. The 60-minute rerun keeps
+the same cell lengths and comparability thresholds. See the [runbook](../out/tmp-s30/RUN.md)
+and [diagnosis](../out/tmp-s30/DIAGNOSIS.md). Do not qualify or deploy from CPU evidence alone.
 
 **S31, served expert-route profile for placement and mirrors (CPU candidate; GPU gate pending).**
 `route_counts.py` compiles the latest cumulative snapshot of each of five production starts

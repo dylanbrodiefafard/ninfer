@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <variant>
 
@@ -56,6 +57,14 @@ struct LoggedSpeculationRequest {
     LoggedOutcome outcome       = LoggedOutcome::Completed;
 };
 
+struct LoggedDraftTiming {
+    double draft_ms                  = 0.0;
+    double settlement_ms             = 0.0;
+    std::uint64_t graph_preparations = 0;
+    // Static label for the policy decision, shared by the whole batch.
+    std::string_view role;
+};
+
 // The timing and exchange volume of one settled batch: times in milliseconds, link payloads in
 // megabytes. `replay_ms` is the target's round time (Flash-Next: the 5090 stream time of the round,
 // round_timing.h RoundSides; DeepSeek: the wall time of the settled Program transaction). The
@@ -75,8 +84,9 @@ struct LoggedRoundTiming {
     std::uint64_t tail_misses = 0;
     double link_5090_mb       = 0.0;
     double wait_5090_ms = 0.0, busy_r9700_ms = 0.0, wait_r9700_ms = 0.0, lead_r9700_ms = 0.0;
-    std::uint64_t helper_routes = 0;
-    double link_r9700_mb        = 0.0;
+    std::uint64_t helper_routes            = 0;
+    double link_r9700_mb                   = 0.0;
+    std::optional<LoggedDraftTiming> draft = std::nullopt;
 };
 
 using SpeculationLogRecord =

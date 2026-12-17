@@ -107,6 +107,43 @@ void test_selection_ignores_unsupported_context_slope() {
     throw std::runtime_error("no selected arm between probes");
 }
 
+void test_probes_respect_measured_plain_decode_bound() {
+    ds::DsparkDraftPicker picker;
+    const rt::AdaptiveDraftState row{.law = rt::AdaptiveDraftLaw::Sampled};
+    std::array<const rt::AdaptiveDraftState*, ds::kMaxLanes> rows{};
+    rows.fill(&row);
+    std::array<std::uint32_t, ds::kMaxLanes> limits{};
+    limits.fill(1U);
+    const auto observe = [&](std::uint32_t k, double seconds) {
+        picker.observe_time(ds::kMaxLanes, k, 2000, {.forward_seconds = seconds});
+    };
+    for (int i = 0; i < 8; ++i) {
+        observe(0, 0.0195);
+        observe(1, 0.043);
+    }
+    int pool_probes = 0;
+    for (int i = 0; i < 4096; ++i) {
+        const auto choice = picker.choose(rows, limits, 1, 2000);
+        if (choice.role == rt::AdaptiveRoundRole::PoolProbe) {
+            require(choice.arm == 1, "the uniform hazard probe must still draft");
+            ++pool_probes;
+        } else {
+            require(choice.arm == 0 && choice.role == rt::AdaptiveRoundRole::Selected,
+                    "K1 cannot win at these measured costs even with perfect acceptance");
+        }
+    }
+    require(pool_probes > 0, "suppressing redundant timing probes must not suppress calibration");
+
+    // When the stale measurement expires, keep the timing probe that can detect a faster K1.
+    for (int i = 0; i < 2048; ++i) { observe(0, 0.0195); }
+    for (int i = 0; i < 4096; ++i) {
+        if (picker.choose(rows, limits, 1, 2000).role == rt::AdaptiveRoundRole::TimingProbe) {
+            return;
+        }
+    }
+    throw std::runtime_error("an expired K1 measurement suppressed timing rediscovery");
+}
+
 void test_observation_and_resume() {
     ds::DsparkDraftPicker picker;
     rt::AdaptiveDraftState row{.law = rt::AdaptiveDraftLaw::PLess};
@@ -171,6 +208,7 @@ int main() {
         test_selection();
         test_selection_prices_speculative_settlement();
         test_selection_ignores_unsupported_context_slope();
+        test_probes_respect_measured_plain_decode_bound();
         test_observation_and_resume();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

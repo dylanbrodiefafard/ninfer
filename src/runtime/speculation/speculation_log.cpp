@@ -59,6 +59,12 @@ json encode(const SpeculationLogRecord& record) {
                                {"c", row.concurrency}, {"k", row.k},
                                {"helper", row.helper}, {"split", row.split},
                                {"valid", row.valid},   {"replay_ms", row.replay_ms}};
+                if (row.draft) {
+                    timing["draft_ms"]           = row.draft->draft_ms;
+                    timing["settlement_ms"]      = row.draft->settlement_ms;
+                    timing["graph_preparations"] = row.draft->graph_preparations;
+                    timing["role"]               = row.draft->role;
+                }
                 if (!row.transfers) { return timing; }
                 timing["tail_misses"]  = row.tail_misses;
                 timing["link_5090_mb"] = row.link_5090_mb;

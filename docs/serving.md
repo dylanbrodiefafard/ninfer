@@ -1219,7 +1219,10 @@ round's first request). DeepSeek measures no transfer counters: its timing recor
 `c`, `k`, `helper`, `split: false`, `valid: true` and `replay_ms`, wall time inside the settled
 Program transaction. K0 is one decode call; K>0 sums drafting and verification with accepted-state
 settlement. Neither includes the executor's intervening publication decision or lane retention.
-The timing log includes graph preparation, but the online picker fits only rounds without graph
+DeepSeek also reports `draft_ms` (through proposal readback), `settlement_ms`, the count
+`graph_preparations`, and the batch's `role` (`selected`, `pool_probe` or `timing_probe`). K0
+has zero draft and separate settlement times. The timing log includes graph preparation, but
+the online picker fits only rounds without graph
 capture or reinstantiation, overlapping KV copies (including SSD restore scatters), or clamped
 extents. It fits by batch size, up to 16, and context length.
 

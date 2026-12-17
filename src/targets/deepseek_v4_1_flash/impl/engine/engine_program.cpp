@@ -29,6 +29,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -516,11 +517,14 @@ public:
     }
 
     void note_decode_forward(double seconds, runtime::AdaptiveTimingSample sample,
-                             std::uint64_t graph_preparations) noexcept {
-        round_timing = {.forward_seconds = seconds,
-                        .sample          = graph_preparations != program.graph_preparations()
-                                               ? runtime::AdaptiveTimingSample::GraphPreparation
-                                               : sample};
+                             std::uint64_t graph_preparations,
+                             double draft_seconds = 0.0) noexcept {
+        const auto prepared = program.graph_preparations() - graph_preparations;
+        round_timing = {.forward_seconds    = seconds,
+                        .draft_seconds      = draft_seconds,
+                        .graph_preparations = prepared,
+                        .sample = prepared != 0 ? runtime::AdaptiveTimingSample::GraphPreparation
+                                                : sample};
     }
 
     [[nodiscard]] LaneRecord& record(std::uint32_t lane) {
@@ -820,7 +824,7 @@ public:
             ++i;
         }
         note_decode_forward(seconds, any_clamped ? runtime::AdaptiveTimingSample::Clamped : sample,
-                            graph_preparations);
+                            graph_preparations, result.draft_seconds);
         pending_size        = live;
         pending_speculative = true;
         spec_width          = result.width;
@@ -998,7 +1002,7 @@ public:
     }
 
     // Writes one settled round's records to the speculation log: a round record per row and the
-    // batch's timing record (its round time only; DeepSeek measures no transfer counters). A plain
+    // batch's phase timings and policy role (DeepSeek measures no transfer counters). A plain
     // round of the DSpark Engine is a K0 round.
     void log_round(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> published,
                    bool speculative) noexcept {
@@ -1025,13 +1029,21 @@ public:
             std::copy_n(entry.round_top1.begin(), k, item.top1.begin());
             logged.at(row) = item;
         }
-        logged.at(lanes.size()) =
-            spec::LoggedRoundTiming{.batch       = batch,
-                                    .concurrency = lanes.size(),
-                                    .k           = k,
-                                    .helper      = helper,
-                                    .replay_ms   = round_timing.settled_seconds() * 1e3,
-                                    .transfers   = false};
+        const std::string_view role =
+            round_choice.role == runtime::AdaptiveRoundRole::PoolProbe     ? "pool_probe"
+            : round_choice.role == runtime::AdaptiveRoundRole::TimingProbe ? "timing_probe"
+                                                                           : "selected";
+        logged.at(lanes.size()) = spec::LoggedRoundTiming{
+            .batch       = batch,
+            .concurrency = lanes.size(),
+            .k           = k,
+            .helper      = helper,
+            .replay_ms   = round_timing.settled_seconds() * 1e3,
+            .transfers   = false,
+            .draft = spec::LoggedDraftTiming{.draft_ms      = round_timing.draft_seconds * 1e3,
+                                             .settlement_ms = round_timing.settlement_seconds * 1e3,
+                                             .graph_preparations = round_timing.graph_preparations,
+                                             .role               = role}};
         speculation_log->submit(std::span(logged).first(lanes.size() + 1));
     }
 

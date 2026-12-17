@@ -942,17 +942,18 @@ Program::GraphVersion& Program::graph_version(Graph& graph) const noexcept {
     return graph[static_cast<std::size_t>(experts_->has_active_mirrors())];
 }
 
-void Program::prepare(Graph& graph, const std::function<void()>& enqueue) {
+void Program::prepare(Graph& graph, const std::function<void()>& enqueue,
+                      const GraphVersion* companion) {
     if (options_.execution == DecodeExecution::Eager) { return; }
     auto& version    = graph_version(graph);
     version.last_use = ++graph_clock_;
     if (version.executable.ready()) { return; }
     ++graph_preparations_;
     version.definition.capture(device_.stream, enqueue);
-    instantiate_within_reserve(version);
+    instantiate_within_reserve(version, companion);
 }
 
-void Program::instantiate_within_reserve(GraphVersion& version) {
+void Program::instantiate_within_reserve(GraphVersion& version, const GraphVersion* companion) {
     const auto out_of_memory = [](const CudaGraphError& error) {
         return error.status() == cudaErrorMemoryAllocation;
     };
@@ -966,23 +967,29 @@ void Program::instantiate_within_reserve(GraphVersion& version) {
             // The failed call's status is not sticky, but it stays the runtime's last error,
             // which a later launch check would otherwise report.
             static_cast<void>(cudaGetLastError());
-            if (!out_of_memory(error) || !evict_speculative_graph(version)) { throw; }
+            if (!out_of_memory(error) || (!evict_speculative_graph(version, companion) &&
+                                          !evict_speculative_graph(version, nullptr))) {
+                throw;
+            }
         }
     }
     std::size_t free_bytes  = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    while (free_bytes < kGraphFreeFloorBytes && evict_speculative_graph(version)) {
+    while (free_bytes < kGraphFreeFloorBytes && evict_speculative_graph(version, companion)) {
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     }
 }
 
-bool Program::evict_speculative_graph(const GraphVersion& keep) noexcept {
+bool Program::evict_speculative_graph(const GraphVersion& keep,
+                                      const GraphVersion* companion) noexcept {
     GraphVersion* oldest = nullptr;
     for (auto* cache : {&verify_graphs_, &draft_graphs_, &speculative_graphs_}) {
         for (auto& entry : *cache) {
             for (GraphVersion& version : entry.second) {
-                if (&version == &keep || !version.executable.ready()) { continue; }
+                if (&version == &keep || &version == companion || !version.executable.ready()) {
+                    continue;
+                }
                 if (oldest == nullptr || version.last_use < oldest->last_use) { oldest = &version; }
             }
         }
@@ -1038,12 +1045,13 @@ private:
 
 } // namespace
 
-void Program::run(Graph& graph, const std::function<void()>& enqueue) {
+void Program::run(Graph& graph, const std::function<void()>& enqueue,
+                  const GraphVersion* companion) {
     if (options_.execution == DecodeExecution::Eager) {
         enqueue();
         return;
     }
-    prepare(graph, enqueue);
+    prepare(graph, enqueue, companion);
     graph_version(graph).executable.launch(device_.stream);
 }
 
@@ -1706,6 +1714,8 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
                                     std::span<const std::int32_t> extents,
                                     std::span<const float> draft_temperatures,
                                     const ChainMasks* masks) {
+    using Clock            = std::chrono::steady_clock;
+    const auto draft_start = options_.proposal_telemetry ? Clock::now() : Clock::time_point{};
     require_no_pending_verify();
     if (!dspark_) { throw std::logic_error("DeepSeek program: DSpark is not enabled"); }
     const auto b = static_cast<std::int32_t>(lanes.size());
@@ -1783,8 +1793,11 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
                                  static_cast<std::size_t>(b) * sizeof(std::int32_t),
                                  static_cast<std::size_t>(b) * sizeof(std::int32_t), 2,
                                  cudaMemcpyHostToDevice, s));
-    run(draft_graphs_[{b, k}],
-        [this, b, k, device_configs, s] { dspark_->draft(b, k, device_configs, s); });
+    Graph& draft_graph = draft_graphs_[{b, k}];
+    Graph& round_graph = speculative_graphs_[{b, width}];
+    run(
+        draft_graph, [this, b, k, device_configs, s] { dspark_->draft(b, k, device_configs, s); },
+        &graph_version(round_graph));
     const std::size_t draft_bytes = layout.draft_columns * sizeof(std::int32_t);
     CUDA_CHECK(cudaMemcpyAsync(host + layout.drafts, db.drafts.data, draft_bytes,
                                cudaMemcpyDeviceToHost, s));
@@ -1798,6 +1811,10 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
 
+    const double draft_seconds =
+        options_.proposal_telemetry
+            ? std::chrono::duration<double>(Clock::now() - draft_start).count()
+            : 0.0;
     // The verify columns [x, d_0 .. d_{K-1}] of each row; columns past its extent are padding.
     const std::int32_t* drafts = host + layout.drafts;
     const auto segments        = std::span(engram_segments_).first(layout.rows);
@@ -1864,7 +1881,6 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
     CUDA_CHECK(cudaMemcpyAsync(device + SpecLayout::extents, row_extents.data(),
                                (layout.licensed - SpecLayout::extents) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
-    Graph& round_graph                        = speculative_graphs_[{b, width}];
     const std::function<void()> round_enqueue = [this, b, k, width, t, device_configs, s] {
         const auto engram = enqueue_engram(t, s);
         forward_->layers(t, 0, 0, WindowWrite::Append, s, engram);
@@ -1885,8 +1901,8 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
             device_configs, workspace, s, &selector_ids, &selector_q, &out.calibration);
     };
     // A first-use capture runs before the helper's round starts, outside its layer deadlines.
-    prepare(round_graph, round_enqueue);
-    run_round(b, width, [&] { run(round_graph, round_enqueue); });
+    prepare(round_graph, round_enqueue, &graph_version(draft_graph));
+    run_round(b, width, [&] { run(round_graph, round_enqueue, &graph_version(draft_graph)); });
     // Rows that report log probabilities score their licensed tokens against the verify logits,
     // outside the graph so that rounds without them pay nothing.
     std::int32_t* const report = host + layout.host_logprobs;
@@ -1930,15 +1946,16 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
         }
     }
     return SpeculativeRound{
-        .width       = width,
-        .extents     = row_extents,
-        .tokens      = {host + layout.licensed, layout.columns},
-        .counts      = counts,
-        .accepted    = {host + layout.accepted, layout.rows},
-        .calibration = {reinterpret_cast<const float*>(host + layout.calibration),
-                        layout.draft_columns * kCalibration},
-        .confidence  = {reinterpret_cast<const float*>(host + layout.confidence),
-                        layout.draft_columns},
+        .width         = width,
+        .draft_seconds = draft_seconds,
+        .extents       = row_extents,
+        .tokens        = {host + layout.licensed, layout.columns},
+        .counts        = counts,
+        .accepted      = {host + layout.accepted, layout.rows},
+        .calibration   = {reinterpret_cast<const float*>(host + layout.calibration),
+                          layout.draft_columns * kCalibration},
+        .confidence    = {reinterpret_cast<const float*>(host + layout.confidence),
+                          layout.draft_columns},
         .proposal_q =
             options_.proposal_telemetry
                 ? std::span<const float>(reinterpret_cast<const float*>(host + layout.proposal_q),
