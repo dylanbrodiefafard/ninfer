@@ -11,7 +11,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
+from datetime import time as dt_time
 from pathlib import Path
 from time import monotonic, sleep, time
 from zoneinfo import ZoneInfo
@@ -52,11 +53,16 @@ def host_zone():
 
 
 def work_deadline(start, zone):
-    """Return the epoch cutoff for work, or refuse outside the weekday morning slot."""
+    """Return the epoch cutoff for work: 20 minutes, ending before the next weekday 09:10."""
     local = datetime.fromtimestamp(start, zone)
-    cutoff = local.replace(hour=9, minute=10, second=0, microsecond=0, fold=0).timestamp()
-    deadline = min(start + MAX_SLOT, cutoff) - CLEANUP_RESERVE
-    require(local.weekday() < 5 and start < deadline, "outside weekday GPU smoke window")
+    day = local.date()
+    while True:
+        handoff = datetime.combine(day, dt_time(9, 10), zone)
+        if day.weekday() < 5 and handoff > local:
+            break
+        day += timedelta(days=1)
+    deadline = min(start + MAX_SLOT, handoff.timestamp()) - CLEANUP_RESERVE
+    require(start < deadline, "no time before the next weekday 09:10 handoff")
     return deadline
 
 
@@ -464,7 +470,7 @@ def main():
         capture = CONTAINER_DIRECTORY / "gpu-smoke.DRY-RUN"
         print(f"Locks (nonblocking): {QUEUE_LOCK}, then {GPU_LOCK}")
         print(f"Local clock from /etc/localtime: {datetime.now(host_zone()).isoformat()}")
-        print("Weekday mornings only; 20-minute slot capped at 09:10, with 60 s cleanup reserve.")
+        print("20-minute slot ending before the next weekday 09:10, with 60 s cleanup reserve.")
         print(shlex.join(docker_command(capture, "WORK_DEADLINE_EPOCH")))
         print(shlex.join(server_command(capture)))
         return 0
