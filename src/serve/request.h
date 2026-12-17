@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -238,6 +239,8 @@ requested_reasoning_effort_name(RequestedReasoningEffort effort) noexcept {
 struct GenerationRequest {
     std::string model;
     std::vector<ChatTurn> messages;
+    // Wire field names only, for logging Chat Completions history without logging its text.
+    std::set<std::string> history_reasoning_fields;
     std::vector<ToolDefinition> tools;
     std::size_t tool_name_max_length = 64;
     ToolChoice tool_choice;

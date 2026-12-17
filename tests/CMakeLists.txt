@@ -579,7 +579,7 @@ ninfer_add_test(ninfer_json_input_test
   LIBRARIES ninfer_serve ninfer_text ninfer_product_prompt_input)
 ninfer_add_test(ninfer_openai_schema_test
   SOURCES test_openai_schema.cpp
-  LIBRARIES ninfer_serve)
+  LIBRARIES ninfer_serve ninfer_deepseek_v4_1_flash_frontend)
 ninfer_add_test(ninfer_serve_stream_http_test
   SOURCES test_serve_stream_http.cpp
   LIBRARIES ninfer_serve CUDA::cudart)

@@ -264,6 +264,19 @@ advertised alias is the artifact `identity.model_id` by default, or the explicit
 override. Reasoning is returned separately as `reasoning_content`; answer
 text remains in `content`.
 
+To replay reasoning in a Chat Completions assistant message, send `reasoning_content`,
+`reasoning`, or `reasoning_text` as a string, or OpenRouter `reasoning_details` as an array.
+Only `reasoning.text` entries contribute text: concatenate their string `text` values without a
+separator in ascending `index` order. An index must be a nonnegative integer; an omitted or null
+index uses the entry's zero-based array position. Ties preserve array order. Summaries, encrypted
+reasoning, and other detail types are ignored; every entry must still be an object with a string
+`type`.
+
+Missing, null, or empty sources do not override one that carries text. There is no precedence
+between nonempty sources: if more than one is supplied, their resulting texts must match exactly
+(including whitespace), and the text is replayed once. Conflicts and invalid types return HTTP 400.
+Responses and Anthropic Messages use their native reasoning Items and thinking blocks, respectively.
+
 Chat output allows one structural reasoning close. Requests with thinking disabled already start
 in the content phase and cannot generate the dedicated closing token as prose. Plain requests
 exclude that token through sampling; a speculative round commits through the reasoning close before
@@ -1533,8 +1546,14 @@ without a matching start. Later generation failures produce `request_error`. Sch
 validation rejections before preparation and token-count-only calls are not measurement requests
 and do not receive request IDs.
 
-The submission line on stderr includes `client=<compact JSON>`, the same object as
-`request_start.request.client` for all three generation protocols:
+The submission line on stderr includes `history_reasoning=12/40(reasoning_details)`: the number
+of assistant messages with nonempty reasoning out of all assistant messages in the assembled
+request. For Chat Completions the optional parenthetical lists the distinct fields that contributed
+text, comma-separated, even when multiple fields agreed on one message. This field does not log
+reasoning text.
+
+The same line includes `client=<compact JSON>`, the same object as `request_start.request.client`
+for all three generation protocols:
 
 - `headers`: only `User-Agent`, `X-Title`, `HTTP-Referer`, `X-LiteLLM-Call-ID`,
   `X-LiteLLM-Model-Group`, `Anthropic-Version`, and `Anthropic-Beta` (exact, case-insensitive
@@ -1614,7 +1633,7 @@ extension (`cached_tokens` reports the reused length, `reuse_source` is `vram_re
 `prefix_reuse_path` is `append_frontier`). The lane also keeps a turn checkpoint at its last
 prompt's final position minus one, so a prompt that shares only the previous prompt up to its
 last token resumes there (`restore_turn_checkpoint`) and prefills the rest: a thinking turn whose
-reasoning the template drops from history, a client that omits `reasoning_content`, a reply
+reasoning the template drops from history, a client that does not replay reasoning, a reply
 re-rendered with different tokens, or a regenerated reply. Any other prompt runs cold. `cache_write: false`
 forks the retained lane into another lane and leaves it unchanged, and the branch keeps no turn
 checkpoint of its own; where no fork can ever fit (a

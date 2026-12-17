@@ -227,6 +227,74 @@ std::vector<ToolCall> parse_assistant_tool_calls(const Json& item, std::size_t i
     return calls;
 }
 
+std::string parse_reasoning_details(const Json& details, const std::string& location) {
+    if (!details.is_array()) { bad_request(location + " must be an array", "messages"); }
+
+    struct Chunk {
+        std::uint64_t index;
+        std::string_view text;
+    };
+
+    std::vector<Chunk> chunks;
+    for (std::size_t i = 0; i < details.size(); ++i) {
+        const Json& detail = details.at(i);
+        if (!detail.is_object() || !detail.contains("type") || !detail.at("type").is_string()) {
+            bad_request(location + " entries must be objects with a string 'type'", "messages");
+        }
+        if (detail.at("type") != "reasoning.text") { continue; }
+        if (!detail.contains("text") || !detail.at("text").is_string()) {
+            bad_request(location + " reasoning.text entries must contain a string 'text'",
+                        "messages");
+        }
+        std::uint64_t index = i;
+        if (detail.contains("index") && !detail.at("index").is_null()) {
+            const Json& value = detail.at("index");
+            if (!value.is_number_integer() ||
+                (!value.is_number_unsigned() && value.get<std::int64_t>() < 0)) {
+                bad_request(location + " reasoning.text index must be a nonnegative integer",
+                            "messages");
+            }
+            index = value.get<std::uint64_t>();
+        }
+        chunks.push_back({index, detail.at("text").get_ref<const std::string&>()});
+    }
+    std::ranges::stable_sort(chunks, {}, &Chunk::index);
+    std::string text;
+    for (const Chunk& chunk : chunks) { text += chunk.text; }
+    return text;
+}
+
+void parse_assistant_reasoning(const Json& item, std::size_t index, ChatTurn& turn,
+                               GenerationRequest& out) {
+    const std::string location = "assistant message " + std::to_string(index) + ' ';
+    std::string_view first_field;
+    const auto accept = [&](std::string_view field, std::string_view text) {
+        if (text.empty()) { return; }
+        if (first_field.empty()) {
+            first_field            = field;
+            turn.reasoning_content = text;
+        } else if (turn.reasoning_content != text) {
+            bad_request(location + "has conflicting reasoning fields: " + std::string(first_field) +
+                            " and " + std::string(field),
+                        "messages", "reasoning_history_conflict");
+        }
+        out.history_reasoning_fields.emplace(field);
+    };
+    for (const char* field : {"reasoning_content", "reasoning", "reasoning_text"}) {
+        const auto value = item.find(field);
+        if (value == item.end() || value->is_null()) { continue; }
+        if (!value->is_string()) {
+            bad_request(location + field + " must be a string", "messages");
+        }
+        accept(field, value->get_ref<const std::string&>());
+    }
+    const auto details = item.find("reasoning_details");
+    if (details != item.end() && !details->is_null()) {
+        accept("reasoning_details",
+               parse_reasoning_details(*details, location + "reasoning_details"));
+    }
+}
+
 void parse_messages(const Json& body, GenerationRequest& out) {
     if (!body.contains("messages")) { bad_request("missing required field: messages", "messages"); }
     const Json& messages = body.at("messages");
@@ -277,14 +345,7 @@ void parse_messages(const Json& body, GenerationRequest& out) {
                                 " must have content or tool_calls",
                             "messages");
             }
-            if (item.contains("reasoning_content") && !item.at("reasoning_content").is_null()) {
-                if (!item.at("reasoning_content").is_string()) {
-                    bad_request("assistant message " + std::to_string(i) +
-                                    " reasoning_content must be a string",
-                                "messages");
-                }
-                turn.reasoning_content = item.at("reasoning_content").get<std::string>();
-            }
+            parse_assistant_reasoning(item, i, turn, out);
             out.messages.push_back(std::move(turn));
             continue;
         }

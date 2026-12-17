@@ -9,6 +9,7 @@
 #include "serve/responses_schema.h"
 #include "serve/request.h"
 #include "serve/translate.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
 
 #include <nlohmann/json.hpp>
 
@@ -128,6 +129,122 @@ int test_parse_string_content() {
     failures += check(!req.stream, "stream defaults false");
     failures += check(req.max_tokens == 512, "max_tokens default applied");
     failures += check(!req.max_tokens_set, "max_tokens_set false when defaulted");
+    return failures;
+}
+
+int test_replay_assistant_reasoning() {
+    namespace ds              = ninfer::targets::deepseek_v4_1_flash::frontend_internal;
+    Json body                 = Json::parse(R"({
+        "model": "deepseek-v4.1-flash",
+        "enable_thinking": true,
+        "messages": [
+            {"role":"user", "content":"Check the status."},
+            {"role":"assistant", "content":null, "tool_calls":[
+                {"id":"call_1", "type":"function", "function":{"name":"check", "arguments":"{}"}}
+            ]},
+            {"role":"tool", "tool_call_id":"call_1", "content":"ready"},
+            {"role":"user", "content":"What does that mean?"}
+        ],
+        "tools": [{"type":"function", "function":{"name":"check"}}]
+    })");
+    const Json assistant      = body.at("messages").at(1);
+    Json& message             = body.at("messages").at(1);
+    const std::string thought = " Inspect status.\nUse the result. ";
+    const Json details        = Json::parse(R"([
+        {"type":"reasoning.text", "text":"Use the result. ", "index":4},
+        {"type":"reasoning.summary", "summary":"ignored summary", "index":0},
+        {"type":"reasoning.text", "text":" status.\n", "index":3},
+        {"type":"reasoning.encrypted", "data":"opaque", "index":0},
+        {"type":"reasoning.text", "text":" Inspect", "index":2},
+        {"type":"reasoning.text", "text":"", "index":3}
+    ])");
+    int failures              = 0;
+    for (const char* field :
+         {"reasoning_content", "reasoning", "reasoning_text", "reasoning_details"}) {
+        message        = assistant;
+        message[field] = std::string_view(field) == "reasoning_details" ? details : Json(thought);
+        const auto req = parse_chat_completion_request(body, default_limits());
+        failures += check(req.messages.at(1).reasoning_content == thought,
+                          std::string(field) + " preserves the exact reasoning text");
+    }
+
+    // The details-only tool turn is older than the latest user message. DeepSeek keeps its
+    // reasoning because tools remain declared.
+    const auto prompt = translate(parse_chat_completion_request(body, default_limits()));
+    const std::array history{
+        ds::EncoderMessage{.role    = ds::MessageRole::User,
+                           .content = joined_text(prompt.messages.at(0))},
+        ds::EncoderMessage{.role              = ds::MessageRole::Assistant,
+                           .reasoning_content = prompt.messages.at(1).reasoning_content,
+                           .tool_calls        = prompt.messages.at(1).tool_calls},
+        ds::EncoderMessage{.role         = ds::MessageRole::Tool,
+                           .content      = joined_text(prompt.messages.at(2)),
+                           .tool_call_id = prompt.messages.at(2).tool_call_id},
+        ds::EncoderMessage{.role    = ds::MessageRole::User,
+                           .content = joined_text(prompt.messages.at(3))}};
+    const auto rendered = ds::render_chat_prompt(history, {.tools = prompt.options.tool_jsons});
+    failures += check(rendered.text.find("<think>" + thought + "</think>") != std::string::npos &&
+                          rendered.text.find("ignored summary") == std::string::npos,
+                      "DeepSeek renders the replayed reasoning before the historical tool call");
+
+    for (const char* field : {"reasoning_content", "reasoning", "reasoning_text"}) {
+        message[field] = thought;
+    }
+    failures += check(
+        parse_chat_completion_request(body, default_limits()).messages.at(1).reasoning_content ==
+            thought,
+        "agreeing reasoning spellings are not concatenated");
+    message["reasoning_content"] = nullptr;
+    message["reasoning"]         = "";
+    message["reasoning_text"]    = thought + ' ';
+    try {
+        (void)parse_chat_completion_request(body, default_limits());
+        failures += fail("conflicting reasoning spellings accepted");
+    } catch (const ApiException& error) {
+        failures += check(error.error().status == 400 &&
+                              error.error().code == "reasoning_history_conflict" &&
+                              error.error().message.find("reasoning_text and reasoning_details") !=
+                                  std::string::npos,
+                          "conflict reports the two fields without trimming text");
+    }
+    message["reasoning_text"] = nullptr;
+    failures += check(
+        parse_chat_completion_request(body, default_limits()).messages.at(1).reasoning_content ==
+            thought,
+        "null and empty fields do not override reasoning details");
+
+    message["reasoning_details"] = Json::parse(R"([
+        {"type":"reasoning.text", "text":"first", "index":1},
+        {"type":"reasoning.text", "text":" second"},
+        {"type":"reasoning.text", "text":" third", "index":1}
+    ])");
+    failures += check(
+        parse_chat_completion_request(body, default_limits()).messages.at(1).reasoning_content ==
+            "first second third",
+        "missing index uses array position; tied indices keep array order");
+
+    const std::array invalid = {
+        R"({"reasoning_content": 1})",
+        R"({"reasoning": []})",
+        R"({"reasoning_text": false})",
+        R"({"reasoning_details": "text"})",
+        R"({"reasoning_details": [null]})",
+        R"({"reasoning_details": [{"type": 5}]})",
+        R"({"reasoning_details": [{"type": "reasoning.text"}]})",
+        R"({"reasoning_details": [{"type": "reasoning.text", "text": 4}]})",
+        R"({"reasoning_details": [{"type": "reasoning.text", "text": "a", "index": -1}]})",
+        R"({"reasoning_details": [{"type": "reasoning.text", "text": "a", "index": "0"}]})"};
+    for (const char* input : invalid) {
+        message = assistant;
+        message.update(Json::parse(input));
+        try {
+            (void)parse_chat_completion_request(body, default_limits());
+            failures += fail(std::string("invalid reasoning accepted: ") + input);
+        } catch (const ApiException& error) {
+            failures += check(error.error().status == 400 && error.error().param == "messages",
+                              std::string("invalid reasoning did not produce HTTP 400: ") + input);
+        }
+    }
     return failures;
 }
 
@@ -1796,6 +1913,7 @@ int main() {
     if (std::getenv("NINFER_BENCH_SSE") != nullptr) { return run_sse_bench(); }
     int failures = 0;
     failures += test_parse_string_content();
+    failures += test_replay_assistant_reasoning();
     failures += test_ninfer_capture_object();
     failures += test_preserve_thinking_options();
     failures += test_reasoning_effort();

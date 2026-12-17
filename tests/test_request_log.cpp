@@ -1,4 +1,5 @@
 #include "serve/console_log.h"
+#include "serve/openai_schema.h"
 #include "serve/request_log.h"
 #include "serve/translate.h"
 #include "product/context_checkpoint_format.h"
@@ -38,6 +39,29 @@ std::string_view console_client_json(std::string_view line) {
     line.remove_prefix(begin + marker.size());
     line.remove_suffix(suffix.size());
     return line;
+}
+
+int check_history_reasoning_log() {
+    const auto body    = nlohmann::ordered_json::parse(R"({
+        "model":"m",
+        "messages":[
+            {"role":"user", "content":"ask"},
+            {"role":"assistant", "content":"answer", "reasoning":"private thought one",
+             "reasoning_details":[{"type":"reasoning.text", "text":"private thought one"}]},
+            {"role":"assistant", "content":"answer", "reasoning_details":[
+                {"type":"reasoning.summary", "summary":"private summary"},
+                {"type":"reasoning.encrypted", "data":"private payload"}]},
+            {"role":"assistant", "content":"answer", "reasoning":"private thought two"}
+        ]
+    })");
+    const auto request = parse_chat_completion_request(body, RequestLimits{});
+    const auto context = make_request_log_context(1, "openai", request, PreparedRequest{}, 0.0);
+    const auto line    = format_request_start(context, RequestClientLog{});
+    return check(line.find(" history_reasoning=2/3(reasoning,reasoning_details) ") !=
+                         std::string::npos &&
+                     line.find("private") == std::string::npos,
+                 "submission log should count assistant reasoning once per message and show only "
+                 "field names");
 }
 
 int check_client_log() {
@@ -171,7 +195,8 @@ int check_client_log_limits() {
 } // namespace
 
 int main() {
-    int failures = check_client_log() + check_wire_referer_log() + check_client_log_limits();
+    int failures = check_client_log() + check_wire_referer_log() + check_client_log_limits() +
+                   check_history_reasoning_log();
 
     ninfer::RecoveryEvent recovery_event{.kind = ninfer::RecoveryEventKind::RetryTriggered,
                                          .attempt_cycle_exclusions   = 17,
