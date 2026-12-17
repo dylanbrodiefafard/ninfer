@@ -177,7 +177,6 @@ class EngineProgram {
 public:
     // A tool-history edit before the turn checkpoint needs an independent continuation.
     static constexpr bool isolate_edited_tool_retries = true;
-    static constexpr bool pool_funded_recovery        = true;
     using PreparedPrompt                              = deepseek_v4_1_flash::PreparedPrompt;
     using OutputSession                               = deepseek_v4_1_flash::OutputSession;
 

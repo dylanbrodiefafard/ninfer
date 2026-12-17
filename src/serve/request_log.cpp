@@ -751,6 +751,7 @@ std::string format_recovery_event(std::uint64_t request_id, const ninfer::Recove
         << " discarded_tool_calls=" << event.discarded_tool_calls
         << " discarded_reasoning_tokens=" << event.discarded_reasoning_tokens
         << " framing_repairs=" << event.framing_repairs
+        << " discarded_output_tokens=" << event.discarded_output_tokens
         << " discarded_content_tokens=" << event.discarded_content_tokens
         << " gen=" << event.generated_tokens << " remaining=" << event.remaining_tokens;
     if (event.sampling) {
@@ -1133,6 +1134,7 @@ std::string format_request_done_json(const std::string& server_instance_id,
     record["recovery"] = Json{{"attempts", recovery.attempts},
                               {"discarded_tool_calls", recovery.discarded_tool_calls},
                               {"discarded_reasoning_tokens", recovery.discarded_reasoning_tokens},
+                              {"discarded_output_tokens", recovery.discarded_output_tokens},
                               {"framing_repairs", recovery.framing_repairs},
                               {"discarded_content_tokens", recovery.discarded_content_tokens},
                               {"tool_free_retry", recovery.tool_free_retry},
@@ -1194,6 +1196,7 @@ std::string format_recovery_event_json(const std::string& server_instance_id,
     record["discarded_reasoning_tokens"] = event.discarded_reasoning_tokens;
     record["framing_repairs"]            = event.framing_repairs;
     record["discarded_content_tokens"]   = event.discarded_content_tokens;
+    record["discarded_output_tokens"]    = event.discarded_output_tokens;
     record["generated_tokens"]           = event.generated_tokens;
     record["remaining_tokens"]           = event.remaining_tokens;
     if (event.sampling) { record["sampling"] = sampler_json(*event.sampling); }

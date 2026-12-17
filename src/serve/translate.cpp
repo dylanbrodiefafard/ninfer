@@ -270,7 +270,8 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.output.raw                     = false;
     options.output.preserve_special_tokens = request.uses_tools() || request.has_tool_history();
     if (request.top_logprobs) {
-        options.output.top_logprobs = static_cast<std::uint32_t>(*request.top_logprobs);
+        options.output.top_logprobs     = static_cast<std::uint32_t>(*request.top_logprobs);
+        options.output.logprob_channels = request.logprob_channels;
     }
     options.stop.strings.reserve(request.stop_strings.size());
     for (const std::string& stop : request.stop_strings) {

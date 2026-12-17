@@ -260,7 +260,8 @@ unchanged tool results can prove a loop even without reasoning. Recovery can nud
 an affirmed poll, or make one final attempt constrained to answer without tools.
 
 Retries keep the user task and actual tool results, omit the failed attempt, and add feedback asking
-for progress. Already streamed text remains visible. If bounded recovery fails, the request returns
+for progress. Already streamed text remains visible and charged. Replacements refund discarded,
+unpublished tokens against output and thinking limits. If bounded recovery fails, the request returns
 an error. Long reasoning alone does not trigger recovery; internal retries exclude media and raw
 output. See the [serving guide](docs/serving.md#function-tools) for the full conditions.
 

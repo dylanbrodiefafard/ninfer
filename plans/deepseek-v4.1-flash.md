@@ -158,8 +158,11 @@ In "The workload is one NVIDIA primary, at most that one startup-selected helper
 "at most that one startup-selected helper" with "the startup-selected helpers (up to one for
 Flash-Next and exactly two for DeepSeek-V4.1-Flash)". At the reasoning cap, a detected cycle or
 any committed cycle exclusion in the attempt prefers a funded ordinary repeated-reasoning retry.
-That retry refunds the discarded reasoning allowance, not completion tokens. Otherwise the policy
-forces the native close, preserves published analysis and forbids ordinary clean retries. A selected
+Every replacement refunds discarded reasoning against both allowances even if it streamed, and
+unpublished answer and tool tokens against the output allowance, not against completion usage.
+It re-funds its completion reservation at the refunded
+size, subject to the context limit and peer entitlements. Otherwise the policy forces the native
+close, preserves published analysis and forbids ordinary clean retries. A selected
 tool-cycle intervention then nudges in native DSML with tools enabled and no new reasoning. If the
 replacement repeats and is not allowed to publish, the terminal tool-free attempt is the last
 resort. Cycle escape remains active; DeepSeek has no framing replay repair.
@@ -6331,10 +6334,10 @@ CPU-checked; GPU gates pending).** Branch `deepseek-s24` off `4a2c4c884` (S21b);
   splice, since its native render would change the resident prefix); a retry resumed at a
   frontier, host entry or cold captures its own checkpoint; failed rows report no cycle
   exclusion; docs corrected.
-- Known limit (shared executor, as Flash-Next RAM-off): outside chunked execution a retry must fit
-  the pages the original request admitted, so a `ReasoningLimitAction::Retry` with a budget below
-  the notice suffix (~170 tokens beyond the page slack) exhausts instead of retrying. The Engine
-  uses Close, so production is unaffected; the scripted executor test does not model pages.
+- Outside chunked execution the shared executor re-funds the replacement's completion reservation.
+  A longer retry prompt can require additional pages even after restoring an exact checkpoint.
+  Scripted executor tests model page rounding and distinguish an unfunded replacement from an
+  exhausted context.
 - S20 replay (not merged here): interruption stays valid (replay buffers live inside the
   completing step; `replay_pending` is per lane); the merge must clear `replay_pending` in
   `retain_at_checkpoint`.

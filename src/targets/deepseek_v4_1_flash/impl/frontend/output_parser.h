@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "runtime/contract/published_output.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/token_grammar.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/tokenizer.h"
@@ -22,10 +23,12 @@ namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal {
 // continuation bytes it gathered) replaced by one U+FFFD, so published text is valid UTF-8 even
 // when the model emits stray byte tokens.
 void append_valid_utf8(std::string& out, std::string_view bytes);
+[[nodiscard]] runtime::AttributedText valid_utf8_prefix(const runtime::AttributedText& text,
+                                                        std::size_t count);
 
 // One parser transaction: channel text and completed calls, or a rejected tool block.
 struct OutputPublication {
-    std::vector<OutputDelta> deltas;
+    runtime::PublishedOutput deltas;
     std::vector<ToolCall> tool_calls;
     std::unique_ptr<ToolGrammarDiagnostic> tool_issue;
 };
@@ -49,7 +52,8 @@ public:
                  std::shared_ptr<const TokenGrammarData> grammar = nullptr);
 
     // Consumes committed tokens. Tokens after EOS are a logic error.
-    void push(std::span<const TokenId> tokens, OutputPublication& out);
+    void push(std::span<const TokenId> tokens, OutputPublication& out,
+              std::uint32_t first_token = 0);
     // Ends the turn (EOS, a stop or a limit): an unfinished constrained block is discarded,
     // not converted to answer text. A caller stop may itself complete the reserved trigger.
     void finish(OutputPublication& out, std::string_view stopped_bytes = {});
@@ -65,7 +69,6 @@ private:
     enum class BlockState : std::uint8_t { ExpectInvoke, InName, InParameter, AfterParameter };
     enum class Scan : std::uint8_t { Incomplete, Complete, Malformed };
 
-    void append(OutputChannel channel, std::string text, OutputPublication& out);
     // Publishes the unambiguous prefix, withholding text at the reserved block trigger.
     void drain(bool final, OutputPublication& out);
     [[nodiscard]] Scan scan_block(OutputPublication& out);
@@ -80,7 +83,7 @@ private:
     Phase phase_;
     // Decoded bytes not yet published (reasoning or content) or the open block's text after its
     // opener.
-    std::string pending_;
+    runtime::AttributedText pending_;
 
     BlockState block_state_ = BlockState::ExpectInvoke;
     // Start of the text the current block state reads, in pending_.

@@ -1161,15 +1161,16 @@ EngineProgram::plan_request_base(const PreparedPrompt& prompt,
         base.system_frontier_ = prompt.system_prompt_frontier();
     }
     // One quantum per prefill step (super-chunk, ending early at the system frontier) and per
-    // decoded token after the first. A generation-recovery retry prefills a suffix of the reserved
-    // context in one step at most per super-chunk and resolves its first token.
+    // decoded token after the first. Each recovery retry can re-prefill and decode the full
+    // original allowance; admission must not pledge that work to a protected head.
     summary.service_work_quanta =
         prefill_steps(summary.prompt_tokens, 0, base.system_frontier_) +
         (summary.effective_output_tokens == 0 ? 0U : summary.effective_output_tokens - 1U);
     if (const auto recovery = prompt.generation_recovery_context()) {
         summary.service_work_quanta +=
             recovery->attempt_bound() *
-            (prefill_steps(base.reserve_tokens_, 0, base.system_frontier_) + 2U);
+            (prefill_steps(base.reserve_tokens_, 0, base.system_frontier_) + 2ULL +
+             summary.effective_output_tokens);
     }
 
     base.sampling_ = options.sampling;

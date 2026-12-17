@@ -231,7 +231,7 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
             prompt.generation_recovery->attempt_bound() *
             (schedule::prefill_chunk_count(reserved_context_tokens,
                                            prefill_step_tokens(runtime::PrefillPace::Shared)) +
-             2ULL);
+             2ULL + base->summary.effective_output_tokens);
     }
     return RequestBasePlan(std::move(base));
 }
@@ -383,7 +383,7 @@ void ProgramImplCore::finish_request_plan(RequestPlanImpl& plan, const ResidentS
                                                     ? 0U
                                                     : plan.summary.effective_output_tokens - 1U),
                                            prefill_step_tokens(runtime::PrefillPace::Shared)) +
-             2ULL);
+             2ULL + plan.summary.effective_output_tokens);
     }
 }
 

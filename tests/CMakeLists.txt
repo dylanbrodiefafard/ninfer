@@ -321,6 +321,7 @@ ninfer_add_test(ninfer_qwen3_6_recovery_executor_test
 target_include_directories(ninfer_qwen3_6_recovery_executor_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/impl)
+set_tests_properties(ninfer_qwen3_6_recovery_executor_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_qwen3_6_schema_grammar_test
   SOURCES targets/qwen3_6/test_schema_grammar.cpp
   LIBRARIES ninfer_token_grammar)

@@ -537,13 +537,16 @@ struct ExecutionOptions {
 // Largest number of ranked alternatives a TokenLogprob carries.
 inline constexpr std::uint32_t kMaximumTopLogprobs = 20;
 
+enum class LogprobChannels : std::uint8_t { Content, ContentAndReasoning };
+
 struct OutputOptions {
     bool raw                     = false;
     bool preserve_special_tokens = false;
-    // Set to report a TokenLogprob for every token published to a channel, each carrying this many
-    // ranked alternatives, in [0, kMaximumTopLogprobs]. Unset reports none.
+    // Set to report TokenLogprobs in the selected channels, each carrying this many ranked
+    // alternatives, in [0, kMaximumTopLogprobs]. Unset reports none.
     std::optional<std::uint32_t> top_logprobs;
-    // Newly generated reasoning-body IDs across all attempts; absent means unlimited.
+    LogprobChannels logprob_channels = LogprobChannels::ContentAndReasoning;
+    // Newly generated reasoning-body IDs per attempt; absent means unlimited.
     std::optional<std::uint32_t> thinking_token_budget;
 };
 
@@ -744,8 +747,8 @@ struct TokenLogprob {
 struct OutputDelta {
     OutputChannel channel = OutputChannel::Content;
     std::string text;
-    // With OutputOptions::top_logprobs: the tokens committed to this channel by the round that
-    // produced the delta. A publication gate may withhold records with their text and release
+    // With top_logprobs on this channel: the scored tokens committed by the round that produced
+    // the delta. A publication gate may withhold records with their text and release
     // them unchanged in a later delta. Records are token-aligned rather than text-aligned: text
     // held back for a stop-string or UTF-8 boundary arrives in a later delta, so text may be empty
     // here, and a token trimmed by a stop string still has its record. Tokens that publish to no
@@ -806,6 +809,7 @@ struct RecoveryEvent {
     std::uint32_t cycle_exclusions           = 0;
     std::uint32_t discarded_tool_calls       = 0;
     std::uint32_t discarded_reasoning_tokens = 0;
+    std::uint64_t discarded_output_tokens    = 0;
     std::uint32_t framing_repairs            = 0;
     std::uint32_t discarded_content_tokens   = 0;
     std::size_t generated_tokens             = 0;
@@ -932,10 +936,13 @@ struct GenerationRecoveryStats {
     // Generated reasoning omitted from internal retry context, not retracted
     // from the published response or removed from completion-token usage.
     std::uint32_t discarded_reasoning_tokens = 0;
-    std::uint32_t prefill_samples            = 0;
-    std::uint64_t prefill_tokens             = 0;
-    double prepare_seconds                   = 0.0;
-    double prefill_seconds                   = 0.0;
+    // Sampled IDs refunded by replacements, including streamed reasoning but not streamed answer
+    // IDs.
+    std::uint64_t discarded_output_tokens = 0;
+    std::uint32_t prefill_samples         = 0;
+    std::uint64_t prefill_tokens          = 0;
+    double prepare_seconds                = 0.0;
+    double prefill_seconds                = 0.0;
     // Committed root exclusions for the request. RecoveryEvent CycleExclusion lines
     // only sample this count.
     std::uint32_t cycle_exclusions = 0;
@@ -951,8 +958,8 @@ struct ReasoningLimitForcedToken {
     std::optional<float> target_logprob{};
 };
 
-// Used tokens belong to the current attempt. Prior attempts, interventions and provenance
-// are request-wide.
+// Used tokens are the current attempt's allowance charge. Prior attempt work, interventions
+// and provenance are request-wide.
 struct ReasoningLimitStats {
     std::uint32_t budget_tokens        = 0;
     std::uint32_t used_tokens          = 0;
@@ -995,8 +1002,8 @@ struct GenerationResult {
     std::vector<TokenId> generated_token_ids;
     std::string content;
     std::string reasoning;
-    // Every OutputDelta::logprobs record of the request per channel, in generation order; empty
-    // without OutputOptions::top_logprobs.
+    // OutputDelta::logprobs records per channel in generation order. Terminal-only results omit
+    // records from discarded attempts.
     std::vector<TokenLogprob> content_logprobs;
     std::vector<TokenLogprob> reasoning_logprobs;
     // Complete, schema-validated calls. Tool markup is not streamed as content.
