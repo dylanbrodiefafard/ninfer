@@ -102,6 +102,7 @@ within-arm throughput drift is inconclusive. For both full-C decode and wall thr
 neither paired B/A ratio may lose beyond the larger of 5% or the within-arm drift (on the log
 scale). Every cell must qualify. A timeout, skip, sampler or map mismatch, missing cell, or
 inconclusive result is not authorization to deploy. The comparison lists regressions and
-inconclusive cells separately, with per-cell reasons. Keep the cell budgets: the first gate's
+inconclusive cells separately, with per-cell reasons. A metric's `meets_ratio_floor` is only
+a ratio check; it does not qualify an incomparable cell. Keep the cell budgets: the first gate's
 inconclusive cells all had sufficient full-batch coverage, but the candidate changed timing
 regimes. More tokens in the same process would not provide an independent replica.

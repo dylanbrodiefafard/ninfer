@@ -432,6 +432,10 @@ namespace detail {
     return arm < kAdaptiveTBins && st.n[arm] >= kAdaptiveTimeFreshWeight;
 }
 
+[[nodiscard]] inline bool cell_measured(const AdaptiveRoundTimeState& st, std::uint32_t arm) {
+    return arm < kAdaptiveTBins && st.n[arm] >= kAdaptiveTimeMeasuredWeight;
+}
+
 // Move the cell mean along the supported shared slope; a bounded fit only interpolates over
 // lengths this arm observed. Keep the mean if the prediction is nonpositive.
 [[nodiscard]] inline double cell_seconds(const AdaptiveRoundTimeState& st, std::uint32_t arm,
@@ -614,6 +618,23 @@ inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double s
 
 } // namespace detail
 
+// A measured time in seconds from a bounded fit whose live observations cover the queried
+// context. Point ranges support only their observed length; do not use clamped endpoints.
+[[nodiscard]] inline std::optional<double>
+adaptive_measured_time_at_context(const AdaptiveRoundTimeModel& model, std::uint32_t rows,
+                                  std::uint32_t arm, std::uint32_t length_tokens) {
+    if (rows == 0 || rows > kMaximumConcurrency) { return std::nullopt; }
+    const auto& table = model.by_batch[rows - 1];
+    if (table.context_fit != AdaptiveContextFit::Bounded || !detail::cell_measured(table, arm)) {
+        return std::nullopt;
+    }
+    const auto& range = table.context_ranges[arm];
+    if (length_tokens < range.min_tokens || length_tokens > range.max_tokens) {
+        return std::nullopt;
+    }
+    return detail::cell_seconds(table, arm, length_tokens);
+}
+
 // The round-time estimate of `arm` at `rows` rows and context length L (see the header).
 [[nodiscard]] inline AdaptiveTimeEstimate adaptive_round_time(const AdaptiveRoundTimeModel& model,
                                                               std::uint32_t rows, std::uint32_t arm,
@@ -626,7 +647,7 @@ inline void observe_cell(AdaptiveRoundTimeState& st, std::uint32_t arm, double s
         if (t > 0.0) {
             estimate.seconds            = static_cast<float>(t);
             estimate.optimistic_seconds = estimate.seconds;
-            if (table.n[arm] >= kAdaptiveTimeMeasuredWeight) {
+            if (detail::cell_measured(table, arm)) {
                 estimate.source = AdaptiveTimeSource::Measured;
                 return estimate;
             }

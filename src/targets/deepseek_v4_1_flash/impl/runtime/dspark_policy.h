@@ -116,9 +116,8 @@ public:
             runtime::adaptive_select_k(config, states, limits, cap, runtime::kAdaptiveNoArm);
         if (cap != 0) {
             if (const auto probe = runtime::adaptive_probe_chain(hops_, arms, cap, arm)) {
-                // A timing-only probe need not pay for a measured arm that cannot beat
-                // K0 even with perfect acceptance. Expired timings make it eligible again.
-                // The uniform hazard probes must not use this filter.
+                // Skip only if current-context timings rule out beating K0 even at perfect
+                // acceptance. Uniform hazard probes must not use this filter.
                 if (probe->role != runtime::AdaptiveRoundRole::TimingProbe || arm != 0 ||
                     !cannot_beat_plain(*probe, limits, length_tokens)) {
                     return *probe;
@@ -149,17 +148,16 @@ private:
     [[nodiscard]] bool cannot_beat_plain(runtime::AdaptiveChainProbe probe,
                                          std::span<const std::uint32_t> limits,
                                          std::uint32_t length_tokens) const {
-        const auto rows       = static_cast<std::uint32_t>(limits.size());
-        const auto plain      = runtime::adaptive_round_time(time_, rows, 0, length_tokens);
-        const auto challenger = runtime::adaptive_round_time(time_, rows, probe.arm, length_tokens);
-        if (plain.source != runtime::AdaptiveTimeSource::Measured ||
-            challenger.source != runtime::AdaptiveTimeSource::Measured) {
-            return false;
-        }
+        const auto rows = static_cast<std::uint32_t>(limits.size());
+        const auto plain =
+            runtime::adaptive_measured_time_at_context(time_, rows, 0, length_tokens);
+        if (!plain) { return false; }
+        const auto challenger =
+            runtime::adaptive_measured_time_at_context(time_, rows, probe.arm, length_tokens);
+        if (!challenger) { return false; }
         std::uint32_t max_tokens = rows;
         for (const auto limit : limits) { max_tokens += std::min(limit, probe.arm); }
-        return static_cast<float>(max_tokens) * plain.seconds <=
-               static_cast<float>(rows) * challenger.seconds;
+        return static_cast<double>(max_tokens) * *plain <= static_cast<double>(rows) * *challenger;
     }
 
     static constexpr std::array<std::uint32_t, kDsparkBlock + 1> kArms{0, 1, 2, 3, 4, 5};

@@ -5083,8 +5083,9 @@ hop hazards pool over K, separately by sampling law, and only full uniform draft
 train them. Request evidence predicts but never directly trains the pool. Adjacent probes and
 clean ordinary rounds fit the forgetting least-squares time model by batch size and longest
 active context; the sweep times are fallbacks, not regression samples. A timing-only probe from
-K0 skips a measured arm that cannot win even at perfect acceptance; uniform hazard probes are
-unchanged. Draft and verify graphs of the active shape cannot evict each other just to enforce
+K0 skips a challenger only if both arms have measured timings supported at the current context
+and the challenger cannot win even at perfect acceptance. Uniform hazard probes are unchanged.
+Draft and verify graphs of the active shape cannot evict each other just to enforce
 the best-effort free-memory floor. The shared context slope
 uses only arms with sufficient discounted sample weight and length spread. Each live estimate
 stays within its arm's observed length range; without slope support it uses the unadjusted live

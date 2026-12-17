@@ -144,6 +144,35 @@ void test_probes_respect_measured_plain_decode_bound() {
     throw std::runtime_error("an expired K1 measurement suppressed timing rediscovery");
 }
 
+void test_probes_with_disjoint_timing_ranges() {
+    const rt::AdaptiveDraftState row{.law = rt::AdaptiveDraftLaw::Sampled};
+    const std::array<const rt::AdaptiveDraftState*, 4> rows{&row, &row, &row, &row};
+    constexpr std::array limits{1U, 1U, 1U, 1U};
+    ds::DsparkDraftPicker trained;
+    for (int i = 0; i < 4; ++i) {
+        trained.observe_time(4, 0, 2000, {.forward_seconds = 0.019});
+        trained.observe_time(4, 0, 2400, {.forward_seconds = 0.020});
+        trained.observe_time(4, 1, 1200, {.forward_seconds = 0.042});
+        trained.observe_time(4, 1, 1600, {.forward_seconds = 0.043});
+    }
+    // Either cell can be out of range. Its clamped estimate still selects K0 but must
+    // not prove K1 uncompetitive at the queried length.
+    for (const auto length_tokens : {1400U, 2200U}) {
+        auto picker           = trained;
+        bool saw_timing_probe = false;
+        for (int i = 0; i < 4096 && !saw_timing_probe; ++i) {
+            const auto choice = picker.choose(rows, limits, 1, length_tokens);
+            if (choice.role == rt::AdaptiveRoundRole::Selected) {
+                require(choice.arm == 0, "the clamped timing estimates should still select K0");
+            } else if (choice.role == rt::AdaptiveRoundRole::TimingProbe) {
+                require(choice.arm == 1, "timing rediscovery must probe K1 from K0");
+                saw_timing_probe = true;
+            }
+        }
+        require(saw_timing_probe, "an out-of-range timing estimate suppressed the K1 probe");
+    }
+}
+
 void test_observation_and_resume() {
     ds::DsparkDraftPicker picker;
     rt::AdaptiveDraftState row{.law = rt::AdaptiveDraftLaw::PLess};
@@ -209,6 +238,7 @@ int main() {
         test_selection_prices_speculative_settlement();
         test_selection_ignores_unsupported_context_slope();
         test_probes_respect_measured_plain_decode_bound();
+        test_probes_with_disjoint_timing_ranges();
         test_observation_and_resume();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

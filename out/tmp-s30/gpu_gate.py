@@ -374,7 +374,7 @@ def compare(directory):
                 "b_over_a": ratios,
                 "noise_floor": floor,
                 "within_arm_drift": {arm: math.expm1(value) for arm, value in drift.items()},
-                "pass": min(ratios) >= floor,
+                "meets_ratio_floor": min(ratios) >= floor,
             }
         comparison[key] = {"comparable": not issues, "comparability_issues": issues, **result}
     (directory / "comparison.json").write_text(json.dumps(comparison, indent=2) + "\n")
@@ -382,7 +382,10 @@ def compare(directory):
         key
         for key, cell in comparison.items()
         if cell["comparable"]
-        and not (cell["settled_decode_tok_s"]["pass"] and cell["wall_tok_s"]["pass"])
+        and not (
+            cell["settled_decode_tok_s"]["meets_ratio_floor"]
+            and cell["wall_tok_s"]["meets_ratio_floor"]
+        )
     ]
     inconclusive = [key for key, cell in comparison.items() if not cell["comparable"]]
     if regressions or inconclusive:
