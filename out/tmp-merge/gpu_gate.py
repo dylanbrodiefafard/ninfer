@@ -320,6 +320,12 @@ def request(path, model, body=None, *, tag="gate", barrier=None):
                 chunk = json.loads(data)
                 if chunk["model"] != model:
                     raise RuntimeError("SSE chunk returned the wrong model")
+                if not chunk["choices"]:
+                    # The server always closes a stream with a usage/timings trailer that has
+                    # an empty choices list, whether or not include_usage was requested.
+                    if "usage" not in chunk:
+                        raise RuntimeError("empty-choices SSE chunk without usage")
+                    continue
                 (choice,) = chunk["choices"]
                 content.append(choice["delta"].get("content") or "")
                 finish = choice["finish_reason"] or finish
@@ -764,7 +770,15 @@ def supervise(deadline, control):
         if interrupted or watch.poll(0) or time.monotonic() >= end - 16:
             raise TimeoutError(f"{name}: interrupted, disconnected or out of time")
 
+    # Stages that already passed on this exact build in an earlier window may be skipped by name
+    # (comma-separated GATE_SKIP_STAGES); the log records every skip.
+    skipped = {name for name in os.environ.get("GATE_SKIP_STAGES", "").split(",") if name}
+    if unknown := skipped - {name for name, _ in STAGES}:
+        raise ValueError(f"unknown GATE_SKIP_STAGES: {sorted(unknown)}")
     for name, minutes in STAGES:
+        if name in skipped:
+            print(f"Stage {name} skipped (passed earlier on this build)", flush=True)
+            continue
         end = min(deadline, time.monotonic() + minutes * 60)
         check(name, end)
         env = {**clean, **VISIBILITY}
