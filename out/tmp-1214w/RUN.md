@@ -1,14 +1,13 @@
 # DeepSeek 1214 GPU gate
 
 The HIP-enabled build and offline preflight passed. No GPU inference was run for this handoff.
-The gate compares the **1017 production stack (A)** with the **1214 dry stack (B)**, not just
-checkpoint weights: each uses its own binary, DSpark companion and IQ4_NL Engram. The 1214 pair
-is the published dry build described in local `out/tmp-1214w/ASSEMBLE.md`; it is not a calibrated 1214
-quantization.
+The gate compares the **1017 production stack (A)** in `/build/deepseek-prod-1217` with
+**1214 cal1 (B)** in `/build/deepseek-1214-prod`. Each uses its own binary, DSpark artifact
+and IQ4_NL Engram. B uses the calibrated inputs described in [the cal1 runbook](../tmp-1214c/RUN.md).
 
 ## Offline build and preflight
 
-Run from `deepseek-1214`. The sibling `deepseek-prod-1217` worktree supplies the production gate's
+Run from `deepseek-1214-prod`. The sibling `deepseek-prod-1217` worktree supplies the production gate's
 lock handoff, idle probe and descendant cleanup; `deepseek-engram-fp8` supplies the S37 replay
 adapter and its existing fixture-worktree dependencies. Keep them mounted at their current
 paths under `/src/out/worktrees`. No fixture contents are copied into this worktree.
@@ -17,8 +16,8 @@ paths under `/src/out/worktrees`. No fixture contents are copied into this workt
 export CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES=
 docker exec -e CUDA_VISIBLE_DEVICES= -e HIP_VISIBLE_DEVICES= -e ROCR_VISIBLE_DEVICES= \
   ninfer-builder-dual-gpu bash -euc '
-    src=/src/out/worktrees/deepseek-1214
-    build=/build/deepseek-1214
+    src=/src/out/worktrees/deepseek-1214-prod
+    build=/build/deepseek-1214-prod
     clang=/opt/rocm/core-10.0/lib/llvm/bin/clang++
     nice -n 19 cmake -S "$src" -B "$build" -G Ninja \
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a \
@@ -35,7 +34,7 @@ PYTHONDONTWRITEBYTECODE=1 python3.11 -m unittest discover -s out/tmp-1214w -p te
 
 Use `cmake --fresh` in the configure command if the existing build uses a different compiler
 or generator. The dry-run checks the exact input files and sizes, candidate CMake cache, both
-server CLIs, CTest discovery, the replay schedule and availability of the private loopback port.
+server source trees and CLIs, CTest discovery, the replay schedule and availability of the private loopback port.
 It loads no model, makes no HTTP requests, acquires no GPU locks and forces empty device visibility
 inside the builder.
 
@@ -73,7 +72,7 @@ another GPU job even if the host deadline expires.
 
 ## Served settings and interpretation
 
-Both arms and the smoke use the client-log production launcher settings with the long-context
+Both arms and the smoke use the 1017 production launcher settings with the long-context
 override: 1,048,576 context, 65,536 default output, adaptive DSpark, plain sampling, recovery and
 prefix reuse on, replay prefill, 2,970,000 shared KV tokens, 16 lanes, ordered static R9700 pair,
 4 GiB Engram RAM, and 6 GiB KV RAM with 16 system-prompt entries. No SSD tier. Only the endpoint,

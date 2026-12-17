@@ -24,14 +24,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 WORKTREES = HERE.parents[2]
 MOUNT = Path("/src/out/worktrees")
-CHECKOUT = MOUNT / "deepseek-1214"
+CHECKOUT = MOUNT / "deepseek-1214-prod"
 RUNNER = CHECKOUT / "out/tmp-1214w/gpu_gate.py"
 REFERENCE = "deepseek-prod-1217/out"
 CONTAINER = "ninfer-builder-dual-gpu"
-BUILD = Path("/build/deepseek-1214")
+BUILD = Path("/build/deepseek-1214-prod")
+CONTROL_BUILD = Path("/build/deepseek-prod-1217")
 CLANG = "/opt/rocm/core-10.0/lib/llvm/bin/clang++"
 SERVERS = {
-    "A": Path("/build/deepseek-client-log/apps/ninfer-serve"),
+    "A": CONTROL_BUILD / "apps/ninfer-serve",
     "B": BUILD / "apps/ninfer-serve",
 }
 ART = Path("/ai/deepseek-v4.1-flash-ninfer")
@@ -167,6 +168,9 @@ def check_inputs():
     for key, value in expected.items():
         if cache.get(key) != value:
             raise RuntimeError(f"{BUILD}: {key} must be {value}; see RUN.md")
+    control_cache = (CONTROL_BUILD / "CMakeCache.txt").read_text().splitlines()
+    if f"CMAKE_HOME_DIRECTORY:INTERNAL={MOUNT / 'deepseek-prod-1217'}" not in control_cache:
+        raise RuntimeError(f"{CONTROL_BUILD}: wrong source worktree")
     for arm, pair in ASSETS.items():
         for path, size in zip(pair, ASSET_BYTES[arm], strict=True):
             if not path.is_file() or not os.access(path, os.R_OK) or path.stat().st_size != size:
@@ -176,6 +180,7 @@ def check_inputs():
         for arg in server_args(arm, HERE, "offline"):
             if isinstance(arg, str) and arg.startswith("--") and arg not in flags:
                 raise RuntimeError(f"{arm} lacks {arg}")
+        print(f"{arm}: {SERVERS[arm]} ({pair[0]}, {pair[1]})")
     inventory = json.loads(subprocess.check_output([*ctest(), "--show-only=json-v1"], timeout=5))
     (test,) = inventory["tests"]
     exe = BUILD / "tests" / ENGINE_CASE
