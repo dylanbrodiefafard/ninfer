@@ -106,16 +106,38 @@ def compare(archive, calibration, keep_path, generated):
                 "nominal_c1k0_share": shares(counts, new_model) if positions else None,
             }
         first_rows, first = generated_counts(passes[:1])
+        cell_columns = {"C1K0": 1} | {
+            name: cell["columns"] for name, cell in archive["cells"].items()
+        }
+        first_predictions = (
+            {columns: predict(first, columns) for columns in set(cell_columns.values())}
+            if first_rows
+            else {}
+        )
         for i, sweep in enumerate(passes):
             rows, disjoint = generated_counts([sweep])
-            _, prefix = generated_counts(passes[: i + 1])
+            prefix_rows, prefix = generated_counts(passes[: i + 1])
+            # Hold ownership fixed at the pooled layout so share changes reflect only the sample.
+            disjoint_by_cell = {}
+            for name, columns in cell_columns.items():
+                if not rows:
+                    disjoint_by_cell[name] = None
+                    continue
+                prediction = predict(disjoint, columns)
+                disjoint_by_cell[name] = {
+                    "share_on_final_map": shares(prediction, new_model),
+                    "vs_first_pass": similarity(prediction, first_predictions[columns])
+                    if first_rows
+                    else None,
+                }
             section["passes"].append(
                 {
                     "positions_by_role": {role: value[0] for role, value in sweep.items()},
                     "vs_first_pass": similarity(disjoint, first) if rows and first_rows else None,
-                    "prefix_vs_final": similarity(prefix, candidate) if any(prefix) else None,
+                    "disjoint_by_cell": disjoint_by_cell,
+                    "prefix_vs_final": similarity(prefix, candidate) if prefix_rows else None,
                     "prefix_c1k0_share_on_final_map": shares(np.asarray(prefix), new_model)
-                    if any(prefix)
+                    if prefix_rows
                     else None,
                 }
             )
