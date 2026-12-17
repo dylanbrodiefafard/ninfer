@@ -832,7 +832,9 @@ void constrained(ninfer::Engine& engine) {
     require_story(handles[1].wait(), "direct JSON");
     const ninfer::GenerationResult call = handles[2].wait();
     require(!call.tool_calls.empty() && call.content.find("｜DSML｜") == std::string::npos,
-            "the tool request must publish a parsed call, not DSML markup");
+            "the tool request must publish a parsed call, not DSML markup (" +
+                std::to_string(call.tool_calls.size()) +
+                " parsed calls; content: " + call.content.substr(0, 600) + ")");
     for (const ninfer::ToolCall& made : call.tool_calls) {
         const auto arguments = nlohmann::json::parse(made.arguments_json);
         require(made.name == "inspect_file" && arguments.at("action") == "read" &&
