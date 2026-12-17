@@ -33,21 +33,34 @@ WEIGHTS = Path("/models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-c
 ENGRAM = Path(
     "/ai/deepseek-v4.1-flash-1214-ninfer/engram/deepseek-v4.1-flash-1214-engram-iq4nl.bin"
 )
-ASSET_BYTES = (76_478_166_016, 129_530_646_528)
 HOT, COLD = S31["PAIR"]
-ENGINE_CASES = S31["ENGINE_CASES"]
-RECOVERY_CASES = ("ninfer_deepseek_v4_1_flash_recovery_executor_test",)
-CUDA_CASES = (
-    "ninfer_iq_clamped_experts_test",
-    "ninfer_iq_clamped_experts_real_test",
-    "ninfer_sparse_mqa_attention_test",
-)
-HIP_CASES = ("ninfer_iq_clamped_experts_helper_test", "ninfer_iq_clamped_experts_helper_real_test")
+ENGINE_EXE = "ninfer_deepseek_v4_1_flash_engine_real_test"
+RECOVERY_EXE = "ninfer_deepseek_v4_1_flash_recovery_executor_test"
+IQ_EXE = "ninfer_iq_clamped_experts_test"
+HIP_IQ_EXE = "ninfer_iq_clamped_experts_helper_test"
+SPARSE_MQA_EXE = "ninfer_sparse_mqa_attention_test"
 TEST_STAGES = {
-    "recovery": RECOVERY_CASES,
-    "engine": ENGINE_CASES,
-    "cuda": CUDA_CASES,
-    "hip": HIP_CASES,
+    "recovery": {RECOVERY_EXE: (RECOVERY_EXE,)},
+    "engine": {
+        ENGINE_EXE: (ENGINE_EXE,),
+        "ninfer_deepseek_v4_1_flash_kv_tiers_real_test": (ENGINE_EXE, "--kv-tiers"),
+        "ninfer_deepseek_v4_1_flash_prefill_real_test": (ENGINE_EXE, "--prefill"),
+        "ninfer_deepseek_v4_1_flash_dspark_logprobs_real_test": (ENGINE_EXE, "--dspark-logprobs"),
+        "ninfer_deepseek_v4_1_flash_engine_replay_real_test": (
+            ENGINE_EXE,
+            "--prefill-mode",
+            "replay",
+        ),
+    },
+    "cuda": {
+        IQ_EXE: (IQ_EXE,),
+        "ninfer_iq_clamped_experts_real_test": (IQ_EXE, "--real"),
+        SPARSE_MQA_EXE: (SPARSE_MQA_EXE,),
+    },
+    "hip": {
+        HIP_IQ_EXE: (HIP_IQ_EXE,),
+        "ninfer_iq_clamped_experts_helper_real_test": (HIP_IQ_EXE, "--real"),
+    },
 }
 SERVER = BUILD / "apps/ninfer-serve"
 DUMP_BEFORE = Path("/build/deepseek-r5-pair/arms/r5a/ninfer_iq_clamped_experts_helper_bench")
@@ -120,6 +133,26 @@ def ctest(cases):
     return ["ctest", "--test-dir", BUILD, "--parallel", "1", "-R", "^(" + "|".join(cases) + ")$"]
 
 
+def check_ctest_commands():
+    expected = {name: command for stage in TEST_STAGES.values() for name, command in stage.items()}
+    listed = subprocess.check_output([*ctest(expected), "--show-only=json-v1"], timeout=10)
+    tests = json.loads(listed)["tests"]
+    if Counter(test["name"] for test in tests) != Counter(expected.keys()):
+        raise RuntimeError("unexpected CTest inventory")
+    for test in tests:
+        name = test["name"]
+        binary, *args = expected[name]
+        exe = BUILD / "tests" / binary
+        command = [str(exe), *args]
+        if test.get("command") != command:
+            raise RuntimeError(
+                f"{name}: expected CTest command {command}, got {test.get('command')}"
+            )
+        if not os.access(exe, os.X_OK):
+            raise RuntimeError(f"{name}: CTest executable is not runnable: {exe}")
+    return len(tests)
+
+
 def check_inputs():
     if any(os.environ.get(key) != "" for key in VISIBILITY):
         raise RuntimeError("offline preflight requires empty GPU visibility variables")
@@ -137,9 +170,9 @@ def check_inputs():
     for key, value in expected_settings.items():
         if cache.get(key) != value:
             raise RuntimeError(f"{BUILD}: {key} must be {value}")
-    for path, size in zip((WEIGHTS, ENGRAM), ASSET_BYTES, strict=True):
-        if not path.is_file() or not os.access(path, os.R_OK) or path.stat().st_size != size:
-            raise RuntimeError(f"wrong size or unreadable artifact: {path}")
+    check_asset_pair = runpy.run_path(str(OUT / "tmp-1214w/gpu_gate.py"))["check_asset_pair"]
+    check_asset_pair(WEIGHTS, ENGRAM, "1214")
+    for path in (WEIGHTS, ENGRAM):
         print(f"Input: {path}")
     for path in (DUMP_BEFORE, DUMP_AFTER):
         if not os.access(path, os.X_OK):
@@ -152,21 +185,10 @@ def check_inputs():
     if missing := required - flags:
         raise RuntimeError(f"{SERVER} lacks flags: {sorted(missing)}")
     print(f"Candidate: {SERVER}")
-    cases = tuple(case for tests in TEST_STAGES.values() for case in tests)
-    tests = json.loads(subprocess.check_output([*ctest(cases), "--show-only=json-v1"], timeout=10))
-    if {test["name"] for test in tests["tests"]} != set(cases):
-        raise RuntimeError("unexpected CTest inventory")
-    for test in tests["tests"]:
-        command = test.get("command")
-        if (
-            not command
-            or Path(command[0]).parent != BUILD / "tests"
-            or not os.access(command[0], os.X_OK)
-        ):
-            raise RuntimeError(f"missing or wrong candidate CTest executable: {test['name']}")
+    test_count = check_ctest_commands()
     if sum(minutes for _, minutes in STAGES) * 60 >= TOTAL_SECONDS:
         raise RuntimeError("no time left for lock handoff and idle check")
-    print(f"Offline preflight passed: {len(cases)} CTests, 2 dump fixtures, port {PORT}")
+    print(f"Offline preflight passed: {test_count} CTests, 2 dump fixtures, port {PORT}")
 
 
 def inherited_locks():
@@ -366,8 +388,8 @@ def smoke(work, model):
     ):
         raise RuntimeError("chat did not use the 65,536-token server default")
 
-    # S36's round trip preserves the returned assistant message and replaces only the spelling
-    # of its reasoning. A separate omission request checks the rendered token count.
+    # The omission and conflict variants use the same assistant message and tail, so their
+    # prompt token counts distinguish omitted reasoning and selection of the shorter loser.
     tool = {
         "type": "function",
         "function": {
@@ -436,7 +458,7 @@ def smoke(work, model):
         raise RuntimeError(
             f"reasoning replay did not extend the exact frontier: {reuse}; delta={delta}"
         )
-    chat(
+    conflict = chat(
         "conflict",
         [
             prompt,
@@ -447,7 +469,12 @@ def smoke(work, model):
             },
             *tail,
         ],
-    )
+    )["usage"]
+    if conflict["prompt_tokens"] != replay["prompt_tokens"]:
+        raise RuntimeError(
+            f"S36 conflict rendered {conflict['prompt_tokens']} prompt tokens; "
+            f"expected {replay['prompt_tokens']} from the details-only replay"
+        )
     for tag, history in (
         ("initial", "0/0"),
         ("details", "1/1(reasoning_details)"),
@@ -495,6 +522,8 @@ def smoke(work, model):
                 "stream": streamed,
                 "reasoning_tokens": reasoning_tokens,
                 "replay_prompt_delta": delta,
+                "details_prompt_tokens": replay["prompt_tokens"],
+                "conflict_prompt_tokens": conflict["prompt_tokens"],
                 "reused_tokens": reuse["cached_tokens"],
             },
             indent=2,
@@ -544,12 +573,12 @@ def stage(name, directory):
     if name == "smoke":
         serve(work, locks)
     else:
-        run_ctest(work, TEST_STAGES[name], locks)
+        run_ctest(work, tuple(TEST_STAGES[name]), locks)
         if name == "hip":
             check_helper_exact(work, locks)
 
 
-def supervise(deadline, control):
+def supervise(deadline, control, skipped):
     locks = inherited_locks()
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER.
@@ -578,12 +607,9 @@ def supervise(deadline, control):
         if interrupted or watch.poll(0) or time.monotonic() >= end - 16:
             raise TimeoutError(f"{name}: interrupted, disconnected or out of time")
 
-    # Stages that already passed on this exact build in an earlier window may be skipped by name
-    # (--skip-stages); the log records every skip.
-    skipped = SKIPPED_STAGES
     for name, minutes in STAGES:
         if name in skipped:
-            print(f"Stage {name} skipped (passed earlier on this build)", flush=True)
+            print(f"Stage {name} skipped by operator", flush=True)
             continue
         end = min(deadline, time.monotonic() + minutes * 60)
         check(name, end)
@@ -635,7 +661,7 @@ def supervise(deadline, control):
             raise RuntimeError(f"{name} failed or did not exit cleanly ({child.returncode})")
 
 
-def launch(run):
+def launch(run, skipped):
     runner = ["python3", "-I", str(RUNNER)]
     subprocess.run(
         [
@@ -654,7 +680,7 @@ def launch(run):
     deadline = time.monotonic() + TOTAL_SECONDS
     locked_exec = runpy.run_path(str(OUT / "tmp-placement-ab/locked_exec.py"))["locked_exec"]
     return locked_exec(
-        [*runner, "--supervise", str(deadline), "--skip-stages", ",".join(sorted(SKIPPED_STAGES))],
+        [*runner, "--supervise", str(deadline), "--skip-stages", ",".join(sorted(skipped))],
         container_here=CHECKOUT / "out/tmp-placement-ab",
         attach_stdin=True,
         preflight=lambda fds: SHARED["host_preflight"](deadline, fds),
@@ -673,18 +699,23 @@ if __name__ == "__main__":
     parser.add_argument(
         "--skip-stages",
         default="",
-        help="comma-separated stages that already passed on this build in an earlier window",
+        help="comma-separated stages to omit from this run (at least one must run)",
     )
     args = parser.parse_args()
-    SKIPPED_STAGES = frozenset(name for name in args.skip_stages.split(",") if name)
-    if unknown := SKIPPED_STAGES - {name for name, _ in STAGES}:
+    skipped = frozenset(args.skip_stages.split(",")) if args.skip_stages else frozenset()
+    stage_names = {name for name, _ in STAGES}
+    if unknown := skipped - stage_names:
         parser.error(f"unknown --skip-stages: {sorted(unknown)}")
+    if skipped and not (args.run or args.supervise is not None):
+        parser.error("--skip-stages requires --run")
+    if skipped == stage_names:
+        parser.error("at least one stage must run")
     if args.check_inputs:
         check_inputs()
     elif args.supervise is not None:
         with socket.socket(fileno=int(os.environ.pop("NINFER_LOCK_WATCH_FD"))) as control:
-            supervise(args.supervise, control)
+            supervise(args.supervise, control, skipped)
     elif args.stage:
         stage(args.stage[0], Path(args.stage[1]))
     else:
-        sys.exit(launch(args.run))
+        sys.exit(launch(args.run, skipped))
