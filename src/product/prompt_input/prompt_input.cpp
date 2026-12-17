@@ -1,7 +1,9 @@
 #include "product/prompt_input/prompt_input.h"
-#include "text/json_input.h"
 
+#include "artifact/reader.h"
+#include "ninfer/targets/deepseek_v4_1_flash/checkpoint.h"
 #include "product/media_acquire/acquire.h"
+#include "text/json_input.h"
 
 #include <nlohmann/json.hpp>
 
@@ -90,7 +92,7 @@ OwnedMedia acquire_media(const Json& part, MediaKind kind, std::size_t message_i
 }
 
 std::vector<MessagePart> parse_content(const Json& content, std::size_t message_index,
-                                       bool vision_enabled) {
+                                       bool vision_enabled, MessageJsonProfile profile) {
     if (content.is_null()) { return {}; }
     if (content.is_string()) {
         MessagePart part;
@@ -114,12 +116,11 @@ std::vector<MessagePart> parse_content(const Json& content, std::size_t message_
         MessagePart part;
         if (type == "text" || item.contains("text")) {
             const auto text = item.find("text");
-            if (text != item.end() && !text->is_null()) {
-                if (!text->is_string()) {
-                    throw std::invalid_argument(
-                        "text content part must contain string or null text");
-                }
+            if (text != item.end() && text->is_string()) {
                 part.text = text->get<std::string>();
+            } else if (profile != MessageJsonProfile::DeepSeek1214 ||
+                       (text != item.end() && !text->is_null())) {
+                throw std::invalid_argument("text content part must contain string text");
             }
         } else if (type == "image" || type == "image_url" || item.contains("image") ||
                    item.contains("image_url")) {
@@ -180,14 +181,19 @@ std::vector<ToolCall> parse_tool_calls(const Json& value, std::size_t message_in
     return result;
 }
 
-ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabled) {
+ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabled,
+                          MessageJsonProfile profile) {
+    const bool native_blocks = profile == MessageJsonProfile::DeepSeek1214;
     if (!item.is_object() || !item.contains("role") ||
-        (!item.contains("content") && !item.contains("content_blocks"))) {
+        (!item.contains("content") && !(native_blocks && item.contains("content_blocks")))) {
         throw std::invalid_argument("message " + std::to_string(index) +
-                                    " must contain role and content or content_blocks");
+                                    (native_blocks
+                                         ? " must contain role and content or content_blocks"
+                                         : " must be an object containing role and content"));
     }
     for (auto field = item.begin(); field != item.end(); ++field) {
-        if (field.key() != "role" && field.key() != "content" && field.key() != "content_blocks" &&
+        if (field.key() != "role" && field.key() != "content" &&
+            !(native_blocks && field.key() == "content_blocks") &&
             field.key() != "reasoning_content" && field.key() != "tool_calls" &&
             field.key() != "tool_call_id") {
             throw std::invalid_argument("message " + std::to_string(index) +
@@ -199,20 +205,27 @@ ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabl
     }
 
     ChatMessage message;
-    message.role       = parse_chat_role(item.at("role").get_ref<const std::string&>());
-    const auto content = item.find("content");
-    const auto blocks  = item.find("content_blocks");
-    if (blocks != item.end() && !blocks->is_null() && !blocks->is_array()) {
-        throw std::invalid_argument("content_blocks must be an array");
+    message.role         = parse_chat_role(item.at("role").get_ref<const std::string&>());
+    const auto content   = item.find("content");
+    const Json* selected = content == item.end() ? nullptr : &*content;
+    if (native_blocks) {
+        // encoding.py validates the original string even when nonempty user blocks shadow it.
+        if (selected != nullptr && selected->is_string() &&
+            selected->get_ref<const std::string&>().find("<｜deepseek_image｜>") !=
+                std::string::npos) {
+            throw std::invalid_argument("DeepSeek chat text cannot contain an image placeholder");
+        }
+        const auto blocks = item.find("content_blocks");
+        if (blocks != item.end() && !blocks->is_null() && !blocks->is_array()) {
+            throw std::invalid_argument("content_blocks must be an array");
+        }
+        if (blocks != item.end() && blocks->is_array() && !blocks->empty() &&
+            (message.role == ChatRole::User || selected == nullptr || !selected->is_string())) {
+            selected = &*blocks;
+        }
     }
-    // Native DeepSeek messages prefer explicit user blocks, but a string supplied on any
-    // other role is authoritative. This only normalizes local input into owning parts.
-    if (blocks != item.end() && blocks->is_array() &&
-        (message.role == ChatRole::User ||
-         (!blocks->empty() && (content == item.end() || !content->is_string())))) {
-        if (!blocks->empty()) { message.parts = parse_content(*blocks, index, vision_enabled); }
-    } else if (content != item.end()) {
-        message.parts = parse_content(*content, index, vision_enabled);
+    if (selected != nullptr) {
+        message.parts = parse_content(*selected, index, vision_enabled && !native_blocks, profile);
     }
 
     if (item.contains("reasoning_content")) {
@@ -254,15 +267,30 @@ PromptInput prompt_from_text(std::string text, bool enable_thinking) {
     return input;
 }
 
+MessageJsonProfile message_json_profile(const std::filesystem::path& artifact_path) {
+    namespace ds = targets::deepseek_v4_1_flash;
+    const artifact::Reader reader(artifact_path);
+    const auto& identity = reader.identity();
+    if (identity.model_id == "deepseek-v4.1-flash" && identity.weights_id == "gsq-rco-coder" &&
+        ds::artifact_checkpoint(reader) == ds::Checkpoint::V1214) {
+        return MessageJsonProfile::DeepSeek1214;
+    }
+    return MessageJsonProfile::Standard;
+}
+
 PromptInput prompt_from_messages(const std::filesystem::path& path, bool enable_thinking,
-                                 bool vision_enabled) {
+                                 bool vision_enabled, MessageJsonProfile profile) {
     std::ifstream stream(path);
     if (!stream) { throw std::runtime_error("failed to open messages JSON: " + path.string()); }
+    return prompt_from_messages_json(std::string(std::istreambuf_iterator<char>(stream), {}),
+                                     enable_thinking, vision_enabled, profile);
+}
 
+PromptInput prompt_from_messages_json(std::string_view json, bool enable_thinking,
+                                      bool vision_enabled, MessageJsonProfile profile) {
     Json root;
     try {
-        const auto parsed =
-            text::parse_json_numbers(std::string(std::istreambuf_iterator<char>(stream), {}));
+        const auto parsed = text::parse_json_numbers(json);
         if (parsed.value.is_object() && parsed.value.contains("tools") &&
             parsed.value["tools"].is_array()) {
             for (std::size_t i = 0; i < parsed.value["tools"].size(); ++i) {
@@ -299,7 +327,7 @@ PromptInput prompt_from_messages(const std::filesystem::path& path, bool enable_
     }
     input.messages.reserve(root.size());
     for (std::size_t i = 0; i < root.size(); ++i) {
-        input.messages.push_back(parse_message(root.at(i), i, vision_enabled));
+        input.messages.push_back(parse_message(root.at(i), i, vision_enabled, profile));
     }
     return input;
 }

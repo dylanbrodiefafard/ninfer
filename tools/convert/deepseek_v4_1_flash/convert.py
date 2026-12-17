@@ -36,6 +36,7 @@ from tools.artifact.container import ArtifactIdentity, ArtifactWriter, TensorSpe
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane
 from tools.artifact.layouts import encode_row_split
 
+from .checkpoint import gguf_checkpoint
 from .gguf import GGML_TYPES, GgufModel, coder_shard_paths
 from .inventory import (
     EXPERTS,
@@ -270,6 +271,9 @@ def convert(gguf_dir: Path, output: Path, source: str = "1017-coder") -> Path:
         raise ValueError(f"unknown text source: {source}")
     engram = check_metadata([shard.metadata for shard in model.shards])
     check_tensors(model.tensors, external_engram=source == "1214-dry")
+    checkpoint = gguf_checkpoint(memoryview(model.raw("output_norm.weight")))
+    if checkpoint != source.split("-", 1)[0]:
+        raise ValueError(f"GGUF checkpoint {checkpoint} does not match --source {source}")
     kept = read_kept_experts(kept_path)
     vocabulary = vocabulary_json(model.metadata(0))
     plans = build_plan(len(vocabulary))

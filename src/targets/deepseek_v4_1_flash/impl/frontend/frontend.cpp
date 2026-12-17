@@ -60,7 +60,8 @@ fi::MessageRole encoder_role(ChatRole role) {
     throw std::invalid_argument("DeepSeek frontend: unknown chat role");
 }
 
-std::vector<fi::EncoderMessage> encoder_messages(std::vector<ChatMessage> messages) {
+std::vector<fi::EncoderMessage> encoder_messages(std::vector<ChatMessage> messages,
+                                                 Checkpoint checkpoint) {
     std::vector<fi::EncoderMessage> out;
     out.reserve(messages.size());
     constexpr std::string_view image_placeholder = "<｜deepseek_image｜>";
@@ -70,7 +71,9 @@ std::vector<fi::EncoderMessage> encoder_messages(std::vector<ChatMessage> messag
         }
     };
     for (ChatMessage& message : messages) {
-        reject_image_placeholder(message.reasoning_content);
+        if (checkpoint == Checkpoint::V1214) {
+            reject_image_placeholder(message.reasoning_content);
+        }
         fi::EncoderMessage encoded;
         encoded.role = encoder_role(message.role);
         for (std::size_t i = 0; i < message.parts.size(); ++i) {
@@ -78,7 +81,9 @@ std::vector<fi::EncoderMessage> encoder_messages(std::vector<ChatMessage> messag
                 throw std::invalid_argument(
                     "deepseek-v4.1-flash/gsq-rco-coder accepts text input only");
             }
-            reject_image_placeholder(message.parts[i].text);
+            if (checkpoint == Checkpoint::V1214) {
+                reject_image_placeholder(message.parts[i].text);
+            }
             if (i != 0) { encoded.content += "\n\n"; }
             encoded.content += message.parts[i].text;
         }
@@ -162,7 +167,8 @@ std::optional<std::uint32_t> system_prefix_frontier(std::span<const TokenId> tok
 }
 
 // Renders and tokenizes a chat input; returns the ids and the data an output session needs.
-PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input) {
+PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input,
+                               Checkpoint checkpoint) {
     if (!input.options.add_generation_prompt) {
         if (input.options.output_constraint) {
             throw RequestError(RequestErrorKind::InvalidOutputConstraint,
@@ -179,6 +185,7 @@ PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input
         throw std::invalid_argument("reasoning_effort requires thinking");
     }
     fi::ChatEncodingOptions options;
+    options.checkpoint = checkpoint;
     options.thinking_mode =
         input.options.enable_thinking ? fi::ThinkingMode::Thinking : fi::ThinkingMode::Chat;
     options.reasoning_budget = effort_budget(input.options.reasoning_effort);
@@ -186,8 +193,9 @@ PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input
     options.tools            = input.options.tool_jsons;
     options.response_format  = response_format(input.options.output_constraint);
     const bool system_prefix = has_system_prefix(input);
-    const std::vector<fi::EncoderMessage> messages = encoder_messages(std::move(input.messages));
-    fi::RenderedPrompt rendered                    = [&] {
+    const std::vector<fi::EncoderMessage> messages =
+        encoder_messages(std::move(input.messages), checkpoint);
+    fi::RenderedPrompt rendered = [&] {
         try {
             return fi::render_chat_prompt(messages, options);
         } catch (const std::invalid_argument& error) {
@@ -234,7 +242,8 @@ std::optional<bool> open_generation_header(std::span<const TokenId> prompt) noex
 // leading assistant message holds the rejected call batch the closed turn carries, the rest are
 // the following turns. std::invalid_argument for an insert of another shape.
 std::vector<TokenId> recovery_suffix_tokens(const fi::Tokenizer& tokenizer, bool reasoning_open,
-                                            std::span<const ChatMessage> insert, bool thinking) {
+                                            std::span<const ChatMessage> insert, bool thinking,
+                                            Checkpoint checkpoint) {
     std::span<const ToolCall> closing_calls;
     if (!insert.empty() && insert.front().role == ChatRole::Assistant) {
         const ChatMessage& closed = insert.front();
@@ -246,10 +255,10 @@ std::vector<TokenId> recovery_suffix_tokens(const fi::Tokenizer& tokenizer, bool
         insert        = insert.subspan(1);
     }
     const std::vector<fi::EncoderMessage> following =
-        encoder_messages(std::vector<ChatMessage>(insert.begin(), insert.end()));
-    const fi::RenderedPrompt suffix =
-        fi::render_recovery_suffix(reasoning_open, closing_calls, following,
-                                   thinking ? fi::ThinkingMode::Thinking : fi::ThinkingMode::Chat);
+        encoder_messages(std::vector<ChatMessage>(insert.begin(), insert.end()), checkpoint);
+    const fi::RenderedPrompt suffix = fi::render_recovery_suffix(
+        reasoning_open, closing_calls, following,
+        thinking ? fi::ThinkingMode::Thinking : fi::ThinkingMode::Chat, checkpoint);
     return tokenizer.encode(suffix.text, suffix.literal_spans);
 }
 
@@ -808,8 +817,9 @@ std::vector<std::string> Frontend::unconstrained_tool_call_names(std::string_vie
     return names;
 }
 
-Frontend::Frontend(std::string_view bpe_vocabulary_json)
-    : tokenizer_(std::make_shared<const fi::Tokenizer>(
+Frontend::Frontend(std::string_view bpe_vocabulary_json, Checkpoint checkpoint)
+    : checkpoint_(checkpoint),
+      tokenizer_(std::make_shared<const fi::Tokenizer>(
           fi::TokenizerResources{.bpe_vocabulary_json = bpe_vocabulary_json})),
       grammar_(std::make_shared<fi::TokenGrammarCompiler>(tokenizer_)),
       digit_tokens_(runtime::make_digit_token_table(
@@ -822,7 +832,8 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
     const std::optional<OutputConstraint> constraint = input.options.output_constraint;
     std::shared_ptr<const runtime::GenerationRecoveryContext> recovery =
         runtime::GenerationRecoveryContext::analyze(input);
-    auto data = std::make_unique<PreparedPromptData>(encode_chat(*tokenizer_, std::move(input)));
+    auto data = std::make_unique<PreparedPromptData>(
+        encode_chat(*tokenizer_, std::move(input), checkpoint_));
     data->recovery = std::move(recovery);
     // The grammar's reasoning prologue follows the rendered generation header.
     data->grammar = grammar_->compile(data->tools, data->starts_in_reasoning, constraint);
@@ -845,7 +856,7 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
         if (auto rewritten = recovery->rewrite_recovery_chat(prior_feedback, insert, edits)) {
             const auto start = std::chrono::steady_clock::now();
             auto data        = std::make_unique<PreparedPromptData>(
-                encode_chat(*tokenizer_, std::move(*rewritten)));
+                encode_chat(*tokenizer_, std::move(*rewritten), checkpoint_));
             if (!open_generation_header(data->token_ids)) { return std::nullopt; }
             if (data->starts_in_reasoning && !enable_thinking) {
                 data->token_ids.back() = fi::kThinkCloseToken;
@@ -883,9 +894,9 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
         reasoning_open = false;
     }
     try {
-        const auto start = std::chrono::steady_clock::now();
-        const std::vector<TokenId> suffix =
-            recovery_suffix_tokens(*tokenizer_, *reasoning_open, insert, enable_thinking);
+        const auto start                  = std::chrono::steady_clock::now();
+        const std::vector<TokenId> suffix = recovery_suffix_tokens(
+            *tokenizer_, *reasoning_open, insert, enable_thinking, checkpoint_);
         auto data = std::make_unique<PreparedPromptData>();
         // The splice edits only the generation header and appends feedback. A cold retry
         // must still complete the system append at the same boundary as the original prompt.
@@ -929,14 +940,16 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
     for (std::uint32_t attempt = 1; attempt <= maximum_attempts; ++attempt) {
         std::size_t longest = 0;
         for (const std::vector<ChatMessage>& insert : context.recovery_insert_variants(attempt)) {
-            longest =
-                std::max(longest, recovery_suffix_tokens(*tokenizer_, true, insert, true).size());
+            longest = std::max(
+                longest,
+                recovery_suffix_tokens(*tokenizer_, true, insert, true, checkpoint_).size());
         }
         if (!prompt.data_->tools.empty()) {
             const auto insert = context.recovery_insert(
                 {}, attempt, runtime::GenerationRecoveryNotice::ToolSchemaRejected);
-            longest =
-                std::max(longest, recovery_suffix_tokens(*tokenizer_, true, insert, true).size());
+            longest = std::max(
+                longest,
+                recovery_suffix_tokens(*tokenizer_, true, insert, true, checkpoint_).size());
         }
         bound += longest;
     }
@@ -947,7 +960,8 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input) const {
-    return checked_token_count(encode_chat(*tokenizer_, std::move(input)).token_ids.size());
+    return checked_token_count(
+        encode_chat(*tokenizer_, std::move(input), checkpoint_).token_ids.size());
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids) const {

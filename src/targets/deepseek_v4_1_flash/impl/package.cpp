@@ -168,7 +168,7 @@ std::unique_ptr<LoadedModel> Package::load(const artifact::Reader& reader, Devic
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model) {
-    return Frontend(model.bpe_vocabulary_json());
+    return Frontend(model.bpe_vocabulary_json(), model.checkpoint());
 }
 
 std::unique_ptr<Package::Program> Package::create_program(const LoadedModel& model,

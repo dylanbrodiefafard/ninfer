@@ -2,7 +2,8 @@
 // constants, tests/fixtures/deepseek_v4_1_flash/engram_hash.json, make_engram_fixture.py): every
 // row id of every case, with and without history, compares exactly.
 
-#include "targets/deepseek_v4_1_flash/impl/engram/hash.h"
+#include "../../artifact_fixture.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/engram_feeder.h"
 
 #include <nlohmann/json.hpp>
 
@@ -48,14 +49,65 @@ ds::EngramHash make_hash(const nlohmann::json& f) {
     return {std::move(token_map), multipliers, sizes, offsets};
 }
 
+// Both releases have the same addressing binding. A bad pairing must fail after reading the
+// tier's first page, before requiring a body or allocating any CUDA resources.
+void check_engram_pairing(const ds::EngramHash& hash) {
+    constexpr std::string_view binding =
+        "tensor-sha256-v1:83cf600a6b99aad01c3b3f48cfc189b4d16f9f38138fed7ca8c26f955e6e1cad";
+    const ninfer::test::artifact_fixture::TemporaryArtifact tier{
+        std::filesystem::temp_directory_path() / "ninfer_deepseek_engram_pairing.bin"};
+    const auto reject = [&](ds::Checkpoint model, std::string_view source_digest,
+                            std::string_view expected) {
+        const nlohmann::json header{
+            {"format", "deepseek-v4.1-engram-iq4nl"},
+            {"version", 1},
+            {"row_codec", "IQ4_NL"},
+            {"rows", 768'022'850},
+            {"row_bytes", 144},
+            {"page_bytes", 4096},
+            {"rows_per_page", 28},
+            {"pages_offset", 4096},
+            {"artifact_binding", binding},
+            {"pages", 27'429'388},
+            {"source", {{"sha256", source_digest}}},
+            {"hot",
+             {{"offset", 112'350'777'344},
+              {"pages", 0},
+              {"rows", 0},
+              {"rows_per_page", 27},
+              {"row_offset", 112}}},
+        };
+        std::string page = header.dump();
+        page.resize(4096, '\0');
+        std::ofstream stream(tier.path, std::ios::binary);
+        stream.write(page.data(), static_cast<std::streamsize>(page.size()));
+        stream.close();
+        if (!stream) { throw std::runtime_error("cannot write fixture " + tier.path.string()); }
+        try {
+            const ds::EngramFeeder feeder(tier.path, std::string(binding), model, hash, 0, 1);
+        } catch (const std::runtime_error& error) {
+            if (std::string_view(error.what()).find(expected) != std::string_view::npos) { return; }
+            throw;
+        }
+        throw std::runtime_error("Engram accepted the wrong checkpoint's table");
+    };
+    reject(ds::Checkpoint::V1214,
+           "3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3",
+           "does not match checkpoint 1214");
+    reject(ds::Checkpoint::V1017,
+           "3cdd2f60798e829eb1c826ed78ce6b93b8406de0c12e3ac6b3649706b673bbe8",
+           "does not match checkpoint 1017");
+}
+
 } // namespace
 
 int main() {
     try {
         const nlohmann::json f    = fixture();
         const ds::EngramHash hash = make_hash(f);
-        int failures              = 0;
-        int index                 = 0;
+        check_engram_pairing(hash);
+        int failures = 0;
+        int index    = 0;
         for (const auto& c : f.at("cases")) {
             const auto history = c.at("history").get<std::vector<std::int32_t>>();
             const auto tokens  = c.at("tokens").get<std::vector<std::int32_t>>();

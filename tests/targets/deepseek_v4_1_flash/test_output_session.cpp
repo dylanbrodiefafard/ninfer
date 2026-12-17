@@ -11,6 +11,7 @@
 #include "serve/openai_schema.h"
 #include "serve/responses_schema.h"
 #include "serve/translate.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
 #include "vocabulary.h"
 
 #include <ninfer/targets/deepseek_v4_1_flash/frontend.h>
@@ -120,46 +121,103 @@ Published run_masked(ds::OutputSession& session, const Tokens& tokens) {
     return out;
 }
 
-void check_1214_chat(const ds::Frontend& frontend) {
-    const std::string path        = std::string(NINFER_SOURCE_DIR) +
-                                    "/tests/fixtures/deepseek_v4_1_flash/chat_1214_messages.json";
-    auto base                     = ninfer::product::prompt_from_messages(path, true, false);
-    base.options.reasoning_effort = ninfer::ReasoningEffort::High;
+Json checkpoint_chat_fixture(std::string_view file) {
+    const auto path =
+        std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/deepseek_v4_1_flash/" + std::string(file);
     std::ifstream fixture(path);
-    // The official Jinja and encoding.py agreed on text for these cases. The golden IDs use
-    // encoding.py's marked spans and the official fast tokenizer, not a retokenized string.
-    const Json expected  = Json::parse(fixture).at("prompt_ids");
-    const auto check_ids = [&](const ninfer::PromptInput& input, const char* name) {
-        const auto prepared    = frontend.prepare(input);
-        const auto actual      = prepared.token_ids();
-        const auto golden      = expected.at(name).get<Tokens>();
-        const auto [got, want] = std::ranges::mismatch(actual, golden);
-        if (got != actual.end() || want != golden.end()) {
-            const auto describe = [](const auto& it, const auto& end) {
-                return it == end ? std::string("end") : std::to_string(*it);
-            };
-            check(false, std::string(name) + " at token " + std::to_string(got - actual.begin()) +
-                             ": got " + describe(got, actual.end()) + ", expected " +
-                             describe(want, golden.end()));
+    if (!fixture) { throw std::runtime_error("cannot open chat fixture " + path); }
+    return Json::parse(fixture);
+}
+
+void check_prompt_ids(std::span<const ninfer::TokenId> actual, const Json& expected,
+                      std::string_view name) {
+    const auto golden      = expected.at(name).get<Tokens>();
+    const auto [got, want] = std::ranges::mismatch(actual, golden);
+    if (got != actual.end() || want != golden.end()) {
+        const auto describe = [](const auto& it, const auto& end) {
+            return it == end ? std::string("end") : std::to_string(*it);
+        };
+        check(false, std::string(name) + " at token " + std::to_string(got - actual.begin()) +
+                         ": got " + describe(got, actual.end()) + ", expected " +
+                         describe(want, golden.end()));
+    }
+}
+
+void check_chat_profiles(std::string_view vocabulary, const fi::Tokenizer& tokenizer) {
+    using ninfer::product::MessageJsonProfile;
+    const auto parse = [](const Json& messages, bool thinking, MessageJsonProfile profile) {
+        auto input =
+            ninfer::product::prompt_from_messages_json(messages.dump(), thinking, false, profile);
+        if (thinking) { input.options.reasoning_effort = ninfer::ReasoningEffort::High; }
+        return input;
+    };
+    const auto verify = [&](const ds::Frontend& frontend, const Json& expected,
+                            const ninfer::PromptInput& input, std::string_view name) {
+        check_prompt_ids(frontend.prepare(input).token_ids(), expected, name);
+    };
+    const auto reject = [&](const Json& messages, MessageJsonProfile profile,
+                            std::string_view expected) {
+        try {
+            (void)parse(messages, false, profile);
+            check(false, "message parser accepted input that should fail");
+        } catch (const std::invalid_argument& error) {
+            check(std::string_view(error.what()).find(expected) != std::string_view::npos,
+                  error.what());
         }
     };
-    check_ids(base, "tool-lists-and-grounded-reasoning");
 
-    auto chat                    = base;
-    chat.options.enable_thinking = false;
-    chat.options.reasoning_effort.reset();
-    chat.messages.at(3).parts = {{.text = "Second part."}};
-    chat.messages.at(4).parts = {{.text = "String wins."}};
-    check_ids(chat, "chat-and-string-priority");
+    // The baseline IDs were emitted by f576a42cd with the published 1017 vocabulary.
+    const ds::Frontend legacy(vocabulary, ds::Checkpoint::V1017);
+    const auto old          = checkpoint_chat_fixture("chat_1017_messages.json");
+    constexpr auto standard = MessageJsonProfile::Standard;
+    const auto history      = parse(old.at("messages"), true, standard);
+    verify(legacy, old.at("prompt_ids"), history, "history");
+    constexpr auto image = R"([{"role":"user","content":"<｜deepseek_image｜>"}])";
+    verify(legacy, old.at("prompt_ids"), parse(Json::parse(image), false, standard), "image");
+    const std::array following{
+        fi::EncoderMessage{.role = fi::MessageRole::User, .content = "Retry."}};
+    const auto suffix =
+        fi::render_recovery_suffix(true, history.messages.at(2).tool_calls, following,
+                                   fi::ThinkingMode::Thinking, ds::Checkpoint::V1017);
+    check_prompt_ids(tokenizer.encode(suffix.text, suffix.literal_spans), old.at("prompt_ids"),
+                     "suffix");
+    for (const auto* parts : {R"([{"type":"text","text":null}])", R"([{"type":"text"}])"}) {
+        reject(Json::array({{{"role", "user"}, {"content", Json::parse(parts)}}}), standard,
+               "must contain string text");
+    }
 
-    auto next = base;
-    next.messages.push_back({.role = ninfer::ChatRole::System, .parts = {{.text = "New task."}}});
-    check_ids(next, "reasoning-dropped");
+    // The 1214 IDs use official encoding.py's marked spans and its tokenizer.
+    const ds::Frontend native(vocabulary, ds::Checkpoint::V1214);
+    constexpr auto native_json = MessageJsonProfile::DeepSeek1214;
+    const auto fixture         = checkpoint_chat_fixture("chat_1214_messages.json");
+    const auto& messages       = fixture.at("messages");
+    const auto& expected       = fixture.at("prompt_ids");
+    reject(messages, standard, "unsupported field");
+    verify(native, expected, parse(messages, true, native_json),
+           "tool-lists-and-grounded-reasoning");
 
-    auto bad                               = base;
+    // Put both fields on the wire so this exercises normalization, not just rendering.
+    auto chat                    = messages;
+    chat.at(3)["content_blocks"] = chat.at(3).at("content");
+    chat.at(3)["content"]        = "Second part.";
+    chat.at(4)["content"]        = "String wins.";
+    verify(native, expected, parse(chat, false, native_json), "chat-and-string-priority");
+    auto next = messages;
+    next.push_back({{"role", "system"}, {"content", "New task."}});
+    verify(native, expected, parse(next, true, native_json), "reasoning-dropped");
+    verify(native, expected,
+           parse(Json::parse(R"([{"role":"user","content":"fallback","content_blocks":[]}])"),
+                 false, native_json),
+           "empty-blocks-fallback");
+    reject(
+        Json::parse(
+            R"([{"role":"user","content":"<｜deepseek_image｜>","content_blocks":[{"type":"text","text":"ignored"}]}])"),
+        native_json, "image placeholder");
+
+    auto bad                               = parse(messages, true, native_json);
     bad.messages.back().parts.front().text = "<｜deepseek_image｜>";
     try {
-        (void)frontend.prepare(bad);
+        (void)native.prepare(bad);
         check(false, "tool result accepted a literal image placeholder");
     } catch (const std::invalid_argument& error) {
         check(std::string_view(error.what()).find("image placeholder") != std::string_view::npos,
@@ -1288,9 +1346,10 @@ int main() {
     if (tokenizer == nullptr) { return kSkipExitCode; }
     const ninfer::artifact::Reader reader(std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS"));
     const auto bytes = reader.payload("frontend/bpe_vocabulary.json").data;
-    const ds::Frontend frontend(
-        std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-    check_1214_chat(frontend);
+    const std::string_view vocabulary(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const auto checkpoint = ds::artifact_checkpoint(reader);
+    const ds::Frontend frontend(vocabulary, checkpoint);
+    check_chat_profiles(vocabulary, *tokenizer);
 
     const Tokens thinking_prompt{fi::kBosToken, fi::kUserToken, 100, fi::kAssistantToken,
                                  fi::kThinkOpenToken};

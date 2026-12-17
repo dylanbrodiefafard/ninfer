@@ -23,6 +23,11 @@ The source is ISTA-DASLab's `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF`, IQ2_X
 DeepSeek-V4.1-Flash-1017 with 192 of 384 routed experts kept per layer, GSQ/RCO-quantized.
 The experimental 1214 dry conversion uses the same execution identity and storage map, the
 1017 expert selection, and llama.cpp quantization with a flat importance matrix, not GSQ/RCO.
+The loader and conversion tools identify the checkpoint by the registered `tensor-sha256-v1`
+identity of `text/output_norm`, an unquantized FP32 tensor copied from each release. An unknown
+fingerprint is rejected rather than inferred from a filename, receipt, vocabulary or Engram hash.
+The published base and DSpark artifacts already contain this tensor; no format or metadata update
+is needed. This is a release discriminator, not a hash of all model weights.
 
 The artifact holds the text model only: one frontend resource, the token embedding, 40 decoder
 layers, the head and the Engram hash constants. Ingest is value-exact: every stored weight
@@ -31,6 +36,30 @@ Section 7 carries it), the router's image-token bias `exp_probs_b_vl` and the vi
 (Vision is deferred), and the GGUF's Jinja chat template (the native `encoding.py` format is
 normative). The DSpark drafter is an optional companion: an artifact may append the 78 `dspark/`
 objects of Section 10 after these, under the same identity.
+
+### Checkpoint frontend profiles
+
+The 1017 profile keeps the baseline prompt encoding and standard message JSON. All client text,
+including assistant reasoning, DSML argument names and values, and image-placeholder spellings,
+stays literal. The 1214 profile follows the official `encoding.py` (not Jinja) for prompt spans
+and IDs: its eight grounding markers may become added tokens in historical assistant text,
+retained reasoning, and DSML parameter names and raw string arguments, including retry suffixes.
+Other turn and DSML controls in client text remain literal.
+
+The following boundaries apply to 1214:
+
+- Embedded DSML JSON still escapes U+FF5C as `\uff5c` in keys and values to exclude DSML
+  delimiters. Unlike `encoding.py`, a grounding spelling inside serialized JSON does not become
+  an added token. The decoded JSON value is unchanged.
+- In local `--messages` JSON, nonempty user `content_blocks` take precedence, with `content` as
+  the fallback for empty blocks. On other roles a `content` string wins. Missing or null `text`
+  in a text block is treated as empty.
+- The adapter rejects `<｜deepseek_image｜>` in an original `content` string even if the selected
+  blocks shadow it, as `encoding.py` does. The text-only frontend also rejects it in selected
+  text parts and in reasoning, and does not accept native media blocks.
+- Native mixed user `tool_result`/text blocks are outside the local adapter. Use separate `tool`
+  messages with `tool_call_id` and string or multi-part text results. The OpenAI and Anthropic
+  input schemas are unchanged.
 
 ## 2. Fixed target facts
 
@@ -183,13 +212,16 @@ The header members: `format` = `"deepseek-v4.1-engram-iq4nl"`, `version` = 1, `r
 `"IQ4_NL"`, `row_bytes` 144, `rows` 768,022,850, `page_bytes` 4096, `rows_per_page` 28,
 `pages_offset` 4096, `pages` 27,429,388, `modules` (per Engram layer its `layer`, `first_row` and
 `rows`), `heads` (48 `[size, offset]` pairs in column order, equal to the artifact's
-`head_sizes` and `head_offsets`), `artifact_binding`, `source` (shard 6's `name`, `bytes` and
+`head_sizes` and `head_offsets`), `artifact_binding`, `source` (the source GGUF's `name`, `bytes` and
 `sha256`), and `hot` (`offset`, `pages`, `rows`, `rows_per_page` 27, `row_offset` 112 and the
 `ranking` provenance: the SHA-256 of each of the two count files and the token total). `artifact_binding` is the
 `tensor-sha256-v1` content identity (`artifact-container.md` Section 6.1) of
 `text/engram/hash_multipliers`, `text/engram/head_offsets`, `text/engram/head_sizes` and
 `text/engram/token_map`, so a reader computes it with `Reader::tensor_content_identity` and
-rejects a table built for different hash constants.
+rejects a table built for different hash constants. The loader separately requires `source.sha256`
+to match the exact source GGUF registered for the artifact's checkpoint, even when the two
+checkpoints share identical addressing tensors. It checks the header before reading any rows;
+it does not rehash the source or full tier on startup.
 
 Hot rows are ranked by their count in local coding traffic (`engram_counts`: the reference
 tokenizer and Engram hash over agent transcripts and repository sources; row ids depend only on
@@ -227,9 +259,8 @@ For the dry 1214 model, pass `--source 1214-dry --gguf-dir DRY` to both `convert
 shards (of a six-shard inventory) and `kept-experts.json`. For both Engram commands, replace
 `--gguf-dir` with `--engram-1214-dir` pointing to ggml-org's 1214 Q2_K shards 1 (metadata) and 5
 (the IQ4_NL table). The tier writer checks the source hash arrays against `--artifact` exactly.
-Use the 1214 tier with 1214 weights: the runtime binding checks row addressing, not the checkpoint
-revision, so it does not reject a 1017 tier with the same address constants. The tier header names
-and hashes the source data separately.
+The tier writer accepts only the selected checkpoint's source and records its source SHA-256.
+Use the 1214 tier with 1214 weights and the 1017 tier with 1017 weights; either cross-pair is rejected.
 
 The P1 codec gate is independent of both writers:
 
@@ -269,7 +300,8 @@ artifact's content identity of the four Engram tensors before any row is read.
 
 The drafter is the `mtp.0`..`mtp.2` namespace of official DeepSeek-V4.1-Flash-1017 or 1214 (shards
 44 to 46, sizes and LFS SHA-256 checked by the converter). Pass `--checkpoint 1214` when appending
-the 1214 drafter to a 1214 base; the default uses 1017. Both use the form decision D4
+the 1214 drafter to a 1214 base; the default uses 1017. The appender checks the base checkpoint
+before opening the native draft shards. Both use the form decision D4
 of plans/deepseek-v4.1-flash.md Section 3.2 selected: 64 of the 128 routed experts per stage
 (`tools/convert/deepseek_v4_1_flash/dspark_kept_experts.json`), stored exactly in
 `MXFP4_E2M1`; every dense FP8 matrix (E4M3 with UE8M0 32x32 block scales, decoded exactly) requantized

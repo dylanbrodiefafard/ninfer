@@ -260,8 +260,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                            static_cast<std::size_t>(std::max(options_.max_verify_width,
                                                              options_.dspark ? kSpecMaxWidth : 1)));
     feeder_ = std::make_unique<EngramFeeder>(options_.engram_tier, model.engram_binding(),
-                                             model.engram_hash(), options_.engram_ram_bytes,
-                                             options_.prefill_chunk);
+                                             model.checkpoint(), model.engram_hash(),
+                                             options_.engram_ram_bytes, options_.prefill_chunk);
     state_  = std::make_unique<State>(
         options_.lanes, options_.kv_capacity_pages,
         static_cast<std::int32_t>(pages_for(static_cast<std::uint64_t>(options_.max_context))),

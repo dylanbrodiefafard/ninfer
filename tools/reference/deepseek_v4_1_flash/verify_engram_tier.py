@@ -2,7 +2,7 @@
 
 Independent of the tier writer; written from the "Engram tier file" section of
 `docs/maintainer/deepseek-v4.1-flash-artifact.md`. It checks the header fields against the GGUF
-metadata, recomputes the source SHA-256 and the artifact binding (`tensor-sha256-v1` of the four
+metadata and checkpoint, recomputes the source SHA-256 and the artifact binding (`tensor-sha256-v1` of the four
 Engram constant tensors, `artifact-container.md` Section 6.1), compares every row of every page
 with the source table and requires zero page padding, and checks the hot-row section: every entry's row
 equals its source row, the ids are distinct, and they are the highest corpus counts in order
@@ -22,6 +22,9 @@ import time
 from pathlib import Path
 
 import numpy as np
+
+from tools.artifact.container import Artifact
+from tools.convert.deepseek_v4_1_flash.checkpoint import ENGRAM_SOURCE_SHA256, artifact_checkpoint
 
 from .engram import NUM_EMBEDDINGS, EngramConstants
 from .gguf_read import GGUFModel, coder_shards
@@ -65,6 +68,22 @@ def main():
     started = time.time()
     failures = []
 
+    requested = "1214" if args.engram_1214_dir is not None else "1017"
+    with Artifact(args.artifact) as artifact:
+        checkpoint = artifact_checkpoint(artifact)
+        if checkpoint != requested:
+            parser.error(
+                f"artifact checkpoint {checkpoint} does not match Engram source {requested}"
+            )
+        binding = content_identity(artifact, BINDING_TENSORS)
+    tier = np.memmap(args.tier, np.uint8, "r")
+    raw_header = bytes(tier[:PAGE])
+    # The header is ASCII JSON (the writer escapes non-ASCII), so characters index bytes.
+    header, end = json.JSONDecoder().raw_decode(raw_header.decode("latin-1"))
+    source = header.get("source", {})
+    if source.get("sha256") != ENGRAM_SOURCE_SHA256[checkpoint]:
+        parser.error(f"{args.tier}: Engram source SHA-256 does not match checkpoint {checkpoint}")
+
     if args.engram_1214_dir is not None:
         stem = "DeepSeek-V4.1-Flash-1214-Q2_K-{:05d}-of-00006.gguf"
         gguf = GGUFModel(
@@ -77,12 +96,8 @@ def main():
     info = gguf.tensors["per_layer_token_embd.weight"]
     shard_path = gguf.paths[info.shard]
     shard = np.memmap(shard_path, np.uint8, "r")
-    tier = np.memmap(args.tier, np.uint8, "r")
     consts = EngramConstants.from_gguf_metadata(gguf.metadata)
 
-    raw_header = bytes(tier[:PAGE])
-    # The header is ASCII JSON (the writer escapes non-ASCII), so characters index bytes.
-    header, end = json.JSONDecoder().raw_decode(raw_header.decode("latin-1"))
     if any(raw_header[end:]):
         failures.append("header JSON is not followed by zero padding")
     pages = -(-ROWS // PER_PAGE)
@@ -138,12 +153,8 @@ def main():
     hot_pages = hot["pages"]
     if hot["rows"] != hot_pages * HOT_PER_PAGE or tier.size != hot_offset + hot_pages * PAGE:
         failures.append("hot section size or file size")
-    from tools.artifact.container import Artifact
-
-    with Artifact(args.artifact) as artifact:
-        if header.get("artifact_binding") != content_identity(artifact, BINDING_TENSORS):
-            failures.append("artifact binding")
-    source = header.get("source", {})
+    if header.get("artifact_binding") != binding:
+        failures.append("artifact binding")
     if source.get("name") != shard_path.name or source.get("bytes") != shard.size:
         failures.append("header source")
     if (

@@ -53,6 +53,8 @@ constexpr std::string_view kResponseFormatHead =
 // request and never encodes as an added token, except for native assistant grounding markers.
 class PromptBuilder {
 public:
+    explicit PromptBuilder(Checkpoint checkpoint) : checkpoint_(checkpoint) {}
+
     PromptBuilder& framing(std::string_view text) {
         prompt_.text.append(text);
         return *this;
@@ -73,6 +75,7 @@ public:
     // Only these markers can be passed back as added tokens in historical assistant text
     // and DSML arguments. Other spellings, including turn and DSML controls, stay literal.
     PromptBuilder& assistant_text(std::string_view text) {
+        if (checkpoint_ == Checkpoint::V1017) { return literal(text); }
         constexpr std::array<std::string_view, 8> grounding{
             "<｜polygon｜>", "<｜/polygon｜>", "<｜point｜>", "<｜/point｜>",
             "<｜box｜>",     "<｜/box｜>",     "<｜ref｜>",   "<｜/ref｜>",
@@ -98,6 +101,7 @@ public:
     [[nodiscard]] RenderedPrompt take() { return std::move(prompt_); }
 
 private:
+    Checkpoint checkpoint_;
     RenderedPrompt prompt_;
 };
 
@@ -379,7 +383,7 @@ RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
     const bool drop_thinking       = options.drop_thinking && options.tools.empty();
     const std::ptrdiff_t last_user = last_user_index(full);
 
-    PromptBuilder prompt;
+    PromptBuilder prompt(options.checkpoint);
     prompt.framing(kBos);
     for (std::size_t index = 0; index < full.size(); ++index) {
         const Merged& message = full[index];
@@ -437,11 +441,11 @@ RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
 
 RenderedPrompt render_recovery_suffix(bool reasoning_open, std::span<const ToolCall> closing_calls,
                                       std::span<const EncoderMessage> following,
-                                      ThinkingMode thinking) {
+                                      ThinkingMode thinking, Checkpoint checkpoint) {
     if (following.empty()) {
         throw std::invalid_argument("a recovery suffix needs a turn after the closed one");
     }
-    PromptBuilder suffix;
+    PromptBuilder suffix(checkpoint);
     // The open turn closes as an assistant turn with empty reasoning and content.
     if (reasoning_open) { suffix.framing(kThinkClose); }
     if (!closing_calls.empty()) { render_tool_calls(suffix, closing_calls); }

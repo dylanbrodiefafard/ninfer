@@ -384,7 +384,7 @@ set_tests_properties(ninfer_deepseek_v4_1_flash_dspark_policy_test PROPERTIES LA
 ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
   SOURCES targets/deepseek_v4_1_flash/test_engram_hash.cpp
   NEEDS_SOURCE_DIR
-  LIBRARIES ninfer_deepseek_v4_1_flash_engram)
+  LIBRARIES ninfer_deepseek_v4_1_flash)
 set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4_1_flash_grammar_test
   ninfer_deepseek_v4_1_flash_output_session_test
   PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)

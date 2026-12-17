@@ -2624,7 +2624,8 @@ int main() {
     const ninfer::artifact::Reader reader(std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS"));
     const auto bytes = reader.payload("frontend/bpe_vocabulary.json").data;
     const ds::Frontend frontend(
-        std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+        ds::artifact_checkpoint(reader));
     duplicate_tool_call(frontend, *tokenizer);
     repeated_reasoning(frontend, *tokenizer);
     cycle_at_reasoning_limit(frontend, *tokenizer);

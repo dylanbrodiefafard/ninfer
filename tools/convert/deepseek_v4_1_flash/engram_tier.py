@@ -30,6 +30,7 @@ import numpy as np
 
 from tools.artifact.container import Artifact
 
+from .checkpoint import ENGRAM_SOURCE_SHA256, artifact_checkpoint, tensor_content_identity
 from .gguf import GgufModel, GgufTensor, coder_shard_paths, read_shard
 from .inventory import (
     ENGRAM_BINDING_TENSORS,
@@ -71,18 +72,6 @@ def _log(message: str) -> None:
 
 def page_count(rows: int) -> int:
     return -(-rows // ROWS_PER_PAGE)
-
-
-def tensor_content_identity(artifact: Artifact, names: tuple[str, ...]) -> str:
-    """`tensor-sha256-v1` of whole tensors (`artifact-container.md` Section 6.1): per tensor in
-    name order, the compact JSON `[name, shape, format, layout, [[0, bytes]]]` then its bytes."""
-    digest = hashlib.sha256()
-    for name in sorted(names):
-        obj = artifact.find(name)
-        descriptor = [obj.name, list(obj.shape), obj.format, obj.layout, [[0, obj.bytes]]]
-        digest.update(json.dumps(descriptor, separators=(",", ":")).encode("utf-8"))
-        digest.update(artifact.payload(obj))
-    return "tensor-sha256-v1:" + digest.hexdigest()
 
 
 def rank_hot_rows(counts: np.ndarray, hot_rows: int) -> np.ndarray:
@@ -172,6 +161,7 @@ def write_tier(
     hot_bytes: int,
 ) -> dict:
     with Artifact(artifact_path) as artifact:
+        checkpoint = artifact_checkpoint(artifact)
         binding = tensor_content_identity(artifact, ENGRAM_BINDING_TENSORS)
         sizes = np.frombuffer(artifact.payload(HEAD_SIZES), dtype="<i8").copy()
         offsets = np.frombuffer(artifact.payload(HEAD_OFFSETS), dtype="<i8").copy()
@@ -225,6 +215,12 @@ def write_tier(
                 _log(f"rows {first + count}/{ENGRAM_ROWS} ({time.perf_counter() - started:.0f} s)")
         hot.flush()
         del hot, hot_rows_view
+        digest = source_digest.hexdigest()
+        if digest != ENGRAM_SOURCE_SHA256[checkpoint]:
+            output.unlink()
+            raise ValueError(
+                f"{source_path}: SHA-256 {digest} does not match checkpoint {checkpoint}"
+            )
 
         header = {
             "format": FORMAT,
@@ -249,7 +245,7 @@ def write_tier(
             "source": {
                 "name": source_path.name,
                 "bytes": int(source.size),
-                "sha256": source_digest.hexdigest(),
+                "sha256": digest,
             },
             "hot": {
                 "offset": hot_offset,
@@ -283,10 +279,16 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True, help="tier file path (create-only)")
     parser.add_argument("--hot-bytes", type=int, default=DEFAULT_HOT_BYTES)
     args = parser.parse_args()
-    if args.engram_1214_dir is not None:
-        with Artifact(args.artifact) as artifact:
+    requested = "1214" if args.engram_1214_dir is not None else "1017"
+    with Artifact(args.artifact) as artifact:
+        actual = artifact_checkpoint(artifact)
+        if actual != requested:
+            raise ValueError(
+                f"artifact checkpoint {actual} does not match Engram source {requested}"
+            )
+        if args.engram_1214_dir is not None:
             path, tensor = source_1214(args.engram_1214_dir, artifact)
-    else:
+    if args.engram_1214_dir is None:
         model = GgufModel(coder_shard_paths(args.gguf_dir))
         tensor = model.tensors[SOURCE_TENSOR]
         path = model.shards[tensor.shard].path

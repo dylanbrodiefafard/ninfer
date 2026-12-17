@@ -4,13 +4,20 @@ placement counts."""
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from tools.convert.deepseek_v4_1_flash import convert, engram_tier, inventory, route_counts
+from tools.convert.deepseek_v4_1_flash import (
+    append_dspark,
+    convert,
+    engram_tier,
+    inventory,
+    route_counts,
+)
 from tools.convert.deepseek_v4_1_flash.gguf import GgufModel, coder_shard_paths
 from tools.reference.deepseek_v4_1_flash import codecs, ninfer_decode
 
@@ -116,6 +123,18 @@ def test_mxfp4_plane_decoder_is_the_segment_value():
     plane = encode_iq_lane_tiles_plane(segments, "MXFP4_E2M1")
     stored = ninfer_decode.PLANE_DECODERS["MXFP4_E2M1"](plane, 32, 512)
     assert np.array_equal(stored.astype(np.float64).view(np.uint64), expected.view(np.uint64))
+
+
+@pytest.mark.parametrize(("base", "draft"), [("1017", "1214"), ("1214", "1017")])
+def test_dspark_refuses_mixed_checkpoints(tmp_path, base, draft):
+    variable = f"NINFER_DEEPSEEK_V4_1_FLASH_{base}_BASE"
+    path = os.environ.get(variable)
+    if not path:
+        pytest.skip(f"set {variable} to the unappended checkpoint artifact")
+    output = tmp_path / "mixed.ninfer"
+    with pytest.raises(ValueError, match=f"checkpoint {base} does not match --checkpoint {draft}"):
+        append_dspark.append(Path(path), tmp_path / "unused-draft-dir", output, checkpoint=draft)
+    assert not output.exists()
 
 
 def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch):

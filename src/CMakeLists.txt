@@ -318,7 +318,8 @@ if(NINFER_BUILD_PROMPT_INPUT)
   add_library(ninfer_product_prompt_input STATIC
     product/prompt_input/prompt_input.cpp)
   ninfer_internal_includes(ninfer_product_prompt_input)
-  target_link_libraries(ninfer_product_prompt_input PRIVATE ninfer_media_acquire ninfer_text)
+  target_link_libraries(ninfer_product_prompt_input PRIVATE ninfer_media_acquire ninfer_text
+    ninfer_artifact ninfer_deepseek_v4_1_flash_checkpoint)
 endif()
 
 # Host-only target admission is shared by Engine and product preflight; it links neither runtime.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/targets/deepseek_v4_1_flash/checkpoint.h"
 #include "ninfer/types.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/tokenizer.h"
 
@@ -68,6 +69,7 @@ struct EncoderMessage {
 };
 
 struct ChatEncodingOptions {
+    Checkpoint checkpoint      = Checkpoint::V1017;
     ThinkingMode thinking_mode = ThinkingMode::Thinking;
     // Rendered at the start of a thinking-mode conversation; must be in [1, 100].
     std::uint32_t reasoning_budget = kDefaultReasoningBudget;
@@ -82,7 +84,7 @@ struct ChatEncodingOptions {
 
 // A rendered prompt: its text and the spans of client-supplied text, for Tokenizer::encode.
 // Message content, reasoning, tool results, call names, argument keys and values, tool schemas
-// and the response format are literal; added tokens come only from the encoder's own framing.
+// and the response format are literal, except for the 1214 assistant grounding markers.
 // Unlike `encoding.py`, embedded DSML JSON escapes U+FF5C to keep parameter delimiters out of
 // argument values. Added-token matching is also restricted to framing: client text such as
 // "<think>" or "<｜end▁of▁sentence｜>" remains ordinary byte-level BPE and cannot change the
@@ -114,7 +116,7 @@ struct RenderedPrompt {
 [[nodiscard]] RenderedPrompt render_recovery_suffix(bool reasoning_open,
                                                     std::span<const ToolCall> closing_calls,
                                                     std::span<const EncoderMessage> following,
-                                                    ThinkingMode thinking);
+                                                    ThinkingMode thinking, Checkpoint checkpoint);
 
 // The name a tool declaration is rendered and called under: its function name, qualified as
 // "namespace::name" by the declaration's namespace. Throws std::invalid_argument like
