@@ -4,6 +4,7 @@
 // grammar masks, schema-checked DSML calls), and the system prefix a prepared chat names. Binds
 // the vocabulary of the artifact named by NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and skips without it.
 
+#include "product/prompt_input/prompt_input.h"
 #include "runtime/contract/generation_recovery.h"
 #include "serve/anthropic_schema.h"
 #include "serve/generation_service.h"
@@ -20,6 +21,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -116,6 +118,53 @@ Published run_masked(ds::OutputSession& session, const Tokens& tokens) {
         }
     }
     return out;
+}
+
+void check_1214_chat(const ds::Frontend& frontend) {
+    const std::string path        = std::string(NINFER_SOURCE_DIR) +
+                                    "/tests/fixtures/deepseek_v4_1_flash/chat_1214_messages.json";
+    auto base                     = ninfer::product::prompt_from_messages(path, true, false);
+    base.options.reasoning_effort = ninfer::ReasoningEffort::High;
+    std::ifstream fixture(path);
+    // The official Jinja and encoding.py agreed on text for these cases. The golden IDs use
+    // encoding.py's marked spans and the official fast tokenizer, not a retokenized string.
+    const Json expected  = Json::parse(fixture).at("prompt_ids");
+    const auto check_ids = [&](const ninfer::PromptInput& input, const char* name) {
+        const auto prepared    = frontend.prepare(input);
+        const auto actual      = prepared.token_ids();
+        const auto golden      = expected.at(name).get<Tokens>();
+        const auto [got, want] = std::ranges::mismatch(actual, golden);
+        if (got != actual.end() || want != golden.end()) {
+            const auto describe = [](const auto& it, const auto& end) {
+                return it == end ? std::string("end") : std::to_string(*it);
+            };
+            check(false, std::string(name) + " at token " + std::to_string(got - actual.begin()) +
+                             ": got " + describe(got, actual.end()) + ", expected " +
+                             describe(want, golden.end()));
+        }
+    };
+    check_ids(base, "tool-lists-and-grounded-reasoning");
+
+    auto chat                    = base;
+    chat.options.enable_thinking = false;
+    chat.options.reasoning_effort.reset();
+    chat.messages.at(3).parts = {{.text = "Second part."}};
+    chat.messages.at(4).parts = {{.text = "String wins."}};
+    check_ids(chat, "chat-and-string-priority");
+
+    auto next = base;
+    next.messages.push_back({.role = ninfer::ChatRole::System, .parts = {{.text = "New task."}}});
+    check_ids(next, "reasoning-dropped");
+
+    auto bad                               = base;
+    bad.messages.back().parts.front().text = "<｜deepseek_image｜>";
+    try {
+        (void)frontend.prepare(bad);
+        check(false, "tool result accepted a literal image placeholder");
+    } catch (const std::invalid_argument& error) {
+        check(std::string_view(error.what()).find("image placeholder") != std::string_view::npos,
+              "tool result rejects a literal image placeholder");
+    }
 }
 
 void check_grouped_anchor_admission(const ds::Frontend& frontend) {
@@ -1241,6 +1290,7 @@ int main() {
     const auto bytes = reader.payload("frontend/bpe_vocabulary.json").data;
     const ds::Frontend frontend(
         std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    check_1214_chat(frontend);
 
     const Tokens thinking_prompt{fi::kBosToken, fi::kUserToken, 100, fi::kAssistantToken,
                                  fi::kThinkOpenToken};

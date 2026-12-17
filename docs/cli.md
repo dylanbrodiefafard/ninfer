@@ -54,7 +54,10 @@ combined with Vision when both are selected at startup. The
 ## Structured messages
 
 `--messages` accepts either a non-empty JSON message array or an object containing `messages`
-and an optional `tools` array.
+and an optional `tools` array. Native `content_blocks` arrays may supply the same parts. They
+replace `content` on user turns; on other roles a `content` string takes precedence over the
+array. Use a `tool` role with `tool_call_id` for tool results, including results with multiple
+text blocks. DeepSeek joins those blocks with blank lines and rejects image placeholders in text.
 
 ```json
 [

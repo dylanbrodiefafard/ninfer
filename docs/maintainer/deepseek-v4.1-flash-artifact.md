@@ -21,6 +21,8 @@ The source is ISTA-DASLab's `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF`, IQ2_X
 `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` (shard 6), plus
 `expert-selection/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json`. It is
 DeepSeek-V4.1-Flash-1017 with 192 of 384 routed experts kept per layer, GSQ/RCO-quantized.
+The experimental 1214 dry conversion uses the same execution identity and storage map, the
+1017 expert selection, and llama.cpp quantization with a flat importance matrix, not GSQ/RCO.
 
 The artifact holds the text model only: one frontend resource, the token embedding, 40 decoder
 layers, the head and the Engram hash constants. Ingest is value-exact: every stored weight
@@ -220,6 +222,15 @@ array (tokenizer, Engram constants) or a named descriptive key (names, licence, 
 the Jinja template, shard bookkeeping), and an unknown key is an error. Each writes a descriptive
 `<out>.conversion.json` receipt.
 
+For the dry 1214 model, pass `--source 1214-dry --gguf-dir DRY` to both `convert` and
+`verify_artifact`. `DRY` holds the five `DeepSeek-V4.1-Flash-1214-Coder-layout-IQ2_XXS` text
+shards (of a six-shard inventory) and `kept-experts.json`. For both Engram commands, replace
+`--gguf-dir` with `--engram-1214-dir` pointing to ggml-org's 1214 Q2_K shards 1 (metadata) and 5
+(the IQ4_NL table). The tier writer checks the source hash arrays against `--artifact` exactly.
+Use the 1214 tier with 1214 weights: the runtime binding checks row addressing, not the checkpoint
+revision, so it does not reject a 1017 tier with the same address constants. The tier header names
+and hashes the source data separately.
+
 The P1 codec gate is independent of both writers:
 
 ```text
@@ -232,7 +243,7 @@ python3 -m tools.reference.deepseek_v4_1_flash.verify_engram_tier \
 tensor from the artifact (`ninfer_decode.py`, written from `storage-layouts.md`) and from the GGUF
 (`codecs.py`), and requires bit-exact float32 equality; it compares direct words, the I32
 constants and the vocabulary exactly. `verify_engram_tier` compares every page row and hot entry
-with shard 6, the header with the GGUF metadata and the artifact binding, and the hot order with
+with the source table, the header with the GGUF metadata and the artifact binding, and the hot order with
 the counts.
 
 Recorded result (2026-11-29, host CPU, Python 3.11, numpy 2.4): conversion took 434 s and wrote
@@ -256,8 +267,9 @@ artifact's content identity of the four Engram tensors before any row is read.
 
 ## 10. DSpark drafter companion
 
-The drafter is the `mtp.0`..`mtp.2` namespace of `deepseek-ai/DeepSeek-V4.1-Flash-1017` (shards 44
-to 46 at revision `08c8657f`, sizes and SHA-256 checked by the converter), in the form decision D4
+The drafter is the `mtp.0`..`mtp.2` namespace of official DeepSeek-V4.1-Flash-1017 or 1214 (shards
+44 to 46, sizes and LFS SHA-256 checked by the converter). Pass `--checkpoint 1214` when appending
+the 1214 drafter to a 1214 base; the default uses 1017. Both use the form decision D4
 of plans/deepseek-v4.1-flash.md Section 3.2 selected: 64 of the 128 routed experts per stage
 (`tools/convert/deepseek_v4_1_flash/dspark_kept_experts.json`), stored exactly in
 `MXFP4_E2M1`; every dense FP8 matrix (E4M3 with UE8M0 32x32 block scales, decoded exactly) requantized

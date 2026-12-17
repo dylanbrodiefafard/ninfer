@@ -1,10 +1,10 @@
-"""Write the DeepSeek-V4.1-Flash Engram tier file from the GGUF's shard 6 and corpus row counts.
+"""Write the DeepSeek-V4.1-Flash Engram tier file from GGUF rows and corpus row counts.
 
 The file (`docs/maintainer/deepseek-v4.1-flash-artifact.md`, "Engram tier file") is a 4 KiB JSON
 header, the 768,022,850 IQ4_NL rows of both Engram tables in 4 KiB pages of 28 rows, and the
 hot-row section: the highest-ranked rows by local corpus count, 27 per 4 KiB page with their row
 ids, so a RAM tier of capacity N loads the section's first pages sequentially. Rows are copied
-byte for byte from shard 6; nothing is decoded.
+byte for byte from the Coder table or the 1214 Q2_K table; nothing is decoded.
 
     python3 -m tools.convert.deepseek_v4_1_flash.engram_tier \\
       --gguf-dir /home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf \\
@@ -30,14 +30,17 @@ import numpy as np
 
 from tools.artifact.container import Artifact
 
-from .gguf import GgufModel, coder_shard_paths
+from .gguf import GgufModel, GgufTensor, coder_shard_paths, read_shard
 from .inventory import (
     ENGRAM_BINDING_TENSORS,
     ENGRAM_LAYERS,
     ENGRAM_MODULE_ROWS,
+    ENGRAM_ROW,
     ENGRAM_ROWS,
+    HASH_MULTIPLIERS,
     HEAD_OFFSETS,
     HEAD_SIZES,
+    TOKEN_MAP,
 )
 
 FORMAT = "deepseek-v4.1-engram-iq4nl"
@@ -127,8 +130,40 @@ def load_counts(counts_dir: Path) -> tuple[np.ndarray, dict]:
     return total.astype(np.uint32), digests
 
 
+def source_1214(directory: Path, artifact: Artifact) -> tuple[Path, GgufTensor]:
+    """Verify the native 1214 GGUF has the exact addressing encoded in the artifact."""
+    stem = "DeepSeek-V4.1-Flash-1214-Q2_K-{:05d}-of-00006.gguf"
+    metadata = read_shard(directory / stem.format(1), 0).metadata
+    table = read_shard(directory / stem.format(5), 4)
+    for shard, index in ((metadata, 0), (table.metadata, 4)):
+        if shard.get("split.no") != index or shard.get("split.count") != 6:
+            raise ValueError(f"unexpected split metadata for 1214 Engram source shard {index + 1}")
+    for name, expected in {
+        "general.architecture": "deepseek41",
+        "deepseek41.ple.layers": list(ENGRAM_LAYERS),
+        "deepseek41.ple.ngram_size": 4,
+        "deepseek41.ple.heads_per_ngram": 8,
+        "deepseek41.embedding_length_per_layer_input": ENGRAM_ROW,
+        "deepseek41.engram.pad_token_id": 2,
+    }.items():
+        if not np.array_equal(metadata.get(name), expected):
+            raise ValueError(f"unexpected 1214 Engram source metadata: {name}")
+    for key, name, dtype in (
+        ("deepseek41.engram.token_map", TOKEN_MAP, "<i4"),
+        ("deepseek41.ple.layer_multipliers", HASH_MULTIPLIERS, "<i8"),
+        ("deepseek41.ple.head_vocab_sizes", HEAD_SIZES, "<i8"),
+        ("deepseek41.ple.head_offsets", HEAD_OFFSETS, "<i8"),
+    ):
+        expected = np.frombuffer(artifact.payload(name), dtype=dtype)
+        if not np.array_equal(metadata.get(key), expected):
+            raise ValueError(f"1214 Engram metadata {key} does not match the artifact")
+    if len(table.tensors) != 1 or table.tensors[0].name != SOURCE_TENSOR:
+        raise ValueError(f"{table.path}: expected only {SOURCE_TENSOR}")
+    return table.path, table.tensors[0]
+
+
 def write_tier(
-    shard6: Path,
+    source_path: Path,
     source_offset: int,
     artifact_path: Path,
     counts: np.ndarray,
@@ -151,9 +186,9 @@ def write_tier(
     pages = page_count(ENGRAM_ROWS)
     hot_offset = HEADER_BYTES + pages * PAGE_BYTES
     total_bytes = hot_offset + hot_pages * PAGE_BYTES
-    source = np.memmap(shard6, np.uint8, "r")
+    source = np.memmap(source_path, np.uint8, "r")
     if source_offset + ENGRAM_ROWS * ROW_BYTES != source.size:
-        raise ValueError("shard 6 is not its header followed by the Engram table")
+        raise ValueError(f"{source_path}: expected its header followed by the Engram table")
     fd = os.open(output, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
     try:
         os.ftruncate(fd, total_bytes)
@@ -212,7 +247,7 @@ def write_tier(
             ],
             "artifact_binding": binding,
             "source": {
-                "name": shard6.name,
+                "name": source_path.name,
                 "bytes": int(source.size),
                 "sha256": source_digest.hexdigest(),
             },
@@ -240,15 +275,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--gguf-dir", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--gguf-dir", type=Path, help="1017 Coder GGUF download")
+    source.add_argument("--engram-1214-dir", type=Path, help="1214 Q2_K GGUF shards 1 and 5")
     parser.add_argument("--artifact", type=Path, required=True, help="the converted .ninfer")
     parser.add_argument("--counts", type=Path, required=True, help="engram_counts output directory")
     parser.add_argument("--out", type=Path, required=True, help="tier file path (create-only)")
     parser.add_argument("--hot-bytes", type=int, default=DEFAULT_HOT_BYTES)
     args = parser.parse_args()
-    model = GgufModel(coder_shard_paths(args.gguf_dir))
-    tensor = model.tensors[SOURCE_TENSOR]
-    if tensor.type_name != "IQ4_NL" or tensor.nbytes != ENGRAM_ROWS * ROW_BYTES:
+    if args.engram_1214_dir is not None:
+        with Artifact(args.artifact) as artifact:
+            path, tensor = source_1214(args.engram_1214_dir, artifact)
+    else:
+        model = GgufModel(coder_shard_paths(args.gguf_dir))
+        tensor = model.tensors[SOURCE_TENSOR]
+        path = model.shards[tensor.shard].path
+    if tensor.type_name != "IQ4_NL" or tensor.ne != (ENGRAM_ROW, ENGRAM_ROWS):
         raise ValueError(f"{SOURCE_TENSOR} is not the IQ4_NL Engram table")
     counts, digests = load_counts(args.counts)
     ranking = {
@@ -257,7 +299,7 @@ def main() -> None:
         "counts_sha256": digests,
     }
     header = write_tier(
-        model.shards[tensor.shard].path,
+        path,
         tensor.file_offset,
         args.artifact,
         counts,

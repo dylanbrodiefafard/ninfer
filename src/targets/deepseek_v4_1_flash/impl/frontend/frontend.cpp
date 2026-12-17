@@ -63,7 +63,14 @@ fi::MessageRole encoder_role(ChatRole role) {
 std::vector<fi::EncoderMessage> encoder_messages(std::vector<ChatMessage> messages) {
     std::vector<fi::EncoderMessage> out;
     out.reserve(messages.size());
+    constexpr std::string_view image_placeholder = "<｜deepseek_image｜>";
+    const auto reject_image_placeholder          = [image_placeholder](std::string_view text) {
+        if (text.find(image_placeholder) != std::string_view::npos) {
+            throw std::invalid_argument("DeepSeek chat text cannot contain an image placeholder");
+        }
+    };
     for (ChatMessage& message : messages) {
+        reject_image_placeholder(message.reasoning_content);
         fi::EncoderMessage encoded;
         encoded.role = encoder_role(message.role);
         for (std::size_t i = 0; i < message.parts.size(); ++i) {
@@ -71,6 +78,7 @@ std::vector<fi::EncoderMessage> encoder_messages(std::vector<ChatMessage> messag
                 throw std::invalid_argument(
                     "deepseek-v4.1-flash/gsq-rco-coder accepts text input only");
             }
+            reject_image_placeholder(message.parts[i].text);
             if (i != 0) { encoded.content += "\n\n"; }
             encoded.content += message.parts[i].text;
         }

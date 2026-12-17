@@ -120,10 +120,17 @@ def expected_objects() -> dict:
 _STATE = {}
 
 
-def _init(gguf_dir: str, artifact: str):
+def text_gguf(gguf_dir: str, dry_1214: bool) -> GGUFModel:
+    if not dry_1214:
+        return GGUFModel(coder_shards(gguf_dir))
+    stem = "DeepSeek-V4.1-Flash-1214-Coder-layout-IQ2_XXS-{:05d}-of-00006.gguf"
+    return GGUFModel([Path(gguf_dir) / stem.format(i) for i in range(1, 6)], split_count=6)
+
+
+def _init(gguf_dir: str, artifact: str, dry_1214: bool):
     from tools.artifact.container import Artifact
 
-    _STATE["gguf"] = GGUFModel(coder_shards(gguf_dir))
+    _STATE["gguf"] = text_gguf(gguf_dir, dry_1214)
     _STATE["artifact"] = Artifact(artifact)
 
 
@@ -215,7 +222,7 @@ def _tasks(objects: dict) -> list:
     return sorted(tasks, key=lambda t: -weight[t[0]])
 
 
-def _check_constants(artifact, gguf: GGUFModel, gguf_dir: str) -> list[str]:
+def _check_constants(artifact, gguf: GGUFModel, gguf_dir: str, dry_1214: bool) -> list[str]:
     """I32 constants and the vocabulary resource against the GGUF metadata and kept-experts JSON."""
     failures = []
     consts = EngramConstants.from_gguf_metadata(gguf.metadata)
@@ -228,7 +235,9 @@ def _check_constants(artifact, gguf: GGUFModel, gguf_dir: str) -> list[str]:
         "text/engram/hash_multipliers": consts.multipliers.astype("<i8").view("<i4"),
         "text/engram/head_sizes": consts.primes.astype("<i8").view("<i4"),
         "text/engram/head_offsets": consts.offsets.astype("<i8").view("<i4"),
-        "text/routed_experts/kept_experts": np.asarray(kept_experts(gguf_dir), dtype="<i4"),
+        "text/routed_experts/kept_experts": np.asarray(
+            kept_experts(gguf_dir, dry_1214=dry_1214), dtype="<i4"
+        ),
     }
     for name, expected in pairs.items():
         if not np.array_equal(words(name), expected.reshape(-1)):
@@ -248,6 +257,7 @@ def _check_constants(artifact, gguf: GGUFModel, gguf_dir: str) -> list[str]:
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--gguf-dir", required=True)
+    parser.add_argument("--source", choices=("1017-coder", "1214-dry"), default="1017-coder")
     parser.add_argument("--artifact", required=True)
     parser.add_argument("--workers", type=int, default=8)
     args = parser.parse_args()
@@ -257,7 +267,8 @@ def main():
 
     objects = expected_objects()
     artifact = Artifact(args.artifact)
-    gguf = GGUFModel(coder_shards(args.gguf_dir))
+    dry_1214 = args.source == "1214-dry"
+    gguf = text_gguf(args.gguf_dir, dry_1214)
     failures = []
     if (artifact.identity.model_id, artifact.identity.weights_id) != (
         "deepseek-v4.1-flash",
@@ -283,12 +294,12 @@ def main():
         want = (layout,) if kind == "resource" else (shape, fmt, layout)
         if got != want:
             failures.append(f"{name}: {got} != {want}")
-    failures += _check_constants(artifact, gguf, args.gguf_dir)
+    failures += _check_constants(artifact, gguf, args.gguf_dir, dry_1214)
 
     tasks = _tasks(objects)
     totals: dict[str, list[int]] = {}
     with multiprocessing.get_context("fork").Pool(
-        args.workers, initializer=_init, initargs=(args.gguf_dir, args.artifact)
+        args.workers, initializer=_init, initargs=(args.gguf_dir, args.artifact, dry_1214)
     ) as pool:
         for done, (name, fmt, values, differ) in enumerate(pool.imap_unordered(_task, tasks), 1):
             entry = totals.setdefault(fmt, [0, 0])

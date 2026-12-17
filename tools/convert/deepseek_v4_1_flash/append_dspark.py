@@ -1,7 +1,7 @@
 """Append the DSpark drafter to a `deepseek-v4.1-flash/gsq-rco-coder` artifact.
 
-The drafter is the base checkpoint's `mtp.*` namespace (shards 44-46 of
-`deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision 08c8657f), in the form decision D4 selected
+The drafter is the base checkpoint's `mtp.*` namespace (shards 44 to 46 of the selected
+DeepSeek-V4.1-Flash checkpoint, 1017 or 1214), in the form decision D4 selected
 (plans/deepseek-v4.1-flash.md Section 3.2): the 64 routed experts per stage listed in
 `dspark_kept_experts.json`, copied exactly as `MXFP4_E2M1` records with the router restricted to
 their rows; every dense FP8 matrix requantized once to `W8G32_F16S` by the registered grouped
@@ -55,24 +55,24 @@ HC_MIX = 24
 HC_COLUMNS = 4 * HIDDEN
 KEPT_EXPERTS_JSON = Path(__file__).with_name("dspark_kept_experts.json")
 
-# plans/deepseek-v4.1-flash.md Section 3.1: the three shards and their LFS SHA-256.
+# The releases share geometry and lengths but have different published LFS SHA-256s.
 SHARDS = (
-    (
-        "model-00044-of-00048.safetensors",
-        2_652_728_736,
+    ("model-00044-of-00048.safetensors", 2_652_728_736),
+    ("model-00045-of-00048.safetensors", 2_573_998_176),
+    ("model-00046-of-00048.safetensors", 2_706_402_896),
+)
+SHARD_DIGESTS = {
+    "1017": (
         "3e8ac315c2bcca3e83c5e6e25c5758a75c03732063a6ff0c1b0e24b9ff49f6e6",
-    ),
-    (
-        "model-00045-of-00048.safetensors",
-        2_573_998_176,
         "9c73b27c4343236790008979d5e0b565f687aa64440031b9e096fed1ab8039c5",
-    ),
-    (
-        "model-00046-of-00048.safetensors",
-        2_706_402_896,
         "1dccc19a3741972c661de734572dc7d4b899e6e99bfbdf3ae4e057c707e5b339",
     ),
-)
+    "1214": (
+        "bcd15715bae3ddf00fd24d85e3291785a61de8bedaf987edc0ee44c7ca70baf1",
+        "03776448a589f3c54040c13992d6861c9a97863c06f9e3e1e6594bc789b51d6e",
+        "2e165d944b2cbec1792e8187f938c2e14fdb4e8e38c6361b989050702e1914d1",
+    ),
+}
 
 # inference/config.json values the drafter's compiled geometry assumes.
 CONFIG = {
@@ -249,10 +249,10 @@ def validate_config(path: Path) -> None:
             raise ValueError(f"DSpark config {name}: expected {value!r}, got {config.get(name)!r}")
 
 
-def check_shards(root: Path) -> list[dict]:
-    """Sizes and SHA-256 of the three shards against Section 3.1 (one streaming read each)."""
+def check_shards(root: Path, checkpoint: str) -> list[dict]:
+    """Verify the three shard lengths and hashes for the selected official checkpoint."""
     receipt = []
-    for name, size, digest in SHARDS:
+    for (name, size), digest in zip(SHARDS, SHARD_DIGESTS[checkpoint], strict=True):
         path = root / name
         if path.stat().st_size != size:
             raise ValueError(f"{name}: {path.stat().st_size} bytes, expected {size}")
@@ -425,15 +425,15 @@ def _chunks(data: memoryview) -> Iterator[memoryview]:
         yield raw[start : start + (16 << 20)]
 
 
-def append(base: Path, dspark_dir: Path, output: Path) -> None:
+def append(base: Path, dspark_dir: Path, output: Path, checkpoint: str = "1017") -> None:
     if output.exists():
         raise FileExistsError(f"output already exists: {output}")
     torch.set_num_threads(8)
     validate_config(dspark_dir / "inference" / "config.json")
-    shards = check_shards(dspark_dir)
+    shards = check_shards(dspark_dir, checkpoint)
     kept = read_kept_experts()
     plans = inventory()
-    readers = [ShardReader.from_file(dspark_dir / name) for name, _, _ in SHARDS]
+    readers = [ShardReader.from_file(dspark_dir / name) for name, _ in SHARDS]
     try:
         check_inventory(readers, kept)
         with Artifact.open(base) as source:
@@ -460,6 +460,7 @@ def append(base: Path, dspark_dir: Path, output: Path) -> None:
             reader.close()
     report = {
         "base": str(base.resolve()),
+        "checkpoint": checkpoint,
         "dspark_dir": str(dspark_dir.resolve()),
         "shards": shards,
         "kept_experts": {str(s): ids for s, ids in enumerate(kept)},
@@ -478,8 +479,9 @@ def main() -> None:
     parser.add_argument("--base-artifact", required=True, type=Path)
     parser.add_argument("--dspark-dir", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--checkpoint", choices=SHARD_DIGESTS, default="1017")
     args = parser.parse_args()
-    append(args.base_artifact, args.dspark_dir, args.out)
+    append(args.base_artifact, args.dspark_dir, args.out, args.checkpoint)
 
 
 if __name__ == "__main__":

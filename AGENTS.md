@@ -144,8 +144,10 @@ Helper-enabled inference/performance qualification remains pending; default exec
 The third is `deepseek-v4.1-flash/gsq-rco-coder`, text only, in development: DeepSeek-V4.1-Flash
 as ISTA-DASLab's GSQ-RCO Coder GGUF quantized and pruned it (192 of 384 routed experts per layer),
 ingested losslessly, with GGUF IQ1_M, IQ2_XXS and IQ2_XS routed experts and Q5_K, Q8_0, BF16 and
-FP32 dense tensors, run with int8 activations quantized per 32. It requires its external IQ4_NL
-Engram table (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the highest-
+FP32 dense tensors, run with int8 activations quantized per 32. The experimental 1214 dry
+artifact uses the same execution identity, codecs and keep list, but different checkpoint weights
+quantized with a flat importance matrix. Each uses its checkpoint's external IQ4_NL Engram table
+(`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the highest-
 ranked rows in unlocked host RAM. Each routed record has exactly one durable copy, in a primary
 slot, a bank of its optional `--expert-helper-pci` gfx1201 helpers (HIP-enabled build) or a
 startup-pinned host tail. Startup placement balances the participating GPUs' modelled busy times from compiled,

@@ -153,25 +153,26 @@ def _parse_header(path: Path):
 
 
 class GGUFModel:
-    """All shards of one split GGUF model, indexed by tensor name.
+    """All or selected shards of one split GGUF model, indexed by tensor name.
 
-    `shards` lists the shard paths in split order (split.no 0..count-1). Tensor bytes are served
-    from per-shard read-only memory maps; no tensor data is read until a caller asks for it.
+    Tensor bytes are served from read-only memory maps. For a partial split, `split_indices`
+    lists each supplied path's original zero-based index, and `split_count` is the full count.
     """
 
-    def __init__(self, shards):
+    def __init__(self, shards, *, split_indices=None, split_count=None):
         self.paths = [Path(p).resolve(strict=True) for p in shards]
+        slots = range(len(self.paths)) if split_indices is None else split_indices
+        count = len(self.paths) if split_count is None else split_count
         self.metadata: dict = {}
         self.tensors: dict[str, TensorInfo] = {}
         self._maps: list[np.memmap | None] = [None] * len(self.paths)
-        for index, path in enumerate(self.paths):
+        for index, (path, slot) in enumerate(zip(self.paths, slots, strict=True)):
             meta, tensors, data_start, alignment, file_size = _parse_header(path)
             split_no = int(meta.get("split.no", 0))
-            if split_no != index:
-                raise ValueError(f"{path}: split.no {split_no}, expected {index}")
-            count = int(meta.get("split.count", 1))
-            if count != len(self.paths):
-                raise ValueError(f"{path}: split.count {count}, got {len(self.paths)} shards")
+            if split_no != slot:
+                raise ValueError(f"{path}: split.no {split_no}, expected {slot}")
+            if int(meta.get("split.count", 1)) != count:
+                raise ValueError(f"{path}: expected split.count {count}")
             for key, value in meta.items():
                 if key.startswith("split."):
                     continue
@@ -194,9 +195,6 @@ class GGUFModel:
                 if name in self.tensors:
                     raise ValueError(f"duplicate tensor {name}")
                 self.tensors[name] = TensorInfo(name, type_name, ne, index, start, nbytes)
-        expected = self.metadata.get("split.tensors.count")
-        if expected is not None and int(expected) != len(self.tensors):
-            raise ValueError(f"tensor count {len(self.tensors)} != split.tensors.count {expected}")
 
     def _map(self, shard: int) -> np.memmap:
         if self._maps[shard] is None:
@@ -245,11 +243,12 @@ def coder_shards(gguf_dir) -> list[Path]:
     return shards
 
 
-def kept_experts(gguf_dir) -> list[list[int]]:
+def kept_experts(gguf_dir, *, dry_1214=False) -> list[list[int]]:
     """kept_experts[L][j]: the base-model expert id of GGUF expert j in layer L (provenance)."""
-    path = (
-        Path(gguf_dir)
-        / "expert-selection/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json"
+    path = Path(gguf_dir) / (
+        "kept-experts.json"
+        if dry_1214
+        else "expert-selection/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json"
     )
     data = json.loads(path.read_text())
     table = data.get("kept_experts", data)

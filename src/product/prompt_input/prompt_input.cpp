@@ -113,10 +113,14 @@ std::vector<MessagePart> parse_content(const Json& content, std::size_t message_
         const std::string type = item.value("type", "");
         MessagePart part;
         if (type == "text" || item.contains("text")) {
-            if (!item.contains("text") || !item.at("text").is_string()) {
-                throw std::invalid_argument("text content part must contain string text");
+            const auto text = item.find("text");
+            if (text != item.end() && !text->is_null()) {
+                if (!text->is_string()) {
+                    throw std::invalid_argument(
+                        "text content part must contain string or null text");
+                }
+                part.text = text->get<std::string>();
             }
-            part.text = item.at("text").get<std::string>();
         } else if (type == "image" || type == "image_url" || item.contains("image") ||
                    item.contains("image_url")) {
             if (!vision_enabled) {
@@ -177,12 +181,13 @@ std::vector<ToolCall> parse_tool_calls(const Json& value, std::size_t message_in
 }
 
 ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabled) {
-    if (!item.is_object() || !item.contains("role") || !item.contains("content")) {
+    if (!item.is_object() || !item.contains("role") ||
+        (!item.contains("content") && !item.contains("content_blocks"))) {
         throw std::invalid_argument("message " + std::to_string(index) +
-                                    " must be an object containing role and content");
+                                    " must contain role and content or content_blocks");
     }
     for (auto field = item.begin(); field != item.end(); ++field) {
-        if (field.key() != "role" && field.key() != "content" &&
+        if (field.key() != "role" && field.key() != "content" && field.key() != "content_blocks" &&
             field.key() != "reasoning_content" && field.key() != "tool_calls" &&
             field.key() != "tool_call_id") {
             throw std::invalid_argument("message " + std::to_string(index) +
@@ -194,8 +199,21 @@ ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabl
     }
 
     ChatMessage message;
-    message.role  = parse_chat_role(item.at("role").get_ref<const std::string&>());
-    message.parts = parse_content(item.at("content"), index, vision_enabled);
+    message.role       = parse_chat_role(item.at("role").get_ref<const std::string&>());
+    const auto content = item.find("content");
+    const auto blocks  = item.find("content_blocks");
+    if (blocks != item.end() && !blocks->is_null() && !blocks->is_array()) {
+        throw std::invalid_argument("content_blocks must be an array");
+    }
+    // Native DeepSeek messages prefer explicit user blocks, but a string supplied on any
+    // other role is authoritative. This only normalizes local input into owning parts.
+    if (blocks != item.end() && blocks->is_array() &&
+        (message.role == ChatRole::User ||
+         (!blocks->empty() && (content == item.end() || !content->is_string())))) {
+        if (!blocks->empty()) { message.parts = parse_content(*blocks, index, vision_enabled); }
+    } else if (content != item.end()) {
+        message.parts = parse_content(*content, index, vision_enabled);
+    }
 
     if (item.contains("reasoning_content")) {
         if (!item.at("reasoning_content").is_string()) {

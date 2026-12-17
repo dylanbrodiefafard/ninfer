@@ -3,6 +3,7 @@
 #include "targets/deepseek_v4_1_flash/impl/frontend/python_json.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -49,7 +50,7 @@ constexpr std::string_view kResponseFormatHead =
 
 // Prompt text with its client-supplied spans. Framing is the encoder's own text (special tokens,
 // turn markers, the tools and response-format templates, DSML tags); literal text comes from the
-// request and never encodes as an added token.
+// request and never encodes as an added token, except for native assistant grounding markers.
 class PromptBuilder {
 public:
     PromptBuilder& framing(std::string_view text) {
@@ -67,6 +68,27 @@ public:
             prompt_.literal_spans.push_back({begin, prompt_.text.size()});
         }
         return *this;
+    }
+
+    // Only these markers can be passed back as added tokens in historical assistant text
+    // and DSML arguments. Other spellings, including turn and DSML controls, stay literal.
+    PromptBuilder& assistant_text(std::string_view text) {
+        constexpr std::array<std::string_view, 8> grounding{
+            "<｜polygon｜>", "<｜/polygon｜>", "<｜point｜>", "<｜/point｜>",
+            "<｜box｜>",     "<｜/box｜>",     "<｜ref｜>",   "<｜/ref｜>",
+        };
+        std::size_t begin = 0;
+        for (std::size_t at = text.find("<｜"); at != std::string_view::npos;
+             at             = text.find("<｜", at + 1)) {
+            const auto marker = std::ranges::find_if(grounding, [&](std::string_view token) {
+                return text.substr(at).starts_with(token);
+            });
+            if (marker == grounding.end()) { continue; }
+            literal(text.substr(begin, at - begin));
+            framing(*marker);
+            begin = at + marker->size();
+        }
+        return literal(text.substr(begin));
     }
 
     PromptBuilder& literal_json(const PythonJson& value) {
@@ -191,10 +213,10 @@ void render_arguments(PromptBuilder& out, const std::string& arguments_json) {
         if (!first) { out.framing("\n"); }
         first                = false;
         const bool is_string = value.kind() == PythonJson::Kind::String;
-        out.framing("<").framing(kDsml).framing(" parameter name=\"").literal(key);
+        out.framing("<").framing(kDsml).framing(" parameter name=\"").assistant_text(key);
         out.framing("\" string=\"").framing(is_string ? "true" : "false").framing("\">");
         if (is_string) {
-            out.literal(value.string_value());
+            out.assistant_text(value.string_value());
         } else {
             // Re-render the same JSON value without reintroducing a DSML delimiter into
             // historical calls or native recovery prompts.
@@ -392,9 +414,9 @@ RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
             break;
         case MessageRole::Assistant:
             if (thinking && (!drop_thinking || position > last_user)) {
-                prompt.literal(message.reasoning_content).framing(kThinkClose);
+                prompt.assistant_text(message.reasoning_content).framing(kThinkClose);
             }
-            prompt.literal(message.content);
+            prompt.assistant_text(message.content);
             if (!message.tool_calls.empty()) { render_tool_calls(prompt, message.tool_calls); }
             prompt.framing(kEos);
             break;

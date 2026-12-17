@@ -356,9 +356,11 @@ def check_metadata(shard_metadata: list[dict]) -> EngramData:
     )
 
 
-def check_tensors(tensors: dict) -> None:
-    """Require exactly the expected tensors with their types, `ne` and byte counts."""
+def check_tensors(tensors: dict, *, external_engram: bool = False) -> None:
+    """Validate the Coder inventory, excluding the Engram table for text-only input."""
     expected = expected_gguf_tensors()
+    if external_engram:
+        del expected["per_layer_token_embd.weight"]
     unknown = sorted(set(tensors) - set(expected))
     missing = sorted(set(expected) - set(tensors))
     if unknown or missing:

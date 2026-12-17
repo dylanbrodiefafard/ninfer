@@ -1,10 +1,10 @@
-"""P1 tier gate: the Engram tier file byte for byte against shard 6, its header and its ranking.
+"""P1 tier gate: the Engram tier file byte for byte against its source, header and ranking.
 
 Independent of the tier writer; written from the "Engram tier file" section of
 `docs/maintainer/deepseek-v4.1-flash-artifact.md`. It checks the header fields against the GGUF
 metadata, recomputes the source SHA-256 and the artifact binding (`tensor-sha256-v1` of the four
 Engram constant tensors, `artifact-container.md` Section 6.1), compares every row of every page
-with shard 6 and requires zero page padding, and checks the hot-row section: every entry's row
+with the source table and requires zero page padding, and checks the hot-row section: every entry's row
 equals its source row, the ids are distinct, and they are the highest corpus counts in order
 (count descending, row id ascending) with no unlisted row ranking ahead of a listed one.
 
@@ -55,7 +55,9 @@ def content_identity(artifact, names) -> str:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--gguf-dir", required=True)
+    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument("--gguf-dir")
+    source_group.add_argument("--engram-1214-dir", type=Path)
     parser.add_argument("--artifact", required=True)
     parser.add_argument("--counts", type=Path, required=True)
     parser.add_argument("--tier", type=Path, required=True)
@@ -63,7 +65,15 @@ def main():
     started = time.time()
     failures = []
 
-    gguf = GGUFModel(coder_shards(args.gguf_dir))
+    if args.engram_1214_dir is not None:
+        stem = "DeepSeek-V4.1-Flash-1214-Q2_K-{:05d}-of-00006.gguf"
+        gguf = GGUFModel(
+            [args.engram_1214_dir / stem.format(i) for i in (1, 5)],
+            split_indices=(0, 4),
+            split_count=6,
+        )
+    else:
+        gguf = GGUFModel(coder_shards(args.gguf_dir))
     info = gguf.tensors["per_layer_token_embd.weight"]
     shard_path = gguf.paths[info.shard]
     shard = np.memmap(shard_path, np.uint8, "r")
@@ -136,8 +146,12 @@ def main():
     source = header.get("source", {})
     if source.get("name") != shard_path.name or source.get("bytes") != shard.size:
         failures.append("header source")
-    if info.data_offset_bytes + ROWS * ROW != shard.size:
-        failures.append("shard 6 layout")
+    if (
+        info.type_name != "IQ4_NL"
+        or info.ne != (256, ROWS)
+        or info.data_offset_bytes + ROWS * ROW != shard.size
+    ):
+        failures.append("source table layout")
 
     # Hot ids, ranking and order.
     hot_view = tier[hot_offset:].reshape(hot_pages, PAGE)
@@ -167,7 +181,7 @@ def main():
         failures.append("an unlisted row precedes a listed row of equal count")
     del counts, unlisted, listed
 
-    # Every page and hot entry against shard 6, in one sequential pass over the table.
+    # Every page and hot entry against the source, in one sequential pass over the table.
     digest = hashlib.sha256(shard[: info.data_offset_bytes])
     order = np.argsort(ids, kind="stable")
     sorted_ids = ids[order]

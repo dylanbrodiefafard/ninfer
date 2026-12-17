@@ -164,15 +164,17 @@ def read_shard(path: Path, index: int) -> GgufShard:
 
 
 class GgufModel:
-    """The six shards of the split model: merged metadata, a name index and tensor byte views."""
+    """An ordered split model (or its text prefix), indexed by tensor name."""
 
-    def __init__(self, paths: list[Path]):
+    def __init__(self, paths: list[Path], *, split_count: int | None = None):
+        split_count = len(paths) if split_count is None else split_count
         self.shards = [read_shard(path, index) for index, path in enumerate(paths)]
         self.tensors: dict[str, GgufTensor] = {}
         for index, shard in enumerate(self.shards):
-            if int(shard.metadata.get("split.no", -1)) != index or int(
-                shard.metadata.get("split.count", -1)
-            ) != len(paths):
+            if (
+                int(shard.metadata.get("split.no", -1)) != index
+                or int(shard.metadata.get("split.count", -1)) != split_count
+            ):
                 raise GgufError(f"{shard.path}: split.no/split.count do not name shard {index}")
             spans = sorted((t.file_offset, t.file_offset + t.nbytes, t.name) for t in shard.tensors)
             for (_, end, left), (start, _, right) in itertools.pairwise(spans):
