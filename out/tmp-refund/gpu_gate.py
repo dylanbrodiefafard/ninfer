@@ -196,8 +196,13 @@ def ready(pid, pid_watch, model, seconds):
     while (remaining := until - time.monotonic()) > 0:
         require_alive(pid, pid_watch)
         if owns_listener(pid):
-            with attested_connection(pid, pid_watch, model, min(remaining, 2)):
-                return
+            # The server binds before the model finishes loading and answers /v1/models only
+            # once it is ready, so a timed-out or refused probe means "not yet", not failure.
+            try:
+                with attested_connection(pid, pid_watch, model, min(remaining, 5)):
+                    return
+            except (TimeoutError, ConnectionError):
+                require_alive(pid, pid_watch)
         pid_watch.poll(min(100, max(1, int(remaining * 1000))))
     raise TimeoutError("owned server did not bind before the readiness deadline; see server.log")
 
@@ -274,7 +279,7 @@ def replay_stage(directory, locks):
     try:
         pid_watch = select.poll()
         pid_watch.register(pidfd, select.POLLIN)
-        ready(server.pid, pid_watch, model, 180)
+        ready(server.pid, pid_watch, model, 600)
         replay(
             directory / "replay.jsonl",
             model,
