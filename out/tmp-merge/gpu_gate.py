@@ -771,10 +771,8 @@ def supervise(deadline, control):
             raise TimeoutError(f"{name}: interrupted, disconnected or out of time")
 
     # Stages that already passed on this exact build in an earlier window may be skipped by name
-    # (comma-separated GATE_SKIP_STAGES); the log records every skip.
-    skipped = {name for name in os.environ.get("GATE_SKIP_STAGES", "").split(",") if name}
-    if unknown := skipped - {name for name, _ in STAGES}:
-        raise ValueError(f"unknown GATE_SKIP_STAGES: {sorted(unknown)}")
+    # (--skip-stages); the log records every skip.
+    skipped = SKIPPED_STAGES
     for name, minutes in STAGES:
         if name in skipped:
             print(f"Stage {name} skipped (passed earlier on this build)", flush=True)
@@ -848,7 +846,7 @@ def launch(run):
     deadline = time.monotonic() + TOTAL_SECONDS
     locked_exec = runpy.run_path(str(OUT / "tmp-placement-ab/locked_exec.py"))["locked_exec"]
     return locked_exec(
-        [*runner, "--supervise", str(deadline)],
+        [*runner, "--supervise", str(deadline), "--skip-stages", ",".join(sorted(SKIPPED_STAGES))],
         container_here=CHECKOUT / "out/tmp-placement-ab",
         attach_stdin=True,
         preflight=lambda fds: SHARED["host_preflight"](deadline, fds),
@@ -864,7 +862,15 @@ if __name__ == "__main__":
     mode.add_argument("--check-inputs", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--supervise", type=float, help=argparse.SUPPRESS)
     mode.add_argument("--stage", nargs=2, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--skip-stages",
+        default="",
+        help="comma-separated stages that already passed on this build in an earlier window",
+    )
     args = parser.parse_args()
+    SKIPPED_STAGES = frozenset(name for name in args.skip_stages.split(",") if name)
+    if unknown := SKIPPED_STAGES - {name for name, _ in STAGES}:
+        parser.error(f"unknown --skip-stages: {sorted(unknown)}")
     if args.check_inputs:
         check_inputs()
     elif args.supervise is not None:
