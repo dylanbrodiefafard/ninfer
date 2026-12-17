@@ -2,7 +2,7 @@
 // The optional artifact check reads its directory only, not any tensor payload.
 
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
-#include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_prior.h"
 
 #include "artifact/reader.h"
 
@@ -213,6 +213,50 @@ void check_pair(const Inventory& inventory, const std::array<std::uint64_t, 3>& 
         require(bytes[side] <= budgets[side], "pair exceeded a usable byte budget");
     }
     check_pair_ownership(plan, inventory);
+}
+
+void check_calibrated_pair(const Inventory& inventory) {
+    const auto keep = std::as_bytes(std::span{ds::kExpertKeep1214});
+    require(std::ranges::equal(ds::expert_route_prior(ds::Checkpoint::V1017, keep),
+                               ds::kExpertRouteCounts),
+            "1017 must keep its byte-exact served counts regardless of keep provenance");
+    auto other_keep = ds::kExpertKeep1214;
+    std::swap(other_keep[0], other_keep[1]);
+    const auto unmatched =
+        ds::expert_route_prior(ds::Checkpoint::V1214, std::as_bytes(std::span{other_keep}));
+    require(unmatched.size() == kRecords &&
+                std::ranges::all_of(unmatched, [](auto count) { return count == 1; }),
+            "unmatched 1214 packed order must use uniform counts");
+    const auto counts = ds::expert_route_prior(ds::Checkpoint::V1214, keep);
+    require(std::ranges::equal(counts, ds::kExpertRouteCounts1214),
+            "matched 1214 keep order must use the calibrated prior");
+    for (std::size_t layer = 0; layer < inventory.size(); ++layer) {
+        const auto row = counts.subspan(layer * ds::kExperts, ds::kExperts);
+        require(std::accumulate(row.begin(), row.end(), std::uint64_t{0}) == 6'000'000 &&
+                    std::ranges::min(row) != std::ranges::max(row),
+                "each 1214 layer needs six lookups per position and nonuniform counts");
+    }
+    constexpr std::array<std::uint64_t, 3> budgets{15'530'000'000, 32'800'000'000, 32'800'000'000};
+    const auto plan =
+        ds::plan_iq_helper_pair(counts, budgets, {}, ds::ExpertPairPlacementMode::RankedMirrors);
+    check_pair_ownership(plan, inventory);
+    std::array<std::size_t, 3> records{};
+    std::array<std::uint64_t, 3> hits{};
+    for (std::size_t r = 0; r < counts.size(); ++r) {
+        const auto side = static_cast<std::size_t>(plan.tiers[r]);
+        ++records.at(side);
+        hits.at(side) += counts[r];
+    }
+    for (std::size_t side = 0; side < records.size(); ++side) {
+        const auto mirror_bytes = side == 0 ? 0 : plan.mirror_bytes[side - 1];
+        require(records[side] > 0 && plan.bytes[side] + mirror_bytes <= budgets[side],
+                "1214 ranked mirrors must fit the ranked pair without an empty side");
+        std::printf("    1214 side %zu: %zu records, %.3f GB durable, %.3f GB mirrors, "
+                    "%.2f%% of calibration hits\n",
+                    side, records[side], static_cast<double>(plan.bytes[side]) * 1e-9,
+                    static_cast<double>(mirror_bytes) * 1e-9,
+                    100.0 * static_cast<double>(hits[side]) / 240'000'000.0);
+    }
 }
 
 void check_pairs(const Inventory& inventory) {
@@ -478,6 +522,7 @@ int main() {
         require(ds::plan_helper_expert_placement(ds::kExpertRouteCounts, 0, 0).host_bytes > 0,
                 "an all-tail plan");
         const auto inventory = record_inventory();
+        check_calibrated_pair(inventory);
         check_ranked_mirrors(inventory);
         check_pairs(inventory);
         check_interleaved_pair(inventory);

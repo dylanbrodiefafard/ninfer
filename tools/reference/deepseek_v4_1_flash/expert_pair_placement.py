@@ -1,6 +1,7 @@
 """Conformance oracle for S10's ranked IQ pair placement, not a quality benchmark.
 
-Reads the real .ninfer directory (no tensor payload) and the compiled marginal counts.
+Reads the .ninfer record descriptors, checkpoint norm and keep IDs (no expert weights),
+then selects the compiled marginal counts used by the Engine.
 Enumerates every feasible band cut without the C++ incremental update. Reimplements the
 specified suffix heuristic, so a matching digest checks conformance, not its optimality.
 
@@ -18,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from tools.artifact.container import Artifact, TensorObject
+from tools.convert.deepseek_v4_1_flash.checkpoint import artifact_checkpoint
 
 LAYERS = 40
 EXPERTS = 192
@@ -31,10 +33,8 @@ PREFILL_COLUMNS = 4096
 MAX_PREFILL_WEIGHT = 2.0
 MAX_DECODE_TRADEOFF = 0.01
 MIN_REFINEMENT_GAIN = 0.06
-COUNTS_HEADER = (
-    Path(__file__).resolve().parents[3]
-    / "src/targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h"
-)
+RUNTIME = Path(__file__).resolve().parents[3] / "src/targets/deepseek_v4_1_flash/impl/runtime"
+KEEP_TENSOR = "text/routed_experts/kept_experts"
 
 
 @dataclass(frozen=True)
@@ -75,9 +75,25 @@ def record_bytes(path: Path) -> np.ndarray:
     return np.array(sizes, dtype=np.int64)
 
 
-def compiled_counts() -> np.ndarray:
-    text = COUNTS_HEADER.read_text()
-    return np.array([int(n) for n in re.findall(r"(\d+)ULL", text)]).reshape(LAYERS, EXPERTS)
+def compiled_counts(path: Path) -> np.ndarray:
+    with Artifact.open(path) as artifact:
+        if artifact_checkpoint(artifact) == "1017":
+            text = (RUNTIME / "expert_route_counts.h").read_text()
+        else:
+            text = (RUNTIME / "expert_route_counts_1214.h").read_text()
+            keep = artifact.find(KEEP_TENSOR)
+            if (
+                not isinstance(keep, TensorObject)
+                or keep.shape != (LAYERS, EXPERTS)
+                or keep.format != "I32"
+                or keep.layout != "contiguous-le-v1"
+            ):
+                raise ValueError(f"invalid {KEEP_TENSOR} descriptor")
+            ids = text.split("kExpertKeep1214 = {", 1)[1].split("};", 1)[0]
+            expected = np.array(re.findall(r"(\d+),", ids), dtype="<i4")
+            if artifact.payload(keep) != expected.tobytes():
+                return np.ones((LAYERS, EXPERTS), dtype=np.uint64)
+    return np.array(re.findall(r"(\d+)ULL", text), dtype=np.uint64).reshape(LAYERS, EXPERTS)
 
 
 def probabilities(counts: np.ndarray) -> np.ndarray:
@@ -125,8 +141,8 @@ class Placement:
 
 
 class Oracle:
-    def __init__(self, sizes: np.ndarray, counts: np.ndarray | None = None):
-        q = probabilities(compiled_counts() if counts is None else counts)
+    def __init__(self, sizes: np.ndarray, counts: np.ndarray):
+        q = probabilities(counts)
         hits = np.array([[1 - math.pow(1 - p, int(t)) for t in ROUNDS] for p in q.ravel()])
         rank_weight = (hits * WEIGHTS).sum(axis=1)
         self.order = np.argsort(-rank_weight, kind="stable")
@@ -292,7 +308,7 @@ def main() -> None:
     parser.add_argument("--case", choices=CASES, action="append", help="defaults to all cases")
     args = parser.parse_args()
     sizes = record_bytes(args.artifact)
-    oracle = Oracle(sizes)
+    oracle = Oracle(sizes, compiled_counts(args.artifact))
     print(f"{LAYERS * EXPERTS:,} routed records, {EXPERTS * sizes.sum():,} bytes")
     for name in args.case or CASES:
         placement = oracle.solve(CASES[name])

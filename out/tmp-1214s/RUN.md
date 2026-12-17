@@ -10,8 +10,8 @@ python3.11 -I out/tmp-1214s/gpu_gate.py --dry-run
 
 Preflight clears CUDA, HIP and ROCr visibility in the container. It checks loopback port 18088,
 release HIP builds, exact artifact sizes, server flags, the compiled ranked-map and timing
-markers, and the actual compiled route prior in both executables. It reads the packed keep tensor
-from each DSpark artifact without loading weights or acquiring the GPU locks.
+markers, and each arm's compiled route prior (1017 served in A, 1214 calibration in B). It reads
+the packed keep tensor from each DSpark artifact without loading weights or acquiring GPU locks.
 
 | Arm | Server under `/build` | DSpark and Engram inputs |
 | --- | --- | --- |
@@ -74,16 +74,16 @@ cells and gaps stay separate in the report.
   wait means. Invalid timing is not silently used for a combined share. Both expert reports include
   the tiny startup warmup; speculation excludes it. The speed verdict never uses the separately
   instrumented wall rates. Compare matched physical shapes before interpreting replay or wait costs.
-- **Prior:** `placement-prior.json` separates replaced IDs from shared IDs that moved slots. The
-  offline check found **4,810 / 7,680** shared IDs and **490 / 7,680** unchanged slots across the
-  40 layers. **92.18%** of compiled prior mass points at a different expert in B, including
-  **19.96%** on IDs absent in B. Each diagnostic cell reports how much observed distinct-record
-  demand falls in the top 32 slots per layer under the packed prior versus the same counts joined
-  by source ID. It also reports demand on IDs with no 1017 history. The ID join is a diagnostic,
-  not a corrected placement or a prediction for the new IDs.
+- **Prior:** `placement-prior.json` reports the historical 1017-to-1214 displacement, separating
+  replaced IDs from shared IDs that moved slots. Across 40 layers, **4,810 / 7,680** IDs are shared
+  and **490 / 7,680** slots unchanged. **92.18%** of the 1017 prior's mass would point at a different
+  expert if reused unchanged in B, including **19.96%** on IDs absent in B. Each diagnostic cell
+  reports observed distinct-record demand in the top 32 slots per layer under its active prior,
+  the old 1017 slot-order prior and the old counts joined by source ID. It also reports demand on
+  IDs with no 1017 history. Those legacy comparisons are diagnostics, not placement inputs for B.
 
 Lower acceptance or smaller K with fewer published tokens per round supports a drafting gap.
 Similar drafting but more misses, different helper shares, or longer matched-shape GPU rounds
 supports a routing/service gap. Zero tail misses on both arms would rule out host-tail demand,
 not placement effects from shifting helper work. These are attribution signals; the gate does not
-run a counterfactual with a retrained 1214 prior.
+isolate the benefit of the new prior from other differences between checkpoints.

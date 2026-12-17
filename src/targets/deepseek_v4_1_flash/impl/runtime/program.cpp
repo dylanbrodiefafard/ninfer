@@ -1,6 +1,5 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
 
-#include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h"
 #include "targets/startup_options.h"
 
 #include "ninfer/ops/argmax.h"
@@ -304,6 +303,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             DeviceBuffer(static_cast<std::size_t>(kLayers) * kExperts * sizeof(std::int64_t));
         CUDA_CHECK(cudaMemset(route_counts_.p, 0, route_counts_.bytes));
     }
+    const auto placement_counts  = model.expert_counts();
     eo::ExpertHelperSet* helpers = nullptr;
     std::optional<PairExpertPlacementModel> pair_model;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -311,7 +311,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         // The widest round: a verify of max_verify_width or a DSpark round of kSpecMaxWidth.
         const std::int32_t round_width =
             std::max(options_.max_verify_width, options_.dspark ? kSpecMaxWidth : 1);
-        const auto model_view = expert_offload_model(kExpertRouteCounts);
+        const auto model_view = expert_offload_model(placement_counts);
         if (helper_roles_) {
             pair_model = PairExpertPlacementModel::for_links(
                 primary_pair_path(device_, *helper_roles_), *helper_roles_);
@@ -365,7 +365,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                                                   .pair_model = *pair_model,
                                                                   .mode = options_.pair_placement},
                                               device, options_.expert_residency, helpers,
-                                              kExpertRouteCounts, 0, flex ? state_.get() : nullptr);
+                                              placement_counts, 0, flex ? state_.get() : nullptr);
     } else if (helpers != nullptr) {
         const auto& helper = helpers->hot();
         // With adaptive residency the RAM pool's registration takes helper VRAM, and a smaller
@@ -378,7 +378,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                 usable_bank_bytes(flex ? helper.bank_budget_after_upload_registration()
                                        : helper.bank_budget(registration));
             ExpertPlacementPlan candidate =
-                plan_helper_expert_placement(kExpertRouteCounts, budget, helper_budget);
+                plan_helper_expert_placement(placement_counts, budget, helper_budget);
             // One registration per nonempty allocation (ExpertPlacement::ram_chunks).
             const std::size_t needed =
                 adaptive ? helper.registration_bytes(
@@ -402,7 +402,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                      "records");
         }
         experts_ = std::make_unique<ExpertPlacement>(
-            records, *plan, device, options_.expert_residency, helpers_.get(), kExpertRouteCounts,
+            records, *plan, device, options_.expert_residency, helpers_.get(), placement_counts,
             registration, flex ? state_.get() : nullptr);
     }
     if (experts_ && experts_->primary_mirrors()) {
@@ -411,7 +411,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
 #endif
     if (!experts_) {
         experts_ = std::make_unique<ExpertPlacement>(
-            records, plan_expert_placement(kExpertRouteCounts, budget), device,
+            records, plan_expert_placement(placement_counts, budget), device,
             options_.expert_residency);
     }
     const Tensor route_counts = adaptive || has_primary_flex() || !route_profile_directory_.empty()
@@ -424,7 +424,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (adaptive && pair_model) {
         pair_copy_ = std::make_unique<PairExpertCopy>(
-            *experts_, *helpers_, device_, kExpertRouteCounts,
+            *experts_, *helpers_, device_, placement_counts,
             options_.expert_movement.half_life_lookups,
             static_cast<std::uint64_t>(options_.expert_movement.epoch_rounds));
         forward_->set_round_stamps(pair_copy_->device_stamps());
@@ -456,7 +456,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                 .route_counts = route_counts,
                 .poison_freed = options_.expert_movement.poison_freed});
         movement_ = std::make_unique<eo::ExpertMovement>(
-            options_.expert_movement, kExpertRouteCounts,
+            options_.expert_movement, placement_counts,
             eo::ExpertMovement::Resources{.directory     = experts_->directory(),
                                           .device        = std::move(movement_device),
                                           .checksums     = experts_->take_checksums(),

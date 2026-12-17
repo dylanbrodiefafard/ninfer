@@ -13,8 +13,10 @@
 #include "core/device.h"
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
@@ -69,6 +71,11 @@ public:
 
     [[nodiscard]] Checkpoint checkpoint() const noexcept { return checkpoint_; }
 
+    // Compiled placement policy for this checkpoint and packed expert inventory.
+    [[nodiscard]] std::span<const std::uint64_t> expert_counts() const noexcept {
+        return expert_counts_;
+    }
+
     [[nodiscard]] const EngramHash& engram_hash() const noexcept { return engram_hash_; }
 
     // The content identity an Engram tier file must name as its artifact_binding.
@@ -88,6 +95,7 @@ private:
                 artifact::LoadProgress* progress, BoundModel bound);
 
     Checkpoint checkpoint_;
+    std::span<const std::uint64_t> expert_counts_;
     artifact::MaterializedArtifact dense_;
     ModelView view_{};
     EngramHash engram_hash_;

@@ -93,7 +93,7 @@ LAYERS, EXPERTS, ROUTES = 40, 192, 6
 MIN_MATCHED_ROUNDS = 32  # Per physical shape, in each arm and both banks.
 MIN_MATCHED_COVERAGE = 0.60  # Fraction of each diagnostic's forwards.
 MAX_MIX_DISTANCE = 0.20  # Total variation between diagnostic and speed (C,K) mixes.
-PRIOR_FILE = "src/targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h"
+PRIOR_DIRECTORY = "src/targets/deepseek_v4_1_flash/impl/runtime"
 TIMING_ENV = "NINFER_DEEPSEEK_ROUND_TIMING"
 
 
@@ -260,15 +260,23 @@ def kept_ids(path, expected_sha256=None):
 
 
 def prior_inputs():
-    source = (WORKTREES / "deepseek-1214" / PRIOR_FILE).read_text()
-    prior = [int(n) for n in re.findall(r"(\d+)ULL", source.split("kExpertRouteCounts = {")[1])]
-    if len(prior) != LAYERS * EXPERTS:
-        raise RuntimeError("unexpected compiled prior shape")
-    counts = [prior[i : i + EXPERTS] for i in range(0, len(prior), EXPERTS)]
-    return counts, {
+    runtime = WORKTREES / "deepseek-1214" / PRIOR_DIRECTORY
+    kept = {
         "A": kept_ids(ASSETS["A"][0]),
         "B": kept_ids(ASSETS["B"][0], CAL1_KEEP_SHA256),
     }
+    priors = {}
+    for arm, suffix in (("A", ""), ("B", "_1214")):
+        source = (runtime / f"expert_route_counts{suffix}.h").read_text()
+        prior = list(map(int, re.findall(r"(\d+)ULL", source)))
+        if len(prior) != LAYERS * EXPERTS:
+            raise RuntimeError(f"{arm}: unexpected compiled prior shape")
+        priors[arm] = [prior[i : i + EXPERTS] for i in range(0, len(prior), EXPERTS)]
+        if arm == "B":
+            ids = source.split("kExpertKeep1214 = {", 1)[1].split("};", 1)[0]
+            if list(map(int, re.findall(r"(\d+),", ids))) != [n for row in kept[arm] for n in row]:
+                raise RuntimeError("B: cal1 packed order does not match the compiled prior")
+    return priors, kept
 
 
 def prior_displacement(prior, kept):
@@ -308,9 +316,9 @@ def check_inputs():
         for path, size in zip(pair, ASSET_BYTES[arm], strict=True):
             if not path.is_file() or not os.access(path, os.R_OK) or path.stat().st_size != size:
                 raise RuntimeError(f"wrong size or unreadable artifact: {path}")
-    prior, kept = prior_inputs()
-    packed = struct.pack(f"<{LAYERS * EXPERTS}Q", *(n for row in prior for n in row))
+    priors, kept = prior_inputs()
     for arm, binary in SERVERS.items():
+        packed = struct.pack(f"<{LAYERS * EXPERTS}Q", *(n for row in priors[arm] for n in row))
         expected_tree = MOUNT / ("deepseek-prod-1217" if arm == "A" else "deepseek-1214")
         cache = (BUILDS[arm] / "CMakeCache.txt").read_text().splitlines()
         expected_settings = {
@@ -335,7 +343,7 @@ def check_inputs():
         if missing := required - flags:
             raise RuntimeError(f"{arm} lacks flags: {sorted(missing)}")
         print(f"{arm}: {binary}", flush=True)
-    displacement = prior_displacement(prior, kept)
+    displacement = prior_displacement(priors["A"], kept)
     total = displacement["totals"]
     if sum(STAGES.values()) + 30 >= TOTAL_SECONDS:
         raise RuntimeError("stage budgets leave no room for idle preflight and handoff")
@@ -343,7 +351,7 @@ def check_inputs():
         f"Offline preflight passed: cal1 keep SHA-256 verified; {len(CELLS)} cells/leg, port {PORT}; "
         f"{total['shared_ids']}/{displacement['slots']} shared expert IDs, "
         f"{total['same_slot']} unchanged slots, "
-        f"{displacement['misassigned_prior_mass_fraction']:.2%} displaced prior mass, "
+        f"{displacement['misassigned_prior_mass_fraction']:.2%} legacy 1017 prior displacement, "
         f"{displacement['dropped_prior_mass_fraction']:.2%} on dropped experts",
         flush=True,
     )
@@ -588,22 +596,29 @@ def last_profile(work):
     }, counts
 
 
-def prior_fit(prior, kept, arm, counts):
+def prior_fit(priors, kept, arm, counts):
     # Remapping cannot supply prior observations for experts absent from 1017.
     live = Counter()
-    for weights, a, b, observed in zip(prior, kept["A"], kept[arm], counts, strict=True):
+    for active, weights, a, b, observed in zip(
+        priors[arm], priors["A"], kept["A"], kept[arm], counts, strict=True
+    ):
         source = dict(zip(a, weights, strict=True))
         remapped = [source.get(expert, 0) for expert in b]
         live["total"] += sum(observed)
         live["without_prior_id"] += sum(
             n for expert, n in zip(b, observed, strict=True) if expert not in source
         )
-        for name, values in (("packed", weights), ("by_source_id", remapped)):
+        for name, values in (
+            ("active", active),
+            ("legacy_slots", weights),
+            ("legacy_ids", remapped),
+        ):
             top = sorted(range(EXPERTS), key=lambda i: (-values[i], i))[:32]
             live[name] += sum(observed[i] for i in top if values[i] > 0)
     return {
-        "top32_packed_prior_lookup_share": live["packed"] / live["total"],
-        "top32_id_remapped_prior_lookup_share": live["by_source_id"] / live["total"],
+        "top32_active_prior_lookup_share": live["active"] / live["total"],
+        "top32_legacy_1017_slot_lookup_share": live["legacy_slots"] / live["total"],
+        "top32_legacy_1017_id_remapped_lookup_share": live["legacy_ids"] / live["total"],
         "lookup_share_without_1017_id": live["without_prior_id"] / live["total"],
     }
 
@@ -730,8 +745,8 @@ def serve(work, arm, cells, locks, stop_by, *, diagnostic=False):
         raise RuntimeError(f"server exited with status {status}; see {work / 'server.log'}")
     summary, warmup = summarize(work, captures)
     route, counts = last_profile(work)
-    prior, kept = prior_inputs()
-    route["prior_fit"] = prior_fit(prior, kept, arm, counts)
+    priors, kept = prior_inputs()
+    route["prior_fit"] = prior_fit(priors, kept, arm, counts)
     route["startup_warmup_output_tokens"] = warmup["output_tokens"]
     if diagnostic:
         (entry,) = summary.values()
@@ -953,7 +968,11 @@ def supervise(deadline, control, skipped):
     os.umask(0o077)
     directory = Path(tempfile.mkdtemp(prefix="gpu.", dir=HERE))
     print(f"Private gate logs: {directory}", flush=True)
-    dump(directory / "placement-prior.json", prior_displacement(*prior_inputs()))
+    priors, kept = prior_inputs()
+    dump(
+        directory / "placement-prior.json",
+        {"legacy_1017_displacement": prior_displacement(priors["A"], kept)},
+    )
     dump(directory / "schedule.json", {"stages_seconds": STAGES, "skipped": sorted(skipped)})
     env = {
         k: v

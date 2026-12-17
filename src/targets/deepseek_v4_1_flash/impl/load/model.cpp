@@ -1,5 +1,7 @@
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 
+#include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_prior.h"
+
 #include "targets/deepseek_v4_1_flash/impl/config.h"
 
 #include "artifact/binder.h"
@@ -330,6 +332,7 @@ DsparkPlan bind_dspark(artifact::Binder& binder,
 } // namespace
 
 struct BoundModel {
+    std::span<const std::byte> expert_keep;
     artifact::MaterializationPlan plan;
     ObjectHandle vocabulary;
     WeightPlan embedding;
@@ -388,8 +391,7 @@ BoundModel bind_model(const artifact::Reader& reader) {
             bound.head_offsets.at(e).at(c) = offsets.at(e * kEngramColumns + c);
         }
     }
-    // Provenance only (Section 5); its presence and shape are part of the contract.
-    static_cast<void>(host_tensor(kKeptExperts, {u64(kLayers), u64(kExperts)}));
+    bound.expert_keep = host_tensor(kKeptExperts, {u64(kLayers), u64(kExperts)});
 
     bound.experts.artifact = reader.path();
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
@@ -413,6 +415,7 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                          artifact::LoadProgress* progress, BoundModel bound)
     : checkpoint_(artifact_checkpoint(reader)),
+      expert_counts_(expert_route_prior(checkpoint_, bound.expert_keep)),
       dense_(artifact::materialize(reader, bound.plan, device, progress)),
       engram_hash_(std::move(bound.token_map), bound.multipliers, bound.head_sizes,
                    bound.head_offsets),

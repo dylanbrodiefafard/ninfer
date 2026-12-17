@@ -140,8 +140,10 @@ are frontend code.
 The converter checks that the multipliers are odd and at most `(2^63 - 1) / 99,092` (so every hash
 product fits int64), that the head offsets are the prefix sums of the head sizes, that the two
 Engram layers hold 384,006,168 and 384,016,682 rows, and that `token_map` spans the 99,092
-compressed ids. `kept_experts` is provenance for later per-expert analysis; the runtime does not
-read it, but the binder validates its presence and shape.
+compressed ids. `kept_experts` records the source ID of each packed router slot. For 1214, the
+binder checks the exact ordered IDs before applying the compiled calibration prior; a different
+keep list (including the dry build's 1017 list) uses uniform placement counts. The 1017 artifact
+keeps its served prior. The counts themselves are not stored in the artifact.
 
 ## 6. Layer inventory
 

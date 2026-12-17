@@ -1,7 +1,6 @@
 """Compile DeepSeek-V4.1-Flash routed-expert lookup counts into the target's placement header.
 
-One kind of input (the two count different rounds, a dump one column per
-token and a served round every column of its batch, so they are not mixed):
+Use one input kind; token counts and distinct served-round lookups are not mixed:
 
 - `--dump DIR`: a route dump directory holding `meta.json` (`layers` 40, `topk` 6) and
   `routes.i16`, the int16 [tokens, 40, 6] routed-expert ids (kept-expert order, 0..191) of every
@@ -13,11 +12,14 @@ token and a served round every column of its batch, so they are not mixed):
   the distinct hits of each decode or verification round, the quantity the placement prices at
   any batch width; give one input per serving start. Each start's volume is discounted by
   its age relative to the newest snapshot, with a 24-hour half-life by default.
+- `--calibration DIR --kept-experts PATH`: 1214 teacher-forced pruned counts at every
+  position (one column per position), joined by source expert ID to the packed keep order.
+  There is no served-round deduplication or recency weighting.
 
 The header holds count[layer][expert]. The counts are placement policy only, not model weights.
 
     python3 -I tools/convert/deepseek_v4_1_flash/route_counts.py \
-        (--dump DIR ... | --profile PATH ...) \
+        (--dump DIR ... | --profile PATH ... | --calibration DIR --kept-experts PATH) \
         --output src/targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h
 """
 
@@ -33,6 +35,7 @@ from pathlib import Path
 
 LAYERS = 40
 EXPERTS = 192
+SOURCE_EXPERTS = 384
 TOPK = 6
 IDENTITY = {"model_id": "deepseek-v4.1-flash", "weights_id": "gsq-rco-coder"}
 SNAPSHOT = re.compile(r"routes-(\d+)-(\d+)\.json")
@@ -117,15 +120,55 @@ def merge_profiles(paths: list[Path], half_life_hours: float) -> tuple[list[int]
     return total, sources
 
 
+def read_calibration(directory: Path, keep_path: Path) -> tuple[list[int], list[int], list[str]]:
+    keep_data = json.loads(keep_path.read_text())
+    table = keep_data.get("kept_experts", keep_data)
+    if set(table) != {str(layer) for layer in range(LAYERS)}:
+        raise ValueError(f"{keep_path}: expected keep IDs for layers 0..{LAYERS - 1}")
+    counts = []
+    kept = []
+    tokens = 0
+    for layer in range(LAYERS):
+        ids = table[str(layer)]
+        if (
+            len(ids) != EXPERTS
+            or any(type(i) is not int or not 0 <= i < SOURCE_EXPERTS for i in ids)
+            or sorted(set(ids)) != ids
+        ):
+            raise ValueError(f"{keep_path}: invalid packed keep IDs at layer {layer}")
+        path = directory / f"layer-{layer:02d}.json"
+        data = json.loads(path.read_text())
+        row = data["coverage"]["pruned_counts_by_source_expert"]
+        if (
+            data["layer"] != layer
+            or len(row) != SOURCE_EXPERTS
+            or any(type(n) is not int or not 0 <= n <= UINT64_MAX for n in row)
+        ):
+            raise ValueError(f"{path}: invalid pruned counts")
+        packed = [row[i] for i in ids]
+        total = sum(row)
+        if not total or total % TOPK or sum(packed) != total or (layer and total != tokens * TOPK):
+            raise ValueError(f"{path}: expected six kept routes per position at every layer")
+        tokens = total // TOPK
+        counts.extend(packed)
+        kept.extend(ids)
+    sources = [f"// {directory}: {tokens} teacher-forced positions", f"// {keep_path}"]
+    return counts, kept, sources
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dump", type=Path, action="append", default=[])
     parser.add_argument("--profile", type=Path, action="append", default=[])
     parser.add_argument("--profile-half-life-hours", type=float, default=24)
+    parser.add_argument("--calibration", type=Path)
+    parser.add_argument("--kept-experts", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if bool(args.dump) == bool(args.profile):
-        parser.error("give either --dump directories or --profile snapshots")
+    if sum(map(bool, (args.dump, args.profile, args.calibration))) != 1:
+        parser.error("give one of --dump, --profile or --calibration")
+    if bool(args.calibration) != bool(args.kept_experts):
+        parser.error("--calibration and --kept-experts must be given together")
 
     counts = [0] * (LAYERS * EXPERTS)
     sources = []
@@ -139,19 +182,44 @@ def main() -> None:
             counts, sources = merge_profiles(args.profile, args.profile_half_life_hours)
         except ValueError as error:
             parser.error(str(error))
+    kept = []
+    if args.calibration:
+        try:
+            counts, kept, sources = read_calibration(args.calibration, args.kept_experts)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            parser.error(str(error))
     recipe = " ".join(
         ["python3 -I tools/convert/deepseek_v4_1_flash/route_counts.py"]
         + [f"--dump {shlex.quote(str(d))}" for d in args.dump]
         + [f"--profile {shlex.quote(str(p))}" for p in args.profile]
         + ([f"--profile-half-life-hours {args.profile_half_life_hours:g}"] if args.profile else [])
+        + (
+            [
+                f"--calibration {shlex.quote(str(args.calibration))}",
+                f"--kept-experts {shlex.quote(str(args.kept_experts))}",
+            ]
+            if args.calibration
+            else []
+        )
         + [f"--output {shlex.quote(str(args.output))}"]
+    )
+    description = (
+        [
+            "// 1214 pruned expert counts in packed order. Each teacher-forced position contributes",
+            "// six routes per layer; unlike the served prior, these are not distinct hits per round.",
+            "// The keep IDs bind these policy counts to the calibrated artifact's local slot order.",
+        ]
+        if kept
+        else [
+            "// Compiled routed-expert lookup counts per layer (dump tokens naming each expert, or served",
+            "// rounds' age-weighted distinct hits); placement policy only, not model weights. Generator:",
+            "// tools/convert/deepseek_v4_1_flash/route_counts.py.",
+        ]
     )
     lines = [
         "#pragma once",
         "",
-        "// Compiled routed-expert lookup counts per layer (dump tokens naming each expert, or served",
-        "// rounds' age-weighted distinct hits); placement policy only, not model weights. Generator:",
-        "// tools/convert/deepseek_v4_1_flash/route_counts.py.",
+        *description,
         "// Sources:",
         *sources,
         "// Recipe (join wrapped lines with spaces):",
@@ -163,6 +231,7 @@ def main() -> None:
             line = "//"
         line += " " + word
     lines.append(line)
+    name = "kExpertRouteCounts1214" if kept else "kExpertRouteCounts"
     lines += [
         "",
         "#include <array>",
@@ -170,12 +239,20 @@ def main() -> None:
         "",
         "namespace ninfer::targets::deepseek_v4_1_flash {",
         "",
-        f"inline constexpr std::array<std::uint64_t, {LAYERS} * {EXPERTS}> kExpertRouteCounts = {{",
+        f"inline constexpr std::array<std::uint64_t, {LAYERS} * {EXPERTS}> {name} = {{",
     ]
     flat = [f"{int(v)}ULL," for v in counts]
     for i in range(0, len(flat), 8):
         lines.append("    " + " ".join(flat[i : i + 8]))
-    lines += ["};", "", "} // namespace ninfer::targets::deepseek_v4_1_flash", ""]
+    lines += ["};", ""]
+    if kept:
+        lines.append(
+            f"inline constexpr std::array<std::int32_t, {LAYERS} * {EXPERTS}> kExpertKeep1214 = {{"
+        )
+        for i in range(0, len(kept), 16):
+            lines.append("    " + " ".join(f"{n}," for n in kept[i : i + 16]))
+        lines += ["};", ""]
+    lines += ["} // namespace ninfer::targets::deepseek_v4_1_flash", ""]
     args.output.write_text("\n".join(lines))
     print(f"wrote {args.output}: {sum(counts)} lookups")
 

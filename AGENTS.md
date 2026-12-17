@@ -153,8 +153,11 @@ requires the base and drafter checkpoints to match. Each uses its checkpoint's e
 Engram table (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the highest-
 ranked rows in unlocked host RAM. Each routed record has exactly one durable copy, in a primary
 slot, a bank of its optional `--expert-helper-pci` gfx1201 helpers (HIP-enabled build) or a
-startup-pinned host tail. Startup placement balances the participating GPUs' modelled busy times from compiled,
-recency-weighted served decode/verification lookups. Static pair residency packs both helper
+startup-pinned host tail. Startup placement balances the participating GPUs' modelled busy times
+from compiled routing counts. The 1017 prior uses recency-weighted served decode/verification
+lookups; 1214 uses teacher-forced pruned counts when its packed keep IDs match the calibration,
+and uniform counts otherwise. The counts are placement policy, not artifact metadata or
+continuation state. Static pair residency packs both helper
 banks' remaining budget with copies of records owned by another GPU, ordered by expected service
 relieved at the durable owner per encoded byte and skipping records that do not fit. Each decode/verify layer starts from its
 durable assignment and picks the directed prefix of eligible active copies that most reduces the
@@ -166,7 +169,7 @@ at settled boundaries, following volume-decayed counts of distinct routed record
 decode/verification forward. The intended deployment uses the 5090 and two R9700s. Its
 unqualified no-tail adaptive candidate exchanges same-class records between the three cards via
 pinned staging and refills peer mirrors using live traffic counts. Adaptive placement and its
-volume-decayed policy share the served prior; adaptive helper mirrors remain peer-only.
+volume-decayed policy share the checkpoint-selected prior; adaptive helper mirrors remain peer-only.
 Two-helper execution
 starts only on independent paths of at least Gen4 x8 primary and hot and Gen4 x4 cold capacity and is not
 yet hardware-qualified (plans/deepseek-v4.1-flash.md Section 8.4). The experimental opt-in

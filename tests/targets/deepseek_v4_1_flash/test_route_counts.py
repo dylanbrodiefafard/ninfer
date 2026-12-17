@@ -1,4 +1,4 @@
-"""Served route-profile conversion, through the same CLI used to compile the prior."""
+"""Served and calibration counts through the CLI that compiles placement priors."""
 
 import json
 import re
@@ -52,6 +52,47 @@ class RouteCountsTest(unittest.TestCase):
         self.assertIn(f"{latest_of_old}\n//   100 rounds, weight=0.500000", header)
         counts = list(map(int, re.findall(r"(\d+)ULL,", header)))
         self.assertEqual(counts, [6, 12] + [0] * (40 * 192 - 3) + [6])
+
+    def test_calibration_uses_source_ids_in_packed_order(self):
+        calibration = self.root / "calibration"
+        calibration.mkdir()
+        keep = self.root / "keep.json"
+        ids = list(range(0, 384, 2))
+        keep.write_text(json.dumps({"kept_experts": {str(layer): ids for layer in range(40)}}))
+        expected = []
+        for layer in range(40):
+            pruned = [0] * 384
+            pruned[2 * layer : 2 * (layer + 6) : 2] = [1] * 6
+            expected.extend([0] * layer + [1] * 6 + [0] * (192 - layer - 6))
+            (calibration / f"layer-{layer:02d}.json").write_text(
+                json.dumps({"layer": layer, "coverage": {"pruned_counts_by_source_expert": pruned}})
+            )
+        args = [
+            sys.executable,
+            "-I",
+            str(TOOL),
+            "--output",
+            str(self.output),
+            "--calibration",
+            str(calibration),
+            "--kept-experts",
+            str(keep),
+        ]
+        completed = subprocess.run(args, check=False, capture_output=True, text=True, timeout=10)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        header = self.output.read_text()
+        self.assertEqual(list(map(int, re.findall(r"(\d+)ULL,", header))), expected)
+        kept = header.split("kExpertKeep1214 = {", 1)[1]
+        self.assertEqual(list(map(int, re.findall(r"(\d+),", kept))), ids * 40)
+
+        # A positive count on a dropped expert must not silently enter or vanish from the prior.
+        path = calibration / "layer-39.json"
+        data = json.loads(path.read_text())
+        data["coverage"]["pruned_counts_by_source_expert"][78:80] = [0, 1]
+        path.write_text(json.dumps(data))
+        invalid = subprocess.run(args, check=False, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("expected six kept routes", invalid.stderr)
 
     def test_rejects_duplicate_and_invalid_counts(self):
         older = self.snapshot("one", 0, 100_000, 1, 0)

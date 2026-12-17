@@ -1180,12 +1180,15 @@ the same counts; its `--startup-flex-slots` is the `flex-slots-F3=` field of the
 `expert-helper tiers` line, which the startup placement's bank order depends on. DeepSeek's
 snapshots carry no `movement` object (its adaptive residency logs each epoch to stderr), and
 `tools/convert/deepseek_v4_1_flash/route_counts.py --profile PATH ... --output HEADER` turns them
-into its compiled placement counts. Pass one cumulative snapshot (or the entire snapshot directory)
+into the 1017 compiled placement counts. Pass one cumulative snapshot (or the entire snapshot directory)
 per serving start, not the history files of one start as separate inputs. The converter takes the
 highest write sequence in each directory and discounts each start's lookup volume relative to the
-newest snapshot timestamp (`--profile-half-life-hours`, default 24). The prior drives durable
-placement, startup mirror selection against live byte budgets, and adaptive policy seeding; the
-running server does not read the snapshots.
+newest snapshot timestamp (`--profile-half-life-hours`, default 24). The 1214 prior is compiled
+with `--calibration DIR --kept-experts PATH` and counts all teacher-forced positions under its
+pruning mask, rather than distinct hits per decode or verification round. Only 1214 artifacts with
+the same ordered keep IDs use it; other 1214 artifacts use uniform counts. The selected prior
+seeds durable placement, startup mirrors against live byte budgets, and the adaptive policy. The
+server does not read the calibration files or served snapshots.
 
 `--speculation-log PATH` requires DFlash2 or, for DeepSeek-V4.1-Flash, DSpark (including its
 K0 rounds). It records no tokens,
