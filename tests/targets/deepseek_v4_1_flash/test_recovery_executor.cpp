@@ -72,6 +72,7 @@ struct ScriptPlan {
     rt::RequestPlanSummary fields;
     bool reuse       = false;
     bool cache_write = true;
+    Tokens suppressed;
 
     [[nodiscard]] const rt::RequestPlanSummary& summary() const noexcept { return fields; }
 };
@@ -92,6 +93,7 @@ public:
     std::uint32_t lane_count                          = 1;
     std::uint32_t kv_pages                            = 1;
     bool paged_context                                = false;
+    bool enforce_suppression                          = false;
     std::uint32_t context_capacity                    = kContextCapacity;
     std::vector<Tokens> attempts;
     std::vector<std::vector<std::size_t>> exclusions;
@@ -177,6 +179,9 @@ public:
                                       (1 + (recovery ? recovery->attempt_bound() : 0));
         plan.reuse                  = options.allow_prefix_reuse && !options.force_cold_prefill;
         plan.cache_write            = options.cache_write;
+        const auto suppressed =
+            std::span(options.suppressed_token_ids).first(options.suppressed_token_count);
+        plan.suppressed.assign(suppressed.begin(), suppressed.end());
         return plan;
     }
 
@@ -354,7 +359,8 @@ public:
             state.checkpoint = state.prompt.size() - 1;
         }
         state.generated.clear();
-        state.cursor = 0;
+        state.suppressed = plan.suppressed;
+        state.cursor     = 0;
         rt::PrefillStepResult result;
         result.summary.prompt_tokens        = static_cast<std::uint32_t>(state.prompt.size());
         result.summary.reused_prompt_tokens = reuse;
@@ -490,9 +496,11 @@ public:
                                    : ninfer::ToolTokenSource::Draft;
     }
 
-    void set_suppressed_tokens_lane(std::uint32_t, std::span<const TokenId>) {}
+    void set_suppressed_tokens_lane(std::uint32_t lane, std::span<const TokenId> tokens) {
+        states_.at(lane).suppressed.assign(tokens.begin(), tokens.end());
+    }
 
-    void clear_suppressed_tokens_lane(std::uint32_t) {}
+    void clear_suppressed_tokens_lane(std::uint32_t lane) { states_.at(lane).suppressed.clear(); }
 
     void set_typical_cycle_reasoning_lane(std::uint32_t, bool enabled) {
         cycle_gates.push_back(enabled);
@@ -751,6 +759,7 @@ private:
         std::size_t cursor           = 0;
         std::uint32_t reserved_pages = 0;
         std::array<TokenId, kVerifyWidth> sampled{};
+        Tokens suppressed;
         bool open        = false;
         bool retained    = false;
         bool cache_write = false;
@@ -762,7 +771,12 @@ private:
         if (state.cursor >= script.size()) {
             throw std::logic_error("scripted program: the attempt's script ran out");
         }
-        return script[state.cursor++];
+        const auto& token = script[state.cursor++];
+        if (enforce_suppression &&
+            std::ranges::find(state.suppressed, token) != state.suppressed.end()) {
+            throw std::logic_error("scripted program: next token is suppressed");
+        }
+        return token;
     }
 
     void resolve(std::uint32_t lane, std::uint32_t accepted, bool terminal) {
@@ -1343,6 +1357,22 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                                            tokenizer.encode_trusted(call), Tokens{fi::kEosToken}});
             nudge_page_funding(frontend, poll, candidate);
             queued_tool_retries(frontend, poll, candidate);
+
+            // The retry's prefill sample closes reasoning. EOS must then be eligible to
+            // finish the DSML block, which has no other grammar-legal successor.
+            ScriptProgram immediate_close;
+            immediate_close.enforce_suppression = true;
+            immediate_close.attempts            = {candidate, candidate};
+            const auto stopped =
+                run(frontend, immediate_close, poll, rt::ReasoningLimitAction::Close);
+            check(stopped.error.empty() &&
+                      stopped.result.finish_reason == ninfer::FinishReason::StopToken &&
+                      stopped.result.recovery.attempts == 1 &&
+                      trigger_count(stopped, "tool_loop_nudge") == 1 &&
+                      stopped.result.tool_calls.size() == 1 &&
+                      stopped.result.tool_calls.front().name == repeated.name,
+                  "an immediate post-nudge close must let the tool turn stop: " + stopped.error);
+
             const auto capped_candidate =
                 concat({Tokens{program.attempts.front().front()}, candidate});
             retry_capture_pressure(frontend, poll, capped_candidate, answer,

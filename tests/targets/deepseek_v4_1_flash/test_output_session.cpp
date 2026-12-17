@@ -725,9 +725,9 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
             "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
         Published out = run_masked(session, tokenizer.encode_trusted("Reading." + call));
         const std::vector<std::uint32_t> after = root_mask(session);
-        check(admits(after, fi::kEosToken) &&
-                  std::count_if(after.begin(), after.end(),
-                                [](std::uint32_t w) { return w != 0; }) == 1,
+        constexpr auto eos                     = static_cast<std::size_t>(fi::kEosToken);
+        check(after[eos / 32] == (std::uint32_t{1} << (eos % 32)) &&
+                  std::ranges::count_if(after, [](std::uint32_t word) { return word != 0; }) == 1,
               "only EOS follows the block");
         const Published end = run_masked(session, Tokens{fi::kEosToken});
         out.content += end.content;

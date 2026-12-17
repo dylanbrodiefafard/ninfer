@@ -1981,6 +1981,10 @@ private:
         request->content_cycle            = {};
         request->guard_repeated_content   = generation_recovery_;
         request->stop_suppression_active  = !request->output.model_stop_tokens_allowed();
+        // Synchronize against the retry plan's sampler state, not the failed attempt's.
+        // The first prefill sample can already close reasoning.
+        request->options.execution.suppressed_token_ids   = execution.suppressed_token_ids;
+        request->options.execution.suppressed_token_count = execution.suppressed_token_count;
 
         using Route = RecoveryPrefillRoute;
         switch (decision.route) {
