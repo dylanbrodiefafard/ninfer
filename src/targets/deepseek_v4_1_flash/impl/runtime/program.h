@@ -187,6 +187,8 @@ struct RoundMasks {
  */
 struct SpeculativeRound {
     std::int32_t width = 0; // drafts K + 1
+    // Host time through proposal readback, measured only with proposal telemetry.
+    double draft_seconds = 0.0;
     // Each row's drafted extent: the requested one, clamped to a constrained row's usable columns.
     std::span<const std::int32_t> extents;
     std::span<const std::int32_t> tokens;
@@ -308,6 +310,9 @@ public:
     Program& operator=(const Program&) = delete;
 
     [[nodiscard]] std::int32_t lanes() const noexcept { return options_.lanes; }
+
+    // Changes on capture or reinstantiation, not on replay. Inspect on the Program's host thread.
+    [[nodiscard]] std::uint64_t graph_preparations() const noexcept { return graph_preparations_; }
 
     [[nodiscard]] const ProgramOptions& options() const noexcept { return options_; }
 
@@ -728,19 +733,23 @@ private:
     // Runs `enqueue` as the graph `graph` (captured on first use) or eagerly; prepare does only
     // the first-use capture (nothing in Eager execution), so a caller can capture before a
     // helper round begins.
-    void prepare(Graph& graph, const std::function<void()>& enqueue);
-    void run(Graph& graph, const std::function<void()>& enqueue);
+    void prepare(Graph& graph, const std::function<void()>& enqueue,
+                 const GraphVersion* companion = nullptr);
+    void run(Graph& graph, const std::function<void()>& enqueue,
+             const GraphVersion* companion = nullptr);
     // Instantiates and uploads `version`'s captured definition within the device reserve: the
     // speculative graph caches (verify, draft and round graphs per shape) are bounded by
     // memory, not by count. When instantiation or upload runs out of device memory, or leaves
     // less than kGraphFreeFloorBytes free, the least recently used speculative executable other
-    // than `version` is destroyed (its definition is recaptured on its next use) and the step
-    // retried. Throws the CudaGraphError when no executable is left to evict.
-    void instantiate_within_reserve(GraphVersion& version);
-    // Destroys the least recently used ready speculative executable other than `keep`; false
-    // when there is none. A destroyed executable that is still in flight is released by CUDA on
-    // completion.
-    [[nodiscard]] bool evict_speculative_graph(const GraphVersion& keep) noexcept;
+    // than `version` and its current round's `companion` is evicted. The floor is best effort:
+    // evicting either half of a DSpark transaction to maintain it can force both halves to be
+    // recaptured on every round. Actual allocation failure can evict the companion as a last
+    // resort and propagates if no executable is left to evict.
+    void instantiate_within_reserve(GraphVersion& version, const GraphVersion* companion);
+    // Destroys the least recently used unprotected ready speculative executable, or returns
+    // false if none remain. CUDA releases in-flight executables after completion.
+    [[nodiscard]] bool evict_speculative_graph(const GraphVersion& keep,
+                                               const GraphVersion* companion) noexcept;
     // Runs `forward`, the enqueue of one decode or verification forward of rows x width columns,
     // inside the helper's round (begin_round, then finish_round, which joins the stream); without
     // a helper it only enqueues. run_prefill_round does the same for the banks' independent
@@ -872,7 +881,8 @@ private:
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> draft_graphs_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> speculative_graphs_;
     // Increments at every graph prepare and launch (GraphVersion::last_use).
-    std::uint64_t graph_clock_ = 0;
+    std::uint64_t graph_clock_        = 0;
+    std::uint64_t graph_preparations_ = 0;
     // Round buffers use SpecLayout and SpecViews. The pinned staging holds the pending round's
     // extents and licensed counts until resolve_speculation() consumes them.
     DeviceBuffer spec_device_;

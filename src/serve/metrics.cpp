@@ -1394,12 +1394,9 @@ const char* prometheus_recovery_cause(std::string_view kind, std::string_view ca
         if (cause == direct) { return direct; }
     }
     if (kind == "exhausted") {
-        const auto has = [cause](std::string_view needle) {
-            return cause.find(needle) != std::string_view::npos;
-        };
-        if (has("retry or output-token budget")) { return "retry_budget"; }
+        if (cause == runtime::kRecoveryRetryLimitExhausted) { return "retry_budget"; }
         if (cause == "output_budget" || cause == runtime::kRecoveryBudgetExhausted ||
-            cause == runtime::kRecoveryAdmittedBudgetExhausted) {
+            cause == runtime::kRecoveryOutputSpent) {
             return "output_budget";
         }
         if (cause == runtime::kRecoveryKvExhausted) { return "kv_shortage"; }

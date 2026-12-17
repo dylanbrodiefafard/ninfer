@@ -57,6 +57,8 @@ void check_log(const std::filesystem::path& path) {
                                                                 .full_walk   = true,
                                                                 .sampler     = LoggedSampler::PLess,
                                                                 .top1        = {0.75F, 0.625F}};
+    auto draft_round                   = std::get<LoggedSpeculationRound>(round);
+    draft_round.draft_hop0_exposure    = 0.0F;
     const SpeculationLogRecord request = LoggedSpeculationRequest{.request       = opaque_id,
                                                                   .prompt_tokens = 50,
                                                                   .output_tokens = 12,
@@ -83,13 +85,17 @@ void check_log(const std::filesystem::path& path) {
                                                            .replay_ms    = 7.5,
                                                            .tail_misses  = 2,
                                                            .link_5090_mb = 4.0};
-    // A target without transfer counters (DeepSeek) reports the round time alone, helper or not.
-    const SpeculationLogRecord untimed = LoggedRoundTiming{.batch       = 5,
-                                                           .concurrency = 2,
-                                                           .k           = 5,
-                                                           .helper      = true,
-                                                           .replay_ms   = 30.25,
-                                                           .transfers   = false};
+    const SpeculationLogRecord dspark =
+        LoggedRoundTiming{.batch       = 5,
+                          .concurrency = 2,
+                          .k           = 5,
+                          .helper      = true,
+                          .replay_ms   = 30.25,
+                          .transfers   = false,
+                          .draft       = LoggedDraftTiming{.draft_ms           = 10.25,
+                                                           .settlement_ms      = 0.5,
+                                                           .graph_preparations = 2,
+                                                           .role               = "pool_probe"}};
     const std::vector<SpeculationLogRecord> too_many(SpeculationLogQueue::capacity + 1, round);
     {
         SpeculationLog log(path);
@@ -100,7 +106,8 @@ void check_log(const std::filesystem::path& path) {
         check(rejected, "a second writer acquired the same path");
         log.submit(too_many);
         check(log.dropped() == too_many.size(), "writer drop count is not in records");
-        const std::array batch{round, timing, request, primary, untimed};
+        const std::array batch{round, SpeculationLogRecord{draft_round}, timing, request, primary,
+                               dspark};
         log.submit(batch);
     }
     {
@@ -115,13 +122,15 @@ void check_log(const std::filesystem::path& path) {
         rows.push_back(json::parse(line));
     }
     check(input.eof(), "failed to read the log");
-    const json header       = {{"type", "session"}, {"version", 1}};
-    const json want_round   = {{"type", "round"}, {"id", opaque_id},
-                               {"batch", 3},      {"c", 1},
-                               {"helper", true},  {"k", 2},
-                               {"extent", 2},     {"accepted", 1},
-                               {"published", 2},  {"full_walk", true},
-                               {"sampler", 1},    {"top1", {0.75, 0.625}}};
+    const json header                       = {{"type", "session"}, {"version", 1}};
+    const json want_round                   = {{"type", "round"}, {"id", opaque_id},
+                                               {"batch", 3},      {"c", 1},
+                                               {"helper", true},  {"k", 2},
+                                               {"extent", 2},     {"accepted", 1},
+                                               {"published", 2},  {"full_walk", true},
+                                               {"sampler", 1},    {"top1", {0.75, 0.625}}};
+    json want_draft_round                   = want_round;
+    want_draft_round["draft_hop0_exposure"] = 0.0;
     const json want_request = {{"type", "request"},   {"id", opaque_id}, {"prompt_tokens", 50},
                                {"output_tokens", 12}, {"sampler", 1},    {"temperature", 1.5},
                                {"outcome", 0}};
@@ -146,9 +155,18 @@ void check_log(const std::filesystem::path& path) {
         {"type", "timing"}, {"batch", 4},         {"c", 1},        {"k", 0},
         {"helper", false},  {"split", false},     {"valid", true}, {"replay_ms", 7.5},
         {"tail_misses", 2}, {"link_5090_mb", 4.0}};
-    const json want_untimed = {{"type", "timing"}, {"batch", 5},        {"c", 2},
-                               {"k", 5},           {"helper", true},    {"split", false},
-                               {"valid", true},    {"replay_ms", 30.25}};
+    const json want_dspark = {{"type", "timing"},
+                              {"batch", 5},
+                              {"c", 2},
+                              {"k", 5},
+                              {"helper", true},
+                              {"split", false},
+                              {"valid", true},
+                              {"replay_ms", 30.25},
+                              {"draft_ms", 10.25},
+                              {"settlement_ms", 0.5},
+                              {"graph_preparations", 2},
+                              {"role", "pool_probe"}};
     check(rows.size() >= 10 && rows[0] == header, "missing shutdown flush or bad session header");
     // A periodic drop marker can precede the batch if the worker wakes between submissions.
     std::vector<json> data;
@@ -162,8 +180,8 @@ void check_log(const std::filesystem::path& path) {
     }
     check(counted && rows.back() == json{{"type", "drops"}, {"count", 0}},
           "drops were not reported per append session");
-    check(data == std::vector{header, want_round, want_timing, want_request, want_primary,
-                              want_untimed, header, want_request},
+    check(data == std::vector{header, want_round, want_draft_round, want_timing, want_request,
+                              want_primary, want_dspark, header, want_request},
           "wire data lost precision/shape, shutdown lost records, or restart overwrote data");
 }
 

@@ -277,10 +277,9 @@ class GenerationOutputHandoff final : public ninfer::OutputSink {
 public:
     GenerationOutputHandoff(const ninfer::Engine& engine, const StreamSink* sink,
                             std::uint64_t request_id,
-                            std::function<void(const ninfer::RecoveryEvent&)> on_recovery,
-                            ReasoningLogprobs reasoning_logprobs)
+                            std::function<void(const ninfer::RecoveryEvent&)> on_recovery)
         : engine_(engine), sink_(sink), request_id_(request_id),
-          on_recovery_(std::move(on_recovery)), reasoning_logprobs_(reasoning_logprobs) {}
+          on_recovery_(std::move(on_recovery)) {}
 
     void recovery_event(const ninfer::RecoveryEvent& event) override;
     void publish(ninfer::OutputDelta delta) override;
@@ -294,7 +293,6 @@ private:
     std::uint64_t request_id_;
     std::size_t content_bytes_ = 0;
     std::function<void(const ninfer::RecoveryEvent&)> on_recovery_;
-    ReasoningLogprobs reasoning_logprobs_;
 };
 
 void GenerationOutputHandoff::recovery_event(const ninfer::RecoveryEvent& event) {
@@ -311,8 +309,7 @@ void GenerationOutputHandoff::publish(ninfer::OutputDelta delta) {
     const bool reasoning = delta.channel == ninfer::OutputChannel::Reasoning;
     const auto& callback = reasoning ? sink_->on_reasoning : sink_->on_content;
     if (!callback) { return; }
-    if (!delta.logprobs.empty() &&
-        (!reasoning || reasoning_logprobs_ == ReasoningLogprobs::Report)) {
+    if (!delta.logprobs.empty()) {
         callback(delta.text, to_logprob_entries(engine_, delta.logprobs));
     } else if (!delta.text.empty()) {
         callback(delta.text, {});
@@ -325,8 +322,7 @@ void GenerationOutputHandoff::finish_logprobs(const ninfer::GenerationResult& re
     if (!result.content_logprobs.empty()) {
         outcome.content_logprobs = to_logprob_entries(engine_, result.content_logprobs);
     }
-    if (sink_ == nullptr && reasoning_logprobs_ == ReasoningLogprobs::Report &&
-        !result.reasoning_logprobs.empty()) {
+    if (sink_ == nullptr && !result.reasoning_logprobs.empty()) {
         outcome.reasoning_logprobs = to_logprob_entries(engine_, result.reasoning_logprobs);
     }
 }
@@ -560,10 +556,8 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
 GenerationOutcome
 GenerationService::run(PreparedRequest& prepared, std::uint64_t request_id, const StreamSink* sink,
                        std::function<bool()> is_cancelled,
-                       std::function<void(const ninfer::RecoveryEvent&)> on_recovery,
-                       ReasoningLogprobs reasoning_logprobs) {
-    GenerationOutputHandoff output_sink(*engine_, sink, request_id, std::move(on_recovery),
-                                        reasoning_logprobs);
+                       std::function<void(const ninfer::RecoveryEvent&)> on_recovery) {
+    GenerationOutputHandoff output_sink(*engine_, sink, request_id, std::move(on_recovery));
     ninfer::CancellationView cancellation;
     if (is_cancelled || (sink != nullptr && sink->is_cancelled)) {
         cancellation = ninfer::CancellationView([external = std::move(is_cancelled), sink]() {

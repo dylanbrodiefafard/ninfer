@@ -448,24 +448,33 @@ __device__ __forceinline__ typename Codec::QuadScales iq_quad_scales(const typen
 //
 // Per-16-scale codecs (IQ2_XS, IQ1_M) cannot mix the two 16-K halves (groups t = 0, 1 and 2, 3)
 // in one int32 sum. MmaMode chooses how the eight B columns of an m16n8k32 step carry them:
-//   Plain         per-32 levels: B column n is token n; one MMA per sub-block.
-//   SplitHalves   per-16 levels, at most four tokens: B column n is token n % 4 restricted to the
-//                 K of half n / 4 (zero elsewhere), so one MMA yields both halves' sums; a final
-//                 exchange with lane t ^ 2 adds them, leaving tokens 2 t + j in lanes t < 2.
-//   MaskedHalves  per-16 levels, up to eight tokens: two MMAs per sub-block, pass p restricting B
-//                 to half p; B column n is token n.
-enum class MmaMode { Plain, SplitHalves, MaskedHalves };
+//   Plain           per-32 levels: B column n is token n; one MMA per sub-block.
+//   SplitHalves     per-16 levels, at most four tokens: B column n is token n % 4 restricted to
+//                   the K of half n / 4 (zero elsewhere), so one MMA yields both halves' sums; each
+//                   lane scales its half's sums by that half's level, and a final exchange with
+//                   lane t ^ 2 adds the two halves' FP32 accumulators, leaving tokens 2 t + j in
+//                   lanes t < 2.
+//   AdjacentHalves  per-16 levels, at most four tokens: B column n is token n / 2 restricted to
+//                   half n % 2, so one MMA leaves both halves' sums of token t in lane t's adjacent
+//                   D columns 2 t and 2 t + 1; the lane combines them with their levels in int32,
+//                   exactly as MaskedHalves does, so a column's result is bit-identical to it.
+//   MaskedHalves    per-16 levels, up to eight tokens: two MMAs per sub-block, pass p restricting B
+//                   to half p; B column n is token n.
+enum class MmaMode { Plain, SplitHalves, AdjacentHalves, MaskedHalves };
 
+// Tokens one SplitHalves or AdjacentHalves step carries.
+inline constexpr int kHalvesMaxTokens = 4;
+
+// The mode of a decode kernel instantiated for jobs of at most TMax tokens. At TMax > 4 a
+// per-16-scale codec's job of at most kHalvesMaxTokens tokens takes AdjacentHalves instead
+// (with_job_mode in ops/kernel/iq_clamped_experts.cuh); SplitHalves stays the mode of the
+// TMax <= 4 kernels.
 template <class Codec, int TMax>
 __host__ __device__ constexpr MmaMode mma_mode() {
     static_assert(TMax >= 1 && TMax <= 8);
     if constexpr (!Codec::kPer16) { return MmaMode::Plain; }
-    if constexpr (TMax <= 4) { return MmaMode::SplitHalves; }
+    if constexpr (TMax <= kHalvesMaxTokens) { return MmaMode::SplitHalves; }
     return MmaMode::MaskedHalves;
-}
-
-__host__ __device__ constexpr int mma_passes(MmaMode mode) {
-    return mode == MmaMode::MaskedHalves ? 2 : 1;
 }
 
 // Token of lane (g, t)'s B column for pass `pass`, or -1 when the column is zero.
@@ -474,20 +483,27 @@ __device__ __forceinline__ int mma_b_token(MmaMode mode, int g, int t, int pass,
     if (mode == MmaMode::SplitHalves) {
         token = g & 3;
         if ((g >> 2) != (t >> 1)) { return -1; }
+    } else if (mode == MmaMode::AdjacentHalves) {
+        token = g >> 1;
+        if ((g & 1) != (t >> 1)) { return -1; }
     } else if (mode == MmaMode::MaskedHalves) {
         if ((t >> 1) != pass) { return -1; }
     }
     return token < tokens ? token : -1;
 }
 
-// Token of lane t's D column 2 t + j (before the SplitHalves exchange).
-__device__ __forceinline__ int mma_d_token(MmaMode mode, int t, int j) {
-    return mode == MmaMode::SplitHalves ? 2 * (t & 1) + j : 2 * t + j;
+// Token columns a lane's D fragment holds per row: one (both of AdjacentHalves' D columns are
+// halves of token t) or two.
+__host__ __device__ constexpr int mma_lane_tokens(MmaMode mode) {
+    return mode == MmaMode::AdjacentHalves ? 1 : 2;
 }
 
-// Level half of lane t's D columns for pass `pass`.
-__device__ __forceinline__ int mma_d_half(MmaMode mode, int t, int pass) {
-    return mode == MmaMode::SplitHalves ? (t >> 1) : mode == MmaMode::MaskedHalves ? pass : 0;
+// Token of lane t's j-th D token column, j < mma_lane_tokens(mode) (before the SplitHalves
+// exchange).
+__device__ __forceinline__ int mma_d_token(MmaMode mode, int t, int j) {
+    return mode == MmaMode::SplitHalves      ? 2 * (t & 1) + j
+           : mode == MmaMode::AdjacentHalves ? t
+                                             : 2 * t + j;
 }
 
 } // namespace ninfer::ops::detail::iq_mma

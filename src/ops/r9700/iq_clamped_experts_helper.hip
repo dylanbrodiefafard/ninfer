@@ -20,7 +20,8 @@
 //            e = 6 t + j. The workgroup that completes a token's last active contribution for its
 //            row block sums them in slot order and writes the BF16 output (merge counters, no
 //            float atomics); tokens with no active entry get zero rows; the last workgroup to
-//            finish publishes the completion signal.
+//            finish publishes the completion signal. A Simt or W8 item pulls the first record
+//            chunk of its workgroup's next item into the L2 (down_item_ksplit).
 //
 // --- Paths ------------------------------------------------------------------------------------
 //
@@ -1650,11 +1651,42 @@ __device__ __forceinline__ void down_merge(DownLds<C, Cap>& lds, const Params& p
     }
 }
 
+// The down plane of an item's record.
+__device__ __forceinline__ GlobalBytes down_plane(const Item& item, std::int64_t down_offset) {
+    return global_bytes(reinterpret_cast<const void*>(
+        static_cast<std::uintptr_t>(item.record + static_cast<std::uint64_t>(down_offset))));
+}
+
+// The byte offset in a down plane of the calling wave's first chunk: wave w of row block
+// `row_block` computes tile row_block DownShape::kTiles + w % kTiles over K range w / kTiles.
+template <IqExpertCodec CodecId>
+__device__ __forceinline__ std::size_t wave_chunk_offset(int row_block) {
+    using Sh       = DownShape;
+    const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) >> 5);
+    const int tile = row_block * Sh::kTiles + wave % Sh::kTiles;
+    return (static_cast<std::size_t>(tile) * Sh::kKb + Sh::kb_begin(wave / Sh::kTiles)) *
+           Codec<CodecId>::kBytes;
+}
+
+// The cache line the follow touch (down_item_ksplit) steps by: the R9700's L2 line.
+constexpr int kL2LineBytes = 128;
+
 // Simt or W8 over one down item of `tokens` columns (at most the width T, as for gate|up) at sorted
 // positions [first, first + tokens) (also their activation rows), with the record load first.
+//
+// `follow` (wave-uniform, may be null) is the wave's first chunk of the workgroup's next item.
+// Down's K = 2,304 gives each wave three super-blocks, so the K loop's one-chunk lookahead leaves
+// an item's first-chunk DRAM latency exposed at its start; gate|up's ten super-blocks per wave
+// amortize it. Each item therefore touches every L2 line of `follow` (one 4-byte load per lane,
+// lane L at byte 128 L, the last at the chunk's last word) next to its own first-chunk load, so
+// the two DRAM fetches overlap and the next item's first-chunk loads hit the L2. The touch costs
+// one register until the staging, whose wait for the activation rows (loaded after it; loads
+// return in order) covers it. Holding the next chunk itself in registers instead spills the
+// cap-6..8 IQ2 kernels at their 12-wave targets. Bytes used, K ranges and every sum are unchanged.
 template <IqExpertCodec CodecId, int Cap, int T, Path P>
 __device__ __forceinline__ void down_item_ksplit(DownLds<Codec<CodecId>, Cap>& lds, const Params& p,
                                                  int row_block, int first, int tokens, GlobalBytes plane,
+                                                 GlobalBytes follow,
                                                  const TableStage<Codec<CodecId>, DownShape::kThreads, (Cap > 1)>& tables, bool store_tables) {
     using Sh        = DownShape;
     using Col       = Column<CodecId>;
@@ -1664,12 +1696,14 @@ __device__ __forceinline__ void down_item_ksplit(DownLds<Codec<CodecId>, Cap>& l
     const int lane  = tid & 31;
     const int local = wave % Sh::kTiles;
     const int ks    = wave / Sh::kTiles;
-    const int tile  = row_block * Sh::kTiles + local;
     const int kb0   = Sh::kb_begin(ks);
     const int kb1   = Sh::kb_begin(ks + 1);
-    const GlobalBytes chunks =
-        plane + (static_cast<std::size_t>(tile) * Sh::kKb + kb0) * C::kBytes;
+    const GlobalBytes chunks    = plane + wave_chunk_offset<CodecId>(row_block);
     const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
+    std::uint32_t touched = 0;
+    if (follow != nullptr && kL2LineBytes * lane < C::kBytes + kL2LineBytes - 1) {
+        touched = DeviceLoader{follow}.word(min(kL2LineBytes * lane, C::kBytes - 4));
+    }
 
     RowStage<Sh::kK, T, Sh::kThreads> stage;
     stage.load(p.gated, tokens, [first](int n) { return first + n; });
@@ -1677,6 +1711,8 @@ __device__ __forceinline__ void down_item_ksplit(DownLds<Codec<CodecId>, Cap>& l
     if (tid < tokens) { lds.entry[tid] = p.order[first + tid]; }
     if (store_tables) { tables.store(lds.tables); }
     stage.store(&lds.u.x[0][0], tokens);
+    // NOLINTNEXTLINE(portability-no-assembler): keeps the touch load, whose value is unused
+    asm volatile("" ::"v"(touched));
     lds_barrier();
 
     float acc[T];
@@ -1710,15 +1746,12 @@ __device__ __forceinline__ void down_item_blocks(DownLds<Codec<CodecId>, Cap>& l
                                                  int row_block, int first, int tokens, GlobalBytes plane,
                                                  const TableStage<Codec<CodecId>, DownShape::kThreads, (Cap > 1)>& tables, bool store_tables) {
     using Sh        = DownShape;
-    using C         = Codec<CodecId>;
     const int tid   = static_cast<int>(threadIdx.x);
     const int wave  = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int lane  = tid & 31;
     const int local = wave % Sh::kTiles;
     const int ks    = wave / Sh::kTiles;
-    const int tile  = row_block * Sh::kTiles + local;
-    const GlobalBytes chunks =
-        plane + (static_cast<std::size_t>(tile) * Sh::kKb + Sh::kb_begin(ks)) * C::kBytes;
+    const GlobalBytes chunks = plane + wave_chunk_offset<CodecId>(row_block);
 
     if (tid < tokens) { lds.entry[tid] = p.order[first + tid]; }
     if (store_tables) { tables.store(lds.tables); }
@@ -1747,11 +1780,12 @@ __device__ __forceinline__ void down_item_blocks(DownLds<Codec<CodecId>, Cap>& l
 template <IqExpertCodec CodecId, int Cap>
 __device__ __forceinline__ void down_w8(DownLds<Codec<CodecId>, Cap>& lds, const Params& p,
                                         int row_block, int first, int tokens, GlobalBytes plane,
+                                        GlobalBytes follow,
                                         const TableStage<Codec<CodecId>, DownShape::kThreads, (Cap > 1)>& tables,
                                         bool store_tables) {
     constexpr int kWidest = Cap < kW8MaxTokens ? Cap : kW8MaxTokens;
-    down_item_ksplit<CodecId, Cap, kWidest, Path::W8>(lds, p, row_block, first, tokens, plane, tables,
-                                                    store_tables);
+    down_item_ksplit<CodecId, Cap, kWidest, Path::W8>(lds, p, row_block, first, tokens, plane, follow,
+                                                    tables, store_tables);
 }
 
 template <IqExpertCodec CodecId, int Cap>
@@ -1770,23 +1804,34 @@ __global__ void __launch_bounds__(DownShape::kThreads)
     // first item's record loads.
     TableStage<C, DownShape::kThreads, (Cap > 1)> tables;
     tables.load();
+    const int slots = static_cast<int>(gridDim.y);
     Item next       = load_item(constant(p.items) + blockIdx.y);
     const int items = static_cast<int>(*constant(p.control));
-    bool pending    = true;
-    for (int i = static_cast<int>(blockIdx.y); i < items; i += static_cast<int>(gridDim.y)) {
+    // The slot's item after `next`, loaded an item ahead so that the touch of `next`'s first chunk
+    // (down_item_ksplit) does not wait for its descriptor.
+    Item after{};
+    if (static_cast<int>(blockIdx.y) + slots < items) {
+        after = load_item(constant(p.items) + blockIdx.y + slots);
+    }
+    bool pending = true;
+    for (int i = static_cast<int>(blockIdx.y); i < items; i += slots) {
         const Item item = next;
-        if (i + static_cast<int>(gridDim.y) < items) { next = load_item(constant(p.items) + i + static_cast<int>(gridDim.y)); }
+        const bool more = i + slots < items;
+        next            = after;
+        if (i + 2 * slots < items) { after = load_item(constant(p.items) + i + 2 * slots); }
         const int first         = item.first;
         const int tokens        = item.tokens;
-        const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(
-            static_cast<std::uintptr_t>(item.record + static_cast<std::uint64_t>(p.down_offset))));
+        const GlobalBytes plane = down_plane(item, p.down_offset);
+        // The wave's first chunk of the slot's next item (down_item_ksplit touches it).
+        const GlobalBytes follow =
+            more ? down_plane(next, p.down_offset) + wave_chunk_offset<CodecId>(row_block) : nullptr;
         // Grouping caps item sizes at Cap, which bounds the compiled projection paths.
         if (tokens == 1) {
-            down_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane, tables,
-                                                           pending);
+            down_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane, follow,
+                                                           tables, pending);
         } else if constexpr (Cap > 1) {
             if (tokens <= kW8MaxTokens) {
-                down_w8<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables, pending);
+                down_w8<CodecId, Cap>(lds, p, row_block, first, tokens, plane, follow, tables, pending);
             } else if constexpr (Cap > kW8MaxTokens) {
                 down_item_blocks<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables, pending);
             }

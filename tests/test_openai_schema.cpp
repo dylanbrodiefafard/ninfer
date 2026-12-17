@@ -9,6 +9,7 @@
 #include "serve/responses_schema.h"
 #include "serve/request.h"
 #include "serve/translate.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
 
 #include <nlohmann/json.hpp>
 
@@ -128,6 +129,151 @@ int test_parse_string_content() {
     failures += check(!req.stream, "stream defaults false");
     failures += check(req.max_tokens == 512, "max_tokens default applied");
     failures += check(!req.max_tokens_set, "max_tokens_set false when defaulted");
+    return failures;
+}
+
+int test_replay_assistant_reasoning() {
+    namespace ds              = ninfer::targets::deepseek_v4_1_flash::frontend_internal;
+    Json body                 = Json::parse(R"({
+        "model": "deepseek-v4.1-flash",
+        "enable_thinking": true,
+        "messages": [
+            {"role":"user", "content":"Check the status."},
+            {"role":"assistant", "content":null, "tool_calls":[
+                {"id":"call_1", "type":"function", "function":{"name":"check", "arguments":"{}"}}
+            ]},
+            {"role":"tool", "tool_call_id":"call_1", "content":"ready"},
+            {"role":"user", "content":"What does that mean?"}
+        ],
+        "tools": [{"type":"function", "function":{"name":"check"}}]
+    })");
+    const Json assistant      = body.at("messages").at(1);
+    Json& message             = body.at("messages").at(1);
+    const std::string thought = " Inspect status.\nUse the result. ";
+    const Json details        = Json::parse(R"([
+        {"type":"reasoning.text", "text":"Use the result. ", "index":4},
+        {"type":"reasoning.summary", "summary":"ignored summary", "index":0},
+        {"type":"reasoning.text", "text":" status.\n", "index":3},
+        {"type":"reasoning.encrypted", "data":"opaque", "index":0},
+        {"type":"reasoning.text", "text":" Inspect", "index":2},
+        {"type":"reasoning.text", "text":"", "index":3}
+    ])");
+    int failures              = 0;
+    for (const char* field :
+         {"reasoning_content", "reasoning", "reasoning_text", "reasoning_details"}) {
+        message        = assistant;
+        message[field] = std::string_view(field) == "reasoning_details" ? details : Json(thought);
+        const auto req = parse_chat_completion_request(body, default_limits());
+        failures += check(req.messages.at(1).reasoning_content == thought,
+                          std::string(field) + " preserves the exact reasoning text");
+    }
+
+    // The details-only tool turn is older than the latest user message. DeepSeek keeps its
+    // reasoning because tools remain declared.
+    const auto prompt = translate(parse_chat_completion_request(body, default_limits()));
+    const std::array history{
+        ds::EncoderMessage{.role    = ds::MessageRole::User,
+                           .content = joined_text(prompt.messages.at(0))},
+        ds::EncoderMessage{.role              = ds::MessageRole::Assistant,
+                           .reasoning_content = prompt.messages.at(1).reasoning_content,
+                           .tool_calls        = prompt.messages.at(1).tool_calls},
+        ds::EncoderMessage{.role         = ds::MessageRole::Tool,
+                           .content      = joined_text(prompt.messages.at(2)),
+                           .tool_call_id = prompt.messages.at(2).tool_call_id},
+        ds::EncoderMessage{.role    = ds::MessageRole::User,
+                           .content = joined_text(prompt.messages.at(3))}};
+    const auto rendered = ds::render_chat_prompt(history, {.tools = prompt.options.tool_jsons});
+    failures += check(rendered.text.find("<think>" + thought + "</think>") != std::string::npos &&
+                          rendered.text.find("ignored summary") == std::string::npos,
+                      "DeepSeek renders the replayed reasoning before the historical tool call");
+
+    for (const char* field : {"reasoning_content", "reasoning", "reasoning_text"}) {
+        message[field] = thought;
+    }
+    const auto agreeing = parse_chat_completion_request(body, default_limits());
+    failures += check(agreeing.messages.at(1).reasoning_content == thought &&
+                          agreeing.history_reasoning_conflict_count == 0,
+                      "agreeing reasoning spellings are not concatenated or counted as conflicts");
+
+    message["reasoning_content"] = "native text";
+    message["reasoning"]         = "vendor text";
+    message["reasoning_text"]    = thought + ' ';
+    for (const char* field : {"reasoning_content", "reasoning", "reasoning_text"}) {
+        const auto req = parse_chat_completion_request(body, default_limits());
+        failures += check(req.messages.at(1).reasoning_content ==
+                                  message.at(field).get_ref<const std::string&>() &&
+                              req.history_reasoning_conflict_count == 1,
+                          std::string(field) + " wins and disagreement is counted once");
+        message[field] = std::string_view(field) == "reasoning" ? Json("") : Json();
+    }
+    const auto fallback = parse_chat_completion_request(body, default_limits());
+    failures += check(fallback.messages.at(1).reasoning_content == thought &&
+                          fallback.history_reasoning_conflict_count == 0,
+                      "null and empty fields neither override details nor count as conflicts");
+
+    message["reasoning_details"] = Json::parse(R"([
+        {"type":"reasoning.text", "text":"first", "index":1},
+        {"type":"reasoning.text", "text":" second"},
+        {"type":"reasoning.text", "text":" third", "index":1}
+    ])");
+    failures += check(
+        parse_chat_completion_request(body, default_limits()).messages.at(1).reasoning_content ==
+            "first second third",
+        "missing index uses array position; tied indices keep array order");
+
+    const std::array invalid = {
+        R"({"reasoning_content": 1})",
+        R"({"reasoning": []})",
+        R"({"reasoning_text": false})",
+        R"({"reasoning_details": "text"})",
+        R"({"reasoning_details": [null]})",
+        R"({"reasoning_details": [{"type": 5}]})",
+        R"({"reasoning_details": [{"type": "reasoning.text"}]})",
+        R"({"reasoning_details": [{"type": "reasoning.text", "text": 4}]})",
+        R"({"reasoning_details": [{"type": "reasoning.text", "text": "a", "index": -1}]})",
+        R"({"reasoning_details": [{"type": "reasoning.text", "text": "a", "index": "0"}]})"};
+    for (const char* input : invalid) {
+        message                      = assistant;
+        message["reasoning_content"] = thought;
+        message.update(Json::parse(input));
+        try {
+            (void)parse_chat_completion_request(body, default_limits());
+            failures += fail(std::string("invalid reasoning accepted: ") + input);
+        } catch (const ApiException& error) {
+            failures += check(error.error().status == 400 && error.error().param == "messages",
+                              std::string("invalid reasoning did not produce HTTP 400: ") + input);
+        }
+    }
+    return failures;
+}
+
+int test_longer_reasoning_sources() {
+    Json body     = Json::parse(R"({"model":"m", "messages":[
+        {"role":"assistant", "content":"answer", "reasoning_content":""}
+    ]})");
+    Json& message = body.at("messages").at(0);
+
+    struct LengthCase {
+        std::size_t winner_bytes;
+        std::size_t loser_bytes;
+        std::size_t expected_count;
+    };
+
+    int failures = 0;
+    for (const auto& [winner_bytes, loser_bytes, expected_count] :
+         {LengthCase{0, 2048, 0}, LengthCase{4, 259, 0}, LengthCase{4, 260, 1},
+          LengthCase{1024, 1280, 1}, LengthCase{1025, 1281, 0}, LengthCase{1025, 1282, 1}}) {
+        const std::string winner(winner_bytes, 'w');
+        const std::string loser(loser_bytes, 'l');
+        message["reasoning"]      = winner;
+        message["reasoning_text"] = loser;
+        const auto req            = parse_chat_completion_request(body, default_limits());
+        failures +=
+            check(req.history_reasoning_longer_loser_count == expected_count &&
+                      req.messages.at(0).reasoning_content == (winner.empty() ? loser : winner),
+                  "longer source requires both length thresholds and does not change precedence: " +
+                      std::to_string(winner_bytes) + '/' + std::to_string(loser_bytes));
+    }
     return failures;
 }
 
@@ -450,7 +596,8 @@ int test_reasoning_effort() {
                                {"cause", "tool_loop_escalation"},
                                {"period", 2},
                                {"count", 6},
-                               {"attempts", 1}},
+                               {"attempts", 1},
+                               {"discarded_output_tokens", 0}},
                       "Chat error lost terminal recovery metadata");
     ninfer::RequestError request_error(ninfer::RequestErrorKind::RecoveryExhausted, "capped");
     request_error.set_reasoning_limit(capped_usage.reasoning_limit);
@@ -1150,11 +1297,13 @@ int test_response_serialization() {
     recovery.tool_free_retry            = false;
     recovery.discarded_tool_calls       = 0;
     recovery.discarded_reasoning_tokens = 5;
+    recovery.discarded_output_tokens    = 5;
     recovered = make_completion_timings(10, 8, 0.25, 1.0, 0, 0, 0, 0, 0, recovery);
     const auto reasoning_recovered = Json::parse(make_chat_completion_response(
         "reasoning-recovered", "m", 111, "done", "visible earlier reasoning", "stop",
         CompletionUsage{10, 8}, &recovered));
-    failures += check(reasoning_recovered.at("usage").at("prompt_tokens") == 10 &&
+    failures += check(recovery_outcome_json(recovery).at("discarded_output_tokens") == 5 &&
+                          reasoning_recovered.at("usage").at("prompt_tokens") == 10 &&
                           reasoning_recovered.at("usage").at("completion_tokens") == 8 &&
                           reasoning_recovered.at("usage")
                                   .at("prompt_tokens_details")
@@ -1285,7 +1434,9 @@ int test_logprobs() {
                       "logprobs=true without top_logprobs reports no alternatives");
     const GenerationRequest five = parse_with(Json{{"logprobs", true}, {"top_logprobs", 5}});
     failures += check(five.top_logprobs == 5, "top_logprobs carried");
-    failures += check(test_request_options(five, default_server()).output.top_logprobs == 5U,
+    const auto output = test_request_options(five, default_server()).output;
+    failures += check(output.top_logprobs == 5U &&
+                          output.logprob_channels == ninfer::LogprobChannels::ContentAndReasoning,
                       "top_logprobs reaches Engine output options");
     failures += check(
         !test_request_options(parse_with(Json::object()), default_server()).output.top_logprobs,
@@ -1796,6 +1947,8 @@ int main() {
     if (std::getenv("NINFER_BENCH_SSE") != nullptr) { return run_sse_bench(); }
     int failures = 0;
     failures += test_parse_string_content();
+    failures += test_replay_assistant_reasoning();
+    failures += test_longer_reasoning_sources();
     failures += test_ninfer_capture_object();
     failures += test_preserve_thinking_options();
     failures += test_reasoning_effort();

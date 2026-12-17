@@ -38,11 +38,10 @@ inline constexpr std::uint32_t kReasoningCycleRetryExclusions = 20;
     return false;
 }
 
-// A replacement gets a fresh reasoning allowance; intervention provenance is request-wide.
-// The executor separately retains discarded tokens in standard completion usage.
-inline void refund_reasoning_attempt(ReasoningLimitStats& stats, bool limit_retry) noexcept {
-    stats.prior_attempt_tokens += stats.used_tokens;
-    stats.used_tokens = 0;
+// Refund the failed attempt's allowance while retaining its work and intervention provenance.
+inline void replace_reasoning_attempt(ReasoningLimitStats& stats, bool limit_retry) noexcept {
+    stats.prior_attempt_tokens = stats.total_used_tokens();
+    stats.used_tokens          = 0;
     if (limit_retry) { ++stats.retries; }
 }
 

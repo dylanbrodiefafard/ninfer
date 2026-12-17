@@ -143,7 +143,7 @@ def test_dspark_refuses_mixed_checkpoints(tmp_path, base, draft):
     assert not output.exists()
 
 
-def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch):
+def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch, capsys):
     dump = tmp_path / "dump"
     dump.mkdir()
     (dump / "meta.json").write_text(json.dumps({"layers": 40, "topk": 6}))
@@ -164,23 +164,23 @@ def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch):
         (start / f"routes-{sequence:06d}-1765000000.json").write_text(json.dumps(profile))
     output = tmp_path / "counts.h"
 
-    def counts(*argv: str) -> tuple[list[int], str]:
+    def counts(*argv: str) -> list[int]:
         monkeypatch.setattr(sys, "argv", ["route_counts.py", *argv, "--output", str(output)])
         route_counts.main()
         text = output.read_text()
         body = text.split("= {")[1].split("};")[0].replace("ULL", "")
-        return [int(v) for v in body.split(",") if v.strip()], text
+        return [int(v) for v in body.split(",") if v.strip()]
 
     # Two dump tokens name experts 0..5 of every layer.
-    values, _ = counts("--dump", str(dump))
+    values = counts("--dump", str(dump))
     assert len(values) == 40 * 192 and values[0] == 2 and values[5] == 2 and values[6] == 0
     # The newest snapshot of the start holds five hits of the last record.
-    values, text = counts("--profile", str(start))
-    assert sum(values) == 5 and values[-1] == 5 and "5 served rounds" in text
+    values = counts("--profile", str(start))
+    assert values == [0] * (40 * 192 - 1) + [5]
     with pytest.raises(SystemExit):
         counts("--dump", str(dump), "--profile", str(start))
 
-    flash_next = tmp_path / "flash-next.json"
+    flash_next = tmp_path / "routes-000001-1765000000.json"
     flash_next.write_text(
         json.dumps(
             {
@@ -189,8 +189,7 @@ def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch):
             }
         )
     )
-    monkeypatch.setattr(
-        sys, "argv", ["route_counts.py", "--profile", str(flash_next), "--output", str(output)]
-    )
-    with pytest.raises(ValueError, match="route profile"):
-        route_counts.main()
+    with pytest.raises(SystemExit) as error:
+        counts("--profile", str(flash_next))
+    assert error.value.code == 2
+    assert "not a version-1 deepseek-v4.1-flash route profile" in capsys.readouterr().err

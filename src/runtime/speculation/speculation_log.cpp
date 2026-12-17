@@ -38,23 +38,33 @@ json encode(const SpeculationLogRecord& record) {
             if constexpr (std::is_same_v<std::decay_t<decltype(row)>, LoggedSpeculationRound>) {
                 auto top1 = json::array();
                 for (const float q : std::span(row.top1).first(row.k)) { top1.push_back(q); }
-                return {{"type", "round"},
-                        {"id", row.request},
-                        {"batch", row.batch},
-                        {"c", row.concurrency},
-                        {"helper", row.helper},
-                        {"k", row.k},
-                        {"extent", row.extent},
-                        {"accepted", row.accepted},
-                        {"published", row.published},
-                        {"full_walk", row.full_walk},
-                        {"sampler", row.sampler},
-                        {"top1", std::move(top1)}};
+                json round = {{"type", "round"},
+                              {"id", row.request},
+                              {"batch", row.batch},
+                              {"c", row.concurrency},
+                              {"helper", row.helper},
+                              {"k", row.k},
+                              {"extent", row.extent},
+                              {"accepted", row.accepted},
+                              {"published", row.published},
+                              {"full_walk", row.full_walk},
+                              {"sampler", row.sampler},
+                              {"top1", std::move(top1)}};
+                if (row.draft_hop0_exposure) {
+                    round["draft_hop0_exposure"] = *row.draft_hop0_exposure;
+                }
+                return round;
             } else if constexpr (std::is_same_v<std::decay_t<decltype(row)>, LoggedRoundTiming>) {
                 json timing = {{"type", "timing"},     {"batch", row.batch},
                                {"c", row.concurrency}, {"k", row.k},
                                {"helper", row.helper}, {"split", row.split},
                                {"valid", row.valid},   {"replay_ms", row.replay_ms}};
+                if (row.draft) {
+                    timing["draft_ms"]           = row.draft->draft_ms;
+                    timing["settlement_ms"]      = row.draft->settlement_ms;
+                    timing["graph_preparations"] = row.draft->graph_preparations;
+                    timing["role"]               = row.draft->role;
+                }
                 if (!row.transfers) { return timing; }
                 timing["tail_misses"]  = row.tail_misses;
                 timing["link_5090_mb"] = row.link_5090_mb;

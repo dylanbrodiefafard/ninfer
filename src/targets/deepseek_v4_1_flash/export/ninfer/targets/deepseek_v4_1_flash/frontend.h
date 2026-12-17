@@ -133,6 +133,8 @@ public:
     // does not end the turn).
     [[nodiscard]] std::span<const std::optional<OutputChannel>>
     preview_token_channels() const noexcept;
+    // Enable attribution of retained output to sampled IDs before the first preview.
+    void enable_publication_accounting() noexcept;
     [[nodiscard]] runtime::PublishedOutput commit_preview() noexcept;
     [[nodiscard]] ReasoningReplayPublication
     filter_reasoning_replay(runtime::PublishedOutput output, FinishReason reason,
@@ -276,10 +278,10 @@ public:
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
     // `recovery_source`: the failed attempt's session. A replacement retains its reasoning-limit
-    // intervention provenance but refunds its reasoning allowance. A limit retry runs without
-    // reasoning. The generation-recovery flag has no session policy in this identity (it has no
-    // reasoning replay). std::invalid_argument for a thinking budget without a thinking prompt or
-    // a source, and for raw output of a constrained prompt.
+    // intervention provenance and starts with a fresh allowance. A limit retry runs
+    // without reasoning. The generation-recovery flag has no session policy in this identity (it
+    // has no reasoning replay). std::invalid_argument for a thinking budget without a thinking
+    // prompt or a source, and for raw output of a constrained prompt.
     [[nodiscard]] OutputSession make_output_session(
         const PreparedPrompt& prompt, const StopPolicy& caller_stop,
         const OutputOptions& output = {}, bool generation_recovery = false,

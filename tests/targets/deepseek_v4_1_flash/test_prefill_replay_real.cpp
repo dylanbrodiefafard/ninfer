@@ -272,12 +272,14 @@ void replay_tier_bytes(ds::Program& program, ninfer::DeviceContext& device) {
     ledger.push_back(
         prefill(program, source_lane, ledger, ds::TurnCheckpoint::Capture).first.token);
     require(program.checkpoint(source_lane) == kCheckpoint, "expected a replay turn checkpoint");
-    ninfer::runtime::speculation::PLessRequestCalibration calibration;
-    calibration.sums.fill(3.0);
-    calibration.counts.fill(5);
-    ds::save_continuation_image(program, source_lane, ds::SlotImage::Live, calibration,
-                                bytes(frontier), device.stream);
-    ds::save_continuation_image(program, source_lane, ds::SlotImage::Checkpoint, calibration,
+    const ninfer::runtime::AdaptiveDraftState draft{
+        .law             = ninfer::runtime::AdaptiveDraftLaw::PLess,
+        .hazard_failures = {3.0F, 1.0F},
+        .hazard_exposure = {5.0F, 2.0F},
+    };
+    ds::save_continuation_image(program, source_lane, ds::SlotImage::Live, draft, bytes(frontier),
+                                device.stream);
+    ds::save_continuation_image(program, source_lane, ds::SlotImage::Checkpoint, {},
                                 bytes(checkpoint), device.stream);
     ninfer::pack_paged_kv_allocation_to_host(source_pages, pool, original_pages.data(), kPages,
                                              device.stream);
@@ -359,9 +361,18 @@ void replay_tier_bytes(ds::Program& program, ninfer::DeviceContext& device) {
                 (path == ninfer::PrefixReusePath::AppendAtFrontier ? " frontier" : " checkpoint");
             require(std::ranges::equal(bytes(restored_image), expected_image),
                     label + " changed the opaque continuation image");
-            const auto restored_calibration =
+            const auto restored_draft =
                 ds::load_continuation_image(program, lane, bytes(restored_image), reuse_base);
-            ds::save_continuation_image(program, lane, ds::SlotImage::Live, restored_calibration,
+            const auto expected_draft = path == ninfer::PrefixReusePath::AppendAtFrontier
+                                            ? draft
+                                            : ninfer::runtime::AdaptiveDraftState{};
+            require(restored_draft.law == expected_draft.law &&
+                        std::ranges::equal(restored_draft.hazard_failures,
+                                           expected_draft.hazard_failures) &&
+                        std::ranges::equal(restored_draft.hazard_exposure,
+                                           expected_draft.hazard_exposure),
+                    label + " restored different draft evidence");
+            ds::save_continuation_image(program, lane, ds::SlotImage::Live, restored_draft,
                                         bytes(readback_image), device.stream);
             // Clear the upload poison on the host so the assertion observes the device readback.
             std::ranges::fill(bytes(restored_pages), std::byte{0});

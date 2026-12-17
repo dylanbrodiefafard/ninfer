@@ -169,9 +169,10 @@ std::string usage_text(const char* argv0) {
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
            "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
            "Omitting --spec enables adaptive DFlash K7 with the optimized head when the artifact\n"
-           "contains the Qwen3.8 NVFP4 DFlash2 companion, and adaptive DSpark K5 when a\n"
-           "deepseek-v4.1-flash artifact contains its dspark/ companion; otherwise speculation\n"
-           "stays off.\n"
+           "contains the Qwen3.8 NVFP4 DFlash2 companion, or adaptive DSpark with a K5 ceiling\n"
+           "when DeepSeek contains its dspark/ companion; otherwise speculation stays off.\n"
+           "--adaptive-draft with DSpark selects K0 through the draft-token ceiling online,\n"
+           "using batch round times and predicted acceptance.\n"
            "--spec none disables speculation. MTP execution is disabled.\n"
            "--kv-capacity defaults to auto. On qwen3.8-27b it uses free GPU memory except\n"
            "--kv-capacity-headroom MiB (default " +

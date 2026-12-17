@@ -96,8 +96,6 @@ struct StreamSink {
     std::function<bool()> is_cancelled;
 };
 
-enum class ReasoningLogprobs : std::uint8_t { Omit, Report };
-
 // Translate Engine request failures into the shared protocol-neutral HTTP error contract.
 ApiError request_error_to_api_error(const ninfer::RequestError& exception);
 
@@ -152,12 +150,10 @@ public:
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& request,
                                           std::function<bool()> is_cancelled = {}) const;
 
-    // Consumes prepared.generation. A PreparedRequest is single-use. Report reasoning logprobs
-    // only for protocols that expose them, and only when the Engine provides records.
+    // Consumes prepared.generation. A PreparedRequest is single-use.
     GenerationOutcome run(PreparedRequest& prepared, std::uint64_t request_id,
                           const StreamSink* sink, std::function<bool()> is_cancelled = {},
-                          std::function<void(const ninfer::RecoveryEvent&)> on_recovery = {},
-                          ReasoningLogprobs reasoning_logprobs = ReasoningLogprobs::Omit);
+                          std::function<void(const ninfer::RecoveryEvent&)> on_recovery = {});
 
     void warmup();
 
