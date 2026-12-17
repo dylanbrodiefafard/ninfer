@@ -537,20 +537,19 @@ are NInfer's, chosen to fit the existing accept Op exactly.
   from the block residual and one bonus token when every draft is accepted, so the output is
   exactly the target's p-less distribution. The head accumulates in FP32 and writes BF16 logits,
   the input type of `sample`, `token_logprobs` and the accept Op.
-- **Width policy.** v1 uses the measured per-batch K table with request-local step-down over arms
-  K1–K5, from the shared `src/runtime/speculation` owner (§5.4), measured for each placement.
-  A request's arm only votes for the round's width: the round drafts the widest extent any row's
-  own arm and limits allow, and every row drafts that width up to its own output limit and
-  reservation (S28). The drafter, dense projections and head retain the rectangular batch.
-  Attention, index selection and state writes skip padding, and in helper-free forwards so do
-  routed experts (S29/S32).
+- **Width policy.** Adaptive DSpark selects a common K0–5 arm online (S30), maximizing the sum of
+  each row's expected published tokens divided by the fitted round time at compact batch size
+  and longest active context. Each row uses at most its own output limit and KV reservation
+  (S28), and explicit fixed arms bypass the picker. The drafter, dense projections and head
+  retain the rectangular batch. Attention, index selection and state writes skip padding, and
+  in helper-free forwards so do routed experts (S29/S32).
 - **Confidence scheduler.** DSpark's scheduler ([MODEL] §8 item 43) is a planned experiment, not a
   late candidate: a verify column costs about 15% of a K0 round here against 8% for Flash-Next, so
   stopping early at low confidence is worth more than it was for DFlash2. S9 logs c_i with every
   hop's acceptance, and S11 evaluates the scheduler offline from those logs against the table
   before any code is written.
-- **Drafter state.** The state is the three 128-row rings, the last token and the policy and
-  calibration statistics. Every forward that commits a position of a DSpark-enabled lane, whatever
+- **Drafter state.** The continuation holds the three 128-row rings, the last token and, at an
+  exact frontier, request hazard evidence. Draft-temperature calibration is request-local. Every forward that commits a position of a DSpark-enabled lane, whatever
   K the lane used in that round (K0 and plain decode rounds included), captures the `stream_mean`
   of layers 37–39 for its columns. Commit then projects the committed positions through `main_proj`
   and each stage's `wkv`, `kv_norm`, RoPE and FP8 codec into the rings. Rings are written only for
@@ -561,7 +560,7 @@ are NInfer's, chosen to fit the existing accept Op exactly.
 ### 3.4 Without DSpark until it works
 
 An artifact without the `dspark/` companion runs without speculation (`--spec none` behavior); with
-it, S9 runs adaptive DSpark K5 by default (§8.2 S9 result). An n-gram
+it, startup defaults to adaptive DSpark with a K5 ceiling. An n-gram
 or prompt-lookup drafter would be a second, superseded path with no product future: AGENTS.md
 forbids building it, and its acceptance under p-less sampling at temperature 1.5 is low. Expected
 C1 speed (§7): about 118 (interim) and 134–138 (final) tok/s without speculation, and about 175 and
@@ -5075,22 +5074,43 @@ Results on head + that change (static pair, ranked band):
   and every committed token feeds the drafter's feature rings. A picker cannot recover that
   share; a placement that prices the companion's records against the routed ones can.
 
-**S30, online adaptive DSpark drafting (queued 2026-12-14, user request).** Replace DeepSeek's
-static arm table plus request step-down (`dspark_policy.h`, `SpeculativeRequestPolicy`) with the
-shared online picker that Flash-Next and Qwen4-35B-A3B run (`src/runtime/generation/
-adaptive_draft.h`, on `qwen3.8-flash-next`, not yet on the DeepSeek branches): engine-global
-per-hop rejection hazards learned only from uniform exploration rounds (DSpark is causal, so its
-hop hazards do not depend on K, the picker's rho = 1 case), per-request hazard evidence that only
-predicts, and per-batch-size round-time least squares with adjacent timing probes, so arm choice
-follows the live placement (one helper, pair, adaptive residency) and content (code against prose)
-instead of a fixed table. The pair table measured on 2026-12-14 (`out/tmp-pair/runs/table-pair`)
-supplies the priors at C1–C16. Scope: bring `adaptive_draft.h` across (merge or cherry-pick with
-its tests), map the DSpark round (chain-only K0–5, S28 per-row extents, constrained-row clamps
-withheld from observation) onto its arm and observation interfaces, carry its continuation fields
-in DeepSeek's retained/RAM/SSD state as Flash-Next does (draft calibration reset per request,
-one quarter of the hazard evidence on a same-law exact-frontier append), and expose it under
-`--adaptive-draft`. Gate: served ABBA against the static pair table at C1/C4/C8/C12/C16, code and
-prose, p-less 1.5; it ships only if no cell is slower beyond noise.
+**S30, online adaptive DSpark drafting (first pair gate failed; rerun pending).** On S31's
+served-ranked placement base, `--adaptive-draft` uses the shared online picker from
+`qwen3.8-flash-next` (`src/runtime/generation/adaptive_draft.h`). The December 14 pair sweep
+(`out/tmp-pair/runs/table-pair`, p-less 1.5) supplies the code/prose mean round times at C1–C16 and
+reached-hop-weighted acceptance priors. DSpark uses the picker's causal chain model (rho = 1):
+hop hazards pool over K, separately by sampling law, and only full uniform drafting probes
+train them. Request evidence predicts but never directly trains the pool. Adjacent probes and
+clean ordinary rounds fit the forgetting least-squares time model by batch size and longest
+active context; the sweep times are fallbacks, not regression samples. A timing-only probe from
+K0 skips a challenger only if both arms have measured timings supported at the current context
+and the challenger cannot win even at perfect acceptance. Uniform hazard probes are unchanged.
+Draft and verify graphs of the active shape cannot evict each other just to enforce
+the best-effort free-memory floor. The shared context slope
+uses only arms with sufficient discounted sample weight and length spread. Each live estimate
+stays within its arm's observed length range; without slope support it uses the unadjusted live
+mean. All arms are priced at Program settlement: the decode call for K0, the sum of speculate
+and resolve for K>0. Graph capture and reinstantiation, overlapping KV copies (including SSD
+scatters), and clamped batches are excluded from the fit. K0 ages request evidence.
+Constraint-clamped and partly published walks supply no hazard observations. S28's per-row
+extents remain funded individually even though a single arm sets the verify rectangle.
+
+Continuation layout 2 replaces DSpark temperature-calibration bytes with the sampler law and
+hazard sums at the exact frontier. Calibration resets per request; one quarter of the evidence
+survives a same-law exact-frontier append through VRAM, RAM or SSD. Checkpoints carry none and
+cancelled prefill restores the original evidence. All pre-layout-2 DeepSeek SSD directories are
+incompatible even without speculation; keep those directories intact and use a separate location.
+
+Gate: pair Engine suite (including replay's nonempty frontier carry, checkpoint regeneration and
+cancellation) and served ABBA against S31 with a timing-only overlay. Score full-batch settled
+Program throughput and wall throughput at C1/C4/C8/C12/C16, code and prose, with the production
+launcher's plain sampler (`--no-p-less-sampling`, registered DeepSeek T=1.0 and top-p=1.0),
+replay prefill and 2,970,000 KV tokens on both arms. The scorer checks sampler ID 2 and the
+resolved settings. The p-less sweep only seeds the picker; live plain acceptance updates the
+plain-law hazards. The first gate found a repeatable prose-C1 regression dominated by same-arm
+round time; seven other cells were inconclusive from candidate drift. The 60-minute rerun keeps
+the same cell lengths and comparability thresholds. See the [runbook](../out/tmp-s30/RUN.md)
+and [diagnosis](../out/tmp-s30/DIAGNOSIS.md). Do not qualify or deploy from CPU evidence alone.
 
 **S31, served expert-route profile for placement and mirrors (CPU candidate; GPU gate pending).**
 `route_counts.py` compiles the latest cumulative snapshot of each of five production starts
@@ -6364,7 +6384,7 @@ GPUs, GPU-STOP set).
     them per token, so logprob lanes keep speculation on for their batch.
   - Telemetry: `--speculation-log` (requires DSpark) writes round records (top-1 of the DSpark
     16-candidate law per drafted column), a timing record per batch with the wall time of the
-    Program call as `replay_ms` and no transfer counters, and request records;
+    Program transaction as `replay_ms` and no transfer counters, and request records;
     `--expert-route-profile` writes `[40][192]` snapshots with one `iq` codec. Misses are lookups
     of host-tail records, exact with static residency and attributed per movement epoch with
     adaptive residency. `route_counts.py --profile` compiles served snapshots into placement
@@ -6883,17 +6903,15 @@ static C4 the constrained json row spent 117 of 213 steps that way, at C12 64.
   0.08 ms (the K14 profile: sparse MQA 0.48 to 0.94 ms from C1 to C8, index selection flat at
   0.11 ms), 0.1-0.6% of a K4 round, under 2% at 1M context. The constrained rows' chain-mask fill
   already covers every column.
-- Policy (`dspark_policy.h`, `EngineProgram::speculative_round`): the round drafts the widest
-  extent any row's own arm and limits allow, and every row drafts that width up to its own output
-  limit and reservation. Only a row whose extent is its own arm observes the table; extended rows
-  do not, since block verification makes a truncated longer walk a biased observation of a
-  shorter arm. P-less calibration learns from every drafted hop (prefix-stable proposals). Fixed
-  arms, C1 and adaptive C13-C16 are unchanged.
+- S28 made every row draft the rectangular round's width up to its own output limit and KV
+  reservation. It kept the table's own-arm observation rule because block verification can
+  change acceptance with the verified extent. S30 retains the funded per-row extents, selects
+  the common arm by predicted batch yield, and uses a width-independent hazard predictor
+  rather than treating a truncated longer walk as an observation of a separate shorter arm.
 - Expected gain: about +3-7% constrained C4 (a collapsed row at first-hop acceptance about 0.35
   adds about 0.5 tokens to a 13-token K4 round), less at C12; plain cells unchanged.
-- Follow-up: S29 measures and removes padding's routed work. A batch-yield round width
-  (narrowing when most rows collapse) remains a separate policy question for
-  `src/runtime/speculation`.
+- Follow-up: S29 measures and removes padding's routed work without helpers. S30 selects
+  the width by predicted batch yield and fitted round time.
 - Checks: `-Werror` HIP build of `/build/deepseek-s28`; `ctest -L cpu` including
   `ninfer_deepseek_v4_1_flash_dspark_policy_test`; commit hook; clang-tidy on the changed lines.
   Reviews: Opus correctness (no high findings; docs wording fixed) and design challenge (cost

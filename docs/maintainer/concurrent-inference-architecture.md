@@ -176,7 +176,8 @@ lists the mapping) with completion reservation and chunked execution off:
   there), which only the prompt's completing step replaces; after a revert it stays the lane's
   checkpoint until the next completed prompt. `revert_cancelled_prefill_lane`
   rewinds to it (`Program::retain_at_checkpoint`), returns the pages past it and retains the lane
-  with the resumed tokens and next input; cold and disposable prefills close their lanes.
+  with the resumed tokens, next input and original frontier hazard evidence; cold and disposable
+  prefills close their lanes.
 - **Prefill interruption.** `prefill_suspendable` is true while a lane prefills: each prefill step
   completes its device work (helper prefill rounds and the mask exchange included) and every
   prompt state is per lane, so the §7.3 spare-lane interruption applies and resuming restages
@@ -190,12 +191,23 @@ lists the mapping) with completion reservation and chunked execution off:
   the retry probes the host tiers before cold prefill.
   `decode_batch` arms the cycle exit of reasoning p-less rows and reports it in
   `cycle_exclusions`.
+- **DSpark width.** `EngineProgram` submits the compact live rows and their funded draft limits
+  to the shared online picker (`runtime/generation/adaptive_draft.h`). Its DSpark adapter seeds
+  round times and causal (width-independent) hop hazards from the December 14 pair sweep. The
+  selected arm sets the rectangular width; per-row limits and constraints bound the actual
+  extents. Clean, settled times fit the executed batch at its longest position. The shared
+  length slope uses only arms with sufficient discounted sample weight and within-arm spread;
+  an arm's estimate interpolates over its observed lengths or uses its unadjusted live mean.
+  Only full uniform probes update the law-specific pool; other fully published,
+  unclamped walks can update request evidence, and K0 ages it. The model and probe counter are
+  Engine-local. Proposal temperature calibration resets on each request; same-law frontier
+  appends carry a quarter of the preceding hazard evidence, checkpoints none.
 - **Host tiers.** With the opt-in RAM tier (owned by `runtime::kv_tiers::HostTiers`, to which the
   EngineProgram forwards the executor's tier surface), `capture_retained_lane` stores a
   cache-writing retained lane through `HostTiers::store` before the executor evicts it: its pages,
   a token ledger (the retained tokens and the unappended next input; token-only identity) and two
   continuation images (`impl/engine/continuation_image.h`: a header with the position, Engram
-  history and DSpark calibration, then `Program::save_lane_image`'s slot and rings) of the frontier
+  history and reusable DSpark hazard evidence, then `Program::save_lane_image`'s slot and rings) of the frontier
   and, as the entry's TurnClosure rewrite checkpoint, the turn checkpoint. The images go
   device-to-host on the device stream, once per retention, into lane-owned pinned buffers behind
   a per-lane fence that the tier's host copies wait for and re-record. `plan_ram_reuse`/`plan_disk_reuse` match the token-prefix hash
@@ -204,7 +216,7 @@ lists the mapping) with completion reservation and chunked execution off:
   checkpoint for `RestoreTurnCheckpoint`); `start_prefill_lane` loads it once the executor has
   waited for the copies. The SSD tier behind RAM is fingerprinted with the artifact's tensor
   content, the pool geometry and `continuation_state_descriptor` (layout version, image size,
-  DSpark, calibration grid, the Engram tier's content identity).
+  DSpark presence, prefill mode and the Engram tier's content identity).
 
 ### 1.5 Frontend types from the target instance
 
