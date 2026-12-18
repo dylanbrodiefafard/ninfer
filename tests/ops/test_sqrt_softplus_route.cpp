@@ -25,9 +25,10 @@ using namespace ninfer::test;
 constexpr double kTieMargin = 1e-5;
 constexpr PointwiseCriterion kWeightCriterion{1e-7, 1e-5};
 
-int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties) {
-    std::vector<float> logits(static_cast<std::size_t>(experts) * t),
-        bias(static_cast<std::size_t>(experts));
+int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties, int stride = 0) {
+    stride = stride == 0 ? experts : stride;
+    std::vector<float> logits(static_cast<std::size_t>(stride) * t),
+        bias(static_cast<std::size_t>(stride));
     fill_uniform(logits, seed, -8.0F, 8.0F);
     fill_uniform(bias, seed + 1, -0.5F, 0.5F);
     if (plant_ties) {
@@ -36,8 +37,13 @@ int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties) {
         std::fill(bias.begin(), bias.end(), 0.0F);
         // Column 1: very large and very negative logits (softplus overflow and underflow paths).
         for (int e = 0; e < experts; ++e) {
-            logits[static_cast<std::size_t>(experts) + e] = e % 2 == 0 ? 90.0F + e : -90.0F - e;
+            logits[static_cast<std::size_t>(stride) + e] = e % 2 == 0 ? 90.0F + e : -90.0F - e;
         }
+    }
+    if (stride > experts) {
+        std::fill(bias.begin(), bias.begin() + experts, -20.0F);
+        std::fill(bias.begin() + experts, bias.end(), 100.0F);
+        bias[experts - 1] = -2.0F; // A high live ID wins even though all live scores are negative.
     }
     std::vector<int> want_ids(static_cast<std::size_t>(top_k) * t);
     std::vector<double> want_w(static_cast<std::size_t>(top_k) * t);
@@ -46,7 +52,7 @@ int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties) {
         std::vector<double> s(static_cast<std::size_t>(experts)),
             b(static_cast<std::size_t>(experts));
         for (int e = 0; e < experts; ++e) {
-            const double x = logits[static_cast<std::size_t>(c) * experts + e];
+            const double x = logits[static_cast<std::size_t>(c) * stride + e];
             s[static_cast<std::size_t>(e)] =
                 std::sqrt(std::max(x, 0.0) + std::log1p(std::exp(-std::fabs(x))));
             b[static_cast<std::size_t>(e)] =
@@ -78,8 +84,9 @@ int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties) {
     GuardedDeviceBuffer ids(static_cast<std::size_t>(top_k) * t * 4),
         w(static_cast<std::size_t>(top_k) * t * 4);
     Tensor ids_t(ids.data(), DType::I32, {top_k, t}), w_t(w.data(), DType::FP32, {top_k, t});
-    ops::sqrt_softplus_route(Tensor(d_logits.p, DType::FP32, {experts, t}),
-                             Tensor(d_bias.p, DType::FP32, {experts}), 1.5F, ids_t, w_t, nullptr);
+    ops::sqrt_softplus_route(Tensor(d_logits.p, DType::FP32, {stride, t}),
+                             Tensor(d_bias.p, DType::FP32, {stride}), 1.5F, ids_t, w_t, nullptr, {},
+                             experts);
     cuda_synchronize();
     std::vector<int> got_ids(want_ids.size());
     ids.copy_to_host(got_ids.data(), got_ids.size() * 4);
@@ -146,12 +153,13 @@ int main(int argc, char** argv) {
     int failures = 0;
     try {
         failures += run(192, 6, 20, 81U, true);
+        failures += run(193, 6, 16, 87U, true, 224);
         if (!sanitizer_scope(argc, argv)) {
             failures += run(192, 6, 1, 82U, false);
             failures += run(192, 6, 4096, 83U, false);
             failures += run(128, 3, 77, 84U, true);
             failures += run(200, 8, 33, 85U, false); // E not a multiple of 32, the largest K
-            failures += run(256, 6, 17, 86U, true);
+            failures += run(201, 6, 48, 86U, true, 224);
         }
     } catch (const std::exception& error) {
         std::cerr << "sqrt_softplus_route: " << error.what() << '\n';

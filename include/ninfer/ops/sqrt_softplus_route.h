@@ -12,7 +12,7 @@
 
 namespace ninfer::ops {
 
-inline constexpr std::int32_t kSqrtSoftplusMaxExperts = 256;
+inline constexpr std::int32_t kSqrtSoftplusMaxExperts = 224;
 inline constexpr std::int32_t kSqrtSoftplusMaxTopK    = 8;
 
 /**
@@ -25,8 +25,10 @@ inline constexpr std::int32_t kSqrtSoftplusMaxTopK    = 8;
  *             (a tie goes to the lower expert)
  *   weights = s_{ids[k]} / (sum_k s_{ids[k]} + 1e-20) * route_scale
  *
- * The bias selects only: it does not enter the weights. 1 <= E <= 256, 1 <= K <= min(E, 8);
- * bias F32 [E]; ids I32 [K, T]; weights FP32 [K, T]; 1 <= T <= 2^20; every tensor contiguous and
+ * The bias selects only: it does not enter the weights. Logits and bias have physical extent
+ * S (logits [S,T], bias [S]); only the first E entries participate, where E is `true_width`
+ * or S if `true_width` is zero. 1 <= E <= S <= 224, 1 <= K <= min(E, 8).
+ * ids I32 [K,T]; weights FP32 [K,T]; 1 <= T <= 2^20; every tensor contiguous and
  * 16-byte aligned, outputs disjoint from the inputs. (DeepSeek-V4.1-Flash: E = 192, K = 6,
  * route_scale = 1.5.)
  *
@@ -41,6 +43,7 @@ inline constexpr std::int32_t kSqrtSoftplusMaxTopK    = 8;
  * invalid arguments throw std::invalid_argument before any work is queued.
  */
 void sqrt_softplus_route(const Tensor& logits, const Tensor& bias, float route_scale, Tensor& ids,
-                         Tensor& weights, cudaStream_t stream, const Tensor& positions = {});
+                         Tensor& weights, cudaStream_t stream, const Tensor& positions = {},
+                         std::int32_t true_width = 0);
 
 } // namespace ninfer::ops

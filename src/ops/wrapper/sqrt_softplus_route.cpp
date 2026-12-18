@@ -25,15 +25,17 @@ bool overlap(const Tensor& a, const Tensor& b) {
 } // namespace
 
 void sqrt_softplus_route(const Tensor& logits, const Tensor& bias, float route_scale, Tensor& ids,
-                         Tensor& weights, cudaStream_t stream, const Tensor& positions) {
-    const std::int32_t experts = logits.ne[0];
+                         Tensor& weights, cudaStream_t stream, const Tensor& positions,
+                         std::int32_t true_width) {
+    const std::int32_t stride  = logits.ne[0];
+    const std::int32_t experts = true_width == 0 ? stride : true_width;
     const std::int32_t columns = logits.ne[1];
     const std::int32_t top_k   = ids.ne[0];
-    if (experts < 1 || experts > kSqrtSoftplusMaxExperts || columns < 1 || columns > (1 << 20) ||
-        top_k < 1 || top_k > kSqrtSoftplusMaxTopK || top_k > experts) {
+    if (experts < 1 || experts > stride || stride > kSqrtSoftplusMaxExperts || columns < 1 ||
+        columns > (1 << 20) || top_k < 1 || top_k > kSqrtSoftplusMaxTopK || top_k > experts) {
         throw std::invalid_argument("sqrt_softplus_route: unsupported E, K or T");
     }
-    if (!dense(logits, DType::FP32, experts, columns) || !dense(bias, DType::FP32, experts, 1) ||
+    if (!dense(logits, DType::FP32, stride, columns) || !dense(bias, DType::FP32, stride, 1) ||
         !dense(ids, DType::I32, top_k, columns) || !dense(weights, DType::FP32, top_k, columns)) {
         throw std::invalid_argument(
             "sqrt_softplus_route: tensors must be contiguous, 16-byte aligned and shaped");
@@ -50,7 +52,8 @@ void sqrt_softplus_route(const Tensor& logits, const Tensor& bias, float route_s
         (positions.data != nullptr && (overlap(ids, positions) || overlap(weights, positions)))) {
         throw std::invalid_argument("sqrt_softplus_route: outputs must be disjoint");
     }
-    detail::sqrt_softplus_route_launch(logits, bias, route_scale, ids, weights, positions, stream);
+    detail::sqrt_softplus_route_launch(logits, bias, route_scale, ids, weights, positions, experts,
+                                       stream);
 }
 
 } // namespace ninfer::ops
