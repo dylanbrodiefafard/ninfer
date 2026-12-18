@@ -81,6 +81,12 @@ Pending plans:
   shared Qwen4-family runtime, Op geometry, numeric formats, the VRAM budget for 600K shared KV
   at C1–C8, expert and n-gram residency, and the stages with their gates.
 
+- [Mistral 5 Nano target](../plans/mistral5-nano.md) plans the Mistral 5 Nano identity: native
+  MXFP4 experts with single-copy VRAM/host residency, the Op and format decisions, the VRAM
+  budget, the MTP drafter, and the stages with their gates; its
+  [reference specification](../plans/mistral5-nano/reference-spec.md) defines the model's
+  mathematics.
+
 - [DFlash A8 verification follow-ups](maintainer/dflash-a8-followups.md) lists measured
   attribution and candidate speedups after the A8/A8 default, with per-candidate outcomes.
 
