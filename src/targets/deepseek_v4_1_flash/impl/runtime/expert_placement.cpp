@@ -1240,7 +1240,13 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
     };
     for (std::size_t layer = 0; layer < files.layers.size(); ++layer) {
         const auto& active = files.active[layer];
-        std::vector<std::size_t> slots(active.records.size(),
+        const auto& extra  = files.extra_layers[layer];
+        const auto extra_slots =
+            files.expanded
+                ? extra.gate_up.bytes /
+                      static_cast<std::uint64_t>(ops::iq_gate_up_plane_bytes(extra.codecs.gate_up))
+                : 0;
+        std::vector<std::size_t> slots(kExperts + extra_slots,
                                        std::numeric_limits<std::size_t>::max());
         for (const auto& ref : active.records) {
             slots.at(ref.physical_slot) =
@@ -1248,7 +1254,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         }
         const auto map = std::span<const std::size_t>{slots};
         append(files.layers[layer], map.first(kExperts));
-        if (files.expanded) { append(files.extra_layers[layer], map.subspan(kExperts)); }
+        if (files.expanded) { append(extra, map.subspan(kExperts)); }
     }
     if (dspark) {
         std::array<std::size_t, kDsparkExperts> slots{};

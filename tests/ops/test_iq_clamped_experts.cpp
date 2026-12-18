@@ -156,11 +156,11 @@ ExpertSource random_experts(IqExpertCodecPair pair, std::uint64_t seed) {
 }
 
 Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t seed,
-               const ExpertSource& source) {
+               const ExpertSource& source, int width = 0) {
     Bank bank;
     bank.pair              = pair;
     bank.routing           = routing;
-    bank.experts           = ops::iq_routing_experts(routing);
+    bank.experts           = width == 0 ? ops::iq_routing_experts(routing) : width;
     const int expert_count = bank.experts;
     bank.map.resize(static_cast<std::size_t>(expert_count));
     bank.gate.resize(kDistinct);
@@ -737,7 +737,8 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
     const std::string pair_name =
         std::string(codec_name(pair.gate_up)) + "/" + codec_name(pair.down);
     std::printf("%s special cases\n", pair_name.c_str());
-    const Bank bank        = make_bank(pair, routing, seed, random_experts(pair, seed));
+    const int width        = routing == IqExpertRouting::Target ? 201 : 0;
+    const Bank bank        = make_bank(pair, routing, seed, random_experts(pair, seed), width);
     const int expert_count = bank.experts;
     const int route_count  = ops::iq_routing_routes(routing);
     std::mt19937_64 rng(seed ^ 0xBEEFULL);
@@ -771,6 +772,12 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
                     }
                 }
             }
+        }
+        if (width != 0 && n > 1) {
+            const int last = width - 1;
+            auto second    = std::span{call.experts}.subspan(route_count, route_count);
+            if (std::ranges::find(second, last) == second.end()) { second.front() = last; }
+            call.local[last / 32] |= 1U << (last % 32);
         }
         routed_case(totals, bank, call, "local bitset T=" + std::to_string(n), 16, n <= 48);
     }

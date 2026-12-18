@@ -43,7 +43,7 @@ int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties, int 
     if (stride > experts) {
         std::fill(bias.begin(), bias.begin() + experts, -20.0F);
         std::fill(bias.begin() + experts, bias.end(), 100.0F);
-        bias[experts - 1] = -2.0F; // A high live ID wins even though all live scores are negative.
+        bias[experts - 1] = -18.0F; // A high live ID wins even though all live scores are negative.
     }
     std::vector<int> want_ids(static_cast<std::size_t>(top_k) * t);
     std::vector<double> want_w(static_cast<std::size_t>(top_k) * t);
