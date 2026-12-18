@@ -54,9 +54,10 @@ The collection RAM planner and final seal run under the same step deadline and s
 collection; the measurement watchdog does not reacquire locks. GPU test/serve work runs in a
 disposable offline container, with no published port. It sees the branch build and, in step 3,
 `/build/deepseek-1214-prod` read-only. A separate keeper inherits both lock descriptions before
-starting the container. It treats supervisor exit as cancellation and retains the locks until
-Docker confirms removal, retrying if Docker is unavailable. Cleanup can outlast the workload
-cap; do not bypass the locks if teardown is stuck. The CPU pack holds both locks but hides all
+starting the container. Supervisor exit or `TERM`/`INT`/`HUP` to the keeper requests cleanup.
+The keeper retries removal by immutable ID until Docker confirms it. The supervisor also
+confirms removal before releasing its locks. Cleanup can outlast the workload cap; do not
+bypass the locks if teardown is stuck. The CPU pack holds both locks but hides all
 GPU devices from the packer.
 
 ## Readout and decision
@@ -72,15 +73,16 @@ GPU devices from the packer.
   context, 2,970,000 KV tokens, 6 GiB KV RAM with 16 system-prompt entries, and the same 1214
   Engram with its 4 GiB RAM tier. The server stays configured for 16 concurrent requests; the
   synthetic client sends short waves at C1/C8/C12/C16 and long waves at C8. Fixed-K and full-prefill
-  diagnostics are not part of the served release gate. No production telemetry, request logging,
-  or round timing is enabled.
+  diagnostics are not part of the served release gate. Both arms use the production server's
+  `nice -n -10`. No production telemetry, request logging, or round timing is enabled.
 - Each cell uses four matched wave pairs by default, in `cal1, code, code, cal1` blocks. Each arm
   visit starts a fresh server, verifies the resolved helper roles and durable-core digest, and
-  excludes its matched warmup. In `speed.jsonl`, code/cal1 published wave tok/s must be at least
-  0.97 and the p95 SSE emission-gap ratio at most 1.03 for every measured pair. The client counts
-  the published content and reasoning token logprob entries directly (no alternatives, and no
-  token text saved); the rates include that reporting cost. SSE gaps are **not** per-token device
-  latency. A band-straddling range is inconclusive: repeat the qualification in a fresh campaign
+  excludes its matched warmup. In `speed.jsonl`, code/cal1 `completion_tok_s` must be at least
+  0.97 and the p95 SSE emission-gap ratio at most 1.03 for every measured pair. Speed requests do
+  not enable logprobs. The rate divides the sum of the usage trailers' `completion_tokens` by
+  wall time from the first request to the last text or reasoning delta. This is a usage count,
+  not a published-token count; SSE gaps are **not** per-token device latency. A band-straddling
+  range is inconclusive: repeat the qualification in a fresh campaign
   with a larger even `--repeats N`, not by cherry-picking.
 - Both `kl-work.json` and `kl-decomp.json` must show a strictly positive lower bound of the
   equal-family-weight paired 95% CI for `KL(full || cal1) - KL(full || code)`. The teacher-forced

@@ -13,6 +13,8 @@ import time
 from contextlib import ExitStack, suppress
 from pathlib import Path
 
+from stage1_container import remove
+
 HERE = Path(__file__).resolve().parent
 WT = HERE.parents[1]
 ROOT = WT.parents[2]
@@ -171,6 +173,9 @@ def docker_command(work, step, gpu):
         "--mount",
         f"type=volume,source=ninfer-dylan-varwidth-build,target={BUILD},volume-nocopy,readonly",
     ]
+    if step == 4:
+        # RLIMIT_NICE uses 20 minus the lowest nice value allowed to the non-root server.
+        cmd += ["--ulimit", "nice=30:30"]
     if step == 3:
         cmd += [
             "--mount",
@@ -264,8 +269,9 @@ class Supervisor:
         last = time.monotonic()
         milestones = (progress, self.work / "stage.log") if self.step == 2 else (progress,)
         stamps = {path: path.stat().st_mtime_ns for path in milestones if path and path.is_file()}
+        identity = self.work / "container-id"
         job = sp.Popen(
-            [MPY, HERE / "stage1_container.py", *args] if container else args,
+            [MPY, HERE / "stage1_container.py", identity, *args] if container else args,
             start_new_session=True,
             pass_fds=fds,
             env=env,
@@ -292,6 +298,10 @@ class Supervisor:
                 # EOF asks the lock-owning keeper to remove the container, not merely its client.
                 job.stdin.close()
                 job.wait()
+                # The keeper cannot start without publishing the ID. Reaping alone does not
+                # confirm removal if it died unexpectedly, so fence the ID before unlocking.
+                with suppress(FileNotFoundError):
+                    remove(identity.read_text())
             elif job.poll() is None or watch.group_rss(job.pid):
                 watch.stop(job)
 

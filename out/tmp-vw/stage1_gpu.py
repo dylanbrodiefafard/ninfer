@@ -36,6 +36,8 @@ TESTS = (
 )
 ENGINE = "deepseek_v4_1_flash_engine_real"
 PORT = 18914
+SERVER_NICE = -10
+NICE_SERVER = ("nice", "-n", str(SERVER_NICE))
 
 
 def need(ok, msg):
@@ -130,6 +132,8 @@ def dry_run(step):
             need(all(flag in help_text for flag in flags), f"unexpected help from {path}")
         sp.run(["compute-sanitizer", "--version"], check=True, timeout=10)
     else:
+        priority = sp.check_output([*NICE_SERVER, "nice"], text=True, timeout=10)
+        need(int(priority) == SERVER_NICE, "cannot set the production server nice level")
         command = server_command("code", "/input/engram")
         help_text = sp.check_output([command[0], "--help"], text=True, timeout=10)
         flags = set(re.findall(r"--[\w-]+", help_text))
@@ -298,7 +302,7 @@ def request(path, body=None, timeout=90, expected=(200,)):
 def serve(profile, engram, tag):
     note()
     model = "deepseek"
-    cmd = server_command(profile, engram)
+    cmd = [*NICE_SERVER, *server_command(profile, engram)]
     # No request logging or port publication. This localhost exists only inside the container.
     log_path = WORK / f"{tag}.server.log"
     with (
@@ -322,6 +326,10 @@ def serve(profile, engram, tag):
                 except (OSError, http.client.HTTPException):
                     pass
                 time.sleep(1)
+            need(
+                os.getpriority(os.PRIO_PROCESS, server.pid) == SERVER_NICE,
+                "server is not running at the production nice level",
+            )
             verify_helper_roles(log_path)
             with log_path.open() as startup:
                 digests = [
@@ -363,14 +371,13 @@ def wave(model, c, repeat, long):
                 {"role": "user", "content": text},
             ],
             "stream": True,
-            "logprobs": True,
             "max_tokens": 512,
             "temperature": 1.0,
             "top_p": 1.0,
             "seed": 5371 + lane + 31 * repeat,
         }
         barrier.wait(timeout=30)
-        start, stamps, published, done = time.monotonic(), [], 0, False
+        start, stamps, completion_tokens, done = time.monotonic(), [], 0, False
         with request("/v1/chat/completions", payload, timeout=120) as response:
             need(
                 response.getheader("Content-Type", "").startswith("text/event-stream"),
@@ -385,21 +392,16 @@ def wave(model, c, repeat, long):
                     continue
                 frame = json.loads(line[6:])
                 need(frame.get("model") == model, "unexpected stream model or error event")
-                for choice in frame["choices"]:
+                choices = frame["choices"]
+                # The server always sends a usage trailer, even without stream_options.
+                if not choices and frame.get("usage") is not None:
+                    completion_tokens = frame["usage"]["completion_tokens"]
+                for choice in choices:
                     delta = choice["delta"]
-                    logs = choice.get("logprobs") or {}
-                    count = sum(
-                        len(logs.get(key) or ()) for key in ("content", "reasoning_content")
-                    )
-                    need(
-                        not (delta.get("content") or delta.get("reasoning_content")) or logs,
-                        "missing published token logprobs channel",
-                    )
-                    published += count
-                    if count or delta.get("content") or delta.get("reasoning_content"):
+                    if delta.get("content") or delta.get("reasoning_content"):
                         stamps.append(time.monotonic())
-        need(done and published and len(stamps) >= 2, "incomplete SSE timing sample")
-        return published, start, stamps
+        need(done and completion_tokens > 0 and len(stamps) >= 2, "incomplete SSE timing sample")
+        return completion_tokens, start, stamps
 
     with cf.ThreadPoolExecutor(c) as pool:
         rows = list(pool.map(one, range(c)))
@@ -408,8 +410,8 @@ def wave(model, c, repeat, long):
     tokens = sum(n for n, _, _ in rows)
     return {
         "repeat": repeat,
-        "published": tokens,
-        "tok_s": tokens / wall,
+        "completion_tokens": tokens,
+        "completion_tok_s": tokens / wall,
         "p95_sse_ms": 1000 * gaps[math.ceil(0.95 * len(gaps)) - 1],
     }
 
@@ -529,11 +531,15 @@ def qualify(engram, repeats):
                         rows[arm][repeat] = sample
             paired = {
                 key: [rows["code"][r][key] / rows["cal1"][r][key] for r in range(1, repeats + 1)]
-                for key in ("tok_s", "p95_sse_ms")
+                for key in ("completion_tok_s", "p95_sse_ms")
             }
             # A straddling observed range is inconclusive, not evidence for promotion.
             matched = len(set(digests)) == 1
-            passes = matched and min(paired["tok_s"]) >= 0.97 and max(paired["p95_sse_ms"]) <= 1.03
+            passes = (
+                matched
+                and min(paired["completion_tok_s"]) >= 0.97
+                and max(paired["p95_sse_ms"]) <= 1.03
+            )
             print(
                 json.dumps(
                     {
