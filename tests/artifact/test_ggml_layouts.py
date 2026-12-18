@@ -117,6 +117,28 @@ def test_every_stream_field_is_its_gguf_field(fmt):
     assert np.array_equal(decode_iq_lane_tiles_plane(plane, fmt, 32, 512), blocks)
 
 
+@pytest.mark.parametrize("fmt", ("GGML_IQ2_XXS", "GGML_IQ2_XS", "GGML_IQ1_M"))
+def test_delta_gate_up_lanes_keep_projection_and_rows(fmt):
+    from tools.convert.deepseek_v4_1_flash.convert import gate_up_lane_plane
+
+    g, u = np.random.default_rng(614).integers(0, 256, (2, 16, 2, BLOCK[fmt]), dtype=np.uint8)
+    plane = gate_up_lane_plane(g, u, fmt)
+    geometry = iq_lane_tiles_geometry(fmt, (1, 32, 512))
+    for tile_y in range(2):
+        for tile_x in range(2):
+            offset = (tile_y * 2 + tile_x) * geometry.chunk_bytes
+            chunk = plane[offset : offset + geometry.chunk_bytes].tobytes()
+            for lane in range(32):
+                row = tile_y * 8 + lane // 4
+                for ib in range(8):
+                    assert _chunk_fields(fmt, chunk, lane, ib, 0) == _gguf_fields(
+                        fmt, g[row, tile_x].tobytes(), ib, lane % 4
+                    )
+                    assert _chunk_fields(fmt, chunk, lane, ib, 1) == _gguf_fields(
+                        fmt, u[row, tile_x].tobytes(), ib, lane % 4
+                    )
+
+
 def test_geometry_and_registry():
     assert encoded_size("iq-lane-tiles-v1", "GGML_IQ2_XS", (192, 4608, 5120)) == 192 * 6819840
     assert encoded_size("iq-lane-tiles-v1", "GGML_IQ1_M", (192, 5120, 2304)) == 192 * 2580480

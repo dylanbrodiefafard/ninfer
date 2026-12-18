@@ -74,11 +74,12 @@ class LayerExport(deepseek41.DeepseekV41Model):
 
     model_arch = gguf.MODEL_ARCH.DEEPSEEK41
 
-    def __init__(self, source, layer, keep, path, roots):
+    def __init__(self, source, layer, keep, path, roots, *, routed_only=False):
         self.source = source
         self.layer = layer
         self.keep = keep
         self.roots = roots
+        self.routed_only = routed_only
         super().__init__(source.directory, gguf.LlamaFileType.MOSTLY_BF16, path)
         if self.block_count != LAYERS or self.hparams["n_routed_experts"] != 384:
             raise ValueError("unexpected source geometry")
@@ -89,12 +90,13 @@ class LayerExport(deepseek41.DeepseekV41Model):
             raise ValueError("only the local checkpoint is supported")
         prefix = f"layers.{self.layer}."
         names = list(ROOTS) if self.roots else []
-        names.extend(
-            n
-            for n in self.source.index
-            if n.startswith(prefix)
-            and not n.startswith((prefix + "ffn.experts.", prefix + "engram.embed."))
-        )
+        if not self.routed_only:
+            names.extend(
+                n
+                for n in self.source.index
+                if n.startswith(prefix)
+                and not n.startswith((prefix + "ffn.experts.", prefix + "engram.embed."))
+            )
         pairs = [(n, n) for n in names]
         pairs.extend(
             (f"{prefix}ffn.experts.{j}.{p}.{s}", f"{prefix}ffn.experts.{e}.{p}.{s}")
@@ -285,9 +287,35 @@ def spot(source, layer, keep, shard, packed_path):
             raise ValueError(f"{name}: sampled IQ rows do not track selected source rows")
 
 
-def convert_layer(args, source, layer, keep, folder, roots, metadata_path, *, imatrix):
+def verify_delta_staging(source, layer, keep, path):
+    """Invert the MXFP4 input bytes for every extra, independently of upstream repacking."""
+    reader = gguf.GGUFReader(path)
+    tensors = {t.name: t for t in reader.tensors}
+    for name, projection in PROJ.items():
+        tensor = tensors[f"blk.{layer}.ffn_{name}_exps.weight"]
+        for slot, expert in enumerate(keep):
+            blocks = tensor.data[slot].reshape(tensor.data.shape[1], -1, 17)
+            q = blocks[..., 1:]
+            base = f"layers.{layer}.ffn.experts.{expert}.{projection}"
+            want = source.raw(base + ".weight").reshape(*blocks.shape[:-1], 16).view(np.uint8)
+            np.testing.assert_array_equal(q[..., :16:2] & 15 | (q[..., 1:16:2] << 4), want[..., :8])
+            np.testing.assert_array_equal(
+                q[..., :16:2] >> 4 | (q[..., 1:16:2] & 240), want[..., 8:]
+            )
+            np.testing.assert_array_equal(
+                blocks[..., 0], source.raw(base + ".scale").reshape(blocks.shape[:-1])
+            )
+
+
+def convert_layer(
+    args, source, layer, keep, folder, roots, metadata_path, *, imatrix, routed_only=False
+):
     final = folder / f"layer-{layer:02d}.gguf"
     spec = layer_spec(layer, len(keep), roots)
+    if routed_only:
+        if imatrix is None or roots:
+            raise ValueError("routed-only packing requires explicit importance and no dense roots")
+        spec = {name: value for name, value in spec.items() if name.endswith("_exps.weight")}
     if final.exists():
         require_inventory(final, spec)
         return final
@@ -295,7 +323,7 @@ def convert_layer(args, source, layer, keep, folder, roots, metadata_path, *, im
         work = Path(staging)
         inter, quantized = work / "pruned.gguf", work / "quantized.gguf"
         start = time.monotonic()
-        model = LayerExport(source, layer, keep, inter, roots)
+        model = LayerExport(source, layer, keep, inter, roots, routed_only=routed_only)
         model.prepare_tensors()
         writer = model.gguf_writer
         if not metadata_path.exists():
@@ -316,6 +344,8 @@ def convert_layer(args, source, layer, keep, folder, roots, metadata_path, *, im
         writer.add_file_type(gguf.LlamaFileType.MOSTLY_MXFP4_MOE)
         write(writer, inter)
         del model, writer
+        if routed_only:
+            verify_delta_staging(source, layer, keep, inter)
         stage(f"layer {layer} HF->GGUF", start, inter)
         if imatrix is None:
             imatrix = work / "uniform.gguf"

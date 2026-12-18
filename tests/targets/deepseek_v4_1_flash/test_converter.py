@@ -143,7 +143,7 @@ def test_dspark_refuses_mixed_checkpoints(tmp_path, base, draft):
     assert not output.exists()
 
 
-def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch):
+def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch, capsys):
     dump = tmp_path / "dump"
     dump.mkdir()
     (dump / "meta.json").write_text(json.dumps({"layers": 40, "topk": 6}))
@@ -180,7 +180,7 @@ def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         counts("--dump", str(dump), "--profile", str(start))
 
-    flash_next = tmp_path / "flash-next.json"
+    flash_next = tmp_path / "routes-000000-1765000000.json"
     flash_next.write_text(
         json.dumps(
             {
@@ -192,5 +192,14 @@ def test_route_counts_of_dumps_or_served_profiles(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sys, "argv", ["route_counts.py", "--profile", str(flash_next), "--output", str(output)]
     )
-    with pytest.raises(ValueError, match="route profile"):
+    with pytest.raises(SystemExit) as exit_info:
         route_counts.main()
+    assert exit_info.value.code == 2
+    assert "route profile" in capsys.readouterr().err
+
+    other = tmp_path / "other-start"
+    other.mkdir()
+    profile.update(checkpoint="1214", expert_profile="cal1", source_ids=[list(range(192))] * 40)
+    (other / "routes-000000-1765000000.json").write_text(json.dumps(profile))
+    with pytest.raises(ValueError, match="keep identities"):
+        route_counts.merge_profiles([start, other], 24)

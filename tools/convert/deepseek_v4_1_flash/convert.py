@@ -191,20 +191,22 @@ def _expert_blocks(model: GgufModel, name: str, expert: int, rows: int) -> np.nd
     return blocks
 
 
+def gate_up_lane_plane(gate: np.ndarray, up: np.ndarray, codec: str) -> np.ndarray:
+    """Interleave 8 gate rows and 8 up rows before lossless IQ plane encoding."""
+    rows, kb, block_bytes = gate.shape
+    tiles = rows // 8
+    fused = np.stack(
+        (gate.reshape(tiles, 8, kb, block_bytes), up.reshape(tiles, 8, kb, block_bytes)), axis=1
+    ).reshape(2 * rows, kb, block_bytes)
+    return encode_iq_lane_tiles_plane(fused, codec)
+
+
 def _gate_up_planes(model: GgufModel, plan: ObjectPlan) -> Iterator[memoryview]:
-    """Fused gate|up planes, expert order: logical row 16 m + rho is gate row 8 m + rho for
-    rho < 8 and up row 8 m + rho - 8 otherwise."""
     gate_name, up_name = plan.sources
-    codec = plan.spec.format
     for expert in range(EXPERTS):
         gate = _expert_blocks(model, gate_name, expert, INTERMEDIATE)
         up = _expert_blocks(model, up_name, expert, INTERMEDIATE)
-        kb, block_bytes = gate.shape[1:]
-        tiles = INTERMEDIATE // 8
-        fused = np.stack(
-            (gate.reshape(tiles, 8, kb, block_bytes), up.reshape(tiles, 8, kb, block_bytes)), axis=1
-        ).reshape(2 * INTERMEDIATE, kb, block_bytes)
-        yield memoryview(encode_iq_lane_tiles_plane(fused, codec))
+        yield memoryview(gate_up_lane_plane(gate, up, plan.spec.format))
 
 
 def _down_planes(model: GgufModel, plan: ObjectPlan) -> Iterator[memoryview]:

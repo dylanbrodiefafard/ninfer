@@ -47,6 +47,7 @@ from tools.convert.common.safetensors import ShardReader
 
 from .checkpoint import artifact_checkpoint
 from .inventory import HIDDEN, INTERMEDIATE, VOCAB
+from .profiles import validate_profile_directory
 
 STAGES = 3
 BASE_EXPERTS = 128
@@ -434,6 +435,7 @@ def append(base: Path, dspark_dir: Path, output: Path, *, kept_path: Path, check
             raise ValueError(
                 f"base artifact checkpoint {actual} does not match --checkpoint {checkpoint}"
             )
+        validate_profile_directory(source)
         if any(obj.name.startswith("dspark/") for obj in source.objects):
             raise ValueError("the base already contains a DSpark drafter")
         _append(source, dspark_dir, output, checkpoint, read_kept_experts(kept_path))

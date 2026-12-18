@@ -61,7 +61,7 @@ def read_dump(directory: Path) -> tuple[list[int], str, int]:
     return counts, hashlib.sha256(raw).hexdigest(), len(routes) // (LAYERS * TOPK)
 
 
-def read_profile(path: Path) -> tuple[list[int], Path, str, int, int]:
+def read_profile(path: Path) -> tuple[list[int], Path, str, int, int, tuple | None]:
     """Read the highest write sequence of one start, or a named snapshot of that start."""
     if path.is_dir():
         snapshots = [p for p in path.iterdir() if SNAPSHOT.fullmatch(p.name)]
@@ -75,6 +75,26 @@ def read_profile(path: Path) -> tuple[list[int], Path, str, int, int]:
     profile = json.loads(raw)
     matrix = profile.get("decode_lookups")
     rounds = profile.get("rounds")
+    source_ids = profile.get("source_ids")
+    keep_identity = None
+    if source_ids is not None:
+        checkpoint = profile.get("checkpoint")
+        label = profile.get("expert_profile")
+        if (
+            checkpoint not in {"1017", "1214"}
+            or label not in {"native", "cal1"}
+            or not isinstance(source_ids, list)
+            or len(source_ids) != LAYERS
+            or any(
+                not isinstance(row, list)
+                or len(row) != EXPERTS
+                or any(type(e) is not int or not 0 <= e < SOURCE_EXPERTS for e in row)
+                or len(set(row)) != EXPERTS
+                for row in source_ids
+            )
+        ):
+            raise ValueError(f"{path}: does not describe a supported 192-wide placement prior")
+        keep_identity = (checkpoint, label, tuple(tuple(row) for row in source_ids))
     if (
         profile.get("version") != 1
         or profile.get("identity") != IDENTITY
@@ -92,6 +112,7 @@ def read_profile(path: Path) -> tuple[list[int], Path, str, int, int]:
         hashlib.sha256(raw).hexdigest(),
         rounds,
         int(match[2]),
+        keep_identity,
     )
 
 
@@ -101,10 +122,12 @@ def merge_profiles(paths: list[Path], half_life_hours: float) -> tuple[list[int]
     profiles = sorted((read_profile(path) for path in paths), key=lambda p: (p[4], p[1]))
     if len({p[1].resolve().parent for p in profiles}) != len(profiles):
         raise ValueError("give only one cumulative snapshot per serving start")
+    if len({p[5] for p in profiles}) != 1:
+        raise ValueError("cannot combine profiles with different or unverified keep identities")
     newest = max(p[4] for p in profiles)
     total = [0] * (LAYERS * EXPERTS)
     sources = []
-    for matrix, path, digest, rounds, timestamp in profiles:
+    for matrix, path, digest, rounds, timestamp, _keep in profiles:
         weight = math.exp2(-(newest - timestamp) / (3600 * half_life_hours))
         # A fixed-point weight preserves full integer counts at weight 1 and rounds only
         # once after summing all sources. Use wide integers for intermediate products.
@@ -112,7 +135,7 @@ def merge_profiles(paths: list[Path], half_life_hours: float) -> tuple[list[int]
         for record, count in enumerate(matrix):
             total[record] += count * fixed_weight
         sources.extend(
-            (f"// {path}", f"//   {rounds} rounds, weight={weight:.6f}, SHA256={digest}")
+            (f"// {path}", f"//   {rounds} served rounds, weight={weight:.6f}, SHA256={digest}")
         )
     total = [(n + WEIGHT_SCALE // 2) // WEIGHT_SCALE for n in total]
     if max(total) > UINT64_MAX or not any(total):
