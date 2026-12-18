@@ -2,7 +2,7 @@
 
 // ninfer::ops - sqrt_softplus_route (include/ninfer/ops/sqrt_softplus_route.h).
 //
-// Mapping: one warp per column, eight columns per CTA; lane l holds experts l + 32 i (i < 7).
+// Mapping: one warp per column, eight columns per CTA; lane l holds experts l + 32 i (i < 10).
 // A masked warp skips a negative position uniformly before reading its logits. For a live column,
 // each of the K selection rounds is a warp argmax over (biased score, lower expert) with xor
 // shuffles; the winner's lane retires it. No shared memory.

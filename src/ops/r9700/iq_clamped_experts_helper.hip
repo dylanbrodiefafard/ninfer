@@ -1140,8 +1140,10 @@ __device__ __forceinline__ bool entry_active(std::int32_t expert, std::int32_t w
 constexpr int kGroupThreads = 1024;
 
 // One workgroup counts entries per expert and token. Wave 0 scans the expert counts and item
-// counts (lane l owns kExperts / kWave consecutive experts). Threads write item descriptors
-// in a workgroup-strided loop over the experts. Each active entry takes a position within its
+// counts (lane l owns ten consecutive experts at 320 capacity). Both the 256-thread
+// fused import and the standalone workgroup stride over the expert arrays; Split48 DMA
+// and compact Mapped calls use the same grouping without narrowing the I32 wire IDs.
+// Threads write item descriptors in a workgroup-strided loop over the experts. Each active entry takes a position within its
 // expert's range from an LDS cursor, so the order within an expert is arbitrary (see "Paths").
 template <int Threads>
 __device__ __forceinline__ void group_items(const Params& p, int n, const float* scales,
@@ -1249,6 +1251,10 @@ __global__ void __launch_bounds__(kGroupThreads) group_kernel(const Params p) {
 
 constexpr auto kIqScaleBytes = kHiddenGroups * sizeof(float);
 static_assert(kExpertActivationBytes == kHidden && kExpertMailboxDmaTokens - 1 <= kW8CallTokens);
+// Four group arrays, the gather order, and the packed scale rows in dynamic LDS must
+// fit one gfx1201 workgroup, including in the fused compact import at 320 experts.
+static_assert(sizeof(int) * (4 * kExperts + kRoutes * kW8CallTokens) +
+                  (kExpertMailboxDmaTokens - 1) * kIqScaleBytes <= 64 * 1024);
 
 // Below the request-DMA threshold, CTA 0 imports the route planes and stages the compact scale
 // rows in aligned dynamic LDS. Its workgroup barrier orders the route and scale writes before

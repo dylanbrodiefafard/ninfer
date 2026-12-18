@@ -1,5 +1,6 @@
 #include "ninfer/ops/bf16_projection.h"
 #include "ops/op_tester.h"
+#include "ops/sanitizer_scope.h"
 
 #include <cstdint>
 #include <exception>
@@ -122,10 +123,17 @@ int run_case(std::int32_t output_rows, std::int32_t input_rows, std::int32_t tok
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (require_cuda() != 0) { return 1; }
     try {
         int failures = 0;
+        if (sanitizer_scope(argc, argv)) {
+            // The wide router's small-T, exact-tile prefill, and tail prefill schedules.
+            for (const std::int32_t tokens : {1, 33, 128, 129}) {
+                failures += run_case(320, 5120, tokens, 1200U + static_cast<std::uint32_t>(tokens));
+            }
+            return failures == 0 ? 0 : 1;
+        }
         // Routes: the small-T MMA for T <= 48 (T = 1 too below 2560 rows; tiles of 16 tokens, and
         // 512/544 rows widen their CTAs above 32 tokens), the GEMV for T = 1 at 2560 and 10240
         // rows, and the GEMM beyond (128-token tiles; every T >= 2 at 10240 rows).
@@ -139,11 +147,11 @@ int main() {
         for (const std::int32_t tokens : {1, 2, 3, 4, 8, 15, 16, 20, 48, 49, 130}) {
             failures += run_case(10240, 2560, tokens, 991U + static_cast<std::uint32_t>(tokens));
         }
-        // DeepSeek-V4.1-Flash: [32|64|192|224|512, 5120] and [4096, 1280] in every small-T
+        // DeepSeek-V4.1-Flash: [32|64|192|224|320|512, 5120] and [4096, 1280] in every small-T
         // token-tile count, the 512-row wide schedule and the GEMM.
         for (const auto& [rows, input_rows] :
              {std::pair{32, 5120}, std::pair{64, 5120}, std::pair{192, 5120}, std::pair{224, 5120},
-              std::pair{512, 5120}, std::pair{4096, 1280}}) {
+              std::pair{320, 5120}, std::pair{512, 5120}, std::pair{4096, 1280}}) {
             for (const std::int32_t tokens : {1, 2, 16, 17, 33, 48, 49, 128, 200}) {
                 failures += run_case(rows, input_rows, tokens,
                                      29U * static_cast<std::uint32_t>(rows + tokens));

@@ -202,6 +202,9 @@ Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t se
     std::vector<int> ids(expert_count);
     for (int e = 0; e < expert_count; ++e) { ids[e] = e % kDistinct; }
     std::shuffle(ids.begin(), ids.end(), rng);
+    for (int e = 256; e < expert_count; ++e) {
+        if (ids[e] == ids[e - 256]) { ids[e] = (ids[e] + 1) % kDistinct; }
+    }
     std::vector<std::uint64_t> table(expert_count);
     std::vector<std::uint64_t> host_table(expert_count);
     void* host_device = nullptr;
@@ -737,7 +740,7 @@ void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t 
     const std::string pair_name =
         std::string(codec_name(pair.gate_up)) + "/" + codec_name(pair.down);
     std::printf("%s special cases\n", pair_name.c_str());
-    const int width        = routing == IqExpertRouting::Target ? 201 : 0;
+    const int width        = routing == IqExpertRouting::Target ? 309 : 0;
     const Bank bank        = make_bank(pair, routing, seed, random_experts(pair, seed), width);
     const int expert_count = bank.experts;
     const int route_count  = ops::iq_routing_routes(routing);

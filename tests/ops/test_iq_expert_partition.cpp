@@ -443,7 +443,7 @@ int check_route_counts(int tokens, int layers, int spread, std::mt19937_64& rng)
 
 int check_ragged_route_counts() {
     constexpr int kTokens = 3;
-    constexpr std::array<std::int32_t, 4> offsets{0, 193, 394, 592};
+    constexpr std::array<std::int32_t, 5> offsets{0, 193, 450, 759, 1079};
     constexpr int kLayers = static_cast<int>(offsets.size()) - 1;
     constexpr int kStride = kRoutes * kTokens + 6;
     std::vector<std::int32_t> ids(kStride * kLayers, 77);
@@ -459,7 +459,7 @@ int check_ragged_route_counts() {
                                 static_cast<std::ptrdiff_t>(t) * kRoutes;
             std::ranges::copy(row, ids.begin() + offset);
         }
-        // Duplicates and the out-of-range positive ID count once at this layer's last ID.
+        // Count each distinct live ID once, without writing into the following layer.
         for (const int id : {0, last, 9 + layer}) { want[offsets[layer] + id] += 2; }
     }
     DeviceArena arena(1U << 16);
@@ -476,7 +476,7 @@ int check_ragged_route_counts() {
     }
     test::cuda_synchronize();
     const bool ok = download<std::int64_t>(dcounts, counts.size()) == want;
-    std::printf("  %s ragged route counts (193/201/198, two rounds)\n", ok ? "PASS" : "FAIL");
+    std::printf("  %s ragged route counts (193/257/309/320, two rounds)\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 

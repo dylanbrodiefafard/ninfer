@@ -13,7 +13,9 @@ struct IqRankRoutes {
     static constexpr int kKeep       = kIqExpertRoutesPerToken;
     static constexpr int kCandidates = kGroups * kKeep;
     using Key                        = unsigned long long;
-    static_assert(kIqExpertsPerLayer % kWarpSize == 0 && kIqExpertsPerLayer <= 256);
+    static constexpr int kIdBits     = 9;
+    static constexpr int kIdMask     = (1 << kIdBits) - 1;
+    static_assert(kIqExpertsPerLayer % kWarpSize == 0 && kIqExpertsPerLayer <= kIdMask);
     static_assert(kKeep == 6);
 
     Key keys[kIqPairRouteMaxTokens][kGroups][kKeep];
@@ -29,7 +31,8 @@ __device__ __forceinline__ IqRankRoutes::Key iq_route_key(float biased, int expe
     const unsigned ordered = (bits & 0x7fffffffU) > 0x7f800000U
                                  ? 0U
                                  : bits ^ ((bits >> 31) != 0U ? 0xffffffffU : 0x80000000U);
-    return (static_cast<IqRankRoutes::Key>(ordered) << 8) | static_cast<unsigned>(255 - expert);
+    return (static_cast<IqRankRoutes::Key>(ordered) << IqRankRoutes::kIdBits) |
+           static_cast<unsigned>(IqRankRoutes::kIdMask - expert);
 }
 
 // Precondition: list has six decreasing keys. Find the number strictly greater than key.
@@ -48,7 +51,7 @@ __device__ __forceinline__ int iq_rank_in_shortlist(const IqRankRoutes::Key* lis
 // unbiased scores instead of staging a second candidate plane in shared memory. Scores are
 // stored by final rank. Warp synchronization gives the leader the scores for the original
 // ordered FP32 sum. Only that warp may read the selected routes before the caller synchronizes
-// the CTA. The input and shared planes have at most 8 * 224 elements, so 32-bit indices suffice.
+// the CTA. The input has at most 8 * 320 elements, so 32-bit indices suffice.
 __device__ __forceinline__ void iq_rank_routes(const float* logits, const float* bias, float scale,
                                                int tokens, int stride, int experts,
                                                IqRankRoutes& routes) {
@@ -89,7 +92,7 @@ __device__ __forceinline__ void iq_rank_routes(const float* logits, const float*
                 rank += iq_rank_in_shortlist(routes.keys[token][g], key);
             }
             if (rank < R::kKeep) {
-                const int expert                    = 255 - static_cast<int>(key & 255);
+                const int expert = R::kIdMask - static_cast<int>(key & R::kIdMask);
                 routes.ids[token * R::kKeep + rank] = expert;
                 routes.picked[token][rank] = sqrt_softplus_score(logits[token * stride + expert]);
             }

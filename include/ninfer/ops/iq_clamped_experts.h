@@ -21,12 +21,12 @@ inline constexpr std::int32_t kIqExpertsMaxTokens = 4096;
     return iq_routing_experts(routing) / 32;
 }
 
-// The target's per-layer bitset, U32 [7].
+// The target's per-layer bitset, U32 [10].
 inline constexpr std::int32_t kIqExpertMaskWords = iq_expert_mask_words(IqExpertRouting::Target);
 
 /**
  * One layer's (or DSpark stage's) routed experts as iq_clamped_experts reads them. The table's
- * extent E is the true width: 192–224 for Target or 64 for DSpark.
+ * extent E is the true width: 192–320 for Target or 64 for DSpark.
  *
  *   records  I64 [E] on the device, the U64 bit pattern of each expert's record address: a
  *            kIqRecordAlignment-aligned record (ninfer/ops/iq_expert_record.h) in device memory or
@@ -34,7 +34,7 @@ inline constexpr std::int32_t kIqExpertMaskWords = iq_expert_mask_words(IqExpert
  *            computed route names are not read.
  *   codecs   the codec pair: GGUF IQ codecs for Target routing, {Mxfp4, Mxfp4} for Dspark;
  *            passed by value, so a captured CUDA Graph keeps it.
- *   routing  the grouping geometry: Target (224-row capacity, 6 routes) or DSpark (64, 3).
+ *   routing  the grouping geometry: Target (320-row capacity, 6 routes) or DSpark (64, 3).
  *
  * Table and records are read on the device when the call executes and must not change until it
  * completes.

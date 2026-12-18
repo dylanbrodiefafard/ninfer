@@ -12,7 +12,7 @@
 
 namespace ninfer::ops {
 
-inline constexpr std::int32_t kSqrtSoftplusMaxExperts = 224;
+inline constexpr std::int32_t kSqrtSoftplusMaxExperts = 320;
 inline constexpr std::int32_t kSqrtSoftplusMaxTopK    = 8;
 
 /**
@@ -27,10 +27,10 @@ inline constexpr std::int32_t kSqrtSoftplusMaxTopK    = 8;
  *
  * The bias selects only: it does not enter the weights. Logits and bias have physical extent
  * S (logits [S,T], bias [S]); only the first E entries participate, where E is `true_width`
- * or S if `true_width` is zero. 1 <= E <= S <= 224, 1 <= K <= min(E, 8).
+ * or S if `true_width` is zero. 1 <= E <= S <= 320, 1 <= K <= min(E, 8).
  * ids I32 [K,T]; weights FP32 [K,T]; 1 <= T <= 2^20; every tensor contiguous and
  * 16-byte aligned, outputs disjoint from the inputs. DeepSeek-V4.1-Flash uses K = 6 and
- * route_scale = 1.5, with E = 192 or E = 193–201 in a 224-row bucket.
+ * route_scale = 1.5, with 192 packed rows or a true width in a 224- or 320-row bucket.
  *
  * `positions` is empty (all columns live) or device I32 [T], contiguous and 16-byte aligned.
  * For a negative position, the column's logits are not read and all K entries are

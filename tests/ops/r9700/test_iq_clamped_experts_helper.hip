@@ -189,6 +189,9 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
     std::vector<int> ids(width);
     for (int e = 0; e < width; ++e) { ids[e] = e % kDistinct; }
     std::shuffle(ids.begin(), ids.end(), rng);
+    for (int e = 256; e < width; ++e) {
+        if (ids[e] == ids[e - 256]) { ids[e] = (ids[e] + 1) % kDistinct; }
+    }
     std::vector<std::uint64_t> table(width);
     for (int e = 0; e < width; ++e) {
         bank.map[e] = ids[e];
@@ -851,7 +854,7 @@ void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& total
 
 // Publish a settled request from the host, then exercise the actual HIP import and compute
 // paths on either side of the Split48 DMA boundary. No padded record pointers are allocated.
-void check_compact_split48(Totals& totals) {
+void check_compact_mailbox(Totals& totals) {
     constexpr int kCapacity = static_cast<int>(kExpertMailboxDmaTokens);
     struct Packet {
         ExpertWireControl control;
@@ -886,23 +889,29 @@ void check_compact_split48(Totals& totals) {
     view.geometry.scale_bytes = kGroups * sizeof(float);
     view.geometry.result_bytes = kHidden * sizeof(std::uint16_t);
     view.ring = ExpertDecodeRing::Primary;
-    view.import_route = ExpertImportRoute::Split48;
     constexpr IqExpertCodecPair kPair{IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq1M};
     std::mt19937_64 rng(1214);
     DeviceCall dev(kCapacity);
     const HipStream stream;
-    for (const int width : {193, 201}) {
+    for (const int width : {193, 201, 257, 309, 320}) {
         const auto seed = static_cast<std::uint64_t>(width);
         const Bank bank = make_bank(kPair, seed, random_experts(kPair, seed), width);
         const ops::IqHelperExpertBank records{bank.table->as<std::uint64_t>(), bank.pair, width};
-        for (const int extent : {kCapacity - 1, kCapacity}) {
+        for (const auto& [route, extent] : {
+                 std::pair{ExpertImportRoute::Split48, kCapacity - 1},
+                 std::pair{ExpertImportRoute::Split48, kCapacity},
+                 std::pair{ExpertImportRoute::Mapped, kCapacity - 1},
+                 std::pair{ExpertImportRoute::Mapped, kCapacity}}) {
+            view.import_route = route;
             Call call;
             call.tokens = 5;
             fill_activations(call, rng);
             fill_uniform_routes(call, rng, {width - 1, 0, 7, 31, 129, 190});
             const auto n = static_cast<std::uint32_t>(call.tokens);
             const auto t = static_cast<std::uint32_t>(extent);
-            const auto sequence = static_cast<std::uint64_t>(2 * width + extent - (kCapacity - 1));
+            const auto sequence = static_cast<std::uint64_t>(
+                4 * width + 2 * static_cast<int>(route == ExpertImportRoute::Mapped) +
+                extent - (kCapacity - 1));
             host->control = {.sequence = sequence, .tokens = t, .first_tokens = 0};
             std::ranges::copy(call.codes, host->codes.begin());
             std::ranges::copy(call.scales, host->scales.begin());
@@ -938,13 +947,14 @@ void check_compact_split48(Totals& totals) {
             stream.synchronize();
             if (__atomic_load_n(&host->response.word, __ATOMIC_ACQUIRE) != word ||
                 host->failure.code != ExpertWireError::None) {
-                throw std::runtime_error("compact Split48 packet did not complete");
+                throw std::runtime_error("compact IQ packet did not complete");
             }
             const std::vector<std::uint16_t> y(host->partial.begin(), host->partial.end());
             Verdict v;
             check_rows(call, y, kCapacity, v);
             check_numeric(bank, call, y, sample_tokens(call.tokens, call.tokens), v);
-            report(totals, "Split48 width=" + std::to_string(width) + " T=" + std::to_string(t), v);
+            const std::string path = route == ExpertImportRoute::Split48 ? "Split48" : "Mapped";
+            report(totals, path + " width=" + std::to_string(width) + " T=" + std::to_string(t), v);
         }
     }
 }
@@ -994,7 +1004,7 @@ int main(int argc, char** argv) {
                 run_artifact_layer(reader, layer, totals, &flag);
             }
         } else {
-            check_compact_split48(totals);
+            check_compact_mailbox(totals);
             std::uint64_t seed = 20261129;
             for (const IqExpertCodecPair& pair : pairs) { run_pair(pair, seed++, totals, &flag); }
         }

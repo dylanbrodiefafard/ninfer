@@ -164,12 +164,15 @@ int main(int argc, char** argv) {
         failures += run(192, 6, 20, 81U, true);
         failures += run(193, 6, 16, 87U, true, 224);
         failures += run(201, 6, 1, 88U, false, 224, true);
+        failures += run(257, 6, 1, 89U, false, 320, true);
+        failures += run(309, 6, 48, 90U, true, 320);
         if (!sanitizer_scope(argc, argv)) {
             failures += run(192, 6, 1, 82U, false);
             failures += run(192, 6, 4096, 83U, false);
             failures += run(128, 3, 77, 84U, true);
             failures += run(200, 8, 33, 85U, false); // E not a multiple of 32, the largest K
             failures += run(201, 6, 48, 86U, true, 224);
+            failures += run(320, 6, 128, 91U, true);
         }
     } catch (const std::exception& error) {
         std::cerr << "sqrt_softplus_route: " << error.what() << '\n';

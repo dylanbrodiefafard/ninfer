@@ -147,7 +147,8 @@ void publish_pair(const I8G32Activation& x, const Tensor& expert_ids, const Tens
     if (router != nullptr) {
         require(tokens <= kIqPairRouteMaxTokens, kOp, "T must be in [1,8]");
         const auto stride = router->logits.ne[0];
-        require((stride == kIqCoreExpertsPerLayer || stride == kIqExpertsPerLayer) &&
+        require((stride == kIqCoreExpertsPerLayer || stride == kIqCodeExpertsPerLayer ||
+                 stride == kIqExpertsPerLayer) &&
                     router->width >= kIqCoreExpertsPerLayer && router->width <= stride &&
                     is_tensor(router->logits, DType::FP32, stride, tokens) &&
                     is_tensor(router->bias, DType::FP32, stride, 1) && std::isfinite(router->scale),
@@ -414,9 +415,10 @@ void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream
                     is_tensor(counts, DType::I64, stride, 1) && !overlaps(counts, offsets),
                 kOp, "invalid compact I64 counts or I32 layer offsets");
     } else {
-        require((stride == kIqCoreExpertsPerLayer || stride == kIqExpertsPerLayer) &&
+        require((stride == kIqCoreExpertsPerLayer || stride == kIqCodeExpertsPerLayer ||
+                 stride == kIqExpertsPerLayer) &&
                     is_tensor(counts, DType::I64, stride, layers),
-                kOp, "counts must be aligned contiguous I64 [192,L] or [224,L]");
+                kOp, "counts must be aligned contiguous I64 [192,L], [224,L] or [320,L]");
     }
     const auto ids_begin = reinterpret_cast<std::uintptr_t>(expert_ids.data);
     const auto ids_end =

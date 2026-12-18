@@ -57,6 +57,7 @@ Usage usage(std::span<const Column> routes, const Owners& serving, const Copies&
     for (const auto& column : routes) {
         std::array<bool, 3> sides{};
         for (const int id : column) {
+            if (id == ops::kInactiveExpertRoute) { continue; }
             const auto e    = static_cast<std::size_t>(std::clamp(id, 0, kExperts - 1));
             const auto side = static_cast<std::size_t>(serving[e]);
             if (!seen[e]) {
@@ -79,12 +80,14 @@ Owners oracle(std::span<const Column> routes, const Owners& durable, const Copie
               const ops::IqPairRoundCost& cost) {
     const auto score = [&](const Usage& u) {
         const auto time = [&](std::size_t s, const ops::IqPairRoundCost::Side& price) {
-            return price.record_ns * u.distinct[s] + price.column_ns * u.reached[s] +
+            return std::uint64_t{price.record_ns} * u.distinct[s] +
+                   std::uint64_t{price.column_ns} * u.reached[s] +
                    (u.reached[s] == 0 ? 0U : price.fixed_ns);
         };
-        return std::max({cost.primary.record_ns * u.distinct[0] + cost.primary.fixed_ns +
-                             cost.primary.column_ns * (u.reached[1] + u.reached[2]) +
-                             cost.host_extra_record_ns * u.mapped,
+        return std::max({std::uint64_t{cost.primary.record_ns} * u.distinct[0] +
+                             cost.primary.fixed_ns +
+                             std::uint64_t{cost.primary.column_ns} * (u.reached[1] + u.reached[2]) +
+                             std::uint64_t{cost.host_extra_record_ns} * u.mapped,
                          time(1, cost.hot), time(2, cost.cold)});
     };
     const auto base = usage(routes, durable, mirror);
@@ -152,7 +155,8 @@ Partition run_host(std::span<const Column> routes, const Eligibility& eligibilit
     for (std::size_t c = 0; c < routes.size(); ++c) {
         const auto bit = std::uint32_t{1} << (c % 32);
         for (const int id : routes[c]) {
-            const auto e  = impl::clamp_id(id);
+            const auto e = impl::clamp_id(id);
+            if (e == ops::kInactiveExpertRoute) { continue; }
             auto& columns = round.columns[e][c / 32];
             if ((columns & bit) != 0) { continue; }
             columns |= bit;
@@ -164,7 +168,7 @@ Partition run_host(std::span<const Column> routes, const Eligibility& eligibilit
             if (round.degree[bank][c] == 1) { round.single[bank][c / 32] |= bit; }
         }
     }
-    std::vector<std::uint32_t> keys;
+    std::vector<impl::Key> keys;
     for (int e = 0; e < kExperts; ++e) {
         const auto& columns = round.columns[e];
         if (std::ranges::all_of(columns, [](auto word) { return word == 0; })) { continue; }
@@ -208,6 +212,7 @@ void check_consumers(std::span<const Column> routes, const Partition& partition,
     for (const auto& column : routes) {
         std::array<bool, 2> mock_join{}, want_join{};
         for (const int id : column) {
+            if (id == ops::kInactiveExpertRoute) { continue; }
             const auto e     = static_cast<std::size_t>(std::clamp(id, 0, kExperts - 1));
             const auto sides = selected(e);
             require(std::ranges::count(sides, true) == 1, "packet/local double or omitted route");
@@ -330,6 +335,27 @@ void check(bool cpu) {
     require(run(local_column, Owners{}, copies, offload_cost) == wanted,
             "dispatch must use link cost rather than a preferred helper label");
 
+    // Equal high-ID moves need all nine tie bits; both reach 128 new columns at the
+    // maximum wire cost. Primary→Cold keys exceed 32 bits and must precede sentinels.
+    copies                      = {};
+    copies.from_primary[1][255] = copies.from_primary[1][319] = true;
+    std::array<Column, ops::kIqPartitionMaxTokens> wide{};
+    wide.fill({319, 255, 256, 257, 258, ops::kInactiveExpertRoute});
+    constexpr ops::IqPairRoundCost max_wire{
+        .primary = {ops::kIqPairMaxServiceNs, 1, ops::kIqPairMaxServiceNs},
+        .hot     = {1, 1, 0},
+        .cold    = {2'000'000 / 4, ops::kIqPairMaxColumnNs, 0}};
+    wanted      = {};
+    wanted[255] = wanted[319] = 2;
+    require(run(wide, Owners{}, copies, max_wire) == wanted,
+            "wide keys must survive the maximum-column-cost prefix walk");
+    auto tie_cost             = max_wire;
+    tie_cost.cold.record_ns   = ops::kIqPairMaxServiceNs;
+    tie_cost.primary.fixed_ns = 0;
+    wanted[319]               = 0;
+    require(run(wide, Owners{}, copies, tie_cost) == wanted,
+            "equal wire deltas must prefer 255 over 319 without truncating either ID");
+
     for (const int width : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 47, 48, 96, 128}) {
         std::vector<Column> routes(static_cast<std::size_t>(width));
         for (int trial = 0; trial < 16; ++trial) {
@@ -347,7 +373,9 @@ void check(bool cpu) {
             for (auto& column : routes) {
                 for (int& e : column) {
                     // Mix wide incidence, duplicates and clamped expert IDs.
-                    e = static_cast<int>(rng() % (trial % 2 == 0 ? 36U : 200U)) - 4;
+                    e = static_cast<int>(
+                            rng() % (trial % 2 == 0 ? 36U : static_cast<unsigned>(kExperts + 8))) -
+                        4;
                 }
             }
             const ops::IqPairRoundCost cost{.primary = {6500, 617, 17'000},

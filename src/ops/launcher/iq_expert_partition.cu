@@ -25,12 +25,12 @@ constexpr int kPairKeys        = 2 * kIqExpertsPerLayer;
 // One thread per column and one warp per 32-column reach word on the 128-thread route.
 static_assert(kPairThreads >= kIqPartitionMaxTokens && kPairThreads / 32 >= iq_pair::kColumnWords);
 
-// One CTA computes the assignment for at most 128 columns and 224 experts. A thread gathers one
+// One CTA computes the assignment for at most 128 columns and 320 experts. A thread gathers one
 // column's routes into shared per-expert incidence masks, and warp ballots form each bank's column
 // reach. After a block barrier, threads rank active mirrored experts from those masks. The
 // block sorts both possible move keys per expert together; lane 0 scans them and emits
-// the three 16-byte-aligned mask planes. The sort pads the block's excess keys
-// with sentinels; the prefix scan sees only the first 448. No pass rereads the route array.
+// the three 16-byte-aligned mask planes. The sort pads excess keys with sentinels;
+// the prefix scan sees only the first two keys per expert. No pass rereads the route array.
 template <int kThreads>
 __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
                                       const std::uint32_t* __restrict__ eligibility,
@@ -38,10 +38,10 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
                                       int tokens) {
     namespace pair               = iq_pair;
     constexpr int kKeysPerThread = (kPairKeys + kThreads - 1) / kThreads;
-    using Sort                   = cub::BlockRadixSort<std::uint32_t, kThreads, kKeysPerThread>;
+    using Sort                   = cub::BlockRadixSort<pair::Key, kThreads, kKeysPerThread>;
     __shared__ typename Sort::TempStorage sort;
     __shared__ pair::Round round;
-    __shared__ std::uint32_t sorted[kPairKeys];
+    __shared__ pair::Key sorted[kPairKeys];
     __shared__ std::uint8_t remaining[kIqPartitionMaxTokens];
     const int thread = static_cast<int>(threadIdx.x);
     const int lane   = thread % 32;
@@ -70,7 +70,7 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
 #pragma unroll
             for (int p = 0; p < j; ++p) { fresh &= visited[p] != expert; }
             visited[j] = expert;
-            if (fresh) {
+            if (fresh && expert != kInactiveExpertRoute) {
                 atomicOr(&round.columns[expert][warp], std::uint32_t{1} << lane);
                 const int side = pair::owner(eligibility, expert);
                 if (side != 0) { ++degree[side - 1]; }
@@ -90,7 +90,7 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
         }
     }
     __syncthreads();
-    std::uint32_t keys[kKeysPerThread];
+    pair::Key keys[kKeysPerThread];
     bool mirrored = false;
 #pragma unroll
     for (int i = 0; i < kKeysPerThread; ++i) {
@@ -125,7 +125,7 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
         return;
     }
     // The all-ones sentinel follows every valid key (iq_pair's key bound).
-    Sort(sort).SortBlockedToStriped(keys);
+    Sort(sort).SortBlockedToStriped(keys, 0, pair::kKeyBits);
     for (int i = 0; i < kKeysPerThread; ++i) {
         const auto index = static_cast<unsigned>(i * kThreads) + threadIdx.x;
         if (index < kPairKeys) { sorted[index] = keys[i]; }
@@ -249,7 +249,8 @@ __global__ void __launch_bounds__(kThreads)
 
     const std::uint32_t* excluded = request.excluded;
     if constexpr (kMirrors) {
-        __shared__ std::uint32_t partition[kIqPairPartitionPlanes * kIqPairMaskStrideWords];
+        alignas(16)
+            __shared__ std::uint32_t partition[kIqPairPartitionPlanes * kIqPairMaskStrideWords];
         select_pair_partition<kThreads>(ids, publish.eligibility, publish.cost, partition, tokens);
         __syncthreads();
         if (blockIdx.x == 0 && thread < IqPartition::kMaskWords) {
@@ -271,7 +272,9 @@ __global__ void __launch_bounds__(kThreads)
             const int id     = ids[thread * kIqExpertRoutesPerToken + i];
             const int expert = kRank ? id : iq_pair::clamp_id(id);
             routes[i]        = expert;
-            owned |= !iq_pair::contains(excluded, expert) ? (1U << i) : 0U;
+            owned |= expert != kInactiveExpertRoute && !iq_pair::contains(excluded, expert)
+                         ? (1U << i)
+                         : 0U;
         }
     }
     if (warp < kBallotWords) {
@@ -621,9 +624,9 @@ void iq_expert_prefill_activation_launch(const std::int8_t* codes, std::int64_t 
 namespace {
 
 // CTA l marks layer l's routed experts in a shared bitset (atomicOr); after a block barrier,
-// thread e adds one to counts[l][e] when bit e is set. Entry indices stay below 6 * 4096.
+// threads stride over expert IDs and increment counts[l][e] when bit e is set.
+// Entry indices stay below 6 * 4096.
 constexpr int kRouteCountThreads = 256;
-static_assert(kRouteCountThreads >= kIqExpertsPerLayer);
 
 __global__ void __launch_bounds__(kRouteCountThreads)
     route_count_kernel(const std::int32_t* expert_ids, std::int64_t layer_stride, int entries,
@@ -638,13 +641,12 @@ __global__ void __launch_bounds__(kRouteCountThreads)
         if (expert >= 0) { atomicOr(&routed[expert / 32], 1U << (expert % 32)); }
     }
     __syncthreads();
-    const int expert = static_cast<int>(threadIdx.x);
-    const int first  = offsets != nullptr ? offsets[layer] : layer * stride;
-    const int end    = offsets != nullptr ? offsets[layer + 1] : first + stride;
-    if (expert < kIqExpertsPerLayer && first >= 0 && first <= end &&
-        (offsets == nullptr || end <= stride) && expert < end - first &&
-        ((routed[expert / 32] >> (expert % 32)) & 1U) != 0U) {
-        counts[first + expert] += 1;
+    const int first = offsets != nullptr ? offsets[layer] : layer * stride;
+    const int end   = offsets != nullptr ? offsets[layer + 1] : first + stride;
+    if (first < 0 || first > end || (offsets != nullptr && end > stride)) { return; }
+    for (int expert = static_cast<int>(threadIdx.x);
+         expert < kIqExpertsPerLayer && expert < end - first; expert += kRouteCountThreads) {
+        if (((routed[expert / 32] >> (expert % 32)) & 1U) != 0U) { ++counts[first + expert]; }
     }
 }
 

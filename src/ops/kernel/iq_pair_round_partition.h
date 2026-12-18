@@ -18,11 +18,22 @@ namespace ninfer::ops::detail::iq_pair {
 
 inline constexpr int kColumnWords = kIqPartitionMaxTokens / 32;
 inline constexpr int kStride      = kIqPairMaskStrideWords;
-inline constexpr auto kUnusedKey  = std::numeric_limits<std::uint32_t>::max();
-// Helper-to-helper deltas are signed; directions involving Primary are one-sided. Give
-// the former two buckets each so every exact delta and expert ID fit a 32-bit sort key.
+using Key                         = std::uint64_t;
+inline constexpr int kIdBits      = 9;
+inline constexpr Key kIdMask      = (Key{1} << kIdBits) - 1;
+inline constexpr int kKeyBits     = 33;
+inline constexpr Key kUnusedKey   = (Key{1} << kKeyBits) - 1;
+// Each mirror move adds or removes at most T columns. Helper-to-helper deltas are
+// signed; directions involving Primary are one-sided. Two buckets per signed direction
+// and one per one-sided direction preserve exact deltas and leave the sentinel last.
 inline constexpr int kDeltaSpan = 1 + kIqPartitionMaxTokens * kIqPairMaxColumnNs;
-static_assert((8U * kDeltaSpan - 1U) < (1U << 24) && kIqExpertsPerLayer <= 256);
+static_assert(kIqExpertsPerLayer <= (Key{1} << kIdBits));
+static_assert((Key{8} * kDeltaSpan << kIdBits) <= kUnusedKey);
+// Primary bounds either helper: at most E reads, E mapped surcharges, one fixed
+// cost, and both banks reaching every column. Even this bound fits in uint32_t.
+static_assert((2ULL * kIqExpertsPerLayer + 1) * kIqPairMaxServiceNs +
+                  2ULL * kIqPartitionMaxTokens * kIqPairMaxColumnNs <=
+              std::numeric_limits<std::uint32_t>::max());
 
 // Column incidence is exact even when the same expert occurs twice in a single column.
 struct Round {
@@ -63,6 +74,7 @@ struct Prefix {
 }
 
 [[nodiscard]] NINFER_IQ_PAIR_HD inline int clamp_id(int id) {
+    if (id == kInactiveExpertRoute) { return kInactiveExpertRoute; }
     return id < 0 ? 0 : (id >= kIqExpertsPerLayer ? kIqExpertsPerLayer - 1 : id);
 }
 
@@ -91,22 +103,22 @@ helper_cost(const IqPairRoundCost& cost, int bank) {
     return direction < 4 ? 0 : direction - 3;
 }
 
-[[nodiscard]] NINFER_IQ_PAIR_HD inline std::uint32_t direction_begin(int direction) {
+[[nodiscard]] NINFER_IQ_PAIR_HD inline Key direction_begin(int direction) {
     const int bucket = direction < 2 ? 2 * direction : direction + 2;
-    return static_cast<std::uint32_t>(bucket * kDeltaSpan) << 8;
+    return (static_cast<Key>(bucket) * kDeltaSpan) << kIdBits;
 }
 
-[[nodiscard]] NINFER_IQ_PAIR_HD inline int direction_of(std::uint32_t key) {
-    const int bucket = static_cast<int>((key >> 8) / kDeltaSpan);
+[[nodiscard]] NINFER_IQ_PAIR_HD inline int direction_of(Key key) {
+    const int bucket = static_cast<int>((key >> kIdBits) / kDeltaSpan);
     return bucket < 4 ? bucket / 2 : bucket - 2;
 }
 
-// At most two keys per active expert. The high bits group the directions; the low byte
-// resolves equal wire deltas by ID.
-[[nodiscard]] NINFER_IQ_PAIR_HD inline std::uint32_t candidate(const Round& round,
-                                                               const std::uint32_t* eligibility,
-                                                               const IqPairRoundCost& cost,
-                                                               int expert, int side, bool second) {
+// At most two keys per active expert. The high bits group the directions; the low nine
+// resolve equal wire deltas by ID.
+[[nodiscard]] NINFER_IQ_PAIR_HD inline Key candidate(const Round& round,
+                                                     const std::uint32_t* eligibility,
+                                                     const IqPairRoundCost& cost, int expert,
+                                                     int side, bool second) {
     const int dir   = side == 0 ? 4 + static_cast<int>(second) : side - 1 + 2 * second;
     const int dst   = destination(dir) - 1;
     const int src   = side - 1;
@@ -122,8 +134,7 @@ helper_cost(const IqPairRoundCost& cost, int bank) {
     const int delta = (dst >= 0 ? added * static_cast<int>(helper_cost(cost, dst).column_ns) : 0) -
                       (src >= 0 ? removed * static_cast<int>(helper_cost(cost, src).column_ns) : 0);
     const int rank  = (dir < 4 ? kDeltaSpan - 1 : 0) + delta;
-    return (direction_begin(dir) + (static_cast<std::uint32_t>(rank) << 8)) |
-           static_cast<std::uint32_t>(expert);
+    return (direction_begin(dir) + (static_cast<Key>(rank) << kIdBits)) | static_cast<Key>(expert);
 }
 
 [[nodiscard]] NINFER_IQ_PAIR_HD inline std::uint32_t score(const IqPairRoundCost& cost,
@@ -145,7 +156,7 @@ helper_cost(const IqPairRoundCost& cost, int bank) {
 // Walk each sorted direction from the durable baseline. Each removed incidence decrements one
 // column's remaining source degree; destination columns need only a union. Each incidence is
 // visited at most once after sorting. The caller supplies scratch for the source degrees.
-[[nodiscard]] NINFER_IQ_PAIR_HD inline Prefix choose(const Round& round, const std::uint32_t* keys,
+[[nodiscard]] NINFER_IQ_PAIR_HD inline Prefix choose(const Round& round, const Key* keys,
                                                      int key_count, const IqPairRoundCost& cost,
                                                      std::uint8_t* remaining, int tokens) {
     std::uint32_t original[2]{};
@@ -175,7 +186,7 @@ helper_cost(const IqPairRoundCost& cost, int bank) {
             for (int col = 0; col < tokens; ++col) { remaining[col] = round.degree[src - 1][col]; }
         }
         do {
-            const auto expert = keys[next] & 255U;
+            const auto expert = keys[next] & kIdMask;
             --active[src];
             ++active[dst];
             for (int word = 0; word < kColumnWords; ++word) {
@@ -202,9 +213,8 @@ helper_cost(const IqPairRoundCost& cost, int bank) {
     return best;
 }
 
-NINFER_IQ_PAIR_HD inline void write_partition(const std::uint32_t* eligibility,
-                                              const std::uint32_t* keys, Prefix best,
-                                              std::uint32_t* partition) {
+NINFER_IQ_PAIR_HD inline void write_partition(const std::uint32_t* eligibility, const Key* keys,
+                                              Prefix best, std::uint32_t* partition) {
     for (int word = 0; word < kStride; ++word) {
         const bool valid              = word < kIqExpertsPerLayer / 32;
         const auto hot                = valid ? ~eligibility[word] : 0U;
@@ -218,7 +228,7 @@ NINFER_IQ_PAIR_HD inline void write_partition(const std::uint32_t* eligibility,
     const auto src = source(dir);
     const auto dst = destination(dir);
     for (int k = best.begin; k < best.begin + best.count; ++k) {
-        const auto expert = keys[k] & 255U;
+        const auto expert = keys[k] & kIdMask;
         const auto word   = expert / 32;
         const auto bit    = std::uint32_t{1} << (expert % 32);
         // The primary plane is inclusion; helper planes are exclusion.
