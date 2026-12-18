@@ -2214,6 +2214,21 @@ void Program::write_route_profile(bool force) {
             profile.source_ids[layer].push_back(ref.source_id);
         }
     }
+    if (inventory.profiled && options_.expert_helper_pcis.size() == 2 &&
+        options_.expert_residency == eo::ExpertResidencyMode::Static &&
+        !options_.expert_flex_mirrors) {
+        const auto& placement = experts_->plan();
+        std::uint64_t digest  = 0xcbf29ce484222325ULL;
+        for (std::size_t record = 0; record < placement.tiers.size(); ++record) {
+            auto sides = static_cast<unsigned>(placement.tiers[record]);
+            for (std::size_t bank = 0; bank < placement.mirrors.size(); ++bank) {
+                const auto& mirrors = placement.mirrors[bank];
+                if (!mirrors.empty() && mirrors[record]) { sides |= 4U << bank; }
+            }
+            digest = (digest ^ sides) * 0x100000001b3ULL;
+        }
+        profile.static_placement_digest = digest;
+    }
     profile.rounds = route_profile_rounds_;
     profile.decode_lookups.assign(counts.begin(), counts.end());
     // One codec entry for all IQ records (each layer's codecs). A miss is a lookup of a record in

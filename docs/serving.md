@@ -1140,10 +1140,14 @@ curl http://127.0.0.1:8080/v1/models \
 verification round, not token assignments; prefill is excluded and rejected proposals count.
 Its version-1 JSON contains `identity: {model_id, weights_id}`, `uptime_s`, `rounds`,
 `codecs` (per record codec class: `{decode_lookups, decode_misses}`), `hit_rate`, `miss_bytes`, and
-integer `decode_lookups[layers][experts]` in layer-major order. The identity fixes the shape and
-codecs: Flash-Next writes `codecs: {nvfp4, f3g32}` and `decode_lookups[48][512]`;
-DeepSeek-V4.1-Flash writes `codecs: {iq}` (all IQ records, whatever each layer's codecs) and
-`decode_lookups[40][192]` over its kept experts. Its misses are lookups of records in the pinned
+integer `decode_lookups` in layer-major order. Flash-Next writes `codecs: {nvfp4, f3g32}` and
+`decode_lookups[48][512]`. DeepSeek-V4.1-Flash writes `codecs: {iq}` (all IQ records, regardless
+of layer codec), `checkpoint`, `expert_profile`, and `source_ids` in the same order as the counts.
+It writes 40 layers of 192 counts for `native` and `cal1`, and 40 ragged layers of 193–201 counts
+for `code`, excluding router padding. The profiled inventory with a static helper pair and no
+flex mirrors also reports a `static_placement_digest` (a decimal string over durable owners and
+both banks' mirror membership in local row order). Compare it only with the same ordered keep
+and helper roles. DeepSeek misses are lookups of records in the pinned
 host tail: exact with static residency; with adaptive residency each movement epoch's lookups are
 attributed by the record's location when the epoch is serviced, so only the lookups around a move
 are attributed approximately. The rest of this paragraph describes Flash-Next.

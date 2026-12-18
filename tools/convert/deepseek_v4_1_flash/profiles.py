@@ -150,17 +150,19 @@ def validate_profile_directory(artifact: Artifact) -> None:
         for spec in specs:
             if object_spec(artifact.find(spec.name)) != spec:
                 raise ValueError(f"{spec.name}: invalid descriptor")
-        ids = np.frombuffer(artifact.payload(specs[0].name), "<i4")
-        rows = np.frombuffer(artifact.payload(specs[1].name), "<i4").reshape(-1, 3)
+        ids = np.frombuffer(bytes(artifact.payload(specs[0].name)), "<i4")
+        rows = np.frombuffer(bytes(artifact.payload(specs[1].name)), "<i4").reshape(-1, 3)
         extra, expected = directory_rows(keep, rows[:, 0].tolist())
         if not np.array_equal(ids, extra) or not np.array_equal(rows, expected):
             raise ValueError(f"layer {layer}: inconsistent physical slots and router rows")
         ordered.append(rows[:, 0])
         for spec, part in zip(specs[2:4], ("gate", "bias"), strict=True):
             dtype = "<u2" if part == "gate" else "<u4"
-            target = np.frombuffer(artifact.payload(spec.name), dtype).reshape(CODE_STRIDE, -1)
+            target = np.frombuffer(bytes(artifact.payload(spec.name)), dtype).reshape(
+                CODE_STRIDE, -1
+            )
             original = np.frombuffer(
-                artifact.payload(layer_prefix(layer) + "router/" + part), dtype
+                bytes(artifact.payload(layer_prefix(layer) + "router/" + part)), dtype
             ).reshape(EXPERTS, -1)
             live = rows[:, 1] < EXPERTS
             if (

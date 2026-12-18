@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import subprocess
@@ -16,6 +15,7 @@ import torch
 
 from tools.artifact.container import Artifact, ArtifactWriter
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane
+from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import RECIPE
 
 from .append_dspark import inventory as dspark_inventory
 from .convert import check_block_scales, gate_up_lane_plane
@@ -32,28 +32,36 @@ from .profiles import (
     validate_profile_directory,
 )
 
-RECIPE = "1214-v4-code-counted-llama-collector-unweighted-down-v1"
-INDEX = "model.safetensors.index.json"
 MIN_EXPERT_ROWS = 32
 
 
-def sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def validate_receipt(receipt, source, keep, imatrix, audit):
-    if receipt != {
-        "recipe": RECIPE,
-        "checkpoint": "1214",
-        "source_index_sha256": sha256(source / INDEX),
-        "audit_receipt_sha256": sha256(audit),
-        "imatrix_sha256": sha256(imatrix),
-        "kept_experts": keep,
-    }:
-        raise ValueError(
-            "importance receipt does not bind the checkpoint, code IDs, audit and bytes"
+def audited_row_count(args, keep):
+    worker = (
+        Path(__file__).resolve().parents[2] / "reference/deepseek_v4_1_flash/extras_audit_1214.py"
+    )
+    authority = Path(__file__).resolve().parents[4] / "deepseek-1214-measure"
+    return int(
+        subprocess.check_output(
+            [
+                str(authority / "out/tmp-measure/.venv/bin/python3.11"),
+                str(worker),
+                *(
+                    str(p.absolute())
+                    for p in (
+                        args.audit_receipt,
+                        args.source,
+                        args.manifest,
+                        args.imatrix,
+                        args.receipt,
+                    )
+                ),
+            ],
+            cwd=authority,
+            env={**os.environ, "PYTHONPATH": str(authority)},
+            input=json.dumps(keep),
+            text=True,
         )
+    )
 
 
 def routed_importance(tensors, name, columns, keep, extras):
@@ -82,16 +90,26 @@ def routed_importance(tensors, name, columns, keep, extras):
 
 
 def select_imatrix(reader, layer, keep, extras, path):
-    if reader.fields["general.architecture"].contents() != "imatrix":
-        raise ValueError("expected collector GGUF importance statistics")
     tensors = {t.name: t for t in reader.tensors}
     writer = gguf.GGUFWriter(path=None, arch="imatrix")
     writer.add_array("imatrix.datasets", [RECIPE])
     writer.add_uint32("imatrix.chunk_count", 1)
-    writer.add_uint32("imatrix.chunk_size", reader.fields["imatrix.chunk_size"].contents())
+    counted_rows = reader.fields["imatrix.chunk_size"].contents()
+    writer.add_uint32("imatrix.chunk_size", counted_rows)
+    support = None
     for name, (_, dims) in layer_spec(layer, len(extras), False).items():
         if name.endswith("_exps.weight"):
             square, counts = routed_importance(tensors, name, dims[0], keep, extras)
+            full_counts = tensors[name + ".counts"].data
+            if (
+                not np.isfinite(full_counts).all()
+                or (full_counts < 0).any()
+                or np.any(full_counts != np.floor(full_counts))
+                or full_counts.sum(dtype=np.float64) != 6 * counted_rows
+                or (support is not None and not np.array_equal(full_counts, support))
+            ):
+                raise ValueError(f"{name}: support does not match the audited six-route population")
+            support = full_counts
             writer.add_tensor(name + ".in_sum2", square if len(extras) > 1 else square[0])
             writer.add_tensor(name + ".counts", counts)
     write(writer, path)
@@ -161,15 +179,23 @@ def legacy_specs(artifact):
 
 def chunks(payload):
     for start in range(0, len(payload), 16 << 20):
-        yield payload[start : start + (16 << 20)]
+        # The writer can retain its current chunk in an exception traceback.
+        yield payload[start : start + (16 << 20)].tobytes()
 
 
 def pack(args):
     if args.out.exists():
         raise FileExistsError(args.out)
     keep = read_code_keep(args.keep)
-    receipt = json.loads(args.receipt.read_text())
-    validate_receipt(receipt, args.source, keep, args.imatrix, args.audit_receipt)
+    counted_rows = audited_row_count(args, keep)
+    reader = gguf.GGUFReader(args.imatrix)
+    if (
+        reader.fields["general.architecture"].contents() != "imatrix"
+        or reader.fields["imatrix.datasets"].contents() != [RECIPE]
+        or reader.fields["imatrix.chunk_count"].contents() != 1
+        or reader.fields["imatrix.chunk_size"].contents() != counted_rows
+    ):
+        raise ValueError("imatrix metadata does not describe the audited collection")
     if (
         subprocess.check_output(["git", "-C", LLAMA, "rev-parse", "HEAD"], text=True).strip() != PIN
         or args.quantizer.resolve() != (LLAMA / "build-cpu/bin/llama-quantize").resolve()
@@ -177,42 +203,50 @@ def pack(args):
         raise ValueError(f"code extras require the cal1 CPU quantizer at {PIN}")
     torch.set_num_threads(args.threads)
     native = Source(args.source)
-    reader = gguf.GGUFReader(args.imatrix)
-    with (
-        Artifact.open(args.base) as base,
-        tempfile.TemporaryDirectory(prefix="1214-code-", dir=args.out.parent) as tmp,
-    ):
-        work = Path(tmp)
-        core = core_keep(base)
-        specs = legacy_specs(base)
-        new = [spec for layer in range(LAYERS) for spec in profile_specs(layer)]
-        output = work / "assembled.ninfer"
-        with ArtifactWriter(output, base.identity, specs + new) as writer:
-            for spec in specs:
-                writer.write(spec.name, chunks(base.payload(spec.name)))
-            for layer, ids in enumerate(keep):
-                extra, rows = directory_rows(core[layer], ids)
-                specs = profile_specs(layer)
-                path = work / "importance.gguf"
-                select_imatrix(reader, layer, ids, extra, path)
-                part = convert_layer(
-                    args,
-                    native,
-                    layer,
-                    extra,
-                    work,
-                    False,
-                    work / "metadata.gguf",
-                    imatrix=path,
-                    routed_only=True,
-                )
-                path.unlink()
-                writer.write(specs[0].name, np.asarray(extra, dtype="<i4").tobytes())
-                writer.write(specs[1].name, rows.tobytes())
-                for spec, name in zip(specs[2:4], ("gate", "bias"), strict=True):
-                    data = router_payload(native, layer, ids, name)
-                    width = data.dtype.itemsize * (HIDDEN if name == "gate" else 1)
-                    baseline = base.payload(layer_prefix(layer) + "router/" + name)
+    with tempfile.TemporaryDirectory(prefix="1214-code-", dir=args.out.parent) as tmp:
+        output = Path(tmp) / "assembled.ninfer"
+        with Artifact.open(args.base) as base:
+            assemble(args, base, native, reader, keep, output)
+        with Artifact.open(output) as assembled:
+            validate_profile_directory(assembled)
+        os.link(output, args.out)  # Atomic create-only publication, on the same filesystem.
+
+
+def assemble(args, base, native, reader, keep, output):
+    work = output.parent
+    core = core_keep(base)
+    specs = legacy_specs(base)
+    new = [spec for layer in range(LAYERS) for spec in profile_specs(layer)]
+    selections = []
+    for layer, ids in enumerate(keep):
+        extra, rows = directory_rows(core[layer], ids)
+        path = work / f"importance-{layer}.gguf"
+        select_imatrix(reader, layer, ids, extra, path)
+        selections.append((ids, extra, rows, path))
+    with ArtifactWriter(output, base.identity, specs + new) as writer:
+        for spec in specs:
+            with base.payload(spec.name) as payload:
+                writer.write(spec.name, chunks(payload))
+        for layer, (ids, extra, rows, path) in enumerate(selections):
+            specs = profile_specs(layer)
+            part = convert_layer(
+                args,
+                native,
+                layer,
+                extra,
+                work,
+                False,
+                work / "metadata.gguf",
+                imatrix=path,
+                routed_only=True,
+            )
+            path.unlink()
+            writer.write(specs[0].name, np.asarray(extra, dtype="<i4").tobytes())
+            writer.write(specs[1].name, rows.tobytes())
+            for spec, name in zip(specs[2:4], ("gate", "bias"), strict=True):
+                data = router_payload(native, layer, ids, name)
+                width = data.dtype.itemsize * (HIDDEN if name == "gate" else 1)
+                with base.payload(layer_prefix(layer) + "router/" + name) as baseline:
                     for source_id, slot, row in rows:
                         if (
                             slot < EXPERTS
@@ -221,20 +255,26 @@ def pack(args):
                             raise ValueError(
                                 f"layer {layer}: source router {name}[{source_id}] differs from cal1"
                             )
-                    writer.write(spec.name, data.tobytes())
-                for spec, planes in zip(
-                    specs[4:], layer_payloads(part, layer, len(extra)), strict=True
-                ):
-                    writer.write(spec.name, planes)
-                part.unlink()
-        with Artifact.open(output) as assembled:
-            validate_profile_directory(assembled)
-        os.link(output, args.out)  # Atomic create-only publication, on the same filesystem.
+                writer.write(spec.name, data.tobytes())
+            for spec, planes in zip(
+                specs[4:], layer_payloads(part, layer, len(extra)), strict=True
+            ):
+                writer.write(spec.name, planes)
+            part.unlink()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("base", "source", "keep", "imatrix", "receipt", "audit-receipt", "out"):
+    for option in (
+        "base",
+        "source",
+        "keep",
+        "imatrix",
+        "receipt",
+        "manifest",
+        "audit-receipt",
+        "out",
+    ):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--quantizer", type=Path, default=LLAMA / "build-cpu/bin/llama-quantize")
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=8)

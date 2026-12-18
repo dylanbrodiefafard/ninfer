@@ -21,12 +21,12 @@ inline constexpr std::int32_t kIqExpertsMaxTokens = 4096;
     return iq_routing_experts(routing) / 32;
 }
 
-// The target's per-layer bitset, U32 [6].
+// The target's per-layer bitset, U32 [7].
 inline constexpr std::int32_t kIqExpertMaskWords = iq_expert_mask_words(IqExpertRouting::Target);
 
 /**
- * One layer's (or DSpark stage's) routed experts as iq_clamped_experts reads them, with E =
- * iq_routing_experts(routing).
+ * One layer's (or DSpark stage's) routed experts as iq_clamped_experts reads them. The table's
+ * extent E is the true width: 192–224 for Target or 64 for DSpark.
  *
  *   records  I64 [E] on the device, the U64 bit pattern of each expert's record address: a
  *            kIqRecordAlignment-aligned record (ninfer/ops/iq_expert_record.h) in device memory or
@@ -34,7 +34,7 @@ inline constexpr std::int32_t kIqExpertMaskWords = iq_expert_mask_words(IqExpert
  *            computed route names are not read.
  *   codecs   the codec pair: GGUF IQ codecs for Target routing, {Mxfp4, Mxfp4} for Dspark;
  *            passed by value, so a captured CUDA Graph keeps it.
- *   routing  the routing geometry: Target (192 experts, 6 routes) or Dspark (64, 3).
+ *   routing  the grouping geometry: Target (224-row capacity, 6 routes) or DSpark (64, 3).
  *
  * Table and records are read on the device when the call executes and must not change until it
  * completes.
@@ -69,13 +69,13 @@ struct IqExpertTable {
  * kInactiveExpertRoute names no expert; its weight is ignored and no record is read. A token with
  * no computed entry gets y[:,t] = +0 exactly. There is no shared expert.
  *
- * Logical shapes, with E = iq_routing_experts(experts.routing): x an I8G32 activation [5120,T]
+ * Logical shapes, with E the record table width: x an I8G32 activation [5120,T]
  * (ninfer/ops/i8g32_activation.h: x[k,t] is the exact product code times its group scale);
  * expert_ids I32 [K,T] with active ids distinct within each token and in [0,E); Target may also
  * use repeated inactive slots. Other out-of-range ids are clamped into [0,E) so a precondition
  * violation still touches only the documented buffers; route_weights
- * FP32 [K,T], finite; local_experts null or I32 [E / 32] holding U32 bit patterns
- * (iq_expert_mask_words); y FP32 [5120,T]; 1 <= T <= kIqExpertsMaxTokens. The plain tensors are
+ * FP32 [K,T], finite; local_experts null or I32 [iq_expert_mask_words(experts.routing)] holding
+ * U32 bit patterns; y FP32 [5120,T]; 1 <= T <= kIqExpertsMaxTokens. The plain tensors are
  * contiguous and 16-byte aligned, and y is disjoint from every input.
  *
  * Numeric: the oracle evaluates the formula in FP64 from the represented x, the decoded weights

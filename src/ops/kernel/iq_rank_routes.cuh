@@ -23,7 +23,7 @@ struct IqRankRoutes {
 };
 
 // Unsigned key order is (biased FP32 score, reverse expert id). Canonicalize signed zero and
-// put NaNs below even -infinity: the serial floating-point comparator skips unordered scores.
+// put NaNs below even -infinity, but above the reserved padding key.
 __device__ __forceinline__ IqRankRoutes::Key iq_route_key(float biased, int expert) {
     const unsigned bits    = biased == 0.0F ? 0U : __float_as_uint(biased);
     const unsigned ordered = (bits & 0x7fffffffU) > 0x7f800000U

@@ -472,7 +472,21 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
     });
     const auto scratch_bytes =
         static_cast<std::size_t>(ops::iq_expert_record_bytes(largest.codecs));
-    std::array<std::unique_ptr<ninfer::parity::StockedCopyReplay>, banks.size()> replay;
+    using Replay = ninfer::parity::StockedCopyReplay;
+    std::array<std::vector<Replay::RecordOffsets>, ds::kLayers> file_offsets;
+    for (std::size_t layer = 0; layer < file_offsets.size(); ++layer) {
+        const auto codecs = files.layers[layer].codecs;
+        for (const auto& ref : files.active[layer].records) {
+            const bool extra   = ref.physical_slot >= ds::kExperts;
+            const auto slot    = static_cast<std::uint64_t>(extra ? ref.physical_slot - ds::kExperts
+                                                                  : ref.physical_slot);
+            const auto& planes = extra ? files.extra_layers[layer] : files.layers[layer];
+            file_offsets[layer].push_back(
+                {planes.gate_up.offset + slot * ops::iq_gate_up_plane_bytes(codecs.gate_up),
+                 planes.down.offset + slot * ops::iq_down_plane_bytes(codecs.down)});
+        }
+    }
+    std::array<std::unique_ptr<Replay>, banks.size()> replay;
     std::array<std::size_t, banks.size()> primary_routes{}, audited_columns{};
     for (std::int32_t step = 0; step < o.steps; ++step) {
         for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -481,16 +495,18 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
         program.decode(lanes, tokens, next);
         program.copy_route_ids(o.lanes, ids);
         for (std::uint32_t layer = 0; layer < ds::kLayers; ++layer) {
-            const auto first   = std::size_t{layer} * ds::kExperts;
-            const auto durable = std::span(plan.tiers).subspan(first, ds::kExperts);
-            std::array<ds::ExpertTier, ds::kExperts> selected;
+            const auto& layer_view = files.active[layer];
+            const auto first       = static_cast<std::size_t>(layer_view.active_offset);
+            const auto width       = static_cast<std::int32_t>(layer_view.records.size());
+            const auto durable = std::span(plan.tiers).subspan(first, layer_view.records.size());
+            std::array<ds::ExpertTier, ops::kIqExpertsPerLayer> selected;
             std::ranges::copy(durable, selected.begin());
             const std::array packets{banks[0]->joined_a8_packet(layer),
                                      banks[1]->joined_a8_packet(layer)};
             for (std::size_t bank = 0; bank < banks.size(); ++bank) {
                 for (const auto id : packets[bank].ids) {
                     if (id == -1) { continue; }
-                    if (id < 0 || id >= ds::kExperts) {
+                    if (id < 0 || id >= width) {
                         throw std::runtime_error("invalid expert ID in joined packet");
                     }
                     const auto expert = static_cast<std::size_t>(id);
@@ -515,7 +531,7 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
                     bool copied = false;
                     for (std::size_t route = 0; route < router.size(); ++route) {
                         const auto id = router[route];
-                        if (id < 0 || id >= ds::kExperts) {
+                        if (id < 0 || id >= width) {
                             throw std::runtime_error("invalid expert ID in router output");
                         }
                         const auto expert = static_cast<std::size_t>(id);
@@ -533,12 +549,11 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
                     }
                     if (copied) {
                         if (!replay[bank]) {
-                            replay[bank] = std::make_unique<ninfer::parity::StockedCopyReplay>(
-                                banks[bank]->pci(), scratch_bytes);
+                            replay[bank] =
+                                std::make_unique<Replay>(banks[bank]->pci(), scratch_bytes);
                         }
-                        const auto& file = files.layers[layer];
-                        if (!replay[bank]->matches(reader, file.codecs, file.gate_up, file.down,
-                                                   packet, compact)) {
+                        if (!replay[bank]->matches(reader, files.layers[layer].codecs,
+                                                   file_offsets[layer], packet, compact)) {
                             throw std::runtime_error(
                                 "stocked-copy BF16 partial mismatch: step " + std::to_string(step) +
                                 ", bank " + std::to_string(bank) + ", layer " +

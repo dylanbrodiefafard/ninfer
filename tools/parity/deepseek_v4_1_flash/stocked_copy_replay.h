@@ -6,7 +6,9 @@
 #include "runtime/expert_offload/expert_helper.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <span>
 #include <string_view>
 
 namespace ninfer::ops {
@@ -26,10 +28,15 @@ public:
     StockedCopyReplay(const StockedCopyReplay&)            = delete;
     StockedCopyReplay& operator=(const StockedCopyReplay&) = delete;
 
-    // IDs are validated for this layer by the caller. The packet is borrowed until the replay's
-    // stream settles. Invalid artifact ranges or HIP failures propagate.
+    struct RecordOffsets {
+        std::uint64_t gate_up, down;
+    };
+
+    // The caller validates packet IDs against the compact layer's local-to-file mapping.
+    // Both it and the packet are borrowed until the replay stream settles. I/O and HIP failures
+    // propagate.
     [[nodiscard]] bool matches(const artifact::Reader& reader, ops::IqExpertCodecPair codecs,
-                               artifact::FileRange gate_up, artifact::FileRange down,
+                               std::span<const RecordOffsets> records,
                                const runtime::expert_offload::JoinedA8Packet& packet,
                                std::size_t row);
 

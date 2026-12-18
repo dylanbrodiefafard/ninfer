@@ -79,6 +79,8 @@ struct ExpertRouteProfile {
     std::vector<std::vector<std::int32_t>> source_ids;
     std::string_view checkpoint;
     std::string_view expert_profile;
+    // Optional diagnostic identity of the target's fixed dispatch placement, not of its keep.
+    std::optional<std::uint64_t> static_placement_digest;
 };
 
 // Reserve a private timestamped per-start directory beside the stem and return it (empty when

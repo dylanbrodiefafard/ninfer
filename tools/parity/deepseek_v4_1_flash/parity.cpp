@@ -59,6 +59,7 @@ constexpr std::string_view kUsage =
   --temperature T         p-less temperature for --generate (default 1.5)
   --seed S                sampling seed (default 1)
   --max-context N         lane context bound (default 65536)
+  --expert-profile NAME  select cal1 or code on the 1214 superset
   --expert-helper-pci A   select an R9700 by PCI address
   --expert-residency static|adaptive  move experts on decode boundaries (default static)
   --prefill-mode full|replay
@@ -102,6 +103,7 @@ struct Options {
     std::int32_t tail = 1;
     bool state_taps   = false;
     fs::path continuation;
+    std::string expert_profile;
     std::vector<std::string> helper_pcis;
     ninfer::runtime::expert_offload::ExpertResidencyMode residency =
         ninfer::runtime::expert_offload::ExpertResidencyMode::Static;
@@ -174,6 +176,8 @@ Options parse(int argc, char** argv) {
         } else if (a == "--tail") {
             o.tail = static_cast<std::int32_t>(integer_argument(a, next));
             ++i;
+        } else if (a == "--expert-profile") {
+            o.expert_profile = take();
         } else if (a == "--expert-helper-pci") {
             ninfer::append_helper_pci(o.helper_pcis, take());
         } else if (a == "--expert-residency") {
@@ -440,7 +444,7 @@ int run(const Options& o) {
     ninfer::DeviceContext device(0);
     const auto load_start = std::chrono::steady_clock::now();
     const ninfer::artifact::Reader reader(o.weights);
-    const ds::LoadedModel model(reader, device);
+    const ds::LoadedModel model(reader, device, nullptr, o.expert_profile);
     const bool all_logits = o.logits && o.generate == 0;
     const ds::ProgramOptions program_options{
         .engram_tier      = o.tier,

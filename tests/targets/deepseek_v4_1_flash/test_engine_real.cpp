@@ -106,10 +106,12 @@
 // Adding NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI runs the ordered pair on a qualification build.
 
 #include "ninfer/engine.h"
+#include "targets/deepseek_v4_1_flash/impl/load/expert_inventory.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1457,51 +1459,136 @@ void kv_tiers(const char* artifact, const char* engram) {
     }
 }
 
+using ProfileSnapshot = nlohmann::json;
+
+ProfileSnapshot profile_snapshot(const std::filesystem::path& stem, std::string_view profile) {
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(stem.parent_path())) {
+        if (!entry.is_directory() ||
+            !entry.path().filename().string().starts_with(stem.filename().string() + ".")) {
+            continue;
+        }
+        for (const auto& file : std::filesystem::directory_iterator(entry.path())) {
+            if (file.path().extension() == ".json") { files.push_back(file.path()); }
+        }
+    }
+    require(files.size() >= 2, "missing startup and final profile route snapshots");
+    std::ranges::sort(files);
+    std::ifstream first(files.front()), last(files.back());
+    const auto startup = ProfileSnapshot::parse(first);
+    const auto final   = ProfileSnapshot::parse(last);
+    require(startup.at("rounds") == 0 && final.at("rounds").get<std::uint64_t>() > 0 &&
+                final.at("checkpoint") == "1214" && final.at("expert_profile") == profile &&
+                startup.at("source_ids") == final.at("source_ids") &&
+                startup.at("static_placement_digest") == final.at("static_placement_digest"),
+            "wrong route snapshot identity or no decode/verify rounds");
+    const auto& counts = final.at("decode_lookups");
+    const auto& ids    = final.at("source_ids");
+    namespace ds       = ninfer::targets::deepseek_v4_1_flash;
+    require(counts.size() == ds::kLayers && ids.size() == counts.size(), "wrong route layers");
+    std::uint64_t total = 0;
+    for (std::size_t layer = 0; layer < counts.size(); ++layer) {
+        const auto width =
+            static_cast<std::size_t>(profile == "code" ? ds::kCodeWidths[layer] : ds::kExperts);
+        require(counts[layer].size() == width && ids[layer].size() == width,
+                "route snapshot includes padding or drops live experts");
+        for (const auto& count : counts[layer]) { total += count.get<std::uint64_t>(); }
+    }
+    require(total > 0 && final.at("codecs").at("iq").at("decode_lookups") == total &&
+                final.at("miss_bytes") == 0,
+            "wrong route snapshot lookup totals or unexpected tail");
+    return final;
+}
+
+void compare_profile_transition(const ninfer::GenerationResult& resident,
+                                const ninfer::GenerationResult& disk, const std::string& label) {
+    require_equal(disk.generated_token_ids, resident.generated_token_ids, label);
+    require(resident.speculative.drafted_tokens > 0 &&
+                disk.speculative.drafted_tokens == resident.speculative.drafted_tokens &&
+                disk.speculative.accepted_per_position ==
+                    resident.speculative.accepted_per_position,
+            label + ": DSpark continuation differs or did not draft");
+    require_greedy_records(resident, label);
+    require_greedy_records(disk, label);
+    for (std::size_t i = 0; i < resident.content_logprobs.size(); ++i) {
+        const auto a = resident.content_logprobs[i].alternatives();
+        const auto b = disk.content_logprobs[i].alternatives();
+        for (std::size_t j = 0; j < a.size(); ++j) {
+            require(a[j].token == b[j].token && std::abs(a[j].logprob - b[j].logprob) <= 1e-5F,
+                    label + ": resumed predictive distribution differs");
+        }
+    }
+}
+
 void expert_profile_tiers(const char* artifact, const char* engram, ninfer::PrefillMode mode) {
     const TemporaryDirectory directory(std::filesystem::temp_directory_path() /
                                        ("deepseek-expert-profiles-" + std::to_string(::getpid())));
-    const TierPrompts prompts(1100);
+    const TierPrompts cal1_prompts(1100), code_prompts(1110);
     auto options = tier_options(artifact, engram, directory.path, mode);
-    require(options.expert_helper_pcis.size() == 2, "expert profile test requires both helpers");
+    require(options.expert_helper_pcis.size() == 2 && stable_arithmetic(options),
+            "expert profile test requires a static ordered pair");
     options.kv_capacity              = ninfer::KvCapacityPolicy::explicit_capacity(2'970'048);
     options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
     options.speculative.draft_tokens = 3;
-    options.expert_profile           = "cal1";
-    {
-        ninfer::Engine engine(options);
-        (void)run(engine, prompts.head, greedy(1), "cal1 SSD frontier");
-        (void)run(engine, prompts.checkpoint_prompt, greedy(300), "cal1 SSD checkpoint");
-    }
-    options.expert_profile = "code";
-    Tokens frontier, checkpoint;
-    {
-        ninfer::Engine engine(options);
-        const auto zero = run(engine, prompts.whole, greedy(kShortOutputs), "code after cal1");
-        require(zero.reused_prompt_tokens == 0, "code restored a cal1 frontier");
-        frontier = zero.generated_token_ids;
-        const auto turn =
-            run(engine, prompts.checkpoint_prompt, greedy(kShortOutputs), "code after cal1 turn");
-        require(turn.reused_prompt_tokens == 0, "code restored a cal1 checkpoint");
-        checkpoint = turn.generated_token_ids;
-        (void)run(engine, prompts.checkpoint_prompt, greedy(300), "code SSD checkpoint");
-        (void)run(engine, prompts.head, greedy(1), "code SSD frontier");
-    }
-    {
-        ninfer::Engine engine(options);
-        const auto resumed =
-            run(engine, prompts.whole, greedy(kShortOutputs), "code SSD frontier restore");
-        const auto regenerated = run(engine, prompts.checkpoint_prompt, greedy(kShortOutputs),
-                                     "code SSD checkpoint restore");
-        require_host_reuse(resumed, ninfer::PrefixReuseSource::HostDisk,
-                           ninfer::PrefixReusePath::AppendAtFrontier, TierPrompts::kBoundary,
-                           "same-profile frontier restore");
-        require_host_reuse(regenerated, ninfer::PrefixReuseSource::HostDisk,
-                           ninfer::PrefixReusePath::RestoreTurnCheckpoint, TierPrompts::kBoundary,
-                           "same-profile checkpoint restore");
-        if (mode == ninfer::PrefillMode::Full) {
-            require_equal(resumed.generated_token_ids, frontier, "code resumed vs cold frontier");
-            require_equal(regenerated.generated_token_ids, checkpoint,
-                          "code resumed vs cold checkpoint");
+    auto fork                        = observed(kShortOutputs);
+    fork.execution.cache_write       = false;
+    constexpr std::array paths{ninfer::PrefixReusePath::AppendAtFrontier,
+                               ninfer::PrefixReusePath::RestoreTurnCheckpoint};
+    ProfileSnapshot cal1_ids;
+    for (const std::string profile : {"cal1", "code"}) {
+        const auto& prompts = profile == "cal1" ? cal1_prompts : code_prompts;
+        const std::array inputs{&prompts.whole, &prompts.checkpoint_prompt};
+        options.expert_profile            = profile;
+        options.expert_route_profile_path = directory.path / (profile + "-seed");
+        std::array<ninfer::GenerationResult, paths.size()> expected, restored;
+        {
+            ninfer::Engine engine(options);
+            if (profile == "code") {
+                // Cal1 was already proven readable on restart with these exact two prompts.
+                for (const auto* input : {&cal1_prompts.whole, &cal1_prompts.checkpoint_prompt}) {
+                    const auto cold = run(engine, *input, fork, "code after readable cal1 SSD");
+                    require(cold.reused_prompt_tokens == 0, "code reused cal1 state");
+                }
+            }
+            (void)run(engine, prompts.head, greedy(1), "SSD frontier seed");
+            expected[0] = run(engine, *inputs[0], fork, "resident frontier reference");
+            (void)run(engine, prompts.checkpoint_prompt, greedy(300), "SSD checkpoint seed");
+            expected[1] = run(engine, *inputs[1], fork, "resident checkpoint reference");
+            for (std::size_t i = 0; i < paths.size(); ++i) {
+                require_host_reuse(expected[i], ninfer::PrefixReuseSource::VramResident, paths[i],
+                                   TierPrompts::kBoundary, "resident reference");
+            }
+        }
+        const auto seed = profile_snapshot(options.expert_route_profile_path, profile);
+        options.expert_route_profile_path = directory.path / (profile + "-restart");
+        {
+            ninfer::Engine engine(options);
+            for (std::size_t i = 0; i < paths.size(); ++i) {
+                restored[i] = run(engine, *inputs[i], observed(kShortOutputs), "SSD restore");
+                require_host_reuse(restored[i], ninfer::PrefixReuseSource::HostDisk, paths[i],
+                                   TierPrompts::kBoundary, "same-profile SSD restore");
+            }
+        }
+        const auto restart = profile_snapshot(options.expert_route_profile_path, profile);
+        require(seed.at("static_placement_digest") == restart.at("static_placement_digest"),
+                profile + ": placement changed between starts; numerical comparison is invalid");
+        require(seed.at("source_ids") == restart.at("source_ids"), "keep changed on restart");
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            compare_profile_transition(expected[i], restored[i], profile + " SSD versus VRAM");
+        }
+        if (profile == "cal1") {
+            cal1_ids = seed.at("source_ids");
+        } else {
+            namespace ds = ninfer::targets::deepseek_v4_1_flash;
+            auto extras  = std::span(ds::kCodeExtraIds).subspan(0);
+            for (std::size_t layer = 0; layer < cal1_ids.size(); ++layer) {
+                auto ids         = cal1_ids[layer].get<std::vector<std::int32_t>>();
+                const auto added = static_cast<std::size_t>(ds::kCodeWidths[layer] - ds::kExperts);
+                ids.insert(ids.end(), extras.begin(), extras.first(added).end());
+                extras = extras.subspan(added);
+                std::ranges::sort(ids);
+                require(seed.at("source_ids")[layer] == ids, "wrong code source ID order");
+            }
         }
     }
 }

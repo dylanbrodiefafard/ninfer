@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -25,7 +26,8 @@ using namespace ninfer::test;
 constexpr double kTieMargin = 1e-5;
 constexpr PointwiseCriterion kWeightCriterion{1e-7, 1e-5};
 
-int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties, int stride = 0) {
+int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties, int stride = 0,
+        bool unordered_bias = false) {
     stride = stride == 0 ? experts : stride;
     std::vector<float> logits(static_cast<std::size_t>(stride) * t),
         bias(static_cast<std::size_t>(stride));
@@ -45,6 +47,11 @@ int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties, int 
         std::fill(bias.begin() + experts, bias.end(), 100.0F);
         bias[experts - 1] = -18.0F; // A high live ID wins even though all live scores are negative.
     }
+    if (unordered_bias) {
+        // Fewer than K ordered scores: select -infinity before NaNs, then break NaN ties by ID.
+        std::fill_n(bias.begin(), experts, std::numeric_limits<float>::quiet_NaN());
+        bias[experts - 1] = -std::numeric_limits<float>::infinity();
+    }
     std::vector<int> want_ids(static_cast<std::size_t>(top_k) * t);
     std::vector<double> want_w(static_cast<std::size_t>(top_k) * t);
     std::vector<bool> ambiguous(static_cast<std::size_t>(t), false);
@@ -61,7 +68,9 @@ int run(int experts, int top_k, int t, std::uint32_t seed, bool plant_ties, int 
         std::vector<int> order(static_cast<std::size_t>(experts));
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int x, int y) {
-            return b[static_cast<std::size_t>(x)] > b[static_cast<std::size_t>(y)];
+            const double left  = b[static_cast<std::size_t>(x)];
+            const double right = b[static_cast<std::size_t>(y)];
+            return !std::isnan(left) && (std::isnan(right) || left > right);
         });
         double sum = 0.0;
         for (int k = 0; k < top_k; ++k) {
@@ -154,6 +163,7 @@ int main(int argc, char** argv) {
     try {
         failures += run(192, 6, 20, 81U, true);
         failures += run(193, 6, 16, 87U, true, 224);
+        failures += run(201, 6, 1, 88U, false, 224, true);
         if (!sanitizer_scope(argc, argv)) {
             failures += run(192, 6, 1, 82U, false);
             failures += run(192, 6, 4096, 83U, false);

@@ -21,7 +21,7 @@
 // ascending warp order, so a column's result does not depend on the other columns of its job.
 //
 // Routing. The gate|up kernels are instantiated for one routing geometry G (MoeGroupingGeometry:
-// the target's 192 experts x 6 routes or DSpark's 64 x 3), whose slot count maps an assignment
+// the target's 224-row capacity x 6 routes or DSpark's 64 x 3), whose slot count maps an assignment
 // a = G::kSlots t + j (route j of token t) to its token; the down kernels address assignments
 // only through the sorted list and are geometry-free.
 //

@@ -440,6 +440,43 @@ int check_route_counts(int tokens, int layers, int spread, std::mt19937_64& rng)
     return ok ? 0 : 1;
 }
 
+int check_ragged_route_counts() {
+    constexpr int kTokens = 3;
+    constexpr std::array<std::int32_t, 4> offsets{0, 193, 394, 592};
+    constexpr int kLayers = static_cast<int>(offsets.size()) - 1;
+    constexpr int kStride = kRoutes * kTokens + 6;
+    std::vector<std::int32_t> ids(kStride * kLayers, 77);
+    const auto inactive = ops::kInactiveExpertRoute;
+    std::vector<std::int64_t> counts(offsets.back());
+    std::iota(counts.begin(), counts.end(), std::int64_t{1} << 33);
+    auto want = counts;
+    for (int layer = 0; layer < kLayers; ++layer) {
+        const int last = offsets[layer + 1] - offsets[layer] - 1;
+        const std::array row{last, last, -3, last + 10, 9 + layer, inactive};
+        for (int t = 0; t < kTokens; ++t) {
+            std::ranges::copy(row, ids.begin() + layer * kStride + t * kRoutes);
+        }
+        // Duplicates and the out-of-range positive ID count once at this layer's last ID.
+        for (const int id : {0, last, 9 + layer}) { want[offsets[layer] + id] += 2; }
+    }
+    DeviceArena arena(1U << 16);
+    Tensor dids     = arena.alloc(DType::I32, {static_cast<std::int32_t>(ids.size())});
+    Tensor dcounts  = arena.alloc(DType::I64, {offsets.back()});
+    Tensor doffsets = arena.alloc(DType::I32, {kLayers + 1});
+    upload(dids, ids);
+    upload(dcounts, counts);
+    upload(doffsets, std::vector<std::int32_t>(offsets.begin(), offsets.end()));
+    Tensor view(dids.data, DType::I32, {kRoutes, kTokens, kLayers});
+    view.nb[2] = kStride * sizeof(std::int32_t);
+    for (int round = 0; round < 2; ++round) {
+        ops::iq_expert_route_counts(view, dcounts, nullptr, doffsets);
+    }
+    test::cuda_synchronize();
+    const bool ok = download<std::int64_t>(dcounts, counts.size()) == want;
+    std::printf("  %s ragged route counts (193/201/198, two rounds)\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main() {
@@ -473,6 +510,7 @@ int main() {
             failures += check_route_counts(tokens, 40, kExperts, rng);
         }
         failures += check_route_counts(1, 1, kExperts, rng);
+        failures += check_ragged_route_counts();
         std::printf("%s iq_expert_partition\n", failures == 0 ? "OK" : "FAIL");
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& e) {

@@ -23,7 +23,7 @@
 // plus exact checks: rows of tokens without an active entry are +0, rows at or past N are not
 // written, a repeated call is bit-identical, a token's row is bit-identical whatever the other
 // tokens of the call (solo calls against prefill calls), the token count is clamped to
-// [0, max_tokens], every id outside [0, 192) is inactive, and the completion signal arrives, also
+// [0, max_tokens], IDs outside the bank width are inactive, and the completion signal arrives, also
 // on calls without items and on a workspace's later calls.
 //
 // With --real, the experts are instead eight records of one layer per codec pair of the real
@@ -32,8 +32,10 @@
 // each must repack to its stored bytes exactly, which binds the Op's record layout to the
 // artifact's. The oracle then evaluates the unpacked GGUF blocks under the same criteria.
 #include "artifact/reader.h"
+#include "core/expert_mailbox.h"
 #include "ninfer/ops/iq_clamped_experts_helper.h"
 #include "ops/iq_expert_record_reference.h"
+#include "ops/r9700/iq_clamped_experts_mailbox.h"
 
 #include <hip/hip_runtime.h>
 
@@ -152,7 +154,8 @@ ExpertSource random_experts(IqExpertCodecPair pair, std::uint64_t seed) {
     };
 }
 
-Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& source) {
+Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& source,
+               int width = kExperts) {
     Bank bank;
     bank.pair = pair;
     bank.gate.resize(kDistinct);
@@ -183,17 +186,18 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
     }
     for (int d = 0; d < kDistinct; ++d) { bank.records->upload(packed[d].data(), record_bytes, stride * d); }
     std::mt19937_64 rng(seed);
-    std::vector<int> ids(kExperts);
-    for (int e = 0; e < kExperts; ++e) { ids[e] = e % kDistinct; }
+    std::vector<int> ids(width);
+    for (int e = 0; e < width; ++e) { ids[e] = e % kDistinct; }
     std::shuffle(ids.begin(), ids.end(), rng);
-    std::vector<std::uint64_t> table(kExperts);
-    for (int e = 0; e < kExperts; ++e) {
+    std::vector<std::uint64_t> table(width);
+    for (int e = 0; e < width; ++e) {
         bank.map[e] = ids[e];
         table[e]    = reinterpret_cast<std::uint64_t>(bank.records->as<std::uint8_t>()) +
                    stride * static_cast<std::size_t>(ids[e]);
     }
-    bank.table = std::make_unique<DeviceBuffer>(kExperts * sizeof(std::uint64_t));
-    bank.table->upload(table.data(), kExperts * sizeof(std::uint64_t));
+    const auto table_bytes = table.size() * sizeof(std::uint64_t);
+    bank.table = std::make_unique<DeviceBuffer>(table_bytes);
+    bank.table->upload(table.data(), table_bytes);
     return bank;
 }
 
@@ -845,6 +849,106 @@ void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& total
     }
 }
 
+// Publish a settled request from the host, then exercise the actual HIP import and compute
+// paths on either side of the Split48 DMA boundary. No padded record pointers are allocated.
+void check_compact_split48(Totals& totals) {
+    constexpr int kCapacity = static_cast<int>(kExpertMailboxDmaTokens);
+    struct Packet {
+        ExpertWireControl control;
+        ExpertWireCancellation cancellation;
+        ExpertWireFailure failure, peer_failure;
+        ExpertDecodeHeader request, response;
+        ExpertHipRoundTimes times;
+        alignas(16) std::array<std::int8_t, kCapacity * kHidden> codes;
+        alignas(16) std::array<float, kCapacity * kGroups> scales;
+        alignas(16) std::array<std::int32_t, kCapacity * kRoutes> ids;
+        alignas(16) std::array<float, kCapacity * kRoutes> weights;
+        alignas(16) std::array<std::uint16_t, kCapacity * kHidden> partial;
+    };
+    static_assert(offsetof(Packet, scales) - offsetof(Packet, codes) == kCapacity * kHidden);
+    const HipPinnedBuffer storage(sizeof(Packet));
+    auto* const host = std::construct_at(static_cast<Packet*>(storage.data()));
+    void* mapped = nullptr;
+    hip_check(hipHostGetDevicePointer(&mapped, host, 0), "map Split48 packet");
+    auto* const alias = static_cast<Packet*>(mapped);
+    ExpertMailboxView view{};
+    view.control = &alias->control;
+    view.cancellation = &alias->cancellation;
+    view.failure = &alias->failure;
+    view.peer_failure = &alias->peer_failure;
+    view.hip_times = &alias->times;
+    view.slots[0] = {&alias->request, &alias->response, alias->codes.data(), alias->ids.data(),
+                     alias->weights.data(), alias->partial.data(), host->codes.data(),
+                     host->ids.data(), host->weights.data()};
+    view.capacity = kCapacity;
+    view.geometry.layers = 1;
+    view.geometry.routes = kRoutes;
+    view.geometry.scale_bytes = kGroups * sizeof(float);
+    view.geometry.result_bytes = kHidden * sizeof(std::uint16_t);
+    view.ring = ExpertDecodeRing::Primary;
+    view.import_route = ExpertImportRoute::Split48;
+    constexpr IqExpertCodecPair kPair{IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq1M};
+    std::mt19937_64 rng(1214);
+    DeviceCall dev(kCapacity);
+    const HipStream stream;
+    for (const int width : {193, 201}) {
+        const auto seed = static_cast<std::uint64_t>(width);
+        const Bank bank = make_bank(kPair, seed, random_experts(kPair, seed), width);
+        const ops::IqHelperExpertBank records{bank.table->as<std::uint64_t>(), bank.pair, width};
+        for (const int extent : {kCapacity - 1, kCapacity}) {
+            Call call;
+            call.tokens = 5;
+            fill_activations(call, rng);
+            fill_uniform_routes(call, rng, {width - 1, 0, 7, 31, 129, 190});
+            const auto n = static_cast<std::uint32_t>(call.tokens);
+            const auto t = static_cast<std::uint32_t>(extent);
+            const auto sequence = static_cast<std::uint64_t>(2 * width + extent - (kCapacity - 1));
+            host->control = {.sequence = sequence, .tokens = t, .first_tokens = 0};
+            std::ranges::copy(call.codes, host->codes.begin());
+            std::ranges::copy(call.scales, host->scales.begin());
+            std::ranges::copy(call.experts, host->ids.begin());
+            std::ranges::copy(call.weights, host->weights.begin());
+            host->partial.fill(kSentinel);
+            const auto word = expert_decode_word(sequence, 0, ExpertDecodeStatus::Work, t, n);
+            __atomic_store_n(&host->request.word, word, __ATOMIC_RELEASE);
+            const ops::IqHelperDecodeStaging staging{
+                dev.codes.as<std::int8_t>(), dev.experts.as<std::int32_t>(), dev.weights.as<float>(),
+                dev.tokens.as<std::uint32_t>(), dev.signal_value.as<std::uint64_t>()};
+            try {
+                if (extent < kCapacity) {
+                    ops::iq_clamped_experts_mailbox(view, 0, t, staging, records, dev.workspace, stream);
+                } else {
+                    expert_mailbox_hip_import(view, 0, staging.codes, dev.scales.as<float>(),
+                                              staging.ids, staging.weights, staging.count,
+                                              staging.publication, t, stream);
+                    ops::iq_clamped_experts_helper(
+                        {.tokens = dev.tokens.as<std::int32_t>(),
+                         .max_tokens = extent,
+                         .x = {staging.codes, dev.scales.as<float>()},
+                         .routes = {staging.ids, staging.weights},
+                         .bank = records,
+                         .y = alias->partial.data(),
+                         .completion = {&alias->response.word, staging.publication}},
+                        dev.workspace, static_cast<hipStream_t>(stream.get()));
+                }
+            } catch (...) {
+                stream.synchronize();
+                throw;
+            }
+            stream.synchronize();
+            if (__atomic_load_n(&host->response.word, __ATOMIC_ACQUIRE) != word ||
+                host->failure.code != ExpertWireError::None) {
+                throw std::runtime_error("compact Split48 packet did not complete");
+            }
+            const std::vector<std::uint16_t> y(host->partial.begin(), host->partial.end());
+            Verdict v;
+            check_rows(call, y, kCapacity, v);
+            check_numeric(bank, call, y, sample_tokens(call.tokens, call.tokens), v);
+            report(totals, "Split48 width=" + std::to_string(width) + " T=" + std::to_string(t), v);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -890,6 +994,7 @@ int main(int argc, char** argv) {
                 run_artifact_layer(reader, layer, totals, &flag);
             }
         } else {
+            check_compact_split48(totals);
             std::uint64_t seed = 20261129;
             for (const IqExpertCodecPair& pair : pairs) { run_pair(pair, seed++, totals, &flag); }
         }

@@ -18,6 +18,7 @@ namespace ninfer::ops {
 
 inline constexpr int kRouteWarpsPerCta = 8;
 inline constexpr int kRouteSlots       = kSqrtSoftplusMaxExperts / kWarpSize;
+inline constexpr int kNoRouteCandidate = kSqrtSoftplusMaxExperts;
 
 template <bool MaskPositions>
 __global__ void
@@ -62,7 +63,7 @@ sqrt_softplus_route_kernel(const float* __restrict__ logits, const float* __rest
     for (int k = 0; k < kSqrtSoftplusMaxTopK; ++k) {
         if (k >= top_k) { break; }
         float best   = -INFINITY;
-        int best_id  = 0x7fffffff;
+        int best_id  = kNoRouteCandidate;
         float best_s = 0.0F;
 #pragma unroll
         for (int i = 0; i < kRouteSlots; ++i) {
@@ -85,10 +86,25 @@ sqrt_softplus_route_kernel(const float* __restrict__ logits, const float* __rest
                 best_s  = other_s;
             }
         }
+        if (best_id == kNoRouteCandidate) {
+            // Only unordered ranks remain. Pick the lowest live ID, as in the fused route.
+#pragma unroll
+            for (int i = 0; i < kRouteSlots; ++i) {
+                const auto live = __ballot_sync(kFullWarpMask, lane + kWarpSize * i < experts &&
+                                                                   (retired & (1U << i)) == 0);
+                if (live == 0) { continue; }
+                const int source = __ffs(static_cast<int>(live)) - 1;
+                best_id          = source + kWarpSize * i;
+                best_s           = __shfl_sync(kFullWarpMask, score[i], source);
+                break;
+            }
+        }
         chosen[k]    = best_s;
         chosen_id[k] = best_id;
         total += best_s;
-        if (best_id % kWarpSize == lane) { retired |= 1U << (best_id / kWarpSize); }
+        if (best_id < experts && best_id % kWarpSize == lane) {
+            retired |= 1U << (best_id / kWarpSize);
+        }
     }
     if (lane < top_k) {
         float mine = 0.0F;

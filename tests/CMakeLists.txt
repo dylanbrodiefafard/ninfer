@@ -171,7 +171,7 @@ endforeach()
 # file: two Engine starts, each loading about 41 GB of routed experts into pinned host memory.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_engine_real_test
   SOURCES targets/deepseek_v4_1_flash/test_engine_real.cpp
-  LIBRARIES ninfer_engine)
+  LIBRARIES ninfer_engine CUDA::cudart)
 set_tests_properties(ninfer_deepseek_v4_1_flash_engine_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 # The host KV tier cases: four Engine starts (RAM and SSD, the SSD reopened, DSpark with RAM,

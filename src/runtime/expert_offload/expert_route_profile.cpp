@@ -174,6 +174,9 @@ void write_expert_route_profile(const std::filesystem::path& directory, std::uin
             out << ",\"checkpoint\":\"" << profile.checkpoint << "\",\"expert_profile\":\""
                 << profile.expert_profile << '"';
         }
+        if (profile.static_placement_digest) {
+            out << ",\"static_placement_digest\":\"" << *profile.static_placement_digest << '"';
+        }
         out << ",\"uptime_s\":" << uptime_s << ",\"rounds\":" << profile.rounds << ",\"codecs\":{";
         for (std::size_t codec = 0; codec < profile.codecs.size(); ++codec) {
             const ExpertCodecLookups& counts = profile.codecs[codec];

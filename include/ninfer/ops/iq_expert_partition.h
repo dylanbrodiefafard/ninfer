@@ -35,7 +35,7 @@ inline constexpr auto kIqPartitionMaxTokens = static_cast<std::int32_t>(kExpertM
 // The fused selector merges one column per warp on each of the two publishing CTAs.
 inline constexpr std::int32_t kIqPairRouteMaxTokens = 8;
 
-// Six mask words padded to eight to keep each plane 16-byte aligned.
+// Seven mask words padded to eight to keep each plane 16-byte aligned.
 inline constexpr std::int32_t kIqPairMaskStrideWords   = 8;
 inline constexpr std::int32_t kIqPairPrimaryCopyPlane  = 4;
 inline constexpr std::int32_t kIqPairHostOwnerPlane    = 5;
@@ -58,7 +58,7 @@ struct IqPairRoundCost {
 
 /**
  * Select a single side for every expert in a decode/verify layer with one or two helper banks.
- * `expert_ids`: aligned I32 [6,T], 1 <= T <= 128; IDs are clamped to [0,191]. `eligibility`:
+ * `expert_ids`: aligned I32 [6,T], 1 <= T <= 128; IDs are clamped to [0,223]. `eligibility`:
  * aligned I32 [8,6], U32 bit planes for Hot owner, Cold owner, Hot copy, Cold copy,
  * Primary copy and mapped host owner. The owner planes are disjoint; records on the host
  * execute on the primary, as do experts in none of the owner planes. A copy cannot also be
@@ -125,9 +125,9 @@ void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
 // and partitions and publishes them as iq_pair_mailbox_publish, all in one capturable launch.
 // FP32 logits [S,T] and bias [S] are contiguous and 16-byte aligned, 1 <= T <= 8.
 // S is 192 or 224; only rows below true_width (S if omitted) participate.
-// route_scale is finite. At least six biased scores per column must be greater than -infinity.
-// NaNs are skipped, ties favor the lower expert ID, and weights use the ordered FP32 sum of
-// unbiased scores. The two output tensors must be disjoint from all other operands and slots.
+// Finite logits, bias and route_scale are required for numerical results, as in the standalone
+// Op. NaN ranks sort below -infinity, then ties favor the lower expert ID. Weights use the
+// ordered FP32 sum of unbiased scores. Both outputs are disjoint from other operands and slots.
 // Mailbox geometry, lifetimes and errors follow iq_pair_mailbox_publish.
 void iq_pair_route_publish(const I8G32Activation& x, const Tensor& logits, const Tensor& bias,
                            float route_scale, Tensor& expert_ids, Tensor& route_weights,

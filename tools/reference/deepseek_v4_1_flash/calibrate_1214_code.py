@@ -7,7 +7,6 @@ window. The output contains only aggregate importance, support, and numeric prov
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import time
@@ -18,6 +17,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from extras_audit_1214 import (
+    PRIVATE_ROOT,
+    RECIPE,
+    collection_receipt,
+    require_code_keep,
+    validated_inputs,
+)
 from tools.reference.deepseek_v4_1_flash.measure_forward import (
     EXPERTS,
     Block,
@@ -50,15 +56,6 @@ from tools.reference.deepseek_v4_1_flash.measure_weights import (
 from tools.reference.deepseek_v4_1_flash import forward as ref
 from tools.reference.deepseek_v4_1_flash import measure_1214 as base
 from tools.reference.deepseek_v4_1_flash.engram import build_compressed_token_map, derive_constants
-
-RECIPE = "1214-v4-code-counted-llama-collector-unweighted-down-v1"
-KEEP_DIGEST = "a555b610fff6ff33c4774db47aea2eeecd49eb2a8a6e5e634ad68b5ba37bf081"
-INDEX = "model.safetensors.index.json"
-
-
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 class RoutedImportance(Importance):
@@ -147,22 +144,16 @@ def main():
     parser.add_argument("--print-peak-ram-bytes", action="store_true")
     args = parser.parse_args()
     source_dir = args.source.resolve(strict=True)
-    manifest = args.manifest.resolve(strict=True)
-    audit = json.loads(args.audit_receipt.read_text())
-    index_digest = digest(source_dir / INDEX)
-    if (
-        audit["checkpoint_id"] != "1214"
-        or not audit["summary"]["passed"]
-        or audit["bindings"].get(str(manifest)) != digest(manifest)
-        or audit["checkpoint"].get(INDEX) != index_digest
-    ):
-        raise ValueError("calibration audit does not bind the manifest and 1214 checkpoint")
     keep = read_keep(args.keep, max_experts=224)
-    if hashlib.sha256(np.concatenate(keep, dtype="<i4")).hexdigest() != KEEP_DIGEST:
-        raise ValueError("expected the measured v4 +1.5 GB code keep")
+    require_code_keep(keep)
+    root = PRIVATE_ROOT.resolve(strict=True)
+    inputs = validated_inputs(root, args.audit_receipt, source_dir, args.manifest, keep)
     if not args.print_peak_ram_bytes and not os.environ.get(HEARTBEAT_ENV):
         raise ValueError("calibration requires the off-hours GPU watchdog")
-    calibration = calibration_input(manifest)
+    calibration = calibration_input(Path(inputs["manifest"]))
+    counted = (calibration.labels != REPLAY_ONLY) & (calibration.labels % len(FULL_GROUPS) != 0)
+    if int(counted.sum()) != inputs["counted_rows"]:
+        raise ValueError("collector row count differs from the audited calibration population")
     plan = list(base.sweeps(calibration.sessions, 1, RAM, TILE))
     if any(sweep.disk for sweep in plan):
         raise ValueError("code calibration requires RAM-only sweeps")
@@ -176,7 +167,6 @@ def main():
         args.out.mkdir(mode=0o700)
         token_map, _ = build_compressed_token_map(source_dir / "tokenizer.json")
         constants = derive_constants(np.asarray(token_map, dtype=np.int64))
-        counted = calibration.labels != REPLAY_ONLY
         half = np.where(counted, calibration.labels.astype(np.int16) // len(FULL_GROUPS), -1)
         stats = {}
         with torch.inference_mode(), ExitStack() as stack:
@@ -200,19 +190,11 @@ def main():
         imatrix = args.out / "imatrix-llama-collector.gguf"
         write_imatrix(imatrix, archive, int(counted.sum()), dataset=RECIPE)
         (args.out / "support.json").write_text(json.dumps(support, indent=2) + "\n")
-        (args.out / "extras.receipt.json").write_text(
-            json.dumps(
-                {
-                    "recipe": RECIPE,
-                    "checkpoint": "1214",
-                    "source_index_sha256": index_digest,
-                    "audit_receipt_sha256": digest(args.audit_receipt),
-                    "imatrix_sha256": digest(imatrix),
-                    "kept_experts": keep,
-                }
-            )
-            + "\n"
-        )
+        if validated_inputs(root, args.audit_receipt, source_dir, args.manifest, keep) != inputs:
+            raise ValueError("audited collection inputs changed during the sweep")
+        with (args.out / "extras.receipt.json").open("x") as stream:
+            json.dump(collection_receipt(inputs, imatrix), stream)
+            stream.write("\n")
 
 
 if __name__ == "__main__":

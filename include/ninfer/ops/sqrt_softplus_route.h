@@ -29,15 +29,17 @@ inline constexpr std::int32_t kSqrtSoftplusMaxTopK    = 8;
  * S (logits [S,T], bias [S]); only the first E entries participate, where E is `true_width`
  * or S if `true_width` is zero. 1 <= E <= S <= 224, 1 <= K <= min(E, 8).
  * ids I32 [K,T]; weights FP32 [K,T]; 1 <= T <= 2^20; every tensor contiguous and
- * 16-byte aligned, outputs disjoint from the inputs. (DeepSeek-V4.1-Flash: E = 192, K = 6,
- * route_scale = 1.5.)
+ * 16-byte aligned, outputs disjoint from the inputs. DeepSeek-V4.1-Flash uses K = 6 and
+ * route_scale = 1.5, with E = 192 or E = 193–201 in a 224-row bucket.
  *
  * `positions` is empty (all columns live) or device I32 [T], contiguous and 16-byte aligned.
  * For a negative position, the column's logits are not read and all K entries are
  * (kInactiveExpertRoute, +0). Positions must be disjoint from both outputs.
  *
  * Numeric: FP32 softplus (max(x, 0) + log1p(exp(-|x|))), square root and normalization; the
- * selection is exact on the FP32 biased scores. The oracle is the FP64 formula; ids compare
+ * selection is exact on the FP32 biased scores. Finite logits, bias and route_scale are required
+ * for numerical results. NaN ranks sort below -infinity and tie by lower expert ID; padding is
+ * never a candidate. The oracle is the FP64 formula; ids compare
  * exactly except where the oracle's K-th and (K+1)-th biased scores are within the FP32 profile,
  * weights pointwise. Workspace: none. Execution: asynchronous on `stream`, graph-capturable;
  * invalid arguments throw std::invalid_argument before any work is queued.

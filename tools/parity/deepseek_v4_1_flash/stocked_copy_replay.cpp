@@ -27,7 +27,7 @@ StockedCopyReplay::StockedCopyReplay(std::string_view pci, std::size_t record_by
 StockedCopyReplay::~StockedCopyReplay() = default;
 
 bool StockedCopyReplay::matches(const artifact::Reader& reader, ops::IqExpertCodecPair codecs,
-                                artifact::FileRange gate_up, artifact::FileRange down,
+                                std::span<const RecordOffsets> records,
                                 const runtime::expert_offload::JoinedA8Packet& packet,
                                 std::size_t row) {
     device_.bind();
@@ -35,8 +35,8 @@ bool StockedCopyReplay::matches(const artifact::Reader& reader, ops::IqExpertCod
     constexpr std::size_t kHidden = ops::kIqExpertHidden;
     constexpr std::size_t kGroups = ops::kIqActivationGroups;
     const auto gate_up_bytes =
-        static_cast<std::size_t>(gate_up.bytes / ops::kIqCoreExpertsPerLayer);
-    const auto down_bytes = static_cast<std::size_t>(down.bytes / ops::kIqCoreExpertsPerLayer);
+        static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(codecs.gate_up));
+    const auto down_bytes = static_cast<std::size_t>(ops::iq_down_plane_bytes(codecs.down));
     const auto bytes      = gate_up_bytes + down_bytes;
     const auto ids        = packet.ids.subspan(row * kRoutes, kRoutes);
     auto* const source    = static_cast<std::byte*>(host_.data());
@@ -51,11 +51,10 @@ bool StockedCopyReplay::matches(const artifact::Reader& reader, ops::IqExpertCod
         if (id == -1) { continue; }
         const auto expert = static_cast<std::size_t>(id);
         if (operands.table[expert] != 0) { continue; }
-        const auto record = std::span(source + loaded, bytes);
-        static_cast<void>(reader.read_bytes(gate_up.offset + expert * gate_up_bytes,
-                                            record.first(gate_up_bytes)));
-        static_cast<void>(
-            reader.read_bytes(down.offset + expert * down_bytes, record.subspan(gate_up_bytes)));
+        const auto& offsets = records[expert];
+        const auto record   = std::span(source + loaded, bytes);
+        static_cast<void>(reader.read_bytes(offsets.gate_up, record.first(gate_up_bytes)));
+        static_cast<void>(reader.read_bytes(offsets.down, record.subspan(gate_up_bytes)));
         operands.table[expert] = reinterpret_cast<std::uintptr_t>(dest + loaded);
         loaded += bytes;
     }
@@ -72,7 +71,8 @@ bool StockedCopyReplay::matches(const artifact::Reader& reader, ops::IqExpertCod
                             reinterpret_cast<const float*>(input + offsetof(Row, scales))},
              .routes     = {reinterpret_cast<const std::int32_t*>(input + offsetof(Row, ids)),
                             reinterpret_cast<const float*>(input + offsetof(Row, weights))},
-             .bank = {reinterpret_cast<const std::uint64_t*>(input + offsetof(Row, table)), codecs},
+             .bank = {reinterpret_cast<const std::uint64_t*>(input + offsetof(Row, table)), codecs,
+                      static_cast<std::int32_t>(records.size())},
              .y    = output},
             *workspace_, static_cast<hipStream_t>(stream_.get()));
         hip_copy_to_host(partial.data(), output, sizeof(partial), stream_);
