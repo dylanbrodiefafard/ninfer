@@ -34,8 +34,8 @@ def run_watchdog(directory, worker):
     )
 
 
-def collect(root, args, supervise=run_watchdog):
-    """Seal only a successful worker and its report from the measurement watchdog."""
+def prepare(root, args):
+    """Create a fresh private collection directory and return the watchdog and worker inputs."""
     run = gate.private_path(root, args.out).resolve()
     run.mkdir(mode=0o700)
     watchdog = run / "watchdog"
@@ -54,7 +54,12 @@ def collect(root, args, supervise=run_watchdog):
         "--out",
         str(run / "worker"),
     ]
-    supervise(watchdog, worker)
+    return watchdog, worker
+
+
+def seal(root, run):
+    """Seal only a successful worker and its report from the measurement watchdog."""
+    run = gate.private_path(root, run).resolve()
     bindings, receipt = completed_run(run, run / IMATRIX)
     marker = run / PASSED
     marker.touch(exist_ok=False)
@@ -77,13 +82,28 @@ def collect(root, args, supervise=run_watchdog):
     )
 
 
+def collect(root, args):
+    watchdog, worker = prepare(root, args)
+    run_watchdog(watchdog, worker)
+    seal(root, watchdog.parent)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("source", "keep", "manifest", "audit-receipt", "out"):
-        parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--seal-only", action="store_true")
+    parser.add_argument("--out", required=True, type=Path)
+    for name in ("source", "keep", "manifest", "audit-receipt"):
+        parser.add_argument("--" + name, type=Path)
     args = parser.parse_args()
+    inputs = (args.source, args.keep, args.manifest, args.audit_receipt)
+    if (args.seal_only and any(inputs)) or (not args.seal_only and not all(inputs)):
+        parser.error("provide the four worker inputs for collection, or only --out for sealing")
     os.umask(0o077)
-    collect(PRIVATE_ROOT.resolve(strict=True), args)
+    root = PRIVATE_ROOT.resolve(strict=True)
+    if args.seal_only:
+        seal(root, args.out)
+    else:
+        collect(root, args)
 
 
 if __name__ == "__main__":

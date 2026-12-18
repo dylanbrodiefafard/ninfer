@@ -94,7 +94,11 @@ def replay(work):
     from stage1_kl_weights import PackedWeights
     from tools.reference.deepseek_v4_1_flash.measure_sensitivity import paired_reduction
     from tools.reference.deepseek_v4_1_flash.measure_watchdog import note_progress
-    from tools.reference.deepseek_v4_1_flash.measure_weights import ReadFiles, Source
+    from tools.reference.deepseek_v4_1_flash.measure_weights import (
+        SOURCE_EXPERTS,
+        ReadFiles,
+        Source,
+    )
 
     from tools.artifact.container import Artifact
     from tools.convert.deepseek_v4_1_flash.profiles import (
@@ -108,7 +112,11 @@ def replay(work):
         derive_constants,
     )
 
-    variants = ("full", "quantized")
+    # Without a promotion bank, both reference variants use the same packed codecs and head.
+    # Their ordered route lists select cal1 and code from one native-ID bank, and both KLs
+    # consume the very same full distribution within each scored tile.
+    variants = ("full", "quantized", "promoted")
+    pairs = [("full", "quantized"), ("full", "promoted")]
     args = Namespace(
         chunk=4096,
         tile=8192,
@@ -127,51 +135,56 @@ def replay(work):
         token_map, _ = build_compressed_token_map(SOURCE / "tokenizer.json")
         constants = derive_constants(np.asarray(token_map, dtype=np.int64))
         validate_profile_directory(artifact)
-        keeps = {"cal1": core_keep(artifact), "code": read_code_keep(KEEP)}
+        cal1, code = core_keep(artifact), read_code_keep(KEEP)
+        packed = PackedWeights(artifact, source, code)
+        routes = {
+            v: dict(enumerate(rows)) for (_, v), rows in zip(pairs, (cal1, code), strict=True)
+        }
+        native_ids = [list(range(SOURCE_EXPERTS))] * ref.ref.N_LAYERS
         capacity = ref.tile_capacity(args, len(variants))
         for view in ("work", "decomp"):
             sessions, indices, groups = load_panel(view)
             plan = list(ref.sweeps(sessions, len(variants), 32 * GIB, capacity))
             require(plan and not any(s.disk for s in plan), "native KL requires RAM-only sweeps")
-            kl = {}
-            for profile, keep in keeps.items():
-                packed = PackedWeights(artifact, profile, source, keep)
-                metrics = np.full((len(indices), 4), np.nan, dtype=np.float32)
-                totals = [ref.LayerStats() for _ in keep]
-                with torch.inference_mode(), ExitStack() as stack:
-                    timing = ref.Timing(device)
-                    pages = ref.PageReads(stack, timing, 4 * GIB, ())
-                    decode = ref.ExpertDecode(device)
-                    for index, sweep in enumerate(plan, 1):
-                        note_progress()
-                        print(f"{view} {profile}: sweep {index}/{len(plan)}", flush=True)
-                        ref.run_sweep(
-                            args,
-                            source,
-                            packed,
-                            None,
-                            constants,
-                            keep,
-                            sweep,
-                            variants,
-                            capacity,
-                            device,
-                            decode,
-                            timing,
-                            pages,
-                            totals,
-                            {},
-                            ref.LayerStats(),
-                            [("full", "quantized")],
-                            metrics,
-                            alternate_ids={},
-                            score_rows=indices,
-                        )
-                require(np.isfinite(metrics).all(), "native KL has unscored positions")
-                kl[profile] = metrics[:, 2].astype(np.float64)
+            metrics = np.full(
+                (len(indices), len(variants) + 2 * len(pairs)), np.nan, dtype=np.float32
+            )
+            totals = [ref.LayerStats() for _ in native_ids]
+            with torch.inference_mode(), ExitStack() as stack:
+                timing = ref.Timing(device)
+                pages = ref.PageReads(stack, timing, 4 * GIB, ())
+                decode = ref.ExpertDecode(device)
+                for index, sweep in enumerate(plan, 1):
+                    note_progress()
+                    print(f"{view}: sweep {index}/{len(plan)}", flush=True)
+                    ref.run_sweep(
+                        args,
+                        source,
+                        packed,
+                        None,
+                        constants,
+                        native_ids,
+                        sweep,
+                        variants,
+                        capacity,
+                        device,
+                        decode,
+                        timing,
+                        pages,
+                        totals,
+                        {},
+                        ref.LayerStats(),
+                        pairs,
+                        metrics,
+                        alternate_ids=routes,
+                        score_rows=indices,
+                    )
+            require(np.isfinite(metrics).all(), "native KL has unscored positions")
             _, families = np.unique(groups, return_inverse=True)
             counts = np.bincount(families)
-            delta = kl["cal1"] - kl["code"]
+            # The reference head emits one entropy per stream, then KL and agreement per pair.
+            cal1_kl, code_kl = metrics[:, len(variants) :: 2].astype(np.float64).T
+            delta = cal1_kl - code_kl
             means = np.bincount(families, weights=delta) / counts
             require(len(means) >= 2, "not enough scored families for a paired CI")
             mean, ci, _ = paired_reduction(

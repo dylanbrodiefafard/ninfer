@@ -12,7 +12,6 @@ import sys
 import time
 from contextlib import ExitStack, suppress
 from pathlib import Path
-from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 WT = HERE.parents[1]
@@ -38,7 +37,7 @@ IMAGE = "local/ninfer-builder:dual-gpu"
 UUID = "GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810"
 PCIS = ("0000:03:00.0", "0000:16:00.0")
 GIB = 1 << 30
-# Upper planning estimates, not performance claims. KL runs two full/quantized sweeps per view.
+# Upper planning estimates, not performance claims.
 ESTIMATES = (7920, 4200, 5400, 15000)
 STALLS = (900, 1200, 1200, 1200)
 LOCKS = (Path("/tmp/ninfer-gpu-queue.lock"), ROOT.parent / ".ninfer-coordination/gpu.lock")
@@ -49,6 +48,11 @@ V4_RECEIPT = V4 / "audit/calibration.receipt.json"
 def require(ok, message):
     if not ok:
         raise RuntimeError(message)
+
+
+def load(path):
+    with path.open() as stream:
+        return json.load(stream)
 
 
 def read_file(path):
@@ -141,13 +145,13 @@ def check_idle(watchdog, floor):
         time.sleep(max(0, sample + 1 - time.monotonic()))
 
 
-def docker_command(work, step, gpu, name=None):
+def docker_command(work, step, gpu):
     python = Path(sys.executable).resolve()
     cmd = [
         "docker",
-        "run",
+        "create" if gpu else "run",
         "--pull=never",
-        "--rm",
+        *([] if gpu else ["--rm"]),
         "--init",
         "--network=none",
         "--user",
@@ -177,8 +181,6 @@ def docker_command(work, step, gpu, name=None):
         ]
     if gpu:
         cmd += [
-            "--name",
-            name,
             "--device",
             f"nvidia.com/gpu={UUID}",
             "--device",
@@ -195,6 +197,8 @@ def docker_command(work, step, gpu, name=None):
             "TMPDIR=/qualification/tmpdir",
             "-e",
             "ROCR_VISIBLE_DEVICES=GPU-61cf1f37e8b26ed6,GPU-c2146e1b61370523",
+            "-e",
+            "HIP_VISIBLE_DEVICES=0,1",
             "-v",
             f"{BASE}:{BASE}:ro",
             "-v",
@@ -225,12 +229,15 @@ class Supervisor:
     def __init__(self, work, step):
         self.work, self.step = work, step
         self.cancelled = None
+        self.measurement = None
         self.deadline = time.monotonic() + 3 * ESTIMATES[step - 1]
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, self.cancel)
 
-    def cancel(self, signum, _frame):
+    def cancel(self, signum, frame):
         self.cancelled = signum
+        if self.measurement is not None:
+            self.measurement.cancel(signum, frame)
 
     def check(self):
         require(self.cancelled is None, f"cancelled (signal {self.cancelled})")
@@ -250,14 +257,21 @@ class Supervisor:
             fds.append(fd)
         return fds
 
-    def run(self, args, fds, *, env=None, progress=None, container=None):
+    def run(self, args, fds, *, env=None, progress=None, stdout=None, container=False):
         from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
         self.check()
         last = time.monotonic()
         milestones = (progress, self.work / "stage.log") if self.step == 2 else (progress,)
         stamps = {path: path.stat().st_mtime_ns for path in milestones if path and path.is_file()}
-        job = sp.Popen(args, start_new_session=True, pass_fds=fds, env=env, stdin=sp.DEVNULL)
+        job = sp.Popen(
+            [MPY, HERE / "stage1_container.py", *args] if container else args,
+            start_new_session=True,
+            pass_fds=fds,
+            env=env,
+            stdin=sp.PIPE if container else sp.DEVNULL,
+            stdout=stdout,
+        )
         try:
             while True:
                 self.check()
@@ -274,67 +288,61 @@ class Supervisor:
                     return
                 time.sleep(1)
         finally:
-            try:
-                if container and job.poll() is None:
-                    # The daemon, not the foreground client, owns the GPU processes.
-                    sp.run(["docker", "stop", "--time", "10", container], check=False, timeout=25)
-            finally:
-                if job.poll() is None or watch.group_rss(job.pid):
-                    watch.stop(job)
-                if container and job.returncode != 0:
-                    ids = sp.check_output(
-                        ["docker", "ps", "-aq", "--filter", f"name=^/{container}$"],
-                        text=True,
-                        timeout=10,
-                    )
-                    if ids.strip():
-                        sp.run(["docker", "rm", "-f", container], check=True, timeout=30)
+            if container:
+                # EOF asks the lock-owning keeper to remove the container, not merely its client.
+                job.stdin.close()
+                job.wait()
+            elif job.poll() is None or watch.group_rss(job.pid):
+                watch.stop(job)
 
     def calibration(self, args, fds):
         import collect_1214_code
 
         from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
-        def measure(directory, worker):
-            peak = watch.plan_peak_ram_bytes(worker)
-            check_idle(watch, peak + 25 * GIB)
-            self.check()
-
-            class CalibrationWatchdog(watch.Watchdog):
-                def sample(self, uuid, group, timeout):
-                    check_ram(20 * GIB)
-                    return super().sample(uuid, group, timeout)
-
-            gate = CalibrationWatchdog()
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                signal.signal(sig, gate.cancel)
-            started = time.monotonic()
-            env = dict(
-                os.environ,
-                CUDA_VISIBLE_DEVICES=UUID,
-                TORCHINDUCTOR_COMPILE_THREADS="1",
-                **{watch.HEARTBEAT_ENV: str(directory / "heartbeat")},
+        directory, worker = collect_1214_code.prepare(PRIVATE, args)
+        with (self.work / "peak-ram-bytes").open("x+") as plan:
+            self.run(
+                [*worker, "--print-peak-ram-bytes"],
+                fds,
+                env=os.environ | GPU_OFF | {watch.HEARTBEAT_ENV: ""},
+                stdout=plan,
             )
-            job = sp.Popen(worker, env=env, start_new_session=True, pass_fds=fds, stdin=sp.DEVNULL)
-            status, reason = 1, "watchdog failed"
-            try:
-                status, reason = gate.monitor(
-                    job, UUID, self.deadline, directory / "heartbeat", STALLS[0], started
-                )
-            finally:
-                try:
-                    if job.poll() is None or watch.group_rss(job.pid):
-                        watch.stop(job)
-                finally:
-                    for sig in (signal.SIGINT, signal.SIGTERM):
-                        signal.signal(sig, self.cancel)
-                    self.cancelled = gate.cancel_signal
-                    with (directory / "watchdog.json").open("x") as report:
-                        json.dump(dict(exit_status=status, reason=reason, **gate.peaks), report)
-            require(status == 0, f"measurement watchdog: {reason}")
-
-        collect_1214_code.collect(PRIVATE, args, measure)
+            plan.seek(0)
+            peak = int(plan.read())
+        require(peak >= 0, "negative sweep backing")
+        check_idle(watch, peak + 25 * GIB)
         self.check()
+
+        class CalibrationWatchdog(watch.Watchdog):
+            def sample(self, uuid, group, timeout):
+                check_ram(20 * GIB)
+                return super().sample(uuid, group, timeout)
+
+        gate = CalibrationWatchdog()
+        self.measurement = gate
+        self.check()
+        started = time.monotonic()
+        heartbeat = directory / "heartbeat"
+        env = os.environ | {
+            "CUDA_VISIBLE_DEVICES": UUID,
+            "TORCHINDUCTOR_COMPILE_THREADS": "1",
+            watch.HEARTBEAT_ENV: str(heartbeat),
+        }
+        job = sp.Popen(worker, env=env, start_new_session=True, pass_fds=fds, stdin=sp.DEVNULL)
+        status, reason = 1, "watchdog failed"
+        try:
+            status, reason = gate.monitor(job, UUID, self.deadline, heartbeat, STALLS[0], started)
+        finally:
+            try:
+                if job.poll() is None or watch.group_rss(job.pid):
+                    watch.stop(job)
+            finally:
+                self.measurement = None
+                with (directory / "watchdog.json").open("x") as report:
+                    json.dump(dict(exit_status=status, reason=reason, **gate.peaks), report)
+        require(status == 0, f"measurement watchdog: {reason}")
+        self.run([MPY, REFERENCE / "collect_1214_code.py", "--seal-only", "--out", args.out], fds)
 
 
 def preflight(args, work, dry):
@@ -439,10 +447,9 @@ def execute(args, work):
                 env=os.environ | {"PYTHONPATH": f"{WT}:{LLAMA}:{LLAMA}/gguf-py"},
             )
         else:
-            name = f"ninfer-stage1-{uuid4().hex}"
             guard.run(
                 [
-                    *docker_command(work, args.step, True, name),
+                    *docker_command(work, args.step, True),
                     str(args.step),
                     str(args.repeats),
                     str(BASE),
@@ -450,7 +457,7 @@ def execute(args, work):
                 ],
                 fds,
                 progress=beat,
-                container=name,
+                container=True,
             )
             if args.step == 4:
                 guard.check()
@@ -478,11 +485,13 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--execute-reviewed", action="store_true")
     parser.add_argument("run_id", help="Fresh campaign ID, shared by all four steps")
-    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--audit", type=Path, default=V4_RECEIPT)
     args = parser.parse_args()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", args.run_id) or args.repeats < 3:
-        parser.error("invalid run ID or fewer than three paired samples")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", args.run_id):
+        parser.error("invalid run ID")
+    if args.repeats < 4 or args.repeats % 2:
+        parser.error("--repeats must be even and at least four for ABBA blocks")
     os.umask(0o077)
     os.environ.update(GPU_OFF, HF_HUB_OFFLINE="1", PYTHONDONTWRITEBYTECODE="1")
     os.environ.pop("NINFER_DEEPSEEK_ROUND_TIMING", None)

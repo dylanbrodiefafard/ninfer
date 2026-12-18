@@ -17,7 +17,6 @@ import time
 from contextlib import contextmanager
 from itertools import pairwise
 from pathlib import Path
-from uuid import uuid4
 
 BUILD = Path("/build/deepseek-1214-varwidth")
 INCUMBENT = Path("/build/deepseek-1214-prod")
@@ -59,7 +58,7 @@ def run(*argv, **kwargs):
     note()
 
 
-def server_command(profile, model, engram, c, draft, mode):
+def server_command(profile, engram):
     return [
         BUILD / "apps/ninfer-serve",
         SUPER,
@@ -68,29 +67,38 @@ def server_command(profile, model, engram, c, draft, mode):
         "--port",
         str(PORT),
         "--model-id",
-        model,
+        "deepseek",
         "--max-concurrency",
-        str(c),
+        "16",
         "--max-context",
-        "1048576",
+        "262144",
         "--kv-capacity",
-        "2970048",
+        "2970000",
+        "--kv-ram-capacity",
+        "6144",
+        "--kv-ram-system-prompts",
+        "16",
         "--ngram-table",
         engram,
+        "--ngram-ram-capacity",
+        "4096",
         *PAIR,
-        "--expert-helper-roles",
-        "ordered",
         "--expert-residency",
         "static",
         "--spec",
         "dspark",
-        "--no-thinking",
-        "--no-prefix-reuse",
+        "--adaptive-draft",
+        "--prefill-mode",
+        "replay",
+        "--no-p-less-sampling",
+        "--default-thinking-token-budget",
+        "8192",
+        "--pending-timeout-ms",
+        "900000",
+        "--default-max-tokens",
+        "32768",
         "--expert-profile",
         profile,
-        "--draft-tokens",
-        str(draft),
-        *(["--adaptive-draft"] if mode == "adaptive" else []),
     ]
 
 
@@ -122,13 +130,26 @@ def dry_run(step):
             need(all(flag in help_text for flag in flags), f"unexpected help from {path}")
         sp.run(["compute-sanitizer", "--version"], check=True, timeout=10)
     else:
-        command = server_command("code", "preflight", "/input/engram", 16, 5, "adaptive")
+        command = server_command("code", "/input/engram")
         help_text = sp.check_output([command[0], "--help"], text=True, timeout=10)
         flags = set(re.findall(r"--[\w-]+", help_text))
         need(
-            ({s for s in command[2:] if s.startswith("--")} | {"--prefill-mode"}) <= flags,
+            {s for s in command[2:] if s.startswith("--")} <= flags,
             "server lacks an A/B option",
         )
+
+
+def verify_helper_roles(log_path):
+    with log_path.open() as log:
+        roles = [
+            re.findall(r"\bhelper\d+=([\da-f:.]+) role=(hot|cold)\b", line)
+            for line in log
+            if line.startswith("expert-helper roles:")
+        ]
+    need(
+        len(roles) == 1 and sorted(roles[0]) == sorted([(HOT, "hot"), (COLD, "cold")]),
+        f"unexpected resolved helper roles: {log_path.name}",
+    )
 
 
 def numeric(base, engram):
@@ -189,24 +210,14 @@ def numeric(base, engram):
             WORK / arm,
             panels[0],
         ]
-        run(
-            path / (TARGET + "parity"),
-            "--route",
-            "decode",
-            "--routes",
-            "--logit-stride",
-            "32",
-            *common,
-        )
-        run(
-            path / (TARGET + "parity"),
-            "--prefill-mode",
-            "replay",
-            "--state-taps",
-            "--tail",
-            "9",
-            *common,
-        )
+        for tag, options in (
+            ("decode", ("--route", "decode", "--routes", "--logit-stride", "32")),
+            ("step-replay", ("--prefill-mode", "replay", "--state-taps", "--tail", "9")),
+        ):
+            log_path = WORK / f"{arm}.{tag}.parity.log"
+            with log_path.open("x") as log:
+                run(path / (TARGET + "parity"), *options, *common, stderr=log)
+            verify_helper_roles(log_path)
     old, new = WORK / "incumbent", WORK / "cal1"
     for tag in ("decode", "step-replay"):
         a, b = (json.loads((d / f"summary.{tag}.json").read_text()) for d in (old, new))
@@ -284,12 +295,10 @@ def request(path, body=None, timeout=90, expected=(200,)):
 
 
 @contextmanager
-def serve(profile, engram, c, draft, mode, tag, replay=False):
+def serve(profile, engram, tag):
     note()
-    model = f"stage1-{uuid4().hex}"
-    cmd = server_command(profile, model, engram, c, draft, mode)
-    if replay:
-        cmd += ["--prefill-mode", "replay"]
+    model = "deepseek"
+    cmd = server_command(profile, engram)
     # No request logging or port publication. This localhost exists only inside the container.
     log_path = WORK / f"{tag}.server.log"
     with (
@@ -313,6 +322,7 @@ def serve(profile, engram, c, draft, mode, tag, replay=False):
                 except (OSError, http.client.HTTPException):
                     pass
                 time.sleep(1)
+            verify_helper_roles(log_path)
             with log_path.open() as startup:
                 digests = [
                     line.rsplit("core_digest=", 1)[-1].strip()
@@ -348,16 +358,19 @@ def wave(model, c, repeat, long):
         )
         payload = {
             "model": model,
-            "messages": [{"role": "user", "content": text}],
+            "messages": [
+                {"role": "system", "content": "You are a Python coding assistant."},
+                {"role": "user", "content": text},
+            ],
             "stream": True,
-            "stream_options": {"include_usage": True},
+            "logprobs": True,
             "max_tokens": 512,
-            "cache_write": False,
-            "temperature": 0.7,
+            "temperature": 1.0,
+            "top_p": 1.0,
             "seed": 5371 + lane + 31 * repeat,
         }
         barrier.wait(timeout=30)
-        start, stamps, usage, done = time.monotonic(), [], None, False
+        start, stamps, published, done = time.monotonic(), [], 0, False
         with request("/v1/chat/completions", payload, timeout=120) as response:
             need(
                 response.getheader("Content-Type", "").startswith("text/event-stream"),
@@ -372,15 +385,21 @@ def wave(model, c, repeat, long):
                     continue
                 frame = json.loads(line[6:])
                 need(frame.get("model") == model, "unexpected stream model or error event")
-                if frame.get("usage"):
-                    usage = frame["usage"]["completion_tokens"]
-                if any(
-                    d.get("content") or d.get("reasoning_content")
-                    for d in (choice["delta"] for choice in frame["choices"])
-                ):
-                    stamps.append(time.monotonic())
-        need(done and usage and len(stamps) >= 2, "incomplete SSE timing sample")
-        return usage, start, stamps
+                for choice in frame["choices"]:
+                    delta = choice["delta"]
+                    logs = choice.get("logprobs") or {}
+                    count = sum(
+                        len(logs.get(key) or ()) for key in ("content", "reasoning_content")
+                    )
+                    need(
+                        not (delta.get("content") or delta.get("reasoning_content")) or logs,
+                        "missing published token logprobs channel",
+                    )
+                    published += count
+                    if count or delta.get("content") or delta.get("reasoning_content"):
+                        stamps.append(time.monotonic())
+        need(done and published and len(stamps) >= 2, "incomplete SSE timing sample")
+        return published, start, stamps
 
     with cf.ThreadPoolExecutor(c) as pool:
         rows = list(pool.map(one, range(c)))
@@ -419,7 +438,7 @@ def smoke(model):
                 "messages": messages,
                 "temperature": 0,
                 "seed": 1214,
-                "max_tokens": 512,
+                "max_tokens": 12288,
                 **fields,
             },
         ) as response:
@@ -485,32 +504,35 @@ def smoke(model):
 
 def qualify(engram, repeats):
     bands_ok = True
-    cells = [(c, mode, False, False) for c in (1, 8, 12, 16) for mode in ("fixed", "adaptive")]
-    cells += [(8, "adaptive", True, replay) for replay in (False, True)]
+    cells = [(c, False) for c in (1, 8, 12, 16)] + [(8, True)]
     with (WORK / "speed.jsonl").open("x", buffering=1) as out:
-        for index, (c, mode, long, replay) in enumerate(cells):
-            k = 5 if mode == "adaptive" or c == 1 else 4 if c == 8 else 2
-            cell = f"c{c}-{mode}-{'long' if long else 'short'}-{'replay' if replay else 'full'}"
-            rows, digests = {}, {}
-            for arm in ("cal1", "code") if index % 2 == 0 else ("code", "cal1"):
-                rows[arm] = []
-                with serve(arm, engram, c, k, mode, f"{cell}-{arm}", replay) as (model, digest):
-                    digests[arm] = digest
-                    for repeat in range(repeats + 1):
-                        sample = wave(model, c, repeat, long)
-                        print(
-                            json.dumps(dict(sample, cell=cell, arm=arm, warmup=repeat == 0)),
-                            file=out,
-                        )
-                        if repeat:
-                            rows[arm].append(sample)
-                        note()
+        for c, long in cells:
+            cell = f"c{c}-{'long' if long else 'short'}"
+            rows = {arm: {} for arm in ("cal1", "code")}
+            digests = []
+            for first in range(1, repeats + 1, 2):
+                for arm, repeat in (
+                    ("cal1", first),
+                    ("code", first),
+                    ("code", first + 1),
+                    ("cal1", first + 1),
+                ):
+                    with serve(arm, engram, f"{cell}-{repeat}-{arm}") as (model, digest):
+                        digests.append(digest)
+                        for trial in (0, repeat):
+                            sample = wave(model, c, trial, long)
+                            print(
+                                json.dumps(dict(sample, cell=cell, arm=arm, warmup=trial == 0)),
+                                file=out,
+                            )
+                            note()
+                        rows[arm][repeat] = sample
             paired = {
-                key: [b[key] / a[key] for a, b in zip(rows["cal1"], rows["code"], strict=True)]
+                key: [rows["code"][r][key] / rows["cal1"][r][key] for r in range(1, repeats + 1)]
                 for key in ("tok_s", "p95_sse_ms")
             }
             # A straddling observed range is inconclusive, not evidence for promotion.
-            matched = digests["cal1"] == digests["code"]
+            matched = len(set(digests)) == 1
             passes = matched and min(paired["tok_s"]) >= 0.97 and max(paired["p95_sse_ms"]) <= 1.03
             print(
                 json.dumps(
@@ -525,7 +547,7 @@ def qualify(engram, repeats):
                 file=out,
             )
             bands_ok &= passes
-    with serve("code", engram, 1, 5, "adaptive", "smoke", replay=True) as (model, _):
+    with serve("code", engram, "smoke") as (model, _):
         smoke(model)
     if bands_ok:
         (WORK / "speed.pass").touch()

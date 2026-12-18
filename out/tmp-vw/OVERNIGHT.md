@@ -49,29 +49,44 @@ nine hours in sequence; do not start a step that cannot fit. Use `TERM` on the s
 window closes early. Every step takes `/tmp/ninfer-gpu-queue.lock` before the R9700 coordination
 `gpu.lock`, then requires about five seconds of idle samples on the named 5090 and both R9700s.
 Startup floors are 25 GiB plus the planned collection backing for step 1, 25 GiB for steps 2–3,
-and 61 GiB for step 4 (including the KL sweeps). The runtime RAM floor is 20 GiB. GPU test/serve
-work runs in a disposable offline container, with no published port. It sees the branch build
-and `/build/deepseek-1214-prod` read-only. The CPU pack holds the locks but hides all GPU devices
-from the packer. Calibration does not reacquire locks inside its measurement watchdog.
+and 61 GiB for step 4 (including the three-stream KL sweeps). The runtime RAM floor is 20 GiB.
+The collection RAM planner and final seal run under the same step deadline and stall monitor as
+collection; the measurement watchdog does not reacquire locks. GPU test/serve work runs in a
+disposable offline container, with no published port. It sees the branch build and, in step 3,
+`/build/deepseek-1214-prod` read-only. A separate keeper inherits both lock descriptions before
+starting the container. It treats supervisor exit as cancellation and retains the locks until
+Docker confirms removal, retrying if Docker is unavailable. Cleanup can outlast the workload
+cap; do not bypass the locks if teardown is stuck. The CPU pack holds both locks but hides all
+GPU devices from the packer.
 
 ## Readout and decision
 
 - Step 3 must pass every numeric gate. For incumbent/cal1, the parity binaries run ranked-band
-  placement on the same synthetic token inputs with ordered helper arguments. First require
-  identical owner digest and Hot/Cold bytes; then require bit identity of the token, FP32 logit,
-  route and replay state-tap files. Changed placement invalidates the isolation comparison.
-- Step 4 uses the branch `ninfer-serve` for both profiles. At C1/C8/C12/C16 it runs fixed K5/K4/K2/K2
-  and adaptive, with one warmup plus three paired measured waves per cell; it also runs adaptive
-  C8 long in full and replay. No round timing, route counting or request logging is enabled in this
-  series. Compare the startup durable-core digest before considering a cell matched. In
-  `speed.jsonl`, code/cal1 published wave tok/s must be at least 0.97 and p95 SSE emission-gap
-  ratio at most 1.03. Both use matched repeats, excluding warmup; p95 SSE gaps are **not**
-  per-token device latency. A band-straddling observed range is inconclusive: with more time,
-  repeat the qualification in a fresh campaign with `--repeats N` (>3), not by cherry-picking.
+  placement on the same synthetic token inputs. In each startup log, require the resolved Hot
+  (`0000:03:00.0`) and Cold (`0000:16:00.0`) roles. Then require identical owner digest and helper
+  bytes, and bit identity of the token, FP32 logit, route and replay state-tap files. Changed
+  placement invalidates the isolation comparison.
+- Step 4 uses the branch `ninfer-serve` and the same superset for both profiles under the deployed
+  inference settings: static helper pair, adaptive DSpark, replay prefill, plain sampling
+  (`--no-p-less-sampling`, T=1.0/top-p=1.0), thinking with an 8,192-token budget, 262,144 max
+  context, 2,970,000 KV tokens, 6 GiB KV RAM with 16 system-prompt entries, and the same 1214
+  Engram with its 4 GiB RAM tier. The server stays configured for 16 concurrent requests; the
+  synthetic client sends short waves at C1/C8/C12/C16 and long waves at C8. Fixed-K and full-prefill
+  diagnostics are not part of the served release gate. No production telemetry, request logging,
+  or round timing is enabled.
+- Each cell uses four matched wave pairs by default, in `cal1, code, code, cal1` blocks. Each arm
+  visit starts a fresh server, verifies the resolved helper roles and durable-core digest, and
+  excludes its matched warmup. In `speed.jsonl`, code/cal1 published wave tok/s must be at least
+  0.97 and the p95 SSE emission-gap ratio at most 1.03 for every measured pair. The client counts
+  the published content and reasoning token logprob entries directly (no alternatives, and no
+  token text saved); the rates include that reporting cost. SSE gaps are **not** per-token device
+  latency. A band-straddling range is inconclusive: repeat the qualification in a fresh campaign
+  with a larger even `--repeats N`, not by cherry-picking.
 - Both `kl-work.json` and `kl-decomp.json` must show a strictly positive lower bound of the
   equal-family-weight paired 95% CI for `KL(full || cal1) - KL(full || code)`. The teacher-forced
-  reference decodes the actual selected packed matrices; both arms share source Engram and
-  reference arithmetic. This is not the pruning-only screen or a claim of server-kernel identity.
+  reference decodes the actual selected packed matrices. It runs full, cal1 and code together in
+  each sweep and scores both arms against the same full distribution per position. This is not
+  the pruning-only screen or a claim of server-kernel identity.
 - Served code structure, tool schema/framing and bounded termination after repeated identical
   tool results must all pass. This is a smoke test, not a proof of exhaustive loop recovery.
 
@@ -85,8 +100,9 @@ comparison. These launchers do not promote a candidate automatically.
 Built the required executables in the device-free `ninfer-builder-dylan` using `nice -n 19`,
 `cmake --build /build -j 4` and explicit targets. `/build` in that builder is the branch volume
 mounted at `/build/deepseek-1214-varwidth` in the disposable runner. Dry-run with the commands
-above replacing `--execute-reviewed` with `--dry-run`: step 3 and 4 offline binary/argument/path
-checks passed with generated predecessors deferred. Both CPU-only dry runs for steps 1 and 2
-passed verification of the existing v4 fit receipt (983,091 counted rows) and exact code keep,
-without accessing a GPU or taking locks. Step 2 verifies the collection seal when the packer
-runs. No runtime gate has passed yet.
+above replacing `--execute-reviewed` with `--dry-run`: all four passed after the overnight review
+fixes, with GPU devices hidden and no GPU locks. Steps 1–2 verified the existing v4 fit receipt
+(983,091 counted rows) and exact code keep; step 4 verified both holdout receipts. Generated
+predecessors were deferred. The container keeper removed device-free test containers on success,
+failure and cancellation. Step 2 verifies the collection seal when the packer runs. No runtime
+qualification gate has passed yet.

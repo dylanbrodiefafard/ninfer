@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from tools.reference.deepseek_v4_1_flash.measure_weights import ROUTER, SOURCE_EXPERTS, source_name
 
 from tools.artifact.ggml_layouts import decode_iq_lane_tiles_plane
 from tools.artifact.layouts import dequantize_row_split
@@ -14,8 +15,8 @@ from tools.reference.deepseek_v4_1_flash import codecs
 
 
 class PackedWeights:
-    def __init__(self, artifact, profile, source, keep):
-        self.artifact, self.profile, self.source, self.keep = artifact, profile, source, keep
+    def __init__(self, artifact, source, code_keep):
+        self.artifact, self.source, self.code_keep = artifact, source, code_keep
         self.names = {}
         self.model = SimpleNamespace(tensors={})
         expected = expected_gguf_tensors()
@@ -25,12 +26,11 @@ class PackedWeights:
                 self.names[name] = item.spec.name
                 kind, ne = expected[name]
                 self.model.tensors[name] = SimpleNamespace(ne=ne, type_name=kind)
-        for layer, ids in enumerate(keep):
+        for layer in range(len(code_keep)):
             pre = f"blk.{layer}."
-            self.model.tensors[pre + "exp_probs_b_vl.bias"] = SimpleNamespace(ne=(len(ids),))
-            for name, part in (("ffn_gate_inp.weight", "gate"), ("exp_probs_b.bias", "bias")):
-                if profile == "code":
-                    self.names[pre + name] = layer_prefix(layer) + "router/code/" + part
+            self.model.tensors[pre + ROUTER[2]] = SimpleNamespace(ne=(SOURCE_EXPERTS,))
+            for suffix, part in zip(ROUTER[:2], ("gate", "bias"), strict=True):
+                self.names[pre + suffix] = layer_prefix(layer) + "router/code/" + part
 
     def rows(self, name, rows, device):
         obj = self.artifact.find(self.names[name])
@@ -41,16 +41,27 @@ class PackedWeights:
         )
 
     def dense(self, name, device, dtype=torch.float32):
-        if name.endswith(".exp_probs_b_vl.bias"):
-            # Not represented or used by the text model. The reference bank checks all three
-            # source router tensors, but text routing reads only the gate and ordinary bias.
-            layer = int(name.split(".")[1])
-            return self.source.weight(f"layers.{layer}.ffn.gate.bias_vl", device)[self.keep[layer]]
+        _, layer, suffix = name.split(".", 2) if name.startswith("blk.") else (None, None, None)
+        if suffix in ROUTER:
+            # The shared bank is indexed by native expert ID. The route lists restrict each arm
+            # to its packed rows. Fill unused router rows from source for the bank's slice check;
+            # bias_vl is not stored or used by the text model.
+            weight = self.source.weight(source_name(name), device).to(dtype=dtype)
+            if suffix == ROUTER[2]:
+                return weight
+            ids = self.code_keep[int(layer)]
+            obj = self.artifact.find(self.names[name])
+            bits = "<i2" if suffix == ROUTER[0] else "<f4"
+            with self.artifact.payload(obj) as raw:
+                rows = np.frombuffer(raw, bits).reshape(obj.shape)[: len(ids)].copy()
+            values = torch.from_numpy(rows)
+            if suffix == ROUTER[0]:
+                values = values.view(torch.bfloat16)
+            weight = weight.clone()
+            weight[ids] = values.to(device=device, dtype=dtype)
+            return weight
         obj = self.artifact.find(self.names[name])
         shape = tuple(reversed(self.model.tensors[name].ne))
-        if "/router/" in obj.name:
-            layer = int(name.split(".")[1])
-            shape = (len(self.keep[layer]), *obj.shape[1:])
         with self.artifact.payload(obj) as raw:
             if obj.format == "W8G32_F16S":
                 return dequantize_row_split(bytes(raw), obj.format, obj.shape, device=device).to(
@@ -77,24 +88,18 @@ class PackedWeights:
 
     def experts(self, layer, device):
         pre = layer_prefix(layer)
-        width = len(self.keep[layer])
-        slots = range(EXPERTS)
         with ExitStack() as stack:
-            if self.profile == "code":
-                with self.artifact.payload(pre + "router/code/rows") as raw:
-                    rows = np.frombuffer(raw, "<i4").reshape(-1, 3).copy()
-                if rows[:, 0].tolist() != self.keep[layer]:
-                    raise ValueError("code router order differs from the audited keep")
-                slots = rows[:, 1].tolist()
+            with self.artifact.payload(pre + "router/code/rows") as raw:
+                rows = np.frombuffer(raw, "<i4").reshape(-1, 3).copy()
+            if rows[:, 0].tolist() != self.code_keep[layer]:
+                raise ValueError("code router order differs from the audited keep")
 
             def get(part):
                 name = pre + "routed_experts/" + part
                 obj = self.artifact.find(name)
                 core = stack.enter_context(self.artifact.payload(obj))
-                extra = (
-                    stack.enter_context(self.artifact.payload(pre + "routed_experts/extra/" + part))
-                    if self.profile == "code"
-                    else None
+                extra = stack.enter_context(
+                    self.artifact.payload(pre + "routed_experts/extra/" + part)
                 )
                 size = obj.bytes // EXPERTS
                 n, k = obj.shape[-2:]
@@ -108,10 +113,12 @@ class PackedWeights:
                     return decode_iq_lane_tiles_plane(np.frombuffer(record, np.uint8), fmt, n, k)
 
             gu, down = get("gate_up"), get("down")
-            gate = np.empty((width, gu[2] // 2), np.uint8)
-            up = np.empty_like(gate)
-            dw = np.empty((width, down[2]), np.uint8)
-            for i, slot in enumerate(slots):
+            # Both profile routers address the same packed records by native ID. Rows outside
+            # code are never selected by either profile.
+            gate = np.zeros((SOURCE_EXPERTS, gu[2] // 2), np.uint8)
+            up = np.zeros_like(gate)
+            dw = np.zeros((SOURCE_EXPERTS, down[2]), np.uint8)
+            for i, slot, _ in rows:
                 packed = plane(gu, slot).reshape(-1, 2, 8, gu[4] // 256, codecs.BLOCK[gu[5]][0])
                 gate[i] = packed[:, 0].reshape(-1)
                 up[i] = packed[:, 1].reshape(-1)
@@ -119,7 +126,7 @@ class PackedWeights:
             return [
                 (
                     torch.from_numpy(data).to(device),
-                    SimpleNamespace(ne=(k, n, width), type_name=fmt),
+                    SimpleNamespace(ne=(k, n, SOURCE_EXPERTS), type_name=fmt),
                 )
                 for data, (k, n, fmt) in zip(
                     (gate, up, dw),
