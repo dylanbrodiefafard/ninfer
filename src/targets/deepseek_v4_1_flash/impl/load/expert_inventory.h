@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -54,7 +55,7 @@ struct LayerExperts {
                                                   std::int32_t width, std::int32_t active_offset) {
     if (width < kExperts || width > kCodeRouterStride ||
         extra.size() != static_cast<std::size_t>(width - kExperts) ||
-        rows.size() != static_cast<std::size_t>(3 * width)) {
+        rows.size() != 3 * static_cast<std::size_t>(width)) {
         throw std::invalid_argument("DeepSeek 1214 expert inventory: inconsistent code extents");
     }
     std::array<std::int32_t, kCheckpointExperts> slots;
@@ -75,10 +76,11 @@ struct LayerExperts {
     result.records.reserve(static_cast<std::size_t>(width));
     std::int32_t last = -1;
     for (std::int32_t row = 0; row < width; ++row) {
-        const auto id   = rows[3 * row];
-        const auto slot = rows[3 * row + 1];
+        const auto index = 3 * static_cast<std::size_t>(row);
+        const auto id    = rows[index];
+        const auto slot  = rows[index + 1];
         if (id <= last || id >= kCheckpointExperts || slot < 0 || slots[id] != slot ||
-            rows[3 * row + 2] != row) {
+            rows[index + 2] != row) {
             throw std::invalid_argument(
                 "DeepSeek 1214 expert inventory: invalid code router reference");
         }

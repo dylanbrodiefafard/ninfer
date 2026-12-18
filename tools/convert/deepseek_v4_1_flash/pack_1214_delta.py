@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -15,7 +16,7 @@ import torch
 
 from tools.artifact.container import Artifact, ArtifactWriter
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane
-from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import RECIPE
+from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import IMATRIX, RECIPE
 
 from .append_dspark import inventory as dspark_inventory
 from .convert import check_block_scales, gate_up_lane_plane
@@ -35,7 +36,7 @@ from .profiles import (
 MIN_EXPERT_ROWS = 32
 
 
-def audited_row_count(args, keep):
+def audited_row_count(args, keep, imatrix):
     worker = (
         Path(__file__).resolve().parents[2] / "reference/deepseek_v4_1_flash/extras_audit_1214.py"
     )
@@ -51,8 +52,8 @@ def audited_row_count(args, keep):
                         args.audit_receipt,
                         args.source,
                         args.manifest,
-                        args.imatrix,
-                        args.receipt,
+                        args.collection,
+                        imatrix,
                     )
                 ),
             ],
@@ -187,24 +188,29 @@ def pack(args):
     if args.out.exists():
         raise FileExistsError(args.out)
     keep = read_code_keep(args.keep)
-    counted_rows = audited_row_count(args, keep)
-    reader = gguf.GGUFReader(args.imatrix)
-    if (
-        reader.fields["general.architecture"].contents() != "imatrix"
-        or reader.fields["imatrix.datasets"].contents() != [RECIPE]
-        or reader.fields["imatrix.chunk_count"].contents() != 1
-        or reader.fields["imatrix.chunk_size"].contents() != counted_rows
-    ):
-        raise ValueError("imatrix metadata does not describe the audited collection")
-    if (
-        subprocess.check_output(["git", "-C", LLAMA, "rev-parse", "HEAD"], text=True).strip() != PIN
-        or args.quantizer.resolve() != (LLAMA / "build-cpu/bin/llama-quantize").resolve()
-    ):
-        raise ValueError(f"code extras require the cal1 CPU quantizer at {PIN}")
-    torch.set_num_threads(args.threads)
-    native = Source(args.source)
     with tempfile.TemporaryDirectory(prefix="1214-code-", dir=args.out.parent) as tmp:
-        output = Path(tmp) / "assembled.ninfer"
+        work = Path(tmp)
+        # Verify the private snapshot the quantizer will use, not a caller-owned pathname.
+        imatrix = work / "sealed-imatrix.gguf"
+        shutil.copyfile(args.collection / IMATRIX, imatrix)
+        counted_rows = audited_row_count(args, keep, imatrix)
+        reader = gguf.GGUFReader(imatrix)
+        if (
+            reader.fields["general.architecture"].contents() != "imatrix"
+            or reader.fields["imatrix.datasets"].contents() != [RECIPE]
+            or reader.fields["imatrix.chunk_count"].contents() != 1
+            or reader.fields["imatrix.chunk_size"].contents() != counted_rows
+        ):
+            raise ValueError("imatrix metadata does not describe the audited collection")
+        if (
+            subprocess.check_output(["git", "-C", LLAMA, "rev-parse", "HEAD"], text=True).strip()
+            != PIN
+            or args.quantizer.resolve() != (LLAMA / "build-cpu/bin/llama-quantize").resolve()
+        ):
+            raise ValueError(f"code extras require the cal1 CPU quantizer at {PIN}")
+        torch.set_num_threads(args.threads)
+        native = Source(args.source)
+        output = work / "assembled.ninfer"
         with Artifact.open(args.base) as base:
             assemble(args, base, native, reader, keep, output)
         with Artifact.open(output) as assembled:
@@ -269,8 +275,7 @@ def main():
         "base",
         "source",
         "keep",
-        "imatrix",
-        "receipt",
+        "collection",
         "manifest",
         "audit-receipt",
         "out",

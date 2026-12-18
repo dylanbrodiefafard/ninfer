@@ -1,6 +1,7 @@
 """Stage-one profile packing on numeric-only fixtures."""
 
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,6 +62,9 @@ def test_router_uses_native_text_rows_and_zero_padding():
         "keep",
         "recipe",
         "imatrix",
+        "unsigned",
+        "resealed",
+        "watchdog",
     ],
 )
 def test_extras_receipt_revalidates_authority(change, tmp_path, monkeypatch):
@@ -84,8 +88,19 @@ def test_extras_receipt_revalidates_authority(change, tmp_path, monkeypatch):
     (source / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"x": shard.name}})
     )
-    manifest, sidecar, audit, stats = (
-        tmp_path / name for name in ("manifest", "sidecar", "audit", "stats")
+    manifest, sidecar, audit = (tmp_path / name for name in ("manifest", "sidecar", "audit"))
+    run = tmp_path / "collection"
+    stats = run / extras.IMATRIX
+    stats.parent.mkdir(parents=True)
+    worker = run / extras.WORKER_RECEIPT
+    report = run / extras.WATCHDOG_REPORT
+    report.parent.mkdir()
+    report.write_text(json.dumps({"exit_status": 0}))
+    private_key = tmp_path / "signing-key.pem"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", private_key], check=True)
+    subprocess.run(
+        ["openssl", "pkey", "-in", private_key, "-pubout", "-out", tmp_path / extras.AUTHORITY_KEY],
+        check=True,
     )
     for path in (manifest, sidecar, stats):
         path.write_bytes(b"123")
@@ -108,7 +123,12 @@ def test_extras_receipt_revalidates_authority(change, tmp_path, monkeypatch):
     keep = [[1, 190, 191, 383]]
     gate.publish(tmp_path, audit, receipt)
     inputs = extras.validated_inputs(tmp_path, audit, source, manifest, keep)
-    collected = extras.collection_receipt(inputs, stats)
+    collected = extras.worker_receipt(inputs, stats)
+    if change == "recipe":
+        collected["recipe"] = "unaudited"
+    worker.write_text(json.dumps(collected))
+    bound, _ = extras.completed_run(run, stats)
+    seal = {"bindings": bound, "signature": extras.seal_signature(bound, private_key)}
     if change == "opaque":
         audit.write_text("not an audit")
     elif change in ("failed", "holdout", "missing-shard-binding"):
@@ -127,19 +147,28 @@ def test_extras_receipt_revalidates_authority(change, tmp_path, monkeypatch):
         replacement.write_bytes(shard.read_bytes())
         replacement.replace(shard)
     elif change == "keep":
-        collected["kept_experts"] = [[1, 191, 190, 383]]
-    elif change == "recipe":
-        collected["recipe"] = "unaudited"
+        keep = [[1, 191, 190, 383]]
     elif change == "imatrix":
         stats.write_bytes(b"456")
-    if change in ("opaque", "failed", "holdout", "missing-shard-binding"):
-        # A locally authored digest over a rejected audit must not admit the stats.
-        collected["audit_receipt_sha256"] = extras.digest(audit)
-    args = tmp_path, audit, source, manifest, keep, stats, collected
+    elif change in ("unsigned", "resealed"):
+        # Genuine audit + arbitrary matrix + recomputed worker receipt and a passing report.
+        # Even copying the authority's signature from a genuine run cannot bless these bytes.
+        stats.write_bytes(b"456")
+        worker.write_text(json.dumps(extras.worker_receipt(inputs, stats)))
+        seal["bindings"], _ = extras.completed_run(run, stats)
+    elif change == "watchdog":
+        report.write_text(json.dumps({"exit_status": 1}))
+    if change != "unsigned":
+        gate.publish(tmp_path, run / extras.SEAL, seal)
+    args = tmp_path, audit, source, manifest, keep, run, stats
     if change is None:
         assert extras.verify_collection(*args) == 32
+    elif change == "unsigned":
+        with pytest.raises(FileNotFoundError):
+            extras.verify_collection(*args)
     else:
-        with pytest.raises(ValueError):
+        message = "not signed by the collection authority" if change == "resealed" else None
+        with pytest.raises(ValueError, match=message):
             extras.verify_collection(*args)
 
 
@@ -159,11 +188,14 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
         base=tmp_path / "base",
         out=tmp_path / "published",
         source=tmp_path,
-        imatrix=tmp_path / "imatrix",
+        collection=tmp_path / "collection",
         threads=1,
         keep=tmp_path / "keep",
         quantizer=delta.LLAMA / "build-cpu/bin/llama-quantize",
     )
+    imatrix = args.collection / delta.IMATRIX
+    imatrix.parent.mkdir(parents=True)
+    imatrix.touch()
     core = list(range(192))
     keep = [*core, 192]
     identity = ArtifactIdentity("deepseek-v4.1-flash", "gsq-rco-coder")

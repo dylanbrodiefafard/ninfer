@@ -470,7 +470,7 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
             const std::string p = "text/layers/" + std::to_string(layer) + "/";
             const auto ids      = host_tensor(p + "routed_experts/extra/source_ids", {u64(count)});
             const auto rows     = host_tensor(p + "router/code/rows", {u64(width), 3});
-            std::vector<std::int32_t> extra(count), refs(3 * width);
+            std::vector<std::int32_t> extra(count), refs(3 * static_cast<std::size_t>(width));
             std::memcpy(extra.data(), ids.data(), ids.size());
             std::memcpy(refs.data(), rows.data(), rows.size());
             if (!std::ranges::equal(extra, std::span{kCodeExtraIds}.subspan(extra_offset, count))) {

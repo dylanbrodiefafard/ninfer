@@ -1,7 +1,7 @@
 """Collect the v4 code profile's native IQ importance, using the audited measurement checkout.
 
-Run as a file with deepseek-1214-measure first on PYTHONPATH. The watchdog must own the GPU
-window. The output contains only aggregate importance, support, and numeric provenance.
+The collection authority launches this worker under the measurement watchdog. This worker
+writes unsigned aggregate importance, support, and numeric provenance.
 """
 
 from __future__ import annotations
@@ -20,9 +20,9 @@ import torch
 from extras_audit_1214 import (
     PRIVATE_ROOT,
     RECIPE,
-    collection_receipt,
     require_code_keep,
     validated_inputs,
+    worker_receipt,
 )
 from tools.reference.deepseek_v4_1_flash.measure_forward import (
     EXPERTS,
@@ -193,7 +193,7 @@ def main():
         if validated_inputs(root, args.audit_receipt, source_dir, args.manifest, keep) != inputs:
             raise ValueError("audited collection inputs changed during the sweep")
         with (args.out / "extras.receipt.json").open("x") as stream:
-            json.dump(collection_receipt(inputs, imatrix), stream)
+            json.dump(worker_receipt(inputs, imatrix), stream)
             stream.write("\n")
 
 

@@ -170,12 +170,21 @@ records stay on disk. The startup planner funds all active durables before mirro
 qualifying static helper pair for `code` with extras on Hot. It rejects insufficient usable
 capacity rather than shrinking KV or spilling selected records to a host tail.
 
-`tools.convert.deepseek_v4_1_flash.pack_1214_delta` collects no data itself. It requires a
-1214 source-ID/recipe-bound candidate imatrix, packs only the introduced experts through the
-cal1 quantizer and codec map, and assembles the selected routers with chunked byte copies of
-the cal1 payloads, including a DSpark companion if present. The Engram tier is reused. SSD
-continuations are isolated by the selected numerical content; the whole superset digest is
-not a continuation identity. Expanded execution remains unqualified.
+`tools.convert.deepseek_v4_1_flash.pack_1214_delta` collects no data itself. Its `--collection`
+must be a completed run from `tools/reference/deepseek_v4_1_flash/collect_1214_code.py`, launched
+with the measurement checkout first on `PYTHONPATH`. The operator keeps the Ed25519 signing key
+and exclusive write access to the run directory until the measurement watchdog succeeds and the
+launcher signs the watchdog report, worker receipt and exact imatrix bytes. The packer trusts
+only the operator-provisioned `extras-authority.pub.pem` in `~/ai/deepseek-1214-calib/private`,
+not a key supplied with the run. Keep that trust anchor outside the pack preparer's write access.
+Unsigned worker output is not pack input. Packing verifies a private imatrix snapshot and
+revalidates the measurement audit, source, recipe and selected expert order before quantization.
+
+The packer quantizes only the introduced experts with the cal1 quantizer and codec map, and
+assembles the selected routers with chunked byte copies of the cal1 payloads, including a DSpark
+companion if present. The Engram tier is reused. SSD continuations are isolated by the selected
+numerical content; the whole superset digest is not a continuation identity. Expanded execution
+remains unqualified.
 
 ## 6. Layer inventory
 

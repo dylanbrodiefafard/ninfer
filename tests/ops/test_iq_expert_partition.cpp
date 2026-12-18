@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -454,7 +455,9 @@ int check_ragged_route_counts() {
         const int last = offsets[layer + 1] - offsets[layer] - 1;
         const std::array row{last, last, -3, last + 10, 9 + layer, inactive};
         for (int t = 0; t < kTokens; ++t) {
-            std::ranges::copy(row, ids.begin() + layer * kStride + t * kRoutes);
+            const auto offset = static_cast<std::ptrdiff_t>(layer) * kStride +
+                                static_cast<std::ptrdiff_t>(t) * kRoutes;
+            std::ranges::copy(row, ids.begin() + offset);
         }
         // Duplicates and the out-of-range positive ID count once at this layer's last ID.
         for (const int id : {0, last, 9 + layer}) { want[offsets[layer] + id] += 2; }

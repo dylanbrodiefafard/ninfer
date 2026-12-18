@@ -1579,16 +1579,26 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
         if (profile == "cal1") {
             cal1_ids = seed.at("source_ids");
         } else {
-            namespace ds = ninfer::targets::deepseek_v4_1_flash;
-            auto extras  = std::span(ds::kCodeExtraIds).subspan(0);
+            namespace ds          = ninfer::targets::deepseek_v4_1_flash;
+            auto extras           = std::span(ds::kCodeExtraIds).subspan(0);
+            bool saw_extra_lookup = false;
             for (std::size_t layer = 0; layer < cal1_ids.size(); ++layer) {
                 auto ids         = cal1_ids[layer].get<std::vector<std::int32_t>>();
                 const auto added = static_cast<std::size_t>(ds::kCodeWidths[layer] - ds::kExperts);
-                ids.insert(ids.end(), extras.begin(), extras.first(added).end());
+                const auto layer_extras = extras.first(added);
+                ids.insert(ids.end(), layer_extras.begin(), layer_extras.end());
                 extras = extras.subspan(added);
                 std::ranges::sort(ids);
                 require(seed.at("source_ids")[layer] == ids, "wrong code source ID order");
+                for (const auto id : layer_extras) {
+                    const auto row =
+                        static_cast<std::size_t>(std::ranges::lower_bound(ids, id) - ids.begin());
+                    saw_extra_lookup = saw_extra_lookup ||
+                                       seed.at("decode_lookups")[layer][row] != 0 ||
+                                       restart.at("decode_lookups")[layer][row] != 0;
+                }
             }
+            require(saw_extra_lookup, "code snapshots recorded no extra expert lookups");
         }
     }
 }
