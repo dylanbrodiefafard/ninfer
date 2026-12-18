@@ -328,7 +328,7 @@ public:
                               : std::make_unique<runtime::speculation::SpeculationLog>(
                                     options.speculation_log_path)),
           program(model, program_options(options), device_context) {
-        if (options.kv_ram_capacity_bytes != 0) { open_tiers(options); }
+        if (options.kv_ram_capacity_bytes != 0) { open_tiers(options, model); }
     }
 
     Impl(const Impl&)            = delete;
@@ -343,7 +343,7 @@ public:
     // Opens the RAM tier of options.kv_ram_capacity_bytes and, with a disk capacity, the SSD
     // tier behind it, with each lane's pinned continuation images. std::runtime_error when the
     // pinned regions would leave less than kHostMemoryHeadroomBytes of host memory available.
-    void open_tiers(const EngineOptions& options) {
+    void open_tiers(const EngineOptions& options, const LoadedModel& model) {
         const std::size_t image_bytes = continuation_image_bytes(program);
         const std::size_t slab_bytes  = 2 * static_cast<std::size_t>(program.lanes()) * image_bytes;
         const std::uint64_t host_bytes =
@@ -372,12 +372,17 @@ public:
             const artifact::Reader reader(options.artifact_path);
             tier::DiskFingerprint fingerprint = tier::make_disk_fingerprint(
                 reader.identity().model_id, reader.identity().weights_id,
-                reader.all_tensors_content_identity(), options.kv_cache, SpeculativeBackend::None,
-                program.kv_pool(), nullptr, nullptr, nullptr);
+                model.continuation_content_identity(reader, dspark), options.kv_cache,
+                SpeculativeBackend::None, program.kv_pool(), nullptr, nullptr, nullptr);
             fingerprint.continuation_bytes = image_bytes;
             fingerprint.target_state       = continuation_state_descriptor(program);
             disk.emplace();
-            disk->location           = options.kv_disk_location;
+            disk->location = options.kv_disk_location;
+            if (model.expert_records().profiled) {
+                const auto& identity = fingerprint.artifact_tensor_identity;
+                const auto profile   = model.expert_records().expanded ? "code-" : "cal1-";
+                disk->location /= profile + identity.substr(identity.find(':') + 1);
+            }
             disk->capacity_bytes     = options.kv_disk_capacity_bytes;
             disk->compress           = options.kv_disk_compress;
             disk->max_context        = options.max_context;

@@ -487,6 +487,9 @@ void bf16_projection_launch(const std::uint16_t* x, const std::uint16_t* weight,
         case 192:
             launch_problem<Bf16GemvGeometry<192, 5120>>(activation, matrix, y, tokens, stream);
             return;
+        case 224:
+            launch_problem<Bf16GemvGeometry<224, 5120>>(activation, matrix, y, tokens, stream);
+            return;
         case 512:
             launch_problem<Bf16GemvGeometry<512, 5120>>(activation, matrix, y, tokens, stream);
             return;

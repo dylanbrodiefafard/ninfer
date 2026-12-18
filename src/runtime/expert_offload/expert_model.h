@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 // What the expert-offload runtime reads from a target's loaded model: the routed records of one of
 // the expert families a helper can serve, with every layer's metadata the family's helper Op needs
 // beside the record bytes, and the compiled routing counts that set the initial placement (and,
@@ -42,16 +44,33 @@ struct MoeExpertRecords {
     std::vector<ExpertLayerRecords> layers;
 };
 
-// The IQ record family (DeepSeek-V4.1-Flash), served by ops::iq_clamped_experts_helper: 192
-// records per layer, every record of a layer in that layer's codec pair, so a layer is one byte
+// The IQ record family (DeepSeek-V4.1-Flash), served by ops::iq_clamped_experts_helper.
+// Every record of a layer uses that layer's codec pair, so a layer is one byte
 // class (ninfer/ops/iq_expert_record.h). One entry per layer, at most kExpertMailboxMaxLayers.
 // A record is uploaded as two parts, its gate|up plane and its down plane, which the artifact
 // stores in separate tensors.
 struct IqExpertRecords {
     std::vector<ops::IqExpertCodecPair> layers;
+    std::vector<std::size_t> ends; // Exclusive active-record prefixes; empty for uniform core.
+
+    [[nodiscard]] std::size_t begin(std::size_t layer) const noexcept {
+        return ends.empty() ? layer * ops::kIqCoreExpertsPerLayer
+               : layer == 0 ? 0
+                            : ends[layer - 1];
+    }
+
+    [[nodiscard]] std::size_t width(std::size_t layer) const noexcept {
+        return begin(layer + 1) - begin(layer);
+    }
+
+    [[nodiscard]] std::size_t layer_of(std::size_t record) const noexcept {
+        return ends.empty() ? record / ops::kIqCoreExpertsPerLayer
+                            : static_cast<std::size_t>(std::ranges::upper_bound(ends, record) -
+                                                       ends.begin());
+    }
 };
 
-// A view of the target's routed experts. placement_counts is layer-major [layers * experts],
+// A view of the target's routed experts. placement_counts is layer-major in active-record order,
 // borrowed from the target, which keeps it alive for every call that takes this view.
 struct ExpertOffloadModel {
     std::variant<MoeExpertRecords, IqExpertRecords> records;
@@ -79,8 +98,10 @@ struct ExpertOffloadModel {
 }
 
 [[nodiscard]] inline std::size_t expert_record_count(const ExpertOffloadModel& model) noexcept {
-    return static_cast<std::size_t>(expert_layers(model)) *
-           static_cast<std::size_t>(experts_per_layer(model));
+    if (const auto* iq = std::get_if<IqExpertRecords>(&model.records)) {
+        return iq->begin(iq->layers.size());
+    }
+    return static_cast<std::size_t>(kMoeOffloadLayers) * kMoeOffloadExperts;
 }
 
 // Bytes of the record with layer-major index `index` (< expert_record_count).
@@ -90,8 +111,7 @@ struct ExpertOffloadModel {
         return static_cast<std::size_t>(ops::moe_expert_record_bytes(moe->codecs[index]));
     }
     const auto& iq = std::get<IqExpertRecords>(model.records);
-    return static_cast<std::size_t>(ops::iq_expert_record_bytes(
-        iq.layers[index / static_cast<std::size_t>(ops::kIqExpertsPerLayer)]));
+    return static_cast<std::size_t>(ops::iq_expert_record_bytes(iq.layers[iq.layer_of(index)]));
 }
 
 // The byte offsets of a record's upload parts: the whole record (MoE), or the gate|up plane at 0
@@ -108,7 +128,7 @@ struct ExpertRecordParts {
         return {.parts = 1, .offsets = {0, expert_record_bytes(model, index)}};
     }
     const auto& iq   = std::get<IqExpertRecords>(model.records);
-    const auto pair  = iq.layers[index / static_cast<std::size_t>(ops::kIqExpertsPerLayer)];
+    const auto pair  = iq.layers[iq.layer_of(index)];
     const auto first = static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(pair.gate_up));
     return {.parts   = 2,
             .offsets = {0, first,

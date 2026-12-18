@@ -123,6 +123,7 @@ struct PairRouter {
     const Tensor& logits;
     const Tensor& bias;
     float scale;
+    std::int32_t width;
 };
 
 void publish_pair(const I8G32Activation& x, const Tensor& expert_ids, const Tensor& route_weights,
@@ -145,11 +146,12 @@ void publish_pair(const I8G32Activation& x, const Tensor& expert_ids, const Tens
     detail::IqPairRouteSelection selection{};
     if (router != nullptr) {
         require(tokens <= kIqPairRouteMaxTokens, kOp, "T must be in [1,8]");
-        require(is_tensor(router->logits, DType::FP32, kIqExpertsPerLayer, tokens) &&
-                    is_tensor(router->bias, DType::FP32, kIqExpertsPerLayer, 1) &&
-                    std::isfinite(router->scale),
-                kOp,
-                "expected aligned contiguous FP32 logits [192,T], bias [192] and finite scale");
+        const auto stride = router->logits.ne[0];
+        require((stride == kIqCoreExpertsPerLayer || stride == kIqExpertsPerLayer) &&
+                    router->width >= kIqCoreExpertsPerLayer && router->width <= stride &&
+                    is_tensor(router->logits, DType::FP32, stride, tokens) &&
+                    is_tensor(router->bias, DType::FP32, stride, 1) && std::isfinite(router->scale),
+                kOp, "expected aligned FP32 logits [S,T], bias [S], valid width and finite scale");
         require(!overlaps(expert_ids, route_weights), kOp, "ids and weights must be disjoint");
         for (const Tensor* output : {&expert_ids, &route_weights}) {
             check_activation(*output);
@@ -157,9 +159,12 @@ void publish_pair(const I8G32Activation& x, const Tensor& expert_ids, const Tens
                     "rank outputs must be disjoint from logits and bias");
         }
         selection = {static_cast<const float*>(router->logits.data),
-                     static_cast<const float*>(router->bias.data), router->scale,
+                     static_cast<const float*>(router->bias.data),
+                     router->scale,
                      static_cast<std::int32_t*>(expert_ids.data),
-                     static_cast<float*>(route_weights.data)};
+                     static_cast<float*>(route_weights.data),
+                     stride,
+                     router->width};
     }
     const auto check_inputs = [&](const Tensor& output) {
         check_activation(output);
@@ -228,8 +233,8 @@ void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
 void iq_pair_route_publish(const I8G32Activation& x, const Tensor& logits, const Tensor& bias,
                            float route_scale, Tensor& expert_ids, Tensor& route_weights,
                            const IqPairMailboxDispatch& dispatch, const IqPairMailbox& banks,
-                           std::uint32_t layer, cudaStream_t stream) {
-    const PairRouter router{logits, bias, route_scale};
+                           std::uint32_t layer, cudaStream_t stream, std::int32_t true_width) {
+    const PairRouter router{logits, bias, route_scale, true_width == 0 ? logits.ne[0] : true_width};
     publish_pair(x, expert_ids, route_weights, dispatch, banks, layer, stream, &router);
 }
 
@@ -385,7 +390,8 @@ void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
         static_cast<float*>(y.data), tokens, stream);
 }
 
-void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream_t stream) {
+void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream_t stream,
+                            const Tensor& offsets) {
     constexpr const char* kOp = "iq_expert_route_counts";
     const std::int32_t tokens = expert_ids.ne[1];
     const std::int32_t layers = expert_ids.ne[2];
@@ -400,8 +406,18 @@ void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream
             kOp,
             "each layer's ids must be contiguous [6,T] at a layer stride of at least 24 T "
             "bytes, a multiple of 4");
-    require(is_tensor(counts, DType::I64, kIqExpertsPerLayer, layers), kOp,
-            "counts must be aligned contiguous I64 [192,L]");
+    const auto stride = counts.ne[0];
+    if (offsets.data != nullptr) {
+        require(is_tensor(offsets, DType::I32, layers + 1, 1) &&
+                    stride >= layers * kIqCoreExpertsPerLayer &&
+                    stride <= layers * kIqExpertsPerLayer &&
+                    is_tensor(counts, DType::I64, stride, 1) && !overlaps(counts, offsets),
+                kOp, "invalid compact I64 counts or I32 layer offsets");
+    } else {
+        require((stride == kIqCoreExpertsPerLayer || stride == kIqExpertsPerLayer) &&
+                    is_tensor(counts, DType::I64, stride, layers),
+                kOp, "counts must be aligned contiguous I64 [192,L] or [224,L]");
+    }
     const auto ids_begin = reinterpret_cast<std::uintptr_t>(expert_ids.data);
     const auto ids_end =
         ids_begin +
@@ -411,8 +427,9 @@ void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream
     require(counts_begin >= ids_end || ids_begin >= counts_begin + counts.bytes(), kOp,
             "counts must be disjoint from expert_ids");
     detail::iq_expert_route_counts_launch(static_cast<const std::int32_t*>(expert_ids.data),
-                                          expert_ids.nb[2] / 4, tokens, layers,
-                                          static_cast<std::int64_t*>(counts.data), stream);
+                                          expert_ids.nb[2] / 4, tokens, layers, stride,
+                                          static_cast<std::int64_t*>(counts.data),
+                                          static_cast<const std::int32_t*>(offsets.data), stream);
 }
 
 } // namespace ninfer::ops

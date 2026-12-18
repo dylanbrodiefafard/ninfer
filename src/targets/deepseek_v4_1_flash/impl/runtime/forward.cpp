@@ -133,7 +133,7 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
             b.pair_partition =
                 a.alloc(DType::I32, {ops::kIqPairMaskStrideWords, ops::kIqPairPartitionPlanes});
         }
-        b.router_logits    = a.alloc(DType::FP32, {kExperts, t});
+        b.router_logits    = a.alloc(DType::FP32, {kCodeRouterStride, t});
         b.route_weights    = a.alloc(DType::FP32, {kRoutes, t});
         b.shared_gate      = a.alloc(DType::FP32, {kIntermediate, t});
         b.shared_up        = a.alloc(DType::FP32, {kIntermediate, t});
@@ -282,10 +282,22 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
     if (prefill_mode == PrefillMode::DecoderReplay && max_tokens < kReplayTokens) {
         throw std::invalid_argument("DeepSeek forward: bounded replay needs 128-column forwards");
     }
-    if (route_counts_.data != nullptr &&
-        (route_counts_.dtype != DType::I64 || route_counts_.ne[0] != kExperts ||
-         route_counts_.ne[1] != kLayers)) {
-        throw std::invalid_argument("DeepSeek forward: route counts must be I64 [192, 40]");
+    if (route_counts_.data != nullptr) {
+        std::array<std::int32_t, kLayers + 1> offsets{};
+        for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+            offsets[layer + 1] = offsets[layer] + experts_.table(layer).records.ne[0];
+        }
+        const bool uniform = offsets.back() == kLayers * kExperts;
+        if (route_counts_.dtype != DType::I64 ||
+            route_counts_.ne[0] != (uniform ? kExperts : offsets.back()) ||
+            route_counts_.ne[1] != (uniform ? kLayers : 1)) {
+            throw std::invalid_argument(
+                "DeepSeek forward: counts must cover the active expert inventory");
+        }
+        if (!uniform) {
+            route_count_offsets_ = DeviceBuffer(sizeof(offsets));
+            route_count_offsets_.copy_from_host(offsets.data(), sizeof(offsets));
+        }
     }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_count_ != (helpers != nullptr ? helpers->size() : 0)) {
@@ -675,7 +687,8 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
         coefficients(w.hc_ffn, f_pre, f_post, f_comb);
 
         // Router, shared expert and routed experts use the input from ffn_read, not f_pre.
-        Tensor logits  = columns(b.router_logits, 1, t);
+        const auto width = experts_.table(layer).records.ne[0];
+        Tensor logits(b.router_logits.data, DType::FP32, {w.router_gate.ne[1], t});
         Tensor weights = columns(b.route_weights, 1, t);
         Tensor ids(static_cast<std::int32_t*>(b.route_ids.data) +
                        static_cast<std::ptrdiff_t>(layer) * route_stride(),
@@ -685,7 +698,7 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
             // Padding columns skip their routes only without helpers: the helper partition and
             // publication kernels take real expert ids only.
             ops::sqrt_softplus_route(logits, w.router_bias, kRouteScale, ids, weights, stream,
-                                     helper_count_ == 0 ? positions : Tensor());
+                                     helper_count_ == 0 ? positions : Tensor(), width);
         }
         ops::I8G32Activation hidden = columns(b.shared_hidden_i8, t);
         Tensor shared               = columns(b.shared_output, 1, t);
@@ -716,7 +729,7 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
                 if (fused_routes) {
                     ops::iq_pair_route_publish(ffn_input_i8, logits, w.router_bias, kRouteScale,
                                                ids, weights, dispatch, *pair_mailbox, wire_layer,
-                                               stream);
+                                               stream, width);
                 } else {
                     ops::iq_pair_mailbox_publish(ffn_input_i8, ids, weights, dispatch,
                                                  *pair_mailbox, wire_layer, stream);
@@ -778,8 +791,11 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
     }
     if (window == WindowWrite::Append && route_counts_.data != nullptr) {
         Tensor ids(b.route_ids.data, DType::I32, {kRoutes, t, kLayers});
-        ids.nb[2] = route_stride() * static_cast<std::int64_t>(sizeof(std::int32_t));
-        ops::iq_expert_route_counts(ids, route_counts_, stream);
+        ids.nb[2]          = route_stride() * static_cast<std::int64_t>(sizeof(std::int32_t));
+        const auto offsets = route_count_offsets_.p != nullptr
+                                 ? Tensor(route_count_offsets_.p, DType::I32, {kLayers + 1})
+                                 : Tensor();
+        ops::iq_expert_route_counts(ids, route_counts_, stream, offsets);
     }
 }
 

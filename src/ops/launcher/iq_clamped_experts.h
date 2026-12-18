@@ -75,6 +75,7 @@ struct IqExpertsOperands {
     const std::uint32_t* local_experts = nullptr; // null: every entry is computed
     float* y                           = nullptr;
     std::int32_t tokens                = 0;
+    std::int32_t width                 = 0;
 };
 
 void iq_clamped_experts_launch(const IqExpertsOperands& operands,

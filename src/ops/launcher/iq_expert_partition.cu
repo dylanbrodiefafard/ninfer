@@ -25,12 +25,12 @@ constexpr int kPairKeys        = 2 * kIqExpertsPerLayer;
 // One thread per column and one warp per 32-column reach word on the 128-thread route.
 static_assert(kPairThreads >= kIqPartitionMaxTokens && kPairThreads / 32 >= iq_pair::kColumnWords);
 
-// One CTA computes the assignment for at most 128 columns and 192 experts. A thread gathers one
+// One CTA computes the assignment for at most 128 columns and 224 experts. A thread gathers one
 // column's routes into shared per-expert incidence masks, and warp ballots form each bank's column
 // reach. After a block barrier, threads rank active mirrored experts from those masks. The
 // block sorts both possible move keys per expert together; lane 0 scans them and emits
-// the three 16-byte-aligned mask planes. At 256 threads the sort pads its last 128 keys
-// with sentinels; the prefix scan sees only the first 384. No pass rereads the route array.
+// the three 16-byte-aligned mask planes. The sort pads the block's excess keys
+// with sentinels; the prefix scan sees only the first 448. No pass rereads the route array.
 template <int kThreads>
 __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
                                       const std::uint32_t* __restrict__ eligibility,
@@ -236,7 +236,8 @@ __global__ void __launch_bounds__(kThreads)
         // the rows IqRankRoutes holds. The no-op clamp states that bound to every reader below.
         tokens = tokens < kIqPairRouteMaxTokens ? tokens : kIqPairRouteMaxTokens;
         __shared__ IqRankRoutes ranked;
-        iq_rank_routes(router.logits, router.bias, router.scale, tokens, ranked);
+        iq_rank_routes(router.logits, router.bias, router.scale, tokens, router.stride,
+                       router.experts, ranked);
         __syncthreads();
         if (blockIdx.x == 0 && thread < tokens * IqRankRoutes::kKeep) {
             router.ids[thread]     = ranked.ids[thread];
@@ -619,15 +620,14 @@ void iq_expert_prefill_activation_launch(const std::int8_t* codes, std::int64_t 
 
 namespace {
 
-// iq_expert_route_counts: CTA l marks layer l's routed experts in a shared U32 [6] bitset
-// (atomicOr, so threads that name one expert do not race), synchronizes once, then thread e < 192
-// adds one to counts[l][e] when bit e is set. Entry indices stay below 6 * 4096.
+// CTA l marks layer l's routed experts in a shared bitset (atomicOr); after a block barrier,
+// thread e adds one to counts[l][e] when bit e is set. Entry indices stay below 6 * 4096.
 constexpr int kRouteCountThreads = 256;
 static_assert(kRouteCountThreads >= kIqExpertsPerLayer);
 
 __global__ void __launch_bounds__(kRouteCountThreads)
     route_count_kernel(const std::int32_t* expert_ids, std::int64_t layer_stride, int entries,
-                       std::int64_t* counts) {
+                       int stride, std::int64_t* counts, const std::int32_t* offsets) {
     __shared__ unsigned routed[kIqExpertsPerLayer / 32];
     const int layer = static_cast<int>(blockIdx.x);
     if (threadIdx.x < kIqExpertsPerLayer / 32) { routed[threadIdx.x] = 0U; }
@@ -639,18 +639,23 @@ __global__ void __launch_bounds__(kRouteCountThreads)
     }
     __syncthreads();
     const int expert = static_cast<int>(threadIdx.x);
-    if (expert < kIqExpertsPerLayer && ((routed[expert / 32] >> (expert % 32)) & 1U) != 0U) {
-        counts[static_cast<std::int64_t>(layer) * kIqExpertsPerLayer + expert] += 1;
+    const int first  = offsets != nullptr ? offsets[layer] : layer * stride;
+    const int end    = offsets != nullptr ? offsets[layer + 1] : first + stride;
+    if (expert < kIqExpertsPerLayer && first >= 0 && first <= end &&
+        (offsets == nullptr || end <= stride) && expert < end - first &&
+        ((routed[expert / 32] >> (expert % 32)) & 1U) != 0U) {
+        counts[first + expert] += 1;
     }
 }
 
 } // namespace
 
 void iq_expert_route_counts_launch(const std::int32_t* expert_ids, std::int64_t layer_stride,
-                                   std::int32_t tokens, std::int32_t layers, std::int64_t* counts,
+                                   std::int32_t tokens, std::int32_t layers, std::int32_t stride,
+                                   std::int64_t* counts, const std::int32_t* offsets,
                                    cudaStream_t stream) {
     route_count_kernel<<<static_cast<unsigned>(layers), kRouteCountThreads, 0, stream>>>(
-        expert_ids, layer_stride, kIqExpertRoutesPerToken * tokens, counts);
+        expert_ids, layer_stride, kIqExpertRoutesPerToken * tokens, stride, counts, offsets);
     CUDA_CHECK(cudaGetLastError());
 }
 

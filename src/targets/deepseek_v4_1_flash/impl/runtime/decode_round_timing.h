@@ -14,6 +14,7 @@
 #include <memory>
 #include <ostream>
 #include <span>
+#include <vector>
 
 namespace ninfer::runtime::expert_offload {
 class ExpertHelperSet;
@@ -99,7 +100,7 @@ private:
     std::map<runtime::expert_offload::RoundShape, PairLatency> pair_latency_;
     std::uint64_t pair_last_acquire_ns_ = 0;
     // Most recent measured decode/verify round that looked up this record while it was in RAM.
-    std::array<std::uint64_t, static_cast<std::size_t>(kLayers) * kExperts> last_tail_round_{};
+    std::vector<std::uint64_t> last_tail_round_;
     std::uint64_t round_ = 0;
 };
 

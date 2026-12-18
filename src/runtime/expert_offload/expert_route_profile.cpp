@@ -130,9 +130,18 @@ void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement,
 void write_expert_route_profile(const std::filesystem::path& directory, std::uint64_t sequence,
                                 const ExpertRouteProfile& profile, double uptime_s) {
     const ExpertRouteProfileShape& shape = profile.shape;
+    const bool explicit_keep             = !profile.source_ids.empty();
+    std::size_t total                    = shape.layers * shape.experts;
+    if (explicit_keep) {
+        total = 0;
+        for (const auto& layer : profile.source_ids) { total += layer.size(); }
+    }
     if (shape.layers == 0 || shape.experts == 0 || shape.model_id.empty() ||
         shape.weights_id.empty() || profile.codecs.empty() ||
-        profile.decode_lookups.size() != shape.layers * shape.experts) {
+        total != profile.decode_lookups.size() ||
+        (explicit_keep &&
+         (profile.source_ids.size() != shape.layers || profile.checkpoint.empty() ||
+          profile.expert_profile.empty() || profile.movement))) {
         throw std::invalid_argument(
             "expert route profile requires an identity, codecs and [layers, experts] counts");
     }
@@ -160,9 +169,12 @@ void write_expert_route_profile(const std::filesystem::path& directory, std::uin
     try {
         std::ostringstream out;
         out << std::setprecision(17) << "{\"version\":1,\"identity\":{\"model_id\":\""
-            << shape.model_id << "\",\"weights_id\":\"" << shape.weights_id
-            << "\"},\"uptime_s\":" << uptime_s << ",\"rounds\":" << profile.rounds
-            << ",\"codecs\":{";
+            << shape.model_id << "\",\"weights_id\":\"" << shape.weights_id << "\"}";
+        if (explicit_keep) {
+            out << ",\"checkpoint\":\"" << profile.checkpoint << "\",\"expert_profile\":\""
+                << profile.expert_profile << '"';
+        }
+        out << ",\"uptime_s\":" << uptime_s << ",\"rounds\":" << profile.rounds << ",\"codecs\":{";
         for (std::size_t codec = 0; codec < profile.codecs.size(); ++codec) {
             const ExpertCodecLookups& counts = profile.codecs[codec];
             out << (codec == 0 ? "" : ",") << '"' << counts.name
@@ -171,16 +183,30 @@ void write_expert_route_profile(const std::filesystem::path& directory, std::uin
         }
         out << "},\"hit_rate\":" << hit_rate << ",\"miss_bytes\":" << profile.miss_bytes
             << ",\"decode_lookups\":[";
+        std::size_t record = 0;
         for (std::size_t layer = 0; layer < shape.layers; ++layer) {
             if (layer != 0) { out << ','; }
             out << '[';
-            for (std::size_t expert = 0; expert < shape.experts; ++expert) {
+            const auto width = explicit_keep ? profile.source_ids[layer].size() : shape.experts;
+            for (std::size_t expert = 0; expert < width; ++expert) {
                 if (expert != 0) { out << ','; }
-                out << profile.decode_lookups[layer * shape.experts + expert];
+                out << profile.decode_lookups[record++];
             }
             out << ']';
         }
         out << ']';
+        if (explicit_keep) {
+            out << ",\"source_ids\":[";
+            for (std::size_t layer = 0; layer < shape.layers; ++layer) {
+                out << (layer == 0 ? "[" : ",[");
+                const auto& ids = profile.source_ids[layer];
+                for (std::size_t i = 0; i < ids.size(); ++i) {
+                    out << (i == 0 ? "" : ",") << ids[i];
+                }
+                out << ']';
+            }
+            out << ']';
+        }
         if (profile.movement) { write_movement(out, *profile.movement, shape); }
         out << "}\n";
         write_durably(temporary, out.str());

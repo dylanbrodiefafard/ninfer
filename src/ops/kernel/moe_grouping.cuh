@@ -99,14 +99,14 @@ __device__ int moe_block_exclusive_sum(int value, int* scratch, int& total) {
 // deferred[e] != 0) after all others; job_count[0] counts the jobs before the deferred ones and
 // job_count[1] all jobs. The next_item counters are zeroed. With a local-expert bitset, entries of
 // non-local experts are not scheduled. Inactive entries, when supported by G, are also omitted.
-// Other ids outside [0, E) are clamped into it to keep violations inside the tables.
+// Other IDs outside the active width are clamped to keep violations inside the record table.
 template <class G>
 __global__ void __launch_bounds__(G::kThreads)
     moe_group_kernel(const std::int32_t* __restrict__ expert_ids,
                      const std::uint64_t* __restrict__ deferred,
                      const std::uint32_t* __restrict__ local_experts, int tokens, int token_tile,
                      std::int32_t* __restrict__ sorted, MoeJob* __restrict__ jobs,
-                     MoeJobSchedule* __restrict__ schedule) {
+                     MoeJobSchedule* __restrict__ schedule, int width = G::kExperts) {
     constexpr int kWarps   = G::kWarps;
     constexpr int kExperts = G::kExperts;
     __shared__ int counts[kWarps][kExperts];
@@ -129,9 +129,11 @@ __global__ void __launch_bounds__(G::kThreads)
     const unsigned lower       = (1U << lane) - 1U;
     const auto walk            = [&](bool scatter) {
         for (int base = first; base < last; base += kWarpSize) {
-            const int r  = base + lane;
-            const int id = r < last ? moe_clamped_expert<kExperts, G::kAllowInactive>(expert_ids[r])
-                                    : kInactiveExpertRoute;
+            const int r = base + lane;
+            const int id =
+                r < last
+                    ? min(width - 1, moe_clamped_expert<kExperts, G::kAllowInactive>(expert_ids[r]))
+                    : kInactiveExpertRoute;
             const bool valid     = id >= 0 && moe_expert_is_local(local_experts, id);
             const int expert     = valid ? id : -1;
             const unsigned peers = __match_any_sync(kFullWarpMask, expert);
@@ -218,7 +220,7 @@ __global__ void __launch_bounds__(kMoeMergeThreads)
     moe_merge_kernel(const Contribution* __restrict__ contributions,
                      const std::int32_t* __restrict__ expert_ids,
                      const std::uint32_t* __restrict__ local_experts, std::uint16_t* __restrict__ y,
-                     float* __restrict__ partial) {
+                     float* __restrict__ partial, int width = G::kExperts) {
     static_assert(Hidden % kMoeMergeRowsPerBlock == 0);
     // Launched as a programmatic dependent of the contributions' producer, or ordinarily (then
     // the wait returns at once).
@@ -251,8 +253,8 @@ __global__ void __launch_bounds__(kMoeMergeThreads)
                 continue;
             }
         }
-        const int id =
-            moe_clamped_expert<G::kExperts, G::kAllowInactive>(expert_ids[token * G::kTopK + slot]);
+        const int id = min(width - 1, moe_clamped_expert<G::kExperts, G::kAllowInactive>(
+                                          expert_ids[token * G::kTopK + slot]));
         if (id >= 0 && moe_expert_is_local(local_experts, id)) { add(slot); }
     }
     if constexpr (G::kSharedExpert) { add(G::kTopK); }

@@ -44,23 +44,27 @@ __device__ __forceinline__ int iq_rank_in_shortlist(const IqRankRoutes::Key* lis
 // group) tiles, one expert per lane. The bitonic network keeps the six best
 // in each group (any discarded expert has at least six better ones). One block barrier makes
 // the shortlists visible to the merge warps, one per token. Each lane independently
-// ranks one or two candidates against the six shortlists; the unique winners recompute their
+// ranks one or two candidates against the warp shortlists; the unique winners recompute their
 // unbiased scores instead of staging a second candidate plane in shared memory. Scores are
 // stored by final rank. Warp synchronization gives the leader the scores for the original
 // ordered FP32 sum. Only that warp may read the selected routes before the caller synchronizes
-// the CTA. The input and shared planes have at most 8 * 192 elements, so 32-bit indices suffice.
+// the CTA. The input and shared planes have at most 8 * 224 elements, so 32-bit indices suffice.
 __device__ __forceinline__ void iq_rank_routes(const float* logits, const float* bias, float scale,
-                                               int tokens, IqRankRoutes& routes) {
+                                               int tokens, int stride, int experts,
+                                               IqRankRoutes& routes) {
     using R         = IqRankRoutes;
     const int lane  = static_cast<int>(threadIdx.x) % kWarpSize;
     const int warp  = static_cast<int>(threadIdx.x) / kWarpSize;
     const int warps = static_cast<int>(blockDim.x) / kWarpSize;
     for (int tile = warp; tile < tokens * R::kGroups; tile += warps) {
-        const int token   = tile / R::kGroups;
-        const int group   = tile % R::kGroups;
-        const int expert  = group * kWarpSize + lane;
-        const float score = sqrt_softplus_score(logits[token * kIqExpertsPerLayer + expert]);
-        R::Key key        = iq_route_key(score + bias[expert], expert);
+        const int token  = tile / R::kGroups;
+        const int group  = tile % R::kGroups;
+        const int expert = group * kWarpSize + lane;
+        R::Key key       = 0; // Below every real score, including -infinity.
+        if (expert < experts) {
+            const float score = sqrt_softplus_score(logits[token * stride + expert]);
+            key               = iq_route_key(score + bias[expert], expert);
+        }
 #pragma unroll
         for (int width = 2; width <= kWarpSize; width *= 2) {
 #pragma unroll
@@ -78,7 +82,8 @@ __device__ __forceinline__ void iq_rank_routes(const float* logits, const float*
         for (int i = lane; i < R::kCandidates; i += kWarpSize) {
             const int group  = i / R::kKeep;
             const R::Key key = routes.keys[token][group][i % R::kKeep];
-            int rank         = 0;
+            if (key == 0) { continue; }
+            int rank = 0;
 #pragma unroll
             for (int g = 0; g < R::kGroups; ++g) {
                 rank += iq_rank_in_shortlist(routes.keys[token][g], key);
@@ -86,8 +91,7 @@ __device__ __forceinline__ void iq_rank_routes(const float* logits, const float*
             if (rank < R::kKeep) {
                 const int expert                    = 255 - static_cast<int>(key & 255);
                 routes.ids[token * R::kKeep + rank] = expert;
-                routes.picked[token][rank] =
-                    sqrt_softplus_score(logits[token * kIqExpertsPerLayer + expert]);
+                routes.picked[token][rank] = sqrt_softplus_score(logits[token * stride + expert]);
             }
         }
         __syncwarp(kFullWarpMask);

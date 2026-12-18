@@ -124,7 +124,7 @@ void launch_routing(const IqExpertsOperands& operands, const IqExpertsWorkspace&
 
     moe_group_kernel<G><<<1, G::kThreads, 0, stream>>>(
         operands.expert_ids, nullptr, operands.local_experts, tokens, token_tile, workspace.sorted,
-        workspace.jobs, workspace.schedule);
+        workspace.jobs, workspace.schedule, operands.width);
     CUDA_CHECK(cudaGetLastError());
 
     IqKernelParams params{};
@@ -157,12 +157,14 @@ void launch_routing(const IqExpertsOperands& operands, const IqExpertsWorkspace&
         CUDA_CHECK(pdl::launch_dependent(
             merge, moe_merge_kernel<G, kIqExpertHidden, std::uint16_t>,
             static_cast<const std::uint16_t*>(workspace.contributions_bf16), operands.expert_ids,
-            operands.local_experts, static_cast<std::uint16_t*>(nullptr), operands.y));
+            operands.local_experts, static_cast<std::uint16_t*>(nullptr), operands.y,
+            operands.width));
     } else {
         CUDA_CHECK(pdl::launch_dependent(merge, moe_merge_kernel<G, kIqExpertHidden, float>,
                                          static_cast<const float*>(workspace.contributions),
                                          operands.expert_ids, operands.local_experts,
-                                         static_cast<std::uint16_t*>(nullptr), operands.y));
+                                         static_cast<std::uint16_t*>(nullptr), operands.y,
+                                         operands.width));
     }
 }
 

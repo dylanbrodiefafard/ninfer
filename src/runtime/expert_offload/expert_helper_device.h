@@ -26,11 +26,11 @@ struct ExpertHelperBank {
     std::array<std::uint32_t, 3> f3_books{};
 };
 
-// One IQ layer's bank as ops::iq_clamped_experts_helper reads it: the layer's 192 record
-// addresses (0 outside the bank) and its codec pair.
+// One IQ layer's compact record-address table (0 outside the bank) and its codec pair.
 struct IqHelperBank {
     const std::uint64_t* records = nullptr;
     ops::IqExpertCodecPair codecs;
+    std::int32_t width = ops::kIqExpertsPerLayer;
 };
 
 // Every geometry layer's bank, of the model's family.

@@ -41,9 +41,18 @@ void check_model(const ExpertOffloadModel& model) {
         }
         return;
     }
-    const auto layers = std::get<IqExpertRecords>(model.records).layers.size();
-    if (layers == 0 || layers > kExpertMailboxMaxLayers) {
-        throw std::invalid_argument("expert helper needs 1 to 48 IQ expert layers");
+    const auto& iq    = std::get<IqExpertRecords>(model.records);
+    const auto layers = iq.layers.size();
+    if (layers == 0 || layers > kExpertMailboxMaxLayers ||
+        (!iq.ends.empty() && iq.ends.size() != layers)) {
+        throw std::invalid_argument(
+            "expert helper needs 1 to 48 IQ expert layers with matching prefixes");
+    }
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        if (iq.width(layer) < ops::kIqCoreExpertsPerLayer ||
+            iq.width(layer) > ops::kIqExpertsPerLayer) {
+            throw std::invalid_argument("expert helper: invalid IQ expert layer width");
+        }
     }
 }
 
@@ -528,11 +537,12 @@ struct ExpertHelper::Impl {
             }
             banks = std::move(layers);
         } else {
-            const auto& iq          = std::get<IqExpertRecords>(model.records);
-            constexpr auto kExperts = static_cast<std::size_t>(ops::kIqExpertsPerLayer);
+            const auto& iq = std::get<IqExpertRecords>(model.records);
             std::vector<IqHelperBank> layers(iq.layers.size());
             for (std::size_t l = 0; l < layers.size(); ++l) {
-                layers[l] = {.records = entries + l * kExperts, .codecs = iq.layers[l]};
+                layers[l] = {.records = entries + iq.begin(l),
+                             .codecs  = iq.layers[l],
+                             .width   = static_cast<std::int32_t>(iq.width(l))};
             }
             banks = std::move(layers);
         }

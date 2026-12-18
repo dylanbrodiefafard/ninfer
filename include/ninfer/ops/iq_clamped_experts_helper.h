@@ -24,7 +24,7 @@ inline constexpr std::int32_t kIqHelperMaxTokens = 4096;
 inline constexpr std::int32_t kIqActivationGroup  = 32;
 inline constexpr std::int32_t kIqActivationGroups = kIqExpertHidden / kIqActivationGroup; // 160
 
-// Expert id of a route entry the helper does not own. Every id outside [0, 192) is inactive;
+// Expert id of a route entry the helper does not own. Every id outside [0, width) is inactive;
 // this is the value producers write.
 inline constexpr std::int32_t kIqHelperInactiveExpert = -1;
 
@@ -44,7 +44,7 @@ struct IqHelperActivations {
  * The route entries of the compact tokens as two planes, entry e = 6 t + j holding route slot j
  * of compact token t:
  *
- *   experts  I32 [max_tokens][6], 4-byte aligned: an expert id in [0, 192) or
+ *   experts  I32 [max_tokens][6], 4-byte aligned: an expert id in [0, width) or
  *            kIqHelperInactiveExpert.
  *   weights  FP32 [max_tokens][6], 4-byte aligned: the entry's route weight, finite.
  */
@@ -56,7 +56,7 @@ struct IqHelperRoutes {
 /**
  * One layer's helper-owned experts, resident in the helper's device memory.
  *
- *   records  U64 [192], 8-byte aligned: for each expert the helper owns, the
+ *   records  U64 [width], 8-byte aligned: for each expert the helper owns, the
  *            kIqRecordAlignment-aligned device address of its record in the layer's codec
  *            pair (ninfer/ops/iq_expert_record.h). Entries of experts that no active route
  *            names are not read.
@@ -68,6 +68,7 @@ struct IqHelperRoutes {
 struct IqHelperExpertBank {
     const std::uint64_t* records = nullptr;
     IqExpertCodecPair codecs;
+    std::int32_t width = kIqExpertsPerLayer;
 };
 
 /**

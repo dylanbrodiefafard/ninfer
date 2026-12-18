@@ -459,6 +459,7 @@ int main(int argc, char** argv) {
         engine_options.expert_helper_roles       = cli.expert_helper_roles;
         engine_options.expert_residency          = cli.expert_residency;
         engine_options.expert_flex_mirrors       = cli.expert_flex_mirrors;
+        engine_options.expert_profile            = cli.expert_profile;
         engine_options.qsa_select_budget         = cli.qsa_select_budget;
         engine_options.expert_prefill_activation = cli.expert_prefill_activation;
         engine_options.prefill_mode              = cli.prefill_mode;

@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <iomanip>
+#include <ranges>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -122,14 +123,20 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& 
         static_cast<std::size_t>(shape.rows) * shape.width * kRoutes;
     const std::span<const std::int32_t> routes(static_cast<const std::int32_t*>(routes_.data()),
                                                kLayers * routes_per_layer);
-    if (!std::ranges::all_of(routes, [](std::int32_t id) {
-            return id == ops::kInactiveExpertRoute || (id >= 0 && id < kExperts);
-        })) {
+    const auto valid = [&](std::int32_t layer) {
+        const auto width = experts.table(layer).records.ne[0];
+        return std::ranges::all_of(
+            routes.subspan(layer * routes_per_layer, routes_per_layer), [width](std::int32_t id) {
+                return id == ops::kInactiveExpertRoute || (id >= 0 && id < width);
+            });
+    };
+    const auto layers = std::views::iota(0, kLayers);
+    if (!std::ranges::all_of(layers, valid)) {
         for (auto& bank : std::span(banks_).first(bank_count_)) {
             bank.ledger.add(eo::RoundSides{.shape = shape, .helper = true, .valid = false});
         }
         // The unknown lookups make the reuse windows crossing this round incomplete.
-        last_tail_round_.fill(0);
+        std::ranges::fill(last_tail_round_, 0);
         round_ = 0;
         return;
     }
@@ -138,18 +145,20 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& 
     std::array<std::uint64_t, kLayers> counts{};
     std::array<std::uint64_t, kReuseWindows.size()> reused{};
     ++round_;
+    last_tail_round_.resize(experts.plan().tiers.size());
+    std::int32_t offset = 0;
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         const auto l = static_cast<std::size_t>(layer);
         // Count one demand lookup per distinct routed record, regardless of the number of IQ
         // jobs that read it. record_bytes below prices that logical demand, not PCIe traffic.
-        std::bitset<kExperts> seen;
+        std::bitset<kCodeRouterStride> seen;
         for (std::size_t i = 0; i < routes_per_layer; ++i) {
             const std::int32_t id = routes[l * routes_per_layer + i];
             if (id == ops::kInactiveExpertRoute) { continue; }
             const auto expert = static_cast<std::size_t>(id);
             if (seen.test(expert)) { continue; }
             seen.set(expert);
-            const std::int32_t code = layer * kExperts + id;
+            const std::int32_t code = offset + id;
             const bool mapped =
                 directory != nullptr
                     ? directory->location(code) == eo::ExpertLocation::Ram
@@ -165,6 +174,7 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& 
             }
             last = round_;
         }
+        offset += experts.table(layer).records.ne[0];
         tail.lookups += counts[l];
         tail.record_bytes += counts[l] * static_cast<std::uint64_t>(
                                              ops::iq_expert_record_bytes(expert_codecs(layer)));

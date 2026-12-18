@@ -363,6 +363,7 @@ private:
     const ExpertPlacement& experts_;
     State& state_;
     Tensor route_counts_;
+    DeviceBuffer route_count_offsets_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     MirrorDispatch mirror_dispatch_;
 #endif

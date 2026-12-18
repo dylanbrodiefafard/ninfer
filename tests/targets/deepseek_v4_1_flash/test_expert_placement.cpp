@@ -499,10 +499,95 @@ void check_helper_plan(std::uint64_t device_budget, std::uint64_t helper_budget)
     }
 }
 
+void check_code_directory() {
+    ds::ExpertRecordFiles files;
+    ds::ExpertPlacementPlan plan;
+    std::int32_t first        = 0;
+    std::size_t extra_offset  = 0;
+    std::uint64_t extra_bytes = 0;
+    const auto rejects        = [](const auto& fn) {
+        try {
+            fn();
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
+        const auto width = ds::kCodeWidths[layer];
+        const auto core =
+            std::span(ds::kExpertKeep1214).subspan(layer * ds::kExperts).first<ds::kExperts>();
+        const auto extra = std::span(ds::kCodeExtraIds).subspan(extra_offset, width - ds::kExperts);
+        extra_offset += extra.size();
+        std::vector<std::int32_t> physical(core.begin(), core.end());
+        physical.insert(physical.end(), extra.begin(), extra.end());
+        auto sorted = physical;
+        std::ranges::sort(sorted);
+        std::vector<std::int32_t> rows;
+        for (std::int32_t row = 0; row < width; ++row) {
+            const auto slot = static_cast<std::int32_t>(std::ranges::find(physical, sorted[row]) -
+                                                        physical.begin());
+            rows.insert(rows.end(), {sorted[row], slot, row});
+        }
+        auto& active = files.active[layer];
+        active       = ds::bind_code_layer(core, extra, rows, width, first);
+        auto swapped = rows;
+        std::swap(swapped[1], swapped[4]);
+        require(rejects([&] {
+                    static_cast<void>(ds::bind_code_layer(core, extra, swapped, width, first));
+                }),
+                "swapped router-to-physical binding");
+        swapped    = rows;
+        swapped[1] = width;
+        require(rejects([&] {
+                    static_cast<void>(ds::bind_code_layer(core, extra, swapped, width, first));
+                }),
+                "out-of-range physical slot");
+        std::vector<std::int32_t> duplicate(extra.begin(), extra.end());
+        duplicate[0] = core[0];
+        require(rejects([&] {
+                    static_cast<void>(ds::bind_code_layer(core, duplicate, rows, width, first));
+                }),
+                "duplicate physical ID across core and extra");
+        const auto bytes = bytes_of(layer * ds::kExperts);
+        extra_bytes += extra.size() * bytes;
+        for (const auto& ref : active.records) {
+            const bool is_extra = ref.physical_slot >= ds::kExperts;
+            require(physical[ref.physical_slot] == ref.source_id &&
+                        sorted[ref.router_row] == ref.source_id,
+                    "bound tuple preserves source identity across interleaving");
+            plan.tiers.push_back(is_extra                 ? ds::ExpertTier::Helper
+                                 : ref.physical_slot == 0 ? ds::ExpertTier::ColdHelper
+                                                          : ds::ExpertTier::Device);
+            (is_extra                 ? plan.helper_bytes
+             : ref.physical_slot == 0 ? plan.cold_helper_bytes
+                                      : plan.device_bytes) += bytes;
+        }
+        first += width;
+    }
+    require(extra_bytes == 1'499'996'160 && first == 7861 &&
+                extra_offset == ds::kCodeExtraIds.size(),
+            "audited stage-one delta extents");
+    const std::array caps{plan.device_bytes, plan.helper_bytes, plan.cold_helper_bytes};
+    ds::require_code_capacity(plan, caps);
+    auto short_hot = caps;
+    --short_hot[1];
+    require(rejects([&] { ds::require_code_capacity(plan, short_hot); }),
+            "code cannot spill or shrink KV");
+    const auto owner = ds::expert_ownership(plan, 2, &files);
+    for (const auto& layer : files.active) {
+        for (const auto& ref : layer.records) {
+            const auto slot = layer.active_offset + ref.router_row;
+            require(owner.banks[0].durable[slot] == (ref.physical_slot >= ds::kExperts) &&
+                        owner.banks[1].durable[slot] == (ref.physical_slot == 0),
+                    "compact ownership uses the router row, not the physical slot");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
+        check_code_directory();
         // The bring-up plan: no helper records.
         const ds::ExpertPlacementPlan bringup =
             ds::plan_expert_placement(ds::kExpertRouteCounts, 10'000'000'000ULL);

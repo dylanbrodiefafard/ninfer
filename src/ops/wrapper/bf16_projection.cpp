@@ -29,7 +29,8 @@ bool bf16_projection_admits(std::int32_t output_rows, std::int32_t input_rows) {
         return output_rows == 96 || output_rows == 128 || output_rows == 512 ||
                output_rows == 544 || output_rows == 2560 || output_rows == 10240;
     case 5120: // DeepSeek-V4.1-Flash indexer head weights, routers, compressor
-        return output_rows == 32 || output_rows == 64 || output_rows == 192 || output_rows == 512;
+        return output_rows == 32 || output_rows == 64 || output_rows == 192 || output_rows == 224 ||
+               output_rows == 512;
     case 1280: // DeepSeek-V4.1-Flash indexer query
         return output_rows == 4096;
     default:

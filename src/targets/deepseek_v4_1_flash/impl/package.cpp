@@ -163,8 +163,9 @@ void Package::validate_options(const EngineOptions& options,
 }
 
 std::unique_ptr<LoadedModel> Package::load(const artifact::Reader& reader, DeviceContext& device,
-                                           artifact::LoadProgress* progress) {
-    return std::make_unique<LoadedModel>(reader, device, progress);
+                                           artifact::LoadProgress* progress,
+                                           std::string_view expert_profile) {
+    return std::make_unique<LoadedModel>(reader, device, progress, expert_profile);
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model) {

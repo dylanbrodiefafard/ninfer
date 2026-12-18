@@ -843,7 +843,9 @@ LayerPlanes layer_planes(const artifact::Reader& reader, const std::string& pref
     const artifact::TensorDescriptor& gate_up = tensor(prefix + "gate_up");
     const artifact::TensorDescriptor& down    = tensor(prefix + "down");
     const IqExpertCodecPair pair{artifact_codec(gate_up.format), artifact_codec(down.format)};
-    const auto experts = static_cast<std::uint64_t>(ops::iq_routing_experts(routing));
+    const auto experts = static_cast<std::uint64_t>(routing == IqExpertRouting::Target
+                                                        ? ops::kIqCoreExpertsPerLayer
+                                                        : ops::kDsparkExpertsPerStage);
     if (gate_up.bytes != experts * ops::iq_gate_up_plane_bytes(pair.gate_up) ||
         down.bytes != experts * ops::iq_down_plane_bytes(pair.down)) {
         throw std::runtime_error(prefix + ": plane bytes differ from the record contract");
@@ -854,10 +856,12 @@ LayerPlanes layer_planes(const artifact::Reader& reader, const std::string& pref
 // Expert d of the bank is artifact expert (E / 8) d + 7 (spread over the E).
 ExpertSource artifact_experts(const LayerPlanes& planes) {
     return [&planes](int d, test::iq_record::Expert& expert, std::vector<std::uint8_t>& record) {
-        const std::size_t e =
-            static_cast<std::size_t>(ops::iq_routing_experts(planes.routing) / kDistinct) *
-                static_cast<std::size_t>(d) +
-            7;
+        const std::size_t e = static_cast<std::size_t>((planes.routing == IqExpertRouting::Target
+                                                            ? ops::kIqCoreExpertsPerLayer
+                                                            : ops::kDsparkExpertsPerStage) /
+                                                       kDistinct) *
+                                  static_cast<std::size_t>(d) +
+                              7;
         const auto gate_up_bytes =
             static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(planes.pair.gate_up));
         const auto down_bytes =

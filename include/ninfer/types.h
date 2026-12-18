@@ -381,6 +381,7 @@ struct EngineOptions {
     // Experimental DeepSeek-V4.1-Flash only: loans whole free KV extents to primary mirrors
     // of helper-owned records. KV reclaims the copies on reservation.
     bool expert_flex_mirrors = false;
+    std::string expert_profile; // DeepSeek 1214 superset: empty selects the artifact default.
     // Flash-Next with an expert helper, and DeepSeek: static or adaptive expert residency.
     ExpertResidencyOptions expert_residency;
     // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.

@@ -42,7 +42,7 @@ inline constexpr std::int32_t kIndexQueryDim = ops::kIndexHeads * kIndexDim; // 
 
 // Experts: 192 routed experts of intermediate 2304 (6 per token, weights scaled by 1.5) and one
 // shared expert of the same width.
-inline constexpr std::int32_t kExperts      = ops::kIqExpertsPerLayer;
+inline constexpr std::int32_t kExperts      = ops::kIqCoreExpertsPerLayer;
 inline constexpr std::int32_t kRoutes       = ops::kIqExpertRoutesPerToken;
 inline constexpr std::int32_t kIntermediate = ops::kIqExpertIntermediate;
 inline constexpr float kRouteScale          = 1.5F;

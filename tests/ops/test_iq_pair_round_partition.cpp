@@ -219,8 +219,9 @@ void check_consumers(std::span<const Column> routes, const Partition& partition,
         require(mock_join == want_join, "absent add differs from packet column presence");
     }
     for (std::size_t i = 0; i < ops::kIqPairPartitionPlanes; ++i) {
-        require(partition[kStride * i + 6] == 0 && partition[kStride * i + 7] == 0,
-                "mask padding must be zero");
+        for (int word = kExperts / 32; word < kStride; ++word) {
+            require(partition[kStride * i + word] == 0, "mask padding must be zero");
+        }
     }
 }
 

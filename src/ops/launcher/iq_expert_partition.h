@@ -33,6 +33,8 @@ struct IqPairRouteSelection {
     float scale;
     std::int32_t* ids;
     float* weights;
+    std::int32_t stride;
+    std::int32_t experts;
 };
 
 void iq_pair_mailbox_publish_launch(const I8G32Activation& x, const std::int32_t* expert_ids,
@@ -64,10 +66,11 @@ void iq_expert_join_launch(const std::uint16_t* remote, std::int32_t columns,
                            const std::int32_t* compact_map, float* y, std::int32_t tokens,
                            cudaStream_t stream);
 
-// counts I64 [L][192] (+= 1 per expert named in layer l's ids [T][6], read at
+// counts I64 [L][stride] (+= 1 per expert named in layer l's ids [T][6], read at
 // expert_ids + l * layer_stride elements).
 void iq_expert_route_counts_launch(const std::int32_t* expert_ids, std::int64_t layer_stride,
-                                   std::int32_t tokens, std::int32_t layers, std::int64_t* counts,
+                                   std::int32_t tokens, std::int32_t layers, std::int32_t stride,
+                                   std::int64_t* counts, const std::int32_t* offsets,
                                    cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

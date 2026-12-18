@@ -7,6 +7,7 @@
 #include "artifact/binder.h"
 #include "artifact/typed_binding.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -163,8 +164,61 @@ struct LayerPlan {
     WeightPlan shared_down;
 };
 
+ExpertLayerFiles bind_expert_planes(artifact::Binder& binder, const std::string& prefix,
+                                    std::int32_t layer, std::int32_t count) {
+    const auto codecs = expert_codecs(layer);
+    const auto plane  = [&](std::string_view part, ops::IqExpertCodec codec, std::int32_t rows,
+                            std::int32_t columns, std::int64_t plane_bytes) {
+        const auto handle = artifact::bind_tensor(
+            binder, prefix + std::string(part), iq_format(codec),
+            {u64(count), u64(rows), u64(columns)}, artifact::TensorPlacement::ValidateOnly);
+        const auto payload = binder.payload(handle);
+        if (payload.data.size() != static_cast<std::size_t>(plane_bytes) * count) {
+            throw artifact::ArtifactError(prefix + "plane bytes differ from the codec");
+        }
+        return artifact::FileRange{payload.absolute_offset, payload.data.size()};
+    };
+    return {
+        plane("gate_up", codecs.gate_up, 2 * kIntermediate, kHidden,
+              ops::iq_gate_up_plane_bytes(codecs.gate_up)),
+        plane("down", codecs.down, kHidden, kIntermediate, ops::iq_down_plane_bytes(codecs.down)),
+        codecs};
+}
+
+TensorPlan bind_router_tensor(artifact::Binder& binder, const std::string& name, NumericFormat fmt,
+                              std::int32_t width, std::int32_t columns, bool selected) {
+    const auto layout = artifact::StorageLayout::ContiguousLeV1;
+    const std::array shape{u64(width), u64(columns)};
+    const auto handle =
+        binder.require_tensor(name, fmt, layout, std::span{shape}.first(columns == 1 ? 1 : 2));
+    if (selected) {
+        binder.materialize_on_device(handle);
+    } else {
+        binder.validate_only(handle);
+    }
+    return {handle, fmt, columns == 1 ? std::array{width, 1} : std::array{columns, width}};
+}
+
+void check_code_router(std::span<const std::byte> core, std::span<const std::byte> code,
+                       const LayerExperts& active, std::size_t row_bytes) {
+    for (const auto& ref : active.records) {
+        if (ref.physical_slot >= kExperts) { continue; }
+        if (!std::ranges::equal(core.subspan(ref.physical_slot * row_bytes, row_bytes),
+                                code.subspan(ref.router_row * row_bytes, row_bytes))) {
+            throw artifact::ArtifactError(
+                "DeepSeek 1214 expert inventory: altered cal1 router row");
+        }
+    }
+    if (!std::ranges::all_of(code.subspan(active.records.size() * row_bytes),
+                             [](std::byte word) { return word == std::byte{0}; })) {
+        throw artifact::ArtifactError(
+            "DeepSeek 1214 expert inventory: nonzero code router padding");
+    }
+}
+
 // Section 6, in the artifact's object order.
-LayerPlan bind_layer(artifact::Binder& binder, std::int32_t layer, ExpertLayerFiles& experts) {
+LayerPlan bind_layer(artifact::Binder& binder, std::int32_t layer, ExpertLayerFiles& experts,
+                     const LayerExperts* code, bool expanded) {
     const std::string p          = "text/layers/" + std::to_string(layer) + "/";
     constexpr NumericFormat F32  = NumericFormat::FP32;
     constexpr NumericFormat BF16 = NumericFormat::BF16;
@@ -204,34 +258,29 @@ LayerPlan bind_layer(artifact::Binder& binder, std::int32_t layer, ExpertLayerFi
         l.engram_kv = bind_weight(binder, p + "engram/kv", Q5K, kEngramOutputs, ops::kEngramInput);
         l.engram_gate = bind_rows(binder, p + "engram/gate", F32, ops::kMhcCopies, kHidden);
     }
-    l.ffn_norm    = bind_vector(binder, p + "ffn_norm", F32, kHidden);
-    l.router_gate = bind_rows(binder, p + "router/gate", BF16, kExperts, kHidden);
-    l.router_bias = bind_vector(binder, p + "router/bias", F32, kExperts);
+    l.ffn_norm = bind_vector(binder, p + "ffn_norm", F32, kHidden);
+    l.router_gate =
+        bind_router_tensor(binder, p + "router/gate", BF16, kExperts, kHidden, !expanded);
+    l.router_bias = bind_router_tensor(binder, p + "router/bias", F32, kExperts, 1, !expanded);
+    if (code != nullptr) {
+        const auto gate = bind_router_tensor(binder, p + "router/code/gate", BF16,
+                                             code->router_stride, kHidden, expanded);
+        const auto bias = bind_router_tensor(binder, p + "router/code/bias", F32,
+                                             code->router_stride, 1, expanded);
+        check_code_router(binder.payload(l.router_gate.object).data,
+                          binder.payload(gate.object).data, *code, 2 * kHidden);
+        check_code_router(binder.payload(l.router_bias.object).data,
+                          binder.payload(bias.object).data, *code, 4);
+        if (expanded) {
+            l.router_gate = gate;
+            l.router_bias = bias;
+        }
+    }
     l.shared_gate = bind_weight(binder, p + "shared_expert/gate", Q5K, kIntermediate, kHidden);
     l.shared_up   = bind_weight(binder, p + "shared_expert/up", Q5K, kIntermediate, kHidden);
     l.shared_down = bind_weight(binder, p + "shared_expert/down", Q5K, kHidden, kIntermediate);
 
-    // The routed records stay in the file; the Program reads them into their placement.
-    const ops::IqExpertCodecPair codecs = expert_codecs(layer);
-    const ObjectHandle gate_up =
-        artifact::bind_tensor(binder, p + "routed_experts/gate_up", iq_format(codecs.gate_up),
-                              {u64(kExperts), u64(2 * kIntermediate), u64(kHidden)},
-                              artifact::TensorPlacement::ValidateOnly);
-    const ObjectHandle down = artifact::bind_tensor(
-        binder, p + "routed_experts/down", iq_format(codecs.down),
-        {u64(kExperts), u64(kHidden), u64(kIntermediate)}, artifact::TensorPlacement::ValidateOnly);
-    const auto range = [&](ObjectHandle handle, std::int64_t plane_bytes) {
-        const artifact::PayloadSpan payload = binder.payload(handle);
-        if (payload.data.size() != static_cast<std::size_t>(plane_bytes) * kExperts) {
-            throw artifact::ArtifactError(p + "routed_experts: plane bytes differ from the codec");
-        }
-        return artifact::FileRange{payload.absolute_offset, payload.data.size()};
-    };
-    experts = ExpertLayerFiles{
-        .gate_up = range(gate_up, ops::iq_gate_up_plane_bytes(codecs.gate_up)),
-        .down    = range(down, ops::iq_down_plane_bytes(codecs.down)),
-        .codecs  = codecs,
-    };
+    experts = bind_expert_planes(binder, p + "routed_experts/", layer, kExperts);
     return l;
 }
 
@@ -349,7 +398,7 @@ struct BoundModel {
 
 namespace {
 
-BoundModel bind_model(const artifact::Reader& reader) {
+BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_profile) {
     const artifact::ArtifactIdentity& identity = reader.identity();
     if (identity.model_id != kModelId || identity.weights_id != kWeightsId) {
         throw artifact::ArtifactError("artifact is " + identity.model_id + "/" +
@@ -393,10 +442,58 @@ BoundModel bind_model(const artifact::Reader& reader) {
     }
     bound.expert_keep = host_tensor(kKeptExperts, {u64(kLayers), u64(kExperts)});
 
-    bound.experts.artifact = reader.path();
+    auto& experts    = bound.experts;
+    experts.artifact = reader.path();
+    experts.profiled = binder.contains("text/layers/0/routed_experts/extra/source_ids");
+    experts.expanded = experts.profiled && (expert_profile.empty() || expert_profile == "code");
+    if ((!expert_profile.empty() && expert_profile != "cal1" && expert_profile != "code") ||
+        (!experts.profiled && !expert_profile.empty())) {
+        throw artifact::ArtifactError("DeepSeek expert profile is not present in the artifact");
+    }
+    if (experts.profiled &&
+        (artifact_checkpoint(reader) != Checkpoint::V1214 ||
+         !std::ranges::equal(bound.expert_keep, std::as_bytes(std::span{kExpertKeep1214})))) {
+        throw artifact::ArtifactError(
+            "DeepSeek expert profiles require 1214 with canonical cal1 core IDs");
+    }
+    std::int32_t offset      = 0;
+    std::size_t extra_offset = 0;
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
-        bound.layers.at(static_cast<std::size_t>(layer)) =
-            bind_layer(binder, layer, bound.experts.layers.at(static_cast<std::size_t>(layer)));
+        const auto index = static_cast<std::size_t>(layer);
+        std::array<std::int32_t, kExperts> core{};
+        std::memcpy(core.data(), bound.expert_keep.data() + index * sizeof(core), sizeof(core));
+        auto& active = experts.active[index];
+        std::optional<LayerExperts> code;
+        if (experts.profiled) {
+            const auto width    = kCodeWidths[index];
+            const auto count    = width - kExperts;
+            const std::string p = "text/layers/" + std::to_string(layer) + "/";
+            const auto ids      = host_tensor(p + "routed_experts/extra/source_ids", {u64(count)});
+            const auto rows     = host_tensor(p + "router/code/rows", {u64(width), 3});
+            std::vector<std::int32_t> extra(count), refs(3 * width);
+            std::memcpy(extra.data(), ids.data(), ids.size());
+            std::memcpy(refs.data(), rows.data(), rows.size());
+            if (!std::ranges::equal(extra, std::span{kCodeExtraIds}.subspan(extra_offset, count))) {
+                throw artifact::ArtifactError(
+                    "DeepSeek expert profile: unexpected v4 code extra IDs");
+            }
+            extra_offset += static_cast<std::size_t>(count);
+            code = bind_code_layer(core, extra, refs, width, offset);
+            experts.extra_layers[index] =
+                bind_expert_planes(binder, p + "routed_experts/extra/", layer, count);
+        }
+        bound.layers[index] = bind_layer(binder, layer, experts.layers[index],
+                                         code ? &*code : nullptr, experts.expanded);
+        if (experts.expanded) {
+            active = std::move(*code);
+        } else {
+            active.active_offset = offset;
+            active.records.reserve(kExperts);
+            for (std::int32_t row = 0; row < kExperts; ++row) {
+                active.records.push_back({core[row], row, row});
+            }
+        }
+        offset += static_cast<std::int32_t>(active.records.size());
     }
     if (binder.contains("dspark/main_proj")) {
         bound.experts.dspark.emplace();
@@ -409,8 +506,30 @@ BoundModel bind_model(const artifact::Reader& reader) {
 } // namespace
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress)
-    : LoadedModel(reader, device, progress, bind_model(reader)) {}
+                         artifact::LoadProgress* progress, std::string_view expert_profile)
+    : LoadedModel(reader, device, progress, bind_model(reader, expert_profile)) {}
+
+std::string LoadedModel::continuation_content_identity(const artifact::Reader& reader,
+                                                       bool dspark) const {
+    if (!experts_.profiled) { return reader.all_tensors_content_identity(); }
+    std::vector<artifact::TensorContentSelection> selected;
+    selected.reserve(reader.objects().size());
+    for (const auto& object : reader.objects()) {
+        const auto* tensor = std::get_if<artifact::TensorDescriptor>(&object);
+        if (tensor == nullptr) { continue; }
+        const std::string_view name = tensor->name;
+        const bool code        = name.find("/routed_experts/extra/") != std::string_view::npos ||
+                                 name.find("/router/code/") != std::string_view::npos;
+        const bool core_router = name.starts_with("text/layers/") &&
+                                 (name.ends_with("/router/gate") || name.ends_with("/router/bias"));
+        if ((code && !experts_.expanded) || (core_router && experts_.expanded) ||
+            (!dspark && name.starts_with("dspark/"))) {
+            continue;
+        }
+        selected.push_back({name, std::nullopt});
+    }
+    return reader.tensor_content_identity(selected);
+}
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                          artifact::LoadProgress* progress, BoundModel bound)

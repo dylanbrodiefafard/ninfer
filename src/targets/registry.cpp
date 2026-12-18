@@ -155,6 +155,9 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
                                        artifact::Reader& reader, Clock::time_point load_start,
                                        std::string_view target_key) {
     reject_flash_next_and_deepseek_options(options, target_key);
+    if (!options.expert_profile.empty()) {
+        throw std::invalid_argument("--expert-profile is a DeepSeek 1214 superset option");
+    }
     if (options.expert_flex_mirrors) {
         throw std::invalid_argument("--expert-flex-mirrors is a DeepSeek-V4.1-Flash option");
     }
@@ -311,7 +314,8 @@ ConstructedTarget construct_deepseek(const EngineOptions& options, DeviceContext
     }
     auto progress                             = artifact_progress(options.load_progress);
     auto model                                = timed_startup_phase("dense-weights", [&] {
-        return DeepSeekV4_1Flash::load(reader, device, progress.callback ? &progress : nullptr);
+        return DeepSeekV4_1Flash::load(reader, device, progress.callback ? &progress : nullptr,
+                                       options.expert_profile);
     });
     const std::size_t available_after_weights = current_free_device_bytes();
     auto instance = std::make_unique<DeepSeekV4_1FlashInstance>(std::move(model), options, device);

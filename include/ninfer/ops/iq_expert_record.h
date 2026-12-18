@@ -44,7 +44,8 @@ namespace ninfer::ops {
 // per layer and route entries per token (the router's top-k).
 inline constexpr std::int32_t kIqExpertHidden         = 5120;
 inline constexpr std::int32_t kIqExpertIntermediate   = 2304;
-inline constexpr std::int32_t kIqExpertsPerLayer      = 192;
+inline constexpr std::int32_t kIqCoreExpertsPerLayer  = 192;
+inline constexpr std::int32_t kIqExpertsPerLayer      = 224;
 inline constexpr std::int32_t kIqExpertRoutesPerToken = 6;
 
 // The DSpark drafter's routing (plans/deepseek-v4.1-flash.md Section 3.2): the 64 experts each

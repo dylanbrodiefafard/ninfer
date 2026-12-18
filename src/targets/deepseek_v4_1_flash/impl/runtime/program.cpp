@@ -99,7 +99,13 @@ struct SpecLayout {
     std::size_t host_end      = proposal_q + std::size_t{ops::kDsparkCandidates} * draft_columns;
 };
 
-ProgramOptions validated(const ProgramOptions& options) {
+ProgramOptions validated(const ProgramOptions& options, const LoadedModel& model) {
+    if (model.expert_records().expanded &&
+        (options.expert_helper_pcis.size() != kMaxExpertHelpers || options.expert_flex_mirrors ||
+         options.expert_residency != runtime::expert_offload::ExpertResidencyMode::Static)) {
+        throw std::invalid_argument(
+            "DeepSeek code expert profile requires two static helpers without flex mirrors");
+    }
     if (options.lanes < 1 || options.lanes > kMaxLanes || options.prefill_chunk < 1 ||
         options.prefill_chunk > kMaxForwardTokens || options.head_columns < 1 ||
         options.head_columns > options.prefill_chunk || options.max_context < 1 ||
@@ -237,7 +243,7 @@ float widen(std::uint16_t bits) {
 } // namespace
 
 Program::Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device)
-    : model_(model), options_(validated(options)),
+    : model_(model), options_(validated(options, model)),
       helper_roles_(validate_expert_helper_option(
           options_.expert_helper_pcis, options_.expert_helper_roles, "deepseek-v4.1-flash")),
       device_(device), engram_segments_(static_cast<std::size_t>(options_.lanes)),
@@ -298,9 +304,12 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     const bool flex          = options_.expert_flex_mirrors;
     route_profile_directory_ = eo::reserve_expert_route_profile(options_.expert_route_profile);
     const bool counted       = adaptive || flex || !route_profile_directory_.empty();
+    const auto& last_layer   = model.expert_records().active.back();
+    const auto active_records =
+        static_cast<std::int32_t>(last_layer.records.size()) + last_layer.active_offset;
     if (counted) {
         route_counts_ =
-            DeviceBuffer(static_cast<std::size_t>(kLayers) * kExperts * sizeof(std::int64_t));
+            DeviceBuffer(static_cast<std::size_t>(active_records) * sizeof(std::int64_t));
         CUDA_CHECK(cudaMemset(route_counts_.p, 0, route_counts_.bytes));
     }
     const auto placement_counts  = model.expert_counts();
@@ -311,7 +320,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         // The widest round: a verify of max_verify_width or a DSpark round of kSpecMaxWidth.
         const std::int32_t round_width =
             std::max(options_.max_verify_width, options_.dspark ? kSpecMaxWidth : 1);
-        const auto model_view = expert_offload_model(placement_counts);
+        const auto model_view = expert_offload_model(placement_counts, &model.expert_records());
         if (helper_roles_) {
             pair_model = PairExpertPlacementModel::for_links(
                 primary_pair_path(device_, *helper_roles_), *helper_roles_);
@@ -414,9 +423,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             records, plan_expert_placement(placement_counts, budget), device,
             options_.expert_residency);
     }
-    const Tensor route_counts = adaptive || has_primary_flex() || !route_profile_directory_.empty()
-                                    ? Tensor(route_counts_.p, DType::I64, {kExperts, kLayers})
-                                    : Tensor();
+    const Tensor route_counts = !counted ? Tensor()
+                                : model.expert_records().expanded
+                                    ? Tensor(route_counts_.p, DType::I64, {active_records})
+                                    : Tensor(route_counts_.p, DType::I64, {kExperts, kLayers});
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
                                          head_columns, capture, options_.prefill_mode, helpers,
                                          route_counts, options_.mirror_dispatch,
@@ -2163,10 +2173,11 @@ void Program::finish_counted_round() {
 }
 
 std::vector<std::int64_t> Program::attribute_route_misses() {
-    std::vector<std::int64_t> counts(static_cast<std::size_t>(kLayers) * kExperts);
+    std::vector<std::int64_t> counts(route_counts_.bytes / sizeof(std::int64_t));
     CUDA_CHECK(cudaMemcpyAsync(counts.data(), route_counts_.p, route_counts_.bytes,
                                cudaMemcpyDeviceToHost, device_.stream));
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    if (model_.expert_records().expanded) { return counts; } // Admission guarantees no host tail.
     route_profile_attributed_.resize(counts.size());
     for (std::size_t record = 0; record < counts.size(); ++record) {
         const auto lookups =
@@ -2190,10 +2201,19 @@ void Program::write_route_profile(bool force) {
     namespace eo                           = runtime::expert_offload;
     const std::vector<std::int64_t> counts = attribute_route_misses();
     eo::ExpertRouteProfile profile;
-    profile.shape  = {.model_id   = kModelId,
-                      .weights_id = kWeightsId,
-                      .layers     = static_cast<std::size_t>(kLayers),
-                      .experts    = static_cast<std::size_t>(kExperts)};
+    profile.shape          = {.model_id   = kModelId,
+                              .weights_id = kWeightsId,
+                              .layers     = static_cast<std::size_t>(kLayers),
+                              .experts    = static_cast<std::size_t>(kExperts)};
+    const auto& inventory  = model_.expert_records();
+    profile.checkpoint     = model_.checkpoint() == Checkpoint::V1214 ? "1214" : "1017";
+    profile.expert_profile = inventory.expanded ? "code" : inventory.profiled ? "cal1" : "native";
+    profile.source_ids.resize(inventory.active.size());
+    for (std::size_t layer = 0; layer < inventory.active.size(); ++layer) {
+        for (const auto& ref : inventory.active[layer].records) {
+            profile.source_ids[layer].push_back(ref.source_id);
+        }
+    }
     profile.rounds = route_profile_rounds_;
     profile.decode_lookups.assign(counts.begin(), counts.end());
     // One codec entry for all IQ records (each layer's codecs). A miss is a lookup of a record in

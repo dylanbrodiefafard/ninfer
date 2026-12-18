@@ -1111,6 +1111,7 @@ struct Params {
     const std::int32_t* experts;
     const float* weights;
     const std::uint64_t* records;
+    std::int32_t width;
     std::int64_t down_offset; // bytes of the gate|up plane
     std::uint16_t* y;
     std::uint64_t* signal_flag; // null: no completion signal
@@ -1130,8 +1131,8 @@ __device__ __forceinline__ int call_tokens(const Params& p) {
     return min(max(*constant(p.tokens), 0), p.max_tokens);
 }
 
-__device__ __forceinline__ bool entry_active(std::int32_t expert) {
-    return expert >= 0 && expert < kExperts;
+__device__ __forceinline__ bool entry_active(std::int32_t expert, std::int32_t width) {
+    return expert >= 0 && expert < width;
 }
 
 // --- group ----------------------------------------------------------------------------------------
@@ -1160,13 +1161,13 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
     __syncthreads();
     for (int e = tid; e < entries; e += Threads) {
         const std::int32_t expert = p.experts[e];
-        if (entry_active(expert)) { atomicAdd(&s_count[expert], 1); }
+        if (entry_active(expert, p.width)) { atomicAdd(&s_count[expert], 1); }
     }
     for (int t = tid; t < n; t += Threads) {
         std::uint32_t active = 0;
 #pragma unroll
         for (int j = 0; j < kRoutes; ++j) {
-            active += entry_active(p.experts[kRoutes * t + j]) ? 1U : 0U;
+            active += entry_active(p.experts[kRoutes * t + j], p.width) ? 1U : 0U;
         }
         p.active[t] = active;
     }
@@ -1221,7 +1222,7 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
     }
     for (int e = tid; e < entries; e += Threads) {
         const std::int32_t expert = p.experts[e];
-        if (entry_active(expert)) {
+        if (entry_active(expert, p.width)) {
             const int position = s_base[expert] + atomicAdd(&s_cursor[expert], 1);
             p.order[position]  = e;
             if (gather) { s_order[position] = e; }
@@ -1635,7 +1636,7 @@ __device__ __forceinline__ void down_merge(DownLds<C, Cap>& lds, const Params& p
 #pragma unroll
         for (int j = 0; j < kRoutes; ++j) {
             const std::size_t e = static_cast<std::size_t>(kRoutes) * token + j;
-            if (entry_active(p.experts[e])) {
+            if (entry_active(p.experts[e], p.width)) {
                 const float4 v = *reinterpret_cast<const float4*>(p.contributions + e * kHidden + row);
                 sum.x += v.x;
                 sum.y += v.y;
@@ -1967,7 +1968,8 @@ enum class InputStorage { Staged, Mapped };
     if (args.tokens == nullptr || args.x.codes == nullptr ||
         (storage == InputStorage::Staged && args.x.scales == nullptr) ||
         args.routes.experts == nullptr || args.routes.weights == nullptr ||
-        args.bank.records == nullptr || args.y == nullptr) {
+        args.bank.records == nullptr || args.bank.width < kIqCoreExpertsPerLayer ||
+        args.bank.width > kExperts || args.y == nullptr) {
         reject("null operand");
     }
     if (!valid_codec(args.bank.codecs.gate_up) || !valid_codec(args.bank.codecs.down)) {
@@ -1991,7 +1993,7 @@ enum class InputStorage { Staged, Mapped };
         {args.x.scales, rows * kHiddenGroups * sizeof(float)},
         {args.routes.experts, rows * kRoutes * sizeof(std::int32_t)},
         {args.routes.weights, rows * kRoutes * sizeof(float)},
-        {args.bank.records, kExperts * sizeof(std::uint64_t)},
+        {args.bank.records, static_cast<std::size_t>(args.bank.width) * sizeof(std::uint64_t)},
     };
     for (const Span& input : inputs) {
         if (overlaps(y, input)) { reject("y overlaps an input"); }
@@ -2022,6 +2024,7 @@ enum class InputStorage { Staged, Mapped };
     params.experts       = args.routes.experts;
     params.weights       = args.routes.weights;
     params.records       = args.bank.records;
+    params.width         = args.bank.width;
     params.down_offset   = iq_gate_up_plane_bytes(args.bank.codecs.gate_up);
     params.y             = args.y;
     params.signal_flag   = args.completion.flag;

@@ -60,7 +60,7 @@ int index_of(std::int32_t id) { return std::clamp(id, 0, ops::kIqExpertsPerLayer
 
 int durable_owner(int expert) {
     if (expert == 1) { return 1; }
-    return expert == 2 || expert == ops::kIqExpertsPerLayer - 1 ? 2 : 0;
+    return expert == 2 || expert == 192 || expert == 200 || expert == kExperts - 1 ? 2 : 0;
 }
 
 // Each copy fixture stocks exactly one candidate and makes the durable owner the bottleneck.
@@ -123,14 +123,16 @@ struct Input {
 struct RouterInput {
     std::vector<float> logits;
     std::array<float, kExperts> bias;
+    int width;
 };
 
 // Choose inputs with represented scores exactly zero (exp(-128) underflows in FP32) or the
 // roots of exact squares large enough for FP32 softplus to be x. The independent full sort
 // uses float comparisons, not router keys. Include cross-warp ties, NaNs and ties with unequal
 // unbiased scores, including interleaved large and small terms that expose sum order.
-RouterInput rank_fixture(Input& in) {
-    RouterInput router{std::vector<float>(static_cast<std::size_t>(in.tokens) * kExperts), {}};
+RouterInput rank_fixture(Input& in, int width) {
+    RouterInput router{
+        std::vector<float>(static_cast<std::size_t>(in.tokens) * kExperts), {}, width};
     for (int e = 0; e < kExperts; ++e) {
         router.bias[e] = e % 31 == 0 ? -0x1p24F : static_cast<float>(e % 3 - 2);
     }
@@ -139,11 +141,12 @@ RouterInput rank_fixture(Input& in) {
     router.bias[65] = -10.0F;
     router.bias[97] = router.bias[129] = router.bias[161] = -12.0F;
     if (primary_offload(in.copy)) { router.bias[0] = 0.0F; }
+    std::fill(router.bias.begin() + width, router.bias.end(), 1.0e9F);
     for (int t = 0; t < in.tokens; ++t) {
         std::array<float, kExperts> score{};
         std::array<int, kExperts> order{};
         const auto offset = static_cast<std::size_t>(t) * kExperts;
-        for (int e = 0; e < kExperts; ++e) {
+        for (int e = 0; e < width; ++e) {
             float s = 0.0F;
             if (e == 0 && primary_offload(in.copy)) {
                 s = 32.0F;
@@ -151,7 +154,7 @@ RouterInput rank_fixture(Input& in) {
                 s = 0x1p24F;
             } else if (t % 6 == 1 && e % 32 == 1) {
                 s = 13.0F;
-            } else if ((t == 3 || in.tokens == 1) && (e == 1 || e == 2 || e == kExperts - 1)) {
+            } else if ((t == 3 || in.tokens == 1) && (e == 1 || e == 2 || e == width - 1)) {
                 // Both helper packets must consume the ranks, including the mirrored candidate.
                 s = 25.0F;
             } else if (t % 6 >= 2 && (43 * e + 57 * t) % 191 < 87) {
@@ -165,7 +168,7 @@ RouterInput rank_fixture(Input& in) {
             router.logits[offset + e] = s == 0.0F ? -128.0F : std::isnan(s) ? s : s * s;
             order[e]                  = e;
         }
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        std::stable_sort(order.begin(), order.begin() + width, [&](int a, int b) {
             const float left  = score[a] + router.bias[a];
             const float right = score[b] + router.bias[b];
             return !std::isnan(left) && (std::isnan(right) || left > right);
@@ -507,11 +510,12 @@ void check_device(const DeviceContext& device, const Input& in,
         upload(weights, in.weights);
     }
     std::array<std::uint32_t, kStride * ops::kIqPairEligibilityPlanes> copies{};
-    copies[0]                   = 1U << 1;
-    copies[kStride]             = 1U << 2;
-    copies[kStride + kMask - 1] = 1U << 31;
-    auto costs                  = kCosts;
-    const bool mirror           = in.copy != Copy::None;
+    for (int e = 0; e < kExperts; ++e) {
+        const int side = durable_owner(e);
+        if (side != 0) { copies[(side - 1) * kStride + e / 32] |= 1U << (e % 32); }
+    }
+    auto costs        = kCosts;
+    const bool mirror = in.copy != Copy::None;
     if (in.copy == Copy::ToPrimary) { copies[ops::kIqPairPrimaryCopyPlane * kStride] = 1U << 2; }
     if (primary_offload(in.copy)) {
         const std::size_t plane = in.copy == Copy::ToHot ? 2 : 3;
@@ -604,7 +608,7 @@ void check_device(const DeviceContext& device, const Input& in,
     definition.capture(stream, [&] {
         if (publish == Publish::RankedPair) {
             ops::iq_pair_route_publish(x, logits, bias, kRouteScale, ids, weights, dispatch, views,
-                                       kLayer, stream);
+                                       kLayer, stream, router->width);
             ops::iq_pair_mailbox_acquire_join(views, kLayer, y, stream);
         } else if (publish == Publish::Pair) {
             ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, views, kLayer, stream);
@@ -779,7 +783,7 @@ void run(bool cpu) {
             for (const Copy copy : {Copy::None, Copy::ToPrimary, Copy::ToHot, Copy::ToCold}) {
                 if (primary_offload(copy) && tokens != ops::kIqPairRouteMaxTokens) { continue; }
                 Input in(tokens, Routes::Both, copy);
-                const auto router = rank_fixture(in);
+                const auto router = rank_fixture(in, tokens == 1 ? 193 : tokens == 4 ? 201 : 192);
                 const std::array packets{expected_packet(in, 0), expected_packet(in, 1)};
                 if (device == nullptr) {
                     check_cpu(in, packets);

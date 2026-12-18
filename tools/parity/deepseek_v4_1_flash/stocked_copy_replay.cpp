@@ -34,12 +34,13 @@ bool StockedCopyReplay::matches(const artifact::Reader& reader, ops::IqExpertCod
     constexpr std::size_t kRoutes = ops::kIqExpertRoutesPerToken;
     constexpr std::size_t kHidden = ops::kIqExpertHidden;
     constexpr std::size_t kGroups = ops::kIqActivationGroups;
-    const auto gate_up_bytes = static_cast<std::size_t>(gate_up.bytes / ops::kIqExpertsPerLayer);
-    const auto down_bytes    = static_cast<std::size_t>(down.bytes / ops::kIqExpertsPerLayer);
-    const auto bytes         = gate_up_bytes + down_bytes;
-    const auto ids           = packet.ids.subspan(row * kRoutes, kRoutes);
-    auto* const source       = static_cast<std::byte*>(host_.data());
-    auto* const dest         = static_cast<std::byte*>(records_.data());
+    const auto gate_up_bytes =
+        static_cast<std::size_t>(gate_up.bytes / ops::kIqCoreExpertsPerLayer);
+    const auto down_bytes = static_cast<std::size_t>(down.bytes / ops::kIqCoreExpertsPerLayer);
+    const auto bytes      = gate_up_bytes + down_bytes;
+    const auto ids        = packet.ids.subspan(row * kRoutes, kRoutes);
+    auto* const source    = static_cast<std::byte*>(host_.data());
+    auto* const dest      = static_cast<std::byte*>(records_.data());
     Row operands{};
     std::ranges::copy(ids, operands.ids.begin());
     std::ranges::copy(packet.weights.subspan(row * kRoutes, kRoutes), operands.weights.begin());

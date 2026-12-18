@@ -190,7 +190,7 @@ struct ExpertHelperExecution::Impl {
                                .scales = static_cast<const float*>(scales.data())},
                 .routes     = {.experts = static_cast<const std::int32_t*>(ids.data()),
                                .weights = static_cast<const float*>(weights.data())},
-                .bank       = {.records = bank.records, .codecs = bank.codecs},
+                .bank       = {.records = bank.records, .codecs = bank.codecs, .width = bank.width},
                 .y          = static_cast<std::uint16_t*>(ring.slots[layer].partial),
                 .completion = signal},
             *iq_workspace, queue);
@@ -211,7 +211,7 @@ struct ExpertHelperExecution::Impl {
                                    .scales = static_cast<const float*>(prefill_scales.data())},
                     .routes = {.experts = static_cast<const std::int32_t*>(prefill_ids.data()),
                                .weights = static_cast<const float*>(prefill_weights.data())},
-                    .bank   = {.records = bank.records, .codecs = bank.codecs},
+                    .bank   = {.records = bank.records, .codecs = bank.codecs, .width = bank.width},
                     .y      = static_cast<std::uint16_t*>(result)},
                 *iq_prefill_workspace, queue);
             return;
@@ -250,7 +250,7 @@ struct ExpertHelperExecution::Impl {
              .weights     = static_cast<float*>(weights.data()),
              .count       = static_cast<std::uint32_t*>(count.data()),
              .publication = static_cast<std::uint64_t*>(publication.data())},
-            {.records = bank.records, .codecs = bank.codecs}, *iq_workspace, stream);
+            {.records = bank.records, .codecs = bank.codecs, .width = bank.width}, *iq_workspace, stream);
     }
 
     // A round graph is the layer programs in publication order, then the round-end stamp.

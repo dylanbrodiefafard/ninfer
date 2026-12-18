@@ -727,30 +727,55 @@ ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) 
     return plan;
 }
 
-ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t helper_count) {
-    if (plan.tiers.size() != kRecords || helper_count > kMaxExpertHelpers ||
+void require_code_capacity(const ExpertPlacementPlan& plan,
+                           const std::array<std::uint64_t, 3>& budgets) {
+    const std::array used{plan.device_bytes, plan.helper_bytes + plan.mirror_bytes[0],
+                          plan.cold_helper_bytes + plan.mirror_bytes[1]};
+    if (plan.host_bytes != 0 || used[0] > budgets[0] || used[1] > budgets[1] ||
+        used[2] > budgets[2]) {
+        throw std::invalid_argument(
+            "DeepSeek code expert profile unfunded at requested KV capacity: "
+            "primary/Hot/Cold bytes " +
+            std::to_string(used[0]) + "/" + std::to_string(used[1]) + "/" +
+            std::to_string(used[2]) + " versus usable " + std::to_string(budgets[0]) + "/" +
+            std::to_string(budgets[1]) + "/" + std::to_string(budgets[2]) +
+            "; no host tail allowed");
+    }
+}
+
+ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t helper_count,
+                                 const ExpertRecordFiles* files) {
+    const auto total = files == nullptr
+                           ? kRecords
+                           : static_cast<std::size_t>(files->active.back().active_offset) +
+                                 files->active.back().records.size();
+    if (plan.tiers.size() != total || helper_count > kMaxExpertHelpers ||
         (plan.helper_bytes != 0) != (helper_count >= 1) ||
         (plan.cold_helper_bytes != 0) != (helper_count == 2) ||
         (helper_count == 2 && plan.host_bytes != 0)) {
         throw std::invalid_argument("expert placement: plan does not match the requested owners");
     }
     ExpertOwnership ownership;
-    ownership.offsets.resize(kRecords);
+    ownership.offsets.resize(total);
     std::array<std::uint64_t, 4> offsets{};
     for (const auto& mask : plan.mirrors) {
-        if (!mask.empty() && (helper_count != kMaxExpertHelpers || mask.size() != kRecords)) {
+        if (!mask.empty() && (helper_count != kMaxExpertHelpers || mask.size() != total)) {
             throw std::invalid_argument("expert placement: mirrors require both banks");
         }
     }
     std::array<std::uint64_t, kMaxExpertHelpers> mirror_bytes{}, bank_offsets{};
     for (auto& bank : std::span(ownership.banks).first(helper_count)) {
-        bank.durable.resize(kRecords);
+        bank.durable.resize(total);
     }
-    for (std::size_t record = 0; record < kRecords; ++record) {
+    std::size_t layer = 0, first = 0;
+    for (std::size_t record = 0; record < total; ++record) {
+        if (record - first == (files == nullptr ? kExperts : files->active[layer].records.size())) {
+            ++layer;
+            first = record;
+        }
         const ExpertTier tier = plan.tiers[record];
         const auto bank_index = helper_bank(tier);
-        const auto layer      = record / kExperts;
-        const auto expert     = record % kExperts;
+        const auto expert     = record - first;
         const auto word       = layer * kMaskStrideWords + expert / 32;
         const auto bit        = std::uint32_t{1} << (expert % 32);
         const auto bytes      = record_bytes(static_cast<std::int32_t>(layer));
@@ -762,9 +787,11 @@ ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t he
         ownership.offsets[record] = offset;
         offset += bytes;
         if (!bank_index) { ownership.local[word] |= bit; }
-        const auto eligibility = eligibility_word(record, 0);
+        const auto eligibility =
+            layer * ops::kIqPairEligibilityPlanes * kMaskStrideWords + expert / 32;
         if (tier == ExpertTier::Host) {
-            ownership.eligibility[eligibility_word(record, ops::kIqPairHostOwnerPlane)] |= bit;
+            ownership.eligibility[eligibility + ops::kIqPairHostOwnerPlane * kMaskStrideWords] |=
+                bit;
         }
         for (std::size_t i = 0; i < helper_count; ++i) {
             auto& bank        = ownership.banks[i];
@@ -839,10 +866,15 @@ PairExpertPlacementModel::for_links(const PciLinkPath& primary,
 }
 
 runtime::expert_offload::ExpertOffloadModel
-expert_offload_model(std::span<const std::uint64_t> counts) {
+expert_offload_model(std::span<const std::uint64_t> counts, const ExpertRecordFiles* files) {
     runtime::expert_offload::IqExpertRecords records;
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         records.layers.push_back(expert_codecs(layer));
+        if (files != nullptr && files->expanded) {
+            const auto& active = files->active[layer];
+            records.ends.push_back(static_cast<std::size_t>(active.active_offset) +
+                                   active.records.size());
+        }
     }
     return {.records = std::move(records), .placement_counts = counts};
 }
@@ -886,7 +918,8 @@ private:
 ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
                                       eo::ExpertHelperSet& helpers,
                                       std::span<const std::uint64_t> counts,
-                                      std::span<std::byte> upload_source, std::size_t spare_bytes) {
+                                      std::span<std::byte> upload_source, std::size_t spare_bytes,
+                                      const ExpertRecordFiles& files) {
     helpers.prepare_upload(upload_source);
     const auto hot =
         helpers.helper(eo::ExpertHelperRole::Hot).bank_budget_after_upload_registration();
@@ -932,7 +965,69 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
         static_cast<unsigned long long>(pair.mirror_bytes[1]),
         static_cast<unsigned long long>(budgets[1] - pair.bytes[1] - pair.mirror_bytes[0]),
         static_cast<unsigned long long>(budgets[2] - pair.bytes[2] - pair.mirror_bytes[1]));
-    return make_expert_placement_plan(pair);
+    auto core = make_expert_placement_plan(pair);
+    if (!files.expanded) { return core; }
+
+    ExpertPlacementPlan active;
+    active.device_bytes      = core.device_bytes;
+    active.helper_bytes      = core.helper_bytes;
+    active.cold_helper_bytes = core.cold_helper_bytes;
+    active.device_records    = core.device_records;
+    active.helper_records    = core.helper_records;
+    std::vector<std::size_t> hot_copies;
+    std::vector<std::size_t> record_bytes_active;
+    std::vector<double> hot_value;
+    const auto hits   = hit_model(counts, startup.pair_model.rounds);
+    const auto& model = startup.pair_model;
+    const std::array rates{model.primary_read_bytes_per_second, model.hot.read_bytes_per_second,
+                           model.cold.read_bytes_per_second};
+    const std::array wire{0.0, kColumnLinkBytes / model.hot.link_bytes_per_second,
+                          kColumnLinkBytes / model.cold.link_bytes_per_second};
+    for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
+        const auto bytes = record_bytes(static_cast<std::int32_t>(layer));
+        for (const auto& ref : files.active[layer].records) {
+            const auto record   = active.tiers.size();
+            const bool extra    = ref.physical_slot >= kExperts;
+            const auto original = layer * kExperts + static_cast<std::size_t>(ref.physical_slot);
+            active.tiers.push_back(extra ? ExpertTier::Helper : core.tiers[original]);
+            if (extra) {
+                active.helper_bytes += bytes;
+                ++active.helper_records[layer];
+            }
+            const bool cold_copy = !extra && !core.mirrors[1].empty() && core.mirrors[1][original];
+            active.mirrors[0].push_back(false);
+            active.mirrors[1].push_back(cold_copy);
+            if (cold_copy) { active.mirror_bytes[1] += bytes; }
+            record_bytes_active.push_back(bytes);
+            hot_value.push_back(0.0);
+            if (!extra && !core.mirrors[0].empty() && core.mirrors[0][original]) {
+                const auto side  = static_cast<std::size_t>(pair.tiers[original]);
+                hot_value.back() = hits.weighted[original] *
+                                   (1.0 / rates[side] + wire[side] / static_cast<double>(bytes));
+                hot_copies.push_back(record);
+            }
+        }
+    }
+    require_code_capacity(active, budgets);
+    std::ranges::sort(hot_copies, [&](std::size_t a, std::size_t b) {
+        return hot_value[a] != hot_value[b] ? hot_value[a] > hot_value[b] : a < b;
+    });
+    for (const auto record : hot_copies) {
+        const auto bytes = record_bytes_active[record];
+        if (bytes <= budgets[1] - active.helper_bytes - active.mirror_bytes[0]) {
+            active.mirrors[0][record] = true;
+            active.mirror_bytes[0] += bytes;
+        }
+    }
+    std::fprintf(
+        stderr,
+        "deepseek code: primary=%lluB Hot=%lluB + %lluB mirrors Cold=%lluB + %lluB mirrors\n",
+        static_cast<unsigned long long>(active.device_bytes),
+        static_cast<unsigned long long>(active.helper_bytes),
+        static_cast<unsigned long long>(active.mirror_bytes[0]),
+        static_cast<unsigned long long>(active.cold_helper_bytes),
+        static_cast<unsigned long long>(active.mirror_bytes[1]));
+    return active;
 }
 
 ops::IqPairRoundCost pair_layer_cost(const PairExpertPlacementModel& model, std::int32_t layer,
@@ -1008,7 +1103,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         }
         staging.emplace();
         const auto& startup = std::get<ExpertHelperStartup>(placement);
-        plan_ = plan_pair_startup(startup, *helpers, counts, staging->block(), spare_bytes);
+        plan_ = plan_pair_startup(startup, *helpers, counts, staging->block(), spare_bytes, files);
         if (adaptive_pair || flex_pool != nullptr || plan_.mirror_bytes[0] != 0 ||
             plan_.mirror_bytes[1] != 0) {
             for (std::size_t layer = 0; layer < pair_costs_.size(); ++layer) {
@@ -1020,7 +1115,8 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         throw std::invalid_argument("expert placement: expert helpers require a HIP build");
 #endif
     }
-    auto ownership = expert_ownership(plan_, helper_count_);
+    auto ownership            = expert_ownership(plan_, helper_count_, &files);
+    const auto target_records = plan_.tiers.size();
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (flex_pool != nullptr) {
         std::vector<FlexExtentRanges> ranges;
@@ -1067,7 +1163,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         device_records_ = DeviceBuffer(static_cast<std::size_t>(plan_.device_bytes) + spare_bytes);
     }
     const bool dspark         = files.dspark.has_value();
-    const std::size_t records = kRecords + (dspark ? kDsparkRecords : 0);
+    const std::size_t records = target_records + (dspark ? kDsparkRecords : 0);
     if (dspark) { dspark_records_ = DeviceBuffer(static_cast<std::size_t>(dspark_bytes(files))); }
     if (plan_.host_bytes != 0) {
         host_records_ = std::make_unique<PinnedHostBuffer>(
@@ -1082,7 +1178,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
     // here: the helper's bank lays them out (ExpertHelper::place). The DSpark records follow the
     // target's in `address`, 64 per stage, all in their own device allocation.
     std::vector<std::byte*> address(records, nullptr);
-    for (std::size_t record = 0; record < kRecords; ++record) {
+    for (std::size_t record = 0; record < target_records; ++record) {
         switch (plan_.tiers[record]) {
         case ExpertTier::Device:
             address[record] =
@@ -1104,32 +1200,63 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
             break;
         }
     }
-    for (std::size_t j = 0; j < records - kRecords; ++j) {
-        address[kRecords + j] = static_cast<std::byte*>(dspark_records_.p) + j * kDsparkRecordBytes;
+    for (std::size_t j = 0; j < records - target_records; ++j) {
+        address[target_records + j] =
+            static_cast<std::byte*>(dspark_records_.p) + j * kDsparkRecordBytes;
     }
 
-    // One stream range per record tensor, in plane units; plane j of a tensor is expert j's
-    // gate|up or down plane. Range 2 g + {0, 1} is group g's gate|up and down: target layer
-    // g < 40, then DSpark stage g - 40.
-    std::vector<const ExpertLayerFiles*> groups;
-    groups.reserve(files.layers.size() + kDsparkStages);
-    for (const ExpertLayerFiles& layer : files.layers) { groups.push_back(&layer); }
-    if (dspark) {
-        for (const ExpertLayerFiles& stage : *files.dspark) { groups.push_back(&stage); }
-    }
-    std::vector<artifact::StreamRange> ranges;
-    ranges.reserve(2 * groups.size());
-    for (const ExpertLayerFiles* group : groups) {
-        ranges.push_back({group->gate_up, static_cast<std::size_t>(
-                                              ops::iq_gate_up_plane_bytes(group->codecs.gate_up))});
-        ranges.push_back(
-            {group->down, static_cast<std::size_t>(ops::iq_down_plane_bytes(group->codecs.down))});
-    }
-    const auto first_record = [](std::size_t group) {
-        return group < static_cast<std::size_t>(kLayers)
-                   ? group * kExperts
-                   : kRecords + (group - kLayers) * static_cast<std::size_t>(kDsparkExperts);
+    // The reader streams runs of selected physical planes. Each run carries an explicit map
+    // from plane order in the file to compact active-record order in the placement.
+    struct Run {
+        std::vector<std::size_t> slots;
+        std::size_t down_offset;
+        bool down;
     };
+
+    std::vector<Run> runs;
+    std::vector<artifact::StreamRange> ranges;
+    const auto append = [&](const ExpertLayerFiles& file, std::span<const std::size_t> slots) {
+        constexpr auto omitted = std::numeric_limits<std::size_t>::max();
+        const auto gate_bytes =
+            static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(file.codecs.gate_up));
+        const auto down_bytes =
+            static_cast<std::size_t>(ops::iq_down_plane_bytes(file.codecs.down));
+        for (std::size_t first = 0; first < slots.size();) {
+            if (slots[first] == omitted) {
+                ++first;
+                continue;
+            }
+            std::size_t end = first + 1;
+            while (end < slots.size() && slots[end] != omitted) { ++end; }
+            const auto run = slots.subspan(first, end - first);
+            for (const bool down : {false, true}) {
+                const auto bytes = down ? down_bytes : gate_bytes;
+                const auto range = down ? file.down : file.gate_up;
+                ranges.push_back({{range.offset + first * bytes, run.size() * bytes}, bytes});
+                runs.push_back({{run.begin(), run.end()}, gate_bytes, down});
+            }
+            first = end;
+        }
+    };
+    for (std::size_t layer = 0; layer < files.layers.size(); ++layer) {
+        const auto& active = files.active[layer];
+        std::vector<std::size_t> slots(active.records.size(),
+                                       std::numeric_limits<std::size_t>::max());
+        for (const auto& ref : active.records) {
+            slots.at(ref.physical_slot) =
+                static_cast<std::size_t>(active.active_offset) + ref.router_row;
+        }
+        const auto map = std::span<const std::size_t>{slots};
+        append(files.layers[layer], map.first(kExperts));
+        if (files.expanded) { append(files.extra_layers[layer], map.subspan(kExperts)); }
+    }
+    if (dspark) {
+        std::array<std::size_t, kDsparkExperts> slots{};
+        for (std::size_t stage = 0; stage < files.dspark->size(); ++stage) {
+            std::iota(slots.begin(), slots.end(), target_records + stage * kDsparkExperts);
+            append(files.dspark->at(stage), slots);
+        }
+    }
     // Adaptive residency: each target record's two part checksums (gate|up, then down at its
     // word offset), each written once by the chunk that carries the part.
     std::vector<std::uint64_t> part_checksums(adaptive || primary_mirrors_ ? 2 * kRecords : 0);
@@ -1145,7 +1272,8 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         }
         std::array<std::size_t, kMaxExpertHelpers> registration{};
         registration[0] = registration_reserve_bytes;
-        helpers->place(expert_offload_model(counts), std::span(durable).first(helper_count_),
+        helpers->place(expert_offload_model(counts, &files),
+                       std::span(durable).first(helper_count_),
                        std::span(plan_.mirrors).first(helper_count_),
                        std::span(registration).first(helper_count_), staging->block(),
                        staging->slots().size(), spare_bytes);
@@ -1154,13 +1282,11 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
     cudaStream_t stream = device.load_stream;
     const auto consume  = [&](artifact::StreamChunk chunk,
                               std::size_t slot) -> artifact::Reader::Completion {
-        const std::size_t group         = chunk.range / 2;
-        const bool down                 = chunk.range % 2 == 1;
-        const ExpertLayerFiles& file    = *groups.at(group);
-        const artifact::FileRange range = down ? file.down : file.gate_up;
-        const std::size_t plane_bytes   = ranges.at(chunk.range).unit_bytes;
-        const std::size_t down_offset =
-            static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(file.codecs.gate_up));
+        const auto& run                       = runs.at(chunk.range);
+        const bool down                       = run.down;
+        const auto range                      = ranges.at(chunk.range).range;
+        const std::size_t plane_bytes         = ranges[chunk.range].unit_bytes;
+        const std::size_t down_offset         = run.down_offset;
         const std::span<const std::byte> data = chunk.payload.data;
         const auto first =
             static_cast<std::size_t>((chunk.payload.absolute_offset - range.offset) / plane_bytes);
@@ -1172,7 +1298,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         artifact::Reader::Completion cuda;
         try {
             for (std::size_t j = 0; j * plane_bytes < data.size(); ++j) {
-                const std::size_t record = first_record(group) + first + j;
+                const std::size_t record = run.slots.at(first + j);
                 const std::byte* source  = data.data() + j * plane_bytes;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
                 if (adaptive && record < kRecords) {
@@ -1188,7 +1314,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
                                                              down ? 1 : 0,
                                                              std::span(source, plane_bytes));
                 };
-                if (record < kRecords) {
+                if (record < target_records) {
                     for (std::size_t bank = 0; bank < helper_count_; ++bank) {
                         if (!plan_.mirrors[bank].empty() && plan_.mirrors[bank][record]) {
                             static_cast<void>(upload(bank));
@@ -1197,7 +1323,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
                 }
 #endif
                 // DSpark records are device records outside the plan.
-                switch (record >= kRecords ? ExpertTier::Device : plan_.tiers[record]) {
+                switch (record >= target_records ? ExpertTier::Device : plan_.tiers[record]) {
                 case ExpertTier::Device:
                     CUDA_CHECK(cudaMemcpyAsync(address.at(record) + (down ? down_offset : 0),
                                                source, plane_bytes, cudaMemcpyHostToDevice,
@@ -1273,14 +1399,38 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
                 static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(address[record]));
         }
     }
-    addresses_ = DeviceBuffer(records * sizeof(std::int64_t));
-    addresses_.copy_from_host(words.data(), records * sizeof(std::int64_t));
+    std::array<std::size_t, kLayers> table_offsets{};
+    std::size_t dspark_offset = target_records;
+    if (files.expanded) {
+        // CUDA record table bases are 16-byte aligned. Only the address table has padding;
+        // the encoded records, mirrors, and host placement always use compact offsets.
+        std::vector<std::int64_t> aligned;
+        aligned.reserve(records + kLayers);
+        for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
+            const auto& active   = files.active[layer];
+            table_offsets[layer] = aligned.size();
+            const auto first     = words.begin() + active.active_offset;
+            aligned.insert(aligned.end(), first,
+                           first + static_cast<std::ptrdiff_t>(active.records.size()));
+            if (aligned.size() % 2 != 0) { aligned.push_back(0); }
+        }
+        dspark_offset = aligned.size();
+        aligned.insert(aligned.end(), words.begin() + static_cast<std::ptrdiff_t>(target_records),
+                       words.end());
+        words = std::move(aligned);
+    } else {
+        for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
+            table_offsets[layer] = static_cast<std::size_t>(files.active[layer].active_offset);
+        }
+    }
+    addresses_ = DeviceBuffer(words.size() * sizeof(std::int64_t));
+    addresses_.copy_from_host(words.data(), addresses_.bytes);
     if (dspark) {
         auto& tables = dspark_tables_.emplace();
         for (std::int32_t stage = 0; stage < kDsparkStages; ++stage) {
             tables.at(static_cast<std::size_t>(stage)) = ops::IqExpertTable{
                 .records = Tensor(static_cast<std::int64_t*>(addresses_.p) +
-                                      static_cast<std::ptrdiff_t>(kRecords) +
+                                      static_cast<std::ptrdiff_t>(dspark_offset) +
                                       static_cast<std::ptrdiff_t>(stage) * kDsparkExperts,
                                   DType::I64, {kDsparkExperts}),
                 .codecs  = kDsparkCodecs,
@@ -1307,10 +1457,10 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
     }
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         tables_.at(static_cast<std::size_t>(layer)) = ops::IqExpertTable{
-            .records = Tensor(static_cast<std::int64_t*>(addresses_.p) +
-                                  static_cast<std::ptrdiff_t>(layer) * kExperts,
-                              DType::I64, {kExperts}),
-            .codecs  = expert_codecs(layer),
+            .records =
+                Tensor(static_cast<std::int64_t*>(addresses_.p) + table_offsets[layer], DType::I64,
+                       {static_cast<std::int32_t>(files.active[layer].records.size())}),
+            .codecs = expert_codecs(layer),
         };
     }
     if (primary_mirrors_ || adaptive_pair) {

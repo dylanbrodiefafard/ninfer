@@ -159,7 +159,8 @@ std::string usage_text(const char* argv0) {
            "       [--expert-prefill-activation a8|a16] [--prefill-mode full|replay]\n"
            "       [--expert-route-profile PATH] [--speculation-log PATH]\n"
            "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]...\n"
-           "       [--expert-helper-roles auto|ordered] [--expert-flex-mirrors]\n"
+           "       [--expert-helper-roles auto|ordered] [--expert-flex-mirrors] [--expert-profile "
+           "cal1|code]\n"
            "       [--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS]\n"
            "       [--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N]\n"
            "       [--expert-residency-x4-rate N] [--expert-residency-gate on|off]\n"
@@ -334,6 +335,11 @@ Options parse_options(int argc, char** argv) {
             append_helper_pci(options.expert_helper_pcis, value(arg));
         } else if (arg == "--expert-helper-roles") {
             options.expert_helper_roles = parse_expert_helper_roles_flag(value(arg));
+        } else if (arg == "--expert-profile") {
+            options.expert_profile = value(arg);
+            if (options.expert_profile != "cal1" && options.expert_profile != "code") {
+                throw std::invalid_argument("--expert-profile must be cal1 or code");
+            }
         } else if (arg == "--expert-flex-mirrors") {
             options.expert_flex_mirrors = true;
         } else if (is_expert_residency_flag(arg)) {

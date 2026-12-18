@@ -75,6 +75,10 @@ struct ExpertRouteProfile {
     std::uint64_t miss_bytes = 0;
     std::uint64_t rounds     = 0;
     std::optional<ExpertMovementTelemetry> movement;
+    // When present, these IDs define the ordered (possibly ragged) keep and count slices.
+    std::vector<std::vector<std::int32_t>> source_ids;
+    std::string_view checkpoint;
+    std::string_view expert_profile;
 };
 
 // Reserve a private timestamped per-start directory beside the stem and return it (empty when

@@ -371,6 +371,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.expert_helper_roles       = options_.expert_helper_roles;
     engine_options.expert_residency          = options_.expert_residency;
     engine_options.expert_flex_mirrors       = options_.expert_flex_mirrors;
+    engine_options.expert_profile            = options_.expert_profile;
     engine_options.qsa_select_budget         = options_.qsa_select_budget;
     engine_options.expert_prefill_activation = options_.expert_prefill_activation;
     engine_options.prefill_mode              = options_.prefill_mode;

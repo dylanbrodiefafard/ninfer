@@ -26,7 +26,7 @@ namespace ninfer::ops {
 // iq_expert_prefill_activation lays out their activations. A pair skips layers a helper does not
 // own any records in. The last helper's BF16 partials join the local output in mhc_write; with a
 // pair, iq_expert_join first adds the other helper's partials to the local share.
-// `local_experts` is a per-layer exclusion mask for the receiving helper: I32 [6] holding U32
+// `local_experts` is a per-layer exclusion mask for the receiving helper: I32 [7] holding U32
 // bit patterns, with bit e % 32 of word e / 32 set when expert e is owned by the primary or the
 // other helper. With one helper this is also the primary ownership mask.
 
@@ -112,8 +112,8 @@ using IqPairMailboxDispatch = std::variant<IqPairDurableMasks, IqPairMirrorDispa
 // One graph-capturable launch selects the round assignment (when dispatching mirrors) and
 // publishes both compact A8 requests directly into their mapped slots. Stable compact order,
 // route bits, SKIP and wire-guard behavior match iq_expert_partition + mailbox publication.
-// Eligibility/costs follow iq_pair_round_partition; `primary` receives its six inclusion words.
-// With a durable assignment the exclusion masks are I32 [6] and no primary mask is written.
+// Eligibility/costs follow iq_pair_round_partition; `primary` receives its seven inclusion words.
+// With a durable assignment the exclusion masks are I32 [7] and no primary mask is written.
 // Both banks have the IQ layout and capacity >= T, 1 <= T <= 128. The caller owns the mailbox
 // aliases and keeps all data live and inputs/outputs disjoint until stream work is done. Host
 // shape violations throw std::invalid_argument before enqueue; wire errors latch per bank.
@@ -123,7 +123,8 @@ void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
 
 // Selects the ordered top six as sqrt_softplus_route, writes I32 ids and FP32 weights [6,T],
 // and partitions and publishes them as iq_pair_mailbox_publish, all in one capturable launch.
-// FP32 logits [192,T] and bias [192] are contiguous and 16-byte aligned, 1 <= T <= 8;
+// FP32 logits [S,T] and bias [S] are contiguous and 16-byte aligned, 1 <= T <= 8.
+// S is 192 or 224; only rows below true_width (S if omitted) participate.
 // route_scale is finite. At least six biased scores per column must be greater than -infinity.
 // NaNs are skipped, ties favor the lower expert ID, and weights use the ordered FP32 sum of
 // unbiased scores. The two output tensors must be disjoint from all other operands and slots.
@@ -131,7 +132,7 @@ void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
 void iq_pair_route_publish(const I8G32Activation& x, const Tensor& logits, const Tensor& bias,
                            float route_scale, Tensor& expert_ids, Tensor& route_weights,
                            const IqPairMailboxDispatch& dispatch, const IqPairMailbox& banks,
-                           std::uint32_t layer, cudaStream_t stream);
+                           std::uint32_t layer, cudaStream_t stream, std::int32_t true_width = 0);
 
 // After local work, one capturable launch consumes the matching BF16 responses directly from
 // the aliases and updates aligned FP32 y [5120,T] (disjoint from both banks). Each present add
@@ -162,8 +163,8 @@ void iq_pair_mailbox_acquire_join(const IqPairMailbox& banks, std::uint32_t laye
  * semantics; its oracle is exact.
  *
  * Shapes: x an I8G32 activation [5120,T] (ninfer/ops/i8g32_activation.h); expert_ids I32 [6,T]
- * with ids in [0,192) or kInactiveExpertRoute (names no expert; other ids are clamped into
- * [0,192)); route_weights FP32 [6,T]; local_experts and routed_local I32 [6]; compact_map I32
+ * with ids in [0,224) or kInactiveExpertRoute (names no expert; other ids are clamped into
+ * [0,224)); route_weights FP32 [6,T]; local_experts and routed_local I32 [7]; compact_map I32
  * [T]; compact_count I32 [1] (a U32 count consumers may read as such); compact_codes I8 [5120,C],
  * compact_scales FP32 [160,C], compact_ids I32 [6,C] and compact_weights FP32 [6,C] for a
  * capacity C >= T; 1 <= T <= kIqPartitionMaxTokens. The plain tensors are contiguous and 16-byte
@@ -194,7 +195,7 @@ void iq_expert_partition(const I8G32Activation& x, const Tensor& expert_ids,
  * route of t went to the helper and -1 otherwise. Both results are exact.
  *
  * Shapes: expert_ids I32 [6,T], with the same id rules as iq_expert_partition; route_weights
- * FP32 [6,T]; local_experts I32 [6]; helper_ids I32 [6,T]; helper_weights FP32 [6,T]; 1 <= T <=
+ * FP32 [6,T]; local_experts I32 [7]; helper_ids I32 [6,T]; helper_weights FP32 [6,T]; 1 <= T <=
  * 4096; optional column_map I32 [T]. All are contiguous and 16-byte aligned; outputs are mutually
  * disjoint and disjoint from inputs. Asynchronous on `stream`, graph-capturable, no workspace.
  * Invalid shapes, dtypes, alignment or aliasing throw std::invalid_argument before any work is
@@ -255,7 +256,7 @@ void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
  * The routed-set demand of one decode or verification forward, the signal of adaptive expert
  * residency (plans/deepseek-v4.1-flash.md Section 4.5). Counts one lookup per distinct routed
  * record, irrespective of assignment count or physical reads. For each layer l in [0, L) and
- * expert e in [0, 192):
+ * expert e in [0, 224):
  *
  *   counts[e,l] += 1    when some j in [0,6) and t in [0,T) have expert_ids[j,t,l] == e
  *
@@ -263,9 +264,9 @@ void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
  * are clamped as in iq_expert_partition. The update is integer and its oracle is exact.
  *
  * Shapes: expert_ids I32 [6,T,L]: each layer's route ids [6,T] contiguous (nb[0] = 4, nb[1] = 24)
- * at a layer stride nb[2] of at least 24 T bytes and a multiple of 4; counts I64 [192,L],
- * contiguous and 16-byte aligned, disjoint from expert_ids; 1 <= T <= kIqExpertsMaxTokens and
- * 1 <= L <= 64.
+ * at a layer stride nb[2] of at least 24 T bytes and a multiple of 4; counts I64 [192,L] or
+ * [224,L], contiguous and 16-byte aligned, disjoint from expert_ids; 1 <= T <= kIqExpertsMaxTokens
+ * and 1 <= L <= 64.
  *
  * Execution: L CTAs of 256 threads on `stream` (CTA l owns layer l: its threads mark the routed
  * experts in a shared bitset with atomic ORs, then the threads of the set bits add one to their
@@ -273,6 +274,8 @@ void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
  * ids are read on the device. Invalid shapes, strides, dtypes, alignment or aliasing throw
  * std::invalid_argument before any work is queued.
  */
-void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream_t stream);
+// With device I32 offsets [L+1], counts is flat and offsets bound each layer's compact slice.
+void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream_t stream,
+                            const Tensor& offsets = {});
 
 } // namespace ninfer::ops

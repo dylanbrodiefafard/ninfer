@@ -6,6 +6,7 @@
 // (docs/maintainer/deepseek-v4.1-flash-artifact.md) into the storage behind a ModelView.
 
 #include "targets/deepseek_v4_1_flash/impl/engram/hash.h"
+#include "targets/deepseek_v4_1_flash/impl/load/expert_inventory.h"
 #include "targets/deepseek_v4_1_flash/impl/model_view.h"
 
 #include "artifact/materializer.h"
@@ -18,6 +19,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
@@ -34,6 +36,10 @@ struct ExpertLayerFiles {
 struct ExpertRecordFiles {
     std::filesystem::path artifact;
     std::array<ExpertLayerFiles, kLayers> layers;
+    std::array<ExpertLayerFiles, kLayers> extra_layers;
+    std::array<LayerExperts, kLayers> active;
+    bool profiled = false;
+    bool expanded = false;
     // The DSpark stages' records (`dspark/stages/s/routed_experts/{gate_up,down}`, 64 MXFP4 planes
     // each), present with the companion.
     std::optional<std::array<ExpertLayerFiles, kDsparkStages>> dspark;
@@ -62,7 +68,7 @@ struct BoundModel;
 class LoadedModel {
 public:
     LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                artifact::LoadProgress* progress = nullptr);
+                artifact::LoadProgress* progress = nullptr, std::string_view expert_profile = {});
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;
@@ -82,6 +88,10 @@ public:
     [[nodiscard]] const std::string& engram_binding() const noexcept { return engram_binding_; }
 
     [[nodiscard]] const ExpertRecordFiles& expert_records() const noexcept { return experts_; }
+
+    // Selects only tensors that belong to the running profile and enabled companion.
+    [[nodiscard]] std::string continuation_content_identity(const artifact::Reader& reader,
+                                                            bool dspark) const;
 
     // frontend/bpe_vocabulary.json (Section 4).
     [[nodiscard]] const std::string& bpe_vocabulary_json() const noexcept { return vocabulary_; }

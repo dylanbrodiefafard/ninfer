@@ -775,8 +775,8 @@ LayerPlanes layer_planes(const artifact::Reader& reader, int layer) {
     const artifact::TensorDescriptor& gate_up = tensor(prefix + "gate_up");
     const artifact::TensorDescriptor& down    = tensor(prefix + "down");
     const IqExpertCodecPair pair{artifact_codec(gate_up.format), artifact_codec(down.format)};
-    if (gate_up.bytes != static_cast<std::uint64_t>(kExperts) * ops::iq_gate_up_plane_bytes(pair.gate_up) ||
-        down.bytes != static_cast<std::uint64_t>(kExperts) * ops::iq_down_plane_bytes(pair.down)) {
+    if (gate_up.bytes != static_cast<std::uint64_t>(ops::kIqCoreExpertsPerLayer) * ops::iq_gate_up_plane_bytes(pair.gate_up) ||
+        down.bytes != static_cast<std::uint64_t>(ops::kIqCoreExpertsPerLayer) * ops::iq_down_plane_bytes(pair.down)) {
         throw std::runtime_error(prefix + ": plane bytes differ from the record contract");
     }
     return {pair, reader.payload(gate_up), reader.payload(down)};
