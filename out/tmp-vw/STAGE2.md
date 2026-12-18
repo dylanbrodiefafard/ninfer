@@ -10,7 +10,7 @@
 
 Builds used `NINFER_DEV_CONTAINER=ninfer-builder-dylan`, CUDA 13.1 / gfx1201 HIP, `nice -n 19`, `-j 4`, one at a time, in `/build/deepseek-1214-varwidth320` with a private source copy. Built the CLI/server, parity/P5, wide CUDA/HIP operator tests and the real Engine profile test. The five focused CPU CTests passed: artifact reader, serve options, DeepSeek inventory and placement, IQ pair partition, and IQ pair mailbox. The CUDA-linked CPU tests used the driver ABI stub, not a device. Pinned clang-tidy 22.1.8 `--changed 9472b6d54` checked 51 translation units with no diagnostics or failed runs. Python 3.11 compile checks and converter/profile tests passed (40 passed, two real unappended-artifact fixtures skipped); CPU admission of the named cal1+DSpark base found 1,046 objects and 7,680 packed IDs. No GPU, coordination lock, transcript, selected decomp pack, or production build directory was used.
 
-The review fixes rebuilt the HIP mailbox fixture and the DSpark probe in the same builder. The five focused CPU CTests and the probe's CPU argument checks passed. Changed-line clang-tidy 22.1.8 reported no diagnostics, and the probe passed a syntax check against the incumbent headers. Neither the HIP fixture nor the cross-build numerical gate was run on hardware.
+The review fixes rebuilt the HIP mailbox fixture and the DSpark probe in the same builder. The five focused CPU CTests and the probe's CPU argument checks passed. Changed-line clang-tidy 22.1.8 reported no diagnostics, and the probe passed a syntax check against the stage-one headers. The Mapped fixture was rebuilt with a separately zeroed VRAM import flag; neither that fixture nor either cross-build gate was run on hardware.
 
 The host pair oracle recomputes all directed prefixes from route sets, including >32-bit keys and the 255/319 tie. GPU tests compare the FP64 router/linear and decoded-IQ oracles, the exact fused shortlist ranks and FP32 weight bits, and actual high-ID packets and ragged counts. Cal1/code arithmetic and traversal order are unchanged; the cross-build bit check at matching placement below is still required. A different ownership/mirror layout does not license a bit comparison.
 
@@ -48,30 +48,73 @@ engine="$BUILD/tests/ninfer_deepseek_v4_1_flash_engine_real_test"
 "$engine" --dspark-logprobs
 ```
 
-- The HIP fixture covers bank widths 193, 201, 257, 309 and 320 at packet widths 47/48 using both import routes. The Engine profile gate uses 2,970,048 KV tokens, tests seeded SSD frontier and turn-checkpoint restarts in full/replay, rejects earlier profiles' entries, checks the exact active keep and compares resident/restored DSpark acceptance and published log probabilities. Repeat for the candidate artifact as soon as it exists.
-- For cal1 and code isolation, keep the ranked-band parity commands and exact file comparison from [STAGE1.md](STAGE1.md) step 3 with `--expert-profile "$profile"` and the **same** control superset on both binaries. This checks teacher-forced decode and replay state taps, not production mirror dispatch. The ranked-mirror comparison below is required in addition.
+- The HIP fixture covers bank widths 193, 201, 257, 309 and 320 at packet widths 47/48 using both import routes. The Mapped packet stays in pinned host memory; its agent-scope handoff word lives in separately zeroed VRAM, as in production. The Engine profile gate uses 2,970,048 KV tokens, tests seeded SSD frontier and turn-checkpoint restarts in full/replay, rejects earlier profiles' entries, checks the exact active keep and compares resident/restored DSpark acceptance and published log probabilities. Repeat for the candidate artifact as soon as it exists.
+- For cal1 and code isolation, keep the ranked-band parity commands and exact file comparison from [STAGE1.md](STAGE1.md) step 3 with `--expert-profile "$profile"` and the **same** control superset on both binaries. This checks teacher-forced decode and replay state taps, not production mirror dispatch. The stage-one ranked-mirror comparison below is required in addition.
 - Repeat the production fixed-K speed/readiness cells separately at matched placement with ranked mirrors, including long full/replay prefill. Use the paired 3% directions (throughput down, p95 emission gap up), not an instrumented run for speed.
 - With the same numeric panels, `"$P5" --weights "$SUPER" --engram-tier "$ENGRAM" --expert-profile "$profile" --expert-helper-pci "$HOT" --expert-helper-pci "$COLD" --kv-capacity 2970048 --pair-placement ranked-mirrors --check-stocked-copies --speed-rounds 0 --out "$NUMERIC_REPORT" "${panels[@]}"` audits actual copied helper partials bitwise when the panel exercises the stocked copies. Use the documented P5 path in stage one; a capacity-ceiling layout may not stock the copies needed for this gate.
 
-### Cross-build static-pair numerics
+### Production cal1: served token IDs and log probabilities
 
-Use the DSpark probe from this checkout on both builds. For the stage-one incumbent (`9472b6d54`), overlay **only** `tools/parity/deepseek_v4_1_flash/dspark.cpp` on its source tree and build `ninfer_deepseek_v4_1_flash_dspark` with HIP enabled against the incumbent libraries. Do not port the stage-two router, selector, admission accounting, or runtime. Set `INCUMBENT_DSPARK` to that executable, not the incumbent server from the speed A/B, which predates the two-profile control superset.
+Compare the **unchanged** `/build/deepseek-1214-prod/apps/ninfer-serve` (`2502f9a8b`) serving `/models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-cal1-dspark.ninfer` (the artifact in `out/tmp-prod/start-clientlog-2026-12-16.sh`) against `/build/deepseek-1214-varwidth320/apps/ninfer-serve` serving `SUPER` with **explicit** `--expert-profile cal1`. The incumbent accepts neither the superset nor the profile switch. Both run the existing public Chat Completions driver with static `RankedMirrors`, greedy sampling, and fixed DSpark K4. Start fresh servers one at a time, using the same primary GPU, helper PCI roles and link settings. Use the production 1214 Engram file on both arms. No RAM/disk tier or request transcript is needed for this comparison.
+
+From the repository root, use the following launch arguments for both `full` and `replay`. Set `NUMERIC_DIR` to a fresh absolute directory, use a free local `PORT`, and set `PY311` to the Python 3.11 interpreter with the repository artifact tools' dependencies. The requested capacities may be tuned for matching placement; start at the production 2,970,000-token request on both arms and record any adjustment.
+
+```bash
+prod=/models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-cal1-dspark.ninfer
+: "${PROD_KV:=2970000}" "${STAGE2_KV:=2970000}"
+args=(--host 127.0.0.1 --port "$PORT" --model-id deepseek
+      --max-concurrency 16 --max-context 262144 --prefill-mode "$mode"
+      --ngram-table "$ENGRAM" --ngram-ram-capacity 4096
+      --expert-helper-pci "$HOT" --expert-helper-pci "$COLD" --expert-residency static
+      --spec dspark --draft-tokens 4 --greedy --no-p-less-sampling)
+# Select one arm per launch; prefix its command with the placement readback below.
+# prod:   /build/deepseek-1214-prod/apps/ninfer-serve "$prod" "${args[@]}" --kv-capacity "$PROD_KV"
+# stage2: /build/deepseek-1214-varwidth320/apps/ninfer-serve "$SUPER" "${args[@]}" --kv-capacity "$STAGE2_KV" --expert-profile cal1
+# On each launch also pass --speculation-log "$NUMERIC_DIR/$mode-$arm.spec.jsonl".
+# In another shell, after /health is ready:
+PYTHONPATH=. "$PY311" out/tmp-vw/stage2_served.py "$PORT" "$prod" "$SUPER" > "$NUMERIC_DIR/$mode-$arm.json"
+# After both arms have run and placement matches:
+cmp "$NUMERIC_DIR/$mode-prod.json" "$NUMERIC_DIR/$mode-stage2.json"
+```
+
+**Placement prerequisite.** Check the startup `expert-helper roles:` line and the `served-ranked-mirrors` map mode. Matching per-layer record totals and mirror byte totals alone do not identify the maps. Read back the returned `PairExpertPlacement` from the existing `plan_iq_helper_pair` in each server at startup, before continuing that same process. No server edits or rebuilds are needed. With local GDB on x86-64/libstdc++, find the non-cold `plan_iq_helper_pair` text symbol with `nm -C` (use its mangled name from `nm` in the breakpoint below), then run `gdb --args` with the selected launch command:
+
+```text
+(gdb) tbreak *MANGLED_PLAN_IQ_HELPER_PAIR
+(gdb) run
+(gdb) set $plan = (char *)$rdi
+(gdb) finish
+(gdb) set $owner = *(char **)$plan
+(gdb) set $hot = *(char **)($plan + 48)
+(gdb) set $cold = *(char **)($plan + 88)
+(gdb) p *(char **)($plan+8) - $owner
+(gdb) p *(char **)($plan+64) - $hot
+(gdb) p *(char **)($plan+104) - $cold
+```
+
+At function entry the SysV hidden result pointer is in `rdi`. The common layout is the byte-enum owner vector (24 bytes), three durable byte totals (24 bytes), then the two 40-byte `vector<bool>` objects. Require span sizes **7680, 960, 960** respectively before dumping `$owner` through `$owner+7680`, `$hot` through `$hot+960`, and `$cold` through `$cold+960` with `dump binary memory FILE START END`. Compare the three files with `cmp` across the two arms before scoring the requests. Continue from the startup breakpoint to serve the requests. A placement mismatch, missing readback, or no stocked mirrors is inconclusive, not a parity pass.
+
+After shutdown, require `type: "round"`, `k > 0` and `extent > 0` for each of the two request IDs in each numeric speculation log. The client records only IDs and exact serialized log probabilities, not response text. Since Chat Completions exposes token bytes rather than token IDs, it requires a unique reverse lookup in the shared artifact vocabulary for every reported token; an ambiguous token makes the cell inconclusive. This public driver does not expose raw logits or per-packet mirror hits. The separate probe below qualifies exact logits and actual mirror dispatch in verification, not the production artifact pair. The production gate compares only served output tokens and log probabilities, with no tolerance.
+
+### Stage one vs. stage two: static-pair logits and verified mirror use
+
+Use the DSpark probe from this checkout on both builds. For the stage-one control (`9472b6d54`), overlay **only** `tools/parity/deepseek_v4_1_flash/dspark.cpp` on its source tree and build `ninfer_deepseek_v4_1_flash_dspark` with HIP enabled against the stage-one libraries. Do not port the stage-two router, selector, admission accounting, or runtime. Set `STAGE1_DSPARK` to that executable. This separate cal1/code control uses the superset on both sides and does not qualify the production incumbent.
 
 Both arms load the same DSpark-appended `SUPER`, with the same Engram tier, two PCI arguments, and ordered synthetic `panels` (JSON arrays of token IDs, as in stage one). Each profile runs after full and replay prefill, with one greedy batched decode followed by a K4 DSpark draft and target verify. The probe records both actual helper roles, the full durable owner and per-bank mirror maps, joined packet IDs, verify chains and published IDs. It fails if the verification packets did not use a stocked mirror. The binary file contains all decode columns followed by all verify columns, in row/column order, as FP32 logit bytes.
 
 ```bash
 set -euo pipefail
-: "${INCUMBENT_DSPARK:?}" "${NUMERIC_DIR:?}"
+: "${STAGE1_DSPARK:?}" "${NUMERIC_DIR:?}"
 : "${CONTROL_KV:=2970048}"
 DSPARK="$BUILD/src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_dspark"
 mkdir -p "$NUMERIC_DIR"
 for profile in cal1 code; do
   for mode in full replay; do
     cell="$NUMERIC_DIR/$profile-$mode"
-    for arm in incumbent stage2; do
+    for arm in stage1 stage2; do
       bin=$DSPARK; capacity=$CONTROL_KV
-      if [[ $arm == incumbent ]]; then
-        bin=$INCUMBENT_DSPARK; capacity=${INCUMBENT_CONTROL_KV:-$CONTROL_KV}
+      if [[ $arm == stage1 ]]; then
+        bin=$STAGE1_DSPARK; capacity=${STAGE1_CONTROL_KV:-$CONTROL_KV}
       fi
       "$bin" --weights "$SUPER" --engram-tier "$ENGRAM" \
         --expert-helper-pci "$HOT" --expert-helper-pci "$COLD" \
@@ -79,7 +122,7 @@ for profile in cal1 code; do
         --out "$cell-$arm.json" --ranked-mirror-parity "$cell-$arm.f32" "${panels[@]}" \
         > "$cell-$arm.stdout"
     done
-    python3.11 - "$cell-incumbent.json" "$cell-stage2.json" <<'PY'
+    python3.11 - "$cell-stage1.json" "$cell-stage2.json" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -90,7 +133,7 @@ if old["placement"] != new["placement"]:
 if old != new:
     sys.exit("mismatch: decode or DSpark verify IDs, copy dispatch, or output shape differ")
 PY
-    cmp "$cell-incumbent.f32" "$cell-stage2.f32"
+    cmp "$cell-stage1.f32" "$cell-stage2.f32"
   done
 done
 ```

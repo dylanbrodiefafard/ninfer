@@ -862,7 +862,6 @@ void check_compact_mailbox(Totals& totals) {
         ExpertWireFailure failure, peer_failure;
         ExpertDecodeHeader request, response;
         ExpertHipRoundTimes times;
-        std::uint64_t import_flag = 0;
         alignas(16) std::array<std::int8_t, kCapacity * kHidden> codes;
         alignas(16) std::array<float, kCapacity * kGroups> scales;
         alignas(16) std::array<std::int32_t, kCapacity * kRoutes> ids;
@@ -873,15 +872,21 @@ void check_compact_mailbox(Totals& totals) {
     const HipPinnedBuffer storage(sizeof(Packet));
     auto* const host = std::construct_at(static_cast<Packet*>(storage.data()));
     void* mapped = nullptr;
-    hip_check(hipHostGetDevicePointer(&mapped, host, 0), "map Split48 packet");
+    hip_check(hipHostGetDevicePointer(&mapped, host, 0), "map compact mailbox packet");
     auto* const alias = static_cast<Packet*>(mapped);
+    // The Mapped import uses an agent-scope handoff in VRAM, not in the host packet.
+    const HipBuffer import_flag(sizeof(std::uint64_t));
+    {
+        const HipStream zero;
+        hip_zero(import_flag.data(), import_flag.size(), zero);
+        zero.synchronize();
+    }
     ExpertMailboxView view{};
     view.control = &alias->control;
     view.cancellation = &alias->cancellation;
     view.failure = &alias->failure;
     view.peer_failure = &alias->peer_failure;
     view.hip_times = &alias->times;
-    view.import_flags = &alias->import_flag;
     view.slots[0] = {&alias->request, &alias->response, alias->codes.data(), alias->ids.data(),
                      alias->weights.data(), alias->partial.data(), host->codes.data(),
                      host->ids.data(), host->weights.data()};
@@ -905,6 +910,9 @@ void check_compact_mailbox(Totals& totals) {
                  std::pair{ExpertImportRoute::Mapped, kCapacity - 1},
                  std::pair{ExpertImportRoute::Mapped, kCapacity}}) {
             view.import_route = route;
+            view.import_flags = route == ExpertImportRoute::Mapped
+                                    ? static_cast<std::uint64_t*>(import_flag.data())
+                                    : nullptr;
             Call call;
             call.tokens = 5;
             fill_activations(call, rng);
