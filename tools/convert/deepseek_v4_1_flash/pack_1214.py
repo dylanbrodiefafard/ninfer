@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -425,6 +426,29 @@ def main():
         parser.error("a spot check uses uniform weights and does not produce a split model")
     if args.spot_layer is None and bool(args.imatrix) != bool(args.imatrix_kept):
         parser.error("a calibrated build requires both --imatrix and --imatrix-kept")
+    if args.spot_layer is None and args.imatrix is not None:
+        receipt = os.environ.get("NINFER_MANIFEST_AUDIT_RECEIPT")
+        if not receipt or not Path(receipt).is_absolute():
+            parser.error("calibrated packing requires a private manifest-audit receipt")
+        authority = Path(__file__).resolve().parents[4] / "deepseek-1214-measure"
+        subprocess.run(
+            [
+                str(authority / "out/tmp-measure/.venv/bin/python3.11"),
+                "-m",
+                "tools.reference.deepseek_v4_1_flash.manifest_audit_1214",
+                "verify-pack-fit",
+                receipt,
+                str(args.source),
+                str(args.keep),
+                str(args.imatrix),
+                str(args.imatrix_kept),
+                str(args.quantizer),
+                str(args.output),
+                str(args.threads),
+            ],
+            cwd=authority,
+            check=True,
+        )
     revision = subprocess.check_output(
         ["git", "-C", str(LLAMA), "rev-parse", "HEAD"], text=True
     ).strip()
