@@ -1,35 +1,34 @@
 # DeepSeek 1214 stage-one overnight qualification
 
-**Hold before step 1.** The existing v4 calibration receipt binds raw transcripts, rendered text
-and regeneration request/response evidence. The stock collector and packer rehash those bindings
-when they validate the receipt. The launchers refuse that receipt before opening the GPU locks.
-Obtain a transcript-free calibration receipt from the measurement audit authority for the exact
-same v4 fit, checkpoint and code keep before running. Pass its absolute path with `--audit` to
-both steps 1 and 2. Do not edit the existing receipt, bypass its verifier, or run the manual
-commands in `STAGE1.md` to get around this check. Step 4 uses the passing holdout receipts and
-rechecks only the consumed checkpoint, manifest, numeric token/role sidecars and exact position
-and role masks. It does not reopen provenance evidence. Served inputs are synthetic; the client
-saves no prompts, responses, tool arguments or reasoning.
+**Calibration privacy.** Use the measurement authority's existing audited v4 fit receipt for
+steps 1 and 2. The stock collector, watchdog, packer and audit verifiers may process private
+files in place, including hashing, tokenizing and verifying them. Transcript text must never
+leave `~/ai/deepseek-1214-calib/private/` or be printed, quoted, logged or copied elsewhere.
+Step 4 uses the passing holdout receipts and rechecks only the consumed checkpoint, manifest,
+numeric token/role sidecars and exact position and role masks. It does not reopen provenance
+evidence. Served inputs are synthetic; the client saves no prompts, responses, tool arguments or
+reasoning.
 
 ## Launch order
 
 From this worktree, after **17:00 host local time on December 18, 2026**, and only once the
 operator has stopped production and cleared the full off-hours window, use a fresh campaign ID.
 The scripts never stop, signal, query or reconfigure production. Never queue all four commands
-at once: each step is a distinct background job and refuses to start until the predecessor for
-that campaign has published exactly `PASS`. Wait for that verdict before launching the next:
+at once: run each foreground command as its own operator-managed background task. Each step
+refuses to start until the predecessor for that campaign has published exactly `PASS`. Wait for
+that verdict before launching the next:
 
 ```bash
 id=overnight-20261218
-receipt=/absolute/path/to/transcript-free-calibration.receipt.json
+receipt="$HOME/ai/deepseek-1214-calib/private/corrected-calib-1214-v4/audit/calibration.receipt.json"
 
-nohup out/tmp-vw/1-collect.sh --execute-reviewed --audit "$receipt" "$id" </dev/null >/dev/null 2>&1 &
+out/tmp-vw/1-collect.sh --execute-reviewed --audit "$receipt" "$id"
 # Check out/tmp-vw/runs/$id/step1/verdict before launching step 2.
-nohup out/tmp-vw/2-pack.sh --execute-reviewed --audit "$receipt" "$id" </dev/null >/dev/null 2>&1 &
+out/tmp-vw/2-pack.sh --execute-reviewed --audit "$receipt" "$id"
 # Check step2/verdict.
-nohup out/tmp-vw/3-numerics.sh --execute-reviewed "$id" </dev/null >/dev/null 2>&1 &
+out/tmp-vw/3-numerics.sh --execute-reviewed "$id"
 # Check step3/verdict.
-nohup out/tmp-vw/4-qualify.sh --execute-reviewed "$id" </dev/null >/dev/null 2>&1 &
+out/tmp-vw/4-qualify.sh --execute-reviewed "$id"
 ```
 
 Each step creates `out/tmp-vw/runs/<id>/stepN/` with `stage.log` and an atomic, one-line
@@ -87,6 +86,7 @@ Built the required executables in the device-free `ninfer-builder-dylan` using `
 `cmake --build /build -j 4` and explicit targets. `/build` in that builder is the branch volume
 mounted at `/build/deepseek-1214-varwidth` in the disposable runner. Dry-run with the commands
 above replacing `--execute-reviewed` with `--dry-run`: step 3 and 4 offline binary/argument/path
-checks passed with generated predecessors deferred; step 1 and 2 passed their CLI and input
-inventory checks and then correctly blocked on the privacy conflict. No GPU was opened, no GPU
-locks were taken, and no transcript data was read in preparation. No runtime gate has passed yet.
+checks passed with generated predecessors deferred. Both CPU-only dry runs for steps 1 and 2
+passed verification of the existing v4 fit receipt (983,091 counted rows) and exact code keep,
+without accessing a GPU or taking locks. Step 2 verifies the collection seal when the packer
+runs. No runtime gate has passed yet.

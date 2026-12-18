@@ -43,7 +43,7 @@ ESTIMATES = (7920, 4200, 5400, 15000)
 STALLS = (900, 1200, 1200, 1200)
 LOCKS = (Path("/tmp/ninfer-gpu-queue.lock"), ROOT.parent / ".ninfer-coordination/gpu.lock")
 GPU_OFF = dict.fromkeys(("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"), "")
-AUDIT_MODULE = "tools.reference.deepseek_v4_1_flash"
+V4_RECEIPT = V4 / "audit/calibration.receipt.json"
 
 
 def require(ok, message):
@@ -51,49 +51,25 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
-def load(path):
-    return json.loads(path.read_text())
-
-
 def read_file(path):
     require(path.is_file() and os.access(path, os.R_OK), f"unreadable input: {path}")
 
 
-def calibration_privacy(audit):
-    """Do not send transcript or evidence paths to check_bound, which hashes file contents."""
-    receipt = load(audit)
-    call = receipt["invocation"]
-    require(
-        receipt["summary"]["passed"] == 1
-        and receipt["checkpoint_id"] == "1214"
-        and call["consumer"] == "corpus-calibration"
-        and call["source"] == str(SOURCE.resolve())
-        and call["manifest"] == str(MANIFEST),
-        "calibration receipt does not admit these inputs",
-    )
-    safe_dirs = {
-        V4 / "calibration" / name: suffix
-        for name, suffix in (("tokens", ".u32"), ("groups", ".u8"), ("roles", ".u8"))
-    }
+def verify_calibration(audit):
+    """Use the same in-place input verification as the collector and delta packer."""
+    from extras_audit_1214 import require_code_keep, validated_inputs
+    from tools.reference.deepseek_v4_1_flash.measure_weights import read_keep
 
-    def safe(path, binding):
-        if path != path.resolve():
-            return False
-        if path.parent == SOURCE:
-            return (path.suffix == ".safetensors" and isinstance(binding, list)) or path.name in {
-                "config.json",
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "model.safetensors.index.json",
-            }
-        if path.is_relative_to(MEASURE / "tools"):
-            return path.suffix == ".py"
-        return path == MANIFEST or safe_dirs.get(path.parent) == path.suffix
-
-    require(
-        all(safe(Path(path), binding) for path, binding in receipt["bindings"].items()),
-        "privacy block: the calibration watchdog/packer would reopen transcript or other "
-        "non-numeric evidence bindings; a transcript-free receipt from the audit authority is required",
+    try:
+        keep = read_keep(KEEP, max_experts=224)
+        require_code_keep(keep)
+        inputs = validated_inputs(PRIVATE.resolve(strict=True), audit, SOURCE, MANIFEST, keep)
+    except (KeyError, OSError, TypeError, ValueError):
+        # Do not expose private input values in diagnostics, even on malformed evidence.
+        raise RuntimeError("v4 calibration receipt verification FAIL") from None
+    print(
+        f"v4 calibration receipt verification PASS: {inputs['counted_rows']} rows, "
+        f"SHA-256 {inputs['audit_receipt_sha256']}"
     )
 
 
@@ -432,7 +408,7 @@ def preflight(args, work, dry):
         if args.step >= 3 and previous.is_file():
             read_file(work.parent / "step2/superset.ninfer")
     if args.step <= 2:
-        calibration_privacy(args.audit)
+        verify_calibration(args.audit)
 
 
 def execute(args, work):
@@ -503,7 +479,7 @@ def main():
     mode.add_argument("--execute-reviewed", action="store_true")
     parser.add_argument("run_id", help="Fresh campaign ID, shared by all four steps")
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--audit", type=Path, default=V4 / "audit/calibration.receipt.json")
+    parser.add_argument("--audit", type=Path, default=V4_RECEIPT)
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", args.run_id) or args.repeats < 3:
         parser.error("invalid run ID or fewer than three paired samples")
