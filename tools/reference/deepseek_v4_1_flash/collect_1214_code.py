@@ -16,21 +16,31 @@ from extras_audit_1214 import CONSUMER, IMATRIX, PASSED, PRIVATE_ROOT, SEAL, com
 from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
 
 
-def collect(root, args):
+def run_watchdog(directory, worker):
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tools.reference.deepseek_v4_1_flash.measure_watchdog",
+            "--estimate-seconds",
+            "6600",
+            "--timeout",
+            "10800",
+            str(directory),
+            "--",
+            *worker,
+        ],
+        check=True,
+    )
+
+
+def collect(root, args, supervise=run_watchdog):
+    """Seal only a successful worker and its report from the measurement watchdog."""
     run = gate.private_path(root, args.out).resolve()
     run.mkdir(mode=0o700)
     watchdog = run / "watchdog"
     watchdog.mkdir(mode=0o700)
-    command = [
-        sys.executable,
-        "-m",
-        "tools.reference.deepseek_v4_1_flash.measure_watchdog",
-        "--estimate-seconds",
-        "6600",
-        "--timeout",
-        "10800",
-        str(watchdog),
-        "--",
+    worker = [
         sys.executable,
         str(Path(__file__).resolve().with_name("calibrate_1214_code.py")),
         "--source",
@@ -44,7 +54,7 @@ def collect(root, args):
         "--out",
         str(run / "worker"),
     ]
-    subprocess.run(command, check=True)
+    supervise(watchdog, worker)
     bindings, receipt = completed_run(run, run / IMATRIX)
     marker = run / PASSED
     marker.touch(exist_ok=False)

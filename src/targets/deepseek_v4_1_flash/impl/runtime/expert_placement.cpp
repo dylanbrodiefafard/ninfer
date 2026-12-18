@@ -954,11 +954,18 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
             layer, layer_records[0], layer_records[0] * bytes, layer_records[1],
             layer_records[1] * bytes, layer_records[2], layer_records[2] * bytes);
     }
+    // This identity covers only the durable cal1 core, before adding any code extras or mirrors.
+    std::uint64_t core_digest = 0xcbf29ce484222325ULL;
+    for (const auto tier : pair.tiers) {
+        core_digest = (core_digest ^ static_cast<std::uint8_t>(tier)) * 0x100000001b3ULL;
+    }
     std::fprintf(stderr,
-                 "deepseek expert owner map=%s primary=%zu/%lluB hot=%zu/%lluB cold=%zu/%lluB\n",
+                 "deepseek expert owner map=%s primary=%zu/%lluB hot=%zu/%lluB cold=%zu/%lluB "
+                 "core_digest=%016llx\n",
                  map_id, records[0], static_cast<unsigned long long>(pair.bytes[0]), records[1],
                  static_cast<unsigned long long>(pair.bytes[1]), records[2],
-                 static_cast<unsigned long long>(pair.bytes[2]));
+                 static_cast<unsigned long long>(pair.bytes[2]),
+                 static_cast<unsigned long long>(core_digest));
     std::fprintf(
         stderr, "deepseek expert mirrors hot=%lluB cold=%lluB unused=%lluB/%lluB\n",
         static_cast<unsigned long long>(pair.mirror_bytes[0]),

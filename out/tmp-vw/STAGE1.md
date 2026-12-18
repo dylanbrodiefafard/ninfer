@@ -19,6 +19,9 @@ Completion-seal follow-up: The Engine and IQ partition test binaries built in `n
 
 ## Off-hours commands (not run)
 
+For launch order, safety checks, and promotion rules use [OVERNIGHT.md](OVERNIGHT.md). The
+commands below are workload references, not a way around the transcript-privacy preflight.
+
 Use exclusive off-hours only after stopping the service and confirming the 5090 and both R9700s are idle. Calibration's watchdog takes the queue lock then GPU lock and checks headroom itself. For the pair gates/A/B take both locks in that order, and check all three GPUs before starting. Keep artifacts and scratch off the serving I/O path. Paths below are explicit; set `BUILD` to the stage-one build directory as seen from the GPU-enabled shell (for example the `ninfer-dylan-varwidth-build` volume at `/build`). The CPU-only builder used above does not expose GPUs.
 
 ```bash

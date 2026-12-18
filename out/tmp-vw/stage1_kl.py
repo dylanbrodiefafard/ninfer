@@ -1,0 +1,195 @@
+"""Paired native-position KL of the actual packed cal1 and code weights to 1214 full.
+
+The measurement reference supplies the teacher-forced forward and KL head. Both arms use its
+common source Engram and reference arithmetic; the served gate separately tests the runtime.
+Only already-audited numeric inputs are replayed. No provenance evidence is reopened.
+"""
+
+import os
+import sys
+from argparse import Namespace
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+
+from stage1 import GIB, PRIVATE, SOURCE, V4, load, require
+
+
+def panel_receipt(view):
+    from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as audit
+
+    manifest = V4 / f"evaluation/{view}.json"
+    receipt = audit.read_receipt(PRIVATE, V4 / f"audit/{view}.receipt.json")
+    call = receipt["invocation"]
+    require(
+        receipt["checkpoint_id"] == "1214"
+        and call["consumer"] == "native-holdout"
+        and call["source"] == str(SOURCE)
+        and call["manifest"] == str(manifest)
+        and receipt["score_mask"]["rows"] == {"work": 42471, "decomp": 6837}[view]
+        and audit.digest(manifest) == receipt["bindings"][str(manifest)],
+        f"{view}: not the audited v4 native family panel",
+    )
+    return manifest, receipt
+
+
+def load_panel(view):
+    import numpy as np
+    from tools.reference.deepseek_v4_1_flash.corrected_labels_1214 import load_labels
+    from tools.reference.deepseek_v4_1_flash.measure_roles import role_file
+    from tools.reference.deepseek_v4_1_flash.v4_candidates_1214 import check_mask
+
+    from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as audit
+    from tools.reference.deepseek_v4_1_flash import measure_1214 as base
+
+    manifest, receipt = panel_receipt(view)
+    sessions, total, _, split = base.manifest(manifest, None)
+    require(split == "evaluation", "expected a holdout")
+    checkpoint = audit.Bindings()
+    require(checkpoint.checkpoint(SOURCE) == receipt["checkpoint"], "wrong source checkpoint")
+    bindings = receipt["bindings"]
+    require(
+        all(bindings.get(path) == value for path, value in checkpoint.items()),
+        "stale source checkpoint",
+    )
+    families = []
+    for s, row in zip(sessions, load(manifest)["sessions"], strict=True):
+        role = role_file(manifest.parent / "roles", s.path)
+        require(
+            s.path.suffix == ".u32"
+            and s.path.is_relative_to(manifest.parent / "tokens")
+            and role.suffix == ".u8"
+            and role.resolve() == role,
+            "holdout replay must use private token and role sidecars",
+        )
+        for path in (s.path, role):
+            require(audit.digest(path) == bindings[str(path)], "stale numeric holdout input")
+        p = row["provenance"]
+        keys = (
+            *map(tuple, p["keys"]),
+            ("rendered", p["prompt_sha256"]),
+            ("tokens", bindings[str(s.path)]),
+        )
+        families.append(SimpleNamespace(keys=keys, offset=s.offset, length=s.length))
+    roles = load_labels(manifest, sessions, total, prior=True)
+    indices = np.flatnonzero(roles)
+    check_mask(receipt["score_mask"], indices, roles)
+    groups = np.full(total, -1, dtype=np.int64)
+    for i, family in enumerate(audit.components(families)):
+        for row in family:
+            groups[row.offset : row.offset + row.length] = i
+    require(np.all(groups >= 0), "incomplete pairing by family")
+    return sessions, indices, groups[indices]
+
+
+def replay(work):
+    import numpy as np
+    import torch
+    from stage1 import KEEP, MEASURE
+
+    import tools.reference
+
+    # Use this checkout's artifact codecs and the measurement checkout's reference forward.
+    tools.reference.__path__.insert(0, str(MEASURE / "tools/reference"))
+    from stage1_kl_weights import PackedWeights
+    from tools.reference.deepseek_v4_1_flash.measure_sensitivity import paired_reduction
+    from tools.reference.deepseek_v4_1_flash.measure_watchdog import note_progress
+    from tools.reference.deepseek_v4_1_flash.measure_weights import ReadFiles, Source
+
+    from tools.artifact.container import Artifact
+    from tools.convert.deepseek_v4_1_flash.profiles import (
+        core_keep,
+        read_code_keep,
+        validate_profile_directory,
+    )
+    from tools.reference.deepseek_v4_1_flash import measure_1214 as ref
+    from tools.reference.deepseek_v4_1_flash.engram import (
+        build_compressed_token_map,
+        derive_constants,
+    )
+
+    variants = ("full", "quantized")
+    args = Namespace(
+        chunk=4096,
+        tile=8192,
+        imatrix=False,
+        coverage=False,
+        pilot=None,
+        stop_after_layer=ref.ref.N_LAYERS - 1,
+    )
+    # Use the measurement worker's atomic heartbeat as the stage heartbeat during KL.
+    os.environ["NINFER_MEASURE_HEARTBEAT"] = str(work / "heartbeat")
+    device = ref.gated_device()
+    reports = {}
+    with ReadFiles() as files, Artifact.open(work.parent / "step2/superset.ninfer") as artifact:
+        source = Source(SOURCE, files)
+        ref.check_source(source, range(ref.ref.N_LAYERS))
+        token_map, _ = build_compressed_token_map(SOURCE / "tokenizer.json")
+        constants = derive_constants(np.asarray(token_map, dtype=np.int64))
+        validate_profile_directory(artifact)
+        keeps = {"cal1": core_keep(artifact), "code": read_code_keep(KEEP)}
+        capacity = ref.tile_capacity(args, len(variants))
+        for view in ("work", "decomp"):
+            sessions, indices, groups = load_panel(view)
+            plan = list(ref.sweeps(sessions, len(variants), 32 * GIB, capacity))
+            require(plan and not any(s.disk for s in plan), "native KL requires RAM-only sweeps")
+            kl = {}
+            for profile, keep in keeps.items():
+                packed = PackedWeights(artifact, profile, source, keep)
+                metrics = np.full((len(indices), 4), np.nan, dtype=np.float32)
+                totals = [ref.LayerStats() for _ in keep]
+                with torch.inference_mode(), ExitStack() as stack:
+                    timing = ref.Timing(device)
+                    pages = ref.PageReads(stack, timing, 4 * GIB, ())
+                    decode = ref.ExpertDecode(device)
+                    for index, sweep in enumerate(plan, 1):
+                        note_progress()
+                        print(f"{view} {profile}: sweep {index}/{len(plan)}", flush=True)
+                        ref.run_sweep(
+                            args,
+                            source,
+                            packed,
+                            None,
+                            constants,
+                            keep,
+                            sweep,
+                            variants,
+                            capacity,
+                            device,
+                            decode,
+                            timing,
+                            pages,
+                            totals,
+                            {},
+                            ref.LayerStats(),
+                            [("full", "quantized")],
+                            metrics,
+                            alternate_ids={},
+                            score_rows=indices,
+                        )
+                require(np.isfinite(metrics).all(), "native KL has unscored positions")
+                kl[profile] = metrics[:, 2].astype(np.float64)
+            _, families = np.unique(groups, return_inverse=True)
+            counts = np.bincount(families)
+            delta = kl["cal1"] - kl["code"]
+            means = np.bincount(families, weights=delta) / counts
+            require(len(means) >= 2, "not enough scored families for a paired CI")
+            mean, ci, _ = paired_reduction(
+                means, np.zeros_like(means), np.arange(len(means)), len(means)
+            )
+            reports[view] = {
+                "rows": len(indices),
+                "families": len(means),
+                "gain_nats": mean,
+                "paired_family_ci95_nats": ci.tolist(),
+                "passed": bool(ci[0] > 0),
+            }
+            ref.write_json(work / f"kl-{view}.json", reports[view])
+    require(
+        all(r["passed"] for r in reports.values()),
+        "quantized KL gain is not positive with paired CI on both views",
+    )
+
+
+if __name__ == "__main__":
+    replay(Path(sys.argv[1]))
