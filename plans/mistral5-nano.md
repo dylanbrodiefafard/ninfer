@@ -8,7 +8,12 @@ artifact contract and a model document replace it as stages land.
 
 ## 0. Status
 
-Planning. No code, artifact or download exists yet. Settled so far:
+S0 (2026-12-18): reference semantics settled (spec Sections 6.1 and 9), upstream NInfer and
+other engines surveyed (Sections 2, 3.1, 4.1). The checkpoint is in
+`/srv/bulk/ai-models/mistral5/NemoChonk-Nano-95B-A7B-Preview`, every shard and `tekken.json`
+matching the revision's published SHA-256. Revision
+`8b1fcd46` is the newest; every commit after the weights' upload (`9cd610c3`) changes only the
+model card. No code or artifact exists yet. Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
 - Routed experts stay in their native MXFP4 format; nothing in the expert bank is re-quantized
@@ -40,15 +45,33 @@ From `params.json`, the tensor headers and the reference code (spec Sections 0�
 The checkpoint stores MoE tensors under their mixer's sublayer index (`layers.5` holds attention
 block 3 and its MoE; `layers.6` does not exist). The converter maps by block (spec Section 0).
 
-## 2. Reference implementation
+## 2. Reference implementations
 
 Mistral's vLLM fork `mistral/Mistral5-NemoChonk-Preview` (`vllm/models/mistral/mistral_large5/`)
-is the only implementation. Its fast paths target SM90/SM100 (FlashMLA, CuTe-DSL, DeepGEMM), and
-it needs the whole model in device memory, so it cannot run on the 5090 without CPU offload. The
-plan does not depend on running it: S1 builds an independent PyTorch harness from the spec. One
-golden run of the fork (rented H100/H200, or `--cpu-offload-gb` here if it fits in 60 GiB of host
-RAM) is the external check on that harness; if neither is practical, S1 states the harness's
-validation as its limitation.
+defines the served function. Its fast paths target SM90/SM100 (FlashMLA, CuTe-DSL, DeepGEMM);
+SM120 runs only through its Hopper path (W4A16 experts, Triton sparse MQA), and it needs the whole
+model in device memory, so it cannot run on the 5090 without CPU offload. S1 builds an independent
+PyTorch harness from the spec.
+
+llama.cpp merged Nano support on 2026-12-17/18 (ggml-org/llama.cpp #35028: text, DSA, vision;
+#35052: built-in MTP, `--spec-type draft-mtp`). Its converter (`conversion/nemochonk.py`) and graph
+(`src/models/nemochonk.cpp`) independently confirm the spec's wide-residual constants, head-major
+GDP channel order, GDP as three GDN substeps, gate-then-norm output, score-space router bias, the
+16 tanh clamp, the per-head indexer ReLU and the MTP chaining. It runs here with expert offload and
+mmap, so it is S1's local golden: a GGUF that keeps the dense weights BF16 and the experts MXFP4
+gives oracle B (BF16 linears) logits on this machine. Differences to account for: llama.cpp keeps
+the residual streams in FP32 and requantizes MXFP8-served linears only when asked (Q8_0). A golden
+run of the fork itself (rented H100/H200) remains the only check of oracle A, the MXFP8 function.
+
+### 2.1 Published numbers on a 5090 (2026-12-18, self-reported, unverified)
+
+| Engine | Setup | C1 decode |
+|---|---|---:|
+| FLARE (`JMNI-Labs/NemoChonk-Nano-95B-A7B-FLARE`, NVIDIA hyperflare) | 16.9 GiB VRAM hot-expert pool, 44.6 GiB RAM pool (120 GiB host), learned prefetch predictor, FP8 KV, NVFP4 draft head | 165–173 tok/s (512K KV), 147 (1M) |
+| Logestix (C++/CUDA) | 46% of experts in VRAM slots, one cache-friendly prompt | 133 tok/s |
+
+FLARE's expert-offload code is not in the public hyperflare repository. These are the numbers to
+beat, as Qwen4's goals were set against published 5090 numbers.
 
 ## 3. Architecture
 
@@ -75,15 +98,15 @@ Flash-Next.
 
 | Area | Existing Op | Nano requirement | Decision |
 |---|---|---|---|
-| routed experts | `moe_experts`, NVFP4/F3 records, SwiGLU, H 2560/2048 | MXFP4 records, no gate, clamped ReLU², H 768 I 4096, weights after GEMM2 | add codec `Mxfp4G32` (E2M1, UE8M0 per 32) and a non-GLU activation profile; register the geometry |
-| routing | `moe_route`: softmax top-k, shared-gate row | sigmoid, score-space bias for selection only, renormalize, x3.16, no shared gate | add a routing rule to the Op |
+| routed experts | `moe_experts`, NVFP4/F3 records, SwiGLU, H 2560/2048 | MXFP4 records, no gate, clamped ReLU², H 768 I 4096, weights after GEMM2 | add codec `Mxfp4G32` (E2M1, UE8M0 per 32) and a non-GLU activation profile; register the geometry; A8 prefill on the mixed E2M1 x E4M3 block-scaled MMA (Section 4.1) |
+| routing | `moe_route`: softmax top-k, shared-gate row | sigmoid, score-space bias for selection only, renormalize, x3.16, no shared gate | add a routing rule to the Op; upstream master `topk_sigmoid_route` (`include/ninfer/ops/moe.h`) has exactly these semantics and is the reference |
 | latent path | `linear`, `rmsnorm` | 3072 -> 768, RMSNorm 768, 768 -> 3072, BF16 | register shapes; candidate for fusion into the expert Op later |
-| MXFP8 linears | FP8 row-scaled (`FP8_E4M3FN_ROW_BF16S`) | E4M3 with UE8M0 per 1x32 along K, dynamic per-32 activation quantization | new tensor format `FP8_E4M3FN_G32_UE8M0` and linear route (`kind::mxf8f6f4` at prefill widths, dequantize to BF16 for decode); the per-32 scales cannot be folded into row scales exactly |
-| GDP recurrence | `gated_delta_net` (dk = dv = 128, GQA) | dv 64, three rank-1 updates per token, decay once, read once | new decode Op `gated_delta_product`; prefill uses the chunked GDN over the interleaved 3T sequence (the reference's own method), which needs dv 64 support |
+| MXFP8 linears | FP8 row-scaled (`FP8_E4M3FN_ROW_BF16S`) | E4M3 with UE8M0 per 1x32 along K, dynamic per-32 activation quantization | new tensor format `FP8_E4M3FN_G32_UE8M0` and linear route: A8 on `kind::mxf8f6f4.block_scale` with both per-32 scale bytes fed to the MMA (no epilogue rescale), A16 dequantization for decode widths; the per-32 scales cannot be folded into row scales exactly. Upstream's MXFP8 linears (master `src/ops/linear/kernels/mxfp8/`, architecture-v2 `src/ops/shared/sm12x/linear/mxfp8/`) are the kernel reference, and its activation quantizer (`src/ops/common/quant/fp8.cuh`) computes Nano's `2^ceil(log2(amax/448))` rule bit for bit |
+| GDP recurrence | `gated_delta_net` (dk = dv = 128, GQA) | dv 64, three rank-1 updates per token, decay once, read once | new decode Op `gated_delta_product`; prefill uses the chunked GDN over the interleaved 3T sequence (the reference's own method), which needs dv 64 support; upstream architecture-v2's chunked recurrence already splits value rows into DV=32/64 stripes and is the reference for that |
 | GDP output | `gated_rmsnorm` (norm, then gate) | gate, then RMSNorm over groups of 64 | add the gate-then-norm order |
 | GDP input | `gdn_input_proj` with convolution, `causal_conv1d_silu` | `[16896+1536,3072]` BF16 projection, conv over 16896 channels | register the shape; fuse as Flash-Next's FP8 GDN projection does |
-| residual | `hyper_connection` (Qwen4 HC: rank-projected mixing) | three-stream sigmoid read + RMSNorm, per-stream retention write | new small Op pair, fused with RMSNorm and the MXFP8 activation quantization where the next linear is MXFP8 |
-| sparse attention | `qsa` (2 KV heads, RoPE, indexer scores blocks of 4 tokens) | 1 KV head, no RoPE, per-token indexer with learned head weights and LayerNorm, FP8 KV and indexer keys | decide in S3 after reading `qsa`: parameterize where the paged state and the sparse GQA kernel fit, add a per-token indexer select |
+| residual | `hyper_connection` (Qwen4 HC: rank-projected mixing) | three-stream sigmoid read + RMSNorm, per-stream retention write | new small Op pair, fused with RMSNorm and the MXFP8 activation quantization where the next linear is MXFP8; upstream master `weighted_sum_rmsnorm` matches the read except Nano's BF16 rounding of the mix before the norm |
+| sparse attention | `qsa` (2 KV heads, RoPE, indexer scores blocks of 4 tokens) | 1 KV head, no RoPE, per-token indexer with learned head weights and LayerNorm, FP8 KV and indexer keys | `qsa_selected_attention` is selection-agnostic (it attends over a listed slot set): generalize it to one KV head (group 16) and an FP8-G128 KV format. The QSA indexer (pooled 4-token blocks, MRoPE) does not fit; add `dsa_state_append` and a per-token `dsa_index_select` designed after upstream architecture-v2's `sparse_block_indexer` (scores streamed into an L2-resident slab, radix top-k, tree merge; its fast paths do not cover 4 heads at top 2048). K/V and indexer keys use upstream master's FP8 G128 UE8M0 KV codec (`src/ops/kv_cache/kernels/fp8.cuh`), which yields the trained values with one-byte scales |
 | head | BF16/FP8 projection with FP32 accumulation | FP32 head | BF16 weights with FP32 accumulation over the BF16-rounded hidden; S2 measures the difference against the FP32 head |
 
 ## 4. Numeric formats
@@ -96,20 +119,45 @@ BF16.
 | routed experts (main and MTP) | MXFP4 record, exact repack of the checkpoint bytes | trained with MXFP4 fake-quant; conversion to NVFP4 is inexact (sampled w1 scale exponents span 2^-63..2^-5, about 2% of blocks outside one tensor's E4M3 window) |
 | attention q/k/v/o, indexer `wq_b`, shared experts, dense FFNs, `mtp_linear` and MTP attention/shared expert | `FP8_E4M3FN_G32_UE8M0`, quantized from the BF16 master weights with the stored power-of-two scales (round to nearest even) | the reference serves exactly this (MXFP8 W8A8) and Mistral states MXFP8 training; the BF16 values are not on the FP8 grid (6% exact), so this is the served function, not a lossless copy |
 | GDP projections, latent down/up, router, indexer `wk`/`weights_proj` | BF16 to start; S2 may choose FP8 row-scaled GPTQ for the GDP projections | served BF16 by the reference, no trained FP8 grid |
-| output head | BF16 to start; S2 may choose FP8 | served in FP32 |
+| output head | BF16, FP32 accumulation; never quantized for verification | served in FP32; quantizing it broke tool-call JSON (fork issue #20) |
 | token embedding | BF16, mapped host memory | as Qwen4 |
-| sparse-MQA KV | FP8 with power-of-two scale per 128 values, the trained format (5,280 B per token with indexer keys) | NVFP4 KV (3,360 B per token) is the product default elsewhere; S2 A/Bs it, and it is adopted only if quality holds |
+| sparse-MQA KV | FP8 with power-of-two scale per 128 values, the trained format, stored with one-byte UE8M0 scales (about 5,160 B per token with indexer keys; the reference stores FP32 scales, 5,280 B) | NVFP4 KV (3,360 B per token) is the product default elsewhere; S2 A/Bs it, and it is adopted only if quality holds |
 | MTP KV | BF16, as the reference | 1,156 B per token |
 
 Expert activations: the reference uses MXFP8 activations on SM100 and BF16 on SM90. Decode and
-verification use the A16 profile (MXFP4 code x 2^e is exact in BF16); prefill may use A8
-through `kind::mxf8f6f4` with both scale vectors UE8M0. The mixed E2M1 x E4M3 operand form of
-that instruction is to be confirmed against the PTX ISA in S3.
+verification use the A16 profile (MXFP4 code x 2^e is exact in BF16; the scale is applied as an
+exponent add, since an FP16 conversion cannot hold scales down to 2^-63); prefill may use A8
+through `kind::mxf8f6f4` with both scale vectors UE8M0.
 
-The quantization study (S2) therefore covers only: FP8 for the GDP projections (3.67 -> 1.84
-GiB) and the head (1.50 -> 0.75 GiB), NVFP4 against FP8 KV, and the activation profile of the
-MXFP8 linears. Each saved GiB holds about 320 more expert records in VRAM, so S2 weighs KL
-against the measured hit-rate gain, not against bytes alone.
+### 4.1 Block-scaled FP8 MMA rate
+
+A throughput probe on this RTX 5090 (CUDA 13.1, `sm_120a`, 2026-12-18; m16n8k32, FP32
+accumulation, 340 x 256 threads, eight independent accumulators) measured:
+
+| Instruction | TFLOP/s |
+|---|---:|
+| BF16 `m16n8k16` (control) | 221 |
+| plain `kind::f8f6f4` E4M3 x E4M3 | 443 |
+| `kind::mxf8f6f4.block_scale.scale_vec::1X` E4M3 x E4M3, unit UE8M0 scales | 883 |
+| the same, E2M1 x E4M3 (MXFP4 weights, FP8 activations) | 883 |
+
+So the block-scaled form runs at twice the plain form's rate, which is upstream's finding
+(`docs/designs/inkling2-new-ops-rtx5090.md`, 838 TFLOP/s; upstream commit `909fb087` adopted the
+unit-scale form), and the mixed MXFP4 x MXFP8 form Nano's expert prefill needs assembles and runs
+at the same rate. Every Nano A8 route uses the block-scaled form. The existing FP8 A8 routes still
+use the plain form (`src/ops/common/mma.cuh`, `mma_fp8_e4m3`); switching them is a separate change
+outside this plan.
+
+The quantization study (S2) therefore covers only: MXFP8 (round to nearest from BF16 with
+per-32 power-of-two scales, the served linears' own rule) for the GDP and latent projections
+(3.67 -> 1.89 GiB for GDP), NVFP4 against FP8 KV, and the activation profile of the MXFP8 linears.
+Each saved GiB holds about 320 more expert records in VRAM, so S2 weighs KL against the measured
+hit-rate gain, not against bytes alone. Evidence so far: on B200, MXFP8 GDP and latent
+projections cost NLL +0.008 and gave +12% batch-1 decode on SM120 (fork issue #20); SGLang
+measured equal GSM8K with FP8 and BF16 KV (#59290), which says nothing yet about NVFP4.
+
+The target head stays BF16 with FP32 accumulation: quantizing it tripled the NLL cost and broke
+tool-call JSON (fork issue #20).
 
 ## 5. VRAM budget (estimate): C4, 256K shared context, FP8 KV, MTP on
 
@@ -132,7 +180,8 @@ against the measured hit-rate gain, not against bytes alone.
 | **total** | **31.84** |
 
 20.45 GiB holds about 6,570 of the 14,848 records (43%: 28 x 512 main plus 512 MTP, 3,342,336 B
-each, 46.2 GiB in all). FP8 GDP projections and head would raise that to about 7,400 (50%).
+each, 46.2 GiB in all). MXFP8 GDP and latent projections (S2) would add about 610 records; an
+NVFP4 draft head (Section 8) costs 0.42 GiB, about 135 records.
 Every value marked [est] is replaced by S8's measured layout, as on Qwen4 (§9.15 there).
 
 ## 6. Expert residency
@@ -145,14 +194,18 @@ helper mode:
 
 - **Fixed VRAM slots** hold the hottest records by a compiled placement prior (decode and
   verification lookup counts from `--expert-route-profile` snapshots, as Qwen4's prior). The MTP
-  bank is in this set by construction (every drafted token uses it).
+  bank is in this set by construction (every drafted token uses it): with its experts offloaded,
+  llama.cpp's MTP on a W7800 lowered decode from 50 to 37–41 tok/s (HF discussion #49).
 - **Pinned host tail** holds every other record once (about 26–30 GiB depending on the fixed/flex
   split), device-mapped, so a miss never waits for the host: `moe_experts` reads a non-resident
   record through its mapped address at PCIe rate (Flash-Next measured 52.9 GB/s on Gen5 x16;
   this 5090 reports a Gen5 x16 link).
 - **Flex VRAM slots** cache tail records, filled by Flash-Next's admit/fill/commit Ops with its
   GCLOCK policy. Flash-Next's simulation shows recency dominates (93.9% hits at C1 with 40% of
-  its bank cached), and its measured Gen5 hit rate was 98.7% at C1 and 85.1% at C4.
+  its bank cached), and its measured Gen5 hit rate was 98.7% at C1 and 85.1% at C4. llama.cpp's
+  expert cache on Flash-Next found a decaying-frequency class policy 6–7% faster than SLRU and
+  Belady at about half SLRU's misses (#31233); S8 replays Nano's route traces against GCLOCK, that
+  policy and Belady before tuning.
 
 **Shortcut-MoE lookahead.** Nano's router reads the block-start streams, so block b's ten experts
 per token are exactly known before mixer b runs, and the routed result is needed only at block
@@ -167,14 +220,37 @@ Prefill keeps Flash-Next's split: from a few hundred tokens a chunk touches near
 so non-resident records stream through a double-buffered window per layer, which the shortcut
 lets start one mixer earlier.
 
+Computing missed experts on the CPU (upstream's `src/comm/moe/local_offload.cpp` design) is not
+planned: Flash-Next measured host RAM reads at about 51 GB/s with eight AVX-512 threads, below the
+Gen5 link's 52.9 GB/s, and dropped the lever (`docs/maintainer/qwen3.8-flash-next-plan.md`,
+"PCIe Gen5"); CPU reads would also compete with the mapped tail reads for the same host memory
+bandwidth.
+
 ## 7. Frontend and serving
 
-The Qwen3.6 frontend does not apply. Nano needs its own: the Tekken tokenizer (`tekken.json`),
-Mistral's chat template with system prompt, `reasoning_effort` low/high/max, the reasoning
-parser and the tool-call parser, all checked against the fork's tokenizer and parser behaviour
-(`--tokenizer-mode mistral`, `--reasoning-parser mistral`, `--tool-call-parser mistral`). Serving
-maps OpenAI and Anthropic requests onto them, with the external-contract schema tests that
-implies.
+The Qwen3.6 frontend does not apply. Nano needs its own, specified in spec Section 9 from
+`mistral_common` 2.0.0rc1 (the fork's pin) and the checkpoint's `tekken.json`: the Tekken `v15`
+tokenizer (1,000 special ids, then BPE ranks), the control-token prompt layout (`[SYSTEM_PROMPT]`,
+`[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]` carrying `reasoning_effort` low/high/max, `[INST]`,
+`[THINK]`, `[TOOL_CALLS]…[ARGS]`, `[TOOL_RESULTS]`), and one parser state machine for reasoning and
+tool calls. Goldens come from `mistral_common`'s encoder. Serving maps OpenAI and Anthropic
+requests onto it, with the external-contract schema tests that implies.
+
+Two reference behaviours matter for the Engine:
+
+- **Prefix reuse.** `[MODEL_SETTINGS]` precedes the first user turn, so changing
+  `reasoning_effort` changes the prompt from there on. And the reference re-serializes tool-call
+  arguments from parsed JSON when it renders history, so a later turn need not reproduce the
+  tokens the model generated, which defeats exact-prefix KV reuse in agent loops. The frontend
+  renders an assistant turn it produced from its committed token IDs, not from the re-dumped JSON,
+  so retained lanes keep matching.
+- **Reasoning effort.** `mistral_common`'s settings builder defaults to `high` (spec Section 9),
+  as the model card says; the fork README's "defaults to `low`" describes its server, not the
+  format. `high` can spend tens of thousands of tokens reasoning (HF discussion #49), so the
+  existing reasoning-token budget applies unchanged.
+- **Constrained decoding.** With tools or a JSON response format, the reference constrains
+  sampling with a grammar (optional think block, then content or tool calls). Whether NInfer
+  adopts that is an S9 decision; plain text requests are unconstrained either way.
 
 ## 8. Drafter
 
@@ -183,26 +259,51 @@ No DFlash2 companion exists for Nano, so its built-in MTP head is the drafter (u
 identities keep MTP disabled, and `AGENTS.md`, `README.md`, `docs/cli.md` and Engine admission
 change together when S7 lands.
 
-The MTP layer is applied three times on one residual stream: step input
-`mtp_linear([norm_e(embed(next token)); norm_h(h)])`, where `h` is the target's final normed
-hidden for the first step and the previous step's output afterwards (inferred from the module's
-return value; the fork's proposer is to be read in S1 to confirm). It owns a sparse-MQA BF16 KV
-cache over all prior positions, so prefill runs it over the prompt. Its forward is new code built
-from the same layer Ops; the speculative round, verification, commit and the shared adaptive
-picker (choosing K0–K3) are reused. The Qwen3.6 MTP implementation (`mtp_impl.h`) does not apply.
+The fork's sequential proposer settles the semantics (spec Section 6.1):
+
+- The MTP KV row at position s always holds `M(h_target[s], embed(token[s+1]))`: after every
+  target forward (prompt chunk or verification window), the drafter recomputes rows for the whole
+  window from the target's normed final hidden states, overwriting rows the rejected drafts wrote.
+  It does so even when the round drafts nothing.
+- Draft 1 comes from the last accepted row; drafts 2 and 3 feed back the previous step's normed
+  output with the embedding of the previous draft, at positions P+1 and P+2, and their KV rows are
+  overwritten by the next round.
+- Drafts are greedy by default, and verification treats the draft distribution as one-hot, which
+  fits the existing chain verification and p-less acceptance.
+
+**History-only rows.** The MTP is a single layer, so its KV and indexer-key row at s depends only
+on its input `x0 = mtp_linear([norm_e(e); norm_h(h)])`. Rows that produce no draft therefore need
+only the stem and the K/V/indexer-key projections; the MTP attention output, MoE and head run only
+for the one row that seeds draft 1 and for depth steps 2 and 3. Prompt prefill thus touches none
+of the 512 MTP experts, and a round touches them for at most three tokens per lane. Upstream's
+GLM5-Next MTP prefill (`src/models/glm5next/execution/mtp.cpp`) uses the same split.
+
+**Draft head.** Drafts are greedy, so a draft step needs only the argmax of its logits. The
+draft steps read a separate NVFP4 copy of the output head (0.42 GiB) while verification keeps
+the BF16 head; the fork measured +15% decode for this (PR #18), where the BF16 head was about 21%
+of C1 decode time. S7 checks that acceptance is unchanged.
+
+**Shortcut input.** The fork's MTP shortcut may read `x0 + attn` through an aliasing in-place
+norm (spec Section 6); the spec takes `x0`. Reported mean accepted lengths at three drafts are
+2.60–2.66 (SGLang, greedy) and 2.59 (fork with `x0`); S7 measures acceptance with both inputs
+and keeps the better one, recording which.
+
+The forward is new code built from the same layer Ops; the speculative round, verification,
+commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6 MTP implementation
+(`mtp_impl.h`) does not apply.
 
 ## 9. Stages
 
 | Stage | Work | Gate |
 |---|---|---|
-| S0 | Download the checkpoint (63.3 GB) to `/srv/bulk/ai-models/mistral5`; read the fork's MTP proposer and tokenizer/template code; read `qsa` and decide the sparse-attention Op split | spec Sections 6 and 8 updated with what the reading settles |
-| S1 | Layer-streamed PyTorch reference harness from the spec (served-function oracle A: MXFP8 linears, exact MXFP4 experts; and BF16 oracle B): teacher logits, residual dumps, route counts, MTP acceptance | harness reproduces the fork's logits on a short panel (golden run, Section 2), or the limitation is recorded; perplexity and generation sanity |
+| S0 | Download the checkpoint (63.3 GB) to `/srv/bulk/ai-models/mistral5`; read the fork's MTP proposer and tokenizer/template code; read `qsa` and decide the sparse-attention Op split; survey upstream NInfer and other engines | done: spec Sections 6.1 and 9, Sections 2, 3.1, 4.1, 7 and 8 here; checkpoint SHA-256 verified |
+| S1 | Layer-streamed PyTorch reference harness from the spec (served-function oracle A: MXFP8 linears, exact MXFP4 experts; and BF16 oracle B): teacher logits, residual dumps, route counts, MTP acceptance | oracle B matches llama.cpp's logits on a short panel (Section 2); oracle A against a fork golden run if one is made, otherwise recorded as the limitation; perplexity and generation sanity |
 | S2 | Format study (Section 4): FP8 GDP projections and head, NVFP4 against FP8 KV, MXFP8 activation profile | paired KL, top-1 and perplexity against oracle A on held-out panels; hit-rate effect from S1 route traces |
 | S3 | Ops of Section 3.1 at Nano shapes | independent FP64 oracle per Op, exact codec oracle for MXFP4/MXFP8, compute-sanitizer memcheck and racecheck on new kernels, `tools.kdev` speed sanity |
 | S4 | Extract the routed-expert residency from `src/targets/qwen4` into a shared module; add single-copy placement without a helper and the block-start fill window | Qwen4 greedy output and continuation tests bitwise identical; Flash-Next likewise on a machine with its artifact (none here); Nano residency unit tests |
 | S5 | Artifact contract, converter (exact MXFP4 repack, MXFP8 quantization from the stored scales), binder, identity registration, frontend (Section 7) | exact codec oracle on every converted tensor class; binder contract tests; the real artifact binds; tokenizer and template goldens from the fork |
 | S6 | Text path | teacher-forced parity against the harness on the same weights; chunked prefill against single steps; retrieval at 32K, 128K, 260K, 600K and 1M |
-| S7 | MTP drafter (Section 8) and the contract change | fixed-K output identical to adaptive at the same width; rejected rounds leave state byte-identical; retained, RAM and SSD continuation round trips; MTP acceptance against the harness |
+| S7 | MTP drafter (Section 8) and the contract change; NVFP4 draft head; shortcut input A/B | fixed-K output identical to adaptive at the same width; rejected rounds leave state byte-identical; retained, RAM and SSD continuation round trips; MTP acceptance against the harness |
 | S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | Section 5 table replaced by measurement; p-less decode speed at C1–C4 and prefill at 4K–128K |
 | S9 | Serving: reasoning effort, tool calls | fork parser goldens; OpenAI and Anthropic schema tests |
 

@@ -11,7 +11,11 @@ Oracle definition for `mistralai/NemoChonk-Nano-95B-A7B-Preview` (Hugging Face r
   `fetched/vllm_model_executor_layers_layernorm.py` is
   `vllm/model_executor/layers/layernorm.py`); an elided `fetched/..._x.py` is the one fetched
   file whose name ends in `_x.py` (`..._configs_mistral.py` is
-  `vllm/transformers_utils/configs/mistral.py`).
+  `vllm/transformers_utils/configs/mistral.py`). Where a directory name itself contains `_`, the
+  first citation of the file spells out its fork path;
+- `mistral_common/...` is `src/mistral_common/...` of `mistralai/mistral-common` at tag
+  `v2.0.0rc1` (commit `c248fdd7`), the only release satisfying the fork's pin (Section 9.1);
+- `tekken.json` and `README.md` are the checkpoint's own files at the Hugging Face revision.
 
 Config is the checkpoint's `params.json`; tensor names, dtypes and shapes come from the four
 `consolidated-*.safetensors` headers. None of the reference code was executed. The facts in
@@ -136,9 +140,15 @@ Consequences for prefetching host-resident experts:
 * `logits = output.weight · h` (`output.weight` BF16 [262144, 3072]; untied,
   `tied_embeddings: false`).
 * `unemb_logits_in_fp32: true` sets `head_dtype = "float32"`
-  (`fetched/..._configs_mistral.py:636-637`), so the lm_head is evaluated in FP32. vLLM's
-  head-dtype handling itself was not downloaded. The lm_head is excluded from quantization
-  (`*lm_head`, `*output`, `..._configs_mistral.py:325`).
+  (`fetched/..._configs_mistral.py:636-637`). On CUDA the head is
+  `torch.mm(h_bf16, W_bf16ᵀ, out_dtype=float32)`: BF16 operands, FP32 accumulation and FP32
+  logits; no FP32 copy of the weight is made. Other platforms cast both operands to FP32 and run
+  `F.linear` (`fetched/vllm_model_executor_layers_logits_processor.py:92-96, 140-182`). Both are
+  the same function, because BF16 → FP32 is exact: the oracle is
+  `logits = Σ_k fp32(W[v,k]) · fp32(h[k])` with FP32 output, where `h` is the BF16-rounded normed
+  readout. The logits are never rounded to BF16. A non-default head dtype is accepted only for
+  an unquantized lm_head (`logits_processor.py:150-161`); the lm_head is excluded from
+  quantization (`*lm_head`, `*output`, `..._configs_mistral.py:325`).
 * There is no logit soft-cap: `softmax_tanh_gating: null`, `model.py:1067-1070`.
 
 ## 2. GDP mixer (Gated DeltaProduct, `nvidia/gdp.py`)
@@ -315,9 +325,15 @@ I(t,s) = Σ_{h=0..3} wts[t,h] · (128^(−1/2) · 4^(−1/2)) · ReLU( q̂i[t,h]
 * The 1/√128 · 1/√4 factor is `weights_scale` (`indexer.py:625`).
 * The q scale is folded into the weight and the k scale multiplies the dot product
   (`indexer.py:151-155`, `:703`).
-* The ReLU is inside the DeepGEMM `fp8_mqa_logits` kernel; that kernel was not downloaded. It
-  is confirmed by `fetched/vllm_utils_deep_gemm.py:720-724` ("relu commutes with a positive
-  scale").
+* The ReLU applies **per head, before the head weighting and the sum over heads**. The fork's
+  torch references for the same `fp8_mqa_logits` / `fp8_paged_mqa_logits` contract
+  (`fetched/vllm_v1_attention_ops_rocm_aiter_mla_sparse.py`, fork path
+  `vllm/v1/attention/ops/rocm_aiter_mla_sparse.py`) compute
+  `logits[m,n] = Σ_h w[m,h] · ReLU(k_scale[n] · (q[m,h] · k[n]))` for prefill (`:994-1043`) and
+  `Σ_h w[h] · ReLU(q[h] · k[n]) · k_scale[n]` for paged decode (`:527-574`). These agree because
+  the scale is a nonnegative power of two (`fetched/vllm_utils_deep_gemm.py:720-724`: "relu
+  commutes with a positive scale"). Both upcast the FP8 codes exactly and accumulate in FP32;
+  masked positions are −∞. The DeepGEMM CUDA kernel itself was not read.
 * Heads are padded to 32 with zero weights for DeepGEMM, which has no effect
   (`indexer.py:82-89, 156-159`).
 
@@ -486,13 +502,78 @@ moe  = Routed( RMSNorm_{shortcut_moe_pre_norm}(x0) ) + Shared(f)           short
 out  = RMSNorm_{mtp_norm}(r1 + moe)                                         (mtp.py:293-296)
 draft logits = output.weight · out
 ```
+* **Shortcut aliasing.** In the fork, `shortcut_in = residual` aliases `x0`
+  (`mtp.py:173-178`), and `post_attention_layernorm(attn_out, residual)` is
+  `ir.ops.fused_add_rms_norm.maybe_inplace` (`fetched/vllm_model_executor_layers_layernorm.py:90-96`).
+  When that op runs in place, the shortcut reads `r1 = x0 + attn` rather than `x0`. The fork's
+  ROCm PR (#13) treats this as a bug and reads `x0`; llama.cpp (`src/models/nemochonk.cpp`) reads
+  `x0`. This spec takes `x0`, the intent the trunk's shortcut also follows; which value CUDA
+  serving computes is unverified, and S7 measures MTP acceptance with both.
 * Weights are `mtp_layers.0.*`, `mtp_linear`, `mtp_norm{,_e,_h}`. The MTP MoE has its own 512
   MXFP4 experts (1.7 GB).
-* Chaining: in vLLM's sequential-MTP proposer the next depth feeds the draft's own `out` as `h`
-  together with the embedding of the drafted token. That proposer was not downloaded; this is
-  inferred from `MistralLarge5MTP.forward` returning the normed `out` (`mtp.py:390-397`).
-* The draft attention reads its own KV for all prior positions, so prefill also runs the MTP
-  layer over the prompt (standard vLLM EAGLE/MTP behaviour).
+* The forward ignores positions (`del positions`, `mtp.py:280`): the MTP attention is NoPE, so a
+  position only selects the KV slot and the causal extent.
+* `index_share_for_mtp_iteration` is rejected for ML5 (`..._configs_mistral.py:641-644`), so
+  every draft step runs the MTP's own indexer and top-k over the MTP's own indexer cache.
+
+### 6.1 Sequential drafting (`--speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'`)
+
+The proposer is `MTPSpeculator` (`fetched/..._spec_decode_mtp_speculator.py`, fork path
+`vllm/v1/worker/gpu/spec_decode/mtp/speculator.py`), a `TargetDependentARSpeculator`
+(`fetched/..._target_dependent_ar_speculator.py`, fork path
+`vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py`; cited below as `tdar:`).
+The draft module is loaded from the target checkpoint (`fetched/..._spec_decode_mtp_config.py`,
+fork path `.../spec_decode/mtp/config.py:44-56`). `MistralLarge5MTP.forward` returns one tensor,
+the normed `out`, so the logits input and the fed-back hidden are the same tensor
+(`tdar:330-337`, `mtp.py:390-397`).
+
+Write `M(h, e)` for the MTP layer of Section 6 applied to target-or-draft hidden `h` and token
+embedding `e`; it also writes one row of MTP KV (attention and indexer) at the step's position.
+
+**Draft prefill (every engine step, after the target forward).** It runs over *all* rows of the
+target's batch, reusing the target's attention metadata and slot mappings, since batch shape and
+KV layout are identical (`tdar:142-147, 229-246`):
+* Row j of a request whose target rows are positions `p_0 … p_{L−1}` has position `p_j` (copied,
+  `tdar:494-499`) and inputs `h = h_target[p_j]` (the target's normed readout, Section 1.5) and
+  token `ids_target[p_{j+1}]`; the input ids are the target's shifted left by one
+  (`tdar:483-488`).
+* Let `L' = L − num_rejected`. The last accepted row `j = L'−1` takes as its token
+  `last_sampled`, the token the target just sampled at `p_{L'−1}+1` (the corrected or bonus
+  token). During a chunked prompt prefill, where nothing was sampled, it takes the first token of
+  the next chunk instead (`tdar:471-492`).
+* Hence **MTP KV at position s always holds `M(h_target[s], embed(token[s+1]))`**, computed from
+  the target's hidden state, for every prompt and every accepted position.
+* Rows at rejected positions are still computed and write KV slots past the accepted length. The
+  accepted row does not see them because they lie after it causally, and later rows overwrite
+  them (`tdar:142-147`). The draft sequence length is the target's (`tdar:504`).
+* With an adaptive draft length of 0 the prefill still runs, without sampling, "only to keep the
+  drafter KV in sync" (`tdar:245, 370-372`).
+* Draft 1 is sampled from row `L'−1`'s output; this predicts position `P+2`, where `P = p_{L'−1}`
+  (`tdar:350-389`, comment at `:352-355`).
+
+**Depth steps 2 and 3** (`fetched/..._autoregressive_speculator.py:227-267`; one query per
+request, `tdar:391-439`):
+* Step 2 uses position `P+1`, `h = out₁` (the normed output of the draft-1 row) and
+  `e = embed(d₁)`; it writes MTP KV at `P+1` and samples `d₂` (`tdar:565-616`: input id
+  `= draft_tokens[:,0]`, position `+1`, `seq_len = target_seq_len − num_rejected + 1`).
+* Step 3 uses position `P+2`, `h = out₂` and `e = embed(d₂)`, writes KV at `P+2` and samples `d₃`
+  (`tdar:619-689`: the fed-back hidden is copied at `:661-676`; position and seq_len advance at
+  `:678-689`).
+* `advance_draft_positions` is true, so each depth writes a new KV position
+  (`..._autoregressive_speculator.py:113-116`).
+* The KV rows at `P+1` and `P+2` depend on the drafts. They are not kept: the next draft prefill
+  rewrites every row of the next verified window from target hidden states, at positions
+  `P+1 … P+4`.
+
+**Greedy drafts.** `draft_sample_method` defaults to `"greedy"`. Each draft is `argmax` of the
+draft logits, and rejection sampling treats the draft distribution as one-hot
+(`fetched/vllm_config_speculative.py:696-701`; `fetched/..._spec_decode_speculator.py:614-660`,
+greedy branch `:658-659`). The README command sets no sampling method. `"probabilistic"` would
+Gumbel-sample at the request temperature, ignore top-k/top-p (`speculator.py:733-739`) and cache
+the draft logits for the ratio test. With greedy drafts, verification accepts `d` with
+probability `p_target(d)` under the request's sampling distribution and resamples from `p_target`
+restricted to tokens other than `d` on rejection (standard rejection sampling with a one-hot q;
+the rejection-sampler file was not read).
 
 ## 7. Vision (low priority)
 
@@ -536,9 +617,10 @@ Pixtral-style tower (`params.json vision_encoder`; `MistralLarge5ForConditionalG
    without accounting for ε.
 8. **Dead sharing entries.** `sharing` entries at non-attention sublayers are ignored. The
    per-sublayer string is filtered to mixer positions.
-9. **Unverified files.** The DeepGEMM `fp8_mqa_logits` formula (ReLU placement), vLLM's FP32
-   lm_head path, and the generic sequential-MTP proposer were inferred from wrappers and
-   docstrings; their sources were not read.
+9. **Unverified kernels.** The indexer score formula, FP32 lm_head and sequential MTP proposer
+   are settled from the fork's Python sources (Sections 1.5, 3.4, 6.1). The DeepGEMM and
+   FlashInfer CUDA kernels themselves were not read; the oracle follows the fork's torch
+   references for them.
 10. **Prefix caching.** GDP prefill checkpoints (`gdp.py:397-451`) and cuDNN/Cake kernel
     variants are serving mechanics, not semantics.
 
@@ -555,3 +637,109 @@ Pixtral-style tower (`params.json vision_encoder`; `MistralLarge5ForConditionalG
 * Per-token KV: 8 × 528 B (MQA) + 8 × 132 B (indexer) = 5280 B, or 5.3 GB per 1M tokens.
 * Per-sequence GDP state: 32 × 24 × 64 × 128 × 4 B ≈ 25 MB (FP32), plus the conv state
   (3 rows × 16896 × 2 B × 32 ≈ 3.2 MB).
+
+## 9. Tokenizer, chat format and parsers
+
+The reference serves with `--tokenizer-mode mistral --reasoning-parser mistral
+--tool-call-parser mistral --enable-auto-tool-choice` (`README.md:220-228`). It recommends
+`temperature = 1.0`, `top_p = 1.0` and `min_p = 0.005`, with `reasoning_effort` set explicitly
+(`README.md:112, 233-235`).
+
+### 9.1 Tokenizer (`tekken.json`)
+* The fork pins `mistral_common[image] >= 2.0.0rc1` (`fetched/requirements_common.txt:38`,
+  fork path `requirements/common.txt`). The only release satisfying that pin is the pre-release
+  `2.0.0rc1`; the latest stable release on PyPI is 1.13.1. vLLM's wrapper delegates all prompt
+  rendering to it (`fetched/vllm_tokenizers_mistral.py:407-440`), rejects chat-template kwargs
+  (`:177-182`), and validates `reasoning_effort` against the library enum (`:184-192`).
+* Tekken is a byte-level BPE, tiktoken-style, with the pre-tokenizer regex `config.pattern`.
+  `config.version` is **`v15`**; the README's "n4-v6" is a product name, not this field.
+  `num_vocab_tokens = default_vocab_size = 262144`, and `default_num_special_tokens = 1000`.
+* Ids 0-999 are special tokens. BPE rank r has id `r + 1000`, for 261,144 ranks
+  (`mistral_common/tokens/tokenizers/tekken.py:479-496`). `encode` never parses special-token
+  text: a literal `[INST]` in user text is encoded as ordinary bytes.
+* Named special tokens (the rest are `<SPECIAL_n>` fillers):
+
+  | id | token | id | token |
+  |---|---|---|---|
+  | 0 | `<unk>` | 14-16 | `[PREFIX]` `[MIDDLE]` `[SUFFIX]` |
+  | 1 | `<s>` (BOS) | 17, 18 | `[SYSTEM_PROMPT]`, `[/SYSTEM_PROMPT]` |
+  | 2 | `</s>` (EOS) | 19 | `[TOOL_CONTENT]` |
+  | 3, 4 | `[INST]`, `[/INST]` | 24, 25 | `[AUDIO]`, `[BEGIN_AUDIO]` |
+  | 5, 6 | `[AVAILABLE_TOOLS]`, `[/AVAILABLE_TOOLS]` | 32 | `[ARGS]` |
+  | 7, 8 | `[TOOL_RESULTS]`, `[/TOOL_RESULTS]` | 33 | `[CALL_ID]` |
+  | 9 | `[TOOL_CALLS]` | 34, 35 | `[THINK]`, `[/THINK]` (`is_control: false`) |
+  | 10 | `[IMG]` | 36, 37 | `[MODEL_SETTINGS]`, `[/MODEL_SETTINGS]` |
+  | 11 | `<pad>` | 12, 13 | `[IMG_BREAK]`, `[IMG_END]` |
+
+* `tekken.json` also carries `image` = {patch 14, max size 1540, spatial merge 2} and
+  `model_settings_builder` = {`reasoning_effort`: enum `low | high | max`, accepts none,
+  default `high`; `json_schema`}.
+
+### 9.2 Prompt encoding (`InstructTokenizerV15` → V13 → V11 → V7; `InstructRequestNormalizerV15`)
+The prompt is `<s>` followed by every message in request order, with nothing appended after the
+last message (`mistral_common/tokens/tokenizers/instruct.py:90-96, 193-277`):
+* **System:** `[SYSTEM_PROMPT] text [/SYSTEM_PROMPT]`, kept in its position. The V15 normalizer
+  passes `system_prompt=None`, so it is not merged into a user turn
+  (`mistral_common/protocol/instruct/normalize.py:685`; `instruct.py:1004-1020`). A system message
+  containing thinking is rejected (`instruct.py:1541-1546`).
+* **User:** `[INST] content [/INST]`, images first (`instruct.py:518-576, 1048-1084`). The
+  **first** user message (V13+, `instruct.py:1405`) is preceded by:
+  - `[AVAILABLE_TOOLS] json.dumps(tools) [/AVAILABLE_TOOLS]` when tools are given (`strict`
+    dropped from each tool, `:543-561`);
+  - then `[MODEL_SETTINGS] json [/MODEL_SETTINGS]` (`:563, 1520-1539`). The JSON is
+    `model_dump(exclude_none)` with top-level keys sorted, dumped with Python's default
+    separators and `ensure_ascii=False`. An absent `reasoning_effort` resolves to the builder
+    default `high` (`mistral_common/tokens/tokenizers/model_settings_builder.py:82-95,
+    180-203, 284-302`). So **every prompt carries a settings block**, for example
+    `{"reasoning_effort": "high"}`. A `json_schema` response format adds the key `json_schema`
+    first. Reasoning effort is therefore a prompt token sequence, not a sampler setting.
+    Changing it, or the tools, changes the prompt from the first user turn onward.
+* **Assistant:** its content chunks in order, then the tool calls, then `</s>` unless it is a
+  prefix (`instruct.py:1265-1293`):
+  - a thinking chunk is `[THINK] text [/THINK]` (the end token is omitted when the chunk is
+    unclosed; `:825-826, 1467-1482`);
+  - each tool call is `[TOOL_CALLS] name [ARGS] json.dumps(arguments, ensure_ascii=False)`,
+    with no call id from v13 on (`:1425-1438`).
+  - OpenAI `reasoning` / `reasoning_content` fields become one leading closed thinking chunk
+    (`mistral_common/protocol/instruct/messages.py:386-440`). The normalizer does not strip
+    earlier turns' thinking, so it is re-encoded whenever the client sends it back.
+  - Arguments are parsed and re-dumped (`instruct.py:579-583, 754-763`). Their re-encoded tokens
+    therefore need not equal the tokens the model generated, which matters for KV prefix
+    reuse across turns.
+* **Tool result:** `[TOOL_RESULTS] content [/TOOL_RESULTS]`, with no call id
+  (`instruct.py:1440-1465`). Results are reordered to the order of the preceding calls
+  (`normalize.py:593-606, 634`).
+* Example:
+  `<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]U[/INST]`.
+  The model then generates `[THINK]…[/THINK]answer</s>`, or
+  `[THINK]…[/THINK][TOOL_CALLS]f[ARGS]{…}</s>`; generation stops at EOS (id 2).
+
+### 9.3 Output parsing and constrained decoding
+* Both parser flags resolve to `MistralParser` (`fetched/vllm_parser_mistral.py`, fork path
+  `vllm/parser/mistral.py`; adapters in `fetched/vllm_reasoning_mistral_reasoning_parser.py:1-6`
+  and `fetched/..._tool_parsers_mistral_tool_parser.py:1-49`).
+* `[THINK]` is in the vocabulary, so reasoning uses the special-token encoding
+  (`vllm_parser_mistral.py:325-331`). The state machine starts in CONTENT (`:177-296`):
+  - `[THINK]` enters REASONING; `[/THINK]` returns to CONTENT;
+  - `[TOOL_CALLS]` ends reasoning implicitly and starts a call;
+  - a repeated `[THINK]` or a stray `[/THINK]` is absorbed;
+  - trailing reasoning whitespace is stripped, and whitespace-only content before tool calls is
+    dropped.
+* Tool calls are `[TOOL_CALLS]name[ARGS]{json}`, repeated for parallel calls, with argument
+  JSON streamed as deltas. The client-visible call id is a random 9-character alphanumeric
+  string (`:87-101`).
+* **Grammar.** For a Tekken tokenizer of version 11 or later, `adjust_request` replaces
+  `response_format` with a Lark grammar from mistral-common's `GrammarFactory` and runs it as a
+  structured-output constraint (`vllm_parser_mistral.py:368-460`;
+  `fetched/vllm_tokenizers_mistral.py:567-580`). With template
+  `mistral_common/guidance/data/think_grammar.lark.jinja:1-35`:
+  - `body` is `think? (content | fcalls)` for `auto`, `think? fcalls` for `required` or a named
+    tool, and `think? content` for `none`;
+  - `think` is `[THINK] content [/THINK]`;
+  - `fcall` is `[TOOL_CALLS] SAFE_WS? name [ARGS] SAFE_WS? %json{schema} SAFE_WS?`, written
+    `(…)+` when `parallel_tool_calls` is set (`mistral_common/guidance/grammar_factory.py:101,
+    220-285`). Argument schemas are enforced only for `strict` tools; others accept any JSON
+    object.
+  - A text request with no tools and `tool_choice: auto` gets **no grammar**
+    (`grammar_factory.py:127-169`). A `json_object` / `json_schema` response format gets a JSON
+    grammar (`:171-200`), and its schema also appears in `[MODEL_SETTINGS]`.
