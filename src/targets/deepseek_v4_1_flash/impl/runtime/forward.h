@@ -149,7 +149,7 @@ struct ForwardBuffers {
     DeviceSpan attention_workspace;
 
     // MoE phase.
-    Tensor router_logits;          // FP32 [192, T]
+    Tensor router_logits;          // FP32 [router workspace stride, T]
     Tensor route_weights;          // FP32 [6, T]
     Tensor shared_gate, shared_up; // FP32 [2304, T]
     ops::I8G32Activation shared_hidden_i8;
@@ -239,11 +239,10 @@ public:
     // The second form includes the attention workspace for `state`'s capacity and the
     // mirror partition and/or pair prefill maps when the placement needs them. Pass
     // measure_helper_wait only when prefill timing is enabled and helpers are present.
-    [[nodiscard]] static std::size_t workspace_bytes(State& state, std::int32_t max_tokens,
-                                                     std::int32_t head_columns,
-                                                     FeatureCapture capture, ExpertWorkspace expert,
-                                                     PrefillMode prefill_mode,
-                                                     bool measure_helper_wait);
+    [[nodiscard]] static std::size_t
+    workspace_bytes(const ModelView& model, State& state, std::int32_t max_tokens,
+                    std::int32_t head_columns, FeatureCapture capture, ExpertWorkspace expert,
+                    PrefillMode prefill_mode, bool measure_helper_wait);
 
     // The first forward column whose features a capturing layers() call of `tokens` keeps.
     [[nodiscard]] static constexpr std::int32_t feature_first(std::int32_t tokens) noexcept {

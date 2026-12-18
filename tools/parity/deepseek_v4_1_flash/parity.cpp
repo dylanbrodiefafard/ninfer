@@ -59,7 +59,7 @@ constexpr std::string_view kUsage =
   --temperature T         p-less temperature for --generate (default 1.5)
   --seed S                sampling seed (default 1)
   --max-context N         lane context bound (default 65536)
-  --expert-profile NAME  select cal1 or code on the 1214 superset
+  --expert-profile NAME  select cal1, code or decomp on the 1214 superset
   --expert-helper-pci A   select an R9700 by PCI address
   --expert-residency static|adaptive  move experts on decode boundaries (default static)
   --prefill-mode full|replay

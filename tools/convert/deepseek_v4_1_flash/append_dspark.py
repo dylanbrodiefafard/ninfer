@@ -36,8 +36,6 @@ import torch
 from tools.artifact.container import (
     Artifact,
     ArtifactWriter,
-    ResourceObject,
-    ResourceSpec,
     TensorSpec,
 )
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane, mxfp4_e2m1_segments
@@ -47,7 +45,7 @@ from tools.convert.common.safetensors import ShardReader
 
 from .checkpoint import artifact_checkpoint
 from .inventory import HIDDEN, INTERMEDIATE, VOCAB
-from .profiles import validate_profile_directory
+from .profiles import closed_base_specs
 
 STAGES = 3
 BASE_EXPERTS = 128
@@ -435,14 +433,14 @@ def append(base: Path, dspark_dir: Path, output: Path, *, kept_path: Path, check
             raise ValueError(
                 f"base artifact checkpoint {actual} does not match --checkpoint {checkpoint}"
             )
-        validate_profile_directory(source)
         if any(obj.name.startswith("dspark/") for obj in source.objects):
             raise ValueError("the base already contains a DSpark drafter")
-        _append(source, dspark_dir, output, checkpoint, read_kept_experts(kept_path))
+        specs = closed_base_specs(source)
+        _append(source, dspark_dir, output, checkpoint, read_kept_experts(kept_path), specs)
 
 
 def _append(
-    source: Artifact, dspark_dir: Path, output: Path, checkpoint: str, kept: list[list[int]]
+    source: Artifact, dspark_dir: Path, output: Path, checkpoint: str, kept: list[list[int]], specs
 ) -> None:
     torch.set_num_threads(8)
     validate_config(dspark_dir / "inference" / "config.json")
@@ -451,13 +449,7 @@ def _append(
     readers = [ShardReader.from_file(dspark_dir / name) for name, _ in SHARDS]
     try:
         check_inventory(readers, kept)
-        specs = [
-            ResourceSpec(obj.name, obj.encoding, obj.bytes)
-            if isinstance(obj, ResourceObject)
-            else TensorSpec(obj.name, obj.shape, obj.format, obj.layout)
-            for obj in source.objects
-        ]
-        specs.extend(plan.spec for plan in plans)
+        specs = [*specs, *(plan.spec for plan in plans)]
         output.parent.mkdir(parents=True, exist_ok=True)
         with ArtifactWriter(output, source.identity, specs) as writer:
             for obj in source.objects:

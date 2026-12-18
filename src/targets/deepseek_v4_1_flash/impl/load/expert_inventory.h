@@ -8,12 +8,29 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
 inline constexpr std::int32_t kCheckpointExperts = 384;
-inline constexpr std::int32_t kCodeRouterStride  = 224;
+inline constexpr std::int32_t kCodeRouterStride  = ops::kIqCodeExpertsPerLayer;
+inline constexpr std::int32_t kWideRouterStride  = ops::kIqExpertsPerLayer;
+inline constexpr std::string_view kDecompMirrorFloor =
+    "text/routed_experts/decomp_hot_mirror_min_bytes";
+
+// Cal1 is the shared packed core. Expanded profiles own their router and the extras
+// encoded with their own calibration; their slot numbers are local to that inventory.
+struct ExpandedExpertProfile {
+    std::string_view name;
+    std::string_view extra_path;
+    std::int32_t max_width;
+};
+
+inline constexpr std::array kExpandedExpertProfiles{
+    ExpandedExpertProfile{"code", "routed_experts/extra/", kCodeRouterStride},
+    ExpandedExpertProfile{"decomp", "routed_experts/decomp_extra/", kWideRouterStride},
+};
 inline constexpr std::array<std::int32_t, kLayers> kCodeWidths{
     198, 200, 198, 201, 198, 198, 201, 199, 195, 200, 194, 196, 200, 201,
     199, 198, 198, 193, 195, 193, 198, 197, 194, 193, 195, 197, 194, 197,
@@ -47,16 +64,18 @@ struct LayerExperts {
 };
 
 // Validates the on-disk relation before it can be used for I/O or device materialization.
-// Each code row is (source ID, physical slot, router row); its ordinal is the local route ID.
-// The physical inventory order is independent of the code router's ascending source-ID order.
-[[nodiscard]] inline LayerExperts bind_code_layer(std::span<const std::int32_t, kExperts> core,
-                                                  std::span<const std::int32_t> extra,
-                                                  std::span<const std::int32_t> rows,
-                                                  std::int32_t width, std::int32_t active_offset) {
-    if (width < kExperts || width > kCodeRouterStride ||
+// Each row is (source ID, physical slot, router row); its ordinal is the local route ID.
+// Physical slots hold the packed core then the ascending extra IDs. The router sorts the union.
+// With exactly as many rows as physical IDs, unique references cover every slot.
+[[nodiscard]] inline LayerExperts bind_profile_layer(std::span<const std::int32_t, kExperts> core,
+                                                     std::span<const std::int32_t> extra,
+                                                     std::span<const std::int32_t> rows,
+                                                     std::int32_t width,
+                                                     std::int32_t active_offset) {
+    if (width < kExperts || width > kWideRouterStride ||
         extra.size() != static_cast<std::size_t>(width - kExperts) ||
-        rows.size() != 3 * static_cast<std::size_t>(width)) {
-        throw std::invalid_argument("DeepSeek 1214 expert inventory: inconsistent code extents");
+        rows.size() != 3 * static_cast<std::size_t>(width) || !std::ranges::is_sorted(extra)) {
+        throw std::invalid_argument("DeepSeek 1214 expert inventory: inconsistent profile extents");
     }
     std::array<std::int32_t, kCheckpointExperts> slots;
     slots.fill(-1);
@@ -71,8 +90,10 @@ struct LayerExperts {
     };
     add(core, 0);
     add(extra, kExperts);
-    LayerExperts result{
-        .active_offset = active_offset, .router_stride = kCodeRouterStride, .records = {}};
+    LayerExperts result{.active_offset = active_offset,
+                        .router_stride =
+                            width <= kCodeRouterStride ? kCodeRouterStride : kWideRouterStride,
+                        .records = {}};
     result.records.reserve(static_cast<std::size_t>(width));
     std::int32_t last = -1;
     for (std::int32_t row = 0; row < width; ++row) {
@@ -82,7 +103,7 @@ struct LayerExperts {
         if (id <= last || id >= kCheckpointExperts || slot < 0 || slots[id] != slot ||
             rows[index + 2] != row) {
             throw std::invalid_argument(
-                "DeepSeek 1214 expert inventory: invalid code router reference");
+                "DeepSeek 1214 expert inventory: invalid profile router reference");
         }
         result.records.push_back({id, slot, row});
         last = id;

@@ -266,8 +266,9 @@ struct PrefillSchedule {
 
 // Reject an expanded plan unless every selected durable record and any retained cold copies
 // fit the usable aligned budgets. Hot copies are admitted only after reserving its durables.
-void require_code_capacity(const ExpertPlacementPlan& plan,
-                           const std::array<std::uint64_t, 3>& budgets);
+void require_profile_capacity(const ExpertPlacementPlan& plan,
+                              const std::array<std::uint64_t, 3>& budgets, std::string_view profile,
+                              std::uint64_t hot_mirror_min_bytes);
 
 [[nodiscard]] ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan,
                                                std::size_t helper_count,
@@ -323,7 +324,7 @@ public:
         return tables_.at(static_cast<std::size_t>(layer));
     }
 
-    // The layer's local experts, I32 [7] U32 bit patterns (ops::kIqExpertMaskWords): the records
+    // The layer's local experts, I32 [10] U32 bit patterns (ops::kIqExpertMaskWords): the records
     // in a 5090 slot or the host tail.
     [[nodiscard]] Tensor local_experts(std::int32_t layer) const;
 

@@ -1,20 +1,33 @@
-"""Closed 1214 cal1 + code inventory shared by the converter and DSpark appender."""
+"""Closed 1214 expert profile inventory shared by the converter and DSpark appender."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
 from tools.artifact.container import Artifact, ResourceObject, ResourceSpec, TensorSpec
 
 from .checkpoint import artifact_checkpoint
-from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, LAYERS, down_codec, gate_up_codec
+from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, LAYERS, build_plan, down_codec, gate_up_codec
 
 CORE_IDS = "text/routed_experts/kept_experts"
-CODE_STRIDE = 224
+DECOMP_MIRROR_FLOOR = "text/routed_experts/decomp_hot_mirror_min_bytes"
+CONTIGUOUS = "contiguous-le-v1"
+
+
+class Profile(NamedTuple):
+    name: str
+    max_width: int
+    extra_path: str
+
+
+CODE = Profile("code", 224, "routed_experts/extra/")
+DECOMP = Profile("decomp", 320, "routed_experts/decomp_extra/")
+PROFILES = (CODE, DECOMP)
 CAL1_KEEP = "a489b87c3403f9ab0b625b04d74f2ead7f661cd85ec1dd317c9f8ae8a5ec5393"
 CODE_KEEP = "a555b610fff6ff33c4774db47aea2eeecd49eb2a8a6e5e634ad68b5ba37bf081"
 CODE_WIDTHS = (
@@ -65,52 +78,77 @@ def layer_prefix(layer):
     return f"text/layers/{layer}/"
 
 
-def read_code_keep(path: Path) -> list[list[int]]:
+def read_keep(path: Path, profile: Profile) -> list[list[int]]:
     document = json.loads(path.read_text())
     table = document.get("kept_experts", document)
-    if table.keys() != {str(i) for i in range(LAYERS)}:
-        raise ValueError("code keep must describe layers 0..39")
+    if not isinstance(table, dict) or table.keys() != {str(i) for i in range(LAYERS)}:
+        raise ValueError(f"{profile.name} keep must describe layers 0..39")
     keep = [table[str(i)] for i in range(LAYERS)]
-    if (
-        any(
-            len(ids) != width
-            or any(type(v) is not int or not 0 <= v < 384 for v in ids)
-            or ids != sorted(set(ids))
-            for ids, width in zip(keep, CODE_WIDTHS, strict=True)
-        )
-        or hashlib.sha256(np.concatenate(keep, dtype="<i4").tobytes()).hexdigest() != CODE_KEEP
+    if any(
+        not isinstance(ids, list)
+        or not EXPERTS <= len(ids) <= profile.max_width
+        or any(type(v) is not int or not 0 <= v < 384 for v in ids)
+        or ids != sorted(set(ids))
+        for ids in keep
     ):
-        raise ValueError("code keep is not the measured v4 +1.5 GB mask")
+        raise ValueError(
+            f"{profile.name} keep must have sorted unique source IDs within its bucket"
+        )
+    if profile == CODE:
+        check_code_keep(keep)
     return keep
 
 
-def directory_rows(core, code):
-    """Return the physical extra order and the ordered (source ID, slot, router row) relation."""
-    if len(core) != EXPERTS or not set(core) <= set(code) or list(code) != sorted(set(code)):
-        raise ValueError("code must include all cal1 IDs in increasing source ID order")
-    extras = sorted(set(code) - set(core))
+def check_code_keep(keep):
+    if (
+        tuple(map(len, keep)) != CODE_WIDTHS
+        or hashlib.sha256(np.concatenate(keep, dtype="<i4").tobytes()).hexdigest() != CODE_KEEP
+    ):
+        raise ValueError("code keep is not the measured v4 +1.5 GB mask")
+
+
+def directory_rows(core, keep):
+    """Return sorted extras and the ordered (source ID, physical slot, router row) relation."""
+    if (
+        len(core) != EXPERTS
+        or not set(core) <= set(keep)
+        or list(keep) != sorted(set(keep))
+        or not 0 <= keep[0] <= keep[-1] < 384
+    ):
+        raise ValueError("keep must include all cal1 IDs in increasing source ID order")
+    extras = sorted(set(keep) - set(core))
     slots = {v: j for j, v in enumerate([*core, *extras])}
-    return extras, np.array([(v, slots[v], row) for row, v in enumerate(code)], dtype="<i4")
+    return extras, np.array([(v, slots[v], row) for row, v in enumerate(keep)], dtype="<i4")
 
 
-def profile_specs(layer):
+def router_stride(width):
+    return CODE.max_width if width <= CODE.max_width else DECOMP.max_width
+
+
+def profile_specs(layer, profile, width):
     p = layer_prefix(layer)
-    width = CODE_WIDTHS[layer]
+    router = p + f"router/{profile.name}/"
+    extra_path = p + profile.extra_path
     extra = width - EXPERTS
-    contiguous = "contiguous-le-v1"
+    stride = router_stride(width)
+    routers = (
+        TensorSpec(router + "rows", (width, 3), "I32", CONTIGUOUS),
+        TensorSpec(router + "gate", (stride, HIDDEN), "BF16", CONTIGUOUS),
+        TensorSpec(router + "bias", (stride,), "FP32", CONTIGUOUS),
+    )
+    if not extra:
+        return routers
     return (
-        TensorSpec(p + "routed_experts/extra/source_ids", (extra,), "I32", contiguous),
-        TensorSpec(p + "router/code/rows", (width, 3), "I32", contiguous),
-        TensorSpec(p + "router/code/gate", (CODE_STRIDE, HIDDEN), "BF16", contiguous),
-        TensorSpec(p + "router/code/bias", (CODE_STRIDE,), "FP32", contiguous),
+        TensorSpec(extra_path + "source_ids", (extra,), "I32", CONTIGUOUS),
+        *routers,
         TensorSpec(
-            p + "routed_experts/extra/gate_up",
+            extra_path + "gate_up",
             (extra, 2 * INTERMEDIATE, HIDDEN),
             "GGML_" + gate_up_codec(layer),
             "iq-lane-tiles-v1",
         ),
         TensorSpec(
-            p + "routed_experts/extra/down",
+            extra_path + "down",
             (extra, HIDDEN, INTERMEDIATE),
             "GGML_" + down_codec(layer),
             "iq-lane-tiles-v1",
@@ -133,33 +171,83 @@ def core_keep(artifact: Artifact):
     return np.frombuffer(core, "<i4").reshape(LAYERS, EXPERTS).tolist()
 
 
-def validate_profile_directory(artifact: Artifact) -> None:
-    extension = {
-        obj.name
-        for obj in artifact.objects
-        if "/router/code/" in obj.name or "/routed_experts/extra/" in obj.name
-    }
-    if not extension:
-        return
-    core = core_keep(artifact)
-    if extension != {s.name for layer in range(LAYERS) for s in profile_specs(layer)}:
-        raise ValueError("incomplete or unknown 1214 expert profile directory")
+def closed_base_specs(artifact, companion=()):
+    specs = [object_spec(obj) for obj in artifact.objects]
+    try:
+        vocabulary = artifact.find("frontend/bpe_vocabulary.json")
+    except KeyError as exc:
+        raise ValueError("base artifact lacks vocabulary") from exc
+    expected = {entry.spec for entry in build_plan(vocabulary.bytes)}
+    expected.update(companion)
+    expected.update(validate_profile_directory(artifact))
+    if set(specs) != expected:
+        raise ValueError("base has an incomplete or unrecognized DeepSeek inventory")
+    return specs
+
+
+def checked_spec(objects, spec):
+    obj = objects.get(spec.name)
+    if obj is None or object_spec(obj) != spec:
+        raise ValueError(f"{spec.name}: missing or invalid descriptor")
+
+
+def validate_profile_directory(artifact: Artifact) -> set[TensorSpec]:
+    """Return the validated extensions for closed-inventory assembly."""
+    extension_specs = set()
+    objects = {obj.name: obj for obj in artifact.objects}
+    core = None
+    for profile in PROFILES:
+        router = f"/router/{profile.name}/"
+        names = {name for name in objects if router in name or "/" + profile.extra_path in name}
+        if profile == DECOMP and DECOMP_MIRROR_FLOOR in objects:
+            names.add(DECOMP_MIRROR_FLOOR)
+        if not names:
+            continue
+        if core is None:
+            core = core_keep(artifact)
+        specs = validate_profile(artifact, objects, profile, core)
+        if names != {spec.name for spec in specs}:
+            raise ValueError(f"unknown {profile.name} profile object")
+        extension_specs.update(specs)
+    return extension_specs
+
+
+def validate_profile(artifact, objects, profile, core):
+    bound = set()
+    if profile == DECOMP:
+        floor = TensorSpec(DECOMP_MIRROR_FLOOR, (2,), "I32", CONTIGUOUS)
+        checked_spec(objects, floor)
+        if int.from_bytes(artifact.payload(floor.name), "little", signed=True) < 0:
+            raise ValueError("negative decomp Hot mirror floor")
+        bound.add(floor)
     ordered = []
     for layer, keep in enumerate(core):
-        specs = profile_specs(layer)
+        rows_name = layer_prefix(layer) + f"router/{profile.name}/rows"
+        obj = objects.get(rows_name)
+        if (
+            obj is None
+            or isinstance(obj, ResourceObject)
+            or len(obj.shape) != 2
+            or not EXPERTS <= obj.shape[0] <= profile.max_width
+        ):
+            raise ValueError(f"{rows_name}: missing or invalid profile width")
+        width = obj.shape[0]
+        specs = profile_specs(layer, profile, width)
         for spec in specs:
-            if object_spec(artifact.find(spec.name)) != spec:
-                raise ValueError(f"{spec.name}: invalid descriptor")
-        ids = np.frombuffer(bytes(artifact.payload(specs[0].name)), "<i4")
-        rows = np.frombuffer(bytes(artifact.payload(specs[1].name)), "<i4").reshape(-1, 3)
+            checked_spec(objects, spec)
+        bound.update(specs)
+        has_extra = width > EXPERTS
+        ids = np.frombuffer(bytes(artifact.payload(specs[0].name)), "<i4") if has_extra else []
+        rows_spec, gate, bias = specs[int(has_extra) : int(has_extra) + 3]
+        rows = np.frombuffer(bytes(artifact.payload(rows_spec.name)), "<i4").reshape(-1, 3)
         extra, expected = directory_rows(keep, rows[:, 0].tolist())
         if not np.array_equal(ids, extra) or not np.array_equal(rows, expected):
             raise ValueError(f"layer {layer}: inconsistent physical slots and router rows")
         ordered.append(rows[:, 0])
-        for spec, part in zip(specs[2:4], ("gate", "bias"), strict=True):
+        for spec, part in ((gate, "gate"), (bias, "bias")):
             dtype = "<u2" if part == "gate" else "<u4"
             target = np.frombuffer(bytes(artifact.payload(spec.name)), dtype).reshape(
-                CODE_STRIDE, -1
+                spec.shape[0], -1
             )
             original = np.frombuffer(
                 bytes(artifact.payload(layer_prefix(layer) + "router/" + part)), dtype
@@ -170,5 +258,6 @@ def validate_profile_directory(artifact: Artifact) -> None:
                 or target[len(rows) :].any()
             ):
                 raise ValueError(f"{spec.name}: cal1 or structural padding differs")
-    if hashlib.sha256(np.concatenate(ordered, dtype="<i4").tobytes()).hexdigest() != CODE_KEEP:
-        raise ValueError("code rows do not match the measured v4 +1.5 GB mask")
+    if profile == CODE:
+        check_code_keep(ordered)
+    return bound

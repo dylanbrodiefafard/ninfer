@@ -147,12 +147,14 @@ ingested losslessly, with GGUF IQ1_M, IQ2_XXS and IQ2_XS routed experts and Q5_K
 FP32 dense tensors, run with int8 activations quantized per 32. The experimental 1214 artifacts
 use the same execution identity and codecs with native 1214 weights. The dry build uses the 1017
 keep list and flat importance; the calibrated build uses an explicit 1214 keep list and matching
-importance statistics. A 1214 superset can also store the calibrated cal1 core and the audited
-+1.5 GB code extras; `--expert-profile cal1|code` selects one at startup, default `code` for
-that inventory only. Code runs with two static helpers, no flex mirrors and no host tail, with
-extras admitted on Hot before its mirrors. It uses true widths 193–201 in a 224-row router
-bucket; the cal1 control keeps its 192 packed rows. SSD namespaces distinguish profiles by
-selected numerical content. The superset awaits GPU qualification. The artifact's exact output-norm identity selects the
+importance statistics. A 1214 superset can store the calibrated cal1 core, the audited +1.5 GB
+code extras and a data-selected decomp inventory. `--expert-profile cal1|code|decomp` selects one
+at startup, defaulting to `code` if present or `cal1` on a decomp-only superset. Both expanded
+profiles require two static helpers, no flex mirrors and no host tail, with extras admitted on
+Hot before its mirrors. Decomp requires its artifact's minimum Hot mirror headroom at the
+requested KV capacity. Code uses true widths 193–201 in a 224-row router bucket; decomp also
+uses that bucket where it fits and the 320-row bucket otherwise. Cal1 keeps its 192 packed rows. SSD namespaces
+distinguish profiles by selected numerical content. The expanded profiles await GPU qualification. The artifact's exact output-norm identity selects the
 checkpoint's frontend profile and expected Engram source SHA-256; the DSpark appender also
 requires the base and drafter checkpoints to match. Each uses its checkpoint's external IQ4_NL
 Engram table (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the highest-

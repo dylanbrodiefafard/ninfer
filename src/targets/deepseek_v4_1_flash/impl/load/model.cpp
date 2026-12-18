@@ -199,8 +199,8 @@ TensorPlan bind_router_tensor(artifact::Binder& binder, const std::string& name,
     return {handle, fmt, columns == 1 ? std::array{width, 1} : std::array{columns, width}};
 }
 
-void check_code_router(std::span<const std::byte> core, std::span<const std::byte> code,
-                       const LayerExperts& active, std::size_t row_bytes) {
+void check_profile_router(std::span<const std::byte> core, std::span<const std::byte> code,
+                          const LayerExperts& active, std::size_t row_bytes) {
     for (const auto& ref : active.records) {
         if (ref.physical_slot >= kExperts) { continue; }
         if (!std::ranges::equal(core.subspan(ref.physical_slot * row_bytes, row_bytes),
@@ -212,13 +212,15 @@ void check_code_router(std::span<const std::byte> core, std::span<const std::byt
     if (!std::ranges::all_of(code.subspan(active.records.size() * row_bytes),
                              [](std::byte word) { return word == std::byte{0}; })) {
         throw artifact::ArtifactError(
-            "DeepSeek 1214 expert inventory: nonzero code router padding");
+            "DeepSeek 1214 expert inventory: nonzero profile router padding");
     }
 }
 
 // Section 6, in the artifact's object order.
-LayerPlan bind_layer(artifact::Binder& binder, std::int32_t layer, ExpertLayerFiles& experts,
-                     const LayerExperts* code, bool expanded) {
+LayerPlan
+bind_layer(artifact::Binder& binder, std::int32_t layer, ExpertLayerFiles& experts,
+           const std::array<std::optional<LayerExperts>, kExpandedExpertProfiles.size()>& profiles,
+           std::string_view selected) {
     const std::string p          = "text/layers/" + std::to_string(layer) + "/";
     constexpr NumericFormat F32  = NumericFormat::FP32;
     constexpr NumericFormat BF16 = NumericFormat::BF16;
@@ -258,20 +260,30 @@ LayerPlan bind_layer(artifact::Binder& binder, std::int32_t layer, ExpertLayerFi
         l.engram_kv = bind_weight(binder, p + "engram/kv", Q5K, kEngramOutputs, ops::kEngramInput);
         l.engram_gate = bind_rows(binder, p + "engram/gate", F32, ops::kMhcCopies, kHidden);
     }
-    l.ffn_norm = bind_vector(binder, p + "ffn_norm", F32, kHidden);
-    l.router_gate =
-        bind_router_tensor(binder, p + "router/gate", BF16, kExperts, kHidden, !expanded);
-    l.router_bias = bind_router_tensor(binder, p + "router/bias", F32, kExperts, 1, !expanded);
-    if (code != nullptr) {
-        const auto gate = bind_router_tensor(binder, p + "router/code/gate", BF16,
-                                             code->router_stride, kHidden, expanded);
-        const auto bias = bind_router_tensor(binder, p + "router/code/bias", F32,
-                                             code->router_stride, 1, expanded);
-        check_code_router(binder.payload(l.router_gate.object).data,
-                          binder.payload(gate.object).data, *code, 2 * kHidden);
-        check_code_router(binder.payload(l.router_bias.object).data,
-                          binder.payload(bias.object).data, *code, 4);
-        if (expanded) {
+    l.ffn_norm          = bind_vector(binder, p + "ffn_norm", F32, kHidden);
+    const bool use_core = selected == "native" || selected == "cal1";
+    const auto core_gate =
+        bind_router_tensor(binder, p + "router/gate", BF16, kExperts, kHidden, use_core);
+    const auto core_bias =
+        bind_router_tensor(binder, p + "router/bias", F32, kExperts, 1, use_core);
+    l.router_gate = core_gate;
+    l.router_bias = core_bias;
+    for (std::size_t i = 0; i < profiles.size(); ++i) {
+        const auto& binding = profiles[i];
+        if (!binding) { continue; }
+        const auto& active     = *binding;
+        const auto name        = kExpandedExpertProfiles[i].name;
+        const bool materialize = selected == name;
+        const auto prefix      = p + "router/" + std::string(name) + "/";
+        const auto gate = bind_router_tensor(binder, prefix + "gate", BF16, active.router_stride,
+                                             kHidden, materialize);
+        const auto bias =
+            bind_router_tensor(binder, prefix + "bias", F32, active.router_stride, 1, materialize);
+        check_profile_router(binder.payload(core_gate.object).data,
+                             binder.payload(gate.object).data, active, 2 * kHidden);
+        check_profile_router(binder.payload(core_bias.object).data,
+                             binder.payload(bias.object).data, active, 4);
+        if (materialize) {
             l.router_gate = gate;
             l.router_bias = bias;
         }
@@ -444,48 +456,87 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
 
     auto& experts    = bound.experts;
     experts.artifact = reader.path();
-    experts.profiled = binder.contains("text/layers/0/routed_experts/extra/source_ids");
-    experts.expanded = experts.profiled && (expert_profile.empty() || expert_profile == "code");
-    if ((!expert_profile.empty() && expert_profile != "cal1" && expert_profile != "code") ||
-        (!experts.profiled && !expert_profile.empty())) {
+    std::array<bool, kExpandedExpertProfiles.size()> present{};
+    std::string_view default_profile = "native";
+    for (std::size_t i = 0; i < present.size(); ++i) {
+        const auto name = kExpandedExpertProfiles[i].name;
+        present[i]      = binder.contains("text/layers/0/router/" + std::string(name) + "/rows");
+        if (present[i]) {
+            if (default_profile == "native") { default_profile = "cal1"; }
+            if (name == "code") { default_profile = name; }
+            if (expert_profile == name) { experts.profile = name; }
+        }
+    }
+    if (expert_profile.empty()) {
+        experts.profile = default_profile;
+    } else if (expert_profile == "cal1" && default_profile != "native") {
+        experts.profile = "cal1";
+    } else if (!experts.expanded()) {
         throw artifact::ArtifactError("DeepSeek expert profile is not present in the artifact");
     }
-    if (experts.profiled &&
+    if (experts.profiled() &&
         (artifact_checkpoint(reader) != Checkpoint::V1214 ||
          !std::ranges::equal(bound.expert_keep, std::as_bytes(std::span{kExpertKeep1214})))) {
         throw artifact::ArtifactError(
             "DeepSeek expert profiles require 1214 with canonical cal1 core IDs");
     }
-    std::int32_t offset      = 0;
-    std::size_t extra_offset = 0;
+    if (binder.contains("text/layers/0/router/decomp/rows")) {
+        const auto minimum = read_i64_pairs(host_tensor(kDecompMirrorFloor, {2})).front();
+        if (minimum < 0) { throw artifact::ArtifactError("Negative decomp Hot mirror floor"); }
+        if (experts.profile == "decomp") {
+            experts.hot_mirror_min_bytes = static_cast<std::uint64_t>(minimum);
+        }
+    }
+    std::int32_t offset           = 0;
+    std::size_t code_extra_offset = 0;
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         const auto index = static_cast<std::size_t>(layer);
         std::array<std::int32_t, kExperts> core{};
         std::memcpy(core.data(), bound.expert_keep.data() + index * sizeof(core), sizeof(core));
         auto& active = experts.active[index];
-        std::optional<LayerExperts> code;
-        if (experts.profiled) {
-            const auto width    = kCodeWidths[index];
-            const auto count    = width - kExperts;
-            const std::string p = "text/layers/" + std::to_string(layer) + "/";
-            const auto ids      = host_tensor(p + "routed_experts/extra/source_ids", {u64(count)});
-            const auto rows     = host_tensor(p + "router/code/rows", {u64(width), 3});
-            std::vector<std::int32_t> extra(count), refs(3 * static_cast<std::size_t>(width));
-            std::memcpy(extra.data(), ids.data(), ids.size());
-            std::memcpy(refs.data(), rows.data(), rows.size());
-            if (!std::ranges::equal(extra, std::span{kCodeExtraIds}.subspan(extra_offset, count))) {
-                throw artifact::ArtifactError(
-                    "DeepSeek expert profile: unexpected v4 code extra IDs");
+        std::array<std::optional<LayerExperts>, kExpandedExpertProfiles.size()> profiles;
+        std::optional<std::size_t> selected;
+        const auto prefix = "text/layers/" + std::to_string(layer) + "/";
+        for (std::size_t i = 0; i < profiles.size(); ++i) {
+            if (!present[i]) { continue; }
+            const auto& profile    = kExpandedExpertProfiles[i];
+            const auto rows_name   = prefix + "router/" + std::string(profile.name) + "/rows";
+            const auto* descriptor = binder.find(rows_name);
+            const auto* tensor     = descriptor == nullptr
+                                         ? nullptr
+                                         : std::get_if<artifact::TensorDescriptor>(descriptor);
+            if (tensor == nullptr || tensor->shape.size() != 2 ||
+                tensor->shape[0] < u64(kExperts) || tensor->shape[0] > u64(profile.max_width)) {
+                throw artifact::ArtifactError(rows_name + ": missing or invalid profile width");
             }
-            extra_offset += static_cast<std::size_t>(count);
-            code = bind_code_layer(core, extra, refs, width, offset);
-            experts.extra_layers[index] =
-                bind_expert_planes(binder, p + "routed_experts/extra/", layer, count);
+            const auto width = static_cast<std::int32_t>(tensor->shape[0]);
+            const auto count = width - kExperts;
+            const auto rows  = host_tensor(rows_name, {u64(width), 3});
+            std::vector<std::int32_t> extra(count), refs(3 * static_cast<std::size_t>(width));
+            std::memcpy(refs.data(), rows.data(), rows.size());
+            if (count != 0) {
+                const auto extra_prefix = prefix + std::string(profile.extra_path);
+                const auto ids          = host_tensor(extra_prefix + "source_ids", {u64(count)});
+                std::memcpy(extra.data(), ids.data(), ids.size());
+                const auto planes = bind_expert_planes(binder, extra_prefix, layer, count);
+                if (experts.profile == profile.name) { experts.extra_layers[index] = planes; }
+            }
+            if (profile.name == "code") {
+                if (width != kCodeWidths[index] ||
+                    !std::ranges::equal(
+                        extra, std::span{kCodeExtraIds}.subspan(code_extra_offset, count))) {
+                    throw artifact::ArtifactError(
+                        "DeepSeek expert profile: unexpected v4 code extra IDs");
+                }
+                code_extra_offset += static_cast<std::size_t>(count);
+            }
+            profiles[i] = bind_profile_layer(core, extra, refs, width, offset);
+            if (experts.profile == profile.name) { selected = i; }
         }
-        bound.layers[index] = bind_layer(binder, layer, experts.layers[index],
-                                         code ? &*code : nullptr, experts.expanded);
-        if (experts.expanded) {
-            active = std::move(*code);
+        bound.layers[index] =
+            bind_layer(binder, layer, experts.layers[index], profiles, experts.profile);
+        if (selected) {
+            active = std::move(profiles[*selected]).value();
         } else {
             active.active_offset = offset;
             active.records.reserve(kExperts);
@@ -511,22 +562,33 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
 
 std::string LoadedModel::continuation_content_identity(const artifact::Reader& reader,
                                                        bool dspark) const {
-    if (!experts_.profiled) { return reader.all_tensors_content_identity(); }
+    if (!experts_.profiled()) { return reader.all_tensors_content_identity(); }
+    std::array<std::string, kExpandedExpertProfiles.size()> router_paths;
+    for (std::size_t i = 0; i < router_paths.size(); ++i) {
+        router_paths[i] = "/router/" + std::string(kExpandedExpertProfiles[i].name) + "/";
+    }
     std::vector<artifact::TensorContentSelection> selected;
     selected.reserve(reader.objects().size());
     for (const auto& object : reader.objects()) {
         const auto* tensor = std::get_if<artifact::TensorDescriptor>(&object);
         if (tensor == nullptr) { continue; }
         const std::string_view name = tensor->name;
-        const bool code        = name.find("/routed_experts/extra/") != std::string_view::npos ||
-                                 name.find("/router/code/") != std::string_view::npos;
         const bool core_router = name.starts_with("text/layers/") &&
                                  (name.ends_with("/router/gate") || name.ends_with("/router/bias"));
-        if ((code && !experts_.expanded) || (core_router && experts_.expanded) ||
+        if (name == kDecompMirrorFloor || (core_router && experts_.expanded()) ||
             (!dspark && name.starts_with("dspark/"))) {
             continue;
         }
-        selected.push_back({name, std::nullopt});
+        bool active = true;
+        for (std::size_t i = 0; i < router_paths.size(); ++i) {
+            const auto& profile = kExpandedExpertProfiles[i];
+            if (name.find(router_paths[i]) != std::string_view::npos ||
+                name.find(profile.extra_path) != std::string_view::npos) {
+                active = experts_.profile == profile.name;
+                break;
+            }
+        }
+        if (active) { selected.push_back({name, std::nullopt}); }
     }
     return reader.tensor_content_identity(selected);
 }

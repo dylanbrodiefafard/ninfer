@@ -62,7 +62,8 @@ std::size_t attention_op_workspace_bytes(State& state, std::int32_t t) {
 template <class Allocator>
 ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t attention_ops,
                       FeatureCapture capture, Forward::ExpertWorkspace expert,
-                      PrefillMode prefill_mode, bool measure_helper_wait) {
+                      PrefillMode prefill_mode, std::int32_t router_stride,
+                      bool measure_helper_wait) {
     ForwardBuffers b;
     if (capture == FeatureCapture::Dspark) {
         b.features = a.alloc(DType::FP32, {kDsparkFeatureWidth, kFeatureColumns});
@@ -133,7 +134,7 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
             b.pair_partition =
                 a.alloc(DType::I32, {ops::kIqPairMaskStrideWords, ops::kIqPairPartitionPlanes});
         }
-        b.router_logits    = a.alloc(DType::FP32, {kCodeRouterStride, t});
+        b.router_logits    = a.alloc(DType::FP32, {router_stride, t});
         b.route_weights    = a.alloc(DType::FP32, {kRoutes, t});
         b.shared_gate      = a.alloc(DType::FP32, {kIntermediate, t});
         b.shared_up        = a.alloc(DType::FP32, {kIntermediate, t});
@@ -163,10 +164,11 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
 
 std::size_t layout_bytes(std::int32_t t, std::int32_t h, std::size_t attention_ops,
                          FeatureCapture capture, Forward::ExpertWorkspace expert,
-                         PrefillMode prefill_mode, bool measure_helper_wait) {
+                         PrefillMode prefill_mode, std::int32_t router_stride,
+                         bool measure_helper_wait) {
     WorkspaceLayoutBuilder builder;
-    static_cast<void>(
-        layout(builder, t, h, attention_ops, capture, expert, prefill_mode, measure_helper_wait));
+    static_cast<void>(layout(builder, t, h, attention_ops, capture, expert, prefill_mode,
+                             router_stride, measure_helper_wait));
     return builder.peak_bytes();
 }
 
@@ -249,6 +251,13 @@ private:
     bool signaled_ = false;
 };
 
+// The arena is shared by all layers; narrow layers still project only their own stride.
+std::int32_t router_workspace_stride(const ModelView& model) {
+    std::int32_t stride = kCodeRouterStride;
+    for (const auto& layer : model.layers) { stride = std::max(stride, layer.router_gate.ne[1]); }
+    return stride;
+}
+
 Forward::ExpertWorkspace expert_workspace(const ExpertPlacement& experts) {
     if (experts.prefill_request_counts(LayerSpan::All).size() == kMaxExpertHelpers) {
         return Forward::ExpertWorkspace::Pair;
@@ -273,8 +282,9 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
 #endif
       max_tokens_(max_tokens), head_columns_(head_columns), capture_(capture),
       prefill_mode_(prefill_mode),
-      arena_(workspace_bytes(state, max_tokens, head_columns, capture, expert_workspace(experts),
-                             prefill_mode, measure_prefill_phases && helper_count_ != 0)) {
+      arena_(workspace_bytes(model, state, max_tokens, head_columns, capture,
+                             expert_workspace(experts), prefill_mode,
+                             measure_prefill_phases && helper_count_ != 0)) {
     if (max_tokens < 1 || max_tokens > kMaxForwardTokens || head_columns < 1 ||
         head_columns > max_tokens) {
         throw std::invalid_argument("DeepSeek forward: invalid token or head column bound");
@@ -287,14 +297,15 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
         for (std::int32_t layer = 0; layer < kLayers; ++layer) {
             offsets[layer + 1] = offsets[layer] + experts_.table(layer).records.ne[0];
         }
-        const bool uniform = offsets.back() == kLayers * kExperts;
+        const bool packed = route_counts_.ne[1] == 1;
         if (route_counts_.dtype != DType::I64 ||
-            route_counts_.ne[0] != (uniform ? kExperts : offsets.back()) ||
-            route_counts_.ne[1] != (uniform ? kLayers : 1)) {
+            (packed ? route_counts_.ne[0] != offsets.back()
+                    : route_counts_.ne[0] != kExperts || route_counts_.ne[1] != kLayers ||
+                          offsets.back() != kLayers * kExperts)) {
             throw std::invalid_argument(
                 "DeepSeek forward: counts must cover the active expert inventory");
         }
-        if (!uniform) {
+        if (packed) {
             route_count_offsets_ = DeviceBuffer(sizeof(offsets));
             route_count_offsets_.copy_from_host(offsets.data(), sizeof(offsets));
         }
@@ -320,9 +331,10 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
     if (prefill_mode == PrefillMode::DecoderReplay && helper_count_ == 1) {
         throw std::invalid_argument("DeepSeek forward: decoder replay needs zero or two helpers");
     }
-    buffers_ = layout(
-        arena_, max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens), capture,
-        expert_workspace(experts), prefill_mode, measure_prefill_phases && helper_count_ != 0);
+    buffers_ =
+        layout(arena_, max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens),
+               capture, expert_workspace(experts), prefill_mode, router_workspace_stride(model),
+               measure_prefill_phases && helper_count_ != 0);
     ForwardBuffers& b = buffers_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (prefill_waits_host_) {
@@ -366,12 +378,13 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
     CUDA_CHECK(cudaMemcpy(b.iota_columns.data, iota.data(), sizeof(iota), cudaMemcpyHostToDevice));
 }
 
-std::size_t Forward::workspace_bytes(State& state, std::int32_t max_tokens,
+std::size_t Forward::workspace_bytes(const ModelView& model, State& state, std::int32_t max_tokens,
                                      std::int32_t head_columns, FeatureCapture capture,
                                      ExpertWorkspace expert, PrefillMode prefill_mode,
                                      bool measure_helper_wait) {
     return layout_bytes(max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens),
-                        capture, expert, prefill_mode, measure_helper_wait);
+                        capture, expert, prefill_mode, router_workspace_stride(model),
+                        measure_helper_wait);
 }
 
 std::int64_t Forward::route_stride() const noexcept { return route_elements(max_tokens_); }
@@ -695,8 +708,8 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
                    DType::I32, {kRoutes, t});
         ops::bf16_projection(ffn_input, w.router_gate, logits, stream);
         if (!fused_routes) {
-            // Padding columns skip their routes only without helpers: the helper partition and
-            // publication kernels take real expert ids only.
+            // Rank every helper column to preserve packet geometry and the helper's partial sum.
+            // Primary-only forwards may elide padded verification columns.
             ops::sqrt_softplus_route(logits, w.router_bias, kRouteScale, ids, weights, stream,
                                      helper_count_ == 0 ? positions : Tensor(), width);
         }

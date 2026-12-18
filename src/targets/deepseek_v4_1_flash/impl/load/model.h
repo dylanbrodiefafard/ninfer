@@ -38,8 +38,13 @@ struct ExpertRecordFiles {
     std::array<ExpertLayerFiles, kLayers> layers;
     std::array<ExpertLayerFiles, kLayers> extra_layers;
     std::array<LayerExperts, kLayers> active;
-    bool profiled = false;
-    bool expanded = false;
+    std::string_view profile           = "native";
+    std::uint64_t hot_mirror_min_bytes = 0;
+
+    [[nodiscard]] bool profiled() const noexcept { return profile != "native"; }
+
+    [[nodiscard]] bool expanded() const noexcept { return profiled() && profile != "cal1"; }
+
     // The DSpark stages' records (`dspark/stages/s/routed_experts/{gate_up,down}`, 64 MXFP4 planes
     // each), present with the companion.
     std::optional<std::array<ExpertLayerFiles, kDsparkStages>> dspark;

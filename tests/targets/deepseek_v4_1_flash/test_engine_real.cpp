@@ -108,6 +108,8 @@
 #include "ninfer/engine.h"
 #include "targets/deepseek_v4_1_flash/impl/load/expert_inventory.h"
 
+#include "artifact/reader.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -116,6 +118,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -1488,10 +1491,12 @@ ProfileSnapshot profile_snapshot(const std::filesystem::path& stem, std::string_
     require(counts.size() == ds::kLayers && ids.size() == counts.size(), "wrong route layers");
     std::uint64_t total = 0;
     for (std::size_t layer = 0; layer < counts.size(); ++layer) {
-        const auto width =
-            static_cast<std::size_t>(profile == "code" ? ds::kCodeWidths[layer] : ds::kExperts);
-        require(counts[layer].size() == width && ids[layer].size() == width,
-                "route snapshot includes padding or drops live experts");
+        const auto width = ids[layer].size();
+        require(
+            counts[layer].size() == width && width >= ds::kExperts &&
+                width <= ds::kWideRouterStride && (profile != "cal1" || width == ds::kExperts) &&
+                (profile != "code" || width == static_cast<std::size_t>(ds::kCodeWidths[layer])),
+            "route snapshot includes padding or drops live experts");
         for (const auto& count : counts[layer]) { total += count.get<std::uint64_t>(); }
     }
     require(total > 0 && final.at("codecs").at("iq").at("decode_lookups") == total &&
@@ -1523,7 +1528,32 @@ void compare_profile_transition(const ninfer::GenerationResult& resident,
 void expert_profile_tiers(const char* artifact, const char* engram, ninfer::PrefillMode mode) {
     const TemporaryDirectory directory(std::filesystem::temp_directory_path() /
                                        ("deepseek-expert-profiles-" + std::to_string(::getpid())));
-    const TierPrompts cal1_prompts(1100), code_prompts(1110);
+    namespace ds = ninfer::targets::deepseek_v4_1_flash;
+    std::vector<std::pair<std::string, TierPrompts>> profiles;
+    std::vector<Tokens> decomp_ids;
+    profiles.emplace_back("cal1", TierPrompts(1100));
+    {
+        const ninfer::artifact::Reader reader(artifact);
+        if (reader.find("text/layers/0/router/code/rows") != nullptr) {
+            profiles.emplace_back("code", TierPrompts(1110));
+        }
+        if (reader.find("text/layers/0/router/decomp/rows") != nullptr) {
+            profiles.emplace_back("decomp", TierPrompts(1120));
+            for (int layer = 0; layer < ds::kLayers; ++layer) {
+                const auto name = "text/layers/" + std::to_string(layer) + "/router/decomp/rows";
+                const auto rows = reader.payload(name).data;
+                constexpr auto row_bytes = 3 * sizeof(std::int32_t);
+                require(rows.size() % row_bytes == 0 &&
+                            rows.size() <= ds::kWideRouterStride * row_bytes,
+                        "invalid decomp row directory");
+                auto& ids = decomp_ids.emplace_back(rows.size() / row_bytes);
+                for (std::size_t row = 0; row < ids.size(); ++row) {
+                    std::memcpy(&ids[row], rows.data() + row * row_bytes, sizeof(ids[row]));
+                }
+            }
+        }
+    }
+    require(profiles.size() > 1, "expert profile test needs a 1214 superset");
     auto options = tier_options(artifact, engram, directory.path, mode);
     require(options.expert_helper_pcis.size() == 2 && stable_arithmetic(options),
             "expert profile test requires a static ordered pair");
@@ -1535,19 +1565,19 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
     constexpr std::array paths{ninfer::PrefixReusePath::AppendAtFrontier,
                                ninfer::PrefixReusePath::RestoreTurnCheckpoint};
     ProfileSnapshot cal1_ids;
-    for (const std::string profile : {"cal1", "code"}) {
-        const auto& prompts = profile == "cal1" ? cal1_prompts : code_prompts;
+    for (const auto& [profile, prompts] : profiles) {
         const std::array inputs{&prompts.whole, &prompts.checkpoint_prompt};
         options.expert_profile            = profile;
         options.expert_route_profile_path = directory.path / (profile + "-seed");
         std::array<ninfer::GenerationResult, paths.size()> expected, restored;
         {
             ninfer::Engine engine(options);
-            if (profile == "code") {
-                // Cal1 was already proven readable on restart with these exact two prompts.
-                for (const auto* input : {&cal1_prompts.whole, &cal1_prompts.checkpoint_prompt}) {
-                    const auto cold = run(engine, *input, fork, "code after readable cal1 SSD");
-                    require(cold.reused_prompt_tokens == 0, "code reused cal1 state");
+            for (const auto& [previous, prior] : profiles) {
+                if (profile == previous) { break; }
+                // These exact prompts were already proven readable in the earlier namespace.
+                for (const auto* input : {&prior.whole, &prior.checkpoint_prompt}) {
+                    const auto cold = run(engine, *input, fork, "cross-profile SSD rejection");
+                    require(cold.reused_prompt_tokens == 0, "cross-profile SSD state was reused");
                 }
             }
             (void)run(engine, prompts.head, greedy(1), "SSD frontier seed");
@@ -1578,8 +1608,7 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
         }
         if (profile == "cal1") {
             cal1_ids = seed.at("source_ids");
-        } else {
-            namespace ds          = ninfer::targets::deepseek_v4_1_flash;
+        } else if (profile == "code") {
             auto extras           = std::span(ds::kCodeExtraIds).subspan(0);
             bool saw_extra_lookup = false;
             for (std::size_t layer = 0; layer < cal1_ids.size(); ++layer) {
@@ -1599,6 +1628,9 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
                 }
             }
             require(saw_extra_lookup, "code snapshots recorded no extra expert lookups");
+        } else {
+            require(seed.at("source_ids") == decomp_ids,
+                    "decomp snapshot differs from artifact keep");
         }
     }
 }

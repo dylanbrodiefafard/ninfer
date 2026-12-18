@@ -102,8 +102,9 @@ def replay(work):
 
     from tools.artifact.container import Artifact
     from tools.convert.deepseek_v4_1_flash.profiles import (
+        CODE,
         core_keep,
-        read_code_keep,
+        read_keep,
         validate_profile_directory,
     )
     from tools.reference.deepseek_v4_1_flash import measure_1214 as ref
@@ -135,7 +136,7 @@ def replay(work):
         token_map, _ = build_compressed_token_map(SOURCE / "tokenizer.json")
         constants = derive_constants(np.asarray(token_map, dtype=np.int64))
         validate_profile_directory(artifact)
-        cal1, code = core_keep(artifact), read_code_keep(KEEP)
+        cal1, code = core_keep(artifact), read_keep(KEEP, CODE)
         packed = PackedWeights(artifact, source, code)
         routes = {
             v: dict(enumerate(rows)) for (_, v), rows in zip(pairs, (cal1, code), strict=True)

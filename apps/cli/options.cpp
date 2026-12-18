@@ -160,7 +160,7 @@ std::string usage_text(const char* argv0) {
            "       [--expert-route-profile PATH] [--speculation-log PATH]\n"
            "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]...\n"
            "       [--expert-helper-roles auto|ordered] [--expert-flex-mirrors] [--expert-profile "
-           "cal1|code]\n"
+           "cal1|code|decomp]\n"
            "       [--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS]\n"
            "       [--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N]\n"
            "       [--expert-residency-x4-rate N] [--expert-residency-gate on|off]\n"
@@ -337,8 +337,9 @@ Options parse_options(int argc, char** argv) {
             options.expert_helper_roles = parse_expert_helper_roles_flag(value(arg));
         } else if (arg == "--expert-profile") {
             options.expert_profile = value(arg);
-            if (options.expert_profile != "cal1" && options.expert_profile != "code") {
-                throw std::invalid_argument("--expert-profile must be cal1 or code");
+            if (options.expert_profile != "cal1" && options.expert_profile != "code" &&
+                options.expert_profile != "decomp") {
+                throw std::invalid_argument("--expert-profile must be cal1, code or decomp");
             }
         } else if (arg == "--expert-flex-mirrors") {
             options.expert_flex_mirrors = true;

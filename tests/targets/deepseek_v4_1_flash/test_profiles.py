@@ -1,5 +1,6 @@
-"""Stage-one profile packing on numeric-only fixtures."""
+"""1214 profile packing on numeric-only fixtures."""
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tools.convert.deepseek_v4_1_flash import profiles
 from tools.convert.deepseek_v4_1_flash.profiles import directory_rows
 
 
@@ -25,7 +27,8 @@ def test_router_rows_and_physical_planes_have_independent_order():
         directory_rows(core, code[1:-1])
 
 
-def test_router_uses_native_text_rows_and_zero_padding():
+@pytest.mark.parametrize("stride", [224, 320])
+def test_router_uses_native_text_rows_and_zero_padding(stride):
     pytest.importorskip("conversion")
     from tools.convert.deepseek_v4_1_flash.pack_1214_delta import router_payload
 
@@ -41,10 +44,10 @@ def test_router_uses_native_text_rows_and_zero_padding():
         def descriptor(self, name):
             return SimpleNamespace(dtype=payload[name][1], shape=payload[name][0].shape)
 
-    keep = [13, 83, 358]
+    keep = [13, 83, 358] if stride == 224 else [*range(308), 358]
     for name, expected in (("gate", gate), ("bias", bias)):
-        actual = router_payload(Source(), 7, keep, name)
-        assert actual.shape[0] == 224
+        actual = router_payload(Source(), 7, keep, name, stride)
+        assert actual.shape[0] == stride
         for row, expert in enumerate(keep):
             assert actual[row].tobytes() == expected[expert].tobytes()
         assert not any(actual[len(keep) :].tobytes())
@@ -214,6 +217,7 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
     from tools.convert.deepseek_v4_1_flash import pack_1214_delta as delta
 
     args = SimpleNamespace(
+        profile="code",
         base=tmp_path / "base",
         out=tmp_path / "published",
         source=tmp_path,
@@ -238,12 +242,11 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
         for i, size in enumerate((4, 193 * 12, 386, 772, 1, 1))
     ]
     write_artifact(args.base, identity, entries)
-    monkeypatch.setattr(delta, "LAYERS", 1)
     monkeypatch.setattr(delta, "HIDDEN", 1)
-    monkeypatch.setattr(delta, "read_code_keep", lambda _: [keep])
+    monkeypatch.setattr(delta, "read_keep", lambda *_: [keep])
     monkeypatch.setattr(delta, "core_keep", lambda _: [core])
-    monkeypatch.setattr(delta, "legacy_specs", lambda _: [spec for spec, _ in entries])
-    monkeypatch.setattr(delta, "profile_specs", lambda _: specs)
+    monkeypatch.setattr(delta, "base_specs", lambda _: [spec for spec, _ in entries])
+    monkeypatch.setattr(delta, "profile_specs", lambda *_: specs)
     monkeypatch.setattr(delta, "audited_row_count", lambda *_: 32)
     metadata = {
         "general.architecture": "imatrix",
@@ -258,13 +261,13 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
     monkeypatch.setattr(delta.subprocess, "check_output", lambda *a, **kw: delta.PIN)
     monkeypatch.setattr(delta.torch, "set_num_threads", lambda _: None)
     monkeypatch.setattr(delta, "Source", lambda path: path)
-    monkeypatch.setattr(delta, "select_imatrix", lambda *parts: parts[-1].touch())
+    monkeypatch.setattr(delta, "select_imatrix", lambda *parts: parts[-2].touch())
     part = tmp_path / "quantized"
     part.touch()
     monkeypatch.setattr(delta, "convert_layer", lambda *a, **kw: part)
     monkeypatch.setattr(delta, "layer_payloads", lambda *_: (b"G", b"D"))
 
-    def router(_native, _layer, _ids, name):
+    def router(_native, _layer, _ids, name, _stride):
         dtype = "<u2" if name == "gate" else "<u4"
         words = np.zeros(193, dtype=dtype)
         words[0] = int(name == "bias" and failure == "router")
@@ -289,6 +292,107 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
             for spec, data in entries:
                 assert bytes(published.payload(spec.name)) == data
             assert bytes(published.payload(specs[-2].name)) == b"G"
+
+
+@pytest.mark.parametrize("fault", [None, "slot", "padding", "core", "missing-down", "floor"])
+def test_code_and_decomp_directories_are_independent(fault, monkeypatch):
+    core = list(range(383, 0, -2))
+    widths = (309, 320, 192, 215)
+    code = sorted([*core, 0])
+    decomp = [sorted([*core, *range(0, 2 * (n - 192), 2)]) for n in widths]
+    monkeypatch.setattr(profiles, "HIDDEN", 2)
+    monkeypatch.setattr(profiles, "core_keep", lambda _: [core] * len(widths))
+    monkeypatch.setattr(profiles, "CODE_WIDTHS", (193,) * len(widths))
+    monkeypatch.setattr(
+        profiles,
+        "CODE_KEEP",
+        hashlib.sha256(np.array([code] * len(widths), dtype="<i4")).hexdigest(),
+    )
+    objects = {}
+    payloads = {}
+    floor = profiles.DECOMP_MIRROR_FLOOR
+    objects[floor] = profiles.TensorSpec(floor, (2,), "I32", profiles.CONTIGUOUS)
+    payloads[floor] = (-1 if fault == "floor" else 4_000_000_000).to_bytes(8, "little", signed=True)
+    declared = {objects[floor]}
+    for layer, keep in enumerate(decomp):
+        for profile, ids in ((profiles.CODE, code), (profiles.DECOMP, keep)):
+            specs = profiles.profile_specs(layer, profile, len(ids))
+            for spec in specs:
+                objects[spec.name] = spec
+            declared.update(specs)
+            extras, rows = directory_rows(core, ids)
+            if extras:
+                payloads[specs[0].name] = np.asarray(extras, dtype="<i4").tobytes()
+                if fault == "missing-down" and profile == profiles.DECOMP and layer == 0:
+                    del objects[specs[-1].name]
+                specs = specs[1:]
+            if fault == "slot" and profile == profiles.DECOMP and layer == 0:
+                rows[-1, 1] = 256
+            payloads[specs[0].name] = rows.tobytes()
+            for spec, part, dtype, columns in zip(
+                specs[1:3], ("gate", "bias"), ("<u2", "<u4"), (2, 1), strict=True
+            ):
+                native = np.repeat(np.arange(384, dtype=dtype)[:, None], columns, axis=1)
+                original = profiles.layer_prefix(layer) + "router/" + part
+                payloads[original] = native[core].tobytes()
+                stride = 224 if len(ids) <= 224 else 320
+                router = np.zeros((stride, columns), dtype=dtype)
+                router[: len(ids)] = native[ids]
+                if profile == profiles.DECOMP and layer == 0:
+                    if fault == "padding":
+                        router[len(ids), 0] = 1
+                    if fault == "core":
+                        router[ids.index(core[0]), 0] = 0
+                payloads[spec.name] = router.tobytes()
+    artifact = SimpleNamespace(objects=objects.values(), find=objects.get, payload=payloads.get)
+    if fault:
+        with pytest.raises(ValueError):
+            profiles.validate_profile_directory(artifact)
+    else:
+        assert profiles.validate_profile_directory(artifact) == declared
+
+
+def test_decomp_importance_receipt_binds_candidate_and_source(tmp_path):
+    pytest.importorskip("conversion")
+    from tools.convert.deepseek_v4_1_flash import pack_1214_delta as delta
+
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {"x": "part.safetensors"}}))
+    shard = tmp_path / "part.safetensors"
+    shard.write_bytes(b"fixture")
+    imatrix = tmp_path / "stats.gguf"
+    imatrix.write_bytes(b"numeric fixture")
+    receipt = tmp_path / "receipt.json"
+    keep = [list(range(309))]
+    stat = shard.stat()
+    receipt.write_text(
+        json.dumps(
+            {
+                "checkpoint": "1214",
+                "recipe": delta.DECOMP_RECIPE,
+                "index_sha256": hashlib.sha256(index.read_bytes()).hexdigest(),
+                "shards": {
+                    shard.name: [
+                        stat.st_dev,
+                        stat.st_ino,
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                        stat.st_ctime_ns,
+                    ]
+                },
+                "imatrix_sha256": hashlib.sha256(imatrix.read_bytes()).hexdigest(),
+                "kept_experts": keep,
+                "counted_rows": 1024,
+            }
+        )
+    )
+    args = SimpleNamespace(source=tmp_path, imatrix_receipt=receipt)
+    assert delta.decomp_row_count(args, keep, imatrix) == 1024
+    with pytest.raises(ValueError, match="does not bind"):
+        delta.decomp_row_count(args, [[*keep[0][:-1], 319]], imatrix)
+    imatrix.write_bytes(b"different stats")
+    with pytest.raises(ValueError, match="does not bind"):
+        delta.decomp_row_count(args, keep, imatrix)
 
 
 def test_extras_importance_uses_candidate_order_and_support():

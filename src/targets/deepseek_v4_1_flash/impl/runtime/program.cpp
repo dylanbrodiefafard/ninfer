@@ -100,11 +100,12 @@ struct SpecLayout {
 };
 
 ProgramOptions validated(const ProgramOptions& options, const LoadedModel& model) {
-    if (model.expert_records().expanded &&
+    if (model.expert_records().expanded() &&
         (options.expert_helper_pcis.size() != kMaxExpertHelpers || options.expert_flex_mirrors ||
          options.expert_residency != runtime::expert_offload::ExpertResidencyMode::Static)) {
         throw std::invalid_argument(
-            "DeepSeek code expert profile requires two static helpers without flex mirrors");
+            "DeepSeek " + std::string(model.expert_records().profile) +
+            " expert profile requires two static helpers without flex mirrors");
     }
     if (options.lanes < 1 || options.lanes > kMaxLanes || options.prefill_chunk < 1 ||
         options.prefill_chunk > kMaxForwardTokens || options.head_columns < 1 ||
@@ -355,11 +356,18 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     using Workspace = Forward::ExpertWorkspace;
     const auto workspace =
         pair_model ? Workspace::Pair : (flex ? Workspace::PrimaryMirrors : Workspace::Fixed);
+    // Each expert address slice starts on a 16-byte boundary, including the companion.
+    std::size_t table_slots = options_.dspark ? kDsparkStages * kDsparkExperts : 0;
+    for (const auto& layer : model.expert_records().active) {
+        table_slots += (layer.records.size() + 1) / 2 * 2;
+    }
     const std::uint64_t other =
-        Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns, capture, workspace,
-                                 options_.prefill_mode,
+        Forward::workspace_bytes(model.view(), *state_, options_.prefill_chunk, head_columns,
+                                 capture, workspace, options_.prefill_mode,
                                  options_.measure_prefill_phases && helpers != nullptr) +
-        dspark_bytes + options_.device_reserve_bytes +
+        dspark_bytes + options_.device_reserve_bytes + table_slots * sizeof(std::uint64_t) +
+        sizeof(ExpertOwnership::Masks) +
+        (counted && model.expert_records().expanded() ? (kLayers + 1) * sizeof(std::int32_t) : 0) +
         (pair_model ? kMaxExpertHelpers * sizeof(ExpertOwnership::Masks) : 0) +
         (pair_model || flex ? sizeof(ExpertOwnership::Eligibility) : 0);
     const std::uint64_t budget = free_bytes > other ? free_bytes - other : 0;
@@ -424,7 +432,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             options_.expert_residency);
     }
     const Tensor route_counts = !counted ? Tensor()
-                                : model.expert_records().expanded
+                                : model.expert_records().expanded()
                                     ? Tensor(route_counts_.p, DType::I64, {active_records})
                                     : Tensor(route_counts_.p, DType::I64, {kExperts, kLayers});
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
@@ -2177,7 +2185,7 @@ std::vector<std::int64_t> Program::attribute_route_misses() {
     CUDA_CHECK(cudaMemcpyAsync(counts.data(), route_counts_.p, route_counts_.bytes,
                                cudaMemcpyDeviceToHost, device_.stream));
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    if (model_.expert_records().expanded) { return counts; } // Admission guarantees no host tail.
+    if (model_.expert_records().expanded()) { return counts; } // Admission guarantees no host tail.
     route_profile_attributed_.resize(counts.size());
     for (std::size_t record = 0; record < counts.size(); ++record) {
         const auto lookups =
@@ -2207,14 +2215,14 @@ void Program::write_route_profile(bool force) {
                               .experts    = static_cast<std::size_t>(kExperts)};
     const auto& inventory  = model_.expert_records();
     profile.checkpoint     = model_.checkpoint() == Checkpoint::V1214 ? "1214" : "1017";
-    profile.expert_profile = inventory.expanded ? "code" : inventory.profiled ? "cal1" : "native";
+    profile.expert_profile = inventory.profile;
     profile.source_ids.resize(inventory.active.size());
     for (std::size_t layer = 0; layer < inventory.active.size(); ++layer) {
         for (const auto& ref : inventory.active[layer].records) {
             profile.source_ids[layer].push_back(ref.source_id);
         }
     }
-    if (inventory.profiled && options_.expert_helper_pcis.size() == 2 &&
+    if (inventory.profiled() && options_.expert_helper_pcis.size() == 2 &&
         options_.expert_residency == eo::ExpertResidencyMode::Static &&
         !options_.expert_flex_mirrors) {
         const auto& placement = experts_->plan();

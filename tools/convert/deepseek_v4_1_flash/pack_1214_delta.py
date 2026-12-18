@@ -1,4 +1,4 @@
-"""Quantize only the audited 1214 code extras and assemble one cal1 + code artifact."""
+"""Append a 1214 profile, quantizing only its candidate-calibrated extra records."""
 
 from __future__ import annotations
 
@@ -14,26 +14,32 @@ import gguf
 import numpy as np
 import torch
 
-from tools.artifact.container import Artifact, ArtifactWriter
+from tools.artifact.container import Artifact, ArtifactWriter, TensorSpec
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane
-from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import IMATRIX, RECIPE
+from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import IMATRIX, RECIPE, digest
 
 from .append_dspark import inventory as dspark_inventory
 from .convert import check_block_scales, gate_up_lane_plane
-from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, LAYERS, build_plan
+from .inventory import EXPERTS, HIDDEN, INTERMEDIATE
 from .pack_1214 import LLAMA, PIN, Q, Source, convert_layer, layer_spec, write
 from .profiles import (
-    CODE_STRIDE,
+    CODE,
+    CONTIGUOUS,
+    DECOMP,
+    DECOMP_MIRROR_FLOOR,
+    PROFILES,
+    closed_base_specs,
     core_keep,
     directory_rows,
     layer_prefix,
-    object_spec,
     profile_specs,
-    read_code_keep,
+    read_keep,
+    router_stride,
     validate_profile_directory,
 )
 
 MIN_EXPERT_ROWS = 32
+DECOMP_RECIPE = "1214-decomp-counted-llama-collector-unweighted-down-v1"
 
 
 def audited_row_count(args, keep, imatrix):
@@ -86,14 +92,14 @@ def routed_importance(tensors, name, columns, keep, extras):
         or np.any(n < MIN_EXPERT_ROWS)
         or np.any(n != np.floor(n))
     ):
-        raise ValueError(f"{name}: invalid or insufficient code extras observations")
+        raise ValueError(f"{name}: invalid or insufficient profile extras observations")
     return square, n
 
 
-def select_imatrix(reader, layer, keep, extras, path):
+def select_imatrix(reader, layer, keep, extras, path, recipe):
     tensors = {t.name: t for t in reader.tensors}
     writer = gguf.GGUFWriter(path=None, arch="imatrix")
-    writer.add_array("imatrix.datasets", [RECIPE])
+    writer.add_array("imatrix.datasets", [recipe])
     writer.add_uint32("imatrix.chunk_count", 1)
     counted_rows = reader.fields["imatrix.chunk_size"].contents()
     writer.add_uint32("imatrix.chunk_size", counted_rows)
@@ -116,7 +122,7 @@ def select_imatrix(reader, layer, keep, extras, path):
     write(writer, path)
 
 
-def router_payload(source, layer, keep, part):
+def router_payload(source, layer, keep, part, stride):
     if part == "gate":
         name, dtype, shape, word = "weight", "BF16", (384, HIDDEN), "<u2"
     else:
@@ -126,7 +132,7 @@ def router_payload(source, layer, keep, part):
     if descriptor.dtype != dtype or tuple(descriptor.shape) != shape:
         raise ValueError(f"{name}: expected {dtype} {shape}")
     raw = source.raw(name).view(word).reshape(shape)
-    out = np.zeros((CODE_STRIDE, *shape[1:]), dtype=word)
+    out = np.zeros((stride, *shape[1:]), dtype=word)
     out[: len(keep)] = raw[keep]
     values = out.view("<f4") if part == "bias" else (out.astype("<u4") << 16).view("<f4")
     if not np.isfinite(values).all():
@@ -134,29 +140,28 @@ def router_payload(source, layer, keep, part):
     return out
 
 
-def layer_payloads(path, layer, count):
+def layer_payloads(path, layer, count, gate_up_spec, down_spec):
     tensors = {t.name: t for t in gguf.GGUFReader(path).tensors}
-    specs = profile_specs(layer)
 
     def blocks(part, slot, rows, cols, fmt):
         t = tensors[f"blk.{layer}.ffn_{part}_exps.weight"]
         q = Q[fmt.removeprefix("GGML_")]
         shape = tuple(int(n) for n in t.shape)
         if t.tensor_type != q or shape not in ((cols, rows, count), (cols, rows, count, 1)):
-            raise ValueError(f"{t.name}: unexpected code delta shape or codec")
+            raise ValueError(f"{t.name}: unexpected profile delta shape or codec")
         out = t.data.reshape(count, rows, cols // 256, -1)[slot]
         check_block_scales(out.reshape(-1, out.shape[-1]), q.name, t.name)
         return out
 
     def gate_up():
-        fmt = specs[4].format
+        fmt = gate_up_spec.format
         for slot in range(count):
             g = blocks("gate", slot, INTERMEDIATE, HIDDEN, fmt)
             u = blocks("up", slot, INTERMEDIATE, HIDDEN, fmt)
             yield memoryview(gate_up_lane_plane(g, u, fmt))
 
     def down():
-        fmt = specs[5].format
+        fmt = down_spec.format
         for slot in range(count):
             yield memoryview(
                 encode_iq_lane_tiles_plane(blocks("down", slot, HIDDEN, INTERMEDIATE, fmt), fmt)
@@ -165,17 +170,13 @@ def layer_payloads(path, layer, count):
     return gate_up(), down()
 
 
-def legacy_specs(artifact):
-    source = [object_spec(obj) for obj in artifact.objects]
-    vocabulary = artifact.find("frontend/bpe_vocabulary.json")
-    if vocabulary is None:
-        raise ValueError("base artifact lacks vocabulary")
-    expected = {entry.spec for entry in build_plan(vocabulary.bytes)}
-    if any(s.name.startswith("dspark/") for s in source):
-        expected.update(entry.spec for entry in dspark_inventory())
-    if set(source) != expected:
-        raise ValueError("base has an incomplete or unrecognized cal1/DSpark inventory")
-    return source
+def base_specs(artifact):
+    companion = (
+        [entry.spec for entry in dspark_inventory()]
+        if any(obj.name.startswith("dspark/") for obj in artifact.objects)
+        else []
+    )
+    return closed_base_specs(artifact, companion)
 
 
 def chunks(payload):
@@ -184,20 +185,52 @@ def chunks(payload):
         yield payload[start : start + (16 << 20)].tobytes()
 
 
+def decomp_row_count(args, keep, imatrix):
+    # The calibration producer binds the actual shard inventory and the ordered keep used
+    # for collection. The imatrix itself labels rows only by local ordinal.
+    receipt = json.loads(args.imatrix_receipt.read_text())
+    index_path = args.source / "model.safetensors.index.json"
+    shards = sorted(set(json.loads(index_path.read_text())["weight_map"].values()))
+    expected = {
+        "checkpoint": "1214",
+        "recipe": DECOMP_RECIPE,
+        "index_sha256": digest(index_path),
+        "shards": {name: shard_identity(args.source / name) for name in shards},
+        "imatrix_sha256": digest(imatrix),
+        "kept_experts": keep,
+    }
+    rows = receipt.pop("counted_rows", None)
+    if type(rows) is not int or rows <= 0 or receipt != expected:
+        raise ValueError("decomp imatrix receipt does not bind the source, keep, recipe and stats")
+    return rows
+
+
+def shard_identity(path):
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
 def pack(args):
     if args.out.exists():
         raise FileExistsError(args.out)
-    keep = read_code_keep(args.keep)
-    with tempfile.TemporaryDirectory(prefix="1214-code-", dir=args.out.parent) as tmp:
+    profile = next(p for p in PROFILES if p.name == args.profile)
+    keep = read_keep(args.keep, profile)
+    with tempfile.TemporaryDirectory(prefix=f"1214-{profile.name}-", dir=args.out.parent) as tmp:
         work = Path(tmp)
         # Verify the private snapshot the quantizer will use, not a caller-owned pathname.
         imatrix = work / "sealed-imatrix.gguf"
-        shutil.copyfile(args.collection / IMATRIX, imatrix)
-        counted_rows = audited_row_count(args, keep, imatrix)
+        if profile == CODE:
+            shutil.copyfile(args.collection / IMATRIX, imatrix)
+            recipe = RECIPE
+            counted_rows = audited_row_count(args, keep, imatrix)
+        else:
+            shutil.copyfile(args.imatrix, imatrix)
+            recipe = DECOMP_RECIPE
+            counted_rows = decomp_row_count(args, keep, imatrix)
         reader = gguf.GGUFReader(imatrix)
         if (
             reader.fields["general.architecture"].contents() != "imatrix"
-            or reader.fields["imatrix.datasets"].contents() != [RECIPE]
+            or reader.fields["imatrix.datasets"].contents() != [recipe]
             or reader.fields["imatrix.chunk_count"].contents() != 1
             or reader.fields["imatrix.chunk_size"].contents() != counted_rows
         ):
@@ -207,50 +240,52 @@ def pack(args):
             != PIN
             or args.quantizer.resolve() != (LLAMA / "build-cpu/bin/llama-quantize").resolve()
         ):
-            raise ValueError(f"code extras require the cal1 CPU quantizer at {PIN}")
+            raise ValueError(f"profile extras require the cal1 CPU quantizer at {PIN}")
         torch.set_num_threads(args.threads)
         native = Source(args.source)
         output = work / "assembled.ninfer"
         with Artifact.open(args.base) as base:
-            assemble(args, base, native, reader, keep, output)
+            assemble(args, base, native, reader, keep, output, profile, recipe)
         with Artifact.open(output) as assembled:
             validate_profile_directory(assembled)
         os.link(output, args.out)  # Atomic create-only publication, on the same filesystem.
 
 
-def assemble(args, base, native, reader, keep, output):
+def assemble(args, base, native, reader, keep, output, profile, recipe):
     work = output.parent
     core = core_keep(base)
-    specs = legacy_specs(base)
-    new = [spec for layer in range(LAYERS) for spec in profile_specs(layer)]
+    existing = base_specs(base)
+    existing_names = {spec.name for spec in existing}
+    new = []
+    if profile == DECOMP:
+        new.append(TensorSpec(DECOMP_MIRROR_FLOOR, (2,), "I32", CONTIGUOUS))
     selections = []
     for layer, ids in enumerate(keep):
         extra, rows = directory_rows(core[layer], ids)
-        path = work / f"importance-{layer}.gguf"
-        select_imatrix(reader, layer, ids, extra, path)
-        selections.append((ids, extra, rows, path))
-    with ArtifactWriter(output, base.identity, specs + new) as writer:
-        for spec in specs:
+        layer_specs = profile_specs(layer, profile, len(ids))
+        if any(spec.name in existing_names for spec in layer_specs):
+            raise ValueError(f"base already contains the {profile.name} profile")
+        new.extend(layer_specs)
+        importance = None
+        if extra:
+            importance = work / f"importance-{layer}.gguf"
+            select_imatrix(reader, layer, ids, extra, importance, recipe)
+        selections.append((extra, rows, layer_specs, importance))
+    with ArtifactWriter(output, base.identity, existing + new) as writer:
+        for spec in existing:
             with base.payload(spec.name) as payload:
                 writer.write(spec.name, chunks(payload))
-        for layer, (ids, extra, rows, path) in enumerate(selections):
-            specs = profile_specs(layer)
-            part = convert_layer(
-                args,
-                native,
-                layer,
-                extra,
-                work,
-                False,
-                work / "metadata.gguf",
-                imatrix=path,
-                routed_only=True,
-            )
-            path.unlink()
-            writer.write(specs[0].name, np.asarray(extra, dtype="<i4").tobytes())
-            writer.write(specs[1].name, rows.tobytes())
-            for spec, name in zip(specs[2:4], ("gate", "bias"), strict=True):
-                data = router_payload(native, layer, ids, name)
+        if profile == DECOMP:
+            writer.write(DECOMP_MIRROR_FLOOR, args.hot_mirror_min_bytes.to_bytes(8, "little"))
+        for layer, (ids, (extra, rows, layer_specs, importance)) in enumerate(
+            zip(keep, selections, strict=True)
+        ):
+            if extra:
+                writer.write(layer_specs[0].name, np.asarray(extra, dtype="<i4").tobytes())
+            specs = layer_specs[int(bool(extra)) :]
+            writer.write(specs[0].name, rows.tobytes())
+            for spec, name in zip(specs[1:3], ("gate", "bias"), strict=True):
+                data = router_payload(native, layer, ids, name, router_stride(len(ids)))
                 width = data.dtype.itemsize * (HIDDEN if name == "gate" else 1)
                 with base.payload(layer_prefix(layer) + "router/" + name) as baseline:
                     for source_id, slot, row in rows:
@@ -262,28 +297,49 @@ def assemble(args, base, native, reader, keep, output):
                                 f"layer {layer}: source router {name}[{source_id}] differs from cal1"
                             )
                 writer.write(spec.name, data.tobytes())
-            for spec, planes in zip(
-                specs[4:], layer_payloads(part, layer, len(extra)), strict=True
-            ):
-                writer.write(spec.name, planes)
-            part.unlink()
+            if importance is not None:
+                part = convert_layer(
+                    args,
+                    native,
+                    layer,
+                    extra,
+                    work,
+                    False,
+                    work / "metadata.gguf",
+                    imatrix=importance,
+                    routed_only=True,
+                )
+                importance.unlink()
+                for spec, planes in zip(
+                    specs[3:], layer_payloads(part, layer, len(extra), *specs[3:]), strict=True
+                ):
+                    writer.write(spec.name, planes)
+                part.unlink()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in (
-        "base",
-        "source",
-        "keep",
-        "collection",
-        "manifest",
-        "audit-receipt",
-        "out",
-    ):
+    for option in ("base", "source", "keep", "out"):
         parser.add_argument("--" + option, required=True, type=Path)
+    parser.add_argument("--profile", choices=[p.name for p in PROFILES], default=CODE.name)
+    for option in ("collection", "manifest", "audit-receipt", "imatrix", "imatrix-receipt"):
+        parser.add_argument("--" + option, type=Path)
+    parser.add_argument("--hot-mirror-min-bytes", type=int)
     parser.add_argument("--quantizer", type=Path, default=LLAMA / "build-cpu/bin/llama-quantize")
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=8)
-    pack(parser.parse_args())
+    args = parser.parse_args()
+    code_inputs = (args.collection, args.manifest, args.audit_receipt)
+    decomp_inputs = (args.imatrix, args.imatrix_receipt, args.hot_mirror_min_bytes)
+    if args.profile == CODE.name:
+        if not all(code_inputs) or any(value is not None for value in decomp_inputs):
+            parser.error("code requires --collection, --manifest and --audit-receipt only")
+    elif (
+        any(code_inputs)
+        or any(value is None for value in decomp_inputs)
+        or not 0 <= args.hot_mirror_min_bytes < 1 << 63
+    ):
+        parser.error("decomp requires --imatrix, --imatrix-receipt and --hot-mirror-min-bytes")
+    pack(args)
 
 
 if __name__ == "__main__":

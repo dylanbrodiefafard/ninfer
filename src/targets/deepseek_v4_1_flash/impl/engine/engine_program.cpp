@@ -378,10 +378,10 @@ public:
             fingerprint.target_state       = continuation_state_descriptor(program);
             disk.emplace();
             disk->location = options.kv_disk_location;
-            if (model.expert_records().profiled) {
+            if (model.expert_records().profiled()) {
                 const auto& identity = fingerprint.artifact_tensor_identity;
-                const auto profile   = model.expert_records().expanded ? "code-" : "cal1-";
-                disk->location /= profile + identity.substr(identity.find(':') + 1);
+                disk->location /= std::string(model.expert_records().profile) + "-" +
+                                  identity.substr(identity.find(':') + 1);
             }
             disk->capacity_bytes     = options.kv_disk_capacity_bytes;
             disk->compress           = options.kv_disk_compress;

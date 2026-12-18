@@ -49,6 +49,10 @@ int main() {
     }
     failures += check(parse({"ninfer-serve", "model.ninfer"}).expert_helper_pcis.empty(),
                       "server enabled an expert helper by default");
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--expert-profile", "decomp"}).expert_profile ==
+            "decomp",
+        "server did not forward the decomp startup selector");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "ABCD:EF:1F.7"})
                               .expert_helper_pcis == std::vector<std::string>{"abcd:ef:1f.7"},
                       "server did not normalize the complete helper PCI address");

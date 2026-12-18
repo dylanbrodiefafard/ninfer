@@ -92,6 +92,7 @@ constexpr std::string_view kUsage =
   --teacher-forced-speed  feed R panel continuation tokens per lane, ignoring sampled IDs
   --prefill-mode full|replay  run prompt steps in the selected mode (default full)
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
+  --expert-profile NAME        select cal1, code or decomp on the 1214 superset
   --pair-placement MODE        band (default), interleaved, symmetric-mirrors, or ranked-mirrors
   --expert-flex-mirrors        seed primary KV-backed mirrors of helper records
   --mirror-dispatch MODE       use (default), durable, or partition-only; keeps the seeded copies
@@ -123,6 +124,7 @@ struct Options {
     fs::path tier;
     fs::path out;
     fs::path logit_output;
+    std::string expert_profile;
     bool check_stocked_copies        = false;
     std::int32_t lanes               = kBaselineLanes;
     std::int32_t prompt              = 1100;
@@ -156,6 +158,8 @@ Options parse(int argc, char** argv) {
             o.weights = take();
         } else if (a == "--engram-tier") {
             o.tier = take();
+        } else if (a == "--expert-profile") {
+            o.expert_profile = take();
         } else if (a == "--out") {
             o.out = take();
         } else if (a == "--logit-output") {
@@ -928,7 +932,7 @@ int run(const Options& o) {
     const std::vector<Stream> streams = read_streams(o);
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(o.weights);
-    const ds::LoadedModel model(reader, device);
+    const ds::LoadedModel model(reader, device, nullptr, o.expert_profile);
     // Without --kv-capacity, 4,096 tokens per lane (flex: 196,608 tokens, three extents).
     const auto capacity =
         o.kv_capacity.value_or(o.flex_mirrors ? 196608 : std::int64_t{o.lanes} * 4096);
@@ -963,6 +967,7 @@ int run(const Options& o) {
     }
     ds::Program program(model, options, device);
     nlohmann::json summary;
+    summary["expert_profile"]        = model.expert_records().profile;
     const ds::Program::Memory memory = program.memory();
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
                                         {"helper_bytes", memory.expert_helper_bytes},

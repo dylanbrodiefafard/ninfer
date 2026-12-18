@@ -727,19 +727,21 @@ ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) 
     return plan;
 }
 
-void require_code_capacity(const ExpertPlacementPlan& plan,
-                           const std::array<std::uint64_t, 3>& budgets) {
-    const std::array used{plan.device_bytes, plan.helper_bytes + plan.mirror_bytes[0],
+void require_profile_capacity(const ExpertPlacementPlan& plan,
+                              const std::array<std::uint64_t, 3>& budgets, std::string_view profile,
+                              std::uint64_t hot_mirror_min_bytes) {
+    const std::array used{plan.device_bytes,
+                          plan.helper_bytes + std::max(plan.mirror_bytes[0], hot_mirror_min_bytes),
                           plan.cold_helper_bytes + plan.mirror_bytes[1]};
     if (plan.host_bytes != 0 || used[0] > budgets[0] || used[1] > budgets[1] ||
         used[2] > budgets[2]) {
-        throw std::invalid_argument(
-            "DeepSeek code expert profile unfunded at requested KV capacity: "
-            "primary/Hot/Cold bytes " +
-            std::to_string(used[0]) + "/" + std::to_string(used[1]) + "/" +
-            std::to_string(used[2]) + " versus usable " + std::to_string(budgets[0]) + "/" +
-            std::to_string(budgets[1]) + "/" + std::to_string(budgets[2]) +
-            "; no host tail allowed");
+        throw std::invalid_argument("DeepSeek " + std::string(profile) +
+                                    " expert profile unfunded at requested KV capacity: " +
+                                    "primary/Hot/Cold bytes (including Hot mirror floor) " +
+                                    std::to_string(used[0]) + "/" + std::to_string(used[1]) + "/" +
+                                    std::to_string(used[2]) + " versus usable " +
+                                    std::to_string(budgets[0]) + "/" + std::to_string(budgets[1]) +
+                                    "/" + std::to_string(budgets[2]) + "; no host tail allowed");
     }
 }
 
@@ -870,7 +872,7 @@ expert_offload_model(std::span<const std::uint64_t> counts, const ExpertRecordFi
     runtime::expert_offload::IqExpertRecords records;
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         records.layers.push_back(expert_codecs(layer));
-        if (files != nullptr && files->expanded) {
+        if (files != nullptr && files->expanded()) {
             const auto& active = files->active[layer];
             records.ends.push_back(static_cast<std::size_t>(active.active_offset) +
                                    active.records.size());
@@ -973,7 +975,7 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
         static_cast<unsigned long long>(budgets[1] - pair.bytes[1] - pair.mirror_bytes[0]),
         static_cast<unsigned long long>(budgets[2] - pair.bytes[2] - pair.mirror_bytes[1]));
     auto core = make_expert_placement_plan(pair);
-    if (!files.expanded) { return core; }
+    if (!files.expanded()) { return core; }
 
     ExpertPlacementPlan active;
     active.device_bytes      = core.device_bytes;
@@ -1015,7 +1017,7 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
             }
         }
     }
-    require_code_capacity(active, budgets);
+    require_profile_capacity(active, budgets, files.profile, files.hot_mirror_min_bytes);
     std::ranges::sort(hot_copies, [&](std::size_t a, std::size_t b) {
         return hot_value[a] != hot_value[b] ? hot_value[a] > hot_value[b] : a < b;
     });
@@ -1028,7 +1030,8 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
     }
     std::fprintf(
         stderr,
-        "deepseek code: primary=%lluB Hot=%lluB + %lluB mirrors Cold=%lluB + %lluB mirrors\n",
+        "deepseek %.*s: primary=%lluB Hot=%lluB + %lluB mirrors Cold=%lluB + %lluB mirrors\n",
+        static_cast<int>(files.profile.size()), files.profile.data(),
         static_cast<unsigned long long>(active.device_bytes),
         static_cast<unsigned long long>(active.helper_bytes),
         static_cast<unsigned long long>(active.mirror_bytes[0]),
@@ -1246,13 +1249,9 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         }
     };
     for (std::size_t layer = 0; layer < files.layers.size(); ++layer) {
-        const auto& active = files.active[layer];
-        const auto& extra  = files.extra_layers[layer];
-        const auto extra_slots =
-            files.expanded
-                ? extra.gate_up.bytes /
-                      static_cast<std::uint64_t>(ops::iq_gate_up_plane_bytes(extra.codecs.gate_up))
-                : 0;
+        const auto& active     = files.active[layer];
+        const auto& extra      = files.extra_layers[layer];
+        const auto extra_slots = active.records.size() - kExperts;
         std::vector<std::size_t> slots(kExperts + extra_slots,
                                        std::numeric_limits<std::size_t>::max());
         for (const auto& ref : active.records) {
@@ -1261,7 +1260,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         }
         const auto map = std::span<const std::size_t>{slots};
         append(files.layers[layer], map.first(kExperts));
-        if (files.expanded) { append(extra, map.subspan(kExperts)); }
+        if (extra_slots != 0) { append(extra, map.subspan(kExperts)); }
     }
     if (dspark) {
         std::array<std::size_t, kDsparkExperts> slots{};
@@ -1414,7 +1413,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
     }
     std::array<std::size_t, kLayers> table_offsets{};
     std::size_t dspark_offset = target_records;
-    if (files.expanded) {
+    if (files.expanded()) {
         // CUDA record table bases are 16-byte aligned. Only the address table has padding;
         // the encoded records, mirrors, and host placement always use compact offsets.
         std::vector<std::int64_t> aligned;

@@ -145,39 +145,59 @@ binder checks the exact ordered IDs before applying the compiled calibration pri
 keep list (including the dry build's 1017 list) uses uniform placement counts. The 1017 artifact
 keeps its served prior. The counts themselves are not stored in the artifact.
 
-### 5.1. 1214 cal1 + code superset
+### 5.1. 1214 expert profiles
 
-The optional `code` directory is valid only for 1214 with the canonical calibrated `cal1`
-keep. It is present in all 40 layers or none. `--expert-profile` selects the inventory at
-startup; the default on this artifact is `code`. `cal1` selects the original 192 planes and
-router unchanged. The directory has these additional objects under each `text/layers/L/`:
+The optional `code` and `decomp` directories require 1214 with the canonical calibrated
+`cal1` core. Each profile has its own directory in all 40 layers or none. `--expert-profile`
+selects one at startup; the default is `code` when present and `cal1` on a decomp-only superset.
+`cal1` selects the original 192 planes and router unchanged. Unprofiled artifacts use their
+native packed keep and do not accept the selector. Under each `text/layers/L/`, set `P` to the
+profile's name and `X` to `extra` for `code` or `decomp_extra` for `decomp`. The per-layer
+projection stride `S` is 224 for widths up to 224 and 320 for wider layers:
 
 | Name | Shape | Format and layout |
 |---|---|---|
-| `routed_experts/extra/source_ids` | `[E-192]` | I32 contiguous, source IDs in extra-plane order |
-| `routed_experts/extra/gate_up` | `[E-192,4608,5120]` | Same IQ codec and lane tiles as the core layer |
-| `routed_experts/extra/down` | `[E-192,5120,2304]` | Same IQ codec and lane tiles as the core layer |
-| `router/code/rows` | `[E,3]` | I32 contiguous, triples of source ID, physical slot, router row |
-| `router/code/gate` | `[224,5120]` | BF16 contiguous text router rows and zero padding |
-| `router/code/bias` | `[224]` | FP32 contiguous text bias rows and zero padding |
+| `routed_experts/X/source_ids` | `[E-192]` | I32 contiguous, source IDs in extra-plane order |
+| `routed_experts/X/gate_up` | `[E-192,4608,5120]` | Same IQ codec and lane tiles as the core layer |
+| `routed_experts/X/down` | `[E-192,5120,2304]` | Same IQ codec and lane tiles as the core layer |
+| `router/P/rows` | `[E,3]` | I32 contiguous, triples of source ID, physical slot, router row |
+| `router/P/gate` | `[S,5120]` | BF16 contiguous text router rows and zero padding |
+| `router/P/bias` | `[S]` | FP32 contiguous text bias rows and zero padding |
 
 The audited `code` keep has widths `E` of 193–201 and 181 extra records (1,499,996,160
-encoded bytes). A physical slot below 192 names the core plane; otherwise subtract 192 to get
-its extra-plane index. The router lists unique source IDs in ascending order and includes every
+encoded bytes). `decomp` accepts an externally selected keep with widths from 192 to 320; omit
+its three extra-plane tensors for layers without extras. A physical slot below 192 names the
+core plane; otherwise subtract 192 to get the selected profile's extra-plane index. The router lists unique source IDs in ascending order and includes every
 core expert. True width, not the padded projection stride, bounds the stable biased top six;
 only the six unbiased sqrt-softplus scores are normalized. DSpark is unchanged. Inactive
-records stay on disk. The startup planner funds all active durables before mirrors, on the
-qualifying static helper pair for `code` with extras on Hot. It rejects insufficient usable
-capacity rather than shrinking KV or spilling selected records to a host tail.
+records stay on disk. Both expanded profiles require two static helpers without flex mirrors.
+The startup planner places extras on Hot before allocating mirrors. The required decomp policy
+tensor `text/routed_experts/decomp_hot_mirror_min_bytes` (`I32 [2]`, one nonnegative little-endian
+signed 64-bit value) sets the minimum post-durable Hot budget for mirrors. This is a space floor,
+not a claim about usefully mirrored records; an explicit zero allows a capacity-ceiling run.
+Admission uses actual aligned usable banks after registration, workspaces and margins. It
+rejects an unfunded profile rather than shrinking KV, spilling, or silently lowering the floor.
 
-`tools.convert.deepseek_v4_1_flash.pack_1214_delta` collects no data itself. Its `--collection`
-must be a completed run from `tools/reference/deepseek_v4_1_flash/collect_1214_code.py`, launched
+`tools.convert.deepseek_v4_1_flash.pack_1214_delta` collects no data itself. For `code` (the packer
+default), `--collection` must be a completed run from `tools/reference/deepseek_v4_1_flash/collect_1214_code.py`, launched
 with the measurement checkout first on `PYTHONPATH`. After the watchdog succeeds, the launcher
 writes `gate-passed` and `manifest-audit-result.json` in the private run directory, binding the
 marker, watchdog report, worker receipt and exact imatrix bytes. This is the same local completion
 seal convention used by the measurement tools. A worker receipt alone is not pack input.
 Packing verifies the private imatrix snapshot it will quantize and revalidates the measurement
 audit, source, recipe and selected expert order.
+
+For `--profile decomp`, supply the chosen ordered `--keep`, `--imatrix`, `--imatrix-receipt` and
+`--hot-mirror-min-bytes`. The trusted local calibration producer must use the exact candidate
+keep and unweighted down input and label its single counted imatrix chunk
+`1214-decomp-counted-llama-collector-unweighted-down-v1`. Its JSON receipt contains that `recipe`,
+`checkpoint: "1214"`, positive `counted_rows`, `kept_experts` as 40 ordered arrays,
+`index_sha256` for the source safetensors index, `shards` mapping each source index filename to
+`[device, inode, size, mtime_ns, ctime_ns]`, and `imatrix_sha256` for the exact GGUF bytes.
+The packer checks this provenance, the six-route population, common gate/up/down support and
+minimum sampled support for every encoded extra. The code and decomp extra planes are independent:
+a shared source ID can have different candidate-calibrated encodings. A profile may be appended
+to a canonical cal1 artifact or one already containing the other profile.
 
 The packer quantizes only the introduced experts with the cal1 quantizer and codec map, and
 assembles the selected routers with chunked byte copies of the cal1 payloads, including a DSpark

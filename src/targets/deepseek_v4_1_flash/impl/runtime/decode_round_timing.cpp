@@ -151,7 +151,7 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& 
         const auto l = static_cast<std::size_t>(layer);
         // Count one demand lookup per distinct routed record, regardless of the number of IQ
         // jobs that read it. record_bytes below prices that logical demand, not PCIe traffic.
-        std::bitset<kCodeRouterStride> seen;
+        std::bitset<kWideRouterStride> seen;
         for (std::size_t i = 0; i < routes_per_layer; ++i) {
             const std::int32_t id = routes[l * routes_per_layer + i];
             if (id == ops::kInactiveExpertRoute) { continue; }
