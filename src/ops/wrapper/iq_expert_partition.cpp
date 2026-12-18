@@ -105,9 +105,9 @@ void iq_pair_round_partition(const Tensor& expert_ids, const Tensor& eligibility
                 is_tensor(expert_ids, DType::I32, kIqExpertRoutesPerToken, tokens),
             kOp, "expert_ids must be aligned contiguous I32 [6,T], 1 <= T <= 128");
     require(is_tensor(eligibility, DType::I32, kIqPairMaskStrideWords, kIqPairEligibilityPlanes),
-            kOp, "eligibility must be aligned contiguous I32 [8,6]");
+            kOp, "eligibility must be aligned contiguous I32 [12,6]");
     require(is_tensor(partition, DType::I32, kIqPairMaskStrideWords, kIqPairPartitionPlanes), kOp,
-            "partition must be aligned contiguous I32 [8,3]");
+            "partition must be aligned contiguous I32 [12,3]");
     require(!overlaps(partition, expert_ids) && !overlaps(partition, eligibility), kOp,
             "the output must be disjoint from both inputs");
     validate_pair_cost(cost, kOp);
@@ -189,9 +189,9 @@ void publish_pair(const I8G32Activation& x, const Tensor& expert_ids, const Tens
     if (const auto* mirrors = std::get_if<IqPairMirrorDispatch>(&dispatch)) {
         require(is_tensor(mirrors->eligibility, DType::I32, kIqPairMaskStrideWords,
                           kIqPairEligibilityPlanes),
-                kOp, "eligibility must be aligned contiguous I32 [8,6]");
+                kOp, "eligibility must be aligned contiguous I32 [12,6]");
         require(is_tensor(mirrors->primary, DType::I32, kIqExpertMaskWords, 1), kOp,
-                "primary must be aligned contiguous I32 [7]");
+                "primary must be aligned contiguous I32 [10]");
         validate_pair_cost(mirrors->cost, kOp);
         check_inputs(mirrors->primary);
         check_dispatch_input(mirrors->eligibility);
@@ -208,7 +208,7 @@ void publish_pair(const I8G32Activation& x, const Tensor& expert_ids, const Tens
         const auto& masks = std::get<IqPairDurableMasks>(dispatch).excluded;
         for (std::size_t bank = 0; bank < banks.size(); ++bank) {
             require(is_tensor(masks[bank], DType::I32, kIqExpertMaskWords, 1), kOp,
-                    "each exclusion mask must be aligned contiguous I32 [7]");
+                    "each exclusion mask must be aligned contiguous I32 [10]");
             check_dispatch_input(masks[bank]);
             for (const auto& panel : scratch) {
                 require(!overlaps(panel, masks[bank]), kOp,
@@ -267,9 +267,9 @@ void iq_expert_partition(const I8G32Activation& x, const Tensor& expert_ids,
     require(is_tensor(route_weights, DType::FP32, kIqExpertRoutesPerToken, tokens), kOp,
             "route_weights must be aligned contiguous FP32 [6,T]");
     require(is_tensor(local_experts, DType::I32, kIqExpertMaskWords, 1), kOp,
-            "local_experts must be aligned contiguous I32 [7]");
+            "local_experts must be aligned contiguous I32 [10]");
     require(is_tensor(routed_local, DType::I32, kIqExpertMaskWords, 1), kOp,
-            "routed_local must be aligned contiguous I32 [7]");
+            "routed_local must be aligned contiguous I32 [10]");
     require(is_tensor(compact_map, DType::I32, tokens, 1), kOp,
             "compact_map must be aligned contiguous I32 [T]");
     require(is_tensor(compact_count, DType::I32, 1, 1), kOp,
@@ -320,7 +320,7 @@ void iq_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_weig
     require(is_tensor(route_weights, DType::FP32, kIqExpertRoutesPerToken, tokens), kOp,
             "route_weights must be aligned contiguous FP32 [6,T]");
     require(is_tensor(local_experts, DType::I32, kIqExpertMaskWords, 1), kOp,
-            "local_experts must be aligned contiguous I32 [7]");
+            "local_experts must be aligned contiguous I32 [10]");
     require(is_tensor(helper_ids, DType::I32, kIqExpertRoutesPerToken, tokens), kOp,
             "helper_ids must be aligned contiguous I32 [6,T]");
     require(is_tensor(helper_weights, DType::FP32, kIqExpertRoutesPerToken, tokens), kOp,

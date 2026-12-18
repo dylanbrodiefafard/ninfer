@@ -10,6 +10,8 @@
 
 Builds used `NINFER_DEV_CONTAINER=ninfer-builder-dylan`, CUDA 13.1 / gfx1201 HIP, `nice -n 19`, `-j 4`, one at a time, in `/build/deepseek-1214-varwidth320` with a private source copy. Built the CLI/server, parity/P5, wide CUDA/HIP operator tests and the real Engine profile test. The five focused CPU CTests passed: artifact reader, serve options, DeepSeek inventory and placement, IQ pair partition, and IQ pair mailbox. The CUDA-linked CPU tests used the driver ABI stub, not a device. Pinned clang-tidy 22.1.8 `--changed 9472b6d54` checked 51 translation units with no diagnostics or failed runs. Python 3.11 compile checks and converter/profile tests passed (40 passed, two real unappended-artifact fixtures skipped); CPU admission of the named cal1+DSpark base found 1,046 objects and 7,680 packed IDs. No GPU, coordination lock, transcript, selected decomp pack, or production build directory was used.
 
+The review fixes rebuilt the HIP mailbox fixture and the DSpark probe in the same builder. The five focused CPU CTests and the probe's CPU argument checks passed. Changed-line clang-tidy 22.1.8 reported no diagnostics, and the probe passed a syntax check against the incumbent headers. Neither the HIP fixture nor the cross-build numerical gate was run on hardware.
+
 The host pair oracle recomputes all directed prefixes from route sets, including >32-bit keys and the 255/319 tie. GPU tests compare the FP64 router/linear and decoded-IQ oracles, the exact fused shortlist ranks and FP32 weight bits, and actual high-ID packets and ragged counts. Cal1/code arithmetic and traversal order are unchanged; the cross-build bit check at matching placement below is still required. A different ownership/mirror layout does not license a bit comparison.
 
 ## Off-hours GPU gate — not run
@@ -47,8 +49,53 @@ engine="$BUILD/tests/ninfer_deepseek_v4_1_flash_engine_real_test"
 ```
 
 - The HIP fixture covers bank widths 193, 201, 257, 309 and 320 at packet widths 47/48 using both import routes. The Engine profile gate uses 2,970,048 KV tokens, tests seeded SSD frontier and turn-checkpoint restarts in full/replay, rejects earlier profiles' entries, checks the exact active keep and compares resident/restored DSpark acceptance and published log probabilities. Repeat for the candidate artifact as soon as it exists.
-- For cal1 and code isolation, run the parity commands and exact file comparison from [STAGE1.md](STAGE1.md) step 3 with `--expert-profile "$profile"` and the **same** control superset on both binaries (stage one at `9472b6d54` and stage two). Compare numeric decode and replay files only after matching helper roles, owner digests and bank bytes. Repeat the production fixed-K speed/readiness cells separately at matched placement with ranked mirrors, including long full/replay prefill. Use the paired 3% directions (throughput down, p95 emission gap up), not an instrumented run for speed.
+- For cal1 and code isolation, keep the ranked-band parity commands and exact file comparison from [STAGE1.md](STAGE1.md) step 3 with `--expert-profile "$profile"` and the **same** control superset on both binaries. This checks teacher-forced decode and replay state taps, not production mirror dispatch. The ranked-mirror comparison below is required in addition.
+- Repeat the production fixed-K speed/readiness cells separately at matched placement with ranked mirrors, including long full/replay prefill. Use the paired 3% directions (throughput down, p95 emission gap up), not an instrumented run for speed.
 - With the same numeric panels, `"$P5" --weights "$SUPER" --engram-tier "$ENGRAM" --expert-profile "$profile" --expert-helper-pci "$HOT" --expert-helper-pci "$COLD" --kv-capacity 2970048 --pair-placement ranked-mirrors --check-stocked-copies --speed-rounds 0 --out "$NUMERIC_REPORT" "${panels[@]}"` audits actual copied helper partials bitwise when the panel exercises the stocked copies. Use the documented P5 path in stage one; a capacity-ceiling layout may not stock the copies needed for this gate.
+
+### Cross-build static-pair numerics
+
+Use the DSpark probe from this checkout on both builds. For the stage-one incumbent (`9472b6d54`), overlay **only** `tools/parity/deepseek_v4_1_flash/dspark.cpp` on its source tree and build `ninfer_deepseek_v4_1_flash_dspark` with HIP enabled against the incumbent libraries. Do not port the stage-two router, selector, admission accounting, or runtime. Set `INCUMBENT_DSPARK` to that executable, not the incumbent server from the speed A/B, which predates the two-profile control superset.
+
+Both arms load the same DSpark-appended `SUPER`, with the same Engram tier, two PCI arguments, and ordered synthetic `panels` (JSON arrays of token IDs, as in stage one). Each profile runs after full and replay prefill, with one greedy batched decode followed by a K4 DSpark draft and target verify. The probe records both actual helper roles, the full durable owner and per-bank mirror maps, joined packet IDs, verify chains and published IDs. It fails if the verification packets did not use a stocked mirror. The binary file contains all decode columns followed by all verify columns, in row/column order, as FP32 logit bytes.
+
+```bash
+set -euo pipefail
+: "${INCUMBENT_DSPARK:?}" "${NUMERIC_DIR:?}"
+: "${CONTROL_KV:=2970048}"
+DSPARK="$BUILD/src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_dspark"
+mkdir -p "$NUMERIC_DIR"
+for profile in cal1 code; do
+  for mode in full replay; do
+    cell="$NUMERIC_DIR/$profile-$mode"
+    for arm in incumbent stage2; do
+      bin=$DSPARK; capacity=$CONTROL_KV
+      if [[ $arm == incumbent ]]; then
+        bin=$INCUMBENT_DSPARK; capacity=${INCUMBENT_CONTROL_KV:-$CONTROL_KV}
+      fi
+      "$bin" --weights "$SUPER" --engram-tier "$ENGRAM" \
+        --expert-helper-pci "$HOT" --expert-helper-pci "$COLD" \
+        --expert-profile "$profile" --kv-capacity "$capacity" --prefill-mode "$mode" \
+        --out "$cell-$arm.json" --ranked-mirror-parity "$cell-$arm.f32" "${panels[@]}" \
+        > "$cell-$arm.stdout"
+    done
+    python3.11 - "$cell-incumbent.json" "$cell-stage2.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+old, new = (json.loads(Path(path).read_text())["ranked_mirror_parity"] for path in sys.argv[1:])
+if old["placement"] != new["placement"]:
+    sys.exit("inconclusive: helper roles or durable/mirror placement differ")
+if old != new:
+    sys.exit("mismatch: decode or DSpark verify IDs, copy dispatch, or output shape differ")
+PY
+    cmp "$cell-incumbent.f32" "$cell-stage2.f32"
+  done
+done
+```
+
+The capacity ceiling is not guaranteed to leave useful stocked mirrors. If no verify packet uses one, select a common capacity with more mirror space or change the synthetic panels and rerun both arms. If startup reserve accounting shifts placement at the same capacity, find a matching layout before comparing logits; record any per-arm capacity adjustment. Do not treat mismatched layouts or a no-copy run as a pass. The P5 stocked-copy audit above independently checks copied BF16 partials against the source record within a build; it does not replace this cross-build gate.
 
 ## Estimates and decision
 

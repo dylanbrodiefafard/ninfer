@@ -24,12 +24,18 @@
 //              at B10/K4, T=50 with 46 live columns. Replays the same graph shape with moving
 //              padding and records the placement and verify inputs in the JSON summary for an
 //              exact cross-build comparison. Requires one helper and ten P5 prompts.
+//   - ranked-mirror parity: compares exact decode and DSpark verify logits across builds using
+//              the Engine's static two-helper placement. Records placement and joined request
+//              IDs and requires a verification route dispatched to a stocked copy.
 //
 // Writes a JSON summary; exits 2 when the greedy gate fails.
 
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "runtime/expert_offload/expert_helper_set.h"
+#endif
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
 #include "targets/startup_options.h"
@@ -49,6 +55,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -62,15 +69,22 @@ constexpr std::string_view kUsage =
          [--speed-rounds R] [--draft-temperature T] [--skip-greedy] [--skip-speed]
          [--skip-accept] [--no-dspark] [--padding-probe B [--probe-k K]
          [--probe-cycles N]] [--padding-parity LOGITS.bin] [--expert-helper-pci ADDRESS]
-         PROMPT.json...)";
+         [--ranked-mirror-parity LOGITS.bin --expert-profile cal1|code --kv-capacity TOKENS
+          [--prefill-mode full|replay]] PROMPT.json...)";
+
+constexpr std::int32_t kMaxContext   = 8192;
+constexpr std::int32_t kRankedDrafts = 4;
 
 // Top-2 logit margins below this are near-ties at which batched or verify columns may legitimately
 // pick the other token (the route floor: verify against decode KL ~5e-4, BF16 logits).
 constexpr float kTieMargin = 0.25F;
 
 struct Options {
-    fs::path weights, tier, out, confidence_log, padding_logits;
+    fs::path weights, tier, out, confidence_log, padding_logits, ranked_logits;
     std::vector<fs::path> prompts;
+    std::string expert_profile;
+    std::optional<std::int32_t> kv_capacity;
+    std::optional<ninfer::PrefillMode> prefill_mode;
     std::int32_t greedy_steps  = 128;
     std::int32_t accept_rounds = 96;
     std::int32_t speed_rounds  = 24;
@@ -117,6 +131,20 @@ Options parse(int argc, char** argv) {
             o.accept = false;
         } else if (a == "--padding-parity") {
             o.padding_logits = value();
+        } else if (a == "--ranked-mirror-parity") {
+            o.ranked_logits = value();
+        } else if (a == "--expert-profile") {
+            o.expert_profile = value();
+        } else if (a == "--kv-capacity") {
+            const auto tokens = value();
+            std::size_t used  = 0;
+            o.kv_capacity     = std::stoi(tokens, &used);
+            if (used != tokens.size() || *o.kv_capacity < 1 ||
+                *o.kv_capacity > ds::kMaxKvCapacity) {
+                throw std::invalid_argument("--kv-capacity must be in [1,3000000] tokens");
+            }
+        } else if (a == "--prefill-mode") {
+            o.prefill_mode = ninfer::parse_prefill_mode_flag(value());
         } else if (a == "--padding-probe") {
             o.probe_rows = std::stoi(value());
         } else if (a == "--probe-k") {
@@ -143,6 +171,20 @@ Options parse(int argc, char** argv) {
     }
     if (o.probe_rows == 0 && (probe_k_set || probe_cycles_set)) {
         throw std::invalid_argument("--probe-k and --probe-cycles need --padding-probe");
+    }
+    if (!o.ranked_logits.empty()) {
+        if (!o.padding_logits.empty() || o.probe_rows != 0 || !o.dspark ||
+            o.helper_pcis.size() != 2 || o.prompts.size() > std::size_t{ds::kMaxLanes} ||
+            o.ranked_logits == o.out || !o.kv_capacity ||
+            (o.expert_profile != "cal1" && o.expert_profile != "code")) {
+            throw std::invalid_argument(std::string(kUsage));
+        }
+        o.greedy = false;
+        o.accept = false;
+        o.speed  = false;
+    } else if (o.kv_capacity || o.prefill_mode || !o.expert_profile.empty()) {
+        throw std::invalid_argument(
+            "profile, KV capacity and prefill mode need --ranked-mirror-parity");
     }
     if (!o.padding_logits.empty()) {
         if (o.probe_rows != 0 || !o.dspark || o.helper_pcis.size() != 1 || o.prompts.size() != 10 ||
@@ -578,28 +620,161 @@ nlohmann::json padding_parity(ds::Program& program,
     return {{"tiers", program.experts().plan().tiers}, {"rounds", rounds}, {"vocab", ds::kVocab}};
 }
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+namespace eo = ninfer::runtime::expert_offload;
+
+// Inspect settled helper packets before the next forward can overwrite the mailbox. A routed
+// ID not owned by the receiving bank is evidence of mirror dispatch only if stocked there.
+nlohmann::json ranked_packets(const eo::ExpertHelper& bank, ds::ExpertTier owner,
+                              const ds::ExpertPlacementPlan& plan,
+                              const ds::ExpertRecordFiles& files, std::size_t mirror_bank,
+                              std::size_t& copy_routes) {
+    nlohmann::json layers = nlohmann::json::array();
+    for (std::uint32_t layer = 0; layer < ds::kLayers; ++layer) {
+        const auto& active = files.active[layer];
+        const auto ids     = bank.joined_a8_packet(layer).ids;
+        for (const auto id : ids) {
+            if (id == -1) { continue; }
+            if (id < 0 || static_cast<std::size_t>(id) >= active.records.size()) {
+                throw std::runtime_error("invalid expert ID in ranked-mirror packet");
+            }
+            const auto record =
+                static_cast<std::size_t>(active.active_offset) + static_cast<std::size_t>(id);
+            if (plan.tiers.at(record) == owner) { continue; }
+            if (!plan.mirrors.at(mirror_bank).at(record)) {
+                throw std::runtime_error("ranked-mirror packet used an unstocked record");
+            }
+            ++copy_routes;
+        }
+        layers.push_back(ids);
+    }
+    return layers;
+}
+
+nlohmann::json ranked_mirror_parity(ds::Program& program, const ds::ExpertRecordFiles& files,
+                                    const std::vector<std::vector<std::int32_t>>& prompts,
+                                    const fs::path& path) {
+    constexpr std::int32_t kWidth = kRankedDrafts + 1;
+    const auto batch              = static_cast<std::int32_t>(prompts.size());
+    Rows rows           = open_rows(program, prompts, batch, kWidth + 1, ds::LaneSampling{});
+    const auto& plan    = program.experts().plan();
+    const auto& helpers = *program.expert_helpers();
+    const auto& hot     = helpers.hot();
+    const auto& cold    = helpers.helper(eo::ExpertHelperRole::Cold);
+
+    std::ofstream file;
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    file.open(path, std::ios::binary);
+    std::vector<float> logits(prompts.size() * kWidth * ds::kVocab);
+    const auto write_logits = [&](std::int32_t columns) {
+        const auto values = std::span(logits).first(static_cast<std::size_t>(columns) * ds::kVocab);
+        program.copy_logits(columns, values);
+        file.write(reinterpret_cast<const char*>(values.data()),
+                   static_cast<std::streamsize>(values.size_bytes()));
+    };
+    const auto packets = [&] {
+        std::size_t copies = 0;
+        auto hot_ids       = ranked_packets(hot, ds::ExpertTier::Helper, plan, files, 0, copies);
+        auto cold_ids = ranked_packets(cold, ds::ExpertTier::ColdHelper, plan, files, 1, copies);
+        return nlohmann::json{{"hot_ids", std::move(hot_ids)},
+                              {"cold_ids", std::move(cold_ids)},
+                              {"copy_routes", copies}};
+    };
+
+    std::vector<ds::SampledToken> next(prompts.size());
+    program.decode(rows.lanes, rows.anchors, next);
+    write_logits(batch);
+    auto decode         = packets();
+    decode["input_ids"] = rows.anchors;
+    for (std::size_t i = 0; i < next.size(); ++i) { rows.anchors[i] = next[i].token; }
+
+    std::vector<std::array<std::int32_t, kWidth>> chains(prompts.size());
+    const std::vector<std::int32_t> extents(prompts.size(), kRankedDrafts);
+    const std::vector<float> temperatures(prompts.size(), 0.0F);
+    const std::vector<std::uint8_t> capture(prompts.size(), 1);
+    // All columns stay eligible. The callback records the actual draft IDs, including rejects.
+    const ds::ChainMasks masks{
+        .masked = capture,
+        .fill =
+            [&](std::size_t row, std::span<const std::int32_t> chain,
+                std::span<std::uint32_t> words) {
+                std::ranges::copy(chain, chains.at(row).begin());
+                std::ranges::fill(words, ~std::uint32_t{0});
+                return kWidth;
+            },
+    };
+    const auto round = program.speculate(rows.lanes, rows.anchors, extents, temperatures, &masks);
+    if (round.width != kWidth || !std::ranges::equal(round.extents, extents)) {
+        throw std::runtime_error("ranked-mirror parity: DSpark verify shape changed");
+    }
+    const std::vector<std::int32_t> published(round.counts.begin(), round.counts.end());
+    auto verify         = packets();
+    verify["input_ids"] = chains;
+    auto& output = verify["published_ids"] = nlohmann::json::array();
+    for (std::size_t row = 0; row < published.size(); ++row) {
+        output.push_back(
+            round.tokens.subspan(row * kWidth, static_cast<std::size_t>(published[row])));
+    }
+    write_logits(batch * kWidth);
+    program.resolve_speculation(published);
+    close_rows(program, rows);
+    file.close();
+    if (verify.at("copy_routes") == 0) {
+        throw std::runtime_error("DSpark verification did not dispatch a stocked copy");
+    }
+    return {{"placement",
+             {{"policy", "ranked-mirrors"},
+              {"hot_pci", hot.pci()},
+              {"cold_pci", cold.pci()},
+              {"owners", plan.tiers},
+              {"mirrors", plan.mirrors},
+              {"mirror_bytes", plan.mirror_bytes},
+              {"durable_bytes",
+               {plan.device_bytes, plan.helper_bytes, plan.cold_helper_bytes, plan.host_bytes}}}},
+            {"decode", std::move(decode)},
+            {"verify", std::move(verify)},
+            {"vocab", ds::kVocab}};
+}
+#endif
+
 int run(const Options& o) {
     static_cast<void>(
         ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
     const auto prompts = read_prompts(o);
+    const bool ranked  = !o.ranked_logits.empty();
+    if (ranked && std::ranges::any_of(prompts, [](const auto& prompt) {
+            return prompt.empty() || prompt.size() > std::size_t{kMaxContext - kRankedDrafts - 2};
+        })) {
+        throw std::invalid_argument(
+            "ranked-mirror parity prompts must leave room for decode and verify");
+    }
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(o.weights);
-    const ds::LoadedModel model(reader, device);
-    constexpr std::int32_t kLanes      = ds::kMaxLanes;
-    constexpr std::int32_t kMaxContext = 8192;
+    const ds::LoadedModel model(reader, device, nullptr, o.expert_profile);
+    constexpr std::int32_t kLanes = ds::kMaxLanes;
+    const auto capacity           = o.kv_capacity.value_or(kLanes * kMaxContext);
     ds::Program program(
         model,
-        ds::ProgramOptions{.engram_tier = o.tier,
-                           .lanes       = kLanes,
-                           .kv_capacity_pages =
-                               kLanes * static_cast<std::int32_t>(ds::pages_for(kMaxContext)),
-                           .max_context         = kMaxContext,
-                           .dspark              = o.dspark,
-                           .expert_helper_pcis  = o.helper_pcis,
-                           .expert_helper_roles = std::nullopt},
+        ds::ProgramOptions{.engram_tier       = o.tier,
+                           .lanes             = kLanes,
+                           .kv_capacity_pages = static_cast<std::int32_t>(
+                               ds::pages_for(static_cast<std::uint64_t>(capacity))),
+                           .max_context        = kMaxContext,
+                           .prefill_mode       = o.prefill_mode.value_or(ninfer::PrefillMode::Full),
+                           .dspark             = o.dspark,
+                           .expert_helper_pcis = o.helper_pcis,
+                           .expert_helper_roles = std::nullopt,
+                           .pair_placement = ranked ? ds::ExpertPairPlacementMode::RankedMirrors
+                                                    : ds::ExpertPairPlacementMode::RankedBand},
         device);
     nlohmann::json summary;
     bool ok = true;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (ranked) {
+        summary["ranked_mirror_parity"] =
+            ranked_mirror_parity(program, model.expert_records(), prompts, o.ranked_logits);
+    }
+#endif
     if (o.greedy) { summary["greedy"] = greedy_gate(program, prompts, o.greedy_steps, ok); }
     if (o.accept) {
         summary["accept"] =

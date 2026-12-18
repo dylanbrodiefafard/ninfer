@@ -862,6 +862,7 @@ void check_compact_mailbox(Totals& totals) {
         ExpertWireFailure failure, peer_failure;
         ExpertDecodeHeader request, response;
         ExpertHipRoundTimes times;
+        std::uint64_t import_flag = 0;
         alignas(16) std::array<std::int8_t, kCapacity * kHidden> codes;
         alignas(16) std::array<float, kCapacity * kGroups> scales;
         alignas(16) std::array<std::int32_t, kCapacity * kRoutes> ids;
@@ -880,6 +881,7 @@ void check_compact_mailbox(Totals& totals) {
     view.failure = &alias->failure;
     view.peer_failure = &alias->peer_failure;
     view.hip_times = &alias->times;
+    view.import_flags = &alias->import_flag;
     view.slots[0] = {&alias->request, &alias->response, alias->codes.data(), alias->ids.data(),
                      alias->weights.data(), alias->partial.data(), host->codes.data(),
                      host->ids.data(), host->weights.data()};
