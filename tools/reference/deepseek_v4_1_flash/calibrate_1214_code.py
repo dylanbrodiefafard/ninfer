@@ -1,7 +1,7 @@
 """Collect the v4 code profile's native IQ importance, using the audited measurement checkout.
 
-The collection authority launches this worker under the measurement watchdog. This worker
-writes unsigned aggregate importance, support, and numeric provenance.
+The collection launcher runs this worker under the measurement watchdog. The worker
+writes aggregate importance, support, and a receipt but does not seal the run.
 """
 
 from __future__ import annotations

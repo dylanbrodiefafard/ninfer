@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -16,11 +13,12 @@ import numpy as np
 RECIPE = "1214-v4-code-counted-llama-collector-unweighted-down-v1"
 KEEP_DIGEST = "a555b610fff6ff33c4774db47aea2eeecd49eb2a8a6e5e634ad68b5ba37bf081"
 PRIVATE_ROOT = Path.home() / "ai/deepseek-1214-calib/private"
-AUTHORITY_KEY = "extras-authority.pub.pem"
+CONSUMER = "code-extras"
 IMATRIX = "worker/imatrix-llama-collector.gguf"
 WORKER_RECEIPT = "worker/extras.receipt.json"
 WATCHDOG_REPORT = "watchdog/watchdog.json"
-SEAL = "extras.seal.json"
+PASSED = "gate-passed"
+SEAL = "manifest-audit-result.json"
 
 
 def digest(path):
@@ -83,28 +81,6 @@ def worker_receipt(inputs, imatrix):
     return {**inputs, "imatrix_sha256": digest(imatrix)}
 
 
-def seal_signature(bindings, key, signature=None):
-    """Sign with the collector's private key, or verify with the pinned public key."""
-    with tempfile.TemporaryDirectory(prefix="1214-extras-seal-") as tmp:
-        message = Path(tmp) / "message"
-        message.write_bytes(
-            b"ninfer-1214-extras-seal-v1\n"
-            + json.dumps(bindings, sort_keys=True, separators=(",", ":")).encode()
-        )
-        command = ["openssl", "pkeyutl", "-rawin", "-inkey", str(key), "-in", str(message)]
-        if signature is None:
-            return base64.b64encode(subprocess.check_output([*command, "-sign"])).decode()
-        signed = Path(tmp) / "signature"
-        signed.write_bytes(base64.b64decode(signature, validate=True))
-        if subprocess.run(
-            [*command, "-verify", "-pubin", "-sigfile", str(signed)],
-            stdout=subprocess.DEVNULL,
-            check=False,
-        ).returncode:
-            raise ValueError("extras seal is not signed by the collection authority")
-        return None
-
-
 def completed_run(run, imatrix):
     from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
 
@@ -114,11 +90,11 @@ def completed_run(run, imatrix):
         raise ValueError("extras collector did not pass the measurement watchdog")
     receipt = json.loads(worker)
     bindings = {
-        WATCHDOG_REPORT: gate.hash_bytes(watchdog),
-        WORKER_RECEIPT: gate.hash_bytes(worker),
-        IMATRIX: gate.digest(imatrix),
+        str(run / WATCHDOG_REPORT): gate.hash_bytes(watchdog),
+        str(run / WORKER_RECEIPT): gate.hash_bytes(worker),
+        str(run / IMATRIX): gate.digest(imatrix),
     }
-    if receipt["imatrix_sha256"] != bindings[IMATRIX]:
+    if receipt["imatrix_sha256"] != bindings[str(run / IMATRIX)]:
         raise ValueError("extras worker receipt does not bind its imatrix output")
     return bindings, receipt
 
@@ -127,17 +103,15 @@ def verify_collection(root, audit, source, manifest, keep, run, imatrix):
     from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
 
     run = gate.private_path(root, run).resolve(strict=True)
-    seal = gate.load(run / SEAL)
-    bindings = seal["bindings"]
-    signature = seal["signature"]
-    if not isinstance(signature, str):
-        raise ValueError("missing extras collection signature")
-    seal_signature(bindings, root / AUTHORITY_KEY, signature)
+    outputs = [run / name for name in (PASSED, WATCHDOG_REPORT, WORKER_RECEIPT, IMATRIX)]
+    seal = gate.result_receipt(root, run / SEAL, CONSUMER, run, outputs)
+    # Hash the private snapshot in place of the collection path: these are the bytes packed.
     actual, receipt = completed_run(run, imatrix)
-    if bindings != actual:
-        raise ValueError("extras run output differs from the authority's seal")
+    actual[str(run / PASSED)] = gate.digest(run / PASSED)
+    if any(seal["bindings"].get(path) != sha for path, sha in actual.items()):
+        raise ValueError("extras run output differs from the watchdog seal")
     inputs = validated_inputs(root, audit, source, manifest, keep)
-    if receipt != {**inputs, "imatrix_sha256": bindings[IMATRIX]}:
+    if receipt != {**inputs, "imatrix_sha256": actual[str(run / IMATRIX)]}:
         raise ValueError("sealed extras run does not match the audited collection inputs")
     return inputs["counted_rows"]
 

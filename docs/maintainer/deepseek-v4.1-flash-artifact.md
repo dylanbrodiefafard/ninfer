@@ -172,13 +172,12 @@ capacity rather than shrinking KV or spilling selected records to a host tail.
 
 `tools.convert.deepseek_v4_1_flash.pack_1214_delta` collects no data itself. Its `--collection`
 must be a completed run from `tools/reference/deepseek_v4_1_flash/collect_1214_code.py`, launched
-with the measurement checkout first on `PYTHONPATH`. The operator keeps the Ed25519 signing key
-and exclusive write access to the run directory until the measurement watchdog succeeds and the
-launcher signs the watchdog report, worker receipt and exact imatrix bytes. The packer trusts
-only the operator-provisioned `extras-authority.pub.pem` in `~/ai/deepseek-1214-calib/private`,
-not a key supplied with the run. Keep that trust anchor outside the pack preparer's write access.
-Unsigned worker output is not pack input. Packing verifies a private imatrix snapshot and
-revalidates the measurement audit, source, recipe and selected expert order before quantization.
+with the measurement checkout first on `PYTHONPATH`. After the watchdog succeeds, the launcher
+writes `gate-passed` and `manifest-audit-result.json` in the private run directory, binding the
+marker, watchdog report, worker receipt and exact imatrix bytes. This is the same local completion
+seal convention used by the measurement tools. A worker receipt alone is not pack input.
+Packing verifies the private imatrix snapshot it will quantize and revalidates the measurement
+audit, source, recipe and selected expert order.
 
 The packer quantizes only the introduced experts with the cal1 quantizer and codec map, and
 assembles the selected routers with chunked byte copies of the cal1 payloads, including a DSpark

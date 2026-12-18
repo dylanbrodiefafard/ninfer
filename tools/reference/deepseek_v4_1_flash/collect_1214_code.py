@@ -1,7 +1,6 @@
 """Run the audited 1214 code worker under the watchdog and seal its completed output.
 
-Run as a file with deepseek-1214-measure first on PYTHONPATH. Only the collection
-operator may write the run directory until it is sealed or access the signing key.
+Run as a file with deepseek-1214-measure first on PYTHONPATH.
 """
 
 from __future__ import annotations
@@ -12,25 +11,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from extras_audit_1214 import (
-    AUTHORITY_KEY,
-    IMATRIX,
-    PRIVATE_ROOT,
-    SEAL,
-    completed_run,
-    seal_signature,
-)
+from extras_audit_1214 import CONSUMER, IMATRIX, PASSED, PRIVATE_ROOT, SEAL, completed_run
 
 from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
 
 
 def collect(root, args):
-    key = args.signing_key.resolve(strict=True)
-    public_key = root / AUTHORITY_KEY
-    # Reject a misconfigured authority before taking a GPU window.
-    probe = {"key-check": os.urandom(16).hex()}
-    seal_signature(probe, public_key, seal_signature(probe, key))
-    run = gate.private_path(root, args.out)
+    run = gate.private_path(root, args.out).resolve()
     run.mkdir(mode=0o700)
     watchdog = run / "watchdog"
     watchdog.mkdir(mode=0o700)
@@ -58,15 +45,31 @@ def collect(root, args):
         str(run / "worker"),
     ]
     subprocess.run(command, check=True)
-    bindings, _ = completed_run(run, run / IMATRIX)
+    bindings, receipt = completed_run(run, run / IMATRIX)
+    marker = run / PASSED
+    marker.touch(exist_ok=False)
+    bindings[str(marker)] = gate.digest(marker)
+    outputs = sorted(bindings)
+    audit_module = Path(gate.__file__).resolve()
+    bindings[str(audit_module)] = gate.digest(audit_module)
     gate.publish(
-        root, run / SEAL, {"bindings": bindings, "signature": seal_signature(bindings, key)}
+        root,
+        run / SEAL,
+        {
+            "version": gate.VERSION,
+            "invocation": gate.invocation(
+                CONSUMER, receipt["source"], receipt["manifest"], {"output": str(run)}, {}
+            ),
+            "summary": {"passed": 1},
+            "outputs": outputs,
+            "bindings": bindings,
+        },
     )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("source", "keep", "manifest", "audit-receipt", "out", "signing-key"):
+    for name in ("source", "keep", "manifest", "audit-receipt", "out"):
         parser.add_argument("--" + name, required=True, type=Path)
     args = parser.parse_args()
     os.umask(0o077)

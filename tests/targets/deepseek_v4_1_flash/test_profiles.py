@@ -1,6 +1,7 @@
 """Stage-one profile packing on numeric-only fixtures."""
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,13 +62,16 @@ def test_router_uses_native_text_rows_and_zero_padding():
         "missing-shard-binding",
         "keep",
         "recipe",
-        "imatrix",
-        "unsigned",
-        "resealed",
+        "snapshot",
+        "different-bytes",
+        "worker-bytes",
+        "self-attested",
+        "missing-marker",
         "watchdog",
+        "watchdog-failure",
     ],
 )
-def test_extras_receipt_revalidates_authority(change, tmp_path, monkeypatch):
+def test_extras_collection_revalidates_watchdog_seal(change, tmp_path, monkeypatch):
     from tools.reference import deepseek_v4_1_flash as reference
     from tools.reference.deepseek_v4_1_flash import extras_audit_1214 as extras
 
@@ -76,6 +80,9 @@ def test_extras_receipt_revalidates_authority(change, tmp_path, monkeypatch):
     if not (authority / "manifest_audit_1214.py").is_file():
         pytest.skip("measurement authority checkout unavailable")
     monkeypatch.setattr(reference, "__path__", [*reference.__path__, str(authority)])
+    monkeypatch.syspath_prepend(str(Path(extras.__file__).parent))
+    import collect_1214_code as collector
+
     from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
 
     # Use the real verifier and private receipt framing on synthetic numeric files only.
@@ -91,18 +98,9 @@ def test_extras_receipt_revalidates_authority(change, tmp_path, monkeypatch):
     manifest, sidecar, audit = (tmp_path / name for name in ("manifest", "sidecar", "audit"))
     run = tmp_path / "collection"
     stats = run / extras.IMATRIX
-    stats.parent.mkdir(parents=True)
     worker = run / extras.WORKER_RECEIPT
     report = run / extras.WATCHDOG_REPORT
-    report.parent.mkdir()
-    report.write_text(json.dumps({"exit_status": 0}))
-    private_key = tmp_path / "signing-key.pem"
-    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", private_key], check=True)
-    subprocess.run(
-        ["openssl", "pkey", "-in", private_key, "-pubout", "-out", tmp_path / extras.AUTHORITY_KEY],
-        check=True,
-    )
-    for path in (manifest, sidecar, stats):
+    for path in (manifest, sidecar):
         path.write_bytes(b"123")
     allocator = authority / "corpus_v4_1214.py"
     bindings = gate.Bindings()
@@ -123,12 +121,40 @@ def test_extras_receipt_revalidates_authority(change, tmp_path, monkeypatch):
     keep = [[1, 190, 191, 383]]
     gate.publish(tmp_path, audit, receipt)
     inputs = extras.validated_inputs(tmp_path, audit, source, manifest, keep)
-    collected = extras.worker_receipt(inputs, stats)
-    if change == "recipe":
-        collected["recipe"] = "unaudited"
-    worker.write_text(json.dumps(collected))
-    bound, _ = extras.completed_run(run, stats)
-    seal = {"bindings": bound, "signature": extras.seal_signature(bound, private_key)}
+
+    def write_outputs(status):
+        stats.parent.mkdir()
+        stats.write_bytes(b"123")
+        collected = extras.worker_receipt(inputs, stats)
+        if change == "recipe":
+            collected["recipe"] = "unaudited"
+        worker.write_text(json.dumps(collected))
+        report.write_text(json.dumps({"exit_status": status}))
+
+    def watchdog(command, *, check):
+        assert check and "tools.reference.deepseek_v4_1_flash.measure_watchdog" in command
+        status = int(change == "watchdog-failure")
+        write_outputs(status)
+        if status:
+            raise subprocess.CalledProcessError(status, command)
+
+    launch = SimpleNamespace(
+        out=run, source=source, manifest=manifest, keep=tmp_path / "keep", audit_receipt=audit
+    )
+    monkeypatch.setattr(collector.subprocess, "run", watchdog)
+    if change == "watchdog-failure":
+        with pytest.raises(subprocess.CalledProcessError):
+            collector.collect(tmp_path, launch)
+        assert not (run / extras.PASSED).exists()
+        assert not (run / extras.SEAL).exists()
+        return
+    if change == "self-attested":
+        run.mkdir()
+        report.parent.mkdir()
+        write_outputs(0)
+        (run / extras.PASSED).touch()  # A marker alone cannot substitute for a result receipt.
+    else:
+        collector.collect(tmp_path, launch)
     if change == "opaque":
         audit.write_text("not an audit")
     elif change in ("failed", "holdout", "missing-shard-binding"):
@@ -148,26 +174,29 @@ def test_extras_receipt_revalidates_authority(change, tmp_path, monkeypatch):
         replacement.replace(shard)
     elif change == "keep":
         keep = [[1, 191, 190, 383]]
-    elif change == "imatrix":
-        stats.write_bytes(b"456")
-    elif change in ("unsigned", "resealed"):
-        # Genuine audit + arbitrary matrix + recomputed worker receipt and a passing report.
-        # Even copying the authority's signature from a genuine run cannot bless these bytes.
+    elif change == "different-bytes":
+        # A genuine completion seal cannot be reused with a new matrix and matching receipt.
         stats.write_bytes(b"456")
         worker.write_text(json.dumps(extras.worker_receipt(inputs, stats)))
-        seal["bindings"], _ = extras.completed_run(run, stats)
+    elif change == "worker-bytes":
+        worker.write_bytes(worker.read_bytes() + b"\n")
+    elif change == "missing-marker":
+        (run / extras.PASSED).unlink()
     elif change == "watchdog":
         report.write_text(json.dumps({"exit_status": 1}))
-    if change != "unsigned":
-        gate.publish(tmp_path, run / extras.SEAL, seal)
-    args = tmp_path, audit, source, manifest, keep, run, stats
+    snapshot = tmp_path / "imatrix-snapshot"
+    shutil.copyfile(stats, snapshot)
+    if change == "snapshot":
+        snapshot.write_bytes(b"456")
+    args = tmp_path, audit, source, manifest, keep, run, snapshot
     if change is None:
         assert extras.verify_collection(*args) == 32
-    elif change == "unsigned":
+    elif change in ("self-attested", "missing-marker"):
         with pytest.raises(FileNotFoundError):
             extras.verify_collection(*args)
     else:
-        message = "not signed by the collection authority" if change == "resealed" else None
+        changed_bytes = change in ("different-bytes", "worker-bytes")
+        message = "differs from the watchdog seal" if changed_bytes else None
         with pytest.raises(ValueError, match=message):
             extras.verify_collection(*args)
 
