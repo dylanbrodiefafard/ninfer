@@ -403,7 +403,7 @@ def main():
         "--output", type=Path, required=True, help="Text GGUF output (or spot scratch)"
     )
     parser.add_argument("--quantizer", type=Path, default=LLAMA / "build-cpu/bin/llama-quantize")
-    parser.add_argument("--threads", type=int, choices=range(1, 9), default=8)
+    parser.add_argument("--threads", type=int, choices=range(1, 17), default=8)
     parser.add_argument(
         "--imatrix", type=Path, help="Calibrated llama.cpp imatrix in retained expert order"
     )
