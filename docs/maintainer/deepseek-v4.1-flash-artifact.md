@@ -145,6 +145,38 @@ binder checks the exact ordered IDs before applying the compiled calibration pri
 keep list (including the dry build's 1017 list) uses uniform placement counts. The 1017 artifact
 keeps its served prior. The counts themselves are not stored in the artifact.
 
+### 5.1. 1214 cal1 + code superset
+
+The optional `code` directory is valid only for 1214 with the canonical calibrated `cal1`
+keep. It is present in all 40 layers or none. `--expert-profile` selects the inventory at
+startup; the default on this artifact is `code`. `cal1` selects the original 192 planes and
+router unchanged. The directory has these additional objects under each `text/layers/L/`:
+
+| Name | Shape | Format and layout |
+|---|---|---|
+| `routed_experts/extra/source_ids` | `[E-192]` | I32 contiguous, source IDs in extra-plane order |
+| `routed_experts/extra/gate_up` | `[E-192,4608,5120]` | Same IQ codec and lane tiles as the core layer |
+| `routed_experts/extra/down` | `[E-192,5120,2304]` | Same IQ codec and lane tiles as the core layer |
+| `router/code/rows` | `[E,3]` | I32 contiguous, triples of source ID, physical slot, router row |
+| `router/code/gate` | `[224,5120]` | BF16 contiguous text router rows and zero padding |
+| `router/code/bias` | `[224]` | FP32 contiguous text bias rows and zero padding |
+
+The audited `code` keep has widths `E` of 193–201 and 181 extra records (1,499,996,160
+encoded bytes). A physical slot below 192 names the core plane; otherwise subtract 192 to get
+its extra-plane index. The router lists unique source IDs in ascending order and includes every
+core expert. True width, not the padded projection stride, bounds the stable biased top six;
+only the six unbiased sqrt-softplus scores are normalized. DSpark is unchanged. Inactive
+records stay on disk. The startup planner funds all active durables before mirrors, on the
+qualifying static helper pair for `code` with extras on Hot. It rejects insufficient usable
+capacity rather than shrinking KV or spilling selected records to a host tail.
+
+`tools.convert.deepseek_v4_1_flash.pack_1214_delta` collects no data itself. It requires a
+1214 source-ID/recipe-bound candidate imatrix, packs only the introduced experts through the
+cal1 quantizer and codec map, and assembles the selected routers with chunked byte copies of
+the cal1 payloads, including a DSpark companion if present. The Engram tier is reused. SSD
+continuations are isolated by the selected numerical content; the whole superset digest is
+not a continuation identity. Expanded execution remains unqualified.
+
 ## 6. Layer inventory
 
 Every layer `L` stores, under `text/layers/L/`:

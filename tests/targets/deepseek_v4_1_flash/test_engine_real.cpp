@@ -1457,6 +1457,55 @@ void kv_tiers(const char* artifact, const char* engram) {
     }
 }
 
+void expert_profile_tiers(const char* artifact, const char* engram, ninfer::PrefillMode mode) {
+    const TemporaryDirectory directory(std::filesystem::temp_directory_path() /
+                                       ("deepseek-expert-profiles-" + std::to_string(::getpid())));
+    const TierPrompts prompts(1100);
+    auto options = tier_options(artifact, engram, directory.path, mode);
+    require(options.expert_helper_pcis.size() == 2, "expert profile test requires both helpers");
+    options.kv_capacity              = ninfer::KvCapacityPolicy::explicit_capacity(2'970'048);
+    options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
+    options.speculative.draft_tokens = 3;
+    options.expert_profile           = "cal1";
+    {
+        ninfer::Engine engine(options);
+        (void)run(engine, prompts.head, greedy(1), "cal1 SSD frontier");
+        (void)run(engine, prompts.checkpoint_prompt, greedy(300), "cal1 SSD checkpoint");
+    }
+    options.expert_profile = "code";
+    Tokens frontier, checkpoint;
+    {
+        ninfer::Engine engine(options);
+        const auto zero = run(engine, prompts.whole, greedy(kShortOutputs), "code after cal1");
+        require(zero.reused_prompt_tokens == 0, "code restored a cal1 frontier");
+        frontier = zero.generated_token_ids;
+        const auto turn =
+            run(engine, prompts.checkpoint_prompt, greedy(kShortOutputs), "code after cal1 turn");
+        require(turn.reused_prompt_tokens == 0, "code restored a cal1 checkpoint");
+        checkpoint = turn.generated_token_ids;
+        (void)run(engine, prompts.checkpoint_prompt, greedy(300), "code SSD checkpoint");
+        (void)run(engine, prompts.head, greedy(1), "code SSD frontier");
+    }
+    {
+        ninfer::Engine engine(options);
+        const auto resumed =
+            run(engine, prompts.whole, greedy(kShortOutputs), "code SSD frontier restore");
+        const auto regenerated = run(engine, prompts.checkpoint_prompt, greedy(kShortOutputs),
+                                     "code SSD checkpoint restore");
+        require_host_reuse(resumed, ninfer::PrefixReuseSource::HostDisk,
+                           ninfer::PrefixReusePath::AppendAtFrontier, TierPrompts::kBoundary,
+                           "same-profile frontier restore");
+        require_host_reuse(regenerated, ninfer::PrefixReuseSource::HostDisk,
+                           ninfer::PrefixReusePath::RestoreTurnCheckpoint, TierPrompts::kBoundary,
+                           "same-profile checkpoint restore");
+        if (mode == ninfer::PrefillMode::Full) {
+            require_equal(resumed.generated_token_ids, frontier, "code resumed vs cold frontier");
+            require_equal(regenerated.generated_token_ids, checkpoint,
+                          "code resumed vs cold checkpoint");
+        }
+    }
+}
+
 // DSpark Engine options: adaptive drafting under a K5 ceiling.
 ninfer::EngineOptions dspark_options(const char* artifact, const char* engram,
                                      ninfer::PrefillMode mode = ninfer::PrefillMode::Full) {
@@ -1644,17 +1693,27 @@ int main(int argc, char** argv) {
                                   std::string_view(argv[3]) == "replay";
     const bool tiers            = (argc == 2 || replay_suite) && mode == "--kv-tiers";
     const bool prefill_mode     = (argc == 2 || replay_suite) && mode == "--prefill";
+    const bool profile_tiers    = (argc == 2 || replay_suite) && mode == "--expert-profiles";
     const bool logprob_mode     = argc == 2 && mode == "--dspark-logprobs";
     const bool telemetry_mode   = argc == 3 && mode == "--telemetry";
     const bool replay_mode =
         argc == 3 && mode == "--prefill-mode" && std::string_view(argv[2]) == "replay";
-    if (argc > 1 && !tiers && !prefill_mode && !logprob_mode && !telemetry_mode && !replay_mode) {
+    if (argc > 1 && !tiers && !prefill_mode && !logprob_mode && !telemetry_mode && !replay_mode &&
+        !profile_tiers) {
         std::cerr << "usage: " << argv[0]
-                  << " [(--kv-tiers | --prefill) [--prefill-mode replay] | --dspark-logprobs |"
+                  << " [(--kv-tiers | --prefill | --expert-profiles) [--prefill-mode replay] | "
+                     "--dspark-logprobs |"
                      " --telemetry DIR | --prefill-mode replay]\n";
         return 2;
     }
     try {
+        if (profile_tiers) {
+            expert_profile_tiers(artifact, engram,
+                                 replay_suite ? ninfer::PrefillMode::DecoderReplay
+                                              : ninfer::PrefillMode::Full);
+            std::cout << "PASS\n";
+            return 0;
+        }
         if (tiers || logprob_mode || telemetry_mode || replay_mode) {
             if (tiers && replay_suite) { replay_tiers(artifact, engram); }
             if (tiers && !replay_suite) { kv_tiers(artifact, engram); }
