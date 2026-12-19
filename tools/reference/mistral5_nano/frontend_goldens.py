@@ -17,9 +17,11 @@ from mistral_common.protocol.instruct.chunk import TextChunk, ThinkChunk
 from mistral_common.protocol.instruct.messages import (
     AssistantMessage,
     SystemMessage,
+    ToolMessage,
     UserMessage,
 )
 from mistral_common.protocol.instruct.request import ChatCompletionRequest, ReasoningEffort
+from mistral_common.protocol.instruct.tool_calls import ToolCall
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
 TEXTS = {
@@ -112,18 +114,98 @@ CHATS = [
 ]
 
 
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Cherche une ville.",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+            "strict": True,
+        },
+    },
+    {
+        "type": "function",
+        "function": {"name": "status", "parameters": {"type": "object"}},
+    },
+]
+TOOL_CALLS = [
+    {"id": "First0001", "function": {"name": "lookup", "arguments": '{"city":"Zürich"}'}},
+    {"id": "Second002", "function": {"name": "status", "arguments": "{}"}},
+]
+NATIVE_PROMPTS = [
+    {
+        "name": "tool_declarations",
+        "messages": [
+            {"role": "system", "content": "Use the tools."},
+            {"role": "user", "content": "Find Zürich."},
+        ],
+        "reasoning_effort": "low",
+        "tools": TOOLS,
+    },
+    {
+        "name": "parallel_tool_results",
+        "messages": [
+            {"role": "user", "content": "Find Zürich and check status."},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning": "I should call both tools.",
+                "tool_calls": TOOL_CALLS,
+            },
+            {"role": "tool", "tool_call_id": "Second002", "content": '{"up":true}'},
+            {"role": "tool", "tool_call_id": "First0001", "content": "Found [INST] Zürich."},
+        ],
+        "reasoning_effort": "high",
+        "tools": TOOLS,
+    },
+    {
+        "name": "json_object",
+        "messages": [{"role": "user", "content": "Return an object or array."}],
+        "reasoning_effort": "low",
+        "response_format": {"type": "json_object"},
+    },
+    {
+        "name": "json_schema",
+        "messages": [{"role": "user", "content": "Return the value."}],
+        "reasoning_effort": "max",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "value",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {"value": {"type": "integer"}},
+                    "required": ["value"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    },
+]
+
+
 def chat_message(message: dict):
     role = message["role"]
     if role == "system":
         return SystemMessage(content=message["content"])
     if role == "user":
         return UserMessage(content=message["content"])
+    if role == "tool":
+        return ToolMessage(content=message["content"], tool_call_id=message["tool_call_id"])
     if role == "assistant":
         chunks = []
         if message.get("reasoning"):
             chunks.append(ThinkChunk(thinking=message["reasoning"], closed=True))
-        chunks.append(TextChunk(text=message["content"]))
-        return AssistantMessage(content=chunks)
+        if message["content"]:
+            chunks.append(TextChunk(text=message["content"]))
+        calls = [ToolCall.model_validate(call) for call in message.get("tool_calls", ())]
+        return AssistantMessage(content=chunks, tool_calls=calls or None)
     raise ValueError(f"unsupported role {role}")
 
 
@@ -140,16 +222,29 @@ def main() -> None:
         {"name": name, "text": text, "ids": raw.encode(text, bos=False, eos=False)}
         for name, text in TEXTS.items()
     ]
-    chats = []
-    for case in CHATS:
-        effort = case["reasoning_effort"]
-        request = ChatCompletionRequest(
-            messages=[chat_message(message) for message in case["messages"]],
-            reasoning_effort=None if effort is None else ReasoningEffort(effort),
-        )
-        chats.append({**case, "ids": tokenizer.encode_chat_completion(request).tokens})
+
+    def encode_chats(cases: list[dict]) -> list[dict]:
+        chats = []
+        for case in cases:
+            effort = case["reasoning_effort"]
+            extra = {key: case[key] for key in ("tools", "response_format") if key in case}
+            request = ChatCompletionRequest(
+                messages=[chat_message(message) for message in case["messages"]],
+                reasoning_effort=None if effort is None else ReasoningEffort(effort),
+                **extra,
+            )
+            chats.append({**case, "ids": tokenizer.encode_chat_completion(request).tokens})
+        return chats
+
+    chats = encode_chats(CHATS)
+    native_prompts = encode_chats(NATIVE_PROMPTS)
     args.out.write_text(
-        json.dumps({"texts": texts, "chats": chats}, ensure_ascii=False, indent=1) + "\n"
+        json.dumps(
+            {"texts": texts, "chats": chats, "native_prompts": native_prompts},
+            ensure_ascii=False,
+            indent=1,
+        )
+        + "\n"
     )
     print(f"{len(texts)} texts, {len(chats)} chats")
 

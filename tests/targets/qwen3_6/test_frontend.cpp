@@ -1400,6 +1400,66 @@ int test_mistral5_frontend_goldens() {
                           "Mistral 5 count_tokens diverged from the golden");
     }
 
+    const auto mistral_template = fi::CompiledChatTemplate::mistral_v15();
+    const fi::Tokenizer prompt_tokenizer(
+        fi::TekkenResources{.tekken_json = tekken},
+        fi::TokenizerOptions{.literal_spans = mistral_template.literal_span_tokenization()});
+    for (const auto& golden : goldens.at("native_prompts")) {
+        std::vector<fi::ChatMessage> messages;
+        for (const auto& item : golden.at("messages")) {
+            const std::string role    = item.at("role").get<std::string>();
+            auto message              = chat_message(role == "system" ? ninfer::ChatRole::System
+                                                     : role == "user" ? ninfer::ChatRole::User
+                                                     : role == "tool" ? ninfer::ChatRole::Tool
+                                                                      : ninfer::ChatRole::Assistant,
+                                                     item.at("content").get<std::string>());
+            message.reasoning_content = item.value("reasoning", "");
+            message.tool_call_id      = item.value("tool_call_id", "");
+            if (item.contains("tool_calls")) {
+                for (const auto& call : item.at("tool_calls")) {
+                    const auto& function = call.at("function");
+                    message.tool_calls.push_back(
+                        {.id             = call.at("id").get<std::string>(),
+                         .name           = function.at("name").get<std::string>(),
+                         .arguments_json = function.at("arguments").get<std::string>()});
+                }
+            }
+            messages.push_back(std::move(message));
+        }
+        fi::ChatRenderOptions options;
+        const auto& effort       = golden.at("reasoning_effort");
+        options.reasoning_effort = effort == "low"   ? ninfer::ReasoningEffort::Low
+                                   : effort == "max" ? ninfer::ReasoningEffort::Max
+                                                     : ninfer::ReasoningEffort::High;
+        if (golden.contains("tools")) {
+            for (const auto& tool : golden.at("tools")) {
+                options.tool_jsons.push_back(tool.dump());
+            }
+        }
+        if (golden.contains("response_format")) {
+            const auto& format = golden.at("response_format");
+            if (format.at("type") == "json_schema") {
+                options.output_constraint = ninfer::OutputConstraint{
+                    .kind   = ninfer::OutputConstraintKind::JsonSchema,
+                    .source = format.at("json_schema").at("schema").dump()};
+            } else {
+                options.output_constraint =
+                    ninfer::OutputConstraint{.kind = ninfer::OutputConstraintKind::JsonObject};
+            }
+        }
+        const auto rendered = mistral_template.render(messages, options);
+        const auto ids      = prompt_tokenizer.encode(rendered.text, {}, rendered.literal_spans);
+        const auto expected = golden.at("ids").get<std::vector<ninfer::TokenId>>();
+        if (ids != expected) {
+            const auto difference =
+                std::mismatch(ids.begin(), ids.end(), expected.begin(), expected.end());
+            std::cerr << "Mistral native prompt " << golden.at("name").get<std::string>()
+                      << " differs from the reference at token " << difference.first - ids.begin()
+                      << " (" << ids.size() << " tokens vs " << expected.size() << ")\n";
+            ++failures;
+        }
+    }
+
     // The model opens reasoning with [THINK] (34) and closes it with [/THINK] (35); a repeated
     // [THINK] is absorbed, framing publishes no text, and answer whitespace after the close is
     // dropped. A framing transition ends its round.

@@ -913,7 +913,7 @@ void append_qwen4_content(RenderBuffer& out, const ChatMessage& message, bool tr
     }
 }
 
-OrderedJson parse_qwen4_json(std::string_view text, const char* what) {
+OrderedJson parse_chat_json(std::string_view text, const char* what) {
     try {
         return OrderedJson::parse(text);
     } catch (const OrderedJson::exception& error) {
@@ -925,7 +925,7 @@ OrderedJson parse_qwen4_json(std::string_view text, const char* what) {
 // "function": ...} declaration is kept whole, any other object with "function" keeps only that
 // member, and a bare function schema is wrapped.
 std::string qwen4_tool_schema(std::string_view tool_json) {
-    OrderedJson tool = parse_qwen4_json(tool_json, "tool declaration");
+    OrderedJson tool = parse_chat_json(tool_json, "tool declaration");
     if (!tool.is_object()) {
         throw std::invalid_argument("tool declaration must be a JSON object");
     }
@@ -956,7 +956,7 @@ std::string qwen4_tool_call_body(const ToolCall& call) {
     };
     const std::string_view arguments = python_strip(call.arguments_json);
     if (!arguments.empty()) {
-        const OrderedJson parsed = parse_qwen4_json(arguments, "tool call arguments");
+        const OrderedJson parsed = parse_chat_json(arguments, "tool call arguments");
         if (parsed.is_object()) {
             append_pairs(parsed);
         } else if (parsed.is_array()) {
@@ -1200,19 +1200,17 @@ std::vector<MistralChunk> aggregate_mistral_chunks(std::span<const ChatMessage* 
     return chunks;
 }
 
-// `[MODEL_SETTINGS]` JSON: the builder's reasoning effort, as Python's json.dumps writes the one
-// key. The format names low, high (its default) and max.
-std::string_view mistral_settings_json(const ChatRenderOptions& options) {
+std::string_view mistral_effort(const ChatRenderOptions& options) {
     if (!options.enable_thinking) {
         throw std::invalid_argument("the Mistral v15 prompt format cannot disable reasoning");
     }
     switch (options.reasoning_effort.value_or(ReasoningEffort::High)) {
     case ReasoningEffort::Low:
-        return R"({"reasoning_effort": "low"})";
+        return "low";
     case ReasoningEffort::High:
-        return R"({"reasoning_effort": "high"})";
+        return "high";
     case ReasoningEffort::Max:
-        return R"({"reasoning_effort": "max"})";
+        return "max";
     case ReasoningEffort::Medium:
     case ReasoningEffort::XHigh:
         break;
@@ -1221,17 +1219,87 @@ std::string_view mistral_settings_json(const ChatRenderOptions& options) {
         "the Mistral v15 prompt format supports reasoning effort low, high (the default) or max");
 }
 
+std::string mistral_settings_json(const ChatRenderOptions& options) {
+    // The reference sorts only top-level settings; schema property order stays intact.
+    auto settings = OrderedJson::object();
+    if (options.output_constraint &&
+        options.output_constraint->kind != OutputConstraintKind::Grammar) {
+        settings["json_schema"] =
+            options.output_constraint->kind == OutputConstraintKind::JsonSchema
+                ? parse_chat_json(options.output_constraint->source, "response schema")
+                : OrderedJson{{"anyOf", {{{"type", "object"}}, {{"type", "array"}}}}};
+    }
+    settings["reasoning_effort"] = mistral_effort(options);
+    return tojson_text(settings);
+}
+
+void render_mistral_tools(RenderBuffer& rendered, const std::vector<std::string>& declarations) {
+    if (declarations.empty()) { return; }
+    auto tools = OrderedJson::array();
+    for (const auto& declaration : declarations) {
+        auto tool = parse_chat_json(declaration, "tool declaration");
+        if (tool.contains("function")) { tool = OrderedJson(tool.at("function")); }
+        const auto description = tool.find("description");
+        const auto parameters  = tool.find("parameters");
+        // Match the model field order and defaults of mistral_common's Function.
+        tools.push_back(
+            {{"type", "function"},
+             {"function",
+              {{"name", tool.at("name")},
+               {"description", description == tool.end() || description->is_null() ? OrderedJson("")
+                                                                                   : *description},
+               {"parameters", parameters == tool.end() || parameters->is_null()
+                                  ? OrderedJson::object()
+                                  : *parameters}}}});
+    }
+    rendered.markup("[AVAILABLE_TOOLS]");
+    rendered.segment(tojson_text(tools));
+    rendered.markup("[/AVAILABLE_TOOLS]");
+}
+
+void render_mistral_tool_call(RenderBuffer& rendered, const ToolCall& call) {
+    rendered.markup("[TOOL_CALLS]");
+    rendered.segment(call.name);
+    rendered.markup("[ARGS]");
+    rendered.segment(tojson_text(parse_chat_json(call.arguments_json, "tool call arguments")));
+}
+
+void render_mistral_tool_results(RenderBuffer& rendered, std::vector<const ChatMessage*>& run,
+                                 const std::vector<std::string_view>& call_ids) {
+    const auto position = [&](const ChatMessage* message) {
+        return std::ranges::find(call_ids, message->tool_call_id) - call_ids.begin();
+    };
+    std::stable_sort(run.begin(), run.end(),
+                     [&](const ChatMessage* left, const ChatMessage* right) {
+                         return position(left) < position(right);
+                     });
+    for (const ChatMessage* message : run) {
+        if (message->tool_call_id.empty() ||
+            position(message) == static_cast<std::ptrdiff_t>(call_ids.size())) {
+            throw std::invalid_argument(
+                "a Mistral v15 tool result must name a preceding tool call");
+        }
+        rendered.markup("[TOOL_RESULTS]");
+        for (const auto& chunk : aggregate_mistral_chunks({&message, 1})) {
+            if (chunk.thinking) {
+                throw std::invalid_argument("a tool result cannot contain reasoning");
+            }
+            rendered.segment(chunk.text);
+        }
+        rendered.markup("[/TOOL_RESULTS]");
+    }
+}
+
 RenderedChat render_mistral_v15(const std::vector<ChatMessage>& messages,
                                 const ChatRenderOptions& options) {
     if (options.add_vision_id) {
         throw std::invalid_argument("the Mistral v15 prompt format has no media input");
     }
-    if (!options.tool_jsons.empty()) {
-        throw std::invalid_argument("the Mistral v15 prompt format does not support tools");
-    }
-    const std::string_view settings = mistral_settings_json(options);
-    if (options.add_generation_prompt && messages.back().role != ChatRole::User) {
-        throw std::invalid_argument("a Mistral v15 generation prompt must end with a user message");
+    const std::string settings = mistral_settings_json(options);
+    if (options.add_generation_prompt && messages.back().role != ChatRole::User &&
+        messages.back().role != ChatRole::Tool) {
+        throw std::invalid_argument("a Mistral v15 generation prompt must end with a user message "
+                                    "or tool result");
     }
 
     RenderBuffer rendered;
@@ -1239,6 +1307,7 @@ RenderedChat render_mistral_v15(const std::vector<ChatMessage>& messages,
     std::optional<std::size_t> system_prompt_end;
     bool leading_instructions = true;
     bool settings_written     = false;
+    std::vector<std::string_view> latest_call_ids;
     for (std::size_t begin = 0; begin < messages.size();) {
         const ChatRole role = messages[begin].role;
         if (is_instruction_role(role)) {
@@ -1257,21 +1326,22 @@ RenderedChat render_mistral_v15(const std::vector<ChatMessage>& messages,
             continue;
         }
         leading_instructions = false;
-        if (role != ChatRole::User && role != ChatRole::Assistant) {
-            throw std::invalid_argument("the Mistral v15 prompt format does not support tools");
-        }
-        std::size_t end = begin;
+        std::size_t end      = begin;
         std::vector<const ChatMessage*> run;
         while (end < messages.size() && messages[end].role == role) {
-            if (!messages[end].tool_calls.empty() || !messages[end].tool_call_id.empty()) {
-                throw std::invalid_argument("the Mistral v15 prompt format does not support tools");
-            }
             run.push_back(&messages[end]);
             ++end;
         }
+        if (role == ChatRole::Tool) {
+            render_mistral_tool_results(rendered, run, latest_call_ids);
+            begin = end;
+            continue;
+        }
         const std::vector<MistralChunk> chunks = aggregate_mistral_chunks(run);
+        latest_call_ids.clear();
         if (role == ChatRole::User) {
             if (!settings_written) {
+                render_mistral_tools(rendered, options.tool_jsons);
                 rendered.markup("[MODEL_SETTINGS]");
                 rendered.segment(settings);
                 rendered.markup("[/MODEL_SETTINGS]");
@@ -1285,6 +1355,12 @@ RenderedChat render_mistral_v15(const std::vector<ChatMessage>& messages,
                 if (chunk.thinking) { rendered.markup("[THINK]"); }
                 rendered.segment(chunk.text);
                 if (chunk.thinking) { rendered.markup("[/THINK]"); }
+            }
+            for (const ChatMessage* message : run) {
+                for (const ToolCall& call : message->tool_calls) {
+                    render_mistral_tool_call(rendered, call);
+                    latest_call_ids.push_back(call.id);
+                }
             }
             rendered.markup("</s>");
         }

@@ -88,6 +88,7 @@ struct ChatRenderOptions {
     std::optional<bool> preserve_thinking;
     bool add_vision_id = false;
     std::vector<std::string> tool_jsons;
+    std::optional<OutputConstraint> output_constraint;
 };
 
 struct RewriteCheckpointByteSpec {

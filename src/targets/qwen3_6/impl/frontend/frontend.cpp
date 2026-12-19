@@ -299,7 +299,8 @@ fi::ChatRenderOptions render_options(const PromptOptions& options) {
                                  .reasoning_effort      = options.reasoning_effort,
                                  .preserve_thinking     = options.preserve_thinking,
                                  .add_vision_id         = options.add_vision_id,
-                                 .tool_jsons            = options.tool_jsons};
+                                 .tool_jsons            = options.tool_jsons,
+                                 .output_constraint     = options.output_constraint};
 }
 
 std::uint32_t checked_token_count(std::size_t count) {
