@@ -1,26 +1,7 @@
-import json
-
 import numpy as np
 import pytest
 from max_confirmation import check_bos, confirms_massive_activation
 from max_gpu import admission
-from max_progress import receipt_progress
-
-
-def test_replay_progress_requires_new_complete_receipts_on_either_arm(tmp_path):
-    progress = receipt_progress(tmp_path)
-    (gate := tmp_path / "gate").mkdir()
-    seed = (875 << 24) + 1
-    candidate = gate / f"candidate-{seed}.json"
-    candidate.write_text(f'{{"seed":{seed}')
-    assert not progress()
-    candidate.write_text(json.dumps({"seed": seed}) + "\n")
-    assert progress()
-    candidate.touch()
-    assert not progress()
-    (gate / f"cal1-{seed}.json").write_text(json.dumps({"seed": seed}) + "\n")
-    assert progress()
-    assert not progress()
 
 
 def test_confirmation_requires_collapse_only_in_the_minus_arm():

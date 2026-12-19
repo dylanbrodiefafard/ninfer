@@ -1,6 +1,7 @@
 """Run hardware numerics, production identity, speed and smoke inside the max runner."""
 
 import argparse
+import hashlib
 import http.client
 import json
 import os
@@ -11,11 +12,13 @@ import signal
 import socket
 import subprocess as sp
 import sys
+import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 sys.path.insert(0, "/repo/out/tmp-vw")
+import max_leak as leak
 import stage1_gpu as gpu
 import stage2_served as served
 
@@ -44,10 +47,16 @@ def ready(process, tag):
 
 
 @contextmanager
-def serve(command, tag, *, debugger_pid=None, priority=None):
-    path = gpu.WORK / f"{tag}.server.log"
-    gpu.note()
-    with path.open("x") as log, sp.Popen(command, stdout=log, stderr=sp.STDOUT) as job:
+def serve(command, tag, *, debugger_pid=None, priority=None, private_dir=None):
+    with ExitStack() as stack:
+        if private_dir is None:
+            path = gpu.WORK / f"{tag}.server.log"
+            log = stack.enter_context(path.open("x"))
+        else:
+            log = stack.enter_context(tempfile.TemporaryFile(dir=private_dir))
+            path = Path(f"/proc/self/fd/{log.fileno()}")
+        job = stack.enter_context(sp.Popen(command, stdout=log, stderr=sp.STDOUT))
+        gpu.note()
         try:
             ready(job, tag)
             gpu.verify_helper_roles(path)
@@ -140,10 +149,10 @@ def admission(log, placement, frozen):
 
 
 @contextmanager
-def speed_server(profile, engram, tag, *, frozen=None):
+def speed_server(profile, engram, tag, *, frozen=None, private_dir=None):
     adjustment = gpu.SERVER_NICE - os.getpriority(os.PRIO_PROCESS, 0)
     command = ["nice", "-n", str(adjustment), *gpu.server_command(profile, engram)]
-    with serve(command, tag, priority=gpu.SERVER_NICE) as path:
+    with serve(command, tag, priority=gpu.SERVER_NICE, private_dir=private_dir) as path:
         log = path.read_text()
         ids = unique_match(
             r"deepseek expert placement owner=([0-9a-f]{16}) hot=([0-9a-f]{16}) cold=([0-9a-f]{16})",
@@ -413,12 +422,74 @@ def dry_run(step, require_gdb):
             sp.run(["gdb", "--nx", "--batch", "-ex", "python print(1)"], check=True)
         elif shutil.which("gdb") is None:
             print("Step 3 requires an approved runner image with Python-enabled GDB.")
+    if step == 5:
+        from tools.reference.deepseek_v4_1_flash import leak_gate_1214 as capture
+
+        gpu.need(capture.MAX_TOKENS == leak.LEAK_CAP, "capture cap differs from gate cap")
+        capture.dry_run(capture.token_ids(Path("/input/tokenizer.json")))
+        print("Offline leak/loop schedule:", leak.BLOCKS, flush=True)
     command = gpu.server_command("decomp", "/input/engram")
     help_text = sp.check_output([command[0], "--help"], text=True)
     gpu.need(
         {s for s in command[2:] if s.startswith("--")} <= set(re.findall(r"--[\w-]+", help_text)),
         "server lacks a production-geometry A/B option",
     )
+
+
+def settle_loop():
+    # A deadline closes the client socket, but cancellation must settle before the next S37 trial.
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        with gpu.request("/metrics.json", timeout=3) as response:
+            scheduler = json.load(response)["scheduler"]
+        if scheduler["running"] == scheduler["waiting"] == 0:
+            return
+        time.sleep(0.25)
+    raise RuntimeError("loop trial did not settle")
+
+
+def leak_block(args):
+    from tools.reference.deepseek_v4_1_flash import leak_gate_1214 as capture
+
+    try:
+        index = args.block
+        arm, _ = leak.BLOCKS[index]
+        request, loops = leak.inputs(
+            args.request, args.request_sha256, args.loop_panel, args.loop_panel_sha256
+        )
+        vocabulary = capture.token_ids(Path("/input/tokenizer.json"))
+        with (BUILD / "apps/ninfer-serve").open("rb") as binary:
+            build = hashlib.file_digest(binary, "sha256").hexdigest()
+        prefix = leak.read_prefix(args.leak_out)
+        gpu.need(len(prefix) == index, "unexpected existing block")
+        gpu.need(not prefix or prefix[0]["server_sha256"] == build, "server build changed")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", gpu.PORT))
+        with speed_server(arm, args.engram, f"leak-{index}", private_dir=args.leak_out) as (
+            _,
+            placement,
+        ):
+            gpu.need(
+                all(row["placement"] == placement for row in prefix if row["arm"] == arm),
+                "placement changed within an arm",
+            )
+            leak_rows, loop_rows = leak.collect(
+                index, gpu.PORT, request, loops, capture, vocabulary, gpu.note, settle_loop
+            )
+        leak.write_seal(
+            leak.seal_path(args.leak_out, index),
+            dict(
+                block=index,
+                arm=arm,
+                placement=placement,
+                server_sha256=build,
+                leak=leak_rows,
+                loop=loop_rows,
+            ),
+        )
+    except Exception:
+        # HTTP/JSON exceptions may contain private payload bytes. Server output is unlinked.
+        raise RuntimeError("private leak/loop block failed; no payload logged") from None
 
 
 def main():
@@ -433,11 +504,12 @@ def main():
     parser.add_argument("--prod-kv", type=int, default=KV)
     parser.add_argument("--cal1-kv", type=int, default=KV)
     parser.add_argument("--port", type=int, default=gpu.PORT)
-    parser.add_argument("--control-port", type=int)
+    parser.add_argument("--block", type=int, choices=range(len(leak.BLOCKS)))
     parser.add_argument("--request", type=Path)
     parser.add_argument("--request-sha256")
+    parser.add_argument("--loop-panel", type=Path)
+    parser.add_argument("--loop-panel-sha256")
     parser.add_argument("--leak-out", type=Path)
-    parser.add_argument("--client-python", type=Path)
     args = parser.parse_args()
     gpu.PORT = args.port
     if args.dry_run:
@@ -454,33 +526,7 @@ def main():
             sampled_smoke=True,
         )
     else:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", gpu.PORT))
-        with speed_server("decomp", args.engram, "leak"):
-            command = [
-                args.client_python,
-                "-m",
-                "tools.reference.deepseek_v4_1_flash.leak_gate_1214",
-                "--tokenizer",
-                "/input/tokenizer.json",
-                "--request",
-                args.request,
-                "--request-sha256",
-                args.request_sha256,
-                "--candidate-port",
-                str(gpu.PORT),
-                "--cal1-port",
-                str(args.control_port),
-                "--width",
-                "8",
-                "--timeout",
-                "180",
-                "--deadline",
-                "10800",
-            ]
-            env = os.environ | {"PYTHONPATH": "/turnctl"}
-            gpu.run(*command, "--preflight", "--out", args.leak_out / "preflight", env=env)
-            gpu.run(*command, "--out", args.leak_out / "gate", env=env)
+        leak_block(args)
 
 
 if __name__ == "__main__":

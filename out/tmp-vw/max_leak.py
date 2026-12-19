@@ -1,0 +1,330 @@
+"""Single-host ABBA schedule, private block receipts, and paired leak/loop scores."""
+
+import hashlib
+import http.client
+import itertools
+import json
+import os
+import re
+import signal
+import tempfile
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from math import comb
+
+FIRST_SEED = 875 << 24
+LEAK_CAP = 6144
+LOOP_CAP = 65536
+MAX_CONTEXT = 262144
+WIDTH = 8
+BLOCK_ESTIMATE = 25 * 60
+BLOCK_CAP = 3 * BLOCK_ESTIMATE
+STALL = 20 * 60
+BLOCKS = (("decomp", 0), ("cal1", 0), ("cal1", 1), ("decomp", 1))
+ORIGINAL_SEEDS = (2026121605, 2026121602, 2026121603)
+LOOP_TRIALS = tuple(
+    (fixture, original if extra is None else extra, 320 if extra is None else 115)
+    for extra in (None, 2026121901, 2026121902)
+    for fixture, original in enumerate(ORIGINAL_SEEDS)
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def schedule(group):
+    return range(FIRST_SEED + 1 + 50 * group, FIRST_SEED + 51 + 50 * group)
+
+
+def loop_indices(group):
+    # Spread the original (long-deadline) trials across both matched groups.
+    return range(group, len(LOOP_TRIALS), 2)
+
+
+def approved_json(path, digest):
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == digest, "approved replay input digest mismatch")
+    return json.loads(raw)
+
+
+def inputs(request, request_sha, panel, panel_sha):
+    try:
+        leak = approved_json(request, request_sha)
+        require(
+            len(leak["messages"]) == 82 and len(leak["tools"]) == 9,
+            "expected the approved 875 projection",
+        )
+        loops = approved_json(panel, panel_sha)
+        require(len(loops) == len(ORIGINAL_SEEDS), "expected three S37 fixtures")
+        for fixture, item in enumerate(loops):
+            prompt_tokens = item["prompt_tokens"]
+            require(
+                type(prompt_tokens) is int
+                and 0 < prompt_tokens <= MAX_CONTEXT - LOOP_CAP
+                and item["fixture"] == fixture
+                and item["request"].get("reasoning_effort") == "xhigh"
+                and item["request"]["messages"],
+                "invalid S37 fixture or max-profile context overflow",
+            )
+        return leak, loops
+    except Exception:
+        raise RuntimeError("invalid approved private replay input") from None
+
+
+def body(request, seed, cap, *, alternatives):
+    result = dict(
+        request,
+        model="deepseek",
+        seed=seed,
+        n=1,
+        stream=True,
+        stream_options={"include_usage": True},
+        max_tokens=cap,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=0,
+        logprobs=True,
+        top_logprobs=alternatives,
+    )
+    result.pop("max_completion_tokens", None)
+    return result
+
+
+def repetition(text, complete):
+    """S37 counts 20 consecutive normalized lines or 10 matching paragraphs."""
+
+    def normalize(value):
+        return " ".join(re.sub(r"\d+", "#", value).split())
+
+    lines = text.splitlines(keepends=True)
+    if lines and not complete and lines[-1][-1] not in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029":
+        lines.pop()
+    keys = filter(None, map(normalize, lines))
+    if any(sum(1 for _ in run) >= 20 for _, run in itertools.groupby(keys)):
+        return True
+    paragraphs = re.split(r"\n[^\S\n]*\n", text)
+    if not complete:
+        paragraphs.pop()
+    return any(n >= 10 for n in Counter(filter(None, map(normalize, paragraphs))).values())
+
+
+class TrialDeadline(Exception):
+    pass
+
+
+def alarm(_signal, _frame):
+    raise TrialDeadline
+
+
+def loop_sample(port, request, prompt_tokens, seconds):
+    """Retain partial evidence at the S37 deadline, never the streamed text."""
+    channels = {"content": [], "reasoning_content": []}
+    finish = usage = None
+    complete = False
+    connection = http.client.HTTPConnection("127.0.0.1", port)
+    previous = signal.signal(signal.SIGALRM, alarm)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        connection.request(
+            "POST",
+            "/v1/chat/completions",
+            json.dumps(request),
+            {"Content-Type": "application/json"},
+        )
+        with connection.getresponse() as response:
+            require(response.status == 200, "loop request rejected")
+            for line in response:
+                if not line.startswith(b"data:"):
+                    continue
+                if line[5:].strip() == b"[DONE]":
+                    complete = True
+                    break
+                event = json.loads(line[5:])
+                require("error" not in event, "loop stream reported an error")
+                if event.get("usage") is not None:
+                    require(usage is None, "duplicate loop usage")
+                    usage = event["usage"]
+                for choice in event["choices"]:
+                    require(choice["index"] == 0 and finish is None, "invalid loop choice")
+                    for channel, parts in channels.items():
+                        if text := choice["delta"].get(channel):
+                            parts.append(text)
+                    finish = choice.get("finish_reason")
+            require(complete, "loop stream missing terminator")
+    except TrialDeadline:
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        connection.close()
+    if complete:
+        require(
+            finish in ("stop", "length", "tool_calls")
+            and usage is not None
+            and usage["prompt_tokens"] == prompt_tokens
+            and 0 <= usage["completion_tokens"] <= LOOP_CAP,
+            "invalid loop finish or usage",
+        )
+    repeated = any(repetition("".join(parts), complete) for parts in channels.values())
+    cap_hit = complete and finish == "length" and usage["completion_tokens"] == LOOP_CAP
+    return dict(
+        repeated=int(repeated),
+        cap_hit=int(cap_hit),
+        deadline=int(not complete),
+        outcome=1 if repeated or cap_hit else (0 if complete else None),
+        completion_tokens=usage["completion_tokens"] if complete else None,
+    )
+
+
+def collect(index, port, request, loops, capture, vocabulary, progress, settle):
+    _, group = BLOCKS[index]
+
+    def leak(seed):
+        return dict(
+            capture.sample(
+                port,
+                body(request, seed, LEAK_CAP, alternatives=20),
+                vocabulary,
+                capture.PROMPT_TOKENS,
+                180,
+                time.monotonic() + BLOCK_CAP,
+            ),
+            seed=seed,
+        )
+
+    warmup = leak(FIRST_SEED + 101 * group)
+    require(warmup["content_ids"], "streaming preflight did not capture visible tokens")
+    progress()
+    seeds = list(schedule(group))
+    rows = []
+    with ThreadPoolExecutor(max_workers=WIDTH) as pool:
+        for start in range(0, len(seeds), WIDTH):
+            futures = [pool.submit(leak, seed) for seed in seeds[start : start + WIDTH]]
+            for future in as_completed(futures):
+                rows.append(future.result())
+                progress()
+    loop_rows = []
+    for i in loop_indices(group):
+        fixture, seed, seconds = LOOP_TRIALS[i]
+        item = loops[fixture]
+        row = loop_sample(
+            port,
+            body(item["request"], seed, LOOP_CAP, alternatives=0),
+            item["prompt_tokens"],
+            seconds,
+        )
+        settle()
+        loop_rows.append(dict(row, trial=i, seed=seed))
+        progress()
+    return sorted(rows, key=lambda row: row["seed"]), loop_rows
+
+
+def write_seal(path, data):
+    """Publish complete numeric results atomically after the server has stopped."""
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        staged = stream.name
+        json.dump(data, stream, allow_nan=False, separators=(",", ":"))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(staged, path)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def seal_path(root, index):
+    return root / f"block-{index + 1:02d}.json"
+
+
+def read_prefix(root):
+    prefix = []
+    for index, (arm, group) in enumerate(BLOCKS):
+        path = seal_path(root, index)
+        if not path.exists():
+            continue
+        row = json.loads(path.read_bytes())
+        require(
+            index == len(prefix)
+            and row["block"] == index
+            and row["arm"] == arm
+            and [x["seed"] for x in row["leak"]] == list(schedule(group))
+            and [(x["trial"], x["seed"]) for x in row["loop"]]
+            == [(i, LOOP_TRIALS[i][1]) for i in loop_indices(group)],
+            "invalid sealed ABBA block or missing predecessor",
+        )
+        prefix.append(row)
+    require(len({row["server_sha256"] for row in prefix}) <= 1, "server build changed")
+    for arm in ("decomp", "cal1"):
+        require(
+            len({row["placement"] for row in prefix if row["arm"] == arm}) <= 1,
+            "placement changed within an arm",
+        )
+    return prefix
+
+
+def paired(candidate, control):
+    require(candidate.keys() == control.keys(), "unmatched replay requests")
+    counts = Counter((candidate[k], control[k]) for k in candidate)
+    a, b = counts[1, 0], counts[0, 1]
+    n = a + b
+    return dict(
+        both_flagged=counts[1, 1],
+        neither=counts[0, 0],
+        candidate_only=a,
+        cal1_only=b,
+        candidate_censored=sum(x is None for x in candidate.values()),
+        cal1_censored=sum(x is None for x in control.values()),
+        censored_pairs=sum(count for pair, count in counts.items() if None in pair),
+        mcnemar_exact_p=min(1.0, 2 * sum(comb(n, i) for i in range(min(a, b) + 1)) / 2**n),
+    )
+
+
+def report(blocks):
+    require(len(blocks) == len(BLOCKS), "incomplete ABBA comparison")
+
+    def outcomes(arm, panel, key, score):
+        return {
+            row[key]: score(row) for block in blocks if block["arm"] == arm for row in block[panel]
+        }
+
+    candidate, cal1 = (
+        outcomes(arm, "leak", "seed", lambda r: r["failure"]) for arm in ("decomp", "cal1")
+    )
+    tools = [
+        sum(outcomes(arm, "leak", "seed", lambda r: r["finish"] == 2).values())
+        for arm in ("decomp", "cal1")
+    ]
+    status = (
+        "inconclusive"
+        if sum(cal1.values()) < 3
+        else ("pass" if sum(candidate.values()) <= 1 and tools[0] >= tools[1] - 5 else "fail")
+    )
+    loop_a, loop_b = (
+        outcomes(arm, "loop", "trial", lambda r: r["outcome"]) for arm in ("decomp", "cal1")
+    )
+    return dict(
+        status=status,
+        leak=dict(
+            pairs=len(candidate),
+            decomp_failed=sum(candidate.values()),
+            cal1_failed=sum(cal1.values()),
+            decomp_tools=tools[0],
+            cal1_tools=tools[1],
+            **paired(candidate, cal1),
+        ),
+        loop=dict(
+            trials=len(loop_a),
+            decomp_flagged=sum(x == 1 for x in loop_a.values()),
+            cal1_flagged=sum(x == 1 for x in loop_b.values()),
+            historical_cal1_flagged=0,
+            historical_1017_flagged=2,
+            historical_trials=9,
+            **paired(loop_a, loop_b),
+        ),
+    )

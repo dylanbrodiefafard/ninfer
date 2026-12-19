@@ -272,7 +272,7 @@ class Supervisor:
         self.measurement = None
         self.deadline = time.monotonic() + 3 * (estimate or ESTIMATES[step - 1])
         self.stall = stall or STALLS[step - 1]
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, self.cancel)
 
     def cancel(self, signum, frame):
@@ -298,13 +298,12 @@ class Supervisor:
             fds.append(fd)
         return fds
 
-    def run(
-        self, args, fds, *, env=None, progress=None, completed=None, stdout=None, container=False
-    ):
+    def run(self, args, fds, *, env=None, progress=None, stdout=None, container=False, cap=None):
         from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
         self.check()
         last = time.monotonic()
+        deadline = None if cap is None else last + cap
         milestones = (progress, self.work / "stage.log") if self.step == 2 else (progress,)
         stamps = {path: path.stat().st_mtime_ns for path in milestones if path and path.is_file()}
         identity = self.work / "container-id"
@@ -319,13 +318,12 @@ class Supervisor:
         try:
             while True:
                 self.check()
+                require(deadline is None or time.monotonic() < deadline, "block time cap reached")
                 for path in milestones:
                     if path and path.is_file():
                         stamp = path.stat().st_mtime_ns
                         if stamp != stamps.get(path):
                             stamps[path], last = stamp, time.monotonic()
-                if completed is not None and completed():
-                    last = time.monotonic()
                 require(time.monotonic() - last < self.stall, "workload stalled")
                 check_ram(20 * GIB)
                 if job.poll() is not None:

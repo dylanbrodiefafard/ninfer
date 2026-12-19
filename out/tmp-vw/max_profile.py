@@ -1,6 +1,7 @@
 """Reviewed 1214 max-profile campaign; dry runs never acquire GPU locks or use devices."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -9,8 +10,8 @@ import sys
 from contextlib import ExitStack, suppress
 from pathlib import Path
 
+import max_leak as leak
 from max_confirmation import selection_verdict
-from max_progress import receipt_progress
 from stage1 import (
     ENGRAM,
     GIB,
@@ -41,13 +42,12 @@ from stage1 import (
 BUILD = "/build/deepseek-1214-maxprofile"
 TURNCTL = WT.with_name("deepseek-1214-turnctl")
 PROD = ROOT / "models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-cal1-dspark.ninfer"
-ESTIMATES = (1800, 10_800, 21_600, 10_800, 21_600, 5400)
+ESTIMATES = (1800, 10_800, 21_600, 10_800, 21_600, len(leak.BLOCKS) * leak.BLOCK_ESTIMATE)
 MODE = {0: "step0", 1: "step1", 2: "step2", 3: "step3", 4: "step4", 5: "step4-leak"}
 PACK_ENV = f"{WT}:{LLAMA}:{LLAMA}/gguf-py"
 REFERENCE_ENV = f"{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
 HYBRID_ENV = f"{WT}:{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
 COLLECTOR = "calibrate_1214_max.py"
-LEAK_GATE = "tools.reference.deepseek_v4_1_flash.leak_gate_1214"
 
 
 def env(path, *, gpu=False):
@@ -108,23 +108,28 @@ def container(args, work, live):
             "-v",
             f"{work.parent / 'step1/freeze.json'}:/input/freeze.json:ro",
         ]
-    network = "none"
-    if args.step == 5 and live:
-        network = "host"  # Only the reviewed loopback control and local candidate are contacted.
+    if args.step == 5:
+        packages = MPY.parents[1] / "lib/python3.11/site-packages"
         mounts += [
             "-v",
             f"{TURNCTL}:/turnctl:ro",
-            "-e",
-            f"HOME={Path.home()}",
             "-v",
-            f"{MPY.parents[1]}:{MPY.parents[1]}:ro",
+            f"{packages}:/client-packages:ro",
+            "-e",
+            "PYTHONPATH=/turnctl:/repo:/client-packages",
             "-v",
             f"{SOURCE}/tokenizer.json:/input/tokenizer.json:ro",
-            "-v",
-            f"{args.request}:{args.request}:ro",
-            "-v",
-            f"{args.leak_out}:{args.leak_out}:rw",
         ]
+        if live:
+            # Private request bytes travel only over the isolated container's loopback.
+            mounts += [
+                "-v",
+                f"{args.request}:{args.request}:ro",
+                "-v",
+                f"{args.loop_panel}:{args.loop_panel}:ro",
+                "-v",
+                f"{args.leak_out}:{args.leak_out}:rw",
+            ]
     command = docker_command(
         work,
         args.step,
@@ -132,7 +137,6 @@ def container(args, work, live):
         build=BUILD,
         worker="max_gpu.py",
         mounts=mounts,
-        network=network,
         image=args.image,
         volume_subpath=Path(BUILD).name,
         speed_priority=True,
@@ -216,36 +220,8 @@ def preflight(args, work):
 
             for view in ("work", "decomp"):
                 panel_receipt(view)
-        if args.step == 5:
-            if args.dry_run:
-                sp.run(
-                    [MPY, "-m", LEAK_GATE, "--dry-run", "--tokenizer", SOURCE / "tokenizer.json"],
-                    env=env(str(TURNCTL)),
-                    cwd=TURNCTL,
-                    check=True,
-                )
-            else:
-                require(
-                    re.fullmatch(r"[a-f0-9]{64}", args.request_sha256 or ""),
-                    "supply the independently approved context-875 request SHA-256",
-                )
-                require(
-                    args.control_port
-                    and 1 <= args.control_port <= 65535
-                    and 1 <= args.port <= 65535
-                    and args.control_port != args.port,
-                    "supply distinct candidate and trusted concurrent cal1 loopback ports",
-                )
-                read_file(args.request)
-                read_file(args.control_receipt)
-                receipt = load(args.control_receipt)
-                require(
-                    receipt.get("profile") == "cal1"
-                    and receipt.get("request_sha256") == args.request_sha256
-                    and receipt.get("port") == args.control_port
-                    and receipt.get("verified_matching_settings") is True,
-                    "control receipt must attest to a dedicated matching cal1 arm",
-                )
+        if args.step == 5 and not args.dry_run:
+            leak.inputs(args.request, args.request_sha256, args.loop_panel, args.loop_panel_sha256)
 
 
 def freeze_inputs(args, work):
@@ -269,10 +245,73 @@ def freeze_inputs(args, work):
     )
 
 
+def leak_campaign(args, work, guard, watch, fds):
+    root = args.leak_out
+    root.mkdir(mode=0o700, exist_ok=True)
+    private_path(root)
+    # Bind resumes to the same inputs and measurement code without rereading the full weights.
+    config = dict(request_sha256=args.request_sha256, loop_panel_sha256=args.loop_panel_sha256)
+    for name, path in (("artifact", work.parent / "step2/superset.ninfer"), ("engram", ENGRAM)):
+        info = path.stat()
+        config[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    for path in (
+        HERE / "max_leak.py",
+        HERE / "max_gpu.py",
+        HERE / "stage1_gpu.py",
+        SOURCE / "tokenizer.json",
+        TURNCTL / "tools/reference/deepseek_v4_1_flash/leak_gate_1214.py",
+        TURNCTL / "tools/reference/deepseek_v4_1_flash/post_answer_deliberation.py",
+    ):
+        with path.open("rb") as stream:
+            config[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    binding = root / "inputs.json"
+    if binding.exists():
+        require(load(binding) == config, "sealed replay inputs changed; use a new campaign ID")
+    else:
+        require(not leak.read_prefix(root), "sealed blocks have no input binding")
+        leak.write_seal(binding, config)
+    prefix = leak.read_prefix(root)
+    if len(prefix) < len(leak.BLOCKS):
+        check_idle(watch, 25 * GIB)
+    for index in range(len(prefix), len(leak.BLOCKS)):
+        print(
+            f"Running ABBA block {index + 1}/{len(leak.BLOCKS)} ({leak.BLOCKS[index][0]})",
+            flush=True,
+        )
+        guard.run(
+            [
+                *container(args, work, True),
+                "--block",
+                str(index),
+                "--port",
+                str(args.port),
+                "--request",
+                str(args.request),
+                "--request-sha256",
+                args.request_sha256,
+                "--loop-panel",
+                str(args.loop_panel),
+                "--loop-panel-sha256",
+                args.loop_panel_sha256,
+                "--leak-out",
+                str(root),
+            ],
+            fds,
+            progress=work / "heartbeat",
+            container=True,
+            cap=leak.BLOCK_CAP,
+        )
+        require(len(leak.read_prefix(root)) == index + 1, "block exited without a seal")
+    result = leak.report(leak.read_prefix(root))
+    leak.write_seal(root / "summary.json", result)
+    print(json.dumps(result, sort_keys=True), flush=True)
+    require(result["status"] == "pass", f"leak gate {result['status']}")
+
+
 def execute(args, work):
     from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
-    guard = Supervisor(work, args.step, estimate=ESTIMATES[args.step], stall=1200)
+    guard = Supervisor(work, args.step, estimate=ESTIMATES[args.step], stall=leak.STALL)
     beat = work / "heartbeat"
     step1 = work.parent / "step1"
     confirmation = work.parent / "step0/screen.json"
@@ -313,6 +352,9 @@ def execute(args, work):
                 worker_name=COLLECTOR,
                 worker_inputs=list(map(str, frozen_args)),
             )
+            return
+        if args.step == 5:
+            leak_campaign(args, work, guard, watch, fds)
             return
         check_idle(watch, (45 if args.step == 0 else 25) * GIB)
         gpu_env = {watch.HEARTBEAT_ENV: str(beat)}
@@ -364,26 +406,7 @@ def execute(args, work):
                 env=env(HYBRID_ENV, gpu=True) | gpu_env,
             )
             return
-        completed = None
-        if args.step == 5:
-            args.leak_out.mkdir(mode=0o700)
-            (args.leak_out / "control.json").write_text(args.control_receipt.read_text())
-            command += [
-                "--port",
-                str(args.port),
-                "--control-port",
-                str(args.control_port),
-                "--request",
-                str(args.request),
-                "--request-sha256",
-                args.request_sha256,
-                "--leak-out",
-                str(args.leak_out),
-                "--client-python",
-                str(MPY),
-            ]
-            completed = receipt_progress(args.leak_out)
-        guard.run(command, fds, progress=beat, completed=completed, container=True)
+        guard.run(command, fds, progress=beat, container=True)
 
 
 def main():
@@ -405,10 +428,12 @@ def main():
     parser.add_argument("--attempt", type=int, default=1)
     parser.add_argument("--previous-attempt", type=int, default=1)
     parser.add_argument("--port", type=int, default=18077)
-    parser.add_argument("--control-port", type=int)
-    parser.add_argument("--control-receipt", type=Path)
     parser.add_argument("--request", type=Path, default=PRIVATE / "turnctl-replay/request-a.json")
     parser.add_argument("--request-sha256")
+    parser.add_argument(
+        "--loop-panel", type=Path, default=PRIVATE / "turnctl-replay/loop-panel.json"
+    )
+    parser.add_argument("--loop-panel-sha256")
     parser.add_argument("id")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", args.id):
@@ -427,8 +452,16 @@ def main():
             parser.error("step 0 requires the completed --ablation-watchdog watchdog.json")
         if args.step in (0, 1) and args.keep.name != "s-fill-protected.json":
             parser.error("steps 0 and 1 require the selector's s-fill-protected.json")
-        if args.step == 5 and args.control_receipt is None:
-            parser.error("step 4 leak needs a trusted control receipt and concurrent endpoint")
+        if args.step == 5 and (
+            not all(
+                re.fullmatch(r"[a-f0-9]{64}", digest or "")
+                for digest in (args.request_sha256, args.loop_panel_sha256)
+            )
+            or not 1 <= args.port <= 65535
+        ):
+            parser.error(
+                "step 4 leak needs both approved SHA-256 digests and a valid loopback port"
+            )
     os.umask(0o077)
     os.environ.update(
         GPU_OFF,
@@ -445,21 +478,25 @@ def main():
         args.step != 1 and args.hot_mirror_min_bytes
     ):
         parser.error("only step 1 freezes the Hot mirror floor; it must be nonnegative")
-    for name in ("control_receipt", "native_keep"):
-        if path := getattr(args, name):
-            setattr(args, name, private_path(path))
+    if args.native_keep:
+        args.native_keep = private_path(args.native_keep)
     if args.execute_reviewed and args.step == 5:
         args.request = private_path(args.request)
+        args.loop_panel = private_path(args.loop_panel)
     args.collection = PRIVATE / f"max-profile-{args.id}"
     campaign = HERE / "runs" / f"max-{args.id}"
-    suffix = "" if args.attempt == 1 else f"-attempt-{args.attempt}"
-    args.leak_out = PRIVATE / f"max-leak-{args.id}{suffix}"
+    args.leak_out = PRIVATE / f"max-leak-{args.id}-abba"
     work = campaign / step_name(args.step, args.attempt)
     if args.attempt != 1:
-        earlier = campaign / step_name(args.step, args.attempt - 1) / "verdict"
-        require(
-            earlier.is_file() and earlier.read_text() == "FAIL\n", "retry requires the prior FAIL"
+        prior = campaign / step_name(args.step, args.attempt - 1)
+        earlier = prior / "verdict"
+        # An uncatchable stop leaves no verdict. The GPU keeper still fences removal under locks.
+        retry = (
+            earlier.read_text() == "FAIL\n"
+            if earlier.is_file()
+            else args.step == 5 and prior.is_dir()
         )
+        require(retry, "retry requires a failed or interrupted prior attempt")
     if args.dry_run:
         require(not work.exists(), "step output already exists")
         # Preflight does not create a campaign directory, reserve GPUs, or open the leak request.
