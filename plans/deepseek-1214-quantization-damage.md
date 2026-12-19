@@ -290,6 +290,35 @@ Decisions (2026-12-19):
   - the gap decomposition (full / source-pruned / IQ experts / packed).
 - Run the CPU route census before the freeze.
 
+### Review coverage: scheduled for the evening of 2026-12-19 vs deferred
+
+**Scheduled for the evening.** Together these decide candidate 3:
+- the route census (item 4), complete;
+- the position-0 patch test (P0-1);
+- the row-0 and sink attention, and the full-vs-packed index-selected overlap, at the leak
+  decision points (P0-2);
+- the gap decomposition at the 3 leak continuations, plus more positions where feasible
+  (item 2, partial);
+- the running activation screen, as a hypothesis generator only (still on the old
+  thresholds).
+
+**Deferred**, in order. These must happen before any "everything found" claim:
+1. The full behavioural metric (item 1): at least 20 contexts and 200 decision positions, a
+   full-vs-full null arm, and reasoning-channel log probabilities captured in 4b.
+2. Behaviour-anchored attribution and verified add-back (item 5). This needs a backward path
+   in the reference forward.
+3. Rerun the screen with the replaced criteria (item 7): ‖Δ‖/‖update‖ for removal and
+   quantization, thresholds from a random-route null, top outlier channels. It must reproduce
+   14:199, 16:3, 18:350 and the 52.
+4. Long-context, tool-boundary and repeated-delimiter coverage (item 6).
+5. Dense tensors judged by function, including index top-k agreement (P1-3).
+6. The batched top-1 question under the 4b panel (P1-4).
+7. A turn-control importance-weighting A/B (P1-5), and the wider super-weight scan (P1-6).
+8. The completeness statement and stopping rule (item 8): an incident screen over at least
+   10 contexts with the precursor statistic.
+
+Candidate 3 ships, if it does, as a measured improvement, not as a completeness claim.
+
 ## Open items
 
 - Fantasy Life hosted-1214 holdout coverage check. Intake done: 127 runs, 89 functions, no
