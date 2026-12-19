@@ -325,6 +325,25 @@ Monday:
 
 Still deferred: full backward-pass attribution; greedy add-back stands in for it.
 
+**Route census result (`DIAG-C3-CENSUS.md`, 2026-12-19 evening).**
+- Data: the sealed full-model turn-control sweeps, 1.35 M rows. The step-1 collections hold
+  imatrix statistics only, not route rows.
+- It reproduces 14:199, 16:3 and 18:350 (BOS shares 0.83, 0.91, 0.84 on 99/99 BOS rows).
+- The literal rule flags 645 records (12.1 GB), so they are tiered:
+  - **Tier 1, 12 records, 226 MB:** each dominates 10 or more BOS, control-token or
+    decision rows. 9 are new: 0:16, 11:335, 16:375, 18:315, 19:316, 21:43, 23:315, 23:319 and
+    26:31.
+  - Tiers 2 and 3: content rows, mostly L27–39, at class rates of 0.16% or less. Not protected
+    on gate mass alone.
+- **Structural hole:** the row after an EOS input loses 0.40 of its gate mass on average (p99
+  0.98). 0:16 and 26:31 dominate all of those rows; 11:335, 23:315 and 16:375 dominate many.
+  The incident prompt has 36 EOS tokens.
+- 23:319 dominates 203 rows that predict the DSML opener.
+- **Decision:** candidate 3's protected additions are all 12 tier-1 records (packs W0 and W1).
+- Discovered while building the peak-link test: the 4b servers use replay prefill, so decoder
+  layers 20–39 never compute position 0, which reaches them only through layer 20's
+  compressed row 0. The peak-link test models this.
+
 Ordering constraint: the candidate 3 re-pack is disk-heavy and cannot overlap the reference
 forwards, which stream the 476 GB source from the same pool. It starts once the census and the
 add-back verdict fix the protected list.
