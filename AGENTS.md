@@ -178,8 +178,9 @@ contract; prefill interrupts at `--prefill-chunk` boundaries. It runs without CU
 MTP head is its only drafter (`--spec mtp`, the CLI/server default when the artifact holds it):
 chain-only K0–3 greedy drafts verified as one-hot proposals, adaptive by the shared online picker
 (Program-wide hop hazards with probe rounds) or fixed; the head's routed experts are a 29th routed
-layer of the same record bank and residency, and its attention rows are one more FP8 DSA plane set
-of the shared pool. A verification round is deferred: its lanes advance only when publication
+layer of the same record bank and residency, its attention rows are one more FP8 DSA plane set
+of the shared pool, and its draft steps read an NVFP4 copy of the output head while verification
+keeps the BF16 head. A verification round is deferred: its lanes advance only when publication
 resolves it, and a discarded round leaves them unchanged. Retained, RAM and SSD continuations
 include the pending MTP hidden state and the request's drafting evidence. Reasoning effort is
 low, high (its default) or max and cannot be disabled; tools, output constraints and Vision are

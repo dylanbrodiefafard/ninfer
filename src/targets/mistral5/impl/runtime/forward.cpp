@@ -669,7 +669,9 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
     const std::int32_t columns_count = width * rows;
 
     // Draft phase: step 0 runs the pending row with the anchor (the seed row), step i the previous
-    // step's normed output with its draft; each draft is the argmax of the BF16 head.
+    // step's normed output with its draft; each draft is the argmax of the NVFP4 draft head, which
+    // reads a quarter of the BF16 head's bytes. Verification scores the drafts with the BF16 head,
+    // so the draft head moves only the acceptance rate.
     Tensor drafts(drafts_.data, DType::I32, {std::max(k, 1), rows});
     if (k > 0) {
         Activations d = columns(rows);
@@ -702,7 +704,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             mtp_stem(inputs, tokens, pass, d);
             mtp_finish(pass, d, experts, inputs);
             Tensor logits = logits_.slice(1, 0, rows);
-            ops::bf16_projection(inputs, model_.head, logits, stream_);
+            ops::linear(inputs, model_.mtp.draft_head, logits, stream_);
             Tensor out(static_cast<std::int32_t*>(drafts.data) +
                            static_cast<std::ptrdiff_t>(step) * rows,
                        DType::I32, {rows});

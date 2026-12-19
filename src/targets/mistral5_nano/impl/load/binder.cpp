@@ -44,6 +44,18 @@ public:
         });
     }
 
+    // An NVFP4 matrix [rows,columns] read only through A16 routes, so it carries no activation
+    // divisor.
+    void nvfp4_matrix(const std::string& name, std::int32_t rows, std::int32_t columns,
+                      Weight& out) {
+        const ObjectHandle handle = artifact::bind_device_tensor(
+            binder_, name, NumericFormat::NVFP4, {u64(rows), u64(columns)});
+        const float divisor = artifact::nvfp4_weight_divisor(binder_, handle, rows, columns, name);
+        pending_.emplace_back([handle, rows, columns, divisor, &out](const auto& dense) {
+            out = artifact::materialized_nvfp4_weight(dense, handle, rows, columns, divisor, 0.0F);
+        });
+    }
+
     // A rank-one BF16 or FP32 tensor.
     void vector(const std::string& name, NumericFormat format, std::int32_t elements, Tensor& out) {
         const ObjectHandle handle =
@@ -186,6 +198,7 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     bindings.vector("mtp/moe/shortcut_norm", NumericFormat::BF16, kH, mtp.shortcut_norm);
     bind_moe(bindings, "mtp/moe", mtp.moe);
     bindings.vector("mtp/output_norm", NumericFormat::BF16, kH, mtp.output_norm);
+    bindings.nvfp4_matrix("mtp/draft_head", Geometry::vocab_rows, kH, mtp.draft_head);
 
     // Records are read from the file into their residency slots, not materialized.
     constexpr ops::MoeGeometry kMoe = Geometry::moe;

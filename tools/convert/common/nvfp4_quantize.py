@@ -19,6 +19,8 @@ ENCODER_PROFILE = "DFLASH2_NVFP4_MAXABS_TWOLEVEL_V2"
 _E2M1_MAX = 6.0
 _E4M3_MAX = 448.0
 _GROUP = 16
+# Rows quantized at a time: the nearest-code search materializes eight FP32 distances per value.
+_ROW_CHUNK = 4096
 _E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
@@ -55,21 +57,27 @@ def quantize_nvfp4_matrix(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
         if float(amax) == 0.0
         else ((_E2M1_MAX * _E4M3_MAX) / amax).clamp(min=torch.finfo(torch.float32).tiny)
     )
-    groups = source.view(rows, columns // _GROUP, _GROUP)
-    group_amax = groups.abs().amax(dim=-1)
-    scale_fp32 = (group_amax * divisor / _E2M1_MAX).clamp(min=0.0, max=_E4M3_MAX)
-    scale_e4m3 = scale_fp32.to(torch.float8_e4m3fn)
-    scale_words = scale_e4m3.view(torch.uint8).contiguous()
-    illegal = ((scale_words & 0x80) != 0) | (scale_words == 0x7F)
-    if bool(illegal.any()):
-        raise ValueError("NVFP4 encoder emitted a negative or NaN E4M3FN scale")
-    decoded = scale_e4m3.to(torch.float32)
-    safe = torch.where(decoded > 0, decoded, torch.ones_like(decoded))
-    quantized = groups * divisor / safe.unsqueeze(-1)
-    codes = _quantize_e2m1_codes(quantized)
-    packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
-    packed = packed.contiguous().cpu().reshape(rows, columns // 2)
-    return packed, scale_words.cpu().reshape(rows, columns // _GROUP), divisor.detach().cpu()
+    packed = torch.empty((rows, columns // 2), dtype=torch.uint8)
+    scale_words = torch.empty((rows, columns // _GROUP), dtype=torch.uint8)
+    # Every step after the matrix amax is row-local, so row chunks reproduce the whole-matrix words.
+    for begin in range(0, rows, _ROW_CHUNK):
+        end = min(rows, begin + _ROW_CHUNK)
+        groups = source[begin:end].view(end - begin, columns // _GROUP, _GROUP)
+        group_amax = groups.abs().amax(dim=-1)
+        scale_fp32 = (group_amax * divisor / _E2M1_MAX).clamp(min=0.0, max=_E4M3_MAX)
+        scale_e4m3 = scale_fp32.to(torch.float8_e4m3fn)
+        chunk_scales = scale_e4m3.view(torch.uint8).contiguous()
+        illegal = ((chunk_scales & 0x80) != 0) | (chunk_scales == 0x7F)
+        if bool(illegal.any()):
+            raise ValueError("NVFP4 encoder emitted a negative or NaN E4M3FN scale")
+        decoded = scale_e4m3.to(torch.float32)
+        safe = torch.where(decoded > 0, decoded, torch.ones_like(decoded))
+        quantized = groups * divisor / safe.unsqueeze(-1)
+        codes = _quantize_e2m1_codes(quantized)
+        chunk_packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
+        packed[begin:end] = chunk_packed.reshape(end - begin, columns // 2).cpu()
+        scale_words[begin:end] = chunk_scales.cpu()
+    return packed, scale_words, divisor.detach().cpu()
 
 
 def decode_nvfp4_logical(

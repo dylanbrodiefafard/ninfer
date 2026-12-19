@@ -56,11 +56,13 @@ BF16 = "BF16"
 FP32 = "FP32"
 MXFP8 = "FP8_E4M3FN_G32_UE8M0"
 MXFP4 = "E2M1G32_UE8M0"
+NVFP4 = "NVFP4"
 _LAYOUTS = {
     BF16: "contiguous-le-v1",
     FP32: "contiguous-le-v1",
     MXFP8: "row-group-scale-v1",
     MXFP4: "moe-expert-tiles-ungated-v1",
+    NVFP4: "blockscale-k16-m128x4-v1",
 }
 
 # Checkpoint expert tensors of one expert, relative to `{prefix}experts.{e}.`: up codes [I,H/2],
@@ -84,6 +86,8 @@ class Transform(enum.Enum):
     MXFP8_RULE = "mxfp8_rule"  # MXFP8 with the ceil-power-of-two scale rule
     RESOURCE = "resource"
     ROUTED_RECORDS = "routed_records"  # checkpoint MXFP4 bytes -> ungated expert records
+    # BF16 -> NVFP4 by the two-level max-abs encoder (tools/convert/common/nvfp4_quantize.py)
+    NVFP4_MAXABS = "nvfp4_maxabs"
 
 
 MXFP8_TRANSFORMS = frozenset((Transform.MXFP8_STORED, Transform.MXFP8_RULE))
@@ -424,7 +428,8 @@ def _block_plans(block: Block) -> list[ObjectPlan]:
 def _mtp_plans() -> list[ObjectPlan]:
     """The MTP head's objects (spec Section 6): its input norms and projection, its sparse-MQA
     layer with its own indexer, its MoE FFN (routed experts are records of MoE ordinal
-    MOE_BLOCKS) and its output norm. It shares the trunk's embedding and output head."""
+    MOE_BLOCKS), its output norm, and the draft head: an NVFP4 copy of the trunk's output head
+    that only the greedy draft steps read. It shares the trunk's embedding."""
 
     out, layer = "mtp/", MTP_PREFIX
     return [
@@ -451,6 +456,7 @@ def _mtp_plans() -> list[ObjectPlan]:
         ),
         *_moe_plans(out + "moe/", layer),
         _tensor(out + "output_norm", (DIM,), BF16, Transform.ROWS, "mtp_norm.weight"),
+        _tensor(out + "draft_head", (VOCAB, DIM), NVFP4, Transform.NVFP4_MAXABS, "output.weight"),
     ]
 
 

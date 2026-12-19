@@ -113,6 +113,9 @@ struct MtpWeights {
     Tensor shortcut_norm; // BF16 [H]
     MoeWeights moe;       // shortcut_read null
     Tensor output_norm;   // BF16 [H]
+    // NVFP4 [vocab_rows,H]: a copy of the output head that only the greedy draft steps read; the
+    // verification logits keep the BF16 head.
+    Weight draft_head;
 };
 
 // Where the routed-expert records live in the artifact file: Geometry::routed_layers x E records

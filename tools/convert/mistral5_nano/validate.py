@@ -14,7 +14,11 @@ converter:
   even oracle that rounds `W * 2^(127 - s)` on its binade's quantum and assembles the E4M3FN bit
   fields itself;
 - every routed record decodes through the layout's index-formula decoder (which rejects nonzero
-  padding and scale bytes outside `[2, 252]`) to exactly the checkpoint's code and scale bytes.
+  padding and scale bytes outside `[2, 252]`) to exactly the checkpoint's code and scale bytes;
+- the NVFP4 draft head decodes through the layout codec; its divisor is `6 * 448 / amax` of the
+  BF16 source in FP32, each scale word is the E4M3FN round-to-nearest-even value of
+  `group_amax * divisor / 6` (clamped to 448), and each code is a nearest E2M1 value to the FP32
+  evaluation of `(W * divisor) / scale` (either of two equidistant values).
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ from tools.artifact.container import (
 from tools.artifact.layouts import (
     decode_direct,
     decode_fp8_row_group_scaled_words,
+    decode_nvfp4_words,
     decode_ungated_expert_tiles_record,
     ungated_expert_tiles_geometry,
 )
@@ -74,6 +79,7 @@ class ValidationReport:
     mxfp8_objects: int = 0
     mxfp8_codes: int = 0
     stored_scale_objects: int = 0
+    nvfp4_objects: int = 0
     routed_experts: int = 0
     seconds: float = 0.0
 
@@ -83,6 +89,7 @@ class ValidationReport:
             "mxfp8_objects_checked": self.mxfp8_objects,
             "mxfp8_codes_checked": self.mxfp8_codes,
             "mxfp8_stored_scale_objects": self.stored_scale_objects,
+            "nvfp4_objects_checked": self.nvfp4_objects,
             "routed_experts_checked": self.routed_experts,
             "seconds": round(self.seconds, 1),
             "passed": True,
@@ -206,6 +213,48 @@ def _check_mxfp8(
     report.mxfp8_codes += rows * columns
 
 
+_E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _check_nvfp4(
+    plan: ObjectPlan,
+    obj: TensorObject,
+    payload: bytearray,
+    reader: ShardReader,
+    report: ValidationReport,
+) -> None:
+    packed, scales, divisor = decode_nvfp4_words(payload, obj.shape)
+    (name,) = plan.sources
+    weight = _source(reader, name, torch.bfloat16)
+    rows, columns = obj.shape
+    amax = weight.abs().amax().float()
+    if not torch.equal(divisor, (torch.tensor(6.0 * 448.0) / amax).to(torch.float32)):
+        raise ValidationError(f"{obj.name}: divisor {float(divisor)} is not 6 * 448 / amax")
+    magnitudes = torch.tensor(_E2M1_MAGNITUDES, dtype=torch.float64)
+    for begin in range(0, rows, _ROW_CHUNK):
+        end = min(rows, begin + _ROW_CHUNK)
+        block = weight[begin:end].float().reshape(end - begin, columns // 16, 16)
+        group_scale = (block.abs().amax(dim=-1) * divisor / 6.0).clamp(max=448.0)
+        expected_scales = group_scale.to(torch.float8_e4m3fn).view(torch.uint8)
+        if not torch.equal(scales[begin:end], expected_scales):
+            raise ValidationError(f"{obj.name}: rows {begin}..{end} scale words differ")
+        scale = expected_scales.view(torch.float8_e4m3fn).float()
+        # The rule's target is the FP32 evaluation of (W * d_w) / scale; FP64 distances to it
+        # then admit either neighbour exactly at a midpoint.
+        target = block * divisor / torch.where(scale > 0, scale, 1.0).unsqueeze(-1)
+        target = target.double()
+        words = packed[begin:end].to(torch.int64)
+        codes = torch.stack((words & 0x0F, words >> 4), dim=-1).reshape(target.shape)
+        values = magnitudes[codes & 0x07] * torch.where((codes & 0x08) != 0, -1.0, 1.0)
+        nearest = (target.abs().unsqueeze(-1) - magnitudes).abs().amin(dim=-1)
+        sign_ok = (values == 0) | (torch.sign(values) == torch.sign(target))
+        if not bool(((values.abs() - target.abs()).abs() == nearest).all() and sign_ok.all()):
+            raise ValidationError(
+                f"{obj.name}: rows {begin}..{end} hold a code that is not nearest"
+            )
+    report.nvfp4_objects += 1
+
+
 def _check_routed(
     obj: TensorObject,
     payloads: _PayloadFile,
@@ -300,6 +349,8 @@ def validate_artifact(
                         assert isinstance(obj, TensorObject)
                         if plan.transform in MXFP8_TRANSFORMS:
                             _check_mxfp8(plan, obj, payloads.read(obj), reader, report)
+                        elif plan.transform is Transform.NVFP4_MAXABS:
+                            _check_nvfp4(plan, obj, payloads.read(obj), reader, report)
                         elif plan.transform is Transform.WIDEN_FP32:
                             (name,) = plan.sources
                             source_bf16 = _source(reader, name, torch.bfloat16)

@@ -3,8 +3,9 @@
 The input is the Mistral-format `NemoChonk-Nano-95B-A7B-Preview` checkpoint (`params.json`,
 `tekken.json` and the `consolidated-*.safetensors` shards). The MXFP8 matrices are encoded from
 their BF16 weights (`mxfp8.py`), the MXFP4 routed experts are the checkpoint's bytes rearranged
-into `moe-expert-tiles-ungated-v1` records, and every other tensor is an exact copy of its source
-words (BF16 logits and GDP gate parameters widened exactly to FP32). The contract is
+into `moe-expert-tiles-ungated-v1` records, the MTP draft head is an NVFP4 encoding of the output
+head (`tools/convert/common/nvfp4_quantize.py`), and every other tensor is an exact copy of its
+source words (BF16 logits and GDP gate parameters widened exactly to FP32). The contract is
 `docs/maintainer/mistral5-nano-artifact.md`. Everything runs on the CPU.
 
     python3 -m tools.convert.mistral5_nano.convert \\
@@ -40,6 +41,8 @@ from tools.artifact.layouts import (
     encode_fp8_row_group_scaled,
     encode_ungated_expert_tiles_record,
 )
+from tools.convert.common.nvfp4_quantize import ENCODER_PROFILE as NVFP4_ENCODER_PROFILE
+from tools.convert.common.nvfp4_quantize import encode_nvfp4_from_bf16
 from tools.convert.common.safetensors import ShardReader
 from tools.convert.qwen3_6.common import conversion as family_conversion
 from tools.reference.mistral5_nano.checkpoint import Block
@@ -66,11 +69,12 @@ from .inventory import (
 )
 from .validate import validate_artifact
 
-RECIPE_ID = "mistral5_nano_mxfp4_mxfp8-v2"
+RECIPE_ID = "mistral5_nano_mxfp4_mxfp8-v3"
 ENCODERS = {
     "mxfp8": "UE8M0 ceil-power-of-two scale per 1x32 block (stored qscale_weight checked equal), "
     "E4M3FN round-to-nearest-even codes from the BF16 weight",
     "routed_experts": "exact repack of the checkpoint MXFP4 codes and UE8M0 scales",
+    "draft_head": NVFP4_ENCODER_PROFILE,
 }
 _THREADS = 16
 
@@ -264,6 +268,10 @@ def _payload(plan: ObjectPlan, reader: ShardReader, model_dir: Path, prefixes: t
     if plan.transform is Transform.WIDEN_FP32:
         (name,) = plan.sources
         return encode_direct(reader.get(name).float(), "FP32")
+    if plan.transform is Transform.NVFP4_MAXABS:
+        assert isinstance(plan.spec, TensorSpec)
+        (name,) = plan.sources
+        return encode_nvfp4_from_bf16(reader.get(name), plan.spec.shape)
     if plan.transform is Transform.TAP_MAJOR:
         stacked = torch.cat([reader.get(name) for name in plan.sources])
         return _direct_payload(stacked.t().contiguous())
