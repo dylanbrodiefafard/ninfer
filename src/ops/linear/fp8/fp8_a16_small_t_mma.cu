@@ -22,7 +22,7 @@ void launch_tile(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_
     const Fp8ContiguousOutput output{static_cast<__nv_bfloat16*>(out.data), Geometry::kOutputRows};
     launch_fp8_a16_small_t_mma<Geometry, ActiveTokens, Schedule, Fp8ContiguousOutput, true>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
-        static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1], stream);
+        Fp8RowScales{static_cast<const __nv_bfloat16*>(weight.scales)}, output, x.ne[1], stream);
 }
 
 // One launcher per eight-column tile tier; each masks the columns beyond T.

@@ -19,4 +19,8 @@ void launch_fp8_vocabulary_a16_gemm(const Tensor& x, const Weight& weight, Tenso
 // std::invalid_argument.
 void launch_fp8_mixer_out(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
 
+// The registered MXFP8 problems (mxfp8_config.h) at every positive T with BF16 activations;
+// another problem or a non-positive T throws std::invalid_argument.
+void launch_mxfp8_linear(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

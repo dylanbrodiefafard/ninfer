@@ -53,7 +53,7 @@ void launch_small_mma(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor
     const Output output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)};
     launch_fp8_a16_small_t_mma<Geometry, Capacity, Schedule, Output, true>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
-        static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1], stream);
+        Fp8RowScales{static_cast<const __nv_bfloat16*>(weight.scales)}, output, x.ne[1], stream);
 }
 
 // [16384,5120]: sixteen K warps (1024-column groups) through 8 columns, eight through 24, four
@@ -101,11 +101,11 @@ void launch_gemm(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                             static_cast<unsigned>(div_up(count, Schedule::kBlockTokens)));
             const Output output{static_cast<__nv_bfloat16*>(qkv_slice.data),
                                 static_cast<__nv_bfloat16*>(z_slice.data)};
-            fp8_a16_gemm_mma_kernel<Geometry, Schedule, false>
+            fp8_a16_gemm_mma_kernel<Geometry, Schedule, false, Fp8RowScales>
                 <<<grid, Schedule::kThreads, Schedule::kSharedBytes, stream>>>(
                     static_cast<const __nv_bfloat16*>(input.data),
                     static_cast<const std::uint8_t*>(weight.qdata),
-                    static_cast<const __nv_bfloat16*>(weight.scales), output, count);
+                    Fp8RowScales{static_cast<const __nv_bfloat16*>(weight.scales)}, output, count);
             CUDA_CHECK(cudaGetLastError());
         });
 }

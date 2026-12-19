@@ -37,6 +37,8 @@ enum class QType : std::uint16_t {
     I32_CTRL             = 6,
     NVFP4                = 7,
     FP8_E4M3FN_ROW_BF16S = 8,
+    // E4M3FN codes [N,K] with one UE8M0 power-of-two scale byte per row and 32 columns (MXFP8).
+    FP8_E4M3FN_G32_UE8M0 = 9,
 };
 
 enum class QuantLayout : std::uint16_t {
@@ -44,6 +46,8 @@ enum class QuantLayout : std::uint16_t {
     Contiguous          = 1,
     BlockScaleK16M128x4 = 2,
     RowScale            = 3,
+    // One scale per row and `group` consecutive columns, stored [N,K/group] row-major.
+    RowGroupScale = 4,
 };
 
 struct Weight {

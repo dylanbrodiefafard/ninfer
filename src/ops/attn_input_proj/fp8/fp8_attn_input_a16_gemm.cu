@@ -18,9 +18,12 @@ void launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, Tens
     static_assert(S::kSharedBytes <= 48 * 1024);
     const dim3 grid(G::kOutputRows / S::kBlockRows,
                     (x.ne[1] + S::kBlockTokens - 1) / S::kBlockTokens);
-    fp8_a16_gemm_mma_kernel<G, S, Full><<<grid, S::kThreads, S::kSharedBytes, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
-        static_cast<const __nv_bfloat16*>(weight.scales), Output::from(q, gate, k, v), x.ne[1]);
+    fp8_a16_gemm_mma_kernel<G, S, Full, Fp8RowScales>
+        <<<grid, S::kThreads, S::kSharedBytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const std::uint8_t*>(weight.qdata),
+            Fp8RowScales{static_cast<const __nv_bfloat16*>(weight.scales)},
+            Output::from(q, gate, k, v), x.ne[1]);
     CUDA_CHECK(cudaGetLastError());
 }
 

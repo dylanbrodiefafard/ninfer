@@ -1,12 +1,19 @@
 #pragma once
 
-// Large-T row-scaled E4M3 weight x BF16 activation Tensor Core GEMM.
+// Large-T E4M3 weight x BF16 activation Tensor Core GEMM, for row-scaled and 32-column
+// group-scaled weights (fp8_a16_codec.cuh).
 //
-//   out[M,T] = (scale[M] * e4m3_codes[M,K]) * x[K,T]
+//   out[M,T] = (scale * e4m3_codes[M,K]) * x[K,T]
 //
 // Persistent E4M3 codes are staged and widened exactly to swizzled BF16 MMA operands. Activations
-// remain BF16. Tensor Cores accumulate the complete K reduction in FP32, then the represented BF16
-// row scale is applied once before BF16 output storage.
+// remain BF16. Tensor Cores accumulate the complete K reduction in FP32. A represented BF16 row
+// scale is applied once before BF16 output storage; a group scale multiplies each widened code
+// pair, which lies in one 32-column group, so the staged operand is the exact weight.
+//
+// Shared memory: the widened BF16 weight tile [BM][BK], kActivationStages BF16 activation tiles
+// [BN][BK], the code tile [BM][BK] and, for group scales, the tile's scale bytes [BM][BK / 32]
+// (fp8_a16_gemm_shared_bytes). The code and scale tiles are refilled only after the barrier that
+// follows widening, so each needs one buffer.
 
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -55,11 +62,18 @@ struct Fp8A16GemmSchedule {
     static_assert(kSharedBytes <= 99 * 1024);
 };
 
-template <class Geometry, class Schedule, bool FullTokens, class Output = Fp8ContiguousOutput>
+// Dynamic shared bytes of fp8_a16_gemm_mma_kernel for the schedule and scale policy.
+template <class Schedule, class Scales>
+inline constexpr int fp8_a16_gemm_shared_bytes =
+    Schedule::kSharedBytes +
+    (kFp8GroupScaled<Scales> ? Schedule::kBlockRows * (Schedule::kBlockK / 32) : 0);
+
+template <class Geometry, class Schedule, bool FullTokens, class Scales,
+          class Output = Fp8ContiguousOutput>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_gemm_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
-    const __nv_bfloat16* __restrict__ row_scales, Output output, std::int32_t tokens) {
+    Scales scales, Output output, std::int32_t tokens) {
     constexpr int M       = Geometry::kOutputRows;
     constexpr int K       = Geometry::kInputRows;
     constexpr int BM      = Schedule::kBlockRows;
@@ -73,12 +87,15 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
     constexpr int THREADS = Schedule::kThreads;
     static_assert((M % BM) == 0);
     static_assert((K % BK) == 0);
+    constexpr bool kGroupScaled = kFp8GroupScaled<Scales>;
+    constexpr int kTileGroups   = BK / 32;
 
     extern __shared__ __align__(16) unsigned char shared_raw[];
     auto* weight_shared     = reinterpret_cast<__nv_bfloat16*>(shared_raw);
     auto* activation_shared = weight_shared + BM * BK;
     auto* code_shared =
         reinterpret_cast<std::uint8_t*>(activation_shared + Schedule::kActivationStages * BN * BK);
+    std::uint8_t* scale_shared = code_shared + BM * BK;
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -134,6 +151,18 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
                 weight_codes + static_cast<std::int64_t>(row_begin + local_row) * K + k_begin +
                     chunk * 16);
         }
+        if constexpr (kGroupScaled) {
+            // A row's tile scales are 2 or 4 bytes, below cp.async's 4-byte alignment at BK=64,
+            // so they are plain loads stored before the barrier that publishes the tile.
+#pragma unroll 1
+            for (int item = tid; item < BM * kTileGroups; item += THREADS) {
+                const int local_row = item / kTileGroups;
+                const int group     = item - local_row * kTileGroups;
+                scale_shared[item] =
+                    scales.scales[static_cast<std::int64_t>(row_begin + local_row) * (K / 32) +
+                                  k_begin / 32 + group];
+            }
+        }
     };
 
     const auto widen_codes = [&]() {
@@ -146,7 +175,11 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
                 const int col         = col32 + half_lane * 2;
                 const unsigned packed = static_cast<unsigned>(
                     *reinterpret_cast<const std::uint16_t*>(&code_shared[row * BK + col]));
-                const unsigned widened = fp8_e4m3x2_to_bf16x2_bits(packed);
+                unsigned widened = fp8_e4m3x2_to_bf16x2_bits(packed);
+                if constexpr (kGroupScaled) {
+                    widened = fp8_scale_bf16x2_bits(widened,
+                                                    scale_shared[row * kTileGroups + col32 / 32]);
+                }
                 store_vec(&weight_shared[row * BK + fp8_a16_shared_col_64(row, col)], widened);
             }
         }
@@ -224,10 +257,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
 
 #pragma unroll
     for (int mma_row = 0; mma_row < MT; ++mma_row) {
-        const int row0     = row_begin + wm * WM + mma_row * 16 + gid;
-        const int row1     = row0 + 8;
-        const float scale0 = __bfloat162float(row_scales[row0]);
-        const float scale1 = __bfloat162float(row_scales[row1]);
+        const int row0 = row_begin + wm * WM + mma_row * 16 + gid;
+        const int row1 = row0 + 8;
+        float scale0   = 1.0f;
+        float scale1   = 1.0f;
+        if constexpr (!kGroupScaled) {
+            scale0 = __bfloat162float(scales.row_scales[row0]);
+            scale1 = __bfloat162float(scales.row_scales[row1]);
+        }
 #pragma unroll
         for (int mma_token = 0; mma_token < NT; ++mma_token) {
             const int token0    = token_begin + wn * WN + mma_token * 8 + 2 * lid;

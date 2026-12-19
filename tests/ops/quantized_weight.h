@@ -387,6 +387,86 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
         packed.weight.k                = k;
         return packed;
     }
+    if (qtype == QType::FP8_E4M3FN_G32_UE8M0) {
+        if ((k % 32) != 0) {
+            throw std::invalid_argument(
+                "quantized-weight fixture: MXFP8 K must be divisible by 32");
+        }
+        if (options.weight_scale_divisor != 0.0F || options.input_scale_divisor != 0.0F ||
+            options.row_split_scale != RowSplitScalePattern::Unit ||
+            options.row_split_codes != RowSplitCodePattern::Coordinate) {
+            throw std::invalid_argument(
+                "quantized-weight fixture: options do not apply to MXFP8 weights");
+        }
+        const std::int32_t groups = k / 32;
+        PackedWeight packed;
+        packed.code_plane_bytes = static_cast<std::uint64_t>(n) * k;
+        packed.scale_plane_offset =
+            detail::align_up_size(static_cast<std::size_t>(packed.code_plane_bytes), 256);
+        packed.scale_plane_bytes = static_cast<std::uint64_t>(n) * groups;
+        packed.payload.assign(
+            static_cast<std::size_t>(packed.scale_plane_offset + packed.scale_plane_bytes), 0);
+
+        // Every E4M3FN magnitude class (zero, subnormal, normal, the largest finite) with both
+        // signs, and scale bytes 2^-10 .. 2^5 that differ from one 32-column group to the next,
+        // so a scale applied to the wrong group or row is visible to the oracle.
+        constexpr std::uint8_t kCodes[]{
+            0x00U, 0x80U, 0x01U, 0x81U, 0x07U, 0x87U, 0x08U, 0x88U,
+            0x18U, 0x98U, 0x38U, 0xb8U, 0x44U, 0xc4U, 0x7eU, 0xfeU,
+        };
+        constexpr std::uint8_t kScales[]{117U, 120U, 123U, 126U, 127U, 128U, 129U, 132U};
+        for (std::int32_t row = 0; row < n; ++row) {
+            const std::uint32_t row_mix =
+                static_cast<std::uint32_t>(row) ^ (static_cast<std::uint32_t>(row) >> 7);
+            for (std::int32_t column = 0; column < k; ++column) {
+                const std::uint32_t pattern =
+                    row_mix * 13U + static_cast<std::uint32_t>(column) * 7U + seed;
+                packed.payload[static_cast<std::size_t>(row) * k + column] = kCodes[pattern & 15U];
+            }
+            // A multiplicative hash, so rows eight apart (one MMA lane's two rows) and adjacent
+            // groups take unrelated scales.
+            for (std::int32_t group = 0; group < groups; ++group) {
+                const std::uint32_t pattern = static_cast<std::uint32_t>(row) * 0x9e3779b1U +
+                                              static_cast<std::uint32_t>(group) * 0x85ebca77U +
+                                              seed * 0xc2b2ae3dU;
+                packed.payload[static_cast<std::size_t>(packed.scale_plane_offset) +
+                               static_cast<std::size_t>(row) * groups + group] =
+                    kScales[pattern >> 29];
+            }
+        }
+
+        packed.weight.qtype            = QType::FP8_E4M3FN_G32_UE8M0;
+        packed.weight.layout           = QuantLayout::RowGroupScale;
+        packed.weight.scale_dtype      = DType::U8;
+        packed.weight.payload          = packed.payload.data();
+        packed.weight.payload_bytes    = packed.payload.size();
+        packed.weight.high_plane_bytes = 0;
+        packed.weight.qdata            = packed.payload.data();
+        packed.weight.qhigh            = nullptr;
+        packed.weight.scales           = packed.payload.data() + packed.scale_plane_offset;
+        packed.weight.group_size       = 32;
+        packed.weight.group            = 32;
+        packed.weight.ndim             = 2;
+        packed.weight.shape[0]         = n;
+        packed.weight.shape[1]         = k;
+        packed.weight.shape[2]         = 1;
+        packed.weight.shape[3]         = 1;
+        packed.weight.padded_shape[0]  = n;
+        packed.weight.padded_shape[1]  = k;
+        packed.weight.padded_shape[2]  = 1;
+        packed.weight.padded_shape[3]  = 1;
+        packed.weight.scale_ne[0]      = groups;
+        packed.weight.scale_ne[1]      = n;
+        packed.weight.scale_ne[2]      = 1;
+        packed.weight.scale_ne[3]      = 1;
+        packed.weight.scale_nb[0]      = 1;
+        packed.weight.scale_nb[1]      = groups;
+        packed.weight.scale_nb[2]      = static_cast<std::int64_t>(n) * groups;
+        packed.weight.scale_nb[3]      = packed.weight.scale_nb[2];
+        packed.weight.n                = n;
+        packed.weight.k                = k;
+        return packed;
+    }
     if (qtype == QType::NVFP4) {
         if ((n % 128) != 0 || (k % 64) != 0) {
             throw std::invalid_argument(
@@ -658,6 +738,18 @@ inline double logical_weight_fp64(const PackedWeight& packed, std::int32_t row,
         const std::uint16_t scale_bits = detail::load_u16_le(
             packed.payload, packed.scale_plane_offset + static_cast<std::size_t>(row) * 2);
         return detail::decode_e4m3fn(code) * static_cast<double>(detail::bf16_to_f32(scale_bits));
+    }
+
+    if (weight.qtype == QType::FP8_E4M3FN_G32_UE8M0) {
+        if (weight.layout != QuantLayout::RowGroupScale || weight.scale_dtype != DType::U8 ||
+            weight.group != 32 || weight.group_size != 32U) {
+            throw std::invalid_argument("quantized-weight fixture: invalid MXFP8 metadata");
+        }
+        const std::uint8_t code = packed.payload[static_cast<std::size_t>(row) * weight.k + column];
+        const std::uint8_t scale =
+            packed.payload[static_cast<std::size_t>(packed.scale_plane_offset) +
+                           static_cast<std::size_t>(row) * (weight.k / 32) + column / 32];
+        return std::ldexp(detail::decode_e4m3fn(code), static_cast<int>(scale) - 127);
     }
 
     if (weight.qtype == QType::NVFP4) {

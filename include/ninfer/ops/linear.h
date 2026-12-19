@@ -56,12 +56,18 @@ enum class LinearPolicy : std::uint8_t {
  *
  * @par Supported execution domain
  * Registered execution uses RowSplit Q4G64_F16S, Q5G64_F16S, Q6G64_F16S, or W8G32_F16S weights
- * with FP16 scales, block-scaled NVFP4 weights, or row-scaled FP8_E4M3FN_ROW_BF16S weights.
+ * with FP16 scales, block-scaled NVFP4 weights, row-scaled FP8_E4M3FN_ROW_BF16S weights, or
+ * 32-column group-scaled FP8_E4M3FN_G32_UE8M0 weights.
  * The FP8 problems are the vocabulary heads [248320,5120], [248320,2560] and [248320,2048] and the
  * GDN/attention outputs of Qwen3.8-Flash-Next [2560,6144] and Qwen4-35B-A3B [2048,4096], each at
  * every positive T; the other FP8
  * Text projections run through their fused Ops. Their represented values are signed E4M3FN codes
  * times exact BF16 row multipliers.
+ * The MXFP8 (FP8_E4M3FN_G32_UE8M0) problems are the Mistral 5 Nano projections [768,3072],
+ * [3072,768], [4096,3072], [3072,4096], [12288,3072], [3072,12288], [3072,1536] and [3072,6144],
+ * each at every positive T under every policy, all with BF16 activation compute. Their represented
+ * values are signed E4M3FN codes times 2^(b-127) for the UE8M0 byte b of the code's row and
+ * 32-column group, which the stored weight keeps in [10,246].
  * Each format owns a finite registry of exact physical weight problems and selects its kernel
  * internally; a valid encoding and alignment do not imply arbitrary N/K support. The NVFP4
  * problems serve the 27B and Flash-Next DFlash2 drafters, MTP, and the Qwen3.8-Flash-Next

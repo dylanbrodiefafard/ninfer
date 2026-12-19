@@ -3,6 +3,7 @@
 #include "ops/linear/fp8/fp8_config.h"
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/fp8/fp8_launch.h"
+#include "ops/linear/fp8/mxfp8_config.h"
 
 #include <cstdint>
 #include <stdexcept>
@@ -101,6 +102,29 @@ void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPoli
         break;
     }
     throw std::logic_error("fp8 linear: an admitted problem has no route");
+}
+
+std::size_t mxfp8_linear_workspace_capacity_bytes(std::int32_t output_rows, std::int32_t input_rows,
+                                                  LinearPolicy policy, std::int32_t min_tokens,
+                                                  std::int32_t max_tokens) {
+    if (min_tokens <= 0 || max_tokens < min_tokens) {
+        throw std::invalid_argument("mxfp8 linear workspace: invalid token interval");
+    }
+    validate_fp8_policy(policy);
+    if (!is_mxfp8_linear_problem(output_rows, input_rows)) {
+        throw std::invalid_argument("mxfp8 linear: unsupported shape");
+    }
+    return 0;
+}
+
+void mxfp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
+                    cudaStream_t stream) {
+    validate_mxfp8_weight(weight, "mxfp8 linear");
+    validate_fp8_policy(policy);
+    if (x.ne[1] <= 0 || !is_mxfp8_linear_problem(weight.n, weight.k)) {
+        throw std::invalid_argument("mxfp8 linear: unsupported shape");
+    }
+    launch_mxfp8_linear(x, weight, out, stream);
 }
 
 } // namespace ninfer::ops::detail

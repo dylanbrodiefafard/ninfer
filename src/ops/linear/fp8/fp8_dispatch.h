@@ -27,4 +27,15 @@ namespace ninfer::ops::detail {
 void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                   cudaStream_t stream);
 
+// The registered MXFP8 problems (mxfp8_config.h) at every positive T; every policy runs the A16
+// routes and requires no workspace. Another problem throws std::invalid_argument.
+[[nodiscard]] std::size_t mxfp8_linear_workspace_capacity_bytes(std::int32_t output_rows,
+                                                                std::int32_t input_rows,
+                                                                LinearPolicy policy,
+                                                                std::int32_t min_tokens,
+                                                                std::int32_t max_tokens);
+
+void mxfp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
+                    cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

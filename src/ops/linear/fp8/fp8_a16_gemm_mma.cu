@@ -31,11 +31,11 @@ void launch_slice(const Tensor& x, const Weight& weight, Tensor& out, cudaStream
     const int token_tiles   = div_up(x.ne[1], Schedule::kBlockTokens);
     const dim3 grid(static_cast<unsigned>(row_tiles), static_cast<unsigned>(token_tiles), 1U);
     const Fp8ContiguousOutput output{static_cast<__nv_bfloat16*>(out.data), Geometry::kOutputRows};
-    fp8_a16_gemm_mma_kernel<Geometry, Schedule, FullTokens>
+    fp8_a16_gemm_mma_kernel<Geometry, Schedule, FullTokens, Fp8RowScales>
         <<<grid, Schedule::kThreads, Schedule::kSharedBytes, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1]);
+            Fp8RowScales{static_cast<const __nv_bfloat16*>(weight.scales)}, output, x.ne[1]);
     CUDA_CHECK(cudaGetLastError());
 }
 

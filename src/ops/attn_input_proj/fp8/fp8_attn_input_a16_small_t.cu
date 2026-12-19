@@ -31,8 +31,8 @@ void launch_tile(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
     static_assert((Geometry::kInputRows % Schedule::kGroupK) == 0);
     launch_fp8_a16_small_t_mma<Geometry, Capacity, Schedule, Output, true>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
-        static_cast<const __nv_bfloat16*>(weight.scales), Output::from(q, gate, k, v), x.ne[1],
-        stream);
+        Fp8RowScales{static_cast<const __nv_bfloat16*>(weight.scales)}, Output::from(q, gate, k, v),
+        x.ne[1], stream);
 }
 
 template <class Parent, std::size_t... Offsets>

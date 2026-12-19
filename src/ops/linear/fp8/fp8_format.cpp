@@ -71,4 +71,46 @@ Fp8WeightGeometry validate_fp8_weight(const Weight& weight, const char* operatio
     return geometry;
 }
 
+Fp8WeightGeometry validate_mxfp8_weight(const Weight& weight, const char* operation) {
+    if (weight.n <= 0 || weight.k <= 0 || (weight.k % 256) != 0) {
+        throw std::invalid_argument(std::string(operation) +
+                                    ": MXFP8 shape must be positive with K % 256 == 0");
+    }
+
+    const auto groups = static_cast<std::uint64_t>(weight.k / 32);
+    Fp8WeightGeometry geometry{};
+    geometry.code_plane_bytes   = checked_mul(static_cast<std::uint64_t>(weight.n),
+                                              static_cast<std::uint64_t>(weight.k), operation);
+    geometry.scale_plane_offset = align_up(geometry.code_plane_bytes, 256, operation);
+    geometry.scale_plane_bytes =
+        checked_mul(static_cast<std::uint64_t>(weight.n), groups, operation);
+    geometry.required_payload_bytes =
+        checked_add(geometry.scale_plane_offset, geometry.scale_plane_bytes, operation);
+
+    const auto row_stride   = static_cast<std::int64_t>(groups);
+    const auto plane_stride = static_cast<std::int64_t>(geometry.scale_plane_bytes);
+    if (weight.qtype != QType::FP8_E4M3FN_G32_UE8M0 ||
+        weight.layout != QuantLayout::RowGroupScale || weight.scale_dtype != DType::U8 ||
+        weight.group_size != 32U || weight.group != 32 || weight.ndim != 2 ||
+        weight.shape[0] != weight.n || weight.shape[1] != weight.k || weight.shape[2] != 1 ||
+        weight.shape[3] != 1 || weight.padded_shape[0] != weight.n ||
+        weight.padded_shape[1] != weight.k || weight.padded_shape[2] != 1 ||
+        weight.padded_shape[3] != 1 || weight.scale_ne[0] != weight.k / 32 ||
+        weight.scale_ne[1] != weight.n || weight.scale_ne[2] != 1 || weight.scale_ne[3] != 1 ||
+        weight.scale_nb[0] != 1 || weight.scale_nb[1] != row_stride ||
+        weight.scale_nb[2] != plane_stride || weight.scale_nb[3] != plane_stride ||
+        weight.payload == nullptr || weight.qdata == nullptr || weight.scales == nullptr ||
+        weight.qhigh != nullptr || weight.high_plane_bytes != 0 ||
+        weight.payload_bytes < geometry.required_payload_bytes || !aligned_to(weight.qdata, 16) ||
+        !aligned_to(weight.scales, 16)) {
+        throw std::invalid_argument(std::string(operation) + ": invalid MXFP8 weight");
+    }
+
+    const auto* payload = static_cast<const std::byte*>(weight.payload);
+    if (weight.qdata != payload || weight.scales != payload + geometry.scale_plane_offset) {
+        throw std::invalid_argument(std::string(operation) + ": invalid MXFP8 plane geometry");
+    }
+    return geometry;
+}
+
 } // namespace ninfer::ops::detail

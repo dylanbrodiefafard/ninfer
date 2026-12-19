@@ -72,8 +72,8 @@ void launch_small_mma(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
         typename Fp8FlashNextA16SmallTMmaProductionSchedule<Geometry, TileTokens>::Type;
     launch_fp8_a16_small_t_mma<Geometry, TileTokens, Schedule, Fp8ContiguousOutput, true, true>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
-        static_cast<const __nv_bfloat16*>(weight.scales), contiguous_output<Geometry>(out), x.ne[1],
-        stream);
+        Fp8RowScales{static_cast<const __nv_bfloat16*>(weight.scales)},
+        contiguous_output<Geometry>(out), x.ne[1], stream);
 }
 
 template <class Geometry, class Schedule, bool FullTokens>
@@ -84,12 +84,12 @@ void launch_gemm_slice(const Tensor& x, const Weight& weight, Tensor& out, cudaS
     constexpr int kRowTiles = Geometry::kOutputRows / Schedule::kBlockRows;
     const int token_tiles   = div_up(x.ne[1], Schedule::kBlockTokens);
     const dim3 grid(static_cast<unsigned>(kRowTiles), static_cast<unsigned>(token_tiles), 1U);
-    fp8_a16_gemm_mma_kernel<Geometry, Schedule, FullTokens>
+    fp8_a16_gemm_mma_kernel<Geometry, Schedule, FullTokens, Fp8RowScales>
         <<<grid, Schedule::kThreads, Schedule::kSharedBytes, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const __nv_bfloat16*>(weight.scales), contiguous_output<Geometry>(out),
-            x.ne[1]);
+            Fp8RowScales{static_cast<const __nv_bfloat16*>(weight.scales)},
+            contiguous_output<Geometry>(out), x.ne[1]);
     CUDA_CHECK(cudaGetLastError());
 }
 

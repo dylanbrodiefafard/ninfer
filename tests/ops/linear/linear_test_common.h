@@ -59,6 +59,8 @@ quantized_weight::PackedWeight make_nvfp4_weight(std::int32_t n, std::int32_t k,
 quantized_weight::PackedWeight make_nvfp4_a16_weight(std::int32_t n, std::int32_t k,
                                                      std::uint32_t seed);
 quantized_weight::PackedWeight make_fp8_weight(std::int32_t n, std::int32_t k, std::uint32_t seed);
+quantized_weight::PackedWeight make_mxfp8_weight(std::int32_t n, std::int32_t k,
+                                                 std::uint32_t seed);
 
 void cpu_linear_gemm_fp64(const float* weight, const float* activation, double* output,
                           std::int32_t n, std::int32_t k, std::int32_t t);

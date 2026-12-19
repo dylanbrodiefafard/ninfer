@@ -1,6 +1,7 @@
 #pragma once
 
-// Small-T row-scaled E4M3 weight x BF16 activation Tensor Core mainloop.
+// Small-T E4M3 weight x BF16 activation Tensor Core mainloop, for row-scaled (Fp8RowScales) and
+// 32-column group-scaled (Fp8GroupScales) weights.
 //
 // Mapping: grid N/16, one CTA per 16 output rows covering every column of a kTileTokens tile;
 // block kKWarps x 32 threads. A K group is kKWarps x 64 values and warp w owns K offsets
@@ -11,7 +12,8 @@
 //
 // Shared memory per stage: codes[16][kGroupK] bytes, whose 16-byte chunks are XOR-swizzled by
 // row & 7, then activations[kKWarps][kTileTokens * 64] BF16, whose eight-value chunks are
-// swizzled by token & 7 for conflict-free ldmatrix. The single- or double-buffered stages are
+// swizzled by token & 7 for conflict-free ldmatrix, then for group-scaled weights the stage's
+// scale bytes[16][kGroupK / 32], copied in 8-byte pieces. The single- or double-buffered stages are
 // unioned with the FP32 reduction partials (kKWarps x kTileTokens/8 x 32 lanes x 4 floats).
 // Storage above 48 KiB is opt-in dynamic shared memory, so launch only through
 // launch_fp8_a16_small_t_mma.
@@ -22,14 +24,17 @@
 // then waits only for g+1, so two groups are in flight during each wait and the next copy
 // overlaps MMA. The last waits drain every copy, and a barrier separates staging from the
 // partials that alias it. Odd warps store partials, even warps fold their odd partner, and warp
-// 0 sums the even partials, applies the represented BF16 row scale once to the FP32 dot product,
-// and stores columns below T. The public activation is never quantized; codes widen exactly.
+// 0 sums the even partials, applies a represented BF16 row scale once to the FP32 dot product,
+// and stores columns below T. A group scale instead multiplies each widened code pair, whose 16
+// columns lie in one 32-column group, before its MMA. The public activation is never quantized;
+// codes widen exactly.
 //
 // Preconditions (static or checked by the launcher): N % 16 == 0, K % kGroupK == 0,
 // 1 <= T <= ActiveTokens <= kTileTokens, and with unmasked columns T == ActiveTokens. Codes and
 // BF16 activations are contiguous along K, with 16-byte aligned bases and row strides for
-// cp.async. Element offsets use 64-bit products; the remaining 32-bit indices are bounded by
-// the registered N and T.
+// cp.async; group scales need K % 256 == 0 and an 8-byte aligned base, so every row's piece of a
+// group is 8-byte aligned. Element offsets use 64-bit products; the remaining 32-bit indices are
+// bounded by the registered N and T.
 
 #include "core/device.h"
 #include "ops/common/mma.cuh"
@@ -46,33 +51,42 @@
 
 namespace ninfer::ops::detail {
 
-template <class Schedule, bool DoubleBuffered>
+template <class Schedule, int Stages, bool GroupScaled>
+struct Fp8A16SmallTMmaStaging {
+    std::uint8_t codes[Stages][Schedule::kRowsPerCta][Schedule::kGroupK];
+    __nv_bfloat16 activations[Stages][Schedule::kKWarps]
+                             [Schedule::kTileTokens * Schedule::kTileKPerWarp];
+};
+
+template <class Schedule, int Stages>
+struct Fp8A16SmallTMmaStaging<Schedule, Stages, true>
+    : Fp8A16SmallTMmaStaging<Schedule, Stages, false> {
+    std::uint8_t scales[Stages][Schedule::kRowsPerCta][Schedule::kGroupK / 32];
+};
+
+template <class Schedule, bool DoubleBuffered, class Scales>
 union Fp8A16SmallTMmaSharedStorage {
     static constexpr int kStages = DoubleBuffered ? 2 : 1;
 
-    struct {
-        std::uint8_t codes[kStages][Schedule::kRowsPerCta][Schedule::kGroupK];
-        __nv_bfloat16 activations[kStages][Schedule::kKWarps]
-                                 [Schedule::kTileTokens * Schedule::kTileKPerWarp];
-    } staging;
-
+    Fp8A16SmallTMmaStaging<Schedule, kStages, kFp8GroupScaled<Scales>> staging;
     float partial[Schedule::kKWarps * (Schedule::kTileTokens / 8) * 32 * 4];
 };
 
 // Storage within the 48 KiB static limit stays static; larger storage is this many bytes of
 // opt-in dynamic shared memory, which launch_fp8_a16_small_t_mma provides.
-template <class Schedule, bool DoubleBuffered>
+template <class Schedule, bool DoubleBuffered, class Scales>
 inline constexpr std::size_t fp8_a16_small_t_mma_dynamic_shared_bytes = [] {
-    constexpr std::size_t kBytes = sizeof(Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>);
+    constexpr std::size_t kBytes =
+        sizeof(Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered, Scales>);
     static_assert(kBytes <= 99 * 1024);
     return kBytes > 48 * 1024 ? kBytes : 0;
 }();
 
-template <class Schedule, bool DoubleBuffered>
-__device__ __forceinline__ Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>&
+template <class Schedule, bool DoubleBuffered, class Scales>
+__device__ __forceinline__ Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered, Scales>&
 fp8_a16_small_t_mma_shared_storage() {
-    using Storage = Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>;
-    if constexpr (fp8_a16_small_t_mma_dynamic_shared_bytes<Schedule, DoubleBuffered> == 0) {
+    using Storage = Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered, Scales>;
+    if constexpr (fp8_a16_small_t_mma_dynamic_shared_bytes<Schedule, DoubleBuffered, Scales> == 0) {
         __shared__ __align__(16) Storage storage;
         return storage;
     } else {
@@ -81,12 +95,12 @@ fp8_a16_small_t_mma_shared_storage() {
     }
 }
 
-template <class Geometry, int ActiveTokens, class Schedule, class Output = Fp8ContiguousOutput,
-          bool MaskedColumns = false, bool DoubleBuffered = false>
+template <class Geometry, int ActiveTokens, class Schedule, class Output, bool MaskedColumns,
+          bool DoubleBuffered, class Scales>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_small_t_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
-    const __nv_bfloat16* __restrict__ row_scales, Output output, int columns) {
+    Scales scales, Output output, int columns) {
     constexpr int kHidden     = Geometry::kInputRows;
     constexpr int kTileK      = Schedule::kTileKPerWarp;
     constexpr int kWarps      = Schedule::kKWarps;
@@ -95,14 +109,17 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
     constexpr int kGroups     = kHidden / kGroupK;
     constexpr int kTileTokens = Schedule::kTileTokens;
     constexpr int kTokenMmas  = kTileTokens / 8;
-    constexpr int kStages     = Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>::kStages;
+    constexpr int kStages = Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered, Scales>::kStages;
+    constexpr bool kGroupScaled = kFp8GroupScaled<Scales>;
+    constexpr int kScaleBytes   = kGroupK / 32; // one group's scale bytes per row
+    static_assert(!kGroupScaled || (kHidden % 256) == 0);
     static_assert((kHidden % kGroupK) == 0);
     static_assert((Geometry::kOutputRows % kRowsPerCta) == 0);
     static_assert(ActiveTokens >= 1 && ActiveTokens <= kTileTokens);
     static_assert((kWarps & 1) == 0);
     constexpr unsigned kMask = 0xffffffffU;
 
-    auto& shared      = fp8_a16_small_t_mma_shared_storage<Schedule, DoubleBuffered>();
+    auto& shared      = fp8_a16_small_t_mma_shared_storage<Schedule, DoubleBuffered, Scales>();
     auto& code_shared = shared.staging.codes;
     auto& x_shared    = shared.staging.activations;
 
@@ -155,6 +172,16 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
                                                group_k0 + chunk * 16);
             }
         }
+        if constexpr (kGroupScaled) {
+            constexpr int kPieces = kScaleBytes / 8;
+            for (int item = lane; item < Schedule::kRowsPerLoaderWarp * kPieces; item += 32) {
+                const int row   = warp * Schedule::kRowsPerLoaderWarp + item / kPieces;
+                const int piece = item % kPieces;
+                cp_async<8>(&shared.staging.scales[slot][row][piece * 8],
+                            scales.scales + static_cast<std::int64_t>(row0 + row) * (kHidden / 32) +
+                                group_k0 / 32 + piece * 8);
+            }
+        }
     };
 
     const int b_row                   = lane & 7;
@@ -186,10 +213,20 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
                 return static_cast<unsigned>(
                     *reinterpret_cast<const std::uint16_t*>(&code_shared[slot][row][offset]));
             };
-            const unsigned a0 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid, code_col));
-            const unsigned a1 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid + 8, code_col));
-            const unsigned a2 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid, code_col + 8));
-            const unsigned a3 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid + 8, code_col + 8));
+            unsigned a0 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid, code_col));
+            unsigned a1 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid + 8, code_col));
+            unsigned a2 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid, code_col + 8));
+            unsigned a3 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid + 8, code_col + 8));
+            if constexpr (kGroupScaled) {
+                // This step's 16 columns lie in group (warp_k0 + 16 k_step) / 32 of the stage.
+                const int group           = (warp_k0 + k_step * 16) / 32;
+                const std::uint8_t top    = shared.staging.scales[slot][gid][group];
+                const std::uint8_t bottom = shared.staging.scales[slot][gid + 8][group];
+                a0                        = fp8_scale_bf16x2_bits(a0, top);
+                a1                        = fp8_scale_bf16x2_bits(a1, bottom);
+                a2                        = fp8_scale_bf16x2_bits(a2, top);
+                a3                        = fp8_scale_bf16x2_bits(a3, bottom);
+            }
 #pragma unroll
             for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
                 unsigned b0;
@@ -258,17 +295,21 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
     __syncthreads();
 
     if (warp == 0) {
-        unsigned lane_scale = 0;
-        if (lid < 2) {
-            lane_scale = static_cast<unsigned>(
-                reinterpret_cast<const std::uint16_t*>(row_scales)[row0 + gid + lid * 8]);
+        float top_scale    = 1.0f;
+        float bottom_scale = 1.0f;
+        if constexpr (!kGroupScaled) {
+            unsigned lane_scale = 0;
+            if (lid < 2) {
+                lane_scale = static_cast<unsigned>(reinterpret_cast<const std::uint16_t*>(
+                    scales.row_scales)[row0 + gid + lid * 8]);
+            }
+            const unsigned top_scale_bits    = __shfl_sync(kMask, lane_scale, lane & ~3);
+            const unsigned bottom_scale_bits = __shfl_sync(kMask, lane_scale, (lane & ~3) + 1);
+            top_scale =
+                __bfloat162float(__ushort_as_bfloat16(static_cast<std::uint16_t>(top_scale_bits)));
+            bottom_scale = __bfloat162float(
+                __ushort_as_bfloat16(static_cast<std::uint16_t>(bottom_scale_bits)));
         }
-        const unsigned top_scale_bits    = __shfl_sync(kMask, lane_scale, lane & ~3);
-        const unsigned bottom_scale_bits = __shfl_sync(kMask, lane_scale, (lane & ~3) + 1);
-        const float top_scale =
-            __bfloat162float(__ushort_as_bfloat16(static_cast<std::uint16_t>(top_scale_bits)));
-        const float bottom_scale =
-            __bfloat162float(__ushort_as_bfloat16(static_cast<std::uint16_t>(bottom_scale_bits)));
 
 #pragma unroll
         for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
@@ -303,9 +344,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
 // launch completes. Throws std::invalid_argument for a column count outside the tile, and the
 // CUDA error of a failed attribute or launch.
 template <class Geometry, int ActiveTokens, class Schedule, class Output, bool MaskedColumns,
-          bool DoubleBuffered = false>
+          bool DoubleBuffered = false, class Scales>
 void launch_fp8_a16_small_t_mma(const __nv_bfloat16* x, const std::uint8_t* weight_codes,
-                                const __nv_bfloat16* row_scales, const Output& output, int columns,
+                                Scales scales, const Output& output, int columns,
                                 cudaStream_t stream) {
     const bool valid_columns =
         MaskedColumns ? columns >= 1 && columns <= ActiveTokens : columns == ActiveTokens;
@@ -313,16 +354,16 @@ void launch_fp8_a16_small_t_mma(const __nv_bfloat16* x, const std::uint8_t* weig
         throw std::invalid_argument("fp8 A16 small-T MMA: column count outside the tile");
     }
     constexpr auto kKernel = fp8_a16_small_t_mma_kernel<Geometry, ActiveTokens, Schedule, Output,
-                                                        MaskedColumns, DoubleBuffered>;
+                                                        MaskedColumns, DoubleBuffered, Scales>;
     constexpr std::size_t kDynamicBytes =
-        fp8_a16_small_t_mma_dynamic_shared_bytes<Schedule, DoubleBuffered>;
+        fp8_a16_small_t_mma_dynamic_shared_bytes<Schedule, DoubleBuffered, Scales>;
     if constexpr (kDynamicBytes > 0) {
         static const cudaError_t attribute = cudaFuncSetAttribute(
             kKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kDynamicBytes));
         CUDA_CHECK(attribute);
     }
     kKernel<<<Geometry::kOutputRows / Schedule::kRowsPerCta, Schedule::kThreads, kDynamicBytes,
-              stream>>>(x, weight_codes, row_scales, output, columns);
+              stream>>>(x, weight_codes, scales, output, columns);
     CUDA_CHECK(cudaGetLastError());
 }
 
