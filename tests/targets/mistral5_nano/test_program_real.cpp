@@ -11,12 +11,14 @@
 //   reuse     A lane rewound to its prompt frontier from a packed continuation image (reuse_lane
 //             after decoding past it) repeats its first continuation bitwise.
 //
-// Then, on a Program with the adaptive MTP drafter (draft counts 0-3):
+// Then, on a Program with the MTP drafter at a fixed three drafts per round:
 //
 //   mtp       Greedy speculative decoding, alone and among other lanes, publishes the solo
 //             greedy continuation: drafting and verification change how many tokens a round
-//             publishes, never which. The verification routes differ from the solo lane's in
-//             reduction order, so the criterion is the argmax sequence, as in `batched`.
+//             publishes, never which; a case that drafts nothing fails, and so does a batched
+//             prose row accepting under half the solo lane's drafts. The verification routes
+//             differ from the solo lane's in reduction order, so the criterion is the argmax
+//             sequence, as in `batched`.
 //   discard   A speculative round resolved with count 0 leaves the lane's continuation image
 //             byte-identical, and the lane then continues the solo continuation.
 //
@@ -309,6 +311,10 @@ int mtp_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
     const ninfer::SpeculativeStats stats = program.speculative_stats(lane);
     program.close_lane(lane);
     int failures = expect_tokens("mtp solo", alone, solo);
+    if (stats.drafted_tokens == 0) {
+        std::cout << "FAIL mtp solo: no round drafted, so nothing was verified\n";
+        ++failures;
+    }
     std::cout << (failures == 0 ? "ok" : "FAIL") << " mtp solo: " << kSteps << " tokens in "
               << solo_rounds << " rounds, " << stats.accepted_tokens << " of "
               << stats.drafted_tokens << " drafts accepted\n";
@@ -323,8 +329,11 @@ int mtp_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
     const std::int32_t rounds = decode_speculative(program, lanes, traces);
     std::uint64_t accepted    = 0;
     std::uint64_t drafted     = 0;
-    for (const nano::Lane open : lanes) {
+    std::array<std::uint64_t, 3> lane_accepted{};
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        const nano::Lane open                     = lanes.at(row);
         const ninfer::SpeculativeStats lane_stats = program.speculative_stats(open);
+        lane_accepted.at(row)                     = lane_stats.accepted_tokens;
         accepted += lane_stats.accepted_tokens;
         drafted += lane_stats.drafted_tokens;
         std::cout << "  lane " << open << " rounds per draft count:";
@@ -332,8 +341,23 @@ int mtp_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
         std::cout << '\n';
         program.close_lane(open);
     }
-    const int batched =
+    int batched =
         expect_tokens("mtp batched", first, solo) + expect_tokens("mtp batched", last, solo);
+    if (drafted == 0) {
+        std::cout << "FAIL mtp batched: no round drafted, so nothing was verified\n";
+        ++batched;
+    }
+    // Verification rejects a draft scored against another row, so misrouted drafts keep the
+    // output and show only as lost acceptance: the prose rows decode the solo lane's prompt and
+    // must accept at least half of what it accepted.
+    for (const std::size_t row : {std::size_t{0}, std::size_t{2}}) {
+        if (2 * lane_accepted.at(row) < stats.accepted_tokens) {
+            std::cout << "FAIL mtp batched: prose row " << row << " accepted "
+                      << lane_accepted.at(row) << " drafts, the solo lane " << stats.accepted_tokens
+                      << '\n';
+            ++batched;
+        }
+    }
     std::cout << (batched == 0 ? "ok" : "FAIL") << " mtp batched: three lanes in " << rounds
               << " rounds, " << accepted << " of " << drafted << " drafts accepted\n";
     return failures + batched;
@@ -396,8 +420,10 @@ int main() {
             failures += fork_case(program, solo, device.stream);
             failures += reuse_case(program, solo, device.stream);
         }
+        // Fixed K3 verifies drafts in every round that has room; the adaptive picker, whose choice
+        // depends on measured round times, runs in the Engine suites.
         options.draft_tokens    = nano::kMaxDrafts;
-        options.draft_selection = nano::DraftSelection::Adaptive;
+        options.draft_selection = nano::DraftSelection::Fixed;
         {
             nano::Program program(model, options, device);
             failures += mtp_case(program, solo, device.stream);

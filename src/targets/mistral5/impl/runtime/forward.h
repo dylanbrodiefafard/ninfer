@@ -358,9 +358,12 @@ private:
     Tensor score_top_ids_;      // I32 [1, kScoreColumns]: the unused rank-1 alternatives
     Tensor score_top_logprobs_; // FP32 [1, kScoreColumns]
     Tensor row_enabled_;        // I32 [1] holding 1
-    // A speculative round's device scratch: drafts I32 [kMaxDrafts, lanes] (step i's B rows at
-    // i * B), greedy targets I32 [kVerifyWidth * lanes], the accept Op's lengths and anchors I32
-    // [lanes], and the draft steps' hidden columns BF16 [H, lanes]. Null without the drafter.
+    // A speculative round's device scratch: draft steps I32 [lanes, kMaxDrafts] step-major (step
+    // i's B tokens at i * B: each step's argmax and the next step's tokens), the same drafts I32
+    // [K, B] row-major as the verification Ops read them (row b's K drafts at b * K), greedy
+    // targets I32 [kVerifyWidth * lanes], the accept Op's lengths and anchors I32 [lanes], and
+    // the draft steps' hidden columns BF16 [H, lanes]. Null without the drafter.
+    Tensor draft_steps_;
     Tensor drafts_;
     Tensor targets_;
     Tensor lengths_;

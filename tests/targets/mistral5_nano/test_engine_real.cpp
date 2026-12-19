@@ -8,7 +8,7 @@
 //   --disk-tiers  the same restored from the SSD tier;
 //   --live-tiers  live RAM suspension of a sampled request resumed on another lane.
 // A second argument, --mtp, runs the mode with the MTP drafter (adaptive K0-3, the CLI default;
-// the live-tier mode drafts a fixed K3 so its two runs draft alike).
+// the engine and live-tier modes draft a fixed K3, since they compare seeded sampled runs).
 // Each Engine places about 23 GiB of routed experts in VRAM and pins kExpertRamBytes of host
 // memory; the rest is read from the artifact.
 
@@ -119,7 +119,11 @@ ninfer::GenerationResult reusable(ninfer::Engine& engine, const Tokens& prompt,
 // --engine ----------------------------------------------------------------------------------
 
 void engine_suite(const std::filesystem::path& artifact) {
-    ninfer::Engine engine(engine_options(artifact, 4, 16384, 4 * 16384));
+    // A sampled round's tokens depend on its draft count and the adaptive picker's Engine-wide
+    // evidence differs between the seeded runs, so the drafter drafts a fixed count.
+    auto options                       = engine_options(artifact, 4, 16384, 4 * 16384);
+    options.speculative.adaptive_draft = false;
+    ninfer::Engine engine(options);
 
     // Concurrent requests share compact decode batches; each matches its own solo rerun only to
     // the batched-decode tolerance, so the check is completion and exact solo repeatability.

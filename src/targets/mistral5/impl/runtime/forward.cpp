@@ -135,6 +135,7 @@ Forward::Forward(const ModelView& model, State& state, std::int32_t max_chunk_to
     constexpr std::int32_t kEnabled = 1;
     CUDA_CHECK(cudaMemcpy(row_enabled_.data, &kEnabled, sizeof(kEnabled), cudaMemcpyHostToDevice));
     if (mtp_enabled(state)) {
+        draft_steps_  = allocate(DType::I32, {kMaxDrafts * state.lanes()});
         drafts_       = allocate(DType::I32, {kMaxDrafts * state.lanes()});
         targets_      = allocate(DType::I32, {kVerifyWidth * state.lanes()});
         lengths_      = allocate(DType::I32, {state.lanes()});
@@ -671,8 +672,11 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
     // Draft phase: step 0 runs the pending row with the anchor (the seed row), step i the previous
     // step's normed output with its draft; each draft is the argmax of the NVFP4 draft head, which
     // reads a quarter of the BF16 head's bytes. Verification scores the drafts with the BF16 head,
-    // so the draft head moves only the acceptance rate.
+    // so the draft head moves only the acceptance rate. Each step's argmax lands step-major in
+    // draft_steps_, where the next step reads its tokens, and one row copy per step scatters it
+    // into column `step` of the row-major drafts the verification Ops read.
     Tensor drafts(drafts_.data, DType::I32, {std::max(k, 1), rows});
+    auto* const steps = static_cast<std::int32_t*>(draft_steps_.data);
     if (k > 0) {
         Activations d = columns(rows);
         Tensor inputs = mtp_in_.slice(1, 0, rows);
@@ -698,17 +702,18 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             };
             const Tensor tokens = step == 0
                                       ? row_anchors
-                                      : Tensor(static_cast<std::int32_t*>(drafts.data) +
-                                                   static_cast<std::ptrdiff_t>(step - 1) * rows,
+                                      : Tensor(steps + static_cast<std::ptrdiff_t>(step - 1) * rows,
                                                DType::I32, {rows});
             mtp_stem(inputs, tokens, pass, d);
             mtp_finish(pass, d, experts, inputs);
             Tensor logits = logits_.slice(1, 0, rows);
             ops::linear(inputs, model_.mtp.draft_head, logits, stream_);
-            Tensor out(static_cast<std::int32_t*>(drafts.data) +
-                           static_cast<std::ptrdiff_t>(step) * rows,
-                       DType::I32, {rows});
+            Tensor out(steps + static_cast<std::ptrdiff_t>(step) * rows, DType::I32, {rows});
             ops::argmax(logits, out, kTokenDomain, stream_);
+            copy_device_rows_async(static_cast<std::int32_t*>(drafts.data) + step,
+                                   sizeof(std::int32_t) * static_cast<std::size_t>(k), out.data,
+                                   sizeof(std::int32_t), sizeof(std::int32_t),
+                                   static_cast<std::size_t>(rows), stream_);
         }
     }
 
