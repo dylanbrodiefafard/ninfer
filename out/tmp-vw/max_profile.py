@@ -502,7 +502,7 @@ def tested_runner_inputs(args, work, tested, artifact_path):
     return executable, artifact
 
 
-def leak_campaign(args, work, guard, watch, fds):
+def leak_campaign(args, work, guard, fds):
     numerics, tested = numerics_receipt(work, args)
     artifact_path = work.parent / "step2/superset.ninfer"
     executable, artifact = tested_runner_inputs(args, work, tested, artifact_path)
@@ -545,7 +545,7 @@ def leak_campaign(args, work, guard, watch, fds):
     binding_sha256 = hashlib.sha256(raw).hexdigest()
     prefix = leak.read_prefix(root, binding_sha256)
     if len(prefix) < len(leak.BLOCKS):
-        check_idle(watch, 25 * GIB, check=guard.check)
+        check_idle(25 * GIB, check=guard.check)
     for index in range(len(prefix), len(leak.BLOCKS)):
         print(
             f"Running ABBA block {index + 1}/{len(leak.BLOCKS)} ({leak.BLOCKS[index][0]})",
@@ -713,13 +713,13 @@ def execute(args, work):
             )
             return
         if args.step == 5:
-            leak_campaign(args, work, guard, watch, fds)
+            leak_campaign(args, work, guard, fds)
             return
         quality = args.step == 4 and not args.speed_only
         if quality:
-            check_idle(watch, 61 * GIB, KL_GROUP_FLOOR, check=guard.check)
+            check_idle(61 * GIB, KL_GROUP_FLOOR, check=guard.check)
         else:
-            check_idle(watch, (45 if args.step == 0 else 25) * GIB, check=guard.check)
+            check_idle((45 if args.step == 0 else 25) * GIB, check=guard.check)
         gpu_env = {watch.HEARTBEAT_ENV: str(beat)}
         if args.step == 0:
             guard.run(

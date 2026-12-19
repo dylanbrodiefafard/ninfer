@@ -27,6 +27,7 @@ from max_inputs import artifact_identity, file_stamp
 DEFAULT_BUILD = Path("/build/deepseek-1214-maxprofile")
 PROD = "/input/prod.ninfer"
 KV = 2_970_000
+LOOP_SETTLE_SECONDS = 15
 
 
 def ready(process, tag):
@@ -523,14 +524,38 @@ def dry_run(step, require_gdb, *, source_bf16):
 
 
 def settle_loop():
-    # A deadline closes the client socket, but cancellation must settle before the next S37 trial.
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        with gpu.request("/metrics.json", timeout=3) as response:
-            scheduler = json.load(response)["scheduler"]
-        if scheduler["running"] == scheduler["waiting"] == 0:
-            return
-        time.sleep(0.25)
+    # The preceding trial's scoring timer is disarmed. Bound each metrics probe as a whole;
+    # a socket timeout alone only bounds individual reads, not a slowly arriving response.
+    deadline = time.monotonic() + LOOP_SETTLE_SECONDS
+    previous = signal.signal(signal.SIGALRM, leak.alarm)
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
+            timeout = min(3, remaining)
+            try:
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, timeout)
+                    with gpu.request("/metrics.json", timeout=timeout) as response:
+                        scheduler = json.load(response)["scheduler"]
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                running, waiting = scheduler["running"], scheduler["waiting"]
+                settled = type(running) is int and type(waiting) is int and running == waiting == 0
+            except (
+                OSError,
+                http.client.HTTPException,
+                RuntimeError,
+                ValueError,
+                KeyError,
+                TypeError,
+                leak.TrialDeadline,
+            ):
+                # Failed HTTP status, transport, timeout or malformed telemetry is not idle.
+                settled = False
+            if settled and time.monotonic() < deadline:
+                return
+            time.sleep(max(0, min(0.25, deadline - time.monotonic())))
+    finally:
+        signal.signal(signal.SIGALRM, previous)
     raise leak.ReplayError(leak.Phase3Failure.LOOP_SETTLE)
 
 

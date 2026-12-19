@@ -209,8 +209,11 @@ class CompletionIds:
 
 def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
     """Retain partial evidence at the S37 deadline, never the streamed text."""
+    from tools.reference.deepseek_v4_1_flash.leak_gate_1214 import StreamUsage
+
     channels = {"content": [], "reasoning_content": []}
-    finish = usage = None
+    finish = None
+    usage_check = StreamUsage()
     complete = False
     connection = http.client.HTTPConnection("127.0.0.1", port)
     previous = signal.signal(signal.SIGALRM, alarm)
@@ -234,9 +237,7 @@ def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
                 require_replay("error" not in event, Phase3Failure.LOOP_STREAM)
                 if ids is not None:
                     ids.event(event)
-                if event.get("usage") is not None:
-                    require_replay(usage is None, Phase3Failure.LOOP_USAGE)
-                    usage = event["usage"]
+                require_replay(usage_check.accept(event, finish), Phase3Failure.LOOP_USAGE)
                 for choice in event["choices"]:
                     require_replay(
                         choice["index"] == 0 and finish is None, Phase3Failure.LOOP_CHOICE
@@ -261,12 +262,12 @@ def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
         connection.close()
+    usage = usage_check.value
     require_replay(
         not complete or (finish in FINISH_CODES and usage is not None), Phase3Failure.LOOP_FINISH
     )
     completion_tokens = None
     if usage is not None:
-        require_replay(isinstance(usage, dict), Phase3Failure.LOOP_USAGE)
         completion_tokens = usage.get("completion_tokens")
         require_replay(
             usage.get("prompt_tokens") == prompt_tokens
@@ -291,7 +292,7 @@ def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
 def collect(index, port, request, loops, capture, vocabulary, progress, settle):
     _, group = BLOCKS[index]
 
-    def incident(seed):
+    def incident(seed, *, warmup=False):
         ids = CompletionIds(vocabulary)
         deadline = time.monotonic() + 3 * BLOCK_ESTIMATES[index]
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
@@ -309,6 +310,7 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
                     vocabulary,
                     prompt_tokens=capture.PROMPT_TOKENS,
                     deadline=deadline,
+                    warmup=warmup,
                 )
         finally:
             connection.close()
@@ -316,8 +318,7 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
             ids.record(row["completion_tokens"], complete=True), seed=seed
         )
 
-    # Successful parsing qualifies the warmup even when the supported finish emits no text.
-    _, warmup_ids = incident(FIRST_SEED + 101 * group)
+    _, warmup_ids = incident(FIRST_SEED + 101 * group, warmup=True)
     progress()
     seeds = list(schedule(group))
     rows, incident_ids = [], []

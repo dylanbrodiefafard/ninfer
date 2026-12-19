@@ -1,11 +1,13 @@
 import errno
 import hashlib
+import io
 import json
 import os
 import stat
 import threading
 import time
 from contextlib import contextmanager
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +20,18 @@ import pytest
 from tools.reference import deepseek_v4_1_flash as reference_package
 
 EXECUTABLE = dict(image_id="sha256:" + "a" * 64, server_sha256="b" * 64, build_dir=profile.BUILD)
+
+
+@pytest.fixture(autouse=True)
+def turnctl_capture(monkeypatch):
+    # Production mounts the sibling capture module inside this package for the 4b worker.
+    reference = profile.TURNCTL / "tools/reference/deepseek_v4_1_flash"
+    monkeypatch.setattr(
+        reference_package, "__path__", [*reference_package.__path__, str(reference)]
+    )
+    from tools.reference.deepseek_v4_1_flash import leak_gate_1214
+
+    return leak_gate_1214
 
 
 def block(index, *, attempt=1, binding_sha256=None):
@@ -135,29 +149,29 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     guard = SimpleNamespace(run=run, check=lambda: None)
     artifact.write_bytes(b"wrong pack!")
     with pytest.raises(RuntimeError, match="step 3 packed artifact changed"):
-        profile.leak_campaign(args, campaign / "attempt-1", guard, None, [4, 5])
+        profile.leak_campaign(args, campaign / "attempt-1", guard, [4, 5])
     assert not visits and not root.exists()
     artifact.write_bytes(b"passed pack")
     with pytest.raises(RuntimeError, match="interrupted"):
-        profile.leak_campaign(args, campaign / "attempt-1", guard, None, [4, 5])
+        profile.leak_campaign(args, campaign / "attempt-1", guard, [4, 5])
     assert not (root / "summary.json").exists()
     args.attempt = 2
     args.previous_attempt = 2
     with pytest.raises(RuntimeError, match="sealed replay inputs"):
-        profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])
+        profile.leak_campaign(args, campaign / "attempt-2", guard, [4, 5])
     args.previous_attempt = 1
     environment["image_id"] = "sha256:" + "c" * 64
     with pytest.raises(RuntimeError, match="environment changed"):
-        profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])
+        profile.leak_campaign(args, campaign / "attempt-2", guard, [4, 5])
     assert visits == [0, 1]
     environment.update(EXECUTABLE)
     first = leak.seal_path(root, 0)
     original = first.read_bytes()
     leak.write_seal(first, dict(json.loads(original), binding_sha256="unrelated"))
     with pytest.raises(RuntimeError, match="invalid sealed ABBA block"):
-        profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])
+        profile.leak_campaign(args, campaign / "attempt-2", guard, [4, 5])
     first.write_bytes(original)
-    profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])
+    profile.leak_campaign(args, campaign / "attempt-2", guard, [4, 5])
     completion = json.loads((campaign / "attempt-2/verdict").read_bytes())
     assert completion["status"] == "PASS" and completion["incident_status"] == "pass"
     assert completion["numerics"]["path"] == "step3/verdict"
@@ -185,11 +199,11 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     for key in EXECUTABLE:
         environment[key] = "changed"
         with pytest.raises(RuntimeError, match="environment changed"):
-            profile.leak_campaign(args, campaign / "attempt-3", guard, None, [4, 5])
+            profile.leak_campaign(args, campaign / "attempt-3", guard, [4, 5])
         environment.update(EXECUTABLE)
     args.loop_panel_sha256 = "changed"
     with pytest.raises(RuntimeError, match="inputs or executable environment changed"):
-        profile.leak_campaign(args, campaign / "attempt-3", guard, None, [4, 5])
+        profile.leak_campaign(args, campaign / "attempt-3", guard, [4, 5])
 
 
 @pytest.mark.parametrize(
@@ -299,7 +313,135 @@ def test_leak_worker_seals_before_optional_capture(tmp_path, monkeypatch, change
             assert digest is None
 
 
-def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries():
+@pytest.mark.parametrize("variant", ["pair", "finish", "trailer", "conflict", "extra", "early"])
+def test_both_readers_accept_only_the_ordered_matching_usage_pair(
+    monkeypatch, turnctl_capture, variant
+):
+    capture = turnctl_capture
+    events = capture.synthetic_events("stop")
+    if variant == "finish":
+        events.pop()
+    elif variant == "trailer":
+        events[-2]["usage"] = None
+    elif variant == "conflict":
+        events[-1] = deepcopy(events[-1])
+        events[-1]["usage"]["prompt_tokens_details"]["ninfer"]["ttft_ms"] += 1
+    elif variant == "extra":
+        events.append(events[-1])
+    elif variant == "early":
+        events.insert(1, events.pop())
+    wire = capture.synthetic_sse(events)
+    vocabulary = {b".": 16}
+
+    def response():
+        stream = io.BytesIO(wire)
+        stream.status = 200
+        return stream
+
+    monkeypatch.setattr(
+        leak.http.client,
+        "HTTPConnection",
+        lambda *_: SimpleNamespace(
+            request=lambda *_: None,
+            getresponse=response,
+            close=lambda: None,
+        ),
+    )
+    ids = leak.CompletionIds(vocabulary)
+    if variant in {"conflict", "extra", "early"}:
+        with pytest.raises(capture.CaptureError) as incident:
+            capture.receive_sse(response(), vocabulary, warmup=True)
+        assert incident.value.kind == capture.CaptureFailure.DUPLICATE_USAGE
+        with pytest.raises(leak.ReplayError) as loop:
+            leak.loop_sample(0, {}, capture.PROMPT_TOKENS, 1, ids=ids)
+        assert loop.value.kind == leak.Phase3Failure.LOOP_USAGE
+    else:
+        incident = capture.receive_sse(response(), vocabulary, warmup=True)
+        assert incident["content_ids"] == [16] and incident["completion_tokens"] == 1
+        loop = leak.loop_sample(0, {}, capture.PROMPT_TOKENS, 1, ids=ids)
+        assert loop["outcome"] == loop["deadline"] == 0
+        assert loop["completion_tokens"] == loop["capture"]["full_count_match"] == 1
+
+
+def test_collect_refuses_empty_warmup_before_scoring(monkeypatch, turnctl_capture):
+    capture = turnctl_capture
+    wire = capture.synthetic_sse(capture.synthetic_events("stop", None))
+    calls = []
+
+    def response():
+        calls.append(1)
+        stream = io.BytesIO(wire)
+        stream.status = 200
+        return stream
+
+    monkeypatch.setattr(
+        leak.http.client,
+        "HTTPConnection",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            request=lambda *_: None,
+            getresponse=response,
+            close=lambda: None,
+        ),
+    )
+    with pytest.raises(capture.CaptureError) as warmup:
+        leak.collect(0, 0, {}, [], capture, {b".": 16}, lambda: None, lambda: None)
+    assert warmup.value.kind == capture.CaptureFailure.OUTPUT_CAPTURE
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("idle", [False, True])
+def test_loop_settle_retries_transients_without_accepting_busy_scheduler(monkeypatch, idle):
+    now = 0.0
+    timeouts = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    @contextmanager
+    def request(path, *, timeout):
+        assert path == "/metrics.json"
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            raise OSError("synthetic disconnect")
+        if len(timeouts) == 2:
+            yield io.BytesIO(b"{")
+        elif len(timeouts) == 3:
+            yield io.BytesIO(b'{"scheduler":{"running":false,"waiting":0}}')
+        else:
+            sleep(min(timeout, 2.5))
+            running = 0 if idle and len(timeouts) == 5 else 1
+            yield io.BytesIO(json.dumps(dict(scheduler=dict(running=running, waiting=0))).encode())
+
+    monkeypatch.setattr(gpu, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(gpu.gpu, "request", request)
+    if idle:
+        gpu.settle_loop()
+        assert timeouts == [3] * 5
+    else:
+        with pytest.raises(leak.ReplayError) as error:
+            gpu.settle_loop()
+        assert error.value.kind == leak.Phase3Failure.LOOP_SETTLE
+        assert now == 15 and timeouts[-1] == 0.5
+
+
+def test_loop_settle_bounds_a_blocked_metrics_response(monkeypatch):
+    @contextmanager
+    def request(path, *, timeout):
+        assert path == "/metrics.json" and 0 < timeout <= 0.2
+        time.sleep(5)
+        yield io.BytesIO(b'{"scheduler":{"running":0,"waiting":0}}')
+
+    monkeypatch.setattr(gpu.gpu, "request", request)
+    monkeypatch.setattr(gpu, "LOOP_SETTLE_SECONDS", 0.2)
+    start = time.monotonic()
+    with pytest.raises(leak.ReplayError) as error:
+        gpu.settle_loop()
+    assert error.value.kind == leak.Phase3Failure.LOOP_SETTLE
+    assert time.monotonic() - start < 1.5
+
+
+def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries(turnctl_capture):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
@@ -314,13 +456,12 @@ def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries():
             event = {"choices": [{"index": 0, "delta": {"reasoning_content": prefix}}]}
             self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
             if request.get("cap_hit"):
-                end = {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}
-                usage = {
-                    "choices": [],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": leak.LOOP_CAP},
-                }
-                for part in (end, usage):
-                    self.wfile.write(b"data: " + json.dumps(part).encode() + b"\n\n")
+                finish, _ = turnctl_capture.synthetic_events(
+                    "length", None, completion_tokens=leak.LOOP_CAP
+                )[-2:]
+                # A trial may time out after the finish chunk but before the usage trailer.
+                wire = turnctl_capture.synthetic_sse([finish])
+                self.wfile.write(wire.removesuffix(b"data: [DONE]\n\n"))
             time.sleep(0.5)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -334,7 +475,11 @@ def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries():
                 assert "Synthetic" not in json.dumps(row)
             ids = leak.CompletionIds({})
             row = leak.loop_sample(
-                server.server_port, {"closed": False, "cap_hit": True}, 1, 0.2, ids=ids
+                server.server_port,
+                {"closed": False, "cap_hit": True},
+                turnctl_capture.PROMPT_TOKENS,
+                0.2,
+                ids=ids,
             )
             assert row["capture"]["finish"] == 1 and not row["capture"]["full_count_match"]
             assert row["capture"]["stop_token_id"] is None

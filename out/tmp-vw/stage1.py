@@ -49,6 +49,8 @@ STALLS = (900, 1200, 1200, 1200)
 LOCKS = (Path("/tmp/ninfer-gpu-queue.lock"), ROOT.parent / ".ninfer-coordination/gpu.lock")
 GPU_OFF = dict.fromkeys(("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"), "")
 V4_RECEIPT = V4 / "audit/calibration.receipt.json"
+IDLE_TIMEOUT = 120
+IDLE_SAMPLE_LIMIT = 1.5
 
 
 def require(ok, message):
@@ -124,7 +126,11 @@ def check_ram(host_floor, group_floor=GROUP_MARGIN):
     user.slice) is smaller than the host reserve plus a host-run worker's peak, so it gets its
     own floor: the worker's remaining planned growth plus GROUP_MARGIN.
     """
-    host, group = ram_headroom()
+    require_ram(ram_headroom(), host_floor, group_floor)
+
+
+def require_ram(headroom, host_floor, group_floor):
+    host, group = headroom
     require(host >= host_floor, f"host RAM {host / GIB:.1f} GiB < {host_floor / GIB:.1f} GiB")
     require(
         group >= group_floor,
@@ -132,63 +138,113 @@ def check_ram(host_floor, group_floor=GROUP_MARGIN):
     )
 
 
-def check_idle(watchdog, floor, group_floor=GROUP_MARGIN, *, check):
-    # Use the watchdog's complete NVIDIA process list; AMD sysfs checks both named helpers.
+def idle_telemetry(select_device):
+    """Run in a separate process so stalled device or cgroup reads cannot block admission."""
+    from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
+
+    if select_device:
+        return watch.select_device()
+    # The watchdog includes graphics processes; check both AMD helpers even when the primary is busy.
+    used, _, pids = watch.gpu_sample(UUID)
+    util = int(
+        sp.check_output(
+            [
+                "nvidia-smi",
+                "-i",
+                UUID,
+                "--query-gpu=utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ]
+        )
+    )
+    helpers = []
+    for pci in PCIS:
+        device = Path("/sys/bus/pci/devices") / pci
+        busy = int((device / "gpu_busy_percent").read_text())
+        vram = int((device / "mem_info_vram_used").read_text())
+        helpers.append((pci, busy, vram))
+    idle = (
+        not pids
+        and used < 1024
+        and 0 <= util <= 5
+        and all(0 <= busy <= 5 and 0 <= vram < GIB for _, busy, vram in helpers)
+    )
+    return used, util, len(pids), helpers, ram_headroom() if idle else None
+
+
+def idle_probe(deadline, check, *, select_device=False):
+    """Return a completed readback or None at the deadline; unwind promptly on cancellation."""
     check()
-    deadline = time.monotonic() + 120
-    require(watchdog.select_device() == UUID, "unexpected 5090")
+    if time.monotonic() >= deadline:
+        return None
+    job = sp.Popen(
+        [
+            sys.executable,
+            "-c",
+            f"import json, stage1; print(json.dumps(stage1.idle_telemetry({select_device})))",
+        ],
+        cwd=HERE,
+        start_new_session=True,
+        stdin=sp.DEVNULL,
+        stdout=sp.PIPE,
+        stderr=sp.DEVNULL,
+    )
+    finished = False
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
+            check()
+            try:
+                output, _ = job.communicate(timeout=min(0.1, remaining))
+            except sp.TimeoutExpired:
+                continue
+            finished = True
+            check()
+            if time.monotonic() >= deadline:
+                return None
+            require(job.returncode == 0, f"idle telemetry exit {job.returncode}")
+            return json.loads(output)
+        return None
+    finally:
+        if not finished:
+            # Kill the whole probe, including nvidia-smi. A kernel-blocked process may
+            # not reap immediately; never join it beyond the probe's wall deadline.
+            with suppress(ProcessLookupError):
+                os.killpg(job.pid, signal.SIGKILL)
+            with suppress(sp.TimeoutExpired):
+                job.wait(timeout=max(0, min(0.1, deadline - time.monotonic())))
+            job.stdout.close()
+
+
+def check_idle(floor, group_floor=GROUP_MARGIN, *, check):
+    check()
+    deadline = time.monotonic() + IDLE_TIMEOUT
+    uuid = idle_probe(min(deadline, time.monotonic() + 5), check, select_device=True)
+    check()
+    require(uuid is not None, "5090 selection telemetry timed out")
+    require(uuid == UUID, "unexpected 5090")
     start = previous = None
-    observed = "no sample"
-    rejected = None
+    rejected = "no sample"
     while (sample := time.monotonic()) < deadline:
-        check()
-        used = util = processes = None
-        helpers = []
-        try:
-            used, _, pids = watchdog.gpu_sample(UUID, timeout=min(5, deadline - sample))
-            processes = len(pids)
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                util = int(
-                    sp.check_output(
-                        [
-                            "nvidia-smi",
-                            "-i",
-                            UUID,
-                            "--query-gpu=utilization.gpu",
-                            "--format=csv,noheader,nounits",
-                        ],
-                        timeout=min(3, remaining),
-                    )
-                )
-                for pci in PCIS:
-                    device = Path("/sys/bus/pci/devices") / pci
-                    busy = int((device / "gpu_busy_percent").read_text())
-                    vram = int((device / "mem_info_vram_used").read_text())
-                    helpers.append((pci, busy, vram))
-        except sp.TimeoutExpired:
-            pass  # An incomplete sample cannot extend the quiet window.
+        reading = idle_probe(min(deadline, sample + IDLE_SAMPLE_LIMIT), check)
         check()
         now = time.monotonic()
         elapsed = now - sample
         gap = 0 if previous is None else sample - previous
-        observed = (
-            f"primary (MiB={used}, busy%={util}, processes={processes}), "
-            f"helpers (PCI, busy%, bytes)={helpers}, sample={elapsed:.2f}s, gap={gap:.2f}s"
-        )
-        if (
-            elapsed < 1.5
-            and processes == 0
-            and used < 1024
-            and util is not None
-            and 0 <= util <= 5
-            and all(0 <= busy <= 5 and 0 <= vram < GIB for _, busy, vram in helpers)
-        ):
-            check_ram(floor, group_floor)
-            if gap >= 1.5:
-                rejected = observed
-            if start is None or gap >= 1.5:
+        headroom = None
+        if reading is None:
+            observed = f"telemetry timed out after {elapsed:.2f}s"
+        else:
+            used, util, processes, helpers, headroom = reading
+            observed = (
+                f"primary (MiB={used}, busy%={util}, processes={processes}), "
+                f"helpers (PCI, busy%, bytes)={helpers}, sample={elapsed:.2f}s, gap={gap:.2f}s"
+            )
+        if headroom is not None and elapsed < IDLE_SAMPLE_LIMIT:
+            require_ram(headroom, floor, group_floor)
+            if start is None or gap >= IDLE_SAMPLE_LIMIT:
                 start = sample
+                rejected = observed
+            check()
             if sample - start >= 5 and time.monotonic() < deadline:
                 return
         else:
@@ -197,7 +253,7 @@ def check_idle(watchdog, floor, group_floor=GROUP_MARGIN, *, check):
         previous = sample
         time.sleep(max(0, min(deadline, sample + 1) - time.monotonic()))
     check()
-    raise RuntimeError(f"no uninterrupted 5s GPU idle window within 120s: {rejected or observed}")
+    raise RuntimeError(f"no uninterrupted 5s GPU idle window within {IDLE_TIMEOUT}s: {rejected}")
 
 
 def docker_command(
@@ -394,7 +450,7 @@ class Supervisor:
             plan.seek(0)
             peak = int(plan.read())
         require(peak >= 0, "negative sweep backing")
-        check_idle(watch, peak + 25 * GIB, peak + GROUP_MARGIN, check=self.check)
+        check_idle(peak + 25 * GIB, peak + GROUP_MARGIN, check=self.check)
         self.check()
 
         class CalibrationWatchdog(watch.Watchdog):
@@ -504,8 +560,6 @@ def preflight(args, work, dry):
 
 
 def execute(args, work):
-    from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
-
     guard = Supervisor(work, args.step)
     beat = work / "heartbeat"
     with ExitStack() as stack:
@@ -522,7 +576,7 @@ def execute(args, work):
                 fds,
             )
             return
-        check_idle(watch, (61 if args.step == 4 else 25) * GIB, check=guard.check)
+        check_idle((61 if args.step == 4 else 25) * GIB, check=guard.check)
         if args.step == 2:
             guard.run(
                 [PPY, HERE / "stage1_pack.py", args.audit, args.cal, work],
@@ -547,7 +601,7 @@ def execute(args, work):
                 guard.check()
                 # The KL replay is a host child in this cgroup: its largest panel spool is
                 # 31.3 GiB plus the 4 GiB Engram cache, staging and runtime.
-                check_idle(watch, 61 * GIB, KL_GROUP_FLOOR, check=guard.check)
+                check_idle(61 * GIB, KL_GROUP_FLOOR, check=guard.check)
                 guard.run(
                     [MPY, HERE / "stage1_kl.py", work],
                     fds,

@@ -39,34 +39,77 @@ def test_idle_wait_requires_a_fresh_window(monkeypatch, scenario):
         nonlocal now
         now += seconds
 
-    def gpu_sample(_uuid, *, timeout):
+    def probe(deadline, check, *, select_device=False):
+        check()
+        if select_device:
+            return stage1.UUID
         if scenario == "recovery" and now == 3:
-            sleep(2)
-            raise subprocess.TimeoutExpired("telemetry", timeout)
-        return 24, 1000, set()
+            sleep(deadline - now)
+            return None
+        busy = 17 if scenario == "busy" or now == 1 else 0
+        helpers = [(stage1.PCIS[0], 0, 0), (stage1.PCIS[1], busy, 4096)]
+        return 24, 0, 0, helpers, None if busy else (62 * stage1.GIB, 41 * stage1.GIB)
 
     def check():
         if scenario == "cancelled" and now >= 2:
             raise RuntimeError("cancelled")
 
-    def sysfs(path):
-        if path.name == "mem_info_vram_used":
-            return "4096"
-        return "17" if scenario == "busy" or now == 1 else "0"
-
     monkeypatch.setattr(stage1, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
-    monkeypatch.setattr(stage1.sp, "check_output", lambda *_, **__: b"0")
-    monkeypatch.setattr(stage1.Path, "read_text", sysfs)
-    monkeypatch.setattr(stage1, "ram_headroom", lambda: (62 * stage1.GIB, 41 * stage1.GIB))
-    watchdog = SimpleNamespace(select_device=lambda: stage1.UUID, gpu_sample=gpu_sample)
+    monkeypatch.setattr(stage1, "idle_probe", probe)
     if scenario == "recovery":
-        stage1.check_idle(watchdog, 61 * stage1.GIB, stage1.KL_GROUP_FLOOR, check=check)
-        assert now == 10
+        stage1.check_idle(61 * stage1.GIB, stage1.KL_GROUP_FLOOR, check=check)
+        assert now == 9.5
     else:
         message = "17, 4096" if scenario == "busy" else "cancelled"
         with pytest.raises(RuntimeError, match=message):
-            stage1.check_idle(watchdog, 61 * stage1.GIB, stage1.KL_GROUP_FLOOR, check=check)
+            stage1.check_idle(61 * stage1.GIB, stage1.KL_GROUP_FLOOR, check=check)
         assert now == (120 if scenario == "busy" else 2)
+
+
+@pytest.mark.parametrize("blocked_read", ["amd", "ram"])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_idle_probe_preempts_blocked_telemetry(monkeypatch, tmp_path, blocked_read, cancelled):
+    # Exercise the real probe process and deadline without any GPU device access.
+    import time
+
+    child = None
+    entered = tmp_path / "entered"
+    spawn = subprocess.Popen
+    script = f"""
+import json, sys, time, types
+from pathlib import Path
+import stage1
+watch = types.ModuleType('tools.reference.deepseek_v4_1_flash.measure_watchdog')
+watch.gpu_sample = lambda uuid: (0, 0, set())
+sys.modules[watch.__name__] = watch
+stage1.sp.check_output = lambda *args: b'0'
+def blocked():
+    Path({str(entered)!r}).touch()
+    time.sleep(30)
+Path.read_text = lambda self: blocked() if {blocked_read == "amd"} else '0'
+stage1.ram_headroom = blocked
+print(json.dumps(stage1.idle_telemetry(False)))
+"""
+
+    def popen(args, **kwargs):
+        nonlocal child
+        child = spawn([*args[:2], script], **kwargs)
+        return child
+
+    def check():
+        if cancelled and entered.exists():
+            raise RuntimeError("cancelled")
+
+    monkeypatch.setattr(stage1.sp, "Popen", popen)
+    start = time.monotonic()
+    if cancelled:
+        with pytest.raises(RuntimeError, match="cancelled"):
+            stage1.idle_probe(start + 5, check)
+    else:
+        assert stage1.idle_probe(start + 0.75, check) is None
+    assert entered.exists()
+    assert time.monotonic() - start < 2
+    assert child.wait(timeout=1) == -signal.SIGKILL
 
 
 def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
