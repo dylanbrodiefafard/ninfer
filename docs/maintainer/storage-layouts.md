@@ -18,7 +18,7 @@ The initial storage registry contains exactly these identities:
 | `row-scale-v1` | tensor layout | `FP8_E4M3FN_ROW_BF16S` | positive rank 2 `[N,K]` | 256 bytes |
 | `moe-expert-tiles-v1` | tensor layout | `F3G32_E4M3FN`, `E2M1G16_E4M3FN` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 256 bytes |
 | `row-group-scale-v1` | tensor layout | `FP8_E4M3FN_G32_UE8M0` | rank 2 `[N,K]`, `K % 256 == 0` | 256 bytes |
-| `moe-expert-tiles-ungated-v1` | tensor layout | `E2M1G32_UE8M0` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 256 bytes |
+| `moe-expert-tiles-ungated-v1` | tensor layout | `E2M1G32_UE8M0` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 4096 bytes (records are read one at a time with O_DIRECT) |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
 unsupported. In particular, a direct format cannot use a quantized layout, grouped

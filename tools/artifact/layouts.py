@@ -174,9 +174,11 @@ ROW_GROUP_SCALE_V1 = Layout(
     256,
     frozenset(("FP8_E4M3FN_G32_UE8M0",)),
 )
+# Ungated expert records are read one at a time with O_DIRECT, so the bank starts on a 4096-byte
+# block.
 MOE_EXPERT_TILES_UNGATED_V1 = Layout(
     "moe-expert-tiles-ungated-v1",
-    256,
+    4096,
     frozenset(("E2M1G32_UE8M0",)),
 )
 

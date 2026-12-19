@@ -5,8 +5,9 @@
 namespace ninfer::artifact {
 namespace {
 
-constexpr std::uint64_t kTensorAlignment = 256;
-constexpr std::uint64_t kKAlignment      = 128;
+constexpr std::uint64_t kTensorAlignment         = 256;
+constexpr std::uint64_t kDirectIoTensorAlignment = 4096;
+constexpr std::uint64_t kKAlignment              = 128;
 
 std::uint64_t checked_add(std::uint64_t a, std::uint64_t b, std::string_view label) {
     if (b > std::numeric_limits<std::uint64_t>::max() - a) {
@@ -122,7 +123,12 @@ std::string_view encoding_name(ResourceEncoding encoding) noexcept {
     return {};
 }
 
-std::uint64_t tensor_alignment(StorageLayout) noexcept { return kTensorAlignment; }
+std::uint64_t tensor_alignment(StorageLayout layout) noexcept {
+    // Ungated expert records are whole direct-I/O blocks read one at a time with O_DIRECT, so the
+    // bank starts on such a block (Reader::direct_io_alignment).
+    return layout == StorageLayout::MoeExpertTilesUngatedV1 ? kDirectIoTensorAlignment
+                                                            : kTensorAlignment;
+}
 
 std::uint64_t resource_alignment(ResourceEncoding) noexcept { return 1; }
 
