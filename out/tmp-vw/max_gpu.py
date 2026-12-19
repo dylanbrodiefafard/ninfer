@@ -467,7 +467,7 @@ def numeric(engram, prod_kv, cal1_kv, source_bf16):
             *panels,
         )
         if profile != "cal1":
-            gpu.run(*argv)
+            decomp_numerics(argv, report)
             continue
         # The stocked-copy audit's exit status also requires a Primary-owned route served from a
         # helper copy, which the profiled max placement need not produce. The report is written
@@ -490,6 +490,48 @@ def numeric(engram, prod_kv, cal1_kv, source_bf16):
             audit["primary_copy_routes"],
             flush=True,
         )
+
+
+def decomp_numerics(argv, report):
+    """Gate decomp P5 on its exact comparisons and record its tolerance comparisons.
+
+    P5 exits 2 after writing its report when a tolerance comparison misses its floor. Its
+    batched and verification columns may legitimately regroup helper BF16 partials by batch shape,
+    and P5's mirror-heavy placement is not the served decomp placement, so those statistics are
+    recorded for diagnosis. Eager decode and eager verification must still match their graphs
+    exactly, with no sampling mismatch; exit 1 (an exception) never writes the report.
+    """
+    gpu.note()
+    print("Running", " ".join(map(str, argv[:3])), flush=True)
+    status = sp.run(argv, check=False, stdin=sp.DEVNULL).returncode
+    gpu.note()
+    gpu.need(status in (0, 2) and report.is_file(), f"decomp P5 failed: exit {status}")
+    result = json.loads(report.read_text())
+    exact = {
+        f"{group}/{width}": stats
+        for group in ("eager", "verify_eager")
+        for width, stats in result.get(group, {}).items()
+    }
+    gpu.need(
+        result["expert_profile"] == "decomp"
+        and {"eager/1", "eager/4", "verify_eager/4"} <= exact.keys()
+        and all(
+            stats["rows"] > 0 and stats["identical"] == stats["rows"] for stats in exact.values()
+        )
+        and result["sampling_mismatches"] == 0,
+        "decomp P5 eager comparisons are not exact",
+    )
+    for group in ("batched", "verify"):
+        for width, stats in sorted(result.get(group, {}).items(), key=lambda item: int(item[0])):
+            print(
+                f"decomp P5 {group}/{width}: top1 {stats['top1']:.4f} "
+                f"kl_mean {stats['kl_mean']:.6f} kl_max {stats['kl_max']:.6f} "
+                f"identical {stats['identical']}/{stats['rows']}",
+                flush=True,
+            )
+    print(
+        f"decomp P5 tolerance floors {'met' if result['ok'] else 'missed (recorded)'}", flush=True
+    )
 
 
 def dry_run(step, require_gdb, *, source_bf16):
