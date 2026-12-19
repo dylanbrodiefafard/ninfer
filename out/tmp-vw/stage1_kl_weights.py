@@ -166,7 +166,9 @@ class PackedWeights:
                 core, extra, size, n, k, fmt = storage
                 bank, i = (core, slot) if slot < EXPERTS else (extra, iq_slots[source])
                 with bank[i * size : (i + 1) * size] as record:
-                    return decode_iq_lane_tiles_plane(np.frombuffer(record, np.uint8), fmt, n, k)
+                    return decode_iq_lane_tiles_plane(
+                        np.frombuffer(record, np.uint8), f"GGML_{fmt}", n, k
+                    )
 
             gu, down = get("gate_up"), get("down")
             # Both profile routers address the same packed records by native ID. Rows outside
