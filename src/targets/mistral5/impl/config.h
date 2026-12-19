@@ -23,4 +23,8 @@ inline constexpr std::int32_t kAllowedTokenWords = (kTokenDomain + 31) / 32;
 inline constexpr std::int32_t kMaxDrafts   = Geometry::mtp_depth;
 inline constexpr std::int32_t kVerifyWidth = kMaxDrafts + 1;
 
+// Whether the Program runs the MTP drafter (startup-fixed): the lanes then carry its state, and
+// its routed layer is the hottest of the record bank.
+enum class MtpExecution : std::uint8_t { Disabled, Enabled };
+
 } // namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS

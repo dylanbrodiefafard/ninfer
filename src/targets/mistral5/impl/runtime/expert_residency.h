@@ -15,6 +15,7 @@
 // startup; a smaller pool drops its least recently used record to make room for a record read
 // from the file.
 
+#include "targets/mistral5/impl/config.h"
 #include "targets/mistral5/impl/model_view.h"
 #include "targets/mistral5/impl/runtime/cuda_event.h"
 
@@ -73,9 +74,11 @@ public:
     static constexpr std::int32_t kSpareSlots = 2 * Geometry::moe.top_k;
 
     /**
-     * Places the records by `prior` (decode lookup counts per record, layer-major; empty
-     * means ascending record order): the vram_slots - kSpareSlots most frequent records in VRAM
-     * slots, the next host_slots in the host pool, the rest in the file only. Requires
+     * Places the records in rank order: the vram_slots - kSpareSlots first in VRAM slots, the
+     * next host_slots in the host pool, the rest in the file only. With `mtp` enabled the MTP
+     * head's routed layer ranks first, since every draft step routes through it; disabled, it
+     * ranks last, since nothing routes through it. The other records rank by `prior` (decode
+     * lookup counts per record, layer-major; empty means ascending record order). Requires
      * kSpareSlots < vram_slots, kExperts <= host_slots (so a call's routed records outside VRAM
      * fit the pool at once), and prior of size 0 or kRecords; throws
      * std::invalid_argument otherwise. Opens its own Reader on file.path. Throws
@@ -83,7 +86,7 @@ public:
      * failures. Returns after every placed record is in place.
      */
     ExpertResidency(const ExpertRecordFile& file, std::int32_t vram_slots, std::int32_t host_slots,
-                    std::span<const std::uint32_t> prior);
+                    std::span<const std::uint32_t> prior, MtpExecution mtp);
     ~ExpertResidency();
 
     ExpertResidency(const ExpertResidency&)            = delete;

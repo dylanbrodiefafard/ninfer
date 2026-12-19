@@ -28,9 +28,6 @@
 
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
 
-// Whether the lanes carry the MTP drafter's state (startup-fixed).
-enum class MtpExecution : std::uint8_t { Disabled, Enabled };
-
 // A lane's host-side drafting evidence: the adaptive picker's per-request state
 // (runtime/generation/adaptive_draft.h): its target law and its request's hop-hazard evidence.
 // It travels with a Preserve continuation image, so a live suspension resumes with it; a

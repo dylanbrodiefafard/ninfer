@@ -88,7 +88,8 @@ std::int32_t ExpertResidency::SlotOrder::oldest(Skip&& skip) const {
 // --- ExpertResidency ----------------------------------------------------------------------------
 
 ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram_slots,
-                                 std::int32_t host_slots, std::span<const std::uint32_t> prior)
+                                 std::int32_t host_slots, std::span<const std::uint32_t> prior,
+                                 MtpExecution mtp)
     : reader_(file.path), records_(file.range), vram_slots_(vram_slots), host_slots_(host_slots),
       host_records_(host_pool_bytes(vram_slots, host_slots), artifact::Reader::direct_io_alignment),
       location_(static_cast<std::size_t>(kRecords)),
@@ -112,14 +113,19 @@ ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram
     }
     vram_records_ = DeviceBuffer(static_cast<std::size_t>(vram_slots) * kRecordBytes);
 
-    // Records by descending prior count, ties (and no prior) in record order.
+    // Records by class (the MTP layer first or last), then by descending prior count, ties (and
+    // no prior) in record order.
+    const auto record_class = [mtp](std::int64_t record) {
+        if (record / kExperts != Geometry::mtp_routed_layer) { return 1; }
+        return mtp == MtpExecution::Enabled ? 0 : 2;
+    };
     std::vector<std::int64_t> rank(static_cast<std::size_t>(kRecords));
     std::iota(rank.begin(), rank.end(), std::int64_t{0});
-    if (!prior.empty()) {
-        std::stable_sort(rank.begin(), rank.end(), [&](std::int64_t a, std::int64_t b) {
-            return prior[static_cast<std::size_t>(a)] > prior[static_cast<std::size_t>(b)];
-        });
-    }
+    std::stable_sort(rank.begin(), rank.end(), [&](std::int64_t a, std::int64_t b) {
+        if (record_class(a) != record_class(b)) { return record_class(a) < record_class(b); }
+        return !prior.empty() &&
+               prior[static_cast<std::size_t>(a)] > prior[static_cast<std::size_t>(b)];
+    });
     const std::int32_t placed_vram = vram_slots - kSpareSlots;
     const auto placed_host =
         static_cast<std::int32_t>(std::min<std::int64_t>(host_slots, kRecords - placed_vram));

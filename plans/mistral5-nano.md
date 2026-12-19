@@ -22,7 +22,8 @@ the S1 panels (Section 9.4); DSA sparse attention replaces its dense attention a
 pass on the eager forward (Section 9.6). Engine registration (Section 7.1, 2026-12-19): the
 identity is registered and served through the CLI and server with 1-12 lanes, retention, RAM/SSD
 tiers and live suspension. S7 (2026-12-19): the MTP drafter runs through the Engine, fixed or
-adaptive K0-3, and drafts what the harness drafts (Section 9.7); the NVFP4 draft head, tools and
+adaptive K0-3, and drafts what the harness drafts (Section 9.7). S8 (in progress): C1 greedy decode
+211 tok/s with adaptive MTP and the NVFP4 draft head, 151 without drafting (Section 9.8); tools and
 constraints (S9) and KV-extent lending remain.
 Settled so far:
 
@@ -506,8 +507,8 @@ commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6
 | S4 | Extract the routed-expert residency from `src/targets/qwen4` into a shared module; add single-copy placement without a helper and the block-start fill window | Qwen4 greedy output and continuation tests bitwise identical; Flash-Next likewise on a machine with its artifact (none here); Nano residency unit tests |
 | S5 | Artifact contract, converter (exact MXFP4 repack, MXFP8 quantization from the stored scales), binder, identity registration, frontend (Section 7) | exact codec oracle on every converted tensor class; binder contract tests; the real artifact binds; tokenizer and template goldens from the fork. Contract (`docs/maintainer/mistral5-nano-artifact.md`), converter and both formats in the Python and C++ readers done: `mistral5-nano-mxfp4-mxfp8.ninfer` (54.7 GB, 850 objects) validated against its sources (every MXFP8 code against an FP64 oracle, every expert byte exactly); binder, registration and frontend open |
 | S6 | Text path | teacher-forced parity against the harness on the same weights; chunked prefill against single steps; retrieval at 32K, 128K, 260K, 600K and 1M |
-| S7 | MTP drafter (Section 8) and the contract change; NVFP4 draft head | done except the NVFP4 draft head (Section 9.7): greedy speculative output equals solo greedy output, fixed and adaptive, alone and batched; a discarded round leaves the continuation image byte-identical; retained, RAM, SSD and live-suspension suites pass with the drafter; teacher-forced acceptance 2.689 tokens per round against the harness's 2.700 |
-| S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | in progress (Section 9.8): control transfers off the copy engines; Section 5 table replaced by measurement; p-less decode speed at C1–C4 and prefill at 4K–128K |
+| S7 | MTP drafter (Section 8) and the contract change; NVFP4 draft head | done; the NVFP4 draft head landed with S8 (Section 9.8): greedy speculative output equals solo greedy output, fixed and adaptive, alone and batched; a discarded round leaves the continuation image byte-identical; retained, RAM, SSD and live-suspension suites pass with the drafter; teacher-forced acceptance 2.689 tokens per round against the harness's 2.700 |
+| S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | in progress (Section 9.8): control transfers off the copy engines, NVFP4 draft head, MTP placement; Section 5 table replaced by measurement; p-less decode speed at C1–C4 and prefill at 4K–128K |
 | S9 | Serving: reasoning effort, tool calls | fork parser goldens; OpenAI and Anthropic schema tests |
 
 Vision is not in this plan; it can follow S9 as its own stage if wanted.
@@ -850,6 +851,41 @@ eviction only when it reads a host slot that the eviction fills or reuses the VR
 the mixer window (about 80 us between a route and its experts) does not cover: a call that
 promotes three records needs 180 us of PCIe. The three draft steps take 3.7 ms, of which the BF16
 draft head is 2.85 ms; the NVFP4 draft head (Section 8) addresses that.
+
+**NVFP4 draft head (S7c).** Recipe `-v3` adds `mtp/draft_head`, an NVFP4 copy of the output head
+(0.38 GiB) by the shared two-level max-abs encoder; verification keeps the BF16 head. Linear
+registers it as an A16 problem (GEMV at T=1, streaming MMA above): 295 us at T=1 (86% of DRAM
+bandwidth) and about 360 us at T=2-12, against 950 us for the BF16 head. Acceptance is unchanged:
+2.47 tokens per fixed-K3 round (148/98/58 accepted at depths 1-3) against 2.42 with the BF16 head.
+The recipe also fixes the record bank's direct-I/O alignment in the layout: the
+`moe-expert-tiles-ungated-v1` layout registers 4096-byte alignment, which the bank had held only
+by the sizes of the objects before it.
+
+**MTP placement.** Startup placement ranks the MTP layer's 512 records first when the drafter runs
+(every draft step routes through it) and last when it does not. Placed in record order they started
+in host memory, so the first draft rounds promoted most of their experts, and the picker's
+round-time model learned K2 and K3 from those cold rounds and settled at K1.
+
+| configuration | control transfers on SMs | + NVFP4 draft head | + MTP placed first |
+|---|---|---|---|
+| `--spec none` | 151.4 | 151.0 | 150.9 |
+| fixed K3 | 174.8 | 205.4 (2.47) | 204.8 (2.47) |
+| fixed K1 | 181.9 | 195.0 (1.72) | 194.5 (1.72) |
+| adaptive K0-3 | 185.7 | 192.2 (1.74, mostly K1) | 210.8 (2.25, mostly K2) |
+
+**Batched draft layout.** The draft steps wrote each step's argmax step-major while the
+verification Ops read drafts row-major (`[K,B]`, row b's drafts at b*K); the two agree only at one
+row or one draft, so C1 and K1 were unaffected and every batched K2/K3 row was scored against
+mixed rows' drafts. Verification rejected them, so the output stayed the greedy continuation and
+only acceptance fell: the Program test's three batched lanes accepted 12 of 97 drafts in 14 rounds
+before, 33 of 41 in 5 rounds after (the solo lane 11 of 14). The test now fails a prose row that
+accepts under half the solo lane's drafts.
+
+**Next-block route prediction (study, reference trunk, oracle A, the S1 prose and code chains,
+1,612 tokens).** Applying MoE block b+1's shortcut reader and router to block b's start streams
+recovers 70.8% of block b+1's top-10 with ten guesses, 83.1% with sixteen and 87.0% with twenty
+(worst block 55-65%); from block b's post-mixer streams 74.0 / 85.6 / 88.7%. A prefetch one block
+ahead could therefore start most promotions a whole block before their call instead of one mixer.
 
 ## 10. Risks
 

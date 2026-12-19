@@ -430,8 +430,9 @@ memory left after the weights,
 the KV pool, the Program's activations and workspace, a 1 GiB reserve and
 `--kv-capacity-headroom`; in a pinned host pool of `--expert-ram-capacity` MiB, read through mapped
 memory; or, when the pool is smaller than the remainder, only in the artifact, read on demand.
-VRAM is a recency cache: a decode, verification or draft call copies a routed host record into one
-of 20 spare VRAM slots
+Startup places its MTP head's records in VRAM first when it drafts (every draft step routes
+through them) and last when it does not. VRAM is a recency cache: a decode, verification or draft
+call copies a routed host record into one of 20 spare VRAM slots
 while the block's mixer runs and moves the least recently used VRAM record into the vacated host
 slot; prefill reads host records in place. Serve reports the startup split as
 `experts-resident=<bytes>+host-tail=<bytes>`, the CLI as `gpu routed experts`, including the bytes
