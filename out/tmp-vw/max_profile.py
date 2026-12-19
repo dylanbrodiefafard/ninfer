@@ -117,7 +117,7 @@ def numerics_receipt(work, args):
     ), receipt
 
 
-def require_leak_completion(work, args):
+def require_leak_completion(work, args, numerics=None):
     if args.allow_before_leak:
         return
     verdict = work.parent / step_name(5, args.leak_attempt) / "verdict"
@@ -131,11 +131,12 @@ def require_leak_completion(work, args):
         and completion["status"] == ("PASS" if incident == "pass" else "FAIL"),
         "invalid 4b completion status",
     )
-    numerics, _ = numerics_receipt(work, args)
+    if numerics is None:
+        numerics, _ = numerics_receipt(work, args)
     require(completion["numerics"] == numerics, "selected 4b screened a different step 3 receipt")
-    require(
-        re.fullmatch(r"[0-9a-f]{64}", completion["binding_sha256"]), "invalid 4b binding digest"
-    )
+    binding_sha256 = completion["binding_sha256"]
+    require(re.fullmatch(r"[0-9a-f]{64}", binding_sha256), "invalid 4b binding digest")
+    return binding_sha256
 
 
 def predecessor(work, args):
@@ -360,13 +361,18 @@ def run_numerics(args, work, guard, fds):
                 print(f"Diagnostic speed attribution failed: {error}", flush=True)
 
 
-def leak_campaign(args, work, guard, watch, fds):
-    numerics, tested = numerics_receipt(work, args)
+def tested_runner_inputs(args, work, tested, artifact_path):
     executable = runner_executable(args, work)
     require(executable == tested["executable"], "step 3 executable environment changed")
-    artifact_path = work.parent / "step2/superset.ninfer"
     artifact = artifact_identity(artifact_path)
     require(artifact["sha256"] == tested["artifact"]["sha256"], "step 3 packed artifact changed")
+    return executable, artifact
+
+
+def leak_campaign(args, work, guard, watch, fds):
+    numerics, tested = numerics_receipt(work, args)
+    artifact_path = work.parent / "step2/superset.ninfer"
+    executable, artifact = tested_runner_inputs(args, work, tested, artifact_path)
     guard.check()
     root = args.leak_out
     root.mkdir(mode=0o700, exist_ok=True)
@@ -463,6 +469,62 @@ def leak_campaign(args, work, guard, watch, fds):
     require(incident == "pass", f"leak gate {incident}")
 
 
+def qualify_quality(args, work, guard, fds, gpu_env):
+    numerics, tested = numerics_receipt(work, args)
+    binding_sha256 = require_leak_completion(work, args, numerics)
+    artifact_path = work.parent / "step2/superset.ninfer"
+    executable, artifact = tested_runner_inputs(args, work, tested, artifact_path)
+    snapshot = json.dumps(artifact["snapshot"])
+    keep = work.parent / "step1/keep.json"
+    confirmation = work.parent / "step0/screen.json"
+    worker_env = env(HYBRID_ENV, gpu=True) | gpu_env
+    guard.run(
+        [
+            MPY,
+            HERE / "max_screen.py",
+            "--keep",
+            keep,
+            "--native-keep",
+            work.parent / "step1/native.json",
+            "--artifact",
+            artifact_path,
+            "--artifact-snapshot",
+            snapshot,
+            "--confirmation",
+            confirmation,
+            "--out",
+            work / "precision.json",
+        ],
+        fds,
+        progress=work / "heartbeat",
+        env=worker_env,
+    )
+    guard.run(
+        [MPY, HERE / "max_kl.py", work, keep, confirmation, snapshot],
+        fds,
+        progress=work / "heartbeat",
+        env=worker_env,
+    )
+    require(runner_executable(args, work) == executable, "executable environment changed during 4a")
+    require(numerics_receipt(work, args)[0] == numerics, "numerics verdict changed during 4a")
+    require(
+        require_leak_completion(work, args, numerics) == binding_sha256,
+        "selected 4b binding changed during 4a",
+    )
+    require(file_stamp(artifact_path) == artifact["snapshot"], "packed artifact changed during 4a")
+    guard.check()
+    leak.write_seal(
+        work / "verdict",
+        dict(
+            status="PASS",
+            numerics=numerics,
+            binding_sha256=binding_sha256,
+            executable=executable,
+            artifact=artifact,
+        ),
+    )
+
+
 def execute(args, work):
     from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
@@ -535,31 +597,7 @@ def execute(args, work):
             )
             return
         if quality:
-            guard.run(
-                [
-                    MPY,
-                    HERE / "max_screen.py",
-                    "--keep",
-                    keep,
-                    "--native-keep",
-                    work.parent / "step1/native.json",
-                    "--artifact",
-                    work.parent / "step2/superset.ninfer",
-                    "--confirmation",
-                    confirmation,
-                    "--out",
-                    work / "precision.json",
-                ],
-                fds,
-                progress=beat,
-                env=env(HYBRID_ENV, gpu=True) | gpu_env,
-            )
-            guard.run(
-                [MPY, HERE / "max_kl.py", work, keep, confirmation],
-                fds,
-                progress=beat,
-                env=env(HYBRID_ENV, gpu=True) | gpu_env,
-            )
+            qualify_quality(args, work, guard, fds, gpu_env)
             return
         if args.step == 3:
             run_numerics(args, work, guard, fds)

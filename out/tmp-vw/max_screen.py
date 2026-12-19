@@ -451,9 +451,9 @@ def bos_gate(args, source, constants, keep, quant, ablation):
 
 
 def damage_gate(args, source, constants):
+    from max_inputs import open_packed_snapshot
     from stage1_kl_weights import PackedWeights
 
-    from tools.artifact.container import Artifact
     from tools.convert.deepseek_v4_1_flash.profiles import DECOMP
 
     screen = json.loads(args.confirmation.read_bytes())
@@ -478,7 +478,7 @@ def damage_gate(args, source, constants):
     from tools.convert.deepseek_v4_1_flash.profiles import native_ids, read_native_keep
 
     overlay = read_native_keep(args.native_keep)
-    with Artifact.open(args.artifact) as artifact:
+    with open_packed_snapshot(args.artifact, args.artifact_snapshot) as artifact:
         require(
             overlay == [native_ids(artifact, layer, DECOMP) for layer in range(len(keep))],
             "packed source precision differs from frozen protection",
@@ -552,7 +552,10 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     for name in ("keep", "native-keep", "artifact", "confirmation"):
         parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--artifact-snapshot", type=json.loads)
     args = parser.parse_args()
+    if (args.artifact is None) != (args.artifact_snapshot is None):
+        parser.error("--artifact and --artifact-snapshot must be supplied together")
     if not args.artifact:
         sessions, reserved, strata = panel()
         if args.dry_run:

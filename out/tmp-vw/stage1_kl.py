@@ -88,7 +88,9 @@ def load_panel(view):
     return sessions, indices, groups[indices]
 
 
-def replay(work, keep_path=None, *, candidate="code", exclude=None, exclude_rows=None):
+def replay(
+    work, keep_path=None, *, candidate="code", exclude=None, exclude_rows=None, packed_artifact=None
+):
     import numpy as np
     import torch
     from stage1 import KEEP
@@ -136,7 +138,11 @@ def replay(work, keep_path=None, *, candidate="code", exclude=None, exclude_rows
         ref.LayerWeights = PackedLayerWeights
         bind.callback(setattr, ref, "LayerWeights", original)
         files = bind.enter_context(ReadFiles())
-        artifact = bind.enter_context(Artifact.open(work.parent / "step2/superset.ninfer"))
+        artifact = bind.enter_context(
+            packed_artifact
+            if packed_artifact is not None
+            else Artifact.open(work.parent / "step2/superset.ninfer")
+        )
         source = Source(SOURCE, files)
         ref.check_source(source, range(ref.ref.N_LAYERS))
         token_map, _ = build_compressed_token_map(SOURCE / "tokenizer.json")

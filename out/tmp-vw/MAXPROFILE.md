@@ -57,7 +57,7 @@ out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image local/nin
 out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" --image local/ninfer-maxprofile:gdb \
   --request-sha256 "${approved_875_sha:?}" --loop-panel-sha256 "${approved_loop_sha:?}" "$id"
 # Required before release; the selected incident screen must have completed:
-out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" "$id"
+out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" --image local/ninfer-maxprofile:gdb "$id"
 # Optional served speed bands, with their own output directory:
 # out/tmp-vw/4-max-qualify.sh --speed-only --execute-reviewed --keep "$keep" "$id"
 ```
@@ -65,8 +65,11 @@ out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" "$id"
 Run serially and check the required verdicts. Both 4b and 4a require the sealed step 3 PASS;
 4b does not wait for 4a. Required 4a refuses until 4b has completed against the same selected
 step 3 receipt. Use `--leak-attempt N` to select a later 4b attempt (default 1) or
-`--allow-before-leak` to explicitly override order. This override does not waive any release
-verdict. A release still requires both 4a and 4b to pass. Book the local
+`--allow-before-leak` to explicitly override order. Even with that override, 4a verifies the
+step 3 superset SHA-256, server SHA-256 and image ID. It hashes the superset once, checks the
+snapshot in both reference workers, and seals PASS against the step 3 receipt and, unless order
+was overridden, the selected 4b binding. Release requires both 4a and 4b to pass against the same
+step 3 receipt. Book the local
 5090/Hot/Cold set exclusively for GPU stages;
 GPU workers acquire `/tmp/ninfer-gpu-queue.lock` first, then
 `/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock`, and fence container removal before

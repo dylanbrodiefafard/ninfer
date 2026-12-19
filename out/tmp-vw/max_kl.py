@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from max_inputs import open_packed_snapshot
 from stage1 import PRIVATE, load, require
 from stage1_kl import panel_receipt, replay
 
@@ -51,11 +52,14 @@ def opus_exclusions():
 
 
 if __name__ == "__main__":
-    work, keep, confirmation = map(Path, sys.argv[1:])
+    work, keep, confirmation = map(Path, sys.argv[1:4])
     replay(
         work,
         keep,
         candidate="decomp",
         exclude=load(confirmation)["reserved_families"],
         exclude_rows=opus_exclusions(),
+        packed_artifact=open_packed_snapshot(
+            work.parent / "step2/superset.ninfer", json.loads(sys.argv[4])
+        ),
     )

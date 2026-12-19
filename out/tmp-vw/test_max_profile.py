@@ -12,7 +12,10 @@ import numpy as np
 import pytest
 from max_confirmation import check_bos, confirms_massive_activation
 from max_gpu import admission, sentinel_comparison
+from max_inputs import open_packed_snapshot
 from max_profile import predecessor, predecessor_verdict
+
+from tools.artifact.container import ArtifactIdentity, ResourceSpec, write_artifact
 
 
 def test_confirmation_requires_collapse_only_in_the_minus_arm():
@@ -141,6 +144,116 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
     for receipt in (complete, dict(complete, status="FAIL", incident_status="inconclusive")):
         max_leak.write_seal(selected, receipt)
         max_profile.require_leak_completion(work, args)
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (None, None),
+        ("artifact_before", "step 3 packed artifact changed"),
+        ("server_before", "step 3 executable environment changed"),
+        ("image_before", "step 3 executable environment changed"),
+        ("artifact_after", "packed artifact changed during 4a"),
+        ("server_after", "executable environment changed during 4a"),
+        ("image_after", "executable environment changed during 4a"),
+        ("receipt_after", "numerics verdict changed during 4a"),
+    ],
+)
+def test_required_quality_seals_only_the_tested_inputs(tmp_path, monkeypatch, change, error):
+    args = Namespace(step=4, previous_attempt=1, leak_attempt=1, allow_before_leak=False)
+    work = tmp_path / "step4"
+    work.mkdir()
+    path = tmp_path / "step2/superset.ninfer"
+    path.parent.mkdir()
+    path.write_bytes(b"candidate")
+    identify = max_profile.artifact_identity
+    artifact = identify(path)
+    executable = dict(
+        build_dir=max_profile.BUILD, image_id="sha256:" + "a" * 64, server_sha256="b" * 64
+    )
+    step3 = tmp_path / "step3/verdict"
+    step3.parent.mkdir()
+    max_leak.write_seal(step3, dict(status="PASS", executable=executable, artifact=artifact))
+    numerics, _ = max_profile.numerics_receipt(work, args)
+    step4b = tmp_path / "step4-leak/verdict"
+    step4b.parent.mkdir()
+    binding_sha256 = "c" * 64
+    max_leak.write_seal(
+        step4b,
+        dict(
+            status="PASS", incident_status="pass", numerics=numerics, binding_sha256=binding_sha256
+        ),
+    )
+    hashes, workers = [], []
+
+    def hash_artifact(candidate):
+        hashes.append(candidate)
+        return identify(candidate)
+
+    def runner(*_):
+        phase = "after" if workers else "before"
+        if change == f"server_{phase}":
+            return dict(executable, server_sha256="d" * 64)
+        if change == f"image_{phase}":
+            return dict(executable, image_id="sha256:" + "d" * 64)
+        return executable
+
+    def run(command, *_args, **_kwargs):
+        workers.append(command[1].name)
+        if workers[-1] == "max_screen.py":
+            assert command[command.index("--artifact") + 1] == path
+            snapshot = command[command.index("--artifact-snapshot") + 1]
+        else:
+            snapshot = command[-1]
+            if change == "artifact_after":
+                path.write_bytes(b"different")
+            if change == "receipt_after":
+                step3.write_bytes(step3.read_bytes() + b"\n")
+        assert json.loads(snapshot) == artifact["snapshot"]
+
+    monkeypatch.setattr(max_profile, "artifact_identity", hash_artifact)
+    monkeypatch.setattr(max_profile, "runner_executable", runner)
+    if change == "artifact_before":
+        # The ordering override must not bypass the input check.
+        args.allow_before_leak = True
+        path.write_bytes(b"different")
+    guard = SimpleNamespace(run=run, check=lambda: None)
+    verdict = work / "verdict"
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            max_profile.qualify_quality(args, work, guard, [], {})
+        assert not verdict.exists()
+    else:
+        max_profile.qualify_quality(args, work, guard, [], {})
+        assert json.loads(verdict.read_bytes()) == dict(
+            status="PASS",
+            numerics=numerics,
+            executable=executable,
+            artifact=artifact,
+            binding_sha256=binding_sha256,
+        )
+    assert workers == (
+        [] if change and change.endswith("_before") else ["max_screen.py", "max_kl.py"]
+    )
+    assert hashes == ([] if change in ("server_before", "image_before") else [path])
+
+
+def test_reference_worker_rejects_a_same_shape_artifact_replacement(tmp_path):
+    path = tmp_path / "superset.ninfer"
+    identity = ArtifactIdentity("test", "test")
+    spec = ResourceSpec("data", "raw-bytes-v1", 1)
+    write_artifact(path, identity, [(spec, b"a")])
+    snapshot = max_profile.artifact_identity(path)["snapshot"]
+    with open_packed_snapshot(path, snapshot) as artifact:
+        assert bytes(artifact.payload("data")) == b"a"
+    replacement = tmp_path / "replacement.ninfer"
+    write_artifact(replacement, identity, [(spec, b"b")])
+    replacement.replace(path)
+    with (
+        pytest.raises(RuntimeError, match="packed artifact changed before reference worker"),
+        open_packed_snapshot(path, snapshot),
+    ):
+        pytest.fail("opened an untested artifact")
 
 
 @pytest.mark.parametrize("replace", [False, True])

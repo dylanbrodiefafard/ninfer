@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+from contextlib import contextmanager
 
 
 def stamp(info):
@@ -20,3 +21,19 @@ def artifact_identity(path):
         if stamp(os.fstat(stream.fileno())) != snapshot or file_stamp(path) != snapshot:
             raise RuntimeError("packed artifact changed while hashing")
     return dict(sha256=sha256, snapshot=snapshot)
+
+
+@contextmanager
+def open_packed_snapshot(path, snapshot):
+    """Open the hashed inode for a reference worker without rehashing its payload."""
+    from tools.artifact.container import Artifact
+
+    with path.open("rb") as stream:
+        fd = stream.fileno()
+        if stamp(os.fstat(fd)) != snapshot:
+            raise RuntimeError("packed artifact changed before reference worker opened it")
+        # Map the checked descriptor, not a second lookup of the campaign path.
+        with Artifact.open(f"/proc/self/fd/{fd}") as artifact:
+            yield artifact
+        if stamp(os.fstat(fd)) != snapshot:
+            raise RuntimeError("packed artifact changed during reference worker")
