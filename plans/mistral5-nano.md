@@ -305,9 +305,24 @@ Two reference behaviours matter for the Engine:
   as the model card says; the fork README's "defaults to `low`" describes its server, not the
   format. `high` can spend tens of thousands of tokens reasoning (HF discussion #49), so the
   existing reasoning-token budget applies unchanged.
-- **Constrained decoding.** With tools or a JSON response format, the reference constrains
-  sampling with a grammar (optional think block, then content or tool calls). Whether NInfer
-  adopts that is an S9 decision; plain text requests are unconstrained either way.
+- **Constrained decoding.** S9 matches the reference for tools and JSON responses, as selected
+  in review. Use the optional Tekken thinking block and the tool or JSON answer grammar. Keep
+  plain text free of the structured-output grammar.
+
+### S9 implementation handoff
+
+- The native prompt renderer and four reference goldens are on the branch in `f945cd066`.
+  They cover tool declarations, reordered parallel results, JSON object settings and JSON schema
+  settings. The real Tekken frontend fixture passed.
+- A JSON grammar prototype is in the local NInfer checkout as uncommitted changes. It built and
+  returned `{"value": 56}` on a real strict-schema request with fixed K3, with five accepted
+  drafts. That request went straight to JSON. The new frontend regression for the optional
+  thinking path fails: the prototype put empty entries for Tekken special IDs in XGrammar's
+  vocabulary, so its matcher rejects token 34 even with an explicit token transition. Qualify
+  [THINK] and [/THINK] transitions and ensure those IDs are excluded from JSON strings, then
+  rerun the strict and non-strict tests and a real capped JSON request with thinking.
+- Native tool output parsing, tool policy and per-call argument grammars, and end-to-end OpenAI
+  and Anthropic tool tests remain open. The prompt goldens cover rendering only.
 
 ### 7.1 Engine registration (design, 2026-12-19)
 
