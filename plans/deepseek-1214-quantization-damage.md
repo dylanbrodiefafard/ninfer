@@ -353,6 +353,17 @@ multi-context harness and the attribution tooling.
 | Candidate 3 packs W0 (sealed `max-1214-protected-03`) and W1 (`-tcw`), from the media-pool source | `C3-PACKS.md` | step 3 → 4b → 4a on Sunday; the weighting A/B |
 | Backward attribution | `ATTR.md` | completeness, or candidate 4 |
 
+**Tool-use gating (user, 2026-12-19).**
+- 4b no longer gates on the tool-call count. The 4b turn needs no call; candidate 2's 1 call and
+  cal1's 9 were all optional, and 7 of cal1's were confirmations after a complete answer.
+- 4b gates on broken calls instead: malformed DSML, the opener leaking into content, or a turn
+  cut off mid-call. The candidate's rate must not exceed the hosted reference's, which is 0.
+  Counts are still reported.
+- Tool-use quality moves to the multi-context screen, against the hosted full model:
+  - the rate of needed calls made must be within a declared margin below the hosted rate;
+  - the rate of unneeded calls must be within the hosted upper bound plus a margin.
+- That screen is therefore a candidate 3 gate.
+
 **Sunday order:**
 1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
    (needs user approval).
