@@ -8,19 +8,20 @@
 
 namespace ninfer::targets::qwen3_6 {
 namespace {
-constexpr std::size_t kWords = (kTokenDomain + 31) / 32;
 
 // Grammar and recovery exclusions share one eligibility domain. A budget close
 // must not become an empty domain after those independent exclusions compose.
 void validate_budget_domain(const OutputSession& output, const ops::SamplingConfig& config,
-                            const std::uint32_t* words, std::size_t nodes) {
+                            const std::uint32_t* words, std::size_t nodes,
+                            std::size_t token_domain) {
     if (output.reasoning_limit_stats().budget_tokens == 0) { return; }
+    const std::size_t word_count = (token_domain + 31) / 32;
     for (std::size_t node = 0; node < nodes; ++node) {
         bool eligible = false;
-        for (std::size_t index = 0; index < kWords && !eligible; ++index) {
-            std::uint32_t word = words[node * kWords + index];
-            if (index + 1 == kWords && kTokenDomain % 32 != 0) {
-                word &= (std::uint32_t{1} << (kTokenDomain % 32)) - 1U;
+        for (std::size_t index = 0; index < word_count && !eligible; ++index) {
+            std::uint32_t word = words[node * word_count + index];
+            if (index + 1 == word_count && token_domain % 32 != 0) {
+                word &= (std::uint32_t{1} << (token_domain % 32)) - 1U;
             }
             for (std::int32_t i = 0; i < std::min(config.suppressed_token_count,
                                                   ops::SamplingConfig::kMaximumSuppressedTokens);
@@ -44,15 +45,16 @@ void validate_budget_domain(const OutputSession& output, const ops::SamplingConf
 TokenMaskResult fill_token_mask_row(const OutputSession& output, const ops::SamplingConfig& config,
                                     std::span<const TokenId> tokens,
                                     std::span<const std::int32_t> parents,
-                                    std::span<std::uint32_t> words) {
-    if (tokens.empty() || parents.size() != tokens.size() ||
-        words.size() != tokens.size() * kWords) {
+                                    std::span<std::uint32_t> words, std::size_t token_domain) {
+    const std::size_t word_count = (token_domain + 31) / 32;
+    if (token_domain == 0 || tokens.empty() || parents.size() != tokens.size() ||
+        words.size() != tokens.size() * word_count) {
         throw std::invalid_argument("invalid token mask row shape");
     }
     const auto fill_prefix = [&](std::size_t count) {
         output.fill_token_masks(tokens.first(count), parents.first(count),
-                                words.first(count * kWords));
-        validate_budget_domain(output, config, words.data(), count);
+                                words.first(count * word_count));
+        validate_budget_domain(output, config, words.data(), count, token_domain);
     };
     try {
         fill_prefix(tokens.size());
@@ -66,8 +68,8 @@ TokenMaskResult fill_token_mask_row(const OutputSession& output, const ops::Samp
                 const auto safe  = count - 1;
                 // A failing batch fill may have partially overwritten earlier masks.
                 if (safe != 0) { fill_prefix(safe); }
-                std::fill(words.begin() + static_cast<std::ptrdiff_t>(safe * kWords), words.end(),
-                          ~std::uint32_t{0});
+                std::fill(words.begin() + static_cast<std::ptrdiff_t>(safe * word_count),
+                          words.end(), ~std::uint32_t{0});
                 return {.safe_columns = safe, .error = error};
             }
         }
@@ -76,16 +78,17 @@ TokenMaskResult fill_token_mask_row(const OutputSession& output, const ops::Samp
 }
 
 TokenMaskExchange::TokenMaskExchange(Tensor masks, Tensor sampling, Tensor nodes,
-                                     cudaStream_t compute)
-    : masks_(masks), sampling_(sampling), nodes_(nodes), width_(masks.ne[1]),
-      capacity_(masks.ne[2]), host_masks_(masks.bytes()), host_sampling_(sampling.bytes()),
+                                     cudaStream_t compute, std::size_t token_domain)
+    : masks_(masks), sampling_(sampling), nodes_(nodes), token_domain_(token_domain),
+      words_((token_domain + 31) / 32), width_(masks.ne[1]), capacity_(masks.ne[2]),
+      host_masks_(masks.bytes()), host_sampling_(sampling.bytes()),
       host_ids_(width_ * capacity_ * sizeof(TokenId)),
       host_parents_(width_ * capacity_ * sizeof(std::int32_t)),
       host_counts_(capacity_ * sizeof(std::int32_t)) {
-    if (masks.dtype != DType::I32 || masks.ne[0] != kWords || !masks.is_contiguous() ||
-        width_ == 0 || capacity_ == 0 ||
-        sampling.bytes() < capacity_ * sizeof(ops::SamplingConfig) || nodes.dtype != DType::I32 ||
-        nodes.ne[0] != static_cast<std::int64_t>(width_) ||
+    if (words_ == 0 || masks.dtype != DType::I32 ||
+        static_cast<std::size_t>(masks.ne[0]) != words_ || !masks.is_contiguous() || width_ == 0 ||
+        capacity_ == 0 || sampling.bytes() < capacity_ * sizeof(ops::SamplingConfig) ||
+        nodes.dtype != DType::I32 || nodes.ne[0] != static_cast<std::int64_t>(width_) ||
         nodes.ne[1] != static_cast<std::int64_t>(capacity_) || nodes.ne[2] != 2 ||
         !nodes.is_contiguous()) {
         throw std::invalid_argument("invalid tool mask exchange storage");
@@ -120,11 +123,11 @@ void TokenMaskExchange::bind(std::span<const OutputSession* const> outputs,
 }
 
 std::uint32_t* TokenMaskExchange::host_mask(std::size_t row) const {
-    return static_cast<std::uint32_t*>(host_masks_.data()) + row * width_ * kWords;
+    return static_cast<std::uint32_t*>(host_masks_.data()) + row * width_ * words_;
 }
 
 const std::uint32_t* TokenMaskExchange::device_mask(std::size_t row) const {
-    return static_cast<const std::uint32_t*>(masks_.data) + row * width_ * kWords;
+    return static_cast<const std::uint32_t*>(masks_.data) + row * width_ * words_;
 }
 
 ops::SamplingConfig TokenMaskExchange::root(std::size_t row, cudaStream_t stream) {
@@ -134,10 +137,10 @@ ops::SamplingConfig TokenMaskExchange::root(std::size_t row, cudaStream_t stream
     if (outputs_[row] && outputs_[row]->has_token_masks()) {
         const std::array<TokenId, 1> token{0};
         const std::array<std::int32_t, 1> parent{-1};
-        outputs_[row]->fill_token_masks(token, parent, {host_mask(row), kWords});
-        validate_budget_domain(*outputs_[row], config, host_mask(row), 1);
+        outputs_[row]->fill_token_masks(token, parent, {host_mask(row), words_});
+        validate_budget_domain(*outputs_[row], config, host_mask(row), 1, token_domain_);
         CUDA_CHECK(cudaMemcpyAsync(const_cast<std::uint32_t*>(device_mask(row)), host_mask(row),
-                                   kWords * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream));
+                                   words_ * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream));
         config.allowed_token_words = device_mask(row);
     }
     return config;
@@ -199,7 +202,7 @@ TokenMaskExchange::Submission TokenMaskExchange::enqueue(const Tensor& ids, cons
     // Rows are contiguous at the fixed max-width pitch; a topology uploads only its
     // own batch. Rows without a grammar are uploaded but never read.
     CUDA_CHECK(cudaMemcpyAsync(masks_.data, host_masks_.data(),
-                               batch * width_ * kWords * sizeof(std::uint32_t),
+                               batch * width_ * words_ * sizeof(std::uint32_t),
                                cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(sampling_.data, host_sampling_.data(),
                                batch * sizeof(ops::SamplingConfig), cudaMemcpyHostToDevice,
@@ -247,12 +250,12 @@ void TokenMaskExchange::fill() {
                 parents[row * width_ + node] = static_cast<std::int32_t>(node) - 1;
             }
         }
-        std::fill_n(host_mask(row), width_ * kWords, ~std::uint32_t{0});
-        results_[row] =
-            fill_token_mask_row(*outputs_[row], configs[row], {ids + row * width_, count},
-                                {parents + row * width_, count}, {host_mask(row), count * kWords});
+        std::fill_n(host_mask(row), width_ * words_, ~std::uint32_t{0});
+        results_[row] = fill_token_mask_row(
+            *outputs_[row], configs[row], {ids + row * width_, count},
+            {parents + row * width_, count}, {host_mask(row), count * words_}, token_domain_);
         configs[row].allowed_token_words         = device_mask(row);
-        configs[row].allowed_token_column_stride = kWords;
+        configs[row].allowed_token_column_stride = static_cast<std::int32_t>(words_);
     }
 }
 

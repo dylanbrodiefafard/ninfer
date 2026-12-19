@@ -23,11 +23,10 @@ struct TokenMaskResult {
 // so device work can finish, but callers must not publish those columns. Other
 // exceptions denote broken invariants and propagate. Inputs use parent-before-child
 // topology and words holds exactly tokens.size() vocabulary bitsets.
-[[nodiscard]] TokenMaskResult fill_token_mask_row(const OutputSession& output,
-                                                  const ops::SamplingConfig& config,
-                                                  std::span<const TokenId> tokens,
-                                                  std::span<const std::int32_t> parents,
-                                                  std::span<std::uint32_t> words);
+[[nodiscard]] TokenMaskResult
+fill_token_mask_row(const OutputSession& output, const ops::SamplingConfig& config,
+                    std::span<const TokenId> tokens, std::span<const std::int32_t> parents,
+                    std::span<std::uint32_t> words, std::size_t token_domain = kTokenDomain);
 
 // Program-owned, startup-sized exchange. Its address and pinned/device buffers
 // remain stable for every captured graph. Host copies are fixed-size 1D copies of
@@ -40,7 +39,8 @@ class TokenMaskExchange {
 public:
     // Initializes staging on `compute`; submissions use that stream or wait for
     // its startup work before using the exchange on another compute stream.
-    TokenMaskExchange(Tensor masks, Tensor sampling, Tensor nodes, cudaStream_t compute);
+    TokenMaskExchange(Tensor masks, Tensor sampling, Tensor nodes, cudaStream_t compute,
+                      std::size_t token_domain = kTokenDomain);
     ~TokenMaskExchange();
     TokenMaskExchange(const TokenMaskExchange&)            = delete;
     TokenMaskExchange& operator=(const TokenMaskExchange&) = delete;
@@ -81,6 +81,8 @@ private:
     Tensor masks_;
     Tensor sampling_;
     Tensor nodes_;
+    const std::size_t token_domain_;
+    const std::size_t words_;
     const std::size_t width_;
     const std::size_t capacity_;
     PinnedHostBuffer host_masks_;

@@ -150,7 +150,7 @@ struct FlexDemand {
  * One decode round's packet, valid until the next Program call: per row `width` columns
  * (row-major), the first counts[i] of them the row's licensed tokens, and, for a round that
  * reports them, each column's log probability and kTopLogprobs ranked alternatives. Without the
- * drafter width and every count are 1. row_errors is empty: a row cannot fail alone.
+ * drafter width and every count are 1. A mask failure at the root is returned in row_errors.
  */
 struct RoundRows {
     std::int32_t width = 1;
@@ -231,7 +231,7 @@ public:
     void set_sampling(Lane lane, const LaneSampling& sampling);
     // Arms a root mask (kAllowedTokenWords U32; bit v % 32 of word v / 32 marks token v eligible),
     // intersected with suppressed tokens, for the lane's next sampled token. At least one token
-    // must be eligible. Rounds sample only the root, so the session is not consulted.
+    // must be eligible. A supplied session defines eligibility for each draft prefix.
     void set_allowed_tokens(Lane lane, std::span<const std::uint32_t> words,
                             const qwen3_6::OutputSession* output = nullptr);
 
@@ -309,7 +309,8 @@ private:
         LanePhase phase = LanePhase::Closed;
         LaneSampling sampling;
         // An eligibility mask is in the lane's State storage for its next sampled token.
-        bool mask_armed = false;
+        bool mask_armed                           = false;
+        const qwen3_6::OutputSession* mask_output = nullptr;
         SpeculativeStats speculative;
     };
 

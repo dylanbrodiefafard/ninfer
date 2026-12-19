@@ -26,12 +26,14 @@
 #include "core/tensor.h"
 #include "ninfer/ops/sampling.h"
 #include "runtime/engine/paged_program/program_types.h"
+#include "targets/qwen3_6/impl/frontend/token_masks.h"
 
 #include <cuda_runtime.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -55,6 +57,7 @@ struct SpeculativeRows {
     std::span<const std::int32_t> tokens;
     std::span<const std::int32_t> counts;
     std::span<const std::int32_t> accepted;
+    std::span<const std::exception_ptr> row_errors;
     std::span<const float> logprobs;
     std::span<const std::int32_t> top_ids;
     std::span<const float> top_logprobs;
@@ -136,12 +139,11 @@ public:
      * the drafter. Synchronizes the stream and returns the packet; the lanes do not advance until
      * settle_round, and no other forward call may run before it.
      */
-    [[nodiscard]] SpeculativeRows speculate(std::span<const std::int32_t> lanes,
-                                            std::span<const std::int32_t> anchors,
-                                            std::span<const ops::SamplingConfig> configs,
-                                            std::int32_t k, std::span<const std::int32_t> extents,
-                                            std::span<const std::int32_t> report,
-                                            ExpertResidency& experts);
+    [[nodiscard]] SpeculativeRows
+    speculate(std::span<const std::int32_t> lanes, std::span<const std::int32_t> anchors,
+              std::span<const ops::SamplingConfig> configs, std::int32_t k,
+              std::span<const std::int32_t> extents, std::span<const std::int32_t> report,
+              std::span<const qwen3_6::OutputSession* const> outputs, ExpertResidency& experts);
 
     /**
      * Commits the pending speculative round: row i with counts[i] >= 1 (at most its packet count)
@@ -369,6 +371,9 @@ private:
     Tensor lengths_;
     Tensor next_anchors_;
     Tensor mtp_in_;
+    std::optional<CudaStream> mask_stream_;
+    std::optional<qwen3_6::TokenMaskExchange> token_masks_;
+    std::array<std::exception_ptr, kMaxLanes> mask_row_errors_{};
     // The pending speculative round: its width, rows and lanes, until settle_round.
     bool round_pending_       = false;
     std::int32_t round_width_ = 0;

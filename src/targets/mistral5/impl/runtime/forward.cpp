@@ -141,6 +141,13 @@ Forward::Forward(const ModelView& model, State& state, std::int32_t max_chunk_to
         lengths_      = allocate(DType::I32, {state.lanes()});
         next_anchors_ = allocate(DType::I32, {state.lanes()});
         mtp_in_       = allocate(DType::BF16, {kH, state.lanes()});
+        const Tensor masks =
+            allocate(DType::I32, {kAllowedTokenWords, kVerifyWidth, state.lanes()});
+        const Tensor sampling = allocate(
+            DType::U8, {static_cast<std::int32_t>(sizeof(ops::SamplingConfig)), state.lanes()});
+        const Tensor nodes = allocate(DType::I32, {kVerifyWidth, state.lanes(), 2});
+        mask_stream_.emplace();
+        token_masks_.emplace(masks, sampling, nodes, stream_, kTokenDomain);
     }
     // The first wait_staging finds the event recorded.
     CUDA_CHECK(cudaEventRecord(uploaded_.get(), stream_));
@@ -604,12 +611,15 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
                                    std::span<const std::int32_t> anchors,
                                    std::span<const ops::SamplingConfig> configs, std::int32_t k,
                                    std::span<const std::int32_t> extents,
-                                   std::span<const std::int32_t> report, ExpertResidency& experts) {
+                                   std::span<const std::int32_t> report,
+                                   std::span<const qwen3_6::OutputSession* const> outputs,
+                                   ExpertResidency& experts) try {
     require_resolved();
     const auto rows = static_cast<std::int32_t>(lanes.size());
     if (!mtp_enabled(state_) || rows < 1 || rows > state_.lanes() || k < 0 || k > kMaxDrafts ||
         anchors.size() != lanes.size() || configs.size() != lanes.size() ||
-        extents.size() != lanes.size() || report.size() != lanes.size()) {
+        extents.size() != lanes.size() || report.size() != lanes.size() ||
+        outputs.size() != lanes.size()) {
         throw std::invalid_argument("mistral5 forward: a speculative round needs the drafter, 1 "
                                     "to " +
                                     std::to_string(state_.lanes()) +
@@ -665,7 +675,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
     const Tensor row_lanes   = ingress_field(offsetof(Ingress, lanes), DType::I32, {rows});
     const Tensor row_anchors = ingress_field(offsetof(Ingress, anchors), DType::I32, {rows});
     const Tensor row_extents = ingress_field(offsetof(Ingress, extents), DType::I32, {rows});
-    const auto* sampling     = reinterpret_cast<const ops::SamplingConfig*>(
+    const ops::SamplingConfig* sampling = reinterpret_cast<const ops::SamplingConfig*>(
         static_cast<const std::byte*>(ingress_device_.data) + offsetof(Ingress, sampling));
     const std::int32_t columns_count = width * rows;
 
@@ -737,9 +747,24 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         .valid_columns  = ingress_field(offsetof(Ingress, valid_columns), DType::I32, {rows}),
         .traffic        = ExpertTraffic::Decode,
     };
+    // The matcher builds each target column's eligibility from its draft prefix while the
+    // trunk runs. The drafter itself keeps the unmasked greedy proposal.
+    std::optional<qwen3_6::TokenMaskExchange::Submission> masks;
+    if (k > 0 && std::any_of(outputs.begin(), outputs.end(),
+                             [](const auto* output) { return output != nullptr; })) {
+        auto& exchange = token_masks_.value();
+        exchange.bind(outputs, configs);
+        masks = exchange.enqueue(ids, nullptr, verify.valid_columns, stream_,
+                                 mask_stream_.value().get());
+    }
     run_blocks(verify, a, experts);
     Tensor logits = logits_.slice(1, 0, columns_count);
     ops::bf16_projection(a.hidden, model_.head, logits, stream_);
+
+    if (masks) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream_, masks->ready, 0));
+        sampling = masks->sampling;
+    }
 
     Tensor licensed        = egress_field(offsetof(Egress, tokens), DType::I32, {width, rows});
     Tensor counts          = egress_field(offsetof(Egress, counts), DType::I32, {rows});
@@ -815,11 +840,24 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
     CUDA_CHECK(cudaMemcpyAsync(egress_.data(), egress_device_.data, sizeof(Egress),
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    auto& out = *static_cast<Egress*>(egress_.data());
+    std::span<const std::exception_ptr> row_errors;
+    if (masks) {
+        const auto results = token_masks_.value().results();
+        for (std::size_t row = 0; row < results.size(); ++row) {
+            const auto safe       = static_cast<std::int32_t>(results[row].safe_columns);
+            mask_row_errors_[row] = safe == 0 ? results[row].error : std::exception_ptr{};
+            if (results[row].error) {
+                out.counts[row]   = std::min(out.counts[row], safe);
+                out.accepted[row] = std::min(out.accepted[row], out.counts[row]);
+            }
+        }
+        row_errors = std::span(mask_row_errors_).first(results.size());
+    }
     round_pending_ = true;
     round_width_   = width;
     round_rows_    = rows;
     std::copy(lanes.begin(), lanes.end(), round_lanes_.begin());
-    const auto& out          = *static_cast<const Egress*>(egress_.data());
     const auto count         = static_cast<std::size_t>(rows);
     const auto licensed_size = count * static_cast<std::size_t>(width);
     const auto ranked        = licensed_size * static_cast<std::size_t>(kTopLogprobs);
@@ -828,10 +866,16 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         .tokens       = std::span<const std::int32_t>(out.tokens.data(), licensed_size),
         .counts       = std::span<const std::int32_t>(out.counts.data(), count),
         .accepted     = std::span<const std::int32_t>(out.accepted.data(), count),
+        .row_errors   = row_errors,
         .logprobs     = std::span<const float>(out.logprobs.data(), licensed_size),
         .top_ids      = std::span<const std::int32_t>(out.top_ids.data(), ranked),
         .top_logprobs = std::span<const float>(out.top_logprobs.data(), ranked),
     };
+} catch (...) {
+
+    // The host node may still be reading the request's OutputSession on an execution failure.
+    if (mask_stream_) { static_cast<void>(cudaStreamSynchronize(mask_stream_->get())); }
+    throw;
 }
 
 void Forward::settle_round(std::span<const std::int32_t> counts) {

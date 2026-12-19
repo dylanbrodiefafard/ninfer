@@ -277,7 +277,7 @@ void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
 }
 
 void Program::set_allowed_tokens(Lane lane, std::span<const std::uint32_t> words,
-                                 [[maybe_unused]] const qwen3_6::OutputSession* output) {
+                                 const qwen3_6::OutputSession* output) {
     LaneControl& control = open_control(lane);
     if (words.size() != static_cast<std::size_t>(kAllowedTokenWords)) {
         throw std::invalid_argument("mistral5 Program: an eligibility mask holds " +
@@ -298,8 +298,9 @@ void Program::set_allowed_tokens(Lane lane, std::span<const std::uint32_t> words
     // staging is in flight here.
     std::ranges::copy(words, static_cast<std::uint32_t*>(mask_staging_.data()) +
                                  static_cast<std::size_t>(lane) * State::kAllowedTokenWordStride);
-    control.mask_armed = true;
-    masks_staged_      = true;
+    control.mask_armed  = true;
+    control.mask_output = output;
+    masks_staged_       = true;
 }
 
 void Program::upload_masks() {
@@ -372,8 +373,9 @@ PrefillStep Program::finish_prompt(Lane lane) {
     upload_masks();
     const SampledRows rows =
         forward_.sample_retained(lane, sampling_config(lane), control.sampling.top_logprobs);
-    control.mask_armed = false;
-    control.phase      = LanePhase::Decoding;
+    control.mask_armed  = false;
+    control.mask_output = nullptr;
+    control.phase       = LanePhase::Decoding;
     PrefillStep step;
     step.complete     = true;
     step.next_token   = rows.tokens[0];
@@ -420,7 +422,9 @@ RoundRows Program::decode_round(std::span<const Lane> lanes, std::span<const std
                         std::span(report).first(rows), ops::kSamplePurposeDecode);
     const std::size_t ranked = rows * static_cast<std::size_t>(kTopLogprobs);
     for (std::size_t row = 0; row < rows; ++row) {
-        controls_.at(static_cast<std::size_t>(lanes[row])).mask_armed = false;
+        auto& control       = controls_.at(static_cast<std::size_t>(lanes[row]));
+        control.mask_armed  = false;
+        control.mask_output = nullptr;
     }
     std::copy_n(sampled.tokens.begin(), rows, round_tokens_.begin());
     std::fill_n(round_counts_.begin(), rows, 1);
@@ -503,26 +507,29 @@ RoundRows Program::speculative_round(std::span<const Lane> lanes,
     }
     const std::size_t rows = lanes.size();
     std::array<ops::SamplingConfig, kMaxLanes> configs{};
+    std::array<const qwen3_6::OutputSession*, kMaxLanes> outputs{};
     std::array<std::int32_t, kMaxLanes> report{};
     std::array<std::int32_t, kMaxLanes> room{};
     std::int32_t length = 0;
     for (std::size_t row = 0; row < rows; ++row) {
-        const Lane lane = lanes[row];
-        if (open_control(lane).phase != LanePhase::Decoding || output_limits[row] == 0) {
+        const Lane lane            = lanes[row];
+        const LaneControl& control = open_control(lane);
+        if (control.phase != LanePhase::Decoding || output_limits[row] == 0) {
             throw std::logic_error("mistral5 round row is not decode-ready");
         }
         configs.at(row) = sampling_config(lane);
+        outputs.at(row) = control.mask_armed ? control.mask_output : nullptr;
         report.at(row)  = logprobs == RoundLogprobs::Report ? 1 : 0;
         const std::int64_t funded =
             state_.reserved_tokens(lane) - static_cast<std::int64_t>(state_.committed(lane));
         if (funded < 1) { throw std::logic_error("mistral5 round row has no funded slot"); }
-        // Drafts must fit the row's output limit and reservation beside the anchor's next token;
-        // a raw eligibility mask describes only that next token.
-        room.at(row) = configs.at(row).allowed_token_words != nullptr
-                           ? 0
-                           : static_cast<std::int32_t>(std::min<std::int64_t>(
-                                 {static_cast<std::int64_t>(output_limits[row]) - 1, funded - 1,
-                                  static_cast<std::int64_t>(draft_tokens_)}));
+        // Raw masks and active cycle exclusions describe only the root distribution.
+        const bool root_only = configs.at(row).allowed_token_words != nullptr &&
+                               (outputs.at(row) == nullptr || configs.at(row).typical_exclude >= 0);
+        room.at(row) = root_only ? 0
+                                 : static_cast<std::int32_t>(std::min<std::int64_t>(
+                                       {static_cast<std::int64_t>(output_limits[row]) - 1,
+                                        funded - 1, static_cast<std::int64_t>(draft_tokens_)}));
         length       = std::max(length, state_.committed(lane));
     }
     pending_length_      = static_cast<std::uint32_t>(length);
@@ -535,11 +542,13 @@ RoundRows Program::speculative_round(std::span<const Lane> lanes,
     const SpeculativeRows packet =
         forward_.speculate(lanes, anchors, std::span(configs).first(rows), k,
                            std::span<const std::int32_t>(pending_extents_).first(rows),
-                           std::span(report).first(rows), experts_);
+                           std::span(report).first(rows), std::span(outputs).first(rows), experts_);
     pending_seconds_ =
         std::chrono::duration<float>(std::chrono::steady_clock::now() - started).count();
     for (std::size_t row = 0; row < rows; ++row) {
-        controls_.at(static_cast<std::size_t>(lanes[row])).mask_armed = false;
+        auto& control       = controls_.at(static_cast<std::size_t>(lanes[row]));
+        control.mask_armed  = false;
+        control.mask_output = nullptr;
     }
     const std::size_t columns = rows * static_cast<std::size_t>(packet.width);
     const std::size_t ranked  = columns * static_cast<std::size_t>(kTopLogprobs);
@@ -560,7 +569,7 @@ RoundRows Program::speculative_round(std::span<const Lane> lanes,
         .width        = packet.width,
         .tokens       = std::span<const std::int32_t>(round_tokens_).first(columns),
         .counts       = std::span<const std::int32_t>(round_counts_).first(rows),
-        .row_errors   = {},
+        .row_errors   = packet.row_errors,
         .logprobs     = std::span<const float>(round_logprobs_).first(columns),
         .top_ids      = std::span<const std::int32_t>(round_top_ids_).first(ranked),
         .top_logprobs = std::span<const float>(round_top_logprobs_).first(ranked),

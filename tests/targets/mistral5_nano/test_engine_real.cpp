@@ -6,7 +6,8 @@
 //   --ram-tiers   rollback frontiers, suffix decode, disposable preservation and system-prompt
 //                 anchors restored from the RAM tier;
 //   --disk-tiers  the same restored from the SSD tier;
-//   --live-tiers  live RAM suspension of a sampled request resumed on another lane.
+//   --live-tiers  live RAM suspension of a sampled request resumed on another lane;
+//   --masked-mtp  capped greedy generation with K0, fixed K1 and fixed K3.
 // A second argument, --mtp, runs the mode with the MTP drafter (adaptive K0-3, the CLI default;
 // the engine and live-tier modes draft a fixed K3, since they compare seeded sampled runs).
 // Each Engine places about 23 GiB of routed experts in VRAM and pins kExpertRamBytes of host
@@ -525,6 +526,49 @@ void live_tier_suite(const std::filesystem::path& artifact) {
                  "sampled tokens with penalties\n";
 }
 
+void masked_mtp_suite(const std::filesystem::path& artifact) {
+    constexpr std::uint32_t cap = 16;
+    ninfer::PromptInput prompt;
+    prompt.messages.push_back({
+        .role  = ninfer::ChatRole::User,
+        .parts = {{.text = "Explain why binary search works and give a worked example."}},
+    });
+    prompt.options.reasoning_effort      = ninfer::ReasoningEffort::High;
+    auto request                         = greedy(256);
+    request.stop.include_model_defaults  = true;
+    request.output.thinking_token_budget = cap;
+
+    Tokens baseline;
+    for (const std::uint32_t k : {0U, 1U, 3U}) {
+        auto options = engine_options(artifact, 1, 4096, 4096);
+        options.expert_ram_capacity_bytes.reset();
+        if (k != 0) {
+            options.speculative.backend        = ninfer::SpeculativeBackend::Mtp;
+            options.speculative.draft_tokens   = k;
+            options.speculative.adaptive_draft = false;
+        }
+        ninfer::Engine engine(options);
+        const auto result = engine.generate(engine.prepare(prompt), request);
+        require(result.reasoning_limit.used_tokens == cap &&
+                    result.reasoning_limit.forced_closes == 1 && !result.content.empty() &&
+                    result.generated_token_ids.size() > cap + 2 &&
+                    result.generated_token_ids.front() == 34 &&
+                    result.generated_token_ids[cap + 1] == 35,
+                "masked MTP must close exactly at the reasoning cap and answer");
+        if (k == 0) {
+            baseline = result.generated_token_ids;
+        } else {
+            require_equal(result.generated_token_ids, baseline, "capped greedy MTP");
+            require(result.speculative.drafted_tokens > 0 && result.speculative.accepted_tokens > 0,
+                    "capped greedy MTP must draft and accept tokens");
+        }
+        std::cout << "K" << k << ": " << result.generated_token_ids.size() << " generated, "
+                  << result.speculative.drafted_tokens << " drafted, "
+                  << result.speculative.accepted_tokens << " accepted, "
+                  << result.timings.decode_seconds << " s decode\n";
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -534,8 +578,9 @@ int main(int argc, char** argv) {
         return 77;
     }
     if (argc < 2 || argc > 3 || (argc == 3 && std::string_view(argv[2]) != "--mtp")) {
-        std::cerr << "usage: " << argv[0]
-                  << " --engine|--retained|--ram-tiers|--disk-tiers|--live-tiers [--mtp]\n";
+        std::cerr
+            << "usage: " << argv[0]
+            << " --engine|--retained|--ram-tiers|--disk-tiers|--live-tiers|--masked-mtp [--mtp]\n";
         return 2;
     }
     g_mtp = argc == 3;
@@ -550,6 +595,8 @@ int main(int argc, char** argv) {
             tier_suite(artifact, mode == "--disk-tiers");
         } else if (mode == "--live-tiers") {
             live_tier_suite(artifact);
+        } else if (mode == "--masked-mtp" && !g_mtp) {
+            masked_mtp_suite(artifact);
         } else {
             std::cerr << "unknown mode " << mode << '\n';
             return 2;
