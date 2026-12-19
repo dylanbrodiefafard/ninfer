@@ -842,6 +842,19 @@ void flush_content_fragment(DecoderState& state, const StopPolicy& policy, Publi
                       tool_output_enabled);
 }
 
+void feed_reasoning_frame(DecoderState& state, bool opening, const StopPolicy& policy,
+                          PublishedOutput& output, std::uint32_t count, StopMatch* match,
+                          bool tool_output_enabled) {
+    if (opening && !state.in_reasoning) {
+        flush_content_fragment(state, policy, output, count, match, tool_output_enabled);
+        close_channel(state, OutputChannel::Content, output);
+        state.in_reasoning = true;
+    } else if (!opening && state.in_reasoning) {
+        flush_reasoning_fragments(state, policy, output, count, match, tool_output_enabled);
+        leave_reasoning(state, output);
+    }
+}
+
 void charge_reasoning_token(DecoderState& state, std::string_view bytes, bool canonical_close,
                             bool stop_token) {
     auto& limit = state.reasoning_limit;
@@ -1375,18 +1388,13 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         }
         charge_reasoning_token(impl_->preview_state, bytes,
                                token == impl_->reasoning_end_token || id_framing, stop_token);
-        if (!id_framing) {
+        if (id_framing) {
+            feed_reasoning_frame(impl_->preview_state, token == impl_->reasoning_open_token,
+                                 impl_->policy, impl_->preview_output, count, &match,
+                                 impl_->tool_output_enabled);
+        } else {
             feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output,
                              count, &match, impl_->tool_output_enabled);
-        } else if (token == impl_->reasoning_open_token && !was_reasoning) {
-            flush_content_fragment(impl_->preview_state, impl_->policy, impl_->preview_output,
-                                   count, &match, impl_->tool_output_enabled);
-            close_channel(impl_->preview_state, OutputChannel::Content, impl_->preview_output);
-            impl_->preview_state.in_reasoning = true;
-        } else if (token == impl_->reasoning_end_token && was_reasoning) {
-            flush_reasoning_fragments(impl_->preview_state, impl_->policy, impl_->preview_output,
-                                      count, &match, impl_->tool_output_enabled);
-            leave_reasoning(impl_->preview_state, impl_->preview_output);
         }
         // A budget replacement needs semantic answer evidence, not diagnostic EOS bytes.
         if (model_stop && stop_token && impl_->preview_state.reasoning_limit.budget_tokens != 0) {
@@ -1785,9 +1793,14 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
                 const bool model_stop =
                     std::find(impl_->model_stop_tokens.begin(), impl_->model_stop_tokens.end(),
                               token) != impl_->model_stop_tokens.end();
-                const auto bytes = impl_->tokenizer->decode_token_bytes(
-                    token,
-                    !impl_->preserve_special || (model_stop && !impl_->preserve_model_stops));
+                const bool id_framing =
+                    impl_->reasoning_open_token >= 0 && !impl_->raw &&
+                    (token == impl_->reasoning_open_token || token == impl_->reasoning_end_token);
+                const std::string_view bytes =
+                    id_framing ? std::string_view{}
+                               : impl_->tokenizer->decode_token_bytes(
+                                     token, !impl_->preserve_special ||
+                                                (model_stop && !impl_->preserve_model_stops));
                 const bool was_reasoning = decoder.in_reasoning;
                 const bool was_tool      = in_tool_region(decoder, impl_->tool_output_enabled);
                 const bool was_stripping = decoder.strip_content_leading;
@@ -1797,10 +1810,15 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
                     flush_reasoning_fragments(decoder, no_stops, ignored, 1, nullptr,
                                               impl_->tool_output_enabled);
                 }
-                charge_reasoning_token(decoder, bytes, token == impl_->reasoning_end_token,
-                                       model_stop);
-                feed_token_bytes(decoder, bytes, no_stops, ignored, 1, nullptr,
-                                 impl_->tool_output_enabled);
+                charge_reasoning_token(
+                    decoder, bytes, token == impl_->reasoning_end_token || id_framing, model_stop);
+                if (id_framing) {
+                    feed_reasoning_frame(decoder, token == impl_->reasoning_open_token, no_stops,
+                                         ignored, 1, nullptr, impl_->tool_output_enabled);
+                } else {
+                    feed_token_bytes(decoder, bytes, no_stops, ignored, 1, nullptr,
+                                     impl_->tool_output_enabled);
+                }
                 const auto channel =
                     attributed_channel(was_reasoning, was_tool, was_stripping, decoder, bytes,
                                        false, false, impl_->tool_output_enabled);
@@ -1837,6 +1855,9 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
             limit_state.in_reasoning && limit_state.reasoning_limit.budget_tokens != 0 &&
             limit_state.reasoning_limit.used_tokens >= limit_state.reasoning_limit.budget_tokens;
     }
+    const std::size_t mask_words = impl_->reasoning_open_token >= 0
+                                       ? (impl_->tokenizer->token_domain_size() + 31) / 32
+                                       : fi::TokenGrammarState::mask_words;
     if (impl_->token_grammar) {
         impl_->token_grammar->fill_masks(tokens, parents, words, impl_->reasoning_end_token,
                                          allowed,
@@ -1844,15 +1865,14 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
                                              ? std::span<const std::uint8_t>(reasoning_closes)
                                              : std::span<const std::uint8_t>{});
     } else {
-        if (words.size() != tokens.size() * fi::TokenGrammarState::mask_words) {
+        if (words.size() != tokens.size() * mask_words) {
             throw std::invalid_argument("invalid replay token mask shape");
         }
         std::fill(words.begin(), words.end(), ~std::uint32_t{0});
         const auto token = static_cast<std::size_t>(impl_->reasoning_end_token);
         for (std::size_t node = 0; node < nodes.size(); ++node) {
             if (!nodes[node].decoder.in_reasoning && !allowed[node]) {
-                words[node * fi::TokenGrammarState::mask_words + token / 32] &=
-                    ~(std::uint32_t{1} << (token % 32));
+                words[node * mask_words + token / 32] &= ~(std::uint32_t{1} << (token % 32));
             }
         }
     }
@@ -1863,8 +1883,7 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
             state.reasoning_limit.used_tokens < state.reasoning_limit.budget_tokens) {
             continue;
         }
-        auto row = words.subspan(node * fi::TokenGrammarState::mask_words,
-                                 fi::TokenGrammarState::mask_words);
+        auto row = words.subspan(node * mask_words, mask_words);
         if ((row[close / 32] & (std::uint32_t{1} << (close % 32))) == 0) {
             throw RequestError(RequestErrorKind::InvalidOutputConstraint,
                                "reasoning-limit close conflicts with output grammar");

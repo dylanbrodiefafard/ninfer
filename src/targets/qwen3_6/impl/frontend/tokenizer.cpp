@@ -1599,7 +1599,7 @@ bool Tokenizer::is_valid_token(int id) const noexcept {
 }
 
 bool Tokenizer::has_exact_token_domain(std::size_t size) const noexcept {
-    return valid_token_ids_.size() == size &&
+    return token_domain_size() == size &&
            std::find(valid_token_ids_.begin(), valid_token_ids_.end(), 0) == valid_token_ids_.end();
 }
 

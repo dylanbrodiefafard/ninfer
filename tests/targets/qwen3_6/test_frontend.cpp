@@ -1438,6 +1438,21 @@ int test_mistral5_frontend_goldens() {
     // As for Qwen, every token generated while reasoning is open counts, the close included.
     failures += check(session.reasoning_tokens() == tokenizer.encode("Let me think.").size() + 2,
                       "Mistral 5 reasoning count must cover each token inside reasoning");
+
+    auto capped =
+        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.thinking_token_budget = 1});
+    constexpr std::size_t words = 262144 / 32;
+    const std::array<ninfer::TokenId, 4> nodes{0, 34, tokenizer.encode("Hi").front(), 35};
+    const std::array<std::int32_t, 4> parents{-1, 0, 1, 2};
+    std::vector<std::uint32_t> masks(nodes.size() * words);
+    capped.fill_token_masks(nodes, parents, masks);
+    const auto forced = std::span(masks).subspan(2 * words, words);
+    failures += check(
+        masks[words + 1] == ~std::uint32_t{0} && forced[1] == (std::uint32_t{1} << (35 - 32)) &&
+            std::ranges::count_if(forced, [](std::uint32_t word) { return word != 0; }) == 1,
+        "Mistral 5 must force only [/THINK] after its reasoning budget fills");
+    failures += check(masks[3 * words + 1] == ~(std::uint32_t{1} << (35 - 32)),
+                      "Mistral 5 must allow answer tokens after the forced close");
     return failures;
 }
 

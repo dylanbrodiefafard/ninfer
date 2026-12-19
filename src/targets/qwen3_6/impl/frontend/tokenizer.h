@@ -140,6 +140,10 @@ public:
 
     [[nodiscard]] bool is_special_token(int id) const noexcept;
     [[nodiscard]] bool is_valid_token(int id) const noexcept;
+
+    // The token ID extent includes any gaps in the vocabulary.
+    [[nodiscard]] std::size_t token_domain_size() const noexcept { return valid_token_ids_.size(); }
+
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
 
 private:
