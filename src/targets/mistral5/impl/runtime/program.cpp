@@ -195,9 +195,10 @@ void Program::restore_lane(Lane lane, std::span<const std::int32_t> prefix,
                            const SpeculativeStats* cumulative_stats) {
     LaneControl& control = open_control(lane);
     validate_sampling(sampling);
-    if (cumulative_stats != nullptr || control.phase != LanePhase::Prompt ||
-        state_.committed(lane) != 0 || image == nullptr || prefix.empty() ||
-        static_cast<std::int64_t>(prefix.size()) > state_.reserved_tokens(lane)) {
+    if ((cumulative_stats != nullptr &&
+         (phase != RestorePhase::Decoding || cumulative_stats->enabled)) ||
+        control.phase != LanePhase::Prompt || state_.committed(lane) != 0 || image == nullptr ||
+        prefix.empty() || static_cast<std::int64_t>(prefix.size()) > state_.reserved_tokens(lane)) {
         throw std::logic_error("mistral5 restore requires an empty lane and a complete image");
     }
     state_.unpack_continuation(lane, image, stream_);
@@ -443,6 +444,11 @@ ProgramMemory Program::memory() const noexcept {
             static_cast<std::size_t>(experts_.vram_slots()) * ExpertResidency::kRecordBytes,
         .tail_expert_bytes =
             static_cast<std::size_t>(experts_.host_slots()) * ExpertResidency::kRecordBytes,
+        .file_expert_bytes =
+            static_cast<std::size_t>(ExpertResidency::kRecords -
+                                     (experts_.vram_slots() - ExpertResidency::kSpareSlots) -
+                                     experts_.host_slots()) *
+            ExpertResidency::kRecordBytes,
     };
 }
 

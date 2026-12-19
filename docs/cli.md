@@ -25,10 +25,12 @@ written to stderr, so stdout can be redirected independently:
 ```
 
 Thinking is enabled by default. If the chat template embedded in the loaded artifact exposes
-reasoning effort, `--reasoning-effort low|medium|xhigh` selects it; omitting the option uses the
-template's default. An artifact whose template does not expose effort rejects the option. Add
-`--no-thinking` for direct-response prompt rendering; it cannot be combined with
-`--reasoning-effort`. `--greedy` selects exact argmax decoding independently.
+reasoning effort, `--reasoning-effort low|medium|high|xhigh|max` selects one of the efforts it
+names (the Qwen3.8 effort template: low, medium, xhigh; Qwen4: low, high, xhigh; mistral5-nano:
+low, high, max); omitting the option uses the template's default. An artifact whose template does
+not expose effort rejects the option. Add `--no-thinking` for direct-response prompt rendering; it
+cannot be combined with `--reasoning-effort`, and mistral5-nano, whose format cannot disable
+reasoning, rejects it. `--greedy` selects exact argmax decoding independently.
 
 ## Startup memory profile
 
@@ -164,8 +166,8 @@ The RTX 5090 tree investigation is in
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or automatic sizing from remaining GPU memory | `auto` |
 | `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `32` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
-| `--kv-idle-timeout SECONDS` | Flash-Next RAM tier: evict retained idle lanes after this many seconds, except the most recently idle lane; `0` disables | `30` with Flash-Next RAM enabled; otherwise `0` |
-| `--kv-idle-headroom TOKENS` | Flash-Next idle expiry stops once the expert cache can hold its flex demand plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
+| `--kv-idle-timeout SECONDS` | paged-Program identities (Flash-Next, Qwen4-35B-A3B, mistral5-nano) with a RAM tier: evict retained idle lanes after this many seconds, except the most recently idle lane; `0` disables | `30` with such an identity's RAM tier enabled; otherwise `0` |
+| `--kv-idle-headroom TOKENS` | paged-Program idle expiry stops once the expert cache can hold its flex demand (zero except on Flash-Next) plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-ram-system-prompts N` | Retain up to N rendered system prefixes inside the RAM budget; nonzero requires RAM capacity | `0` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
@@ -173,7 +175,7 @@ The RTX 5090 tree investigation is in
 | `--prefill-chunk N` | positive text-prefill chunk, in multiples of 128 | `4096` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
-| `--kv-dtype bf16\|int8\|nvfp4` | KV-cache storage | `nvfp4` |
+| `--kv-dtype bf16\|int8\|nvfp4\|fp8` | KV-cache storage; `fp8` is mistral5-nano's attention state, its only format, and other targets reject it | `fp8` for mistral5-nano; otherwise `nvfp4` |
 | `--sage` | Sage3 recipe on NVFP4 KV: V is stored with one scale per (dim, 16-key block), and prompt prefill runs PV as FP4 P × FP4 V (with SmoothQ); decode and verify keep BF16 P·V on the same cache. Requires `--kv-dtype nvfp4`; excludes `--keep-frac` / `--xattn-tau` | off |
 | `--keep-frac F` | Sparge prompt-prefill tile skipping on NVFP4 KV: per 128-query tile, keep the top fraction `F` `(0,1]` of 64-key tiles by mean-Q·mean-K score, plus forced leading-sink and local-window tiles. `1` is dense; decode, verify and ≤6-token chunks stay dense | `1` |
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
@@ -188,6 +190,7 @@ The RTX 5090 tree investigation is in
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
 | `--ngram-table PATH` | Qwen4-family identities (qwen3.8-flash-next and qwen4-35b-a3b) only, and required by them: the target's 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | Qwen4-family identities only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value Flash-Next's real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. On qwen4-35b-a3b a 4 GiB tier shortened prose decode rounds by 5–6% at 8–12 concurrent requests and code or single-request rounds by at most 1%. Other targets reject it | `off` |
+| `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM holding routed-expert records its VRAM cache does not, read through mapped memory; the records neither holds are read from the artifact on demand. `all` pins every record outside VRAM (about 21 GiB beside a 23 GiB VRAM placement). Other targets reject it | `all` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
 | `--expert-residency static\|adaptive` | Flash-Next with `--expert-helper-pci` only: `adaptive` moves routed-expert records between the 5090's fixed slots, the helper's bank and pinned host RAM while serving, following decayed decode/verification lookup rates ([design](maintainer/qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)); `static` keeps the startup placement. Adaptive adds 8 empty host slots per codec and registers the host pool with HIP | `static` |
 | `--expert-residency-half-life LOOKUPS` | adaptive only: routed-set lookups over which a record's rate decays by half; the re-move guard is a quarter of it | `33554432` |
@@ -201,7 +204,7 @@ The RTX 5090 tree investigation is in
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. Other targets reject it | `a8` |
 | `--capture-context-checkpoint` | pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
 | `--no-thinking` | disable thinking in prompt rendering | thinking on |
-| `--reasoning-effort low\|medium\|xhigh` | select an effort exposed by the loaded chat template | template default |
+| `--reasoning-effort low\|medium\|high\|xhigh\|max` | select an effort exposed by the loaded chat template | template default |
 | `--greedy` | exact argmax decoding | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
 | `--temperature F` | sampling temperature override | `1.5` with p-less; otherwise registered model/mode default |
@@ -345,7 +348,8 @@ recommendation or a qualified performance result.
 
 ## Context and memory
 
-The registered model IDs have a native context limit of 262,144 tokens. The practical
+The registered Qwen model IDs have a native context limit of 262,144 tokens, mistral5-nano
+1,048,576. The practical
 allocation on one RTX 5090 depends on the selected artifact, media workload, output budget, and
 KV-cache type.
 NVFP4 KV is the default and recommended storage. BF16 and INT8 remain available for explicit
@@ -406,6 +410,25 @@ tokens when they fit beside every routed record, and otherwise the largest whole
 does (at least one request's whole context; startup fails below that), after the weights, the
 Program's activations, workspace and drafter, 2 MiB per CUDA Graph it captures, 32 MiB of runtime
 slack and `--kv-capacity-headroom`; at 12 requests of 128K context that is about 964K tokens.
+**mistral5-nano.** `mistral5-nano/mxfp4-mxfp8` holds each of its 14,336 routed-expert records
+(44.7 GiB, native MXFP4) once: in VRAM slots that take the device memory left after the weights,
+the KV pool, the Program's activations and workspace, a 1 GiB reserve and
+`--kv-capacity-headroom`; in a pinned host pool of `--expert-ram-capacity` MiB, read through mapped
+memory; or, when the pool is smaller than the remainder, only in the artifact, read on demand.
+VRAM is a recency cache: a decode call copies a routed host record into one of 20 spare VRAM slots
+while the block's mixer runs and moves the least recently used VRAM record into the vacated host
+slot; prefill reads host records in place. Serve reports the startup split as
+`experts-resident=<bytes>+host-tail=<bytes>`, the CLI as `gpu routed experts`, including the bytes
+read from the artifact. Its KV pool holds the FP8 state of
+its eight sparse-attention blocks (about 5.2 KiB per token, `--kv-dtype fp8`); `--kv-capacity auto`
+reserves `--max-concurrency` × `--max-context` tokens, and an explicit pool must hold at least one
+request's context. A prompt is processed in `--prefill-chunk`-token steps (at most 16,384), the
+unit between which other requests decode. It serves one to twelve requests with the retention,
+RAM/SSD tier, window and suspension behavior described here, without CUDA Graphs or speculative
+decoding (`--no-cuda-graph` changes nothing). It rejects `--spec`, `--draft-tokens`,
+`--adaptive-draft`, `--lm-head-draft`, `--dflash-*`, `--context-checkpoints`, `--vision`, `--sage`,
+`--keep-frac`, `--xattn-tau`, the n-gram and Flash-Next expert options, tools and output
+constraints.
 Flash-Next processes a prompt in 16,384-token super-chunks of `--prefill-chunk`-token sub-chunks,
 layer-major so that a layer's streamed expert records serve every sub-chunk; Qwen4-35B-A3B, which
 streams no records, prefills one `--prefill-chunk` sub-chunk per super-chunk. The super-chunk is
@@ -455,7 +478,8 @@ while the Engine has no requests; disposable idle state is released. The origina
 until a later boundary observes the complete copy, without stalling decoding lanes on D2H.
 Failed/deferred captures keep the source and retry after a full timeout without changing idle
 recency; admission preservation is not lane activity. `0` disables timeout
-eviction. Explicit nonzero values require both Flash-Next and `--kv-ram-capacity`.
+eviction. Explicit nonzero values require a paged-Program identity (Flash-Next, Qwen4-35B-A3B or
+mistral5-nano) and `--kv-ram-capacity`.
 Expiry is demand-based and counted in whole KV extents. The flex demand is the number of
 admittable F3 expert records beyond the fixed F3 slots, rounded up to extents (NVFP4: 84 records
 per 15,616-token extent) and bounded by the flex region. An expired lane is captured only while
@@ -464,7 +488,7 @@ the demand plus `--kv-idle-headroom TOKENS` rounded up to extents (default 20000
 soon as the demand is covered). Free pages below the region or inside partly mapped extents do
 not count. Otherwise expired lanes stay retained, and they become evictable again at any
 boundary where the condition holds; one expiry captures at a time. An explicit
-`--kv-idle-headroom` requires Flash-Next and an enabled idle timeout. Startup logs the demand
+`--kv-idle-headroom` requires a paged-Program identity and an enabled idle timeout. Startup logs the demand
 (records, extents, tokens), the headroom and the flex region.
 `cache_write: false` forks into independent allocations without consuming the source;
 without a spare lane or secured RAM that can preserve the original, admission reports overload.

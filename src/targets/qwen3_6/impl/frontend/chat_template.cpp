@@ -678,8 +678,12 @@ std::string_view resolve_reasoning_instructions(ChatTemplateSemantics semantics,
         return {};
     case ReasoningEffort::XHigh:
         return kXHighReasoningInstructions;
+    case ReasoningEffort::High:
+    case ReasoningEffort::Max:
+        break;
     }
-    throw std::invalid_argument("invalid reasoning effort");
+    throw std::invalid_argument(
+        "loaded chat template supports reasoning effort low, medium or xhigh (the default)");
 }
 
 void append_rendered_messages(RenderBuffer& rendered, const std::vector<ChatMessage>& messages,
@@ -815,7 +819,7 @@ struct Qwen4Effort {
 
 // THINKING_MAPPING over the public controls: thinking enabled selects the requested effort,
 // "high" by default; thinking disabled selects "off" and conflicts with any requested effort.
-// The public Medium effort has no Qwen4 equivalent.
+// The public Medium and Max efforts have no Qwen4 equivalent.
 Qwen4Effort resolve_qwen4_effort(const ChatRenderOptions& options) {
     if (!options.enable_thinking) {
         if (options.reasoning_effort) {
@@ -824,17 +828,19 @@ Qwen4Effort resolve_qwen4_effort(const ChatRenderOptions& options) {
         }
         return {.instructions = kQwen4OffInstructions, .thinking_off = true};
     }
-    if (!options.reasoning_effort) { return {.instructions = kQwen4HighInstructions}; }
-    switch (*options.reasoning_effort) {
+    switch (options.reasoning_effort.value_or(ReasoningEffort::High)) {
     case ReasoningEffort::Low:
         return {.instructions = kQwen4LowInstructions};
+    case ReasoningEffort::High:
+        return {.instructions = kQwen4HighInstructions};
     case ReasoningEffort::XHigh:
         return {.instructions = kQwen4XHighInstructions};
     case ReasoningEffort::Medium:
-        throw std::invalid_argument("the Qwen4 chat template supports reasoning effort low, "
-                                    "xhigh, or the default high, not medium");
+    case ReasoningEffort::Max:
+        break;
     }
-    throw std::invalid_argument("invalid reasoning effort");
+    throw std::invalid_argument(
+        "the Qwen4 chat template supports reasoning effort low, high (the default) or xhigh");
 }
 
 // Python str.isspace(): Unicode White_Space plus the separators U+001C..U+001F and U+0085, the
@@ -1195,18 +1201,20 @@ std::vector<MistralChunk> aggregate_mistral_chunks(std::span<const ChatMessage* 
 }
 
 // `[MODEL_SETTINGS]` JSON: the builder's reasoning effort, as Python's json.dumps writes the one
-// key. The public efforts map onto the format's low, high (its default) and max.
+// key. The format names low, high (its default) and max.
 std::string_view mistral_settings_json(const ChatRenderOptions& options) {
     if (!options.enable_thinking) {
         throw std::invalid_argument("the Mistral v15 prompt format cannot disable reasoning");
     }
-    if (!options.reasoning_effort) { return R"({"reasoning_effort": "high"})"; }
-    switch (*options.reasoning_effort) {
+    switch (options.reasoning_effort.value_or(ReasoningEffort::High)) {
     case ReasoningEffort::Low:
         return R"({"reasoning_effort": "low"})";
-    case ReasoningEffort::XHigh:
+    case ReasoningEffort::High:
+        return R"({"reasoning_effort": "high"})";
+    case ReasoningEffort::Max:
         return R"({"reasoning_effort": "max"})";
     case ReasoningEffort::Medium:
+    case ReasoningEffort::XHigh:
         break;
     }
     throw std::invalid_argument(
@@ -1364,18 +1372,19 @@ PromptCapabilities CompiledChatTemplate::capabilities() const noexcept {
         result.reasoning_effort.default_effort = ReasoningEffort::XHigh;
     }
     if (semantics_ == ChatTemplateSemantics::MistralV15) {
-        // Reasoning cannot be disabled. Low and XHigh select the format's low and max; its
-        // default, high, has no public ReasoningEffort value, so no default is advertised.
-        result.enable_thinking        = false;
-        result.reasoning_effort.low   = true;
-        result.reasoning_effort.xhigh = true;
+        // Reasoning cannot be disabled.
+        result.enable_thinking                 = false;
+        result.reasoning_effort.low            = true;
+        result.reasoning_effort.high           = true;
+        result.reasoning_effort.max            = true;
+        result.reasoning_effort.default_effort = ReasoningEffort::High;
         return result;
     }
     if (semantics_ == ChatTemplateSemantics::Qwen4) {
-        // Qwen4's default effort, high, has no public ReasoningEffort value, so no default is
-        // advertised; a request without an effort renders high.
-        result.reasoning_effort.low   = true;
-        result.reasoning_effort.xhigh = true;
+        result.reasoning_effort.low            = true;
+        result.reasoning_effort.high           = true;
+        result.reasoning_effort.xhigh          = true;
+        result.reasoning_effort.default_effort = ReasoningEffort::High;
     }
     return result;
 }

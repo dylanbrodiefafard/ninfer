@@ -19,8 +19,9 @@ llama.cpp within llama.cpp's own numerical noise (Section 9.1). S2 (2026-12-18):
 (2026-12-19). M1 (2026-12-19): an eager single-sequence forward pass over the artifact matches
 the S1 panels (Section 9.4); DSA sparse attention replaces its dense attention and lifts the
 2048-position bound (Section 9.5); its chunked-prefill and long-context retrieval gates of S6
-pass on the eager forward (Section 9.6). Engine registration (Section 7.1): the shared adapter,
-the Mistral frontend dialect and the lane Program are done; the identity is not registered yet.
+pass on the eager forward (Section 9.6). Engine registration (Section 7.1, 2026-12-19): the
+identity is registered and served through the CLI and server with 1-12 lanes, retention, RAM/SSD
+tiers and live suspension; MTP (S7), tools and constraints (S9) and KV-extent lending remain.
 Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
@@ -353,9 +354,9 @@ A third family would copy the adapter, and a second frontend would have to fork 
    sessions that start in content and frame reasoning by the `[THINK]`/`[/THINK]` token IDs alone,
    so ordinary text never forms a marker. The executor needed no change: it already speaks only
    `PreparedPrompt`/`OutputSession`. Decisions:
-   - Reasoning effort maps like Qwen4's: `Low` renders `low`, none renders the format default
-     `high`, `XHigh` renders `max`, `Medium` is rejected; reasoning cannot be disabled. Serving's
-     OpenAI `high`/`max` names are mapped in step 5.
+   - Reasoning effort renders `low`, `high` (the format default) and `max`; the other public
+     efforts are rejected and reasoning cannot be disabled. (Step 5 added the public `High` and
+     `Max` efforts these names need.)
    - History always carries its reasoning (the reference normalizer never strips it), so the
      replay checkpoint is the prompt frontier and `preserve_thinking` has no effect.
    - Tools and output constraints are rejected until S9; generation recovery (clean retries) is
@@ -412,6 +413,44 @@ A third family would copy the adapter, and a second frontend would have to fork 
 5. Registration: package, binder hook-up, registry entry, CLI/serve validation, `README.md`,
    `docs/cli.md`, `AGENTS.md` contract and ownership table. Check: Engine tests with the Nano
    artifact; OpenAI/Anthropic schema tests.
+
+   Done (2026-12-19): `targets/mistral5_nano/{export,impl}` holds the package, its
+   `EngineProgram` instantiation and registry entry; `targets/mistral5/impl/engine/program_adapter.h`
+   the family hooks. Decisions:
+   - The registry's construction templates are paged-Program generic
+     (`targets/registry_paged_program.h`: `LoadedPagedProgramTarget`, `PagedProgramInstance`).
+     The adapter's prefill interruption unit became the `prefill_step_tokens` hook (Qwen4: the
+     super-chunk; Mistral: `--prefill-chunk`, at most 16,384), and its assertion that the token
+     domain is the Qwen frontend's moved to the Qwen4 adapter; the Nano package checks instead
+     that `tekken.json` defines exactly the head's 262,144 ids (`Frontend::has_exact_token_domain`).
+   - The public `ReasoningEffort` gains `High` and `Max` with capability flags, so OpenAI and
+     Anthropic `high`/`max` reach the templates that name them: Nano offers low, high (default)
+     and max; Qwen4 now also names its default, high.
+   - `KvCacheStorage::Fp8` names Nano's DSA KV, the only format it accepts; no other target
+     accepts it. CLI and server resolve an omitted `--kv-dtype` from the artifact
+     (`product::resolve_kv_cache_startup`: fp8 for Nano, nvfp4 otherwise), as they resolve the
+     speculative default (`StartupSelection`, formerly `SpeculativeSelection`).
+   - `--expert-ram-capacity all|N` (`EngineOptions::expert_ram_capacity_bytes`) sizes the pinned
+     host pool; `all` (the default) pins every record outside VRAM. The memory summary reports the
+     records read from the artifact (`expert_file_bytes`).
+   - Idle-KV expiry options accept every paged-Program identity; with zero flex demand Nano's
+     expiry is gated by the headroom alone.
+   - Tools return the typed `invalid_tool_schema` error; `--no-cuda-graph` is accepted and changes
+     nothing (the family captures no graphs).
+   - The live resume passes the request's cumulative speculative statistics; the Mistral
+     `restore_lane` accepts them on a decoding restore when they record no speculation.
+
+   Checks (RTX 5090, host pool 8-10 GiB): CLI greedy and sampled chat answers are correct;
+   `ninfer_mistral5_nano_engine_real_test` passes all five modes (`--engine`: C=4, solo and seeded
+   repeatability, prefill interruption, cancellation, a v15 chat; `--retained`: exact and suffix
+   reuse, output tail, disposable fork, cancellation frontiers, interleaved C=4 turns, page
+   pressure; `--ram-tiers` and `--disk-tiers`: rollback, suffix decode, disposable preservation and
+   the `[/SYSTEM_PROMPT]` anchor restored exactly; `--live-tiers`: cross-lane live RAM resume
+   repeats all 16 sampled tokens); a server smoke run answers OpenAI `max`/`high` (streamed) and
+   Anthropic `low` requests and rejects `none`, `medium` and tools; the OpenAI, Responses and
+   Anthropic schema tests and the frontend tests (with the Mistral goldens, now including explicit
+   `high`) pass. First speed, short prompts: about 70-90 tok/s through the CLI and 120-127 through
+   the server for one request.
 
 ## 8. Drafter
 

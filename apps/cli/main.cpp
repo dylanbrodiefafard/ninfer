@@ -133,6 +133,8 @@ std::string format_kv_cache(ninfer::KvCacheStorage storage) {
         return "int8-group64";
     case ninfer::KvCacheStorage::Nvfp4:
         return "nvfp4";
+    case ninfer::KvCacheStorage::Fp8:
+        return "fp8";
     }
     return "unknown";
 }
@@ -285,9 +287,12 @@ void print_generation_summary(const ninfer::GenerationResult& result,
                                              " of idle KV pages");
     }
     if (memory.expert_resident_bytes != 0 || memory.expert_tail_bytes != 0) {
-        print_metric("gpu routed experts",
-                     format_bytes(memory.expert_resident_bytes) + " resident + " +
-                         format_bytes(memory.expert_tail_bytes) + " read from host memory");
+        std::string placement = format_bytes(memory.expert_resident_bytes) + " resident + " +
+                                format_bytes(memory.expert_tail_bytes) + " read from host memory";
+        if (memory.expert_file_bytes != 0) {
+            placement += " + " + format_bytes(memory.expert_file_bytes) + " read from the artifact";
+        }
+        print_metric("gpu routed experts", placement);
     }
     if (memory.expert_helper) {
         const auto& helper = *memory.expert_helper;
@@ -444,16 +449,18 @@ int main(int argc, char** argv) {
         engine_options.context_checkpoint_marks = cli.context_checkpoint_marks;
         engine_options.prefill_chunk            = cli.prefill_chunk;
         engine_options.mixed_forward            = 0;
-        engine_options.kv_cache                 = cli.kv_cache;
-        engine_options.sage_attn                = cli.sage_attn;
-        engine_options.keep_frac                = cli.keep_frac;
-        engine_options.xattn_tau                = cli.xattn_tau;
-        engine_options.speculative              = ninfer::product::resolve_speculative_startup(
+        engine_options.kv_cache                 = ninfer::product::resolve_kv_cache_startup(
+            cli.artifact_path, cli.kv_cache_selection, cli.kv_cache);
+        engine_options.sage_attn   = cli.sage_attn;
+        engine_options.keep_frac   = cli.keep_frac;
+        engine_options.xattn_tau   = cli.xattn_tau;
+        engine_options.speculative = ninfer::product::resolve_speculative_startup(
             cli.artifact_path, cli.speculative_selection, cli.speculative, cli.expert_helper_pci);
         engine_options.enable_vision             = cli.enable_vision;
         engine_options.use_cuda_graph            = cli.use_cuda_graph;
         engine_options.ngram_table_path          = cli.ngram_table_path;
         engine_options.ngram_ram_capacity_bytes  = cli.ngram_ram_capacity_bytes;
+        engine_options.expert_ram_capacity_bytes = cli.expert_ram_capacity_bytes;
         engine_options.expert_route_profile_path = cli.expert_route_profile_path;
         engine_options.speculation_log_path      = cli.speculation_log_path;
         engine_options.expert_helper_pci         = cli.expert_helper_pci;

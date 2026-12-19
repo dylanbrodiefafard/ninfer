@@ -34,18 +34,20 @@ struct Options {
     std::uint32_t prefill_chunk     = 4096;
     int device                      = 0;
 
-    KvCacheStorage kv_cache = KvCacheStorage::Nvfp4;
-    bool sage_attn          = false;
-    float keep_frac         = 1.0f;
-    float xattn_tau         = 1.0f;
+    // Resolved from the artifact (product::resolve_kv_cache_startup) unless --kv-dtype names it.
+    KvCacheStorage kv_cache                      = KvCacheStorage::Nvfp4;
+    product::StartupSelection kv_cache_selection = product::StartupSelection::ArtifactDefault;
+    bool sage_attn                               = false;
+    float keep_frac                              = 1.0f;
+    float xattn_tau                              = 1.0f;
     SpeculativeOptions speculative;
-    product::SpeculativeSelection speculative_selection =
-        product::SpeculativeSelection::ArtifactDefault;
-    bool enable_vision  = false;
-    bool use_cuda_graph = true;
+    product::StartupSelection speculative_selection = product::StartupSelection::ArtifactDefault;
+    bool enable_vision                              = false;
+    bool use_cuda_graph                             = true;
     // qwen3.8-flash-next only.
     std::filesystem::path ngram_table_path;
     std::uint64_t ngram_ram_capacity_bytes = 0;
+    std::optional<std::uint64_t> expert_ram_capacity_bytes;
     std::filesystem::path expert_route_profile_path;
     std::filesystem::path speculation_log_path;
     std::optional<std::string> expert_helper_pci;

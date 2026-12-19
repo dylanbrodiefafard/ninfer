@@ -4,21 +4,25 @@
 // which owns the leaf's family Program, and every member. Each leaf's engine_program.cpp includes
 // this file once, after its program adapter header, compiled as that leaf.
 //
-// The program adapter header (targets/qwen4/impl/engine/program_adapter.h for the Qwen4 family)
+// The program adapter header (targets/qwen4/impl/engine/program_adapter.h for the Qwen4 family,
+// targets/mistral5/impl/engine/program_adapter.h for the Mistral 5 family)
 // defines NINFER_PAGED_PROGRAM_LEAF_NS, the leaf namespace that holds the leaf's package, its
 // EngineProgram surface and its family types, and declares there the Program contract this file
 // relies on by unqualified name:
 //
 //   types       Package (model_id), LoadedModel (materialization_stats), Program, State (with
 //               State::HazardEvidence), Lane, ProgramOptions (kv_capacity_tokens,
-//               kv_capacity_headroom_bytes), ProgramMemory, and the contract vocabulary of
+//               kv_capacity_headroom_bytes), ProgramMemory, CudaEvent (RAII constructed from
+//               cudaEventCreateWithFlags flags), and the contract vocabulary of
 //               program_types.h (LaneSampling, PrefillStep, PrefillTail, RestorePhase,
 //               RoundLogprobs, kTopLogprobs);
 //   constants   kMaxLanes (equal to kMaximumConcurrency), kVocabRows, kTokenDomain,
 //               kAllowedTokenWords, kRoundWidth (the widest per-lane decode round: the draft chain
 //               plus one) and kPageTokens (tokens of one KV page);
-//   hooks       make_program_options(EngineOptions), continuation_bytes(EngineOptions) (the
-//               continuation image size before the State exists), log_program_startup,
+//   hooks       make_program_options(EngineOptions), prefill_step_tokens(ProgramOptions) (the
+//               tokens of one prefill_step, the prefill interruption unit),
+//               continuation_bytes(EngineOptions) (the continuation image size before the State
+//               exists), log_program_startup,
 //               complete_disk_fingerprint (target-owned disk-tier identity),
 //               complete_memory_summary (target-owned memory report fields), and
 //               program_speculation_logging(Program) and log_program_request (whether the Program
@@ -334,7 +338,7 @@ public:
     }
 
     [[nodiscard]] std::uint32_t super_chunk_tokens() const noexcept {
-        return static_cast<std::uint32_t>(program_options.forward.super_chunk_tokens);
+        return static_cast<std::uint32_t>(prefill_step_tokens(program_options));
     }
 
     [[nodiscard]] std::uint64_t prefill_steps(std::uint32_t tokens) const noexcept {
@@ -886,7 +890,6 @@ public:
 
 static_assert(static_cast<std::uint32_t>(kTopLogprobs) == kMaximumTopLogprobs);
 static_assert(static_cast<std::uint32_t>(kMaxLanes) == kMaximumConcurrency);
-static_assert(static_cast<std::size_t>(kTokenDomain) == qwen3_6::kTokenDomain);
 
 std::future<EngineProgram::HostArenas>
 EngineProgram::start_host_arenas(const EngineOptions& options, const DeviceContext& device) {

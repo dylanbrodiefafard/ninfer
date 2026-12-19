@@ -25,7 +25,8 @@ ninfer::KvCacheStorage parse_kv_dtype(std::string_view text) {
     if (text == "bf16") { return ninfer::KvCacheStorage::BFloat16; }
     if (text == "int8") { return ninfer::KvCacheStorage::Int8Group64; }
     if (text == "nvfp4") { return ninfer::KvCacheStorage::Nvfp4; }
-    throw std::invalid_argument("--kv-dtype must be bf16, int8, or nvfp4");
+    if (text == "fp8") { return ninfer::KvCacheStorage::Fp8; }
+    throw std::invalid_argument("--kv-dtype must be bf16, int8, nvfp4 or fp8");
 }
 
 ninfer::ScoreSchedule parse_schedule(std::string_view text) {
@@ -49,6 +50,8 @@ const char* kv_dtype_name(ninfer::KvCacheStorage storage) {
         return "int8";
     case ninfer::KvCacheStorage::Nvfp4:
         return "nvfp4";
+    case ninfer::KvCacheStorage::Fp8:
+        return "fp8";
     }
     return "unknown";
 }

@@ -292,6 +292,16 @@ int main() {
     failures += check(flash_next.ngram_ram_capacity_bytes == 0 &&
                           resident.ngram_ram_capacity_bytes == (std::uint64_t{32768} << 20U),
                       "--ngram-ram-capacity off|N was not parsed");
+    const ServeOptions nano = parse(
+        {"ninfer-serve", "model.ninfer", "--kv-dtype", "fp8", "--expert-ram-capacity", "8192"});
+    failures +=
+        check(nano.kv_cache == ninfer::KvCacheStorage::Fp8 &&
+                  nano.kv_cache_selection == ninfer::product::StartupSelection::Explicit &&
+                  resident.kv_cache_selection == ninfer::product::StartupSelection::ArtifactDefault,
+              "--kv-dtype fp8 was not parsed as an explicit selection");
+    failures += check(nano.expert_ram_capacity_bytes == (std::uint64_t{8192} << 20U) &&
+                          !resident.expert_ram_capacity_bytes,
+                      "--expert-ram-capacity N was not parsed");
     failures += check(flash_next.ngram_table_path == "table.bin" &&
                           flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks1024,
                       "--ngram-table / --qsa-select-budget were not parsed");
@@ -482,7 +492,7 @@ int main() {
     const auto disabled = parse({"ninfer-serve", "model.ninfer", "--spec", "none"});
     failures +=
         check(disabled.speculative.backend == ninfer::SpeculativeBackend::None &&
-                  disabled.speculative_selection == ninfer::product::SpeculativeSelection::Explicit,
+                  disabled.speculative_selection == ninfer::product::StartupSelection::Explicit,
               "--spec none did not disable artifact-default speculation");
     const auto default_headroom =
         parse({"ninfer-serve", "model.ninfer", "--kv-capacity-headroom", "512"});

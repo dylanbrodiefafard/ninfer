@@ -221,18 +221,25 @@ reasoning history, tool-call names and arguments, tool results, and tool definit
 a file or tool result that spells `<|im_end|>`, `<tool_call>`, `<think>`, or a vision placeholder
 encodes as ordinary text and cannot open or close a turn, a tool call, or a media slot.
 
-At startup, NInfer resolves prompt capabilities from the exact `frontend/chat_template.jinja`
-resource embedded in the loaded artifact. It does not infer them from the request's `model` field,
-the artifact identity, or a target profile. A recognized effort-capable template exposes `low`,
-`medium`, and `xhigh`; omitting effort uses that template's declared default. An explicit effort
-not exposed by the loaded template returns HTTP 400 with code
+At startup, NInfer resolves prompt capabilities from the exact frontend resource embedded in the
+loaded artifact: `frontend/chat_template.jinja`, or `frontend/tekken.json` for the Mistral v15
+format of mistral5-nano. It does not infer them from the request's `model` field, the artifact
+identity, or a target profile. The Qwen3.8 effort template exposes `low`, `medium`, and `xhigh`
+(default `xhigh`), the Qwen4 template `low`, `high`, and `xhigh` (default `high`), and the Mistral
+v15 format `low`, `high`, and `max` (default `high`); omitting effort uses the default. An
+explicit effort not exposed by the loaded template returns HTTP 400 with code
 `reasoning_effort_not_supported` before prompt preparation.
 
-For Chat Completions, `reasoning_effort: "none"` disables thinking. `low`, `medium`, and `xhigh`
-select the corresponding template effort when available. The other OpenAI protocol values
-`minimal`, `high`, and `max` are parsed but rejected when the loaded template does not expose them.
+For Chat Completions, `reasoning_effort: "none"` disables thinking; the Mistral v15 format cannot
+disable it and rejects `none` with `reasoning_effort_not_supported`. `low`, `medium`, `high`,
+`xhigh`, and `max` select the corresponding template effort when available; `minimal` is parsed
+but no registered template exposes it.
 `enable_thinking` controls the same new-turn thinking switch; a contradictory combination with
 `reasoning_effort` returns `conflicting_template_option`.
+
+The Mistral v15 format (mistral5-nano) declares no tools and takes no output constraint: a request
+with tools returns HTTP 400 `invalid_tool_schema` (param `tools`), one with `response_format` or
+another constraint `invalid_output_constraint`. Clean retries (generation recovery) are off for it.
 
 `preserve_thinking` controls whether reasoning from closed assistant turns remains in later
 prompts. It defaults to the server setting, which is off unless `--preserve-thinking` is used. If
@@ -447,7 +454,7 @@ wire response contains typed `output` Items.
 | `temperature` | finite number in `[0,2]` |
 | `top_p` | finite number in `[0,1]` |
 | `metadata` | at most 16 string pairs; keys at most 64 characters and values at most 512 |
-| `reasoning.effort` | `none` disables thinking; `low`, `medium`, or `xhigh` selects an effort exposed by the loaded chat template; `minimal`, `high`, and `max` return `reasoning_effort_not_supported` for the registered templates |
+| `reasoning.effort` | `none` disables thinking; `low`, `medium`, `high`, `xhigh`, or `max` selects an effort exposed by the loaded chat template; an effort the template does not expose, and `minimal`, return `reasoning_effort_not_supported` |
 | `chat_template_kwargs.preserve_thinking` | optional boolean controlling whether closed-turn reasoning remains in reconstructed prompts |
 | `preserve_thinking` | top-level alias for the same option; conflicting values are rejected |
 | `ninfer.thinking_token_budget` | positive uint32 reasoning-body cap; omitted inherits the server default, explicit null disables it |
@@ -840,7 +847,7 @@ uses the server default.
 
 Anthropic `output_config.effort` accepts the protocol values `low`, `medium`, `high`, `xhigh`, and
 `max`. The value is then checked against the loaded chat template in the same way as the OpenAI
-endpoints; the registered effort-capable template exposes `low`, `medium`, and `xhigh`. Combining
+endpoints, which expose the efforts listed for Chat Completions. Combining
 an effort with `thinking.type: "disabled"` is rejected as contradictory.
 
 Anthropic's `model` field is treated as a response label and does not select the loaded artifact.
@@ -900,8 +907,8 @@ curl http://127.0.0.1:8080/v1/models \
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or automatic sizing from remaining GPU memory | `auto` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
-| `--kv-idle-timeout SECONDS` | Flash-Next RAM tier: timeout retained idle lanes except the most recently idle lane; ordinary state migrates complete to RAM and disposable state is released; `0` disables | `30` with Flash-Next RAM enabled; otherwise `0` |
-| `--kv-idle-headroom TOKENS` | Flash-Next idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
+| `--kv-idle-timeout SECONDS` | paged-Program identities (Flash-Next, Qwen4-35B-A3B, mistral5-nano) with a RAM tier: timeout retained idle lanes except the most recently idle lane; ordinary state migrates complete to RAM and disposable state is released; `0` disables | `30` with such an identity's RAM tier enabled; otherwise `0` |
+| `--kv-idle-headroom TOKENS` | paged-Program idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand (zero except on Flash-Next) plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
@@ -918,7 +925,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--request-log-jsonl FILE` | append full-precision server/request records | disabled |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
-| `--kv-dtype bf16\|int8\|nvfp4` | KV-cache storage | `nvfp4` |
+| `--kv-dtype bf16\|int8\|nvfp4\|fp8` | KV-cache storage; `fp8` is mistral5-nano's attention state, its only format, and other targets reject it | `fp8` for mistral5-nano; otherwise `nvfp4` |
 | `--sage` | Sage3 recipe on NVFP4 KV: V is stored with one scale per (dim, 16-key block), and prompt prefill runs PV as FP4 P × FP4 V (with SmoothQ); decode and verify keep BF16 P·V on the same cache. Requires `--kv-dtype nvfp4`; excludes `--keep-frac` / `--xattn-tau` | off |
 | `--keep-frac F` | Sparge prompt-prefill tile skipping on NVFP4 KV: per 128-query tile, keep the top fraction `F` `(0,1]` of 64-key tiles by mean-Q·mean-K score, plus forced leading-sink and local-window tiles. `1` is dense; decode, verify and ≤6-token chunks stay dense | `1` |
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
@@ -935,6 +942,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--ngram-table PATH` | Qwen4-family identities (qwen3.8-flash-next and qwen4-35b-a3b) only, and required by them: the target's 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | Qwen4-family identities only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value Flash-Next's real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. On qwen4-35b-a3b a 4 GiB tier shortened prose decode rounds by 5–6% at 8–12 concurrent requests and code or single-request rounds by at most 1%. Other targets reject it | `off` |
+| `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM for the routed-expert records its VRAM slots do not hold, read through mapped memory; the rest are read from the artifact on demand ([CLI](cli.md#context-and-memory)). Other targets reject it | `all` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
 | `--expert-route-profile PATH` | Qwen4 family only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH`; Qwen4-35B-A3B records them only while this is set, with one extra launch per layer per round | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
@@ -1415,7 +1423,8 @@ Resume preserves output and sampling state without replay or prefill. Live image
 or spilled to disk. A joint completion guarantee or image credit funds every admitted identity;
 finite RAM can still limit concurrency. RAM off retains full-lifetime GPU reservation.
 
-`--kv-idle-timeout SECONDS` requires Flash-Next and a RAM tier for any explicit nonzero value.
+`--kv-idle-timeout SECONDS` requires a paged-Program identity (Flash-Next, Qwen4-35B-A3B or
+mistral5-nano) and a RAM tier for any explicit nonzero value.
 Expiry runs only while the extents the expert cache can hold (lendable: held by the cache or
 fully free) are fewer than its flex demand plus `--kv-idle-headroom` rounded up to extents
 (default 200000 tokens; an explicit value requires an enabled timeout). Lanes held back stay

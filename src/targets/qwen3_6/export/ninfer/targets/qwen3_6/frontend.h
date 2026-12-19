@@ -190,6 +190,9 @@ public:
     // The exact bytes of one vocabulary token, special tokens included; valid while a copy of
     // this Frontend lives. Throws std::out_of_range for an id outside the vocabulary.
     [[nodiscard]] std::string_view token_bytes(TokenId token) const;
+    // Whether the vocabulary defines exactly the ids [0, tokens): the check a target makes
+    // against its vocabulary head and sampling domain before it serves this Frontend.
+    [[nodiscard]] bool has_exact_token_domain(std::size_t tokens) const noexcept;
 
 private:
     class Impl;

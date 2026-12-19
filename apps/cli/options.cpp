@@ -58,6 +58,7 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "bf16") { return KvCacheStorage::BFloat16; }
     if (text == "int8") { return KvCacheStorage::Int8Group64; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4; }
+    if (text == "fp8") { return KvCacheStorage::Fp8; }
     throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
 }
 
@@ -97,6 +98,21 @@ std::uint64_t parse_ngram_ram_capacity_bytes(const char* text) {
     return mib * kMiB;
 }
 
+// --expert-ram-capacity all|N: N MiB as 64-bit bytes, overflow-checked; all pins every routed
+// record the VRAM slots do not hold.
+std::optional<std::uint64_t> parse_expert_ram_capacity_bytes(const char* text) {
+    if (text == nullptr || std::string_view(text) == "all") { return std::nullopt; }
+    const std::uint64_t mib = parse_u64(text, "expert-ram-capacity");
+    if (mib == 0) {
+        throw std::invalid_argument("--expert-ram-capacity must be all or a positive MiB integer");
+    }
+    constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    if (mib > std::numeric_limits<std::uint64_t>::max() / kMiB) {
+        throw std::invalid_argument("--expert-ram-capacity overflows 64-bit bytes");
+    }
+    return mib * kMiB;
+}
+
 std::size_t parse_kv_disk_capacity_bytes(const char* text) {
     if (text == nullptr || std::string_view(text) == "off") { return 0; }
     const std::uint64_t mib = parse_u64(text, "kv-disk-capacity");
@@ -123,7 +139,9 @@ KvDiskCompress parse_kv_disk_compress(const char* text) {
 ReasoningEffort parse_reasoning_effort(std::string_view text) {
     if (text == "low") { return ReasoningEffort::Low; }
     if (text == "medium") { return ReasoningEffort::Medium; }
+    if (text == "high") { return ReasoningEffort::High; }
     if (text == "xhigh") { return ReasoningEffort::XHigh; }
+    if (text == "max") { return ReasoningEffort::Max; }
     throw std::invalid_argument("invalid reasoning-effort: " + std::string(text));
 }
 
@@ -133,13 +151,13 @@ std::string usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
            " <model.ninfer> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N] [--kv-capacity N|auto] [--kv-capacity-headroom MiB]\n"
-           "       [--kv-idle-timeout SECONDS] (Qwen4-family RAM tier: default 30; 0 disables)\n"
-           "       [--kv-idle-headroom TOKENS] (Qwen4-family idle expiry: default 200000)\n"
+           "       [--kv-idle-timeout SECONDS] (paged-Program RAM tier: default 30; 0 disables)\n"
+           "       [--kv-idle-headroom TOKENS] (paged-Program idle expiry: default 200000)\n"
            "       [--kv-ram-capacity off|N] [--kv-ram-system-prompts N] [--kv-disk-capacity "
            "off|N] [--kv-disk-location PATH]\n"
            "       [--kv-disk-compress off|zstd] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N]\n"
-           "       [--kv-dtype bf16|int8|nvfp4] [--sage] [--keep-frac F] [--xattn-tau F]\n"
+           "       [--kv-dtype bf16|int8|nvfp4|fp8] [--sage] [--keep-frac F] [--xattn-tau F]\n"
            "       [--spec none|dflash --draft-tokens N]\n"
            "       [--adaptive-draft] [--dflash-verify-width N] [--lm-head-draft]\n"
            "       [--dflash-p-less-draft-temperature T]\n"
@@ -149,10 +167,11 @@ std::string usage_text(const char* argv0) {
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
            "       [--json-object|--json-schema FILE|--grammar FILE]\n"
            "       [--raw-output] [--print-token-ids] [--no-thinking] [--thinking-token-budget N]\n"
-           "       [--reasoning-effort low|medium|xhigh]\n"
+           "       [--reasoning-effort low|medium|high|xhigh|max]\n"
            "       [--vision] [--no-cuda-graph] [--capture-context-checkpoint]\n"
            "       [--context-checkpoints off|on|a,b,c]\n"
-           "       [--ngram-table PATH] [--ngram-ram-capacity off|N]\n"
+           "       [--ngram-table PATH] [--ngram-ram-capacity off|N] [--expert-ram-capacity "
+           "all|N]\n"
            "       [--qsa-select-budget 512|1024|2048]\n"
            "       [--expert-prefill-activation a8|a16]\n"
            "       [--expert-route-profile PATH] [--speculation-log PATH]\n"
@@ -219,7 +238,13 @@ std::string usage_text(const char* argv0) {
            "--keep-frac, --xattn-tau and --no-cuda-graph. --kv-capacity auto reserves\n"
            "--max-context tokens of QSA state; the routed experts take the remaining GPU memory\n"
            "(Flash-Next: its expert cache; Qwen4-35B-A3B: every record resident, the coldest\n"
-           "read from host memory only when they do not fit).\n";
+           "read from host memory only when they do not fit).\n"
+           "mistral5-nano stores its attention KV as --kv-dtype fp8 only (its default) and\n"
+           "accepts --expert-ram-capacity all|N (N MiB of pinned host RAM for the routed-expert\n"
+           "records its VRAM slots do not hold; default all; the rest are read from the\n"
+           "artifact). Reasoning effort is low, high (default) or max and cannot be disabled;\n"
+           "it rejects speculation, context checkpoints, --vision, --sage, --keep-frac and\n"
+           "--xattn-tau, tools and output constraints.\n";
 }
 
 Options parse_options(int argc, char** argv) {
@@ -276,7 +301,8 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--device") {
             options.device = parse_device(value(arg));
         } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_cache(value(arg));
+            options.kv_cache           = parse_kv_cache(value(arg));
+            options.kv_cache_selection = product::StartupSelection::Explicit;
         } else if (arg == "--sage") {
             options.sage_attn = true;
         } else if (arg == "--keep-frac") {
@@ -284,7 +310,7 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--xattn-tau") {
             options.xattn_tau = parse_unit_interval_flag(value(arg), "--xattn-tau");
         } else if (arg == "--spec") {
-            options.speculative_selection = product::SpeculativeSelection::Explicit;
+            options.speculative_selection = product::StartupSelection::Explicit;
             options.speculative.backend   = product::parse_speculative_backend(value(arg));
         } else if (arg == "--draft-tokens") {
             options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
@@ -336,6 +362,8 @@ Options parse_options(int argc, char** argv) {
             }
         } else if (arg == "--ngram-ram-capacity") {
             options.ngram_ram_capacity_bytes = parse_ngram_ram_capacity_bytes(value(arg));
+        } else if (arg == "--expert-ram-capacity") {
+            options.expert_ram_capacity_bytes = parse_expert_ram_capacity_bytes(value(arg));
         } else if (arg == "--qsa-select-budget") {
             options.qsa_select_budget = parse_qsa_select_budget_flag(value(arg));
         } else if (arg == "--expert-prefill-activation") {

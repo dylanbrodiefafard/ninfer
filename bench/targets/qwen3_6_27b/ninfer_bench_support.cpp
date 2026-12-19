@@ -1071,6 +1071,8 @@ std::string kv_cache_name(KvCacheStorage storage) {
         return "int8-group64";
     case KvCacheStorage::Nvfp4:
         return "nvfp4";
+    case KvCacheStorage::Fp8:
+        return "fp8";
     }
     return "unknown";
 }

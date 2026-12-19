@@ -170,12 +170,16 @@ ResolvedRequestSemantics resolve_request_semantics(const GenerationRequest& requ
     case RequestedReasoningEffort::Medium:
         result.reasoning_effort = ninfer::ReasoningEffort::Medium;
         break;
+    case RequestedReasoningEffort::High:
+        result.reasoning_effort = ninfer::ReasoningEffort::High;
+        break;
     case RequestedReasoningEffort::XHigh:
         result.reasoning_effort = ninfer::ReasoningEffort::XHigh;
         break;
-    case RequestedReasoningEffort::Minimal:
-    case RequestedReasoningEffort::High:
     case RequestedReasoningEffort::Max:
+        result.reasoning_effort = ninfer::ReasoningEffort::Max;
+        break;
+    case RequestedReasoningEffort::Minimal:
         invalid_prompt_option("reasoning effort '" +
                                   std::string(requested_reasoning_effort_name(requested)) +
                                   "' is not supported by the loaded chat template",

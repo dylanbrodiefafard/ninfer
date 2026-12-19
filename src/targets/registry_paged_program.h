@@ -1,10 +1,10 @@
 #pragma once
 
-// Construction of a Qwen4-family target (registry.h, LoadedQwen4Family and Qwen4FamilyInstance).
+// Construction of a target served by the shared paged-Program EngineProgram (registry.h,
+// LoadedPagedProgramTarget and PagedProgramInstance): the Qwen4-family leaves and Mistral 5 Nano.
 // It builds the leaf's LoadedModel and family Program, so only a leaf's registry entry includes it
-// (qwen3_8_flash_next/impl/registry_entry.cpp, qwen4_35b_a3b/impl/registry_entry.cpp), compiled as
-// that leaf (targets/qwen4/impl/leaf.h); each entry explicitly instantiates the templates for its
-// package.
+// (impl/registry_entry.cpp of qwen3_8_flash_next, qwen4_35b_a3b and mistral5_nano), compiled as
+// that leaf; each entry explicitly instantiates the templates for its package.
 
 #include "targets/registry.h"
 #include "targets/registry_support.h"
@@ -12,7 +12,7 @@
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "core/startup_phase.h"
-#include "ninfer/ops/qsa.h"
+#include "core/paged_kv_cache.h"
 
 #include <chrono>
 #include <cstdint>
@@ -26,16 +26,16 @@
 namespace ninfer::targets {
 
 template <class Package>
-LoadedQwen4Family<Package>::LoadedQwen4Family(
+LoadedPagedProgramTarget<Package>::LoadedPagedProgramTarget(
     std::unique_ptr<typename Package::LoadedModel> stable_model,
     typename Package::Frontend parsed_frontend) noexcept
     : model(std::move(stable_model)), frontend(std::move(parsed_frontend)) {}
 
 template <class Package>
-LoadedQwen4Family<Package>::~LoadedQwen4Family() = default;
+LoadedPagedProgramTarget<Package>::~LoadedPagedProgramTarget() = default;
 
 template <class TargetPackage>
-Qwen4FamilyInstance<TargetPackage>::Qwen4FamilyInstance(
+PagedProgramInstance<TargetPackage>::PagedProgramInstance(
     std::unique_ptr<typename Package::LoadedModel> stable_model, const EngineOptions& options,
     DeviceContext& device, std::future<typename Package::Program::HostArenas> host_arenas,
     const char* program_phase)
@@ -49,24 +49,25 @@ Qwen4FamilyInstance<TargetPackage>::Qwen4FamilyInstance(
         return Package::create_program(*stable_model, options, device, std::move(host_arenas));
     });
     auto parsed   = timed_startup_phase("frontend-wait", [&] { return frontend.get(); });
-    loaded =
-        std::make_unique<LoadedQwen4Family<Package>>(std::move(stable_model), std::move(parsed));
-    program = std::move(built);
+    loaded        = std::make_unique<LoadedPagedProgramTarget<Package>>(std::move(stable_model),
+                                                                        std::move(parsed));
+    program       = std::move(built);
 }
 
 template <class TargetPackage>
-Qwen4FamilyInstance<TargetPackage>::~Qwen4FamilyInstance() = default;
+PagedProgramInstance<TargetPackage>::~PagedProgramInstance() = default;
 
-// A Qwen4-family target allocates the dense backing first, builds its Program over the remaining
-// memory (QSA state, then the routed experts) and loads routed experts after the dense pass. The
-// Program, not a sizing curve, resolves Automatic KV capacity: max_concurrency * max_context
-// tokens, which the slot cache's records follow; with resident experts, capped at the pages that
-// fit beside every routed record (ProgramOptions::kv_capacity_tokens).
+// A paged-Program target allocates the dense backing first, builds its Program over the remaining
+// memory (paged KV state, then the routed experts) and loads routed experts after the dense pass.
+// The Program, not a sizing curve, resolves Automatic KV capacity: max_concurrency * max_context
+// tokens, which the routed-expert memory follows; with Qwen4 resident experts, capped at the pages
+// that fit beside every routed record (ProgramOptions::kv_capacity_tokens).
 template <class Package>
-ConstructedTarget construct_qwen4_family(const EngineOptions& options, DeviceContext& device,
-                                         const artifact::Reader& reader,
-                                         std::chrono::steady_clock::time_point load_start,
-                                         const char* program_phase) {
+ConstructedTarget construct_paged_program_target(const EngineOptions& options,
+                                                 DeviceContext& device,
+                                                 const artifact::Reader& reader,
+                                                 std::chrono::steady_clock::time_point load_start,
+                                                 const char* program_phase) {
     using Clock = std::chrono::steady_clock;
     Package::validate_options(options);
     const auto& identity = reader.identity();
@@ -85,14 +86,13 @@ ConstructedTarget construct_qwen4_family(const EngineOptions& options, DeviceCon
     });
     // Reported only: dense backing and slots are allocated; host arenas may still be registering.
     const std::size_t available_after_weights = current_free_device_bytes();
-    auto instance                             = std::make_unique<Qwen4FamilyInstance<Package>>(
+    auto instance                             = std::make_unique<PagedProgramInstance<Package>>(
         std::move(model), options, device, std::move(host_arenas), program_phase);
     device.synchronize();
 
     const artifact::MaterializationStats stats = instance->loaded->model->materialization_stats();
     const MemorySummary memory                 = instance->program->memory_summary();
-    const std::uint32_t pages =
-        memory.kv_capacity / static_cast<std::uint32_t>(ops::kQsaPageTokens);
+    const std::uint32_t pages = memory.kv_capacity / static_cast<std::uint32_t>(kPagedKVPageSize);
     runtime::KvCapacityResolution& resolved    = instance->kv_capacity_resolution;
     resolved.mode                              = options.kv_capacity.mode;
     resolved.main_page_groups                  = pages;

@@ -266,9 +266,9 @@ private:
     // Carries the small per-call transfers (routed ids down, expert tables up) so that the copy
     // engine's latency does not stall the compute stream, which only waits on events.
     CudaStream control_;
-    CudaEvent routed_;
-    CudaEvent ids_ready_;
-    CudaEvent uploaded_;
+    CudaEvent routed_{cudaEventDisableTiming};
+    CudaEvent ids_ready_{cudaEventDisableTiming};
+    CudaEvent uploaded_{cudaEventDisableTiming};
 };
 
 } // namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS

@@ -171,9 +171,9 @@ private:
     DeviceBuffer deferral_slots_;
     // Host staging of the table and the deferral slots, I64 [E] each, pinned for the copies.
     PinnedHostBuffer staging_;
-    CudaEvent promoted_;
-    CudaEvent evicted_;
-    CudaEvent uploaded_;
+    CudaEvent promoted_{cudaEventDisableTiming};
+    CudaEvent evicted_{cudaEventDisableTiming};
+    CudaEvent uploaded_{cudaEventDisableTiming};
     bool eviction_pending_ = false;
     std::vector<std::uint64_t> lookup_counts_;
     ExpertResidencyStats stats_;

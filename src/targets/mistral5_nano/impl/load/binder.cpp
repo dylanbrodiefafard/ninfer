@@ -21,7 +21,6 @@ namespace {
 using artifact::NumericFormat;
 using artifact::ObjectHandle;
 
-constexpr std::string_view kTokenizer  = "frontend/tekken.json";
 constexpr std::string_view kRecords    = "text/routed_experts/records";
 constexpr NumericFormat kMxfp8         = NumericFormat::FP8_E4M3FN_G32_UE8M0;
 constexpr std::int32_t kH              = Geometry::hidden;
@@ -147,7 +146,8 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     }
     artifact::Binder binder(reader);
     Bindings bindings(binder);
-    const ObjectHandle tokenizer = artifact::bind_raw_resource(binder, kTokenizer);
+    const qwen3_6::MistralFrontendResourcePlan frontend =
+        qwen3_6::bind_mistral_frontend_resources(binder);
     bindings.embedding(view_.embedding);
     for (std::int32_t block = 0; block < Geometry::blocks; ++block) {
         const std::string prefix = "text/blocks/" + std::to_string(block);
@@ -194,10 +194,8 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
         .range = artifact::FileRange{payload.absolute_offset, payload.data.size()},
     };
 
-    dense_ = artifact::materialize(reader, binder.finish(), device, progress);
-    const std::vector<std::byte> tokenizer_bytes = dense_.take_resource_bytes(tokenizer);
-    tokenizer_json_.assign(reinterpret_cast<const char*>(tokenizer_bytes.data()),
-                           tokenizer_bytes.size());
+    dense_    = artifact::materialize(reader, binder.finish(), device, progress);
+    frontend_ = qwen3_6::take_mistral_frontend_resources(dense_, frontend);
     bindings.materialize(dense_);
 
     const std::vector<float> unit_scales(static_cast<std::size_t>(kExpertMatrices) * kMoe.experts,

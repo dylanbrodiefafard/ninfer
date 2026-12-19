@@ -953,7 +953,8 @@ public:
     compile_grammar(const PromptOptions& options) const {
         if (reasoning_open_token >= 0) {
             if (!options.tool_jsons.empty()) {
-                throw std::invalid_argument("the Mistral v15 prompt format does not support tools");
+                throw RequestError(RequestErrorKind::InvalidToolSchema,
+                                   "the Mistral v15 prompt format does not support tools");
             }
             if (options.output_constraint) {
                 throw RequestError(RequestErrorKind::InvalidOutputConstraint,
@@ -2223,6 +2224,10 @@ std::string_view Frontend::token_bytes(TokenId token) const {
                                 std::to_string(token));
     }
     return impl_->tokenizer->decode_token_bytes(token);
+}
+
+bool Frontend::has_exact_token_domain(std::size_t tokens) const noexcept {
+    return impl_->tokenizer->has_exact_token_domain(tokens);
 }
 
 PreparedPrompt EncodedHistoryPrepare::prepare(const Frontend& frontend, PromptInput input,

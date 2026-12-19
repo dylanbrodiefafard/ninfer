@@ -180,9 +180,29 @@ set_tests_properties(ninfer_qwen4_35b_a3b_bind_real_test PROPERTIES SKIP_RETURN_
 # forks and continuation-image reuse (tests/targets/mistral5_nano/test_program_real.cpp).
 ninfer_add_test(ninfer_mistral5_nano_program_real_test
   SOURCES targets/mistral5_nano/test_program_real.cpp
-  LIBRARIES ninfer_mistral5_nano)
+  LIBRARIES ninfer_mistral5_nano ninfer_engine)
 ninfer_mistral5_leaf(ninfer_mistral5_nano_program_real_test mistral5_nano)
+target_include_directories(ninfer_mistral5_nano_program_real_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 set_tests_properties(ninfer_mistral5_nano_program_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# mistral5-nano through the public Engine on the real artifact: concurrency, retention, RAM/SSD
+# tiers and live suspension, one Engine per mode
+# (tests/targets/mistral5_nano/test_engine_real.cpp).
+ninfer_add_test(ninfer_mistral5_nano_engine_real_test NO_DEFAULT_TEST
+  SOURCES targets/mistral5_nano/test_engine_real.cpp
+  LIBRARIES ninfer_engine ninfer_mistral5_nano)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_engine_real_test mistral5_nano PACKAGE)
+target_include_directories(ninfer_mistral5_nano_engine_real_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
+  ${PROJECT_SOURCE_DIR}/src/targets/mistral5_nano/export)
+foreach(mode IN ITEMS engine retained ram-tiers disk-tiers live-tiers)
+  string(REPLACE "-" "_" test_mode "${mode}")
+  add_test(NAME ninfer_mistral5_nano_${test_mode}_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER}
+      $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test> --${mode})
+  set_tests_properties(ninfer_mistral5_nano_${test_mode}_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 1800)
+endforeach()
 # The real-artifact Engine and Program suite again as the Qwen4-35B-A3B leaf (its helper, mirror
 # and F3 modes compile only for Flash-Next, its resident-tail and automatic-pool modes only for
 # this leaf). Only the

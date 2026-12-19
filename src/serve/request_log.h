@@ -46,6 +46,8 @@ inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log
         return "int8-group64";
     case ninfer::KvCacheStorage::Nvfp4:
         return "nvfp4";
+    case ninfer::KvCacheStorage::Fp8:
+        return "fp8";
     }
     return "unknown";
 }

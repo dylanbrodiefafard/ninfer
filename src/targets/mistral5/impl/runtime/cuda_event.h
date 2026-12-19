@@ -8,10 +8,11 @@
 
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
 
-// Owns one CUDA event created without timing; creation failures throw through CUDA_CHECK.
+// Owns one CUDA event created with `flags`; creation failures throw through CUDA_CHECK. The
+// paged-Program EngineProgram constructs it the same way (engine_program_impl.h).
 class CudaEvent {
 public:
-    CudaEvent() { CUDA_CHECK(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming)); }
+    explicit CudaEvent(unsigned int flags) { CUDA_CHECK(cudaEventCreateWithFlags(&event_, flags)); }
 
     ~CudaEvent() {
         if (event_ != nullptr) { static_cast<void>(cudaEventDestroy(event_)); }

@@ -70,10 +70,14 @@ parse_context_checkpoint_marks_flag(std::string_view raw,
     return marks;
 }
 
+// Stored KV format. A target accepts only the formats its attention implements: Fp8 is the native
+// FP8 attention state of mistral5-nano (its DSA cache), which stores no other format, and no
+// other target accepts it.
 enum class KvCacheStorage : std::uint8_t {
     BFloat16,
     Int8Group64,
     Nvfp4,
+    Fp8,
 };
 
 enum class KvCapacityMode : std::uint8_t {
@@ -326,6 +330,10 @@ struct EngineOptions {
     // the n-gram table's rows, loaded at startup; 0 keeps every row on the SSD. Other targets
     // reject a nonzero value.
     std::uint64_t ngram_ram_capacity_bytes = 0;
+    // mistral5-nano only: pinned host RAM for the routed-expert records its VRAM slots do not hold;
+    // nullopt pins every one of them, a smaller pool leaves the rest to be read from the artifact
+    // on demand. Other targets reject a value.
+    std::optional<std::uint64_t> expert_ram_capacity_bytes;
     // Flash-Next only: stem for a private timestamped per-start directory of cumulative
     // routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A snapshot
     // is added at startup, at settled five-minute boundaries and at clean shutdown.
@@ -573,16 +581,23 @@ struct ChatMessage {
     std::string tool_call_id;
 };
 
+// The reasoning efforts a chat template can name, in increasing order; each template offers the
+// subset its PromptCapabilities report.
 enum class ReasoningEffort : std::uint8_t {
     Low,
     Medium,
+    High,
     XHigh,
+    Max,
 };
 
 struct ReasoningEffortCapabilities {
     bool low    = false;
     bool medium = false;
+    bool high   = false;
     bool xhigh  = false;
+    bool max    = false;
+    // The effort a request without one renders.
     std::optional<ReasoningEffort> default_effort;
 
     [[nodiscard]] constexpr bool supports(ReasoningEffort effort) const noexcept {
@@ -591,8 +606,12 @@ struct ReasoningEffortCapabilities {
             return low;
         case ReasoningEffort::Medium:
             return medium;
+        case ReasoningEffort::High:
+            return high;
         case ReasoningEffort::XHigh:
             return xhigh;
+        case ReasoningEffort::Max:
+            return max;
         }
         return false;
     }
@@ -950,11 +969,14 @@ struct MemorySummary {
     // second lies inside kv_payload_bytes and is an upper bound, not the current holding.
     std::size_t expert_cache_bytes      = 0;
     std::size_t expert_cache_flex_bytes = 0;
-    // Routed experts of a target that keeps them resident on the GPU (Qwen4-35B-A3B; 0 otherwise):
-    // the record bytes in fixed device slots, and those of the coldest records that the startup
-    // budget could not hold, which the experts read from mapped host memory.
+    // Routed experts in fixed slot pools (0 otherwise): the record bytes in device slots, those in
+    // pinned host memory the experts read through mapped memory, and those neither holds, read
+    // from the artifact file on demand. Qwen4-35B-A3B places its records once at startup, the
+    // coldest by its compiled prior in host memory, and reads none from the file; mistral5-nano's
+    // device slots are a recency cache over its host pool, and these are its startup split.
     std::size_t expert_resident_bytes = 0;
     std::size_t expert_tail_bytes     = 0;
+    std::size_t expert_file_bytes     = 0;
     // Flash-Next flex region of the KV pool and the cache's static demand for it, in extents
     // (0 otherwise): the extents the pool can lend, and those that hold the admittable F3
     // records beyond the fixed slots, bounded by the region.

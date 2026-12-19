@@ -41,6 +41,8 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 inline constexpr std::int32_t kRoundWidth = kDflashWidth;
 // Tokens of one page of the shared QSA pool.
 inline constexpr std::int32_t kPageTokens = ops::kQsaPageTokens;
+// The family serves the Qwen3.6 frontend, whose tokenizer is registered at exactly this domain.
+static_assert(static_cast<std::size_t>(kTokenDomain) == qwen3_6::kTokenDomain);
 
 // The external table is immutable while the Engine runs. Disk reuse binds its complete contents,
 // not a pathname or timestamps, because any changed row changes the represented model inputs.
@@ -83,6 +85,7 @@ inline constexpr std::int32_t kPageTokens = ops::kQsaPageTokens;
     case KvCacheStorage::BFloat16:
         return ops::QsaKvFormat::BF16;
     case KvCacheStorage::Int8Group64:
+    case KvCacheStorage::Fp8:
         break;
     }
     throw std::invalid_argument(std::string(Package::model_id) +
@@ -166,6 +169,11 @@ moe_activation_profile(ExpertPrefillActivation activation) {
         out.forward.prefill_activation = moe_activation_profile(*options.expert_prefill_activation);
     }
     return out;
+}
+
+// Tokens of one prefill step: one super-chunk, the prefill interruption unit.
+[[nodiscard]] inline std::int32_t prefill_step_tokens(const ProgramOptions& options) noexcept {
+    return options.forward.super_chunk_tokens;
 }
 
 // The continuation image size the checkpoint slab is sized by before the State exists: the

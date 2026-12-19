@@ -74,7 +74,7 @@ or will be changed, proportionately and without performative apology or praise.
 NInfer is a from-scratch C++/CUDA inference engine for maximum inference performance on one
 NVIDIA primary GPU, compiled for `sm_120a` and tuned on an NVIDIA GeForce RTX 5090. Flash-Next
 alone may use one optional startup-selected gfx1201 expert-compute helper, as described below;
-this is not a general ROCm port or multi-GPU Engine. Three identities are supported. The
+this is not a general ROCm port or multi-GPU Engine. Four identities are supported. The
 recommended one is `qwen3.8-27b/nvfp4`; its recommended artifact is the DFlash2 variant (NVFP4
 matrices, BF16 selector codebook) over the base Ostfralla NVFP4 shell. CLI/server default to
 automatic KV capacity and enable adaptive DFlash2 K7 with the optimized proposal head when that
@@ -162,6 +162,21 @@ contract, except that its prefill interrupts at `--prefill-chunk` boundaries.
 MTP execution stays disabled; its optional causal DFlash2 companion is the only drafter, chain-only
 K0–7 with the shared online picker, and MTP enters the product only if the plan's DFlash2/MTP A/B
 shows that it wins.
+The fourth is `mistral5-nano/mxfp4-mxfp8` (mistralai/NemoChonk-Nano-95B-A7B-Preview), text only
+and in bring-up (`plans/mistral5-nano.md`, artifact in `docs/maintainer/mistral5-nano-artifact.md`);
+it runs on the RTX 5090 alone. Each routed expert stays one native MXFP4 record held once: VRAM
+slots taking the device memory left after the weights, KV pool, activations, workspace and a 1 GiB
+reserve form a recency cache over a pinned host pool (`--expert-ram-capacity`, default every record
+outside VRAM) read through mapped memory, with records neither holds read from the artifact on
+demand. A decode call promotes a routed host record into a spare VRAM slot and moves the least
+recently used VRAM record into the vacated host slot; prefill reads host records in place. Its GDP and
+latent projections are MXFP8. Its sparse-attention (DSA) KV is FP8 only (`--kv-dtype fp8`, the
+CLI/server default for this identity) in a shared paged pool (automatic: every lane's context)
+serving one to twelve requests with the Flash-Next scheduling, retention and RAM/SSD continuation
+contract; prefill interrupts at `--prefill-chunk` boundaries. It runs without CUDA Graphs and,
+until its MTP drafter lands (MTP is its only drafter), without speculation. Reasoning effort is
+low, high (its default) or max and cannot be disabled; tools, output constraints and Vision are
+rejected.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
 instance, and a startup-fixed one to twelve active
 requests. The Engine forms one compact decode batch per round boundary with bounded FIFO
@@ -209,6 +224,9 @@ routing map, not a mandatory reading list:
 - `plans/qwen4-35b-a3b.md`: the Qwen4-35B-A3B identity's model facts, shared
   Qwen4-family runtime design, formats, memory budget, residency, and stage gates, until its
   artifact contract replaces it;
+- `docs/maintainer/mistral5-nano-artifact.md` and `plans/mistral5-nano.md` (with its reference
+  specification): the Mistral 5 Nano artifact, model facts, formats, residency, Engine
+  registration, and stage gates;
 - `docs/maintainer/op-development.md`: Op admission, contracts, ownership, qualification, and
   performance-evidence rules;
 - `docs/maintainer/kernel-iteration.md`: Layer 0-3 CUDA speed procedure (`tools.kdev`
@@ -243,6 +261,8 @@ them, updating the corresponding authorities and implementation together.
 | `src/targets/qwen4` | the Qwen4-family runtime: Program (Forward, State, expert residency: the slot cache, or the resident placement behind the leaf's resident-experts trait, optional gfx1201 helper placement/round scheduling behind the leaf's helper trait, the n-gram row codec, hash and resident-tier policy over the core row store, and the PLE row feeder), the model view, and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`: option mapping, startup, disk-identity and memory hooks); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers, and it reuses the shared Qwen3.6 frontend | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
 | `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its geometry with the expert-helper trait, the package, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code, the Engine scheduler; Ops remain in `src/ops` |
 | `src/targets/qwen4_35b_a3b` | the Qwen4-35B-A3B identity, binder and `LoadedModel` (`docs/maintainer/qwen4-35b-a3b-artifact.md`), its geometry (resident experts, no helper) and compiled expert placement prior, the package and its registry entry, and its instantiation of the Qwen4-family runtime (`plans/qwen4-35b-a3b.md`) | a copied Program or any family runtime code; Ops remain in `src/ops` |
+| `src/targets/mistral5` | the Mistral 5 family runtime: Program, State (GDP slots, the shared paged DSA pool, continuation images), Forward, the two-tier expert residency (VRAM recency cache over a pinned host victim pool), and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); it reuses the shared Qwen3.6 frontend in its Mistral v15 dialect | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
+| `src/targets/mistral5_nano` | the mistral5-nano identity, binder and `LoadedModel`, its geometry, the package and its registry entry, and its instantiation of the Mistral 5 family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL, and the paged-Program `EngineProgram` (`runtime/engine/paged_program/`): the adapter that maps the ConcurrentExecutor's Program surface onto a family Program whose state is a shared paged KV pool plus per-lane continuation images (request bookkeeping, admission, retention, RAM/SSD tiers, windows, suspension), compiled once per leaf against the Program contract its impl header documents | model mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |
 | `src/product/prompt_input` | the shared product-side JSON/message-to-owning-input adapter | |

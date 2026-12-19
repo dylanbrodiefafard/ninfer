@@ -4,6 +4,7 @@
 #include "runtime/engine/request_memory.h"
 #include <ninfer/targets/qwen3_6_27b/package.h>
 #include <ninfer/targets/qwen3_8_flash_next/package.h>
+#include <ninfer/targets/mistral5_nano/package.h>
 #include <ninfer/targets/qwen4_35b_a3b/package.h>
 
 #include <chrono>
@@ -57,30 +58,32 @@ struct Qwen3_6_27BInstance {
 
 using Qwen3_8FlashNext = qwen3_8_flash_next::Package;
 using Qwen4_35BA3B     = qwen4_35b_a3b::Package;
+using Mistral5Nano     = mistral5_nano::Package;
 
-// The loaded model and parsed frontend of a Qwen4-family target (qwen3.8-flash-next,
-// qwen4-35b-a3b). Its members are defined with the leaf (registry_qwen4_family.h, instantiated by
+// The loaded model and parsed frontend of a target served by the shared paged-Program
+// EngineProgram (qwen3.8-flash-next, qwen4-35b-a3b, mistral5-nano). Its members are defined with
+// the leaf (registry_paged_program.h, instantiated by
 // each leaf's impl/registry_entry.cpp, the only translation units that compile its LoadedModel).
 template <class Package>
-struct LoadedQwen4Family {
+struct LoadedPagedProgramTarget {
     std::unique_ptr<typename Package::LoadedModel> model;
     typename Package::Frontend frontend;
 
-    LoadedQwen4Family(std::unique_ptr<typename Package::LoadedModel> stable_model,
-                      typename Package::Frontend parsed_frontend) noexcept;
-    ~LoadedQwen4Family();
+    LoadedPagedProgramTarget(std::unique_ptr<typename Package::LoadedModel> stable_model,
+                             typename Package::Frontend parsed_frontend) noexcept;
+    ~LoadedPagedProgramTarget();
 
-    LoadedQwen4Family(const LoadedQwen4Family&)            = delete;
-    LoadedQwen4Family& operator=(const LoadedQwen4Family&) = delete;
+    LoadedPagedProgramTarget(const LoadedPagedProgramTarget&)            = delete;
+    LoadedPagedProgramTarget& operator=(const LoadedPagedProgramTarget&) = delete;
 };
 
-// The executor Instance of a Qwen4-family target. Its Program owns no request transient, so
+// The executor Instance of a paged-Program target. Its Program owns no request transient, so
 // request_memory is an empty frozen region; capacity is the Engine's max_context.
 template <class TargetPackage>
-struct Qwen4FamilyInstance {
+struct PagedProgramInstance {
     using Package = TargetPackage;
 
-    std::unique_ptr<LoadedQwen4Family<Package>> loaded;
+    std::unique_ptr<LoadedPagedProgramTarget<Package>> loaded;
     runtime::KvCapacityResolution kv_capacity_resolution;
     runtime::RequestMemory request_memory;
     const std::uint32_t capacity;
@@ -88,28 +91,31 @@ struct Qwen4FamilyInstance {
 
     // host_arenas comes from Program::start_host_arenas for the same options and device;
     // program_phase names the Program construction's startup phase.
-    Qwen4FamilyInstance(std::unique_ptr<typename Package::LoadedModel> stable_model,
-                        const EngineOptions& options, DeviceContext& device,
-                        std::future<typename Package::Program::HostArenas> host_arenas,
-                        const char* program_phase);
-    ~Qwen4FamilyInstance();
+    PagedProgramInstance(std::unique_ptr<typename Package::LoadedModel> stable_model,
+                         const EngineOptions& options, DeviceContext& device,
+                         std::future<typename Package::Program::HostArenas> host_arenas,
+                         const char* program_phase);
+    ~PagedProgramInstance();
 
-    Qwen4FamilyInstance(const Qwen4FamilyInstance&)            = delete;
-    Qwen4FamilyInstance& operator=(const Qwen4FamilyInstance&) = delete;
+    PagedProgramInstance(const PagedProgramInstance&)            = delete;
+    PagedProgramInstance& operator=(const PagedProgramInstance&) = delete;
 };
 
-extern template struct LoadedQwen4Family<Qwen3_8FlashNext>;
-extern template struct Qwen4FamilyInstance<Qwen3_8FlashNext>;
-extern template struct LoadedQwen4Family<Qwen4_35BA3B>;
-extern template struct Qwen4FamilyInstance<Qwen4_35BA3B>;
+extern template struct LoadedPagedProgramTarget<Qwen3_8FlashNext>;
+extern template struct PagedProgramInstance<Qwen3_8FlashNext>;
+extern template struct LoadedPagedProgramTarget<Qwen4_35BA3B>;
+extern template struct PagedProgramInstance<Qwen4_35BA3B>;
+extern template struct LoadedPagedProgramTarget<Mistral5Nano>;
+extern template struct PagedProgramInstance<Mistral5Nano>;
 
-using Qwen3_8FlashNextInstance = Qwen4FamilyInstance<Qwen3_8FlashNext>;
-using Qwen4_35BA3BInstance     = Qwen4FamilyInstance<Qwen4_35BA3B>;
+using Qwen3_8FlashNextInstance = PagedProgramInstance<Qwen3_8FlashNext>;
+using Qwen4_35BA3BInstance     = PagedProgramInstance<Qwen4_35BA3B>;
+using Mistral5NanoInstance     = PagedProgramInstance<Mistral5Nano>;
 
 // The registered target the Engine runs; the Engine dispatches on it with std::visit.
 using ActiveTarget =
     std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_8FlashNextInstance>,
-                 std::unique_ptr<Qwen4_35BA3BInstance>>;
+                 std::unique_ptr<Qwen4_35BA3BInstance>, std::unique_ptr<Mistral5NanoInstance>>;
 
 struct ConstructedTarget {
     ActiveTarget active;
@@ -129,6 +135,13 @@ construct_qwen3_8_flash_next(const EngineOptions& options, DeviceContext& device
 // Defined with that leaf (qwen4_35b_a3b/impl/registry_entry.cpp).
 [[nodiscard]] ConstructedTarget
 construct_qwen4_35b_a3b(const EngineOptions& options, DeviceContext& device,
+                        const artifact::Reader& reader,
+                        std::chrono::steady_clock::time_point load_start);
+
+// Builds mistral5-nano from its opened artifact (the identity's model_id already matched).
+// Defined with that leaf (mistral5_nano/impl/registry_entry.cpp).
+[[nodiscard]] ConstructedTarget
+construct_mistral5_nano(const EngineOptions& options, DeviceContext& device,
                         const artifact::Reader& reader,
                         std::chrono::steady_clock::time_point load_start);
 

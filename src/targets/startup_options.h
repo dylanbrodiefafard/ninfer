@@ -7,9 +7,9 @@
 #include <string_view>
 
 namespace ninfer::targets {
-// Resolves the Qwen4-family identities' (qwen3.8-flash-next, qwen4-35b-a3b) RAM-on default of 30
-// seconds, otherwise 0. Explicit nonzero values require such an identity and a RAM tier; throws
-// std::invalid_argument without device work.
+// Resolves the paged-Program identities' (qwen3.8-flash-next, qwen4-35b-a3b, mistral5-nano)
+// RAM-on default of 30 seconds, otherwise 0. Explicit nonzero values require such an identity and
+// a RAM tier; throws std::invalid_argument without device work.
 [[nodiscard]] std::uint32_t resolve_kv_idle_timeout(std::optional<std::uint32_t> requested,
                                                     std::size_t ram_bytes,
                                                     std::string_view model_id);
@@ -29,7 +29,7 @@ inline constexpr std::int32_t kQwen4DraftCeiling           = 7;
 
 // Resolves the KV tokens of lendable extents beyond the expert cache's flex demand below which
 // idle expiry continues (default 200000; 0 evicts only to cover the demand). An explicit value
-// requires a Qwen4-family identity and an effective idle timeout (resolve_kv_idle_timeout of the
+// requires a paged-Program identity and an effective idle timeout (resolve_kv_idle_timeout of the
 // same arguments is nonzero); throws std::invalid_argument without device work.
 [[nodiscard]] std::int64_t resolve_kv_idle_headroom(std::optional<std::uint32_t> headroom,
                                                     std::optional<std::uint32_t> timeout,
@@ -44,4 +44,10 @@ void validate_expert_helper_build(const std::optional<std::string>& pci);
 // capability without initializing either GPU runtime. Throws std::invalid_argument.
 void validate_expert_helper_option(const std::optional<std::string>& pci,
                                    std::string_view model_id);
+
+// Host-only registry admission: --expert-ram-capacity sizes mistral5-nano's pinned routed-expert
+// pool and is rejected for every other identity. An absent option is a no-op. Throws
+// std::invalid_argument.
+void validate_expert_ram_capacity_option(const std::optional<std::uint64_t>& bytes,
+                                         std::string_view model_id);
 } // namespace ninfer::targets

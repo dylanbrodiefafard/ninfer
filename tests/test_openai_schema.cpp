@@ -481,6 +481,28 @@ int test_reasoning_effort() {
                       }) == "reasoning_effort_not_supported",
                       "protocol-valid high effort was not rejected by template capability");
 
+    // The Mistral v15 template (mistral5-nano) names high and max and cannot disable reasoning.
+    ninfer::PromptCapabilities mistral_capabilities;
+    mistral_capabilities.reasoning_effort.low            = true;
+    mistral_capabilities.reasoning_effort.high           = true;
+    mistral_capabilities.reasoning_effort.max            = true;
+    mistral_capabilities.reasoning_effort.default_effort = ninfer::ReasoningEffort::High;
+    Json max                                             = base;
+    max["reasoning_effort"]                              = "max";
+    failures +=
+        check(resolve_request_semantics(high_request, default_server(), mistral_capabilities)
+                          .reasoning_effort == ninfer::ReasoningEffort::High &&
+                  resolve_request_semantics(parse_chat_completion_request(max, default_limits()),
+                                            default_server(), mistral_capabilities)
+                          .reasoning_effort == ninfer::ReasoningEffort::Max,
+              "Chat Completions high and max did not reach a template that names them");
+    failures += check(api_code([&] {
+                          (void)resolve_request_semantics(
+                              parse_chat_completion_request(none, default_limits()),
+                              default_server(), mistral_capabilities);
+                      }) == "reasoning_effort_not_supported",
+                      "none effort was accepted by a template that cannot disable reasoning");
+
     ninfer::PromptCapabilities toggle_capabilities;
     toggle_capabilities.enable_thinking = true;
     failures += check(api_code([&] {

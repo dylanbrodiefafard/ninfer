@@ -78,10 +78,12 @@ struct ProgramMemory {
     std::size_t state_bytes      = 0; // GDP, paged DSA and sampling state of every lane
     std::size_t activation_bytes = 0;
     std::size_t workspace_bytes  = 0;
-    // Routed-expert records: the VRAM slots (spare promotion slots included) and the pinned host
-    // pool read through mapped memory.
+    // Routed-expert records: the VRAM slots (spare promotion slots included), the pinned host
+    // pool read through mapped memory, and the records neither holds at startup, read from the
+    // artifact file on demand.
     std::size_t resident_expert_bytes = 0;
     std::size_t tail_expert_bytes     = 0;
+    std::size_t file_expert_bytes     = 0;
     // The paged-Program contract's slot-cache and CUDA Graph fields, which this family does not
     // have: always zero.
     std::size_t expert_cache_bytes    = 0;
@@ -201,7 +203,8 @@ public:
     // Installs a host-tier image on a freshly opened, empty lane after its DSA page transfer is
     // ordered before the compute stream. The pinned image must live through stream completion.
     // Decoding resumes the lane's decode without sampling; the caller restores its sampling counts
-    // after this call resets them. Speculative statistics must be null (there are none).
+    // after this call resets them. A live resume (Decoding) passes the request's cumulative
+    // speculative statistics, which must record no speculation; other phases pass none.
     void restore_lane(Lane lane, std::span<const std::int32_t> prefix, const LaneSampling& sampling,
                       const void* image, RestorePhase phase = RestorePhase::Prompt,
                       const SpeculativeStats* cumulative_stats = nullptr);
@@ -268,6 +271,8 @@ public:
     [[nodiscard]] Forward& forward() noexcept { return forward_; }
 
     [[nodiscard]] ExpertResidency& experts() noexcept { return experts_; }
+
+    [[nodiscard]] const ExpertResidency& experts() const noexcept { return experts_; }
 
 private:
     enum class LanePhase : std::uint8_t { Closed, Prompt, Decoding };

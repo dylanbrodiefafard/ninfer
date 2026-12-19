@@ -412,6 +412,32 @@ agreement on documentation and source text; the needle is retrieved at every pos
 and 262K with NVFP4 and BF16 KV; structured long-context suites match Qwen3.8-27B and
 Flash-Next ([details](plans/qwen4-35b-a3b.md#916-portable-conversion-qualification-2026-12-06)).
 
+## Mistral 5 Nano
+
+NInfer also serves **Mistral 5 Nano** (`mistral5-nano/mxfp4-mxfp8`,
+[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)),
+a text-only mixture-of-experts model with 6.7B active parameters and a 1M-token context, while its
+bring-up continues ([plan](plans/mistral5-nano.md)). Its 14,336 routed experts keep their native
+MXFP4 records (44.7 GiB): the VRAM left after the weights and KV pool (about 23 GiB) caches the
+recently used ones, the rest stay in pinned host memory (`--expert-ram-capacity`, all of them by
+default), and any the host pool cannot hold are read from the artifact. The
+KV pool holds the FP8 state of its sparse-attention blocks (`--kv-dtype fp8`, its only format
+and the default for it). The [artifact guide](docs/maintainer/mistral5-nano-artifact.md#7-conversion-and-validation)
+converts the checkpoint without re-quantizing the experts.
+
+```bash
+build/apps/ninfer-serve models/mistral5-nano-mxfp4-mxfp8.ninfer \
+  --host 127.0.0.1 --port 8080 --max-context 131072 --max-concurrency 4
+```
+
+One to twelve requests share the KV pool with the same retention, RAM/SSD tiers and suspension as
+the other models; prompts are processed in `--prefill-chunk` steps. Reasoning effort is `low`,
+`high` (the default) or `max`, and reasoning cannot be disabled. Tools, output constraints,
+Vision, speculative decoding (its MTP drafter is planned) and CUDA Graphs are not supported yet.
+First greedy output matches llama.cpp token for token; with a 10 GiB host pool, one short-prompt
+request decodes at about 70–125 tokens per second and four at about 290 in total (2026-12-19,
+not yet tuned).
+
 ## Qwen3.8-Flash-Next
 
 NInfer also serves **Qwen3.8-Flash-Next** (`qwen3.8-flash-next/f3-fp8-nvfp4`), a 180B

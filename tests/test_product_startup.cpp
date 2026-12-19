@@ -11,7 +11,7 @@
 
 int main() {
     using namespace ninfer;
-    using product::SpeculativeSelection;
+    using product::StartupSelection;
     using product::resolve_speculative_startup;
     using test::artifact_fixture::Json;
     using test::artifact_fixture::write_fixture;
@@ -73,8 +73,8 @@ int main() {
                                                      {"offset", 0},
                                                      {"bytes", 1}}})}};
         const auto base = write_fixture(directory, "startup_base");
-        if (resolve_speculative_startup(base.path, SpeculativeSelection::ArtifactDefault, {})
-                .backend != SpeculativeBackend::None) {
+        if (resolve_speculative_startup(base.path, StartupSelection::ArtifactDefault, {}).backend !=
+            SpeculativeBackend::None) {
             throw std::runtime_error("base artifact enabled unrequested speculation");
         }
         directory["objects"].push_back({{"name", "dflash/feature_projection"},
@@ -86,20 +86,20 @@ int main() {
                                         {"bytes", 2}});
         const auto combined = write_fixture(directory, "startup_combined");
         const auto automatic =
-            resolve_speculative_startup(combined.path, SpeculativeSelection::ArtifactDefault, {});
+            resolve_speculative_startup(combined.path, StartupSelection::ArtifactDefault, {});
         if (automatic.backend != SpeculativeBackend::DFlash || automatic.draft_tokens != 7 ||
             automatic.proposal_head != ProposalHead::Optimized || !automatic.adaptive_draft) {
             throw std::runtime_error("DFlash artifact did not select production startup defaults");
         }
-        if (resolve_speculative_startup(combined.path, SpeculativeSelection::Explicit, {})
-                .backend != SpeculativeBackend::None) {
+        if (resolve_speculative_startup(combined.path, StartupSelection::Explicit, {}).backend !=
+            SpeculativeBackend::None) {
             throw std::runtime_error("explicit none was overridden by the artifact");
         }
         SpeculativeOptions explicit_settings;
         explicit_settings.backend      = SpeculativeBackend::DFlash;
         explicit_settings.draft_tokens = 3;
         const auto explicit_dflash     = resolve_speculative_startup(
-            combined.path, SpeculativeSelection::Explicit, explicit_settings);
+            combined.path, StartupSelection::Explicit, explicit_settings);
         if (explicit_dflash.backend != SpeculativeBackend::DFlash ||
             explicit_dflash.draft_tokens != 3 || explicit_dflash.adaptive_draft ||
             explicit_dflash.proposal_head != ProposalHead::Full) {
@@ -109,19 +109,19 @@ int main() {
                                  {"weights_id", "f3-fp8-nvfp4"}};
         const auto flash_next = write_fixture(directory, "startup_flash_next_dflash");
         const auto native =
-            resolve_speculative_startup(flash_next.path, SpeculativeSelection::ArtifactDefault, {});
+            resolve_speculative_startup(flash_next.path, StartupSelection::ArtifactDefault, {});
         if (native.backend != SpeculativeBackend::DFlash || native.draft_tokens != 3 ||
             native.proposal_head != ProposalHead::Full || !native.adaptive_draft) {
             throw std::runtime_error("Flash-Next companion did not select adaptive K3 defaults");
         }
-        if (resolve_speculative_startup(flash_next.path, SpeculativeSelection::Explicit, {})
-                .backend != SpeculativeBackend::None) {
+        if (resolve_speculative_startup(flash_next.path, StartupSelection::Explicit, {}).backend !=
+            SpeculativeBackend::None) {
             throw std::runtime_error("explicit none was overridden for Flash-Next");
         }
         directory["identity"] = {{"model_id", "qwen4-35b-a3b"}, {"weights_id", "nvfp4-fp8"}};
         const auto qwen4      = write_fixture(directory, "startup_qwen4_dflash");
         const auto qwen4_default =
-            resolve_speculative_startup(qwen4.path, SpeculativeSelection::ArtifactDefault, {});
+            resolve_speculative_startup(qwen4.path, StartupSelection::ArtifactDefault, {});
         if (qwen4_default.backend != SpeculativeBackend::DFlash ||
             qwen4_default.draft_tokens != 7 || qwen4_default.proposal_head != ProposalHead::Full ||
             !qwen4_default.adaptive_draft) {
@@ -131,14 +131,29 @@ int main() {
                                  {"weights_id", "f3-fp8-nvfp4"}};
         directory["objects"].erase(1);
         const auto flash_next_base = write_fixture(directory, "startup_flash_next_base");
-        if (resolve_speculative_startup(flash_next_base.path, SpeculativeSelection::ArtifactDefault,
-                                        {})
+        if (resolve_speculative_startup(flash_next_base.path, StartupSelection::ArtifactDefault, {})
                 .backend != SpeculativeBackend::None) {
             throw std::runtime_error("base Flash-Next artifact enabled speculation");
         }
+        using product::resolve_kv_cache_startup;
+        if (resolve_kv_cache_startup(flash_next_base.path, StartupSelection::ArtifactDefault,
+                                     KvCacheStorage::Nvfp4) != KvCacheStorage::Nvfp4) {
+            throw std::runtime_error("a Qwen artifact did not default to NVFP4 KV");
+        }
+        directory["identity"] = {{"model_id", "mistral5-nano"}, {"weights_id", "mxfp4-mxfp8"}};
+        const auto nano       = write_fixture(directory, "startup_mistral5_nano");
+        if (resolve_kv_cache_startup(nano.path, StartupSelection::ArtifactDefault,
+                                     KvCacheStorage::Nvfp4) != KvCacheStorage::Fp8 ||
+            resolve_kv_cache_startup(nano.path, StartupSelection::Explicit,
+                                     KvCacheStorage::BFloat16) != KvCacheStorage::BFloat16) {
+            throw std::runtime_error("mistral5-nano KV default or explicit override is incorrect");
+        }
+        if (resolve_kv_idle_timeout({}, 1024, "mistral5-nano") != 30) {
+            throw std::runtime_error("mistral5-nano did not take the RAM-on idle timeout default");
+        }
         const std::optional<std::string> helper = "0000:13:00.0";
         for (const auto selection :
-             {SpeculativeSelection::ArtifactDefault, SpeculativeSelection::Explicit}) {
+             {StartupSelection::ArtifactDefault, StartupSelection::Explicit}) {
             bool wrong_target = false;
             try {
                 (void)resolve_speculative_startup(base.path, selection, {}, helper);
@@ -153,9 +168,9 @@ int main() {
             try {
                 const auto resolved =
                     resolve_speculative_startup(flash_next.path, selection, {}, helper);
-                if ((selection == SpeculativeSelection::Explicit &&
+                if ((selection == StartupSelection::Explicit &&
                      resolved.backend != SpeculativeBackend::None) ||
-                    (selection == SpeculativeSelection::ArtifactDefault &&
+                    (selection == StartupSelection::ArtifactDefault &&
                      (resolved.backend != SpeculativeBackend::DFlash ||
                       resolved.draft_tokens != 7 || !resolved.adaptive_draft))) {
                     // The helper's per-batch table reaches K5, so its startup ceiling does too.
@@ -181,8 +196,8 @@ int main() {
         for (const char* pci : {"", "13:00.0", "0000:13:00.8"}) {
             bool malformed = false;
             try {
-                (void)resolve_speculative_startup(flash_next.path, SpeculativeSelection::Explicit,
-                                                  {}, std::string(pci));
+                (void)resolve_speculative_startup(flash_next.path, StartupSelection::Explicit, {},
+                                                  std::string(pci));
             } catch (const std::invalid_argument& error) {
                 malformed =
                     std::string(error.what()).find("--expert-helper-pci") != std::string::npos;

@@ -754,6 +754,23 @@ int test_reasoning_effort_chat_template() {
             effort_capabilities.reasoning_effort.xhigh &&
             effort_capabilities.reasoning_effort.default_effort == ninfer::ReasoningEffort::XHigh,
         "reasoning-effort template did not advertise its complete capability set");
+    const fi::CompiledChatTemplate mistral = fi::CompiledChatTemplate::mistral_v15();
+    const ninfer::ReasoningEffortCapabilities mistral_efforts =
+        mistral.capabilities().reasoning_effort;
+    failures += check(!mistral.capabilities().enable_thinking && mistral_efforts.low &&
+                          mistral_efforts.high && mistral_efforts.max && !mistral_efforts.medium &&
+                          !mistral_efforts.xhigh &&
+                          mistral_efforts.default_effort == ninfer::ReasoningEffort::High,
+                      "Mistral v15 must offer low, high (the default) and max");
+    const auto render_mistral = [&](ninfer::ReasoningEffort effort) {
+        fi::ChatRenderOptions options;
+        options.reasoning_effort = effort;
+        return mistral.render({chat_message(ninfer::ChatRole::User, "hello")}, options).text;
+    };
+    failures += check(
+        throws_invalid_argument([&] { (void)render_mistral(ninfer::ReasoningEffort::Medium); }) &&
+            throws_invalid_argument([&] { (void)render_mistral(ninfer::ReasoningEffort::XHigh); }),
+        "Mistral v15 accepted an effort its format does not name");
 
     const auto render_effort = [](ninfer::ReasoningEffort effort) {
         fi::ChatRenderOptions options;
@@ -1214,9 +1231,10 @@ int test_qwen4_chat_template() {
     const ninfer::PromptCapabilities capabilities = chat.capabilities();
     int failures =
         check(capabilities.enable_thinking && capabilities.reasoning_effort.low &&
-                  capabilities.reasoning_effort.xhigh && !capabilities.reasoning_effort.medium &&
-                  !capabilities.reasoning_effort.default_effort,
-              "Qwen4 capabilities must offer low and xhigh without a public default effort");
+                  capabilities.reasoning_effort.high && capabilities.reasoning_effort.xhigh &&
+                  !capabilities.reasoning_effort.medium && !capabilities.reasoning_effort.max &&
+                  capabilities.reasoning_effort.default_effort == ninfer::ReasoningEffort::High,
+              "Qwen4 capabilities must offer low, high (the default) and xhigh");
     failures += check(chat.literal_span_tokenization() == fi::LiteralSpanTokenization::Segmented,
                       "Qwen4 must tokenize data segments separately");
 
@@ -1254,6 +1272,8 @@ int test_qwen4_chat_template() {
     failures += check(render_effort(true, ninfer::ReasoningEffort::Low) ==
                               "<|im_start|>system\nReasoning effort is set to low." + user +
                                   "<|im_start|>assistant\n<think>" &&
+                          render_effort(true, ninfer::ReasoningEffort::High) ==
+                              render_effort(true, std::nullopt) &&
                           render_effort(true, ninfer::ReasoningEffort::XHigh) ==
                               "<|im_start|>system\nReasoning effort is set to xhigh." + user +
                                   "<|im_start|>assistant\n<think>" &&
@@ -1263,6 +1283,8 @@ int test_qwen4_chat_template() {
                       "Qwen4 effort mapping does not match THINKING_MAPPING");
     failures += check(throws_invalid_argument(
                           [&] { (void)render_effort(true, ninfer::ReasoningEffort::Medium); }) &&
+                          throws_invalid_argument(
+                              [&] { (void)render_effort(true, ninfer::ReasoningEffort::Max); }) &&
                           throws_invalid_argument(
                               [&] { (void)render_effort(false, ninfer::ReasoningEffort::Low); }),
                       "Qwen4 accepted an unsupported or conflicting reasoning effort");
@@ -1361,7 +1383,8 @@ int test_mistral5_frontend_goldens() {
         }
         const auto& effort = golden.at("reasoning_effort");
         if (effort == "low") { input.options.reasoning_effort = ninfer::ReasoningEffort::Low; }
-        if (effort == "max") { input.options.reasoning_effort = ninfer::ReasoningEffort::XHigh; }
+        if (effort == "high") { input.options.reasoning_effort = ninfer::ReasoningEffort::High; }
+        if (effort == "max") { input.options.reasoning_effort = ninfer::ReasoningEffort::Max; }
         const auto expected = golden.at("ids").get<std::vector<ninfer::TokenId>>();
         const auto prompt   = frontend.prepare(input);
         const auto& data    = FrontendFactory::inspect(prompt);

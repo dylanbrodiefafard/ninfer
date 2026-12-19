@@ -161,8 +161,9 @@ public:
 
     using ActiveRuntime = std::variant<TargetRuntime<targets::Qwen3_6_27BInstance>,
                                        TargetRuntime<targets::Qwen3_8FlashNextInstance>,
-                                       TargetRuntime<targets::Qwen4_35BA3BInstance>>;
-    static_assert(std::variant_size_v<ActiveRuntime> == 3);
+                                       TargetRuntime<targets::Qwen4_35BA3BInstance>,
+                                       TargetRuntime<targets::Mistral5NanoInstance>>;
+    static_assert(std::variant_size_v<ActiveRuntime> == 4);
 
     explicit Impl(EngineOptions engine_options)
         : options(checked_startup_options(std::move(engine_options))),
@@ -218,6 +219,7 @@ public:
         if (auto* target = std::get_if<0>(&active)) { fn(*target); }
         if (auto* target = std::get_if<1>(&active)) { fn(*target); }
         if (auto* target = std::get_if<2>(&active)) { fn(*target); }
+        if (auto* target = std::get_if<3>(&active)) { fn(*target); }
     }
 
     [[nodiscard]] bool available() const {

@@ -1149,8 +1149,8 @@ EngineProgram and registry entry, and the core `PagedRowStore` under the family 
   table-search oracle. Matrix multipliers are `[40,256,3]` with gate equal to up, the
   `moe_experts` input without a copy; the shared expert's unit `shared_matrix_scales` live in one
   binder-owned device buffer rather than in the artifact.
-- **Registry.** The Flash-Next registry instance became the template `construct_qwen4_family<P>`
-  (`src/targets/registry_qwen4_family.h`), instantiated once per leaf.
+- **Registry.** The Flash-Next registry instance became the template `construct_paged_program_target<P>`
+  (`src/targets/registry_paged_program.h`), instantiated once per leaf.
 - **Frontend.** The artifact carries the checkpoint's `tokenizer-compat/` tokenizer and Jinja
   template. The tokenizer has the registered 248077-token domain, but the shared frontend accepts a
   chat template only by registered digest and this one (`33d8fe1c...`) is not registered, so the

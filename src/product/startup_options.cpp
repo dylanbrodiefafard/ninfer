@@ -6,13 +6,13 @@
 namespace ninfer::product {
 
 SpeculativeOptions
-resolve_speculative_startup(const std::filesystem::path& artifact_path,
-                            SpeculativeSelection selection, const SpeculativeOptions& requested,
+resolve_speculative_startup(const std::filesystem::path& artifact_path, StartupSelection selection,
+                            const SpeculativeOptions& requested,
                             const std::optional<std::string>& expert_helper_pci) {
-    if (selection == SpeculativeSelection::Explicit && !expert_helper_pci) { return requested; }
+    if (selection == StartupSelection::Explicit && !expert_helper_pci) { return requested; }
     const artifact::Reader reader(artifact_path);
     targets::validate_expert_helper_option(expert_helper_pci, reader.identity().model_id);
-    if (selection == SpeculativeSelection::Explicit) { return requested; }
+    if (selection == StartupSelection::Explicit) { return requested; }
     if (reader.find("dflash/feature_projection") == nullptr) { return requested; }
     if (reader.identity().model_id == "qwen3.8-flash-next" &&
         reader.identity().weights_id == "f3-fp8-nvfp4") {
@@ -40,6 +40,14 @@ resolve_speculative_startup(const std::filesystem::path& artifact_path,
     resolved.proposal_head  = ProposalHead::Optimized;
     resolved.adaptive_draft = true;
     return resolved;
+}
+
+KvCacheStorage resolve_kv_cache_startup(const std::filesystem::path& artifact_path,
+                                        StartupSelection selection, KvCacheStorage requested) {
+    if (selection == StartupSelection::Explicit) { return requested; }
+    const artifact::Reader reader(artifact_path);
+    return reader.identity().model_id == "mistral5-nano" ? KvCacheStorage::Fp8
+                                                         : KvCacheStorage::Nvfp4;
 }
 
 } // namespace ninfer::product

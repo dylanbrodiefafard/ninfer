@@ -8,20 +8,23 @@
 namespace ninfer::targets {
 namespace {
 
-// The identities whose Program is the Qwen4-family runtime, which implements idle retention.
-bool qwen4_family(std::string_view model_id) {
-    return model_id == "qwen3.8-flash-next" || model_id == "qwen4-35b-a3b";
+// The identities served by the shared paged-Program EngineProgram, which implements idle
+// retention.
+bool paged_program(std::string_view model_id) {
+    return model_id == "qwen3.8-flash-next" || model_id == "qwen4-35b-a3b" ||
+           model_id == "mistral5-nano";
 }
 
 } // namespace
 
 std::uint32_t resolve_kv_idle_timeout(std::optional<std::uint32_t> requested, std::size_t ram_bytes,
                                       std::string_view model_id) {
-    const bool family = qwen4_family(model_id);
+    const bool family = paged_program(model_id);
     if (requested.value_or(0) != 0) {
         if (!family) {
             throw std::invalid_argument(
-                "--kv-idle-timeout applies only to qwen3.8-flash-next and qwen4-35b-a3b, not '" +
+                "--kv-idle-timeout applies only to qwen3.8-flash-next, qwen4-35b-a3b and "
+                "mistral5-nano, not '" +
                 std::string(model_id) + "'");
         }
         if (ram_bytes == 0) {
@@ -35,9 +38,10 @@ std::int64_t resolve_kv_idle_headroom(std::optional<std::uint32_t> headroom,
                                       std::optional<std::uint32_t> timeout, std::size_t ram_bytes,
                                       std::string_view model_id) {
     const bool enabled = resolve_kv_idle_timeout(timeout, ram_bytes, model_id) != 0;
-    if (headroom && !qwen4_family(model_id)) {
+    if (headroom && !paged_program(model_id)) {
         throw std::invalid_argument(
-            "--kv-idle-headroom applies only to qwen3.8-flash-next and qwen4-35b-a3b, not '" +
+            "--kv-idle-headroom applies only to qwen3.8-flash-next, qwen4-35b-a3b and "
+            "mistral5-nano, not '" +
             std::string(model_id) + "'");
     }
     if (headroom && !enabled) {
@@ -64,5 +68,13 @@ void validate_expert_helper_option(const std::optional<std::string>& pci,
             std::string(model_id) + "'");
     }
     validate_expert_helper_build(pci);
+}
+
+void validate_expert_ram_capacity_option(const std::optional<std::uint64_t>& bytes,
+                                         std::string_view model_id) {
+    if (bytes && model_id != "mistral5-nano") {
+        throw std::invalid_argument("--expert-ram-capacity applies only to mistral5-nano, not '" +
+                                    std::string(model_id) + "'");
+    }
 }
 } // namespace ninfer::targets

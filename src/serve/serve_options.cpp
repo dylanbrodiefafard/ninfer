@@ -52,6 +52,7 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "bf16") { return KvCacheStorage::BFloat16; }
     if (value == "int8") { return KvCacheStorage::Int8Group64; }
     if (value == "nvfp4") { return KvCacheStorage::Nvfp4; }
+    if (value == "fp8") { return KvCacheStorage::Fp8; }
     throw std::invalid_argument("invalid kv-dtype: " + value);
 }
 
@@ -93,6 +94,21 @@ std::uint64_t parse_ngram_ram_capacity_bytes(const char* text) {
     return mib * kMiB;
 }
 
+// --expert-ram-capacity all|N: N MiB as 64-bit bytes, overflow-checked; all pins every routed
+// record the VRAM slots do not hold.
+std::optional<std::uint64_t> parse_expert_ram_capacity_bytes(const char* text) {
+    if (text == nullptr || std::string_view(text) == "all") { return std::nullopt; }
+    const std::uint64_t mib = parse_u64(text, "expert-ram-capacity");
+    if (mib == 0) {
+        throw std::invalid_argument("--expert-ram-capacity must be all or a positive MiB integer");
+    }
+    constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    if (mib > std::numeric_limits<std::uint64_t>::max() / kMiB) {
+        throw std::invalid_argument("--expert-ram-capacity overflows 64-bit bytes");
+    }
+    return mib * kMiB;
+}
+
 std::size_t parse_kv_disk_capacity_bytes(const char* text) {
     if (text == nullptr || std::string_view(text) == "off") { return 0; }
     const std::uint64_t mib = parse_u64(text, "kv-disk-capacity");
@@ -123,8 +139,8 @@ std::string serve_usage_text(const char* argv0) {
            " <model.ninfer> [--host H] [--port N] [--api-key KEY] "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--kv-capacity-headroom MiB] "
            "[--kv-idle-timeout SECONDS] "
-           "(Qwen4-family RAM tier: default 30; 0 disables) "
-           "[--kv-idle-headroom TOKENS] (Qwen4-family idle expiry: default 200000) "
+           "(paged-Program RAM tier: default 30; 0 disables) "
+           "[--kv-idle-headroom TOKENS] (paged-Program idle expiry: default 200000) "
            "[--kv-ram-capacity off|N] [--kv-ram-system-prompts N] "
            "[--kv-disk-capacity off|N] [--kv-disk-location PATH] [--kv-disk-compress off|zstd] "
            "[--max-concurrency N] [--no-generation-recovery] "
@@ -134,14 +150,14 @@ std::string serve_usage_text(const char* argv0) {
            "[--log-stats-interval-ms N] [--device N] "
            "[--max-request-mib N] [--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
-           "[--kv-dtype bf16|int8|nvfp4] [--sage] [--keep-frac F] [--xattn-tau F] "
+           "[--kv-dtype bf16|int8|nvfp4|fp8] [--sage] [--keep-frac F] [--xattn-tau F] "
            "[--spec none|dflash --draft-tokens N] "
            "[--adaptive-draft] "
            "[--dflash-verify-width N] [--dflash-p-less-draft-temperature T] "
            "[--default-max-tokens N] "
            "[--vision] [--no-cuda-graph] [--no-prefix-reuse] "
            "[--context-checkpoints off|on|a,b,c] "
-           "[--ngram-table PATH] [--ngram-ram-capacity off|N] "
+           "[--ngram-table PATH] [--ngram-ram-capacity off|N] [--expert-ram-capacity all|N] "
            "[--qsa-select-budget 512|1024|2048] "
            "[--expert-prefill-activation a8|a16] "
            "[--expert-route-profile PATH] [--speculation-log PATH] "
@@ -225,6 +241,12 @@ std::string serve_usage_text(const char* argv0) {
            "--max-concurrency x --max-context); the routed experts take the remaining GPU memory "
            "(Flash-Next: its expert cache; Qwen4-35B-A3B: every record resident, the coldest read "
            "from host memory only when they do not fit).\n"
+           "       mistral5-nano stores its attention KV as --kv-dtype fp8 only (its default) and "
+           "accepts --expert-ram-capacity all|N (N MiB of pinned host RAM for the routed-expert "
+           "records its VRAM slots do not hold; default all; the rest are read from the "
+           "artifact). Reasoning effort is low, high (default) or max and cannot be disabled; it "
+           "rejects speculation, context checkpoints, --vision, --sage, --keep-frac, --xattn-tau, "
+           "tools and output constraints.\n"
            "       --default-thinking-token-budget defaults omitted request caps to N (default "
            "off); "
            "explicit null remains unlimited\n"
@@ -369,7 +391,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--device") {
             options.device = parse_nonnegative_int(require_value("--device"), "device");
         } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
+            options.kv_cache           = parse_kv_dtype(require_value("--kv-dtype"));
+            options.kv_cache_selection = product::StartupSelection::Explicit;
         } else if (arg == "--sage") {
             options.sage_attn = true;
         } else if (arg == "--keep-frac") {
@@ -379,7 +402,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.xattn_tau =
                 parse_unit_interval_flag(require_value("--xattn-tau"), "--xattn-tau");
         } else if (arg == "--spec") {
-            options.speculative_selection = product::SpeculativeSelection::Explicit;
+            options.speculative_selection = product::StartupSelection::Explicit;
             options.speculative.backend =
                 product::parse_speculative_backend(require_value("--spec"));
         } else if (arg == "--draft-tokens") {
@@ -422,6 +445,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--ngram-ram-capacity") {
             options.ngram_ram_capacity_bytes =
                 parse_ngram_ram_capacity_bytes(require_value("--ngram-ram-capacity"));
+        } else if (arg == "--expert-ram-capacity") {
+            options.expert_ram_capacity_bytes =
+                parse_expert_ram_capacity_bytes(require_value("--expert-ram-capacity"));
         } else if (arg == "--ngram-table") {
             options.ngram_table_path = require_value("--ngram-table");
             if (options.ngram_table_path.empty()) {

@@ -9,6 +9,8 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 
+#include <ninfer/targets/qwen3_6/frontend_resources.h>
+
 #include <string>
 #include <string_view>
 
@@ -25,7 +27,7 @@ inline constexpr std::string_view kWeightsId = "mxfp4-mxfp8";
  * records are not loaded: the object keeps their file location, and the expert residency reads
  * each record into the VRAM slot its placement gives it. Every MoE block's matrix_scales view one
  * device FP32 [E,3] buffer of 1.0 this object owns. The tekken.json frontend resource is retained
- * as host bytes.
+ * as the shared frontend's Mistral resources.
  *
  * Construction reads from an opened artifact (the caller owns the Reader, which must live through
  * the load), accepts only mistral5-nano/mxfp4-mxfp8, binds every artifact object by its
@@ -46,13 +48,19 @@ public:
 
     [[nodiscard]] const ExpertRecordFile& expert_records() const noexcept { return records_; }
 
-    [[nodiscard]] const std::string& tokenizer_json() const noexcept { return tokenizer_json_; }
+    [[nodiscard]] const qwen3_6::MistralFrontendResources& frontend_resources() const noexcept {
+        return frontend_;
+    }
+
+    [[nodiscard]] const artifact::MaterializationStats& materialization_stats() const noexcept {
+        return dense_.stats();
+    }
 
 private:
     artifact::MaterializedArtifact dense_;
     DeviceBuffer matrix_scales_;
     ExpertRecordFile records_;
-    std::string tokenizer_json_;
+    qwen3_6::MistralFrontendResources frontend_;
     ModelView view_{};
 };
 

@@ -183,6 +183,31 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "an invalid --ngram-ram-capacity was accepted");
     }
+    const ninfer::cli::Options nano =
+        parse({"ninfer", "model.ninfer", "--prompt", "hi", "--kv-dtype", "fp8",
+               "--expert-ram-capacity", "10240", "--reasoning-effort", "max"});
+    const ninfer::cli::Options omitted = parse({"ninfer", "model.ninfer", "--prompt", "hi"});
+    failures +=
+        check(nano.kv_cache == ninfer::KvCacheStorage::Fp8 &&
+                  nano.kv_cache_selection == ninfer::product::StartupSelection::Explicit &&
+                  omitted.kv_cache_selection == ninfer::product::StartupSelection::ArtifactDefault,
+              "--kv-dtype fp8 was not parsed as an explicit selection");
+    failures += check(
+        nano.expert_ram_capacity_bytes == (std::uint64_t{10240} << 20U) &&
+            !omitted.expert_ram_capacity_bytes &&
+            !parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-ram-capacity", "all"})
+                 .expert_ram_capacity_bytes,
+        "--expert-ram-capacity all|N was not parsed");
+    failures += check(nano.reasoning_effort == ninfer::ReasoningEffort::Max,
+                      "--reasoning-effort max was not parsed");
+    for (const char* invalid : {"0", "-1", "17592186044416"}) {
+        bool rejected = false;
+        try {
+            (void)parse(
+                {"ninfer", "model.ninfer", "--prompt", "hi", "--expert-ram-capacity", invalid});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "an invalid --expert-ram-capacity was accepted");
+    }
     failures += check(flash_next.ngram_table_path == "table.bin" &&
                           flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks2048,
                       "--ngram-table / --qsa-select-budget were not parsed");
@@ -233,7 +258,7 @@ int main() {
     const auto disabled = parse({"ninfer", "model.ninfer", "--prompt", "hi", "--spec", "none"});
     failures +=
         check(disabled.speculative.backend == ninfer::SpeculativeBackend::None &&
-                  disabled.speculative_selection == ninfer::product::SpeculativeSelection::Explicit,
+                  disabled.speculative_selection == ninfer::product::StartupSelection::Explicit,
               "CLI --spec none did not disable artifact-default speculation");
     failures += check(defaults.prefill_chunk == 4096, "CLI prefill chunk default is not 4096");
     failures += check(defaults.sampling.p_less, "CLI did not enable p-less by default");

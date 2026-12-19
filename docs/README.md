@@ -66,6 +66,7 @@ Artifact and model references:
 - [Qwen3.8-27B artifact contract: inventory, formats, conversion, and binding](maintainer/qwen3.8-27b-artifact.md)
 - [Qwen3.8-Flash-Next artifact: inventory, formats, routed-expert records, and conversion](maintainer/qwen3.8-flash-next-artifact.md)
 - [Qwen4-35B-A3B artifact and n-gram table: inventory, formats, conversion, and binding](maintainer/qwen4-35b-a3b-artifact.md)
+- [Mistral 5 Nano artifact: inventory, formats, routed-expert records, conversion, and binding](maintainer/mistral5-nano-artifact.md)
 
 Pending plans:
 

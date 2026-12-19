@@ -950,6 +950,9 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
     if (options.xattn_min_len < 0) {
         throw std::invalid_argument("xattn_min_len must be non-negative");
     }
+    if (options.kv_cache == KvCacheStorage::Fp8) {
+        throw std::invalid_argument("Qwen3.6 family runtime stores KV as bf16, int8 or nvfp4");
+    }
     validate_sparse_attn_flags(options.kv_cache, options.sage_attn, options.keep_frac,
                                options.xattn_tau);
     qwen3_6::detail::validate_configured_context_checkpoint_marks(options.context_checkpoint_marks,

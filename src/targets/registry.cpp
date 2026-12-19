@@ -99,6 +99,7 @@ decltype(auto) with_automatic_headroom_hint(const KvCapacityPolicy& policy, Fn&&
 // the expert helper and its residency are Flash-Next's alone.
 void reject_qwen4_family_options(const EngineOptions& options, std::string_view target_key) {
     validate_expert_helper_option(options.expert_helper_pci, target_key);
+    validate_expert_ram_capacity_option(options.expert_ram_capacity_bytes, target_key);
     (void)resolve_kv_idle_timeout(options.kv_idle_timeout, options.kv_ram_capacity_bytes,
                                   target_key);
     (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
@@ -257,6 +258,9 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     }
     if (identity.model_id == Qwen4_35BA3B::model_id) {
         return construct_qwen4_35b_a3b(options, device, reader, load_start);
+    }
+    if (identity.model_id == Mistral5Nano::model_id) {
+        return construct_mistral5_nano(options, device, reader, load_start);
     }
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' has no registered target for this device");

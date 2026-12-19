@@ -133,7 +133,8 @@ weight_tests() {
       echo "ninfer_qwen4_35b_a3b_bind_real_test"
       ;;
     NINFER_MISTRAL5_NANO_WEIGHTS)
-      echo "ninfer_mistral5_nano_program_real_test"
+      echo "ninfer_mistral5_nano_program_real_test and the Engine, retained, RAM/SSD and live tier" \
+        "real tests"
       ;;
     NINFER_QWEN4_35B_A3B_NGRAM_TABLE)
       echo "the ninfer_qwen4_35b_a3b DFlash2 and verify-parity real tests (with the weights)"

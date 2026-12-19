@@ -51,6 +51,7 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
 
 void Package::validate_options(const EngineOptions& options) {
     validate_expert_helper_option(options.expert_helper_pci, model_id);
+    validate_expert_ram_capacity_option(options.expert_ram_capacity_bytes, model_id);
     validate_speculative_options(options.speculative);
     (void)resolve_kv_idle_timeout(options.kv_idle_timeout, options.kv_ram_capacity_bytes, model_id);
     (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
@@ -69,6 +70,7 @@ void Package::validate_options(const EngineOptions& options) {
            "context checkpoints (--context-checkpoints)");
     reject(options.enable_vision, "Vision (--vision)");
     reject(options.kv_cache == KvCacheStorage::Int8Group64, "INT8 KV (--kv-dtype int8)");
+    reject(options.kv_cache == KvCacheStorage::Fp8, "FP8 KV (--kv-dtype fp8)");
     reject(options.sage_attn || options.keep_frac < 1.0F || options.xattn_tau < 1.0F,
            "sparse or Sage attention (--sage, --keep-frac, --xattn-tau)");
     reject(!options.use_cuda_graph, "eager decode (--no-cuda-graph)");
