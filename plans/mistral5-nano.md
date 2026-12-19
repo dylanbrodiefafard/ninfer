@@ -13,11 +13,15 @@ other engines surveyed (Sections 2, 3.1, 4.1). The checkpoint is in
 `/srv/bulk/ai-models/mistral5/NemoChonk-Nano-95B-A7B-Preview`, every shard and `tekken.json`
 matching the revision's published SHA-256. Revision
 `8b1fcd46` is the newest; every commit after the weights' upload (`9cd610c3`) changes only the
-model card. No code or artifact exists yet. Settled so far:
+model card. S1 (2026-12-18): the reference harness `tools/reference/mistral5_nano/` agrees with
+llama.cpp within llama.cpp's own numerical noise (Section 9.1). No product code or artifact
+exists yet. Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
 - Routed experts stay in their native MXFP4 format; nothing in the expert bank is re-quantized
   (Section 4).
+- The MTP shortcut reads `x0`, the spec's reading: it drafts 2.69 tokens per round against 2.55
+  for the aliased `r1` (Section 9.1).
 
 ## 1. Model facts
 
@@ -285,8 +289,9 @@ of C1 decode time. S7 checks that acceptance is unchanged.
 
 **Shortcut input.** The fork's MTP shortcut may read `x0 + attn` through an aliasing in-place
 norm (spec Section 6); the spec takes `x0`. Reported mean accepted lengths at three drafts are
-2.60–2.66 (SGLang, greedy) and 2.59 (fork with `x0`); S7 measures acceptance with both inputs
-and keeps the better one, recording which.
+2.60–2.66 (SGLang, greedy) and 2.59 (fork with `x0`). The harness measured both on the same
+greedy chains: `x0` drafts 2.69 tokens per round, `r1` 2.55, worst at depth 3 (Section 9.1), so
+the drafter reads `x0`.
 
 The forward is new code built from the same layer Ops; the speculative round, verification,
 commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6 MTP implementation
@@ -297,17 +302,66 @@ commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6
 | Stage | Work | Gate |
 |---|---|---|
 | S0 | Download the checkpoint (63.3 GB) to `/srv/bulk/ai-models/mistral5`; read the fork's MTP proposer and tokenizer/template code; read `qsa` and decide the sparse-attention Op split; survey upstream NInfer and other engines | done: spec Sections 6.1 and 9, Sections 2, 3.1, 4.1, 7 and 8 here; checkpoint SHA-256 verified |
-| S1 | Layer-streamed PyTorch reference harness from the spec (served-function oracle A: MXFP8 linears, exact MXFP4 experts; and BF16 oracle B): teacher logits, residual dumps, route counts, MTP acceptance | oracle B matches llama.cpp's logits on a short panel (Section 2); oracle A against a fork golden run if one is made, otherwise recorded as the limitation; perplexity and generation sanity |
+| S1 | Layer-streamed PyTorch reference harness from the spec (served-function oracle A: MXFP8 linears, exact MXFP4 experts; and BF16 oracle B): teacher logits, residual dumps, route counts, MTP acceptance | done (Section 9.1): oracle B within llama.cpp's self-noise; no fork golden run, so oracle A's MXFP8 function is checked only through its exact scale rule (the limitation) |
 | S2 | Format study (Section 4): FP8 GDP projections and head, NVFP4 against FP8 KV, MXFP8 activation profile | paired KL, top-1 and perplexity against oracle A on held-out panels; hit-rate effect from S1 route traces |
 | S3 | Ops of Section 3.1 at Nano shapes | independent FP64 oracle per Op, exact codec oracle for MXFP4/MXFP8, compute-sanitizer memcheck and racecheck on new kernels, `tools.kdev` speed sanity |
 | S4 | Extract the routed-expert residency from `src/targets/qwen4` into a shared module; add single-copy placement without a helper and the block-start fill window | Qwen4 greedy output and continuation tests bitwise identical; Flash-Next likewise on a machine with its artifact (none here); Nano residency unit tests |
 | S5 | Artifact contract, converter (exact MXFP4 repack, MXFP8 quantization from the stored scales), binder, identity registration, frontend (Section 7) | exact codec oracle on every converted tensor class; binder contract tests; the real artifact binds; tokenizer and template goldens from the fork |
 | S6 | Text path | teacher-forced parity against the harness on the same weights; chunked prefill against single steps; retrieval at 32K, 128K, 260K, 600K and 1M |
-| S7 | MTP drafter (Section 8) and the contract change; NVFP4 draft head; shortcut input A/B | fixed-K output identical to adaptive at the same width; rejected rounds leave state byte-identical; retained, RAM and SSD continuation round trips; MTP acceptance against the harness |
+| S7 | MTP drafter (Section 8) and the contract change; NVFP4 draft head | fixed-K output identical to adaptive at the same width; rejected rounds leave state byte-identical; retained, RAM and SSD continuation round trips; MTP acceptance against the harness |
 | S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | Section 5 table replaced by measurement; p-less decode speed at C1–C4 and prefill at 4K–128K |
 | S9 | Serving: reasoning effort, tool calls | fork parser goldens; OpenAI and Anthropic schema tests |
 
 Vision is not in this plan; it can follow S9 as its own stage if wanted.
+
+### 9.1 S1 results (2026-12-18)
+
+RTX 5090, torch 2.14.1+cu130 with TF32 off; llama.cpp `e922afc6e` built for `sm_120a`, run from
+a GGUF of BF16 dense weights and the checkpoint's MXFP4 experts (`--no-mtp`), experts in host
+memory. Commands are in `tools/reference/mistral5_nano/README.md`; outputs, including the
+routed-expert counts for S2 and S8, are in `/srv/bulk/ai-models/mistral5/s1`.
+
+Teacher-forced logits on repository text, KL(llama || reference) over llama-perplexity's scored
+second half of each chunk:
+
+| Panel | Profile | KL mean | KL p99 | Top-1 | PPL reference / llama |
+|---|---|---|---|---|---|
+| 4 × 1024 (dense attention) | oracle B | 0.0168 | 0.116 | 94.4% | 4.32 / 4.34 |
+| 4 × 1024 | oracle A | 0.0201 | 0.141 | 93.6% | 4.34 / 4.34 |
+| 1 × 4096 (indexer selecting) | oracle B | 0.0187 | 0.172 | 94.3% | 3.99 / 4.03 |
+| 1 × 4096 | oracle A | 0.0226 | 0.212 | 92.7% | 3.99 / 4.03 |
+
+- **The gap is llama.cpp's noise, not a semantic difference.** llama.cpp against itself, with
+  only the micro-batch changed from 512 to 1024 tokens, gives KL 0.0203 and top-1 94.3% on the
+  1K panel; oracle B's gap to either configuration is smaller (0.0168, 0.0171). The model is
+  numerically sensitive: oracle A against oracle B, a much larger perturbation per operation,
+  gives KL 0.0062 and top-1 96.5%.
+- **Every block agrees locally.** Given llama.cpp's own input streams (full tensors dumped at 23
+  tokens), each of the 40 oracle-B blocks reproduces llama.cpp's update within 1.4e-3 to 7.7e-3
+  relative (BF16 activation rounding); oracle A's FP8 casts put it at 1.2e-2 to 6.8e-2.
+- **The indexer agrees; logits cannot test it here.** From llama.cpp's mixer input at 4K, the
+  indexer scores of blocks 3 and 36 match within 1.5e-3 and 4.7e-4 relative, and the top-2048
+  sets overlap 99.97% on average (worst query 99.8%; 99.3% with oracle A's FP8 rows). Dense
+  attention in place of the selection changes the 4K panel's KL by under 1%, so at 4K the
+  selected half carries nearly all attention mass; long-context retrieval (S6) is the test that
+  exercises selection.
+- **Generation and MTP.** On two chat prompts (code and prose, reasoning effort high) llama.cpp's
+  greedy continuations (1432 generated tokens) are coherent and correctly terminated, and the
+  reference's own argmax agrees at 98.3% (oracle B) and 96.9% (oracle A) of the generated steps.
+  Teacher-forced greedy MTP drafting at depth 3 from every generated position:
+
+  | Profile | Shortcut | Tokens per round | Acceptance at depth 1 / 2 / 3 |
+  |---|---|---|---|
+  | oracle A | `x0` | 2.69 | 76.6% / 71.9% / 68.5% |
+  | oracle A | `r1` | 2.55 | 73.7% / 69.4% / 59.5% |
+  | oracle B | `x0` | 2.72 | |
+  | oracle B | `r1` | 2.55 | |
+
+  The `x0` figure matches the published 2.59–2.66 (Section 8). A draft counts only where the
+  reference's own greedy choice agrees with the chain, so these are slight underestimates.
+- **Limitation.** No fork golden run exists, so oracle A's MXFP8 function is verified only
+  through its parts: the ceil-power-of-two rule reproduces the stored `qscale_weight` exactly on
+  every block of the tensors checked, and oracle A lands where its casts predict.
 
 ## 10. Risks
 
