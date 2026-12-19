@@ -262,8 +262,10 @@ needs 0.3-0.9 ms of PCIe transfer per token and no file reads.
 over the bank with 20 spare slots; at a decode-width call (at most 16 tokens) a routed host
 record is copied into a spare slot on the copy stream while the block's mixer and shared expert
 run, and moe_experts reads it there through its deferral; the least recently used VRAM record
-the call does not route moves into the vacated host slot. Wider calls (prefill) read host
-records through their mapped addresses and leave recency alone. The forward pass enqueues the
+the call does not route moves into the vacated host slot. Prefill leaves recency alone. At 4,096
+tokens or more, it temporarily stages up to 20 host records with the most routes in the existing
+spare slots, provided each record has more than one 64-token expert job. The other host records are
+read in place. The forward pass enqueues the
 router at block start and waits for the routed ids only after enqueuing the mixer and shared
 expert, so the host's table work overlaps them. A host pool smaller than the remainder (used
 while the tail cannot be pinned) drops its least recently used record for a file read.
@@ -511,6 +513,7 @@ commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6
 | S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | in progress (Section 9.8): control transfers off the copy engines, NVFP4 draft head, MTP placement; Section 5 table replaced by measurement; p-less decode speed at C1–C4 and prefill at 4K–128K |
 | S9 | Serving: reasoning effort, tool calls | fork parser goldens; OpenAI and Anthropic schema tests |
 | S10 | P-less temperature by the ladder benchmark (Section 9.9) | a recommended p-less temperature from the ladder's plateau rule, the model-card sampler compared on the same items, Nano's ladder positions recorded beside Qwen3.8-27B's in `docs/maintainer/ladder-benchmark.md` |
+| S11 | Identify super experts and test selective higher precision (Section 11) | a reproducible held-out quality gain over native MXFP4 and a same-budget control, within the RTX 5090 memory and latency budgets |
 
 Vision is not in this plan; it can follow S9 as its own stage if wanted.
 
@@ -621,7 +624,7 @@ formats every linear needs, then the expert, routing and residual Ops, then spar
 | Op | Status |
 |---|---|
 | `gated_delta_product` (in-place, distinct-state) and `gated_delta_product_snapshot` (B <= 12, W <= 16) | done: sequential route, sharing GDN's register-tile transition; FP64 oracle at H 24, T 1 to 300, partitions, B 1 to 12 snapshots and own-slot writes; worst output 75% and state 8% of their criteria; sanitizers clean |
-| GDP chunked prefill route | open: the sequential route costs 0.9 to 1.4 us per token (about 190 ms per 4K chunk over 32 layers); a chunked route over the interleaved 3T sequence with dv 64 stripes (Section 3.1) replaces it from a measured token threshold |
+| GDP chunked prefill route | open: the FP32 sequential prefill schedule now uses 16-lane reductions at T ≥ 16 (Section 9.8). A chunked route over the interleaved 3T sequence with dv 64 stripes still needs to meet the state criterion |
 | `FP8_E4M3FN_G32_UE8M0` format and its A16 Linear routes | done: the eight plain projections at every T (small-T MMA through T 96, A16 GEMM beyond), the FP8 small-T and GEMM kernels taking a row or group scale policy; FP64 oracle over the exact decode at every tile tier and GEMM boundary, a fixture whose scales differ per row and group (three scale-misapplication mutations each caught); FP8 row-scaled tests unchanged; sanitizers clean |
 | MXFP8 A8 prefill route | open: the A16 GEMM reaches about 170 TFLOP/s (BF16 MMA), the block-scaled MMA 883 |
 | MXFP4 expert codec, non-GLU clamped-ReLU² profile, Nano MoE geometry | done in `moe_experts` (A16 and A8, deferral, graphs): record codec `Mxfp4G32`, activation `ClampedRelu2`, no shared expert, registered as `kNanoMoe`; FP64 oracle at T 1 to 16384 over three UE8M0 scale ranges and pre-activations reaching the tanh clamp, worst A16 0.64 and A8 0.44 of their criteria; three codec/activation mutations each caught; sanitizers clean. The expert-cache Ops stay Flash-Next/Qwen4 until S4 |
@@ -913,6 +916,33 @@ prefetched ones saved. Even free prediction would leave L = 1 within 0.2% of no 
 The prefetch therefore stays out; the decode stall is bounded by the copy engines, not by how early
 records are requested.
 
+**Wide prefill with the full pinned pool.** On the RTX 5090, the 4,096-token S1 panel
+spent 888 ms of GPU kernel time in the routed expert matmuls and 178 ms in sequential GDP.
+Staging the most-used host records once per MoE call reduced panel time from 1.35 s to 1.13 s
+(16% lower latency) with byte-identical teacher-forced hidden states and no extra VRAM allocation.
+A separate 32,379-token needle prompt retrieved the expected passphrase after 8.39 s of prefill.
+An A8 expert trial on the 4,096-token panel took 1.36 s and used about 0.16 GiB more activation
+and workspace memory, so prefill keeps the A16 expert route. The separate MXFP8 A8 linear and
+chunked GDP routes remain open.
+
+**Chunked GDP screen.** The 64-value GDN reuse prototype, with private FP16 interleaved Q/K
+and chunk intermediates, reduced operator latency at H=24, T=4,096 from 5.84 ms to 1.13 ms
+on RTX 5090 and required 435 MiB of scratch. Against sequential GDP, output relative L2 was
+0.00205, but recurrent-state relative L2 was 0.000813, above the existing FP32 state limit
+of 0.0000015. The prototype was rejected. The chunked route still needs a higher-precision
+state update and a new accuracy and timing comparison.
+
+**FP32 GDP prefill schedule.** Two 16-lane groups per warp each keep two value rows in
+registers. This shortens the reduction and uses more SMs than the four-warp tile at Nano's 24
+heads. It serves single-sequence calls at T ≥ 16 with no extra workspace. The original tile
+serves smaller calls and all snapshots. At T=4,096 the Op fell from 5.85 ms to 4.30 ms on
+RTX 5090, and the full pinned-pool S1 panel fell from 1.15 s to 1.10 s, with the baseline
+repeat at 1.15 s. State and output pass the existing FP64 oracle bounds. The reduction order
+changes rounding. Across 2,047 scored positions, mean KL against llama.cpp was 0.02329
+before and 0.02351 after (top-1 93.60% and 93.11%). Against Oracle A it was 0.00699 and
+0.00713 (top-1 95.36% and 95.60%). The 32,379-token needle prompt still recovered its
+passphrase, with 8.01 s of prefill.
+
 ### 9.9 S10 p-less temperature (planned)
 
 The CLI and server default p-less to T = 1.5, which the ladder benchmark
@@ -920,11 +950,17 @@ The CLI and server default p-less to T = 1.5, which the ladder benchmark
 to 1.5. Nano is a different model with a different reasoning style, so S10 measures its own
 plateau with the same instrument and records the result where the other models' results are.
 
-- **Preconditions.** The ladder caps every trial's reasoning with `thinking_token_budget`; the
-  Mistral dialect counts reasoning tokens by ID (`[THINK]` 34, `[/THINK]` 35), but the Engine's
-  forced close has not been exercised on Nano, so a capped request must first be shown to emit
-  `[/THINK]` at the cap and then answer. MTP under p-less verifies its greedy drafts as one-hot
-  proposals, so the sampled distribution is exact; the run reports draft acceptance per arm.
+- **Reasoning cap.** The ladder caps every trial's reasoning with `thinking_token_budget`.
+  The replay mask uses the 262,144-token Tekken domain, and hypothetical and committed
+  `[THINK]` / `[/THINK]` transitions share the same framing rules. A greedy Engine request with a
+  one-token budget emitted IDs `34 1073 35 4440 2` and answered `56`. Nano verifies its greedy MTP
+  drafts as one-hot proposals. The shared per-prefix mask exchange runs beside target verification
+  for session-backed masks. One-shot masks still allow only the root, as do masked rounds with an
+  active cycle exclusion. A 256-token greedy request with a 16-token cap matched K0 token for token
+  at fixed K1 and K3, including the forced close. The full pinned pool on RTX 5090 gave 1.74 s
+  decode at K0, 1.35 s with K1 (108 of 146 drafts accepted), and 1.29 s with K3 (156 of 297).
+  A separate seeded p-less request (T = 1.0, fixed K3) closed exactly at the 16-token cap
+  and accepted 77 of 148 drafts across 128 generated tokens.
 - **Configuration.** `eval/configs/ladder-mistral5_nano.yaml`, derived from
   `ladder-qwen3_8_27b.yaml`: the same five families, the same 4,096-token reasoning cap inside
   5,120 output tokens (ladder positions are comparable only at a shared cap), reasoning effort
@@ -954,3 +990,21 @@ plateau with the same instrument and records the result where the other models' 
   cache share; Nano's smaller VRAM share may make concurrency PCIe-bound earlier. S8 measures it.
 - **Preview weights.** The release is labelled preview; a later checkpoint may change formats,
   which the converter's exact checks would catch.
+
+## 11. S11 selective precision for super experts (planned)
+
+- **Identify candidates.** Collect per-layer expert routing counts and routing-weight mass on a
+  representative prompt set. Use teacher-forced ablations to identify experts that make unusually
+  large contributions to output quality, including experts that fire rarely but matter for a
+  particular task. Rank routing frequency and quality sensitivity separately.
+- **Audit their precision.** Record each candidate's checkpoint dtype, quantization group size,
+  scale range and saturation. Nano ships native MXFP4 expert weights. If corresponding
+  higher-precision weights are available, compare weight error and routed activation error
+  against them. Widening the stored MXFP4 values preserves the same values. If the source weights
+  are unavailable, record the limit on measuring or recovering lost precision.
+- **Test the smallest useful subset.** With genuine higher-precision weights, keep routing and
+  the rest of the bank fixed. Compare selected experts in MXFP8 or BF16 with the native MXFP4
+  baseline and a same-budget, frequency-matched expert subset. Use held-out logits and task
+  quality to decide whether the selected subset recovers a material gain. Measure the added
+  artifact bytes, pinned RAM, VRAM, prefill latency and decode throughput on the RTX 5090
+  before adopting a mixed-precision bank.

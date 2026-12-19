@@ -169,8 +169,8 @@ slots taking the device memory left after the weights, KV pool, activations, wor
 reserve form a recency cache over a pinned host pool (`--expert-ram-capacity`, default every record
 outside VRAM) read through mapped memory, with records neither holds read from the artifact on
 demand. A decode, verification or draft call promotes a routed host record into a spare VRAM slot
-and moves the least recently used VRAM record into the vacated host slot; prefill reads host records
-in place. Its GDP and
+and moves the least recently used VRAM record into the vacated host slot. Prefill reads host
+records in place or stages the most-used records in the spare slots for one MoE call. Its GDP and
 latent projections are MXFP8. Its sparse-attention (DSA) KV is FP8 only (`--kv-dtype fp8`, the
 CLI/server default for this identity) in a shared paged pool (automatic: every lane's context)
 serving one to twelve requests with the Flash-Next scheduling, retention and RAM/SSD continuation
@@ -180,7 +180,8 @@ chain-only K0–3 greedy drafts verified as one-hot proposals, adaptive by the s
 (Program-wide hop hazards with probe rounds) or fixed; the head's routed experts are a 29th routed
 layer of the same record bank and residency, its attention rows are one more FP8 DSA plane set
 of the shared pool, and its draft steps read an NVFP4 copy of the output head while verification
-keeps the BF16 head. A verification round is deferred: its lanes advance only when publication
+keeps the BF16 head. Session-backed eligibility is evaluated for each target prefix, including
+the reasoning cap. A verification round is deferred: its lanes advance only when publication
 resolves it, and a discarded round leaves them unchanged. Retained, RAM and SSD continuations
 include the pending MTP hidden state and the request's drafting evidence. Reasoning effort is
 low, high (its default) or max and cannot be disabled; tools, output constraints and Vision are
