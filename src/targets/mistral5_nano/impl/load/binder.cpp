@@ -107,6 +107,8 @@ void bind_gdp(Bindings& b, const std::string& p, GdpWeights& w) {
     b.matrix(p + "/output", kH, Geometry::gdp_output_rows, w.output);
 }
 
+// The attention and indexer objects under `block`/attention and `block`/indexer (a trunk block, or
+// the MTP head).
 void bind_attention(Bindings& b, const std::string& block, AttentionWeights& w) {
     const std::string a = block + "/attention";
     b.matrix(a + "/query", Geometry::attention_query_rows, kH, w.query);
@@ -122,9 +124,10 @@ void bind_attention(Bindings& b, const std::string& block, AttentionWeights& w) 
     b.vector(i + "/key_norm_bias", NumericFormat::BF16, Geometry::indexer_key_dim, x.key_norm_bias);
 }
 
+// The dense parts of an MoE FFN under `p` beside its shortcut read (a trunk block, or the MTP
+// head).
 void bind_moe(Bindings& b, const std::string& p, MoeWeights& w) {
     constexpr ops::MoeGeometry kMoe = Geometry::moe;
-    b.wide_read(p + "/shortcut_read", w.shortcut_read);
     b.bf16_matrix(p + "/router", kMoe.experts, kH, w.router);
     b.vector(p + "/router_bias", NumericFormat::FP32, kMoe.experts, w.router_bias);
     b.matrix(p + "/latent_down", kMoe.hidden, kH, w.latent_down);
@@ -167,17 +170,28 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
             bindings.matrix(prefix + "/ffn/up", Geometry::dense_intermediate, kH, w.dense.up);
             bindings.matrix(prefix + "/ffn/down", kH, Geometry::dense_intermediate, w.dense.down);
         } else {
+            bindings.wide_read(prefix + "/moe/shortcut_read", w.moe.shortcut_read);
             bind_moe(bindings, prefix + "/moe", w.moe);
         }
     }
     bindings.wide_read("text/final_read", view_.final_read);
     bindings.bf16_matrix("text/output_head", Geometry::vocab_rows, kH, view_.head);
+    MtpWeights& mtp = view_.mtp;
+    bindings.vector("mtp/input/embedding_norm", NumericFormat::BF16, kH, mtp.embedding_norm);
+    bindings.vector("mtp/input/hidden_norm", NumericFormat::BF16, kH, mtp.hidden_norm);
+    bindings.matrix("mtp/input/projection", kH, 2 * kH, mtp.projection);
+    bindings.vector("mtp/attention_norm", NumericFormat::BF16, kH, mtp.attention_norm);
+    bind_attention(bindings, "mtp", mtp.attention);
+    bindings.vector("mtp/ffn_norm", NumericFormat::BF16, kH, mtp.ffn_norm);
+    bindings.vector("mtp/moe/shortcut_norm", NumericFormat::BF16, kH, mtp.shortcut_norm);
+    bind_moe(bindings, "mtp/moe", mtp.moe);
+    bindings.vector("mtp/output_norm", NumericFormat::BF16, kH, mtp.output_norm);
 
     // Records are read from the file into their residency slots, not materialized.
     constexpr ops::MoeGeometry kMoe = Geometry::moe;
     const ObjectHandle records      = binder.require_tensor(
         kRecords, NumericFormat::E2M1G32_UE8M0, artifact::StorageLayout::MoeExpertTilesUngatedV1,
-        std::array<std::uint64_t, 3>{u64(Geometry::moe_blocks * kMoe.experts), u64(kMoe.hidden),
+        std::array<std::uint64_t, 3>{u64(Geometry::routed_layers * kMoe.experts), u64(kMoe.hidden),
                                      u64(kMoe.intermediate)});
     binder.validate_only(records);
     const artifact::PayloadSpan payload = binder.payload(records);
@@ -208,6 +222,7 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
             view_.blocks.at(static_cast<std::size_t>(block)).moe.matrix_scales = matrix_scales;
         }
     }
+    view_.mtp.moe.matrix_scales = matrix_scales;
 }
 
 } // namespace ninfer::targets::mistral5_nano

@@ -11,6 +11,15 @@
 //   reuse     A lane rewound to its prompt frontier from a packed continuation image (reuse_lane
 //             after decoding past it) repeats its first continuation bitwise.
 //
+// Then, on a Program with the adaptive MTP drafter (draft counts 0-3):
+//
+//   mtp       Greedy speculative decoding, alone and among other lanes, publishes the solo
+//             greedy continuation: drafting and verification change how many tokens a round
+//             publishes, never which. The verification routes differ from the solo lane's in
+//             reduction order, so the criterion is the argmax sequence, as in `batched`.
+//   discard   A speculative round resolved with count 0 leaves the lane's continuation image
+//             byte-identical, and the lane then continues the solo continuation.
+//
 // Exit 77 when NINFER_MISTRAL5_NANO_WEIGHTS is unset.
 
 #include "targets/mistral5/impl/runtime/program.h"
@@ -226,7 +235,7 @@ int fork_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
 int reuse_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
     Trace first;
     const nano::Lane lane = open_prompt(program, kProse, first, stream);
-    ninfer::PinnedHostBuffer image(nano::State::continuation_bytes());
+    ninfer::PinnedHostBuffer image(program.state().continuation_bytes());
     program.state().pack_continuation(lane, image.data(), stream, nano::HazardEvidence::Checkpoint);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     decode_solo(program, lane, first, stream);
@@ -239,6 +248,126 @@ int reuse_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
     decode_solo(program, lane, again, stream);
     program.close_lane(lane);
     return expect_bitwise("reuse", again, solo);
+}
+
+// Decodes `lanes` greedily with speculative rounds until each trace holds kSteps tokens past its
+// first, each round licensing at most the tokens a lane still needs. Returns the rounds run.
+std::int32_t decode_speculative(nano::Program& program, std::span<const nano::Lane> lanes,
+                                std::span<Trace* const> traces) {
+    const auto wanted   = static_cast<std::size_t>(kSteps) + 1;
+    std::int32_t rounds = 0;
+    for (;;) {
+        std::vector<nano::Lane> rows;
+        std::vector<Trace*> row_traces;
+        std::vector<std::int32_t> anchors;
+        std::vector<std::uint32_t> limits;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            if (traces[i]->tokens.size() >= wanted) { continue; }
+            rows.push_back(lanes[i]);
+            row_traces.push_back(traces[i]);
+            anchors.push_back(traces[i]->tokens.back());
+            limits.push_back(static_cast<std::uint32_t>(wanted - traces[i]->tokens.size()));
+        }
+        if (rows.empty()) { return rounds; }
+        const nano::RoundRows packet =
+            program.decode_round(rows, anchors, limits, nano::RoundLogprobs::Skip);
+        const std::vector<std::int32_t> counts(packet.counts.begin(), packet.counts.end());
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            const auto first =
+                packet.tokens.begin() +
+                static_cast<std::ptrdiff_t>(row * static_cast<std::size_t>(packet.width));
+            row_traces[row]->tokens.insert(row_traces[row]->tokens.end(), first,
+                                           first + counts[row]);
+        }
+        program.resolve_round(counts);
+        ++rounds;
+    }
+}
+
+int expect_tokens(const std::string& name, const Trace& got, const Trace& want) {
+    if (got.tokens != want.tokens) {
+        for (std::size_t i = 0; i < std::min(got.tokens.size(), want.tokens.size()); ++i) {
+            if (got.tokens[i] != want.tokens[i]) {
+                std::cerr << "FAIL: " << name << ": token " << i << " is " << got.tokens[i]
+                          << ", solo greedy " << want.tokens[i] << '\n';
+                return 1;
+            }
+        }
+        std::cerr << "FAIL: " << name << ": " << got.tokens.size() << " tokens, solo "
+                  << want.tokens.size() << '\n';
+        return 1;
+    }
+    return 0;
+}
+
+int mtp_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
+    Trace alone;
+    const nano::Lane lane = open_prompt(program, kProse, alone, stream);
+    const std::array solo_lanes{lane};
+    const std::array<Trace*, 1> solo_traces{&alone};
+    const std::int32_t solo_rounds       = decode_speculative(program, solo_lanes, solo_traces);
+    const ninfer::SpeculativeStats stats = program.speculative_stats(lane);
+    program.close_lane(lane);
+    int failures = expect_tokens("mtp solo", alone, solo);
+    std::cout << (failures == 0 ? "ok" : "FAIL") << " mtp solo: " << kSteps << " tokens in "
+              << solo_rounds << " rounds, " << stats.accepted_tokens << " of "
+              << stats.drafted_tokens << " drafts accepted\n";
+
+    Trace first;
+    Trace code;
+    Trace last;
+    const std::array lanes{open_prompt(program, kProse, first, stream),
+                           open_prompt(program, kCode, code, stream),
+                           open_prompt(program, kProse, last, stream)};
+    const std::array<Trace*, 3> traces{&first, &code, &last};
+    const std::int32_t rounds = decode_speculative(program, lanes, traces);
+    std::uint64_t accepted    = 0;
+    std::uint64_t drafted     = 0;
+    for (const nano::Lane open : lanes) {
+        const ninfer::SpeculativeStats lane_stats = program.speculative_stats(open);
+        accepted += lane_stats.accepted_tokens;
+        drafted += lane_stats.drafted_tokens;
+        std::cout << "  lane " << open << " rounds per draft count:";
+        for (const std::uint64_t n : lane_stats.rounds_per_draft) { std::cout << ' ' << n; }
+        std::cout << '\n';
+        program.close_lane(open);
+    }
+    const int batched =
+        expect_tokens("mtp batched", first, solo) + expect_tokens("mtp batched", last, solo);
+    std::cout << (batched == 0 ? "ok" : "FAIL") << " mtp batched: three lanes in " << rounds
+              << " rounds, " << accepted << " of " << drafted << " drafts accepted\n";
+    return failures + batched;
+}
+
+int discard_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
+    Trace trace;
+    const nano::Lane lane   = open_prompt(program, kProse, trace, stream);
+    const std::size_t bytes = program.state().continuation_bytes();
+    ninfer::PinnedHostBuffer before(bytes);
+    ninfer::PinnedHostBuffer after(bytes);
+    program.state().pack_continuation(lane, before.data(), stream,
+                                      nano::HazardEvidence::Checkpoint);
+    const std::array lanes{lane};
+    const std::array anchors{trace.tokens.back()};
+    const std::array<std::uint32_t, 1> limits{static_cast<std::uint32_t>(kSteps)};
+    static_cast<void>(program.decode_round(lanes, anchors, limits, nano::RoundLogprobs::Skip));
+    const std::array<std::int32_t, 1> discard{0};
+    program.resolve_round(discard);
+    program.state().pack_continuation(lane, after.data(), stream, nano::HazardEvidence::Checkpoint);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    int failures = 0;
+    if (program.committed(lane) != static_cast<std::int32_t>(kProse.size()) ||
+        std::memcmp(before.data(), after.data(), bytes) != 0) {
+        std::cerr << "FAIL: discard: the round changed the lane's committed state\n";
+        ++failures;
+    }
+    const std::array<Trace*, 1> traces{&trace};
+    static_cast<void>(decode_speculative(program, lanes, traces));
+    program.close_lane(lane);
+    failures += expect_tokens("discard", trace, solo);
+    std::cout << (failures == 0 ? "ok" : "FAIL")
+              << " discard: state unchanged, then the solo continuation\n";
+    return failures;
 }
 
 } // namespace
@@ -258,12 +387,22 @@ int main() {
         options.context_tokens       = static_cast<std::int32_t>(kReserve);
         options.prefill_chunk_tokens = static_cast<std::int32_t>(kProse.size());
         options.expert_host_bytes    = kExpertHostBytes;
-        nano::Program program(model, options, device);
-        const Trace solo = solo_reference(program, device.stream);
-        int failures     = 0;
-        failures += batched_case(program, solo, device.stream);
-        failures += fork_case(program, solo, device.stream);
-        failures += reuse_case(program, solo, device.stream);
+        Trace solo;
+        int failures = 0;
+        {
+            nano::Program program(model, options, device);
+            solo = solo_reference(program, device.stream);
+            failures += batched_case(program, solo, device.stream);
+            failures += fork_case(program, solo, device.stream);
+            failures += reuse_case(program, solo, device.stream);
+        }
+        options.draft_tokens    = nano::kMaxDrafts;
+        options.draft_selection = nano::DraftSelection::Adaptive;
+        {
+            nano::Program program(model, options, device);
+            failures += mtp_case(program, solo, device.stream);
+            failures += discard_case(program, solo, device.stream);
+        }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " mistral5_nano program\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

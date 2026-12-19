@@ -168,13 +168,20 @@ it runs on the RTX 5090 alone. Each routed expert stays one native MXFP4 record 
 slots taking the device memory left after the weights, KV pool, activations, workspace and a 1 GiB
 reserve form a recency cache over a pinned host pool (`--expert-ram-capacity`, default every record
 outside VRAM) read through mapped memory, with records neither holds read from the artifact on
-demand. A decode call promotes a routed host record into a spare VRAM slot and moves the least
-recently used VRAM record into the vacated host slot; prefill reads host records in place. Its GDP and
+demand. A decode, verification or draft call promotes a routed host record into a spare VRAM slot
+and moves the least recently used VRAM record into the vacated host slot; prefill reads host records
+in place. Its GDP and
 latent projections are MXFP8. Its sparse-attention (DSA) KV is FP8 only (`--kv-dtype fp8`, the
 CLI/server default for this identity) in a shared paged pool (automatic: every lane's context)
 serving one to twelve requests with the Flash-Next scheduling, retention and RAM/SSD continuation
-contract; prefill interrupts at `--prefill-chunk` boundaries. It runs without CUDA Graphs and,
-until its MTP drafter lands (MTP is its only drafter), without speculation. Reasoning effort is
+contract; prefill interrupts at `--prefill-chunk` boundaries. It runs without CUDA Graphs. Its
+MTP head is its only drafter (`--spec mtp`, the CLI/server default when the artifact holds it):
+chain-only K0–3 greedy drafts verified as one-hot proposals, adaptive by the shared online picker
+(Program-wide hop hazards with probe rounds) or fixed; the head's routed experts are a 29th routed
+layer of the same record bank and residency, and its attention rows are one more FP8 DSA plane set
+of the shared pool. A verification round is deferred: its lanes advance only when publication
+resolves it, and a discarded round leaves them unchanged. Retained, RAM and SSD continuations
+include the pending MTP hidden state and the request's drafting evidence. Reasoning effort is
 low, high (its default) or max and cannot be disabled; tools, output constraints and Vision are
 rejected.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model

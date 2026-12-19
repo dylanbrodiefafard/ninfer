@@ -18,5 +18,9 @@ inline constexpr std::int32_t kVocabRows   = Geometry::vocab_rows;
 inline constexpr std::int32_t kTokenDomain = Geometry::vocab_rows;
 // U32 words of one lane's token-eligibility bitset.
 inline constexpr std::int32_t kAllowedTokenWords = (kTokenDomain + 31) / 32;
+// Draft tokens of one speculative round at most (the MTP head's depth), and the columns a round
+// verifies per lane: the anchor, then its drafts.
+inline constexpr std::int32_t kMaxDrafts   = Geometry::mtp_depth;
+inline constexpr std::int32_t kVerifyWidth = kMaxDrafts + 1;
 
 } // namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS

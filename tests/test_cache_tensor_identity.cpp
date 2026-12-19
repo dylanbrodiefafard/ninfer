@@ -1,5 +1,4 @@
 #include "artifact/reader.h"
-#include "ninfer/engine.h"
 #include "artifact_fixture.h"
 #include "targets/qwen3_6_27b/impl/load/bindings.h"
 
@@ -152,18 +151,6 @@ void exercise(artifact::NumericFormat format, artifact::StorageLayout layout) {
 
 int main() {
     try {
-        bool disabled = false;
-        try {
-            ninfer::EngineOptions options;
-            options.speculative.backend = Backend::Mtp;
-            ninfer::Engine engine(options);
-        } catch (const std::invalid_argument& error) {
-            disabled = std::string_view(error.what()).find("MTP execution is disabled") !=
-                       std::string_view::npos;
-        }
-        if (!disabled) {
-            throw std::runtime_error("Engine did not reject MTP before device/artifact setup");
-        }
         exercise(artifact::NumericFormat::NVFP4, artifact::StorageLayout::BlockScaleK16M128x4V1);
         exercise(artifact::NumericFormat::W8G32_F16S, artifact::StorageLayout::RowSplitK128V1);
         exercise(artifact::NumericFormat::Q4G64_F16S, artifact::StorageLayout::RowSplitK128V1);

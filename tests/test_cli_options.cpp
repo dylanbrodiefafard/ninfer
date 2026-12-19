@@ -80,11 +80,17 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "CLI accepted an invalid reasoning budget configuration");
     }
-    bool mtp_rejected = false;
+    const auto mtp =
+        parse({"ninfer", "model.ninfer", "--prompt", "hi", "--spec", "mtp", "--draft-tokens", "3"});
+    failures += check(mtp.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
+                          mtp.speculative.draft_tokens == 3,
+                      "CLI lost --spec mtp");
+    bool mtp_head_rejected = false;
     try {
-        (void)parse({"ninfer", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"});
-    } catch (const std::invalid_argument&) { mtp_rejected = true; }
-    failures += check(mtp_rejected, "MTP execution was accepted");
+        (void)parse(
+            {"ninfer", "model.ninfer", "--prompt", "hi", "--spec", "mtp", "--lm-head-draft"});
+    } catch (const std::invalid_argument&) { mtp_head_rejected = true; }
+    failures += check(mtp_head_rejected, "CLI accepted a DFlash option with --spec mtp");
 
 
     failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).kv_idle_timeout,

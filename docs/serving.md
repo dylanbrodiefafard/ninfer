@@ -22,12 +22,14 @@ Vision is disabled by default: its weights, Vision scratch phase, and frozen req
 buffer are not allocated, and media
 requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--vision` when the
 server must accept image or video input. Speculative residency is likewise frozen by
-`--spec none|dflash` and `--draft-tokens`. Omitting `--spec` inspects the artifact directory:
+`--spec none|dflash|mtp` and `--draft-tokens`. Omitting `--spec` inspects the artifact directory:
 a supported Qwen3.8-27B NVFP4 file containing DFlash2 selects seven draft tokens, adaptive drafting
 and the optimized proposal head. A Flash-Next companion selects adaptive drafting with a K3
 ceiling, or with `--expert-helper-pci`, K7 at compact C1–C2 and K5 at C3–C12,
-and the full shared head. A base file stays non-speculative. `--spec none` disables
-speculation explicitly. MTP execution is disabled.
+and the full shared head. A mistral5-nano artifact selects its MTP head, adaptive with a K3
+ceiling ([CLI](cli.md#speculative-decoding)). A base file stays non-speculative. `--spec none`
+disables speculation explicitly. `--spec mtp` is accepted only by mistral5-nano; MTP execution is
+disabled for the Qwen targets.
 `--lm-head-draft` additionally loads the optimized proposal head. Qwen3.8-27B DFlash2 is available
 when `dflash/` is present and can be combined with `--vision`; the text-only companion consumes
 Vision-composed target hidden features. A fixed draft window verifies the chain `W=k+1` for `k`
@@ -929,9 +931,9 @@ curl http://127.0.0.1:8080/v1/models \
 | `--sage` | Sage3 recipe on NVFP4 KV: V is stored with one scale per (dim, 16-key block), and prompt prefill runs PV as FP4 P × FP4 V (with SmoothQ); decode and verify keep BF16 P·V on the same cache. Requires `--kv-dtype nvfp4`; excludes `--keep-frac` / `--xattn-tau` | off |
 | `--keep-frac F` | Sparge prompt-prefill tile skipping on NVFP4 KV: per 128-query tile, keep the top fraction `F` `(0,1]` of 64-key tiles by mean-Q·mean-K score, plus forced leading-sink and local-window tiles. `1` is dense; decode, verify and ≤6-token chunks stay dense | `1` |
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
-| `--spec none\|dflash` | explicit backend override; MTP execution is disabled | DFlash2 if present, otherwise off |
-| `--draft-tokens N` | 27B DFlash2 `1..7`; Flash-Next `0..3` | automatic: `7` for 27B, ceiling `3` for Flash-Next; otherwise `0` |
-| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)`, one picker for Qwen3.8-27B and the Qwen4 family (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence is predicted by a line in verify tokens through the fresh arms, from the nearest batch size when its own has too few, and runs only when the model's error band cannot exclude it; a cold engine runs the smallest and largest chain arm first; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family). Qwen4-family arms are K0 up to the startup ceiling. DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
+| `--spec none\|dflash\|mtp` | explicit backend override; `mtp` is mistral5-nano's MTP head and other targets reject it | DFlash2 if present; MTP for mistral5-nano; otherwise off |
+| `--draft-tokens N` | 27B DFlash2 `1..7`; Flash-Next `0..3`; mistral5-nano MTP `0..3` (0 selects 3) | automatic: `7` for 27B, ceiling `3` for Flash-Next and mistral5-nano; otherwise `0` |
+| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)`, one picker for Qwen3.8-27B and the Qwen4 family (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence is predicted by a line in verify tokens through the fresh arms, from the nearest batch size when its own has too few, and runs only when the model's error band cannot exclude it; a cold engine runs the smallest and largest chain arm first; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family or mistral5-nano's MTP drafter). Qwen4-family and mistral5-nano arms are K0 up to the startup ceiling. DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2 or MTP; otherwise off |
 | `--dflash-verify-width N` | 27B only: pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | 27B optimized proposal head; unsupported on Flash-Next | on with automatic 27B DFlash2; otherwise off |

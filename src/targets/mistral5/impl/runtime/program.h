@@ -48,6 +48,17 @@ using runtime::paged_program::PrefillTail;
 using runtime::paged_program::RestorePhase;
 using runtime::paged_program::RoundLogprobs;
 
+// How a Program with the MTP drafter picks each round's draft count.
+enum class DraftSelection : std::uint8_t {
+    // Every round drafts ProgramOptions::draft_tokens (fewer only where a row has no room).
+    Fixed,
+    // The shared online picker (runtime/generation/adaptive_draft.h) chooses each round's count
+    // in [0, draft_tokens] from the Program's hop hazards, each request's evidence and the
+    // measured round times; one round in kAdaptiveExploreEvery probes a uniform arm, so every arm
+    // keeps fresh hazards and times.
+    Adaptive,
+};
+
 struct ProgramOptions {
     // Longest context one request may reach (prompt plus output), in [1, ops::kDsaMaximumCapacity].
     std::int32_t context_tokens = 4096;
@@ -67,10 +78,13 @@ struct ProgramOptions {
     // the VRAM slots do not hold; fewer leave the remainder to be read from the artifact file on
     // demand. Must hold at least one MoE block's experts.
     std::optional<std::size_t> expert_host_bytes;
-    // Decode lookup counts per record, MoE-block-major [moe_blocks, experts], placing the most
+    // Decode lookup counts per record, layer-major [routed_layers, experts], placing the most
     // frequent records in VRAM and the next in host memory (ExpertResidency); empty places them in
     // ascending record order.
     std::span<const std::uint32_t> expert_prior;
+    // Draft tokens per round at most with the MTP drafter, in [0, kMaxDrafts]; 0 runs without it.
+    std::int32_t draft_tokens      = 0;
+    DraftSelection draft_selection = DraftSelection::Fixed;
 };
 
 /** Device bytes of the Program's parts, for memory reporting. */
@@ -133,10 +147,10 @@ struct FlexDemand {
 };
 
 /**
- * One decode round's packet, valid until the next Program call: width 1 and every count 1 (no
- * speculation), the sampled token of each row, and, for a round that reports them, each row's
- * log probability and kTopLogprobs ranked alternatives (row-major). row_errors is empty: a row
- * cannot fail alone.
+ * One decode round's packet, valid until the next Program call: per row `width` columns
+ * (row-major), the first counts[i] of them the row's licensed tokens, and, for a round that
+ * reports them, each column's log probability and kTopLogprobs ranked alternatives. Without the
+ * drafter width and every count are 1. row_errors is empty: a row cannot fail alone.
  */
 struct RoundRows {
     std::int32_t width = 1;
@@ -160,6 +174,10 @@ struct RoundRows {
  * prefill_step calls (one chunk each, the unit at which other lanes' decode rounds may run) and
  * then its tokens by decode rounds. Every call returns with its device work complete enough for
  * the host results it reports.
+ *
+ * With the MTP drafter (draft_tokens > 0) a decode round is speculative and deferred: it drafts,
+ * verifies and accepts at once (Forward::speculate), but its lanes advance only when
+ * resolve_round settles the published prefix, and no other forward call may run in between.
  */
 class Program {
 public:
@@ -232,23 +250,33 @@ public:
 
     /**
      * One decode round: lanes[i] (distinct, prompt complete, committed < reserved tokens,
-     * output_limits[i] >= 1) appends anchors[i] and samples its next token. The round runs at once
-     * and resolve_round only settles its packet: the lanes have advanced when this returns.
+     * output_limits[i] >= 1) appends anchors[i] and samples its next token. Without the drafter
+     * the lanes have advanced when this returns and resolve_round only settles the packet. With
+     * it, row i also verifies up to min(k, output_limits[i] - 1, room - 1) MTP drafts (none
+     * while an eligibility mask is armed, since a one-token mask cannot describe later columns),
+     * and its lane advances in resolve_round. timing_sample marks a round whose wall time the
+     * adaptive picker must not learn from.
      */
     [[nodiscard]] RoundRows decode_round(
         std::span<const Lane> lanes, std::span<const std::int32_t> anchors,
         std::span<const std::uint32_t> output_limits, RoundLogprobs logprobs,
         runtime::AdaptiveTimingSample timing_sample = runtime::AdaptiveTimingSample::Clean);
-    // Settles the pending round: counts[i] in {0, 1}, one per row (0 for a row the caller drops).
+    // Settles the pending round: counts[i] in [0, packet count] per row, the published prefix of
+    // its licensed tokens (0 for a row the caller drops or discards, which then continues from its
+    // state before the round).
     void resolve_round(std::span<const std::int32_t> counts,
                        std::span<const std::uint64_t> request_ids = {});
 
-    // The paged-Program contract's speculative and expert-refill surface, which this family does
-    // not have.
-    [[nodiscard]] bool pending_speculative() const noexcept { return false; }
+    // Whether the pending round is deferred: its lanes advance only in resolve_round.
+    [[nodiscard]] bool pending_speculative() const noexcept {
+        return pending_round_ && drafter_enabled();
+    }
 
-    [[nodiscard]] bool uses_online_draft_picker() const noexcept { return false; }
+    [[nodiscard]] bool uses_online_draft_picker() const noexcept {
+        return drafter_enabled() && draft_selection_ == DraftSelection::Adaptive;
+    }
 
+    // The open lane's request statistics (disabled without the drafter).
     [[nodiscard]] SpeculativeStats speculative_stats(Lane lane) const;
 
     void flush_context(std::span<const Lane> lanes) const;
@@ -282,7 +310,28 @@ private:
         LaneSampling sampling;
         // An eligibility mask is in the lane's State storage for its next sampled token.
         bool mask_armed = false;
+        SpeculativeStats speculative;
     };
+
+    // The adaptive picker's switching margin, in seconds added to every arm but the incumbent:
+    // none, since the eager forward has no per-arm state (such as captured graphs) to switch.
+    static constexpr float kAdaptiveSwitchSeconds = 0.0F;
+
+    [[nodiscard]] bool drafter_enabled() const noexcept { return draft_tokens_ > 0; }
+
+    // Starts a request's drafting statistics and evidence on the lane (new request), or keeps
+    // them (a live resume, which adopts the cumulative statistics and the image's evidence).
+    void initialize_speculative(Lane lane, RestorePhase phase,
+                                const SpeculativeStats* cumulative_stats);
+    // The round's draft count: the picker's arm, or the fixed count while any row has room.
+    [[nodiscard]] std::int32_t choose_drafts(std::span<const Lane> lanes,
+                                             std::span<const std::int32_t> room);
+    [[nodiscard]] RoundRows speculative_round(std::span<const Lane> lanes,
+                                              std::span<const std::int32_t> anchors,
+                                              std::span<const std::uint32_t> output_limits,
+                                              RoundLogprobs logprobs,
+                                              runtime::AdaptiveTimingSample timing_sample);
+    void resolve_speculative(std::span<const std::int32_t> counts);
 
     // The lane's control after checking that it is open; throws std::out_of_range otherwise.
     [[nodiscard]] LaneControl& open_control(Lane lane);
@@ -292,7 +341,9 @@ private:
     // the last upload; enqueued before the sampling call that reads them.
     void upload_masks();
 
-    cudaStream_t stream_ = nullptr;
+    cudaStream_t stream_            = nullptr;
+    std::int32_t draft_tokens_      = 0;
+    DraftSelection draft_selection_ = DraftSelection::Fixed;
     State state_;
     Forward forward_;
     KvExtents extents_;
@@ -305,14 +356,30 @@ private:
     // allowed-token storage.
     PinnedHostBuffer mask_staging_;
     bool masks_staged_ = false;
+    // The adaptive picker's per-batch-size incumbents, the Program's hop hazards (by target law)
+    // and round-time model, and the role of the pending round's arm.
+    std::array<runtime::AdaptiveBatchKState, kMaxLanes> adaptive_batch_{};
+    runtime::AdaptiveHopRates adaptive_hops_{};
+    runtime::AdaptiveRoundTimeModel adaptive_time_{};
+    runtime::AdaptiveRoundRole pending_role_ = runtime::AdaptiveRoundRole::Selected;
+    // The pending round: its rows' lanes, draft count, extents, packet counts and accepted
+    // drafts, its wall time and timing class, and the longest committed length it ran at.
+    static constexpr std::size_t kRoundColumns = static_cast<std::size_t>(kMaxLanes) * kVerifyWidth;
+    bool pending_round_                        = false;
+    std::int32_t pending_rows_                 = 0;
+    std::int32_t pending_drafts_               = 0;
+    std::array<Lane, kMaxLanes> pending_lanes_ = {};
+    std::array<std::int32_t, kMaxLanes> pending_extents_  = {};
+    std::array<std::int32_t, kMaxLanes> pending_accepted_ = {};
+    float pending_seconds_                                = 0.0F;
+    std::uint32_t pending_length_                         = 0;
+    runtime::AdaptiveTimingSample pending_timing_sample_  = runtime::AdaptiveTimingSample::Clean;
     // The pending round's packet storage.
-    bool pending_round_                                               = false;
-    std::int32_t pending_rows_                                        = 0;
-    std::array<std::int32_t, kMaxLanes> round_tokens_                 = {};
-    std::array<std::int32_t, kMaxLanes> round_counts_                 = {};
-    std::array<float, kMaxLanes> round_logprobs_                      = {};
-    std::array<std::int32_t, kMaxLanes * kTopLogprobs> round_top_ids_ = {};
-    std::array<float, kMaxLanes * kTopLogprobs> round_top_logprobs_   = {};
+    std::array<std::int32_t, kRoundColumns> round_tokens_                 = {};
+    std::array<std::int32_t, kMaxLanes> round_counts_                     = {};
+    std::array<float, kRoundColumns> round_logprobs_                      = {};
+    std::array<std::int32_t, kRoundColumns * kTopLogprobs> round_top_ids_ = {};
+    std::array<float, kRoundColumns * kTopLogprobs> round_top_logprobs_   = {};
 };
 
 } // namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS

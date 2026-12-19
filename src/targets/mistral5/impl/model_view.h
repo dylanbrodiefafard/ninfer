@@ -71,6 +71,8 @@ struct ReluFfnWeights {
 
 // One MoE FFN. The routed experts live in the residency; this holds the dense parts.
 struct MoeWeights {
+    // The trunk's shortcut read of the block-start streams; null in the MTP head, which has no
+    // wide residual and normalizes its shortcut with MtpWeights::shortcut_norm.
     WideReadWeights shortcut_read;
     Tensor router;      // BF16 [E,H] (bf16_projection, FP32 logits)
     Tensor router_bias; // FP32 [E]
@@ -96,11 +98,28 @@ struct BlockWeights {
     MoeWeights moe;
 };
 
-// Where the routed-expert records live in the artifact file: Geometry::moe_blocks x E records of
-// Geometry::moe's base-codec record_bytes bytes each, MoE-block-major, the record of (MoE block m,
-// expert e) at offset (m E + e) record_bytes of `range`. The range starts 4096-aligned, and every
-// record is a whole number of 4096-byte blocks, so each record can be read with O_DIRECT on its
-// own.
+// The MTP drafter head (spec Section 6): one layer applied step after step. Its input projection
+// reads [norm_e(embedding) ; norm_h(hidden)] (MXFP8 [H,2H]); its attention is a sparse-MQA mixer
+// with its own indexer over its own DSA state; its MoE routes from shortcut_norm(x0), the
+// pre-attention residual, and its routed records are those of Geometry::mtp_routed_layer. It
+// shares the trunk's embedding and output head.
+struct MtpWeights {
+    Tensor embedding_norm; // BF16 [H]
+    Tensor hidden_norm;    // BF16 [H]
+    Weight projection;     // MXFP8 [H,2H]
+    Tensor attention_norm; // BF16 [H]
+    AttentionWeights attention;
+    Tensor ffn_norm;      // BF16 [H]
+    Tensor shortcut_norm; // BF16 [H]
+    MoeWeights moe;       // shortcut_read null
+    Tensor output_norm;   // BF16 [H]
+};
+
+// Where the routed-expert records live in the artifact file: Geometry::routed_layers x E records
+// of Geometry::moe's base-codec record_bytes bytes each, layer-major, the record of (routed layer
+// m, expert e) at offset (m E + e) record_bytes of `range`. The range starts 4096-aligned, and
+// every record is a whole number of 4096-byte blocks, so each record can be read with O_DIRECT on
+// its own.
 struct ExpertRecordFile {
     std::filesystem::path path;
     artifact::FileRange range;
@@ -113,6 +132,7 @@ struct ModelView {
     WideReadWeights final_read;
     // BF16 [vocab_rows,H] in device memory (bf16_projection, FP32 logits).
     Tensor head;
+    MtpWeights mtp;
 };
 
 } // namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS

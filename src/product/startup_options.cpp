@@ -13,6 +13,16 @@ resolve_speculative_startup(const std::filesystem::path& artifact_path, StartupS
     const artifact::Reader reader(artifact_path);
     targets::validate_expert_helper_option(expert_helper_pci, reader.identity().model_id);
     if (selection == StartupSelection::Explicit) { return requested; }
+    // Mistral 5 Nano drafts with its own MTP head, adaptive over K0-3.
+    if (reader.identity().model_id == "mistral5-nano" &&
+        reader.identity().weights_id == "mxfp4-mxfp8") {
+        if (reader.find("mtp/input/projection") == nullptr) { return requested; }
+        SpeculativeOptions resolved;
+        resolved.backend        = SpeculativeBackend::Mtp;
+        resolved.draft_tokens   = targets::kMistral5NanoDraftCeiling;
+        resolved.adaptive_draft = true;
+        return resolved;
+    }
     if (reader.find("dflash/feature_projection") == nullptr) { return requested; }
     if (reader.identity().model_id == "qwen3.8-flash-next" &&
         reader.identity().weights_id == "f3-fp8-nvfp4") {

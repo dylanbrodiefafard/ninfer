@@ -33,8 +33,7 @@ ninfer::RequestOptions test_request_options(const GenerationRequest& request,
 } // namespace
 
 int main() {
-    int failures      = 0;
-    bool mtp_rejected = false;
+    int failures = 0;
     failures += check(parse({"ninfer-serve", "model.ninfer", "--speculation-log", "spec.jsonl"})
                               .speculation_log_path == "spec.jsonl",
                       "server lost the speculation log path");
@@ -87,10 +86,11 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted invalid default reasoning budget");
     }
-    try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"});
-    } catch (const std::invalid_argument&) { mtp_rejected = true; }
-    failures += check(mtp_rejected, "MTP execution was accepted");
+    const auto mtp =
+        parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"});
+    failures += check(mtp.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
+                          mtp.speculative.draft_tokens == 3,
+                      "server lost --spec mtp");
 
 
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).kv_idle_timeout,

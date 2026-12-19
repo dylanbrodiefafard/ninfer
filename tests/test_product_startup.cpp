@@ -151,6 +151,26 @@ int main() {
         if (resolve_kv_idle_timeout({}, 1024, "mistral5-nano") != 30) {
             throw std::runtime_error("mistral5-nano did not take the RAM-on idle timeout default");
         }
+        if (resolve_speculative_startup(nano.path, StartupSelection::ArtifactDefault, {}).backend !=
+            SpeculativeBackend::None) {
+            throw std::runtime_error("a mistral5-nano artifact without its MTP head drafts");
+        }
+        directory["objects"].push_back({{"name", "mtp/input/projection"},
+                                        {"kind", "tensor"},
+                                        {"shape", {1}},
+                                        {"format", "BF16"},
+                                        {"layout", "contiguous-le-v1"},
+                                        {"offset", 256},
+                                        {"bytes", 2}});
+        const auto nano_mtp = write_fixture(directory, "startup_mistral5_nano_mtp");
+        const auto drafter =
+            resolve_speculative_startup(nano_mtp.path, StartupSelection::ArtifactDefault, {});
+        if (drafter.backend != SpeculativeBackend::Mtp || drafter.draft_tokens != 3 ||
+            !drafter.adaptive_draft ||
+            resolve_speculative_startup(nano_mtp.path, StartupSelection::Explicit, {}).backend !=
+                SpeculativeBackend::None) {
+            throw std::runtime_error("mistral5-nano did not default to its adaptive MTP drafter");
+        }
         const std::optional<std::string> helper = "0000:13:00.0";
         for (const auto selection :
              {StartupSelection::ArtifactDefault, StartupSelection::Explicit}) {

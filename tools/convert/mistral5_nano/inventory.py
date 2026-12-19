@@ -36,7 +36,10 @@ ATTENTION_KV = 256
 INDEX_QUERY = 512
 INDEX_KEY = 128
 INDEX_HEADS = 4
-ROUTED_RECORD_COUNT = MOE_BLOCKS * EXPERTS
+# The MTP head's one MoE layer stores its routed experts after the trunk's MoE blocks, as MoE
+# ordinal MOE_BLOCKS of the shared record bank.
+MTP_PREFIX = "mtp_layers.0."
+ROUTED_RECORD_COUNT = (MOE_BLOCKS + 1) * EXPERTS
 
 # Spec Section 0: the checkpoint's 72-sublayer pattern and the blocks the contract fixes.
 HYBRID_LAYER_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
@@ -133,17 +136,139 @@ def checked_blocks(pattern: str) -> list[Block]:
     return blocks
 
 
-def moe_prefixes(blocks: list[Block]) -> tuple[str, ...]:
-    """Checkpoint prefix of MoE ordinal `m` (MoE blocks in block order) at index `m`."""
+def routed_prefixes(blocks: list[Block]) -> tuple[str, ...]:
+    """Checkpoint prefix of routed-record MoE ordinal `m` at index `m`: the trunk's MoE blocks in
+    block order, then the MTP head's MoE layer."""
 
     # parse_blocks files every MoE tensor under the block's mixer sublayer (spec Section 0).
-    return tuple(block.mixer_prefix for block in blocks if block.ffn == "moe")
+    trunk = tuple(block.mixer_prefix for block in blocks if block.ffn == "moe")
+    return (*trunk, MTP_PREFIX)
 
 
 def expert_tensor_names(prefix: str, expert: int) -> tuple[str, ...]:
     """Checkpoint names of `expert` under MoE `prefix`, in `EXPERT_TENSORS` order."""
 
     return tuple(f"{prefix}experts.{expert}.{suffix}" for suffix, _ in EXPERT_TENSORS)
+
+
+def _attention_plans(out: str, attention: str) -> list[ObjectPlan]:
+    """A sparse-MQA mixer's objects under `out` from its checkpoint `attention` prefix: the trunk's
+    attention blocks and the MTP head share the structure."""
+
+    indexer = attention + "indexer."
+    return [
+        _tensor(
+            out + "attention/query",
+            (ATTENTION_QUERY, DIM),
+            MXFP8,
+            Transform.MXFP8_STORED,
+            attention + "wq.weight",
+        ),
+        _tensor(
+            out + "attention/key_value",
+            (2 * ATTENTION_KV, DIM),
+            MXFP8,
+            Transform.MXFP8_STORED,
+            attention + "wk.weight",
+            attention + "wv.weight",
+        ),
+        _tensor(
+            out + "attention/output",
+            (DIM, ATTENTION_QUERY),
+            MXFP8,
+            Transform.MXFP8_STORED,
+            attention + "wo.weight",
+        ),
+        _tensor(
+            out + "indexer/query_norm",
+            (DIM,),
+            BF16,
+            Transform.ROWS,
+            indexer + "q_input_norm.weight",
+        ),
+        _tensor(
+            out + "indexer/query_norm_bias",
+            (DIM,),
+            BF16,
+            Transform.ROWS,
+            indexer + "q_input_norm.bias",
+        ),
+        _tensor(
+            out + "indexer/query",
+            (INDEX_QUERY, DIM),
+            MXFP8,
+            Transform.MXFP8_STORED,
+            indexer + "wq_b.weight",
+        ),
+        _tensor(
+            out + "indexer/key_weights",
+            (INDEX_KEY + INDEX_HEADS, DIM),
+            BF16,
+            Transform.ROWS,
+            indexer + "wk.weight",
+            indexer + "weights_proj.weight",
+        ),
+        _tensor(
+            out + "indexer/key_norm",
+            (INDEX_KEY,),
+            BF16,
+            Transform.ROWS,
+            indexer + "k_norm.weight",
+        ),
+        _tensor(
+            out + "indexer/key_norm_bias",
+            (INDEX_KEY,),
+            BF16,
+            Transform.ROWS,
+            indexer + "k_norm.bias",
+        ),
+    ]
+
+
+def _moe_plans(out: str, ffn: str) -> list[ObjectPlan]:
+    """An MoE FFN's router, latent projections and shared expert under `out` from its checkpoint
+    `ffn` prefix (its routed experts are records): the trunk's MoE blocks and the MTP head share
+    the structure."""
+
+    return [
+        _tensor(out + "router", (EXPERTS, DIM), BF16, Transform.ROWS, ffn + "gate.weight"),
+        _tensor(out + "router_bias", (EXPERTS,), FP32, Transform.ROWS, ffn + "router_biases"),
+        _tensor(
+            out + "latent_down",
+            (LATENT, DIM),
+            MXFP8,
+            Transform.MXFP8_RULE,
+            ffn + "routed_expert_down_proj.weight",
+        ),
+        _tensor(
+            out + "latent_norm",
+            (LATENT,),
+            BF16,
+            Transform.ROWS,
+            ffn + "routed_expert_norm.weight",
+        ),
+        _tensor(
+            out + "latent_up",
+            (DIM, LATENT),
+            MXFP8,
+            Transform.MXFP8_RULE,
+            ffn + "routed_expert_up_proj.weight",
+        ),
+        _tensor(
+            out + "shared_up",
+            (SHARED_INTERMEDIATE, DIM),
+            MXFP8,
+            Transform.MXFP8_STORED,
+            ffn + "shared_experts.w1.weight",
+        ),
+        _tensor(
+            out + "shared_down",
+            (DIM, SHARED_INTERMEDIATE),
+            MXFP8,
+            Transform.MXFP8_STORED,
+            ffn + "shared_experts.w2.weight",
+        ),
+    ]
 
 
 def _block_plans(block: Block) -> list[ObjectPlan]:
@@ -229,74 +354,7 @@ def _block_plans(block: Block) -> list[ObjectPlan]:
             ),
         ]
     else:
-        indexer = attention + "indexer."
-        plans += [
-            _tensor(
-                out + "attention/query",
-                (ATTENTION_QUERY, DIM),
-                MXFP8,
-                Transform.MXFP8_STORED,
-                attention + "wq.weight",
-            ),
-            _tensor(
-                out + "attention/key_value",
-                (2 * ATTENTION_KV, DIM),
-                MXFP8,
-                Transform.MXFP8_STORED,
-                attention + "wk.weight",
-                attention + "wv.weight",
-            ),
-            _tensor(
-                out + "attention/output",
-                (DIM, ATTENTION_QUERY),
-                MXFP8,
-                Transform.MXFP8_STORED,
-                attention + "wo.weight",
-            ),
-            _tensor(
-                out + "indexer/query_norm",
-                (DIM,),
-                BF16,
-                Transform.ROWS,
-                indexer + "q_input_norm.weight",
-            ),
-            _tensor(
-                out + "indexer/query_norm_bias",
-                (DIM,),
-                BF16,
-                Transform.ROWS,
-                indexer + "q_input_norm.bias",
-            ),
-            _tensor(
-                out + "indexer/query",
-                (INDEX_QUERY, DIM),
-                MXFP8,
-                Transform.MXFP8_STORED,
-                indexer + "wq_b.weight",
-            ),
-            _tensor(
-                out + "indexer/key_weights",
-                (INDEX_KEY + INDEX_HEADS, DIM),
-                BF16,
-                Transform.ROWS,
-                indexer + "wk.weight",
-                indexer + "weights_proj.weight",
-            ),
-            _tensor(
-                out + "indexer/key_norm",
-                (INDEX_KEY,),
-                BF16,
-                Transform.ROWS,
-                indexer + "k_norm.weight",
-            ),
-            _tensor(
-                out + "indexer/key_norm_bias",
-                (INDEX_KEY,),
-                BF16,
-                Transform.ROWS,
-                indexer + "k_norm.bias",
-            ),
-        ]
+        plans += _attention_plans(out, attention)
     if block.ffn is None:
         return plans
     ffn = block.ffn_prefix
@@ -358,45 +416,42 @@ def _block_plans(block: Block) -> list[ObjectPlan]:
             Transform.ROWS,
             ffn + "shortcut_moe_pre_norm.weight",
         ),
-        _tensor(out + "moe/router", (EXPERTS, DIM), BF16, Transform.ROWS, ffn + "gate.weight"),
-        _tensor(out + "moe/router_bias", (EXPERTS,), FP32, Transform.ROWS, ffn + "router_biases"),
+    ]
+    plans += _moe_plans(out + "moe/", ffn)
+    return plans
+
+
+def _mtp_plans() -> list[ObjectPlan]:
+    """The MTP head's objects (spec Section 6): its input norms and projection, its sparse-MQA
+    layer with its own indexer, its MoE FFN (routed experts are records of MoE ordinal
+    MOE_BLOCKS) and its output norm. It shares the trunk's embedding and output head."""
+
+    out, layer = "mtp/", MTP_PREFIX
+    return [
+        _tensor(out + "input/embedding_norm", (DIM,), BF16, Transform.ROWS, "mtp_norm_e.weight"),
+        _tensor(out + "input/hidden_norm", (DIM,), BF16, Transform.ROWS, "mtp_norm_h.weight"),
         _tensor(
-            out + "moe/latent_down",
-            (LATENT, DIM),
+            out + "input/projection",
+            (DIM, 2 * DIM),
             MXFP8,
-            Transform.MXFP8_RULE,
-            ffn + "routed_expert_down_proj.weight",
+            Transform.MXFP8_STORED,
+            "mtp_linear.weight",
         ),
         _tensor(
-            out + "moe/latent_norm",
-            (LATENT,),
+            out + "attention_norm", (DIM,), BF16, Transform.ROWS, layer + "attention_norm.weight"
+        ),
+        *_attention_plans(out, layer + "attention."),
+        _tensor(out + "ffn_norm", (DIM,), BF16, Transform.ROWS, layer + "ffn_norm.weight"),
+        _tensor(
+            out + "moe/shortcut_norm",
+            (DIM,),
             BF16,
             Transform.ROWS,
-            ffn + "routed_expert_norm.weight",
+            layer + "shortcut_moe_pre_norm.weight",
         ),
-        _tensor(
-            out + "moe/latent_up",
-            (DIM, LATENT),
-            MXFP8,
-            Transform.MXFP8_RULE,
-            ffn + "routed_expert_up_proj.weight",
-        ),
-        _tensor(
-            out + "moe/shared_up",
-            (SHARED_INTERMEDIATE, DIM),
-            MXFP8,
-            Transform.MXFP8_STORED,
-            ffn + "shared_experts.w1.weight",
-        ),
-        _tensor(
-            out + "moe/shared_down",
-            (DIM, SHARED_INTERMEDIATE),
-            MXFP8,
-            Transform.MXFP8_STORED,
-            ffn + "shared_experts.w2.weight",
-        ),
+        *_moe_plans(out + "moe/", layer),
+        _tensor(out + "output_norm", (DIM,), BF16, Transform.ROWS, "mtp_norm.weight"),
     ]
-    return plans
 
 
 def build_inventory(blocks: list[Block], tokenizer_bytes: int) -> tuple[ObjectPlan, ...]:
@@ -425,6 +480,7 @@ def build_inventory(blocks: list[Block], tokenizer_bytes: int) -> tuple[ObjectPl
         ),
         _tensor("text/final_read/norm", (DIM,), BF16, Transform.ROWS, "norm.weight"),
         _tensor("text/output_head", (VOCAB, DIM), BF16, Transform.ROWS, "output.weight"),
+        *_mtp_plans(),
         ObjectPlan(
             TensorSpec(
                 ROUTED_RECORDS,

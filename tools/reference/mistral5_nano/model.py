@@ -368,17 +368,19 @@ class MtpDrafter:
     indexer selects every causal row and is not evaluated (spec Section 3.4).
 
     The MTP KV cache is BF16 in the served function (spec Section 6), so no profile quantizes it;
-    its linears follow the trunk's profile, and `shortcut` selects the routed-expert input: "x0"
+    `kv_fp8` stores its rows with the trunk's FP8 G128 rule instead, the NInfer drafter's format.
+    Its linears follow the trunk's profile, and `shortcut` selects the routed-expert input: "x0"
     (the spec) or "r1" (the fork's possible in-place aliasing, spec Section 6).
     """
 
     _P = "mtp_layers.0."
 
-    def __init__(self, trunk: Trunk, shortcut: str = "x0"):
+    def __init__(self, trunk: Trunk, shortcut: str = "x0", kv_fp8: bool = False):
         if shortcut not in ("x0", "r1"):
             raise ValueError(f"unknown shortcut input {shortcut}")
         self.trunk = trunk
         self.shortcut = shortcut
+        self.kv_fp8 = kv_fp8
         self.counts = torch.zeros(1, trunk.experts, dtype=torch.int64, device=trunk.device)
 
     def _stem(self, hidden: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
@@ -393,7 +395,10 @@ class MtpDrafter:
         t, p = self.trunk, self._P
         a = rms_norm(x0, t._w(p + "attention_norm.weight"))
         q = t._linear(a, p + "attention.wq").reshape(*x0.shape[:-1], t.heads, t.head_dim)
-        return q, t._linear(a, p + "attention.wk"), t._linear(a, p + "attention.wv")
+        k, v = t._linear(a, p + "attention.wk"), t._linear(a, p + "attention.wv")
+        if self.kv_fp8:
+            k, v = mx_group_quantize(k, _KV_GROUP), mx_group_quantize(v, _KV_GROUP)
+        return q, k, v
 
     def _finish(self, x0: torch.Tensor, attended: torch.Tensor) -> torch.Tensor:
         """The normed output `out` from x0 and the per-head attention output [rows, 16, 256]."""

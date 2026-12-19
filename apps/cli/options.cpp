@@ -158,7 +158,7 @@ std::string usage_text(const char* argv0) {
            "       [--kv-disk-compress off|zstd] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N]\n"
            "       [--kv-dtype bf16|int8|nvfp4|fp8] [--sage] [--keep-frac F] [--xattn-tau F]\n"
-           "       [--spec none|dflash --draft-tokens N]\n"
+           "       [--spec none|dflash|mtp --draft-tokens N]\n"
            "       [--adaptive-draft] [--dflash-verify-width N] [--lm-head-draft]\n"
            "       [--dflash-p-less-draft-temperature T]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
@@ -186,8 +186,9 @@ std::string usage_text(const char* argv0) {
            "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
            "Omitting --spec enables adaptive DFlash K7 with the optimized head when the artifact\n"
            "contains the Qwen3.8 NVFP4 DFlash2 companion, and adaptive DFlash with a K3 ceiling\n"
-           "for the Flash-Next and Qwen4-35B-A3B companions; otherwise speculation stays off.\n"
-           "--spec none disables speculation. MTP execution is disabled.\n"
+           "for the Flash-Next and Qwen4-35B-A3B companions, and mistral5-nano's MTP head,\n"
+           "adaptive with a K3 ceiling; otherwise speculation stays off. --spec none disables\n"
+           "speculation. --spec mtp is mistral5-nano's only drafter; other targets reject it.\n"
            "--kv-capacity defaults to auto and sizes the KV pool from all free GPU memory except\n"
            "--kv-capacity-headroom MiB (default " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
@@ -242,9 +243,10 @@ std::string usage_text(const char* argv0) {
            "mistral5-nano stores its attention KV as --kv-dtype fp8 only (its default) and\n"
            "accepts --expert-ram-capacity all|N (N MiB of pinned host RAM for the routed-expert\n"
            "records its VRAM slots do not hold; default all; the rest are read from the\n"
-           "artifact). Reasoning effort is low, high (default) or max and cannot be disabled;\n"
-           "it rejects speculation, context checkpoints, --vision, --sage, --keep-frac and\n"
-           "--xattn-tau, tools and output constraints.\n";
+           "artifact). Reasoning effort is low, high (default) or max and cannot be disabled.\n"
+           "It drafts with --spec mtp --draft-tokens K (K in 0..3, 0 selects 3), fixed or with\n"
+           "--adaptive-draft, and rejects DFlash, context checkpoints, --vision, --sage,\n"
+           "--keep-frac and --xattn-tau, tools and output constraints.\n";
 }
 
 Options parse_options(int argc, char** argv) {

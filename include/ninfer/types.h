@@ -118,18 +118,19 @@ enum class ProposalHead : std::uint8_t {
 
 enum class SpeculativeBackend : std::uint8_t {
     None,
-    // Private artifact/state tag. Product entry points reject MTP execution.
+    // The model's own multi-token-prediction head: the mistral5-nano drafter. Every other target
+    // rejects it (its stored MTP tensors are artifact-validation inputs only).
     Mtp,
     DFlash,
 };
 
+// Rejects a value outside the enumeration; which backends execute is each target's decision.
 inline void validate_speculative_backend(SpeculativeBackend backend) {
     switch (backend) {
     case SpeculativeBackend::None:
+    case SpeculativeBackend::Mtp:
     case SpeculativeBackend::DFlash:
         return;
-    case SpeculativeBackend::Mtp:
-        throw std::invalid_argument("MTP execution is disabled; use DFlash or ordinary decoding");
     }
     throw std::invalid_argument("invalid speculative backend");
 }

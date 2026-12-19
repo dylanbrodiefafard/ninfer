@@ -44,11 +44,12 @@ struct Package {
     // The checkpoint's published sampling (README: temperature 1.0, top-p 1.0, min-p 0.005), for
     // both modes: reasoning cannot be disabled.
     [[nodiscard]] static ModelSamplingDefaults sampling_defaults(std::string_view model);
-    // Rejects speculative decoding, context checkpoints, Vision, INT8 or BF16 KV (the DSA state
-    // is the model's FP8), sparse or Sage attention, the Qwen4-family options (expert helper and
-    // residency, n-gram table, QSA select budget, expert prefill activation, route profile,
-    // speculation log), a prefill chunk outside the Forward's bound and a context beyond the DSA
-    // capacity; std::invalid_argument names the option.
+    // Rejects speculation other than the MTP drafter (DFlash and its options, more than kMaxDrafts
+    // drafts, draft options without --spec mtp), context checkpoints, Vision, INT8 or BF16 KV (the
+    // DSA state is the model's FP8), sparse or Sage attention, the Qwen4-family options (expert
+    // helper and residency, n-gram table, QSA select budget, expert prefill activation, route
+    // profile, speculation log), a prefill chunk outside the Forward's bound and a context beyond
+    // the DSA capacity; std::invalid_argument names the option.
     static void validate_options(const EngineOptions& options);
     // Reads the frontend resource and every dense tensor; the routed-expert records stay in the
     // artifact until the Program places them. The Reader and device must outlive the LoadedModel.

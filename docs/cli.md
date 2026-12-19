@@ -40,8 +40,12 @@ GPU residency is frozen when the Engine starts:
   or adaptive drafting with a K3 ceiling and the full shared head for Flash-Next and
   Qwen4-35B-A3B, when the companion is present;
   a base artifact stays non-speculative;
+- omitting `--spec` selects mistral5-nano's MTP drafter, adaptive with a K3 ceiling, when its
+  artifact holds the MTP head;
 - `--spec none` disables speculation; Flash-Next still validates and materializes a stored companion;
 - `--spec dflash` requires the registered target's complete DFlash2 companion;
+- `--spec mtp` selects mistral5-nano's MTP head, the only backend besides `none` that identity
+  accepts; every other target rejects it;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights, Vision scratch phase, and frozen
   request-transient allocation;
@@ -125,8 +129,18 @@ uses the FX1 table: K3 at compact C1–C2, K2 at C3–C5 and K1 at C6–C12. Wit
 the online picker runs up to K7 at compact C1–C2 and K5 at C3–C12. Flash-Next uses the full
 shared FP8 head; `--lm-head-draft` and `--dflash-verify-width` are rejected. Qwen4-35B-A3B
 uses the online picker with a K7 startup ceiling and the full shared head.
-MTP execution is disabled in the Engine,
-CLI, and server. Stored MTP tensors do not enable execution or affect the cache fingerprint.
+MTP execution is disabled for the Qwen targets in the Engine, CLI, and server; their stored MTP
+tensors do not enable execution or affect the cache fingerprint.
+
+mistral5-nano drafts with its own MTP head (`--spec mtp`, selected by default): one layer applied
+up to three times, each draft the greedy argmax of the shared BF16 head, verified as a one-hot
+proposal under every sampler. `--draft-tokens N` sets K in `0..3` (0 selects 3);
+`--adaptive-draft`, the default, lets the shared online picker choose K0–K3 per round from
+Program-wide hop hazards, each request's evidence and measured round times, with one probe
+round in 32. `--lm-head-draft` and the `--dflash-*` options are rejected. On the measured C1 prompt
+a K3 round costs about 2.5 plain decode steps, because its four verified tokens route to about
+four times the distinct experts and half of them sit in host memory, so the picker settles at K0
+(see the [plan](../plans/mistral5-nano.md#97-s7-mtp-drafter-2026-12-19)).
 The companion is text-only internally, but a `--vision` Engine supplies it target hidden
 features after Vision embedding composition and uses target MRoPE positions for verification.
 `--lm-head-draft` selects the optimized proposal head and requires `--spec dflash`.
@@ -179,9 +193,9 @@ The RTX 5090 tree investigation is in
 | `--sage` | Sage3 recipe on NVFP4 KV: V is stored with one scale per (dim, 16-key block), and prompt prefill runs PV as FP4 P × FP4 V (with SmoothQ); decode and verify keep BF16 P·V on the same cache. Requires `--kv-dtype nvfp4`; excludes `--keep-frac` / `--xattn-tau` | off |
 | `--keep-frac F` | Sparge prompt-prefill tile skipping on NVFP4 KV: per 128-query tile, keep the top fraction `F` `(0,1]` of 64-key tiles by mean-Q·mean-K score, plus forced leading-sink and local-window tiles. `1` is dense; decode, verify and ≤6-token chunks stay dense | `1` |
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
-| `--spec none\|dflash` | explicit backend override; MTP execution is disabled | DFlash2 if present, otherwise off |
-| `--draft-tokens N` | DFlash2 `1..7` | `7` with automatic DFlash2; otherwise unset |
-| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence is predicted by a line in verify tokens through the fresh arms, from the nearest batch size when its own has too few, and runs only when the model's error band cannot exclude it; a cold engine runs the smallest and largest chain arm first; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family, whose arms each have their own captured graphs). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
+| `--spec none\|dflash\|mtp` | explicit backend override; `mtp` is mistral5-nano's MTP head and other targets reject it | DFlash2 if present; MTP for mistral5-nano; otherwise off |
+| `--draft-tokens N` | DFlash2 `1..7`; MTP `0..3` (0 selects 3) | `7` with automatic DFlash2, `3` with automatic MTP; otherwise unset |
+| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence is predicted by a line in verify tokens through the fresh arms, from the nearest batch size when its own has too few, and runs only when the model's error band cannot exclude it; a cold engine runs the smallest and largest chain arm first; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family, whose arms each have their own captured graphs). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four; MTP chooses among K0..N with Program-wide hop hazards and no switch margin | on with automatic DFlash2 or MTP; otherwise off |
 | `--dflash-verify-width N` | pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | optimized proposal head | on with automatic DFlash2; otherwise off |
@@ -190,7 +204,7 @@ The RTX 5090 tree investigation is in
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
 | `--ngram-table PATH` | Qwen4-family identities (qwen3.8-flash-next and qwen4-35b-a3b) only, and required by them: the target's 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | Qwen4-family identities only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value Flash-Next's real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. On qwen4-35b-a3b a 4 GiB tier shortened prose decode rounds by 5–6% at 8–12 concurrent requests and code or single-request rounds by at most 1%. Other targets reject it | `off` |
-| `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM holding routed-expert records its VRAM cache does not, read through mapped memory; the records neither holds are read from the artifact on demand. `all` pins every record outside VRAM (about 21 GiB beside a 23 GiB VRAM placement). Other targets reject it | `all` |
+| `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM holding routed-expert records its VRAM cache does not, read through mapped memory; the records neither holds are read from the artifact on demand. `all` pins every record outside VRAM (about 23 GiB beside a 23 GiB VRAM placement). Other targets reject it | `all` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
 | `--expert-residency static\|adaptive` | Flash-Next with `--expert-helper-pci` only: `adaptive` moves routed-expert records between the 5090's fixed slots, the helper's bank and pinned host RAM while serving, following decayed decode/verification lookup rates ([design](maintainer/qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)); `static` keeps the startup placement. Adaptive adds 8 empty host slots per codec and registers the host pool with HIP | `static` |
 | `--expert-residency-half-life LOOKUPS` | adaptive only: routed-set lookups over which a record's rate decays by half; the re-move guard is a quarter of it | `33554432` |
@@ -410,12 +424,14 @@ tokens when they fit beside every routed record, and otherwise the largest whole
 does (at least one request's whole context; startup fails below that), after the weights, the
 Program's activations, workspace and drafter, 2 MiB per CUDA Graph it captures, 32 MiB of runtime
 slack and `--kv-capacity-headroom`; at 12 requests of 128K context that is about 964K tokens.
-**mistral5-nano.** `mistral5-nano/mxfp4-mxfp8` holds each of its 14,336 routed-expert records
-(44.7 GiB, native MXFP4) once: in VRAM slots that take the device memory left after the weights,
+**mistral5-nano.** `mistral5-nano/mxfp4-mxfp8` holds each of its 14,848 routed-expert records
+(46.2 GiB, native MXFP4, its MTP head's 512 included) once: in VRAM slots that take the device
+memory left after the weights,
 the KV pool, the Program's activations and workspace, a 1 GiB reserve and
 `--kv-capacity-headroom`; in a pinned host pool of `--expert-ram-capacity` MiB, read through mapped
 memory; or, when the pool is smaller than the remainder, only in the artifact, read on demand.
-VRAM is a recency cache: a decode call copies a routed host record into one of 20 spare VRAM slots
+VRAM is a recency cache: a decode, verification or draft call copies a routed host record into one
+of 20 spare VRAM slots
 while the block's mixer runs and moves the least recently used VRAM record into the vacated host
 slot; prefill reads host records in place. Serve reports the startup split as
 `experts-resident=<bytes>+host-tail=<bytes>`, the CLI as `gpu routed experts`, including the bytes

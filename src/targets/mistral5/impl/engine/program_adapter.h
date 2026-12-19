@@ -26,8 +26,8 @@
 
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
 
-// The widest per-lane decode round: one token until the MTP drafter (plans/mistral5-nano.md, S7).
-inline constexpr std::int32_t kRoundWidth = 1;
+// The widest per-lane decode round: the anchor and the MTP drafter's chain.
+inline constexpr std::int32_t kRoundWidth = kVerifyWidth;
 // Tokens of one page of the shared DSA pool.
 inline constexpr std::int32_t kPageTokens = ops::kDsaPageTokens;
 
@@ -44,6 +44,14 @@ inline constexpr std::int32_t kPageTokens = ops::kDsaPageTokens;
     if (options.expert_ram_capacity_bytes) {
         out.expert_host_bytes = static_cast<std::size_t>(*options.expert_ram_capacity_bytes);
     }
+    // The package bounds draft_tokens by kMaxDrafts; 0 with --spec mtp drafts the full depth.
+    if (options.speculative.backend == SpeculativeBackend::Mtp) {
+        out.draft_tokens = options.speculative.draft_tokens == 0
+                               ? kMaxDrafts
+                               : static_cast<std::int32_t>(options.speculative.draft_tokens);
+        out.draft_selection =
+            options.speculative.adaptive_draft ? DraftSelection::Adaptive : DraftSelection::Fixed;
+    }
     return out;
 }
 
@@ -53,18 +61,26 @@ inline constexpr std::int32_t kPageTokens = ops::kDsaPageTokens;
 }
 
 // The continuation image size the checkpoint slab is sized by before the State exists.
-[[nodiscard]] inline std::size_t continuation_bytes(const EngineOptions& /*options*/) {
-    return State::continuation_bytes();
+[[nodiscard]] inline std::size_t continuation_bytes(const EngineOptions& options) {
+    return State::continuation_bytes(options.speculative.backend == SpeculativeBackend::Mtp
+                                         ? MtpExecution::Enabled
+                                         : MtpExecution::Disabled);
 }
 
 // Reports the routed-expert placement and, with idle KV eviction on, the headroom that gates it.
-inline void log_program_startup(const Program& program, const ProgramOptions& /*options*/,
+inline void log_program_startup(const Program& program, const ProgramOptions& options,
                                 bool idle_eviction, std::int64_t headroom_tokens,
                                 std::int64_t headroom_extents) {
     const ExpertResidency& experts = program.experts();
     std::clog << "mistral5 routed experts: " << experts.vram_slots() << " VRAM slots ("
               << ExpertResidency::kSpareSlots << " promotion spares), " << experts.host_slots()
               << " pinned host slots of " << ExpertResidency::kRecords << " records\n";
+    if (options.draft_tokens > 0) {
+        std::clog << "mistral5 MTP drafter: "
+                  << (options.draft_selection == DraftSelection::Adaptive ? "adaptive K0-"
+                                                                          : "fixed K")
+                  << options.draft_tokens << '\n';
+    }
     if (!idle_eviction) { return; }
     const std::int64_t extent_tokens = std::int64_t{program.extents().extent_pages()} * kPageTokens;
     std::clog << "idle KV eviction: headroom " << headroom_tokens
@@ -78,7 +94,7 @@ inline void complete_disk_fingerprint(qwen3_6::detail::DiskFingerprint& /*finger
                                       const EngineOptions& /*options*/,
                                       const ProgramOptions& /*program_options*/) {}
 
-// No speculation log: the family has no drafter until S7.
+// No speculation log: the drafter's statistics travel in each request's SpeculativeStats.
 [[nodiscard]] inline bool program_speculation_logging(const Program& /*program*/) noexcept {
     return false;
 }

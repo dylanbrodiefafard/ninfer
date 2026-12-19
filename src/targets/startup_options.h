@@ -26,6 +26,8 @@ inline constexpr std::int32_t kFlashNextPrimaryDraftCeiling = 3;
 // Capture through K7; the Flash-Next leaf admits K6/K7 only at compact C1/C2 by default.
 inline constexpr std::int32_t kFlashNextHelperDraftCeiling = 7;
 inline constexpr std::int32_t kQwen4DraftCeiling           = 7;
+// Mistral 5 Nano's MTP head drafts at most its depth of three; the picker chooses among K0-K3.
+inline constexpr std::int32_t kMistral5NanoDraftCeiling = 3;
 
 // Resolves the KV tokens of lendable extents beyond the expert cache's flex demand below which
 // idle expiry continues (default 200000; 0 evicts only to cover the demand). An explicit value

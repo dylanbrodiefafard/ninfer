@@ -14,6 +14,7 @@
 #include "ninfer/ops/dsa.h"
 #include "ninfer/ops/gated_delta_product.h"
 #include "runtime/engine/paged_program/program_types.h"
+#include "runtime/generation/adaptive_draft.h"
 
 #include <cuda_runtime.h> // cudaStream_t
 
@@ -26,6 +27,17 @@
 #include <vector>
 
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
+
+// Whether the lanes carry the MTP drafter's state (startup-fixed).
+enum class MtpExecution : std::uint8_t { Disabled, Enabled };
+
+// A lane's host-side drafting evidence: the adaptive picker's per-request state
+// (runtime/generation/adaptive_draft.h): its target law and its request's hop-hazard evidence.
+// It travels with a Preserve continuation image, so a live suspension resumes with it; a
+// Checkpoint image keeps only the law, and a new request resets it.
+struct MtpLaneState {
+    runtime::AdaptiveDraftState adaptive;
+};
 
 /**
  * The recurrent and attention state of `lanes` lanes, in one device allocation. Lane l owns slot l
@@ -48,6 +60,20 @@ namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
  *   tail_logits  BF16 [kVocabRows,lanes]: column l is the head's output for lane l's last
  *                committed token, the distribution its next token is sampled from.
  *
+ * With MtpExecution::Enabled the State also holds the MTP drafter's state (plans/mistral5-nano.md,
+ * Section 8):
+ *
+ *   gdp          kVerifyWidth more slots per lane after the `lanes` lane slots: slot
+ *                lanes + kVerifyWidth l + w receives lane l's state after column w of a
+ *                verification round (gated_delta_product_snapshot), which settle_snapshot copies
+ *                into the lane's slot once the round's accepted length is known.
+ *   dsa          one more set of DSA planes, after the attention blocks': the MTP head's own
+ *                attention and indexer rows (mtp_dsa). Row s of lane l holds
+ *                M(h[s], embed(token[s + 1])) for every committed s but the last.
+ *   mtp_hidden   BF16 [H,lanes]: column l is the final normed hidden state of lane l's last
+ *                committed token, the history row the next forward writes once the following
+ *                token is known (the pending MTP row).
+ *
  * Lanes are opened with a page reservation for their whole token bound: open() reserves and maps
  * ceil(reserve / 64) pages from the shared pool, publishes them in the lane's block-table row and
  * zeroes the lane's GDP and count state on the stream; close() returns them. A lane's `committed`
@@ -58,10 +84,11 @@ namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
  *
  * The continuation image of a lane (pack/unpack_continuation, continuation_bytes) is its GDP slot
  * (every block's convolution image, then every block's recurrent image) followed by its tail
- * logits: with its DSA pages and committed tokens, the complete state of its token history. GDP
- * state is always settled in the slot (no Mistral 5 round defers a recurrence), so
- * settle_recurrent has nothing to fold, and an image carries no drafting evidence, so both
- * HazardEvidence values write the same bytes.
+ * logits and, with the drafter, its pending MTP hidden column and its MtpLaneState: with its DSA
+ * pages and committed tokens, the complete state of its token history. A verification round's
+ * snapshots are settled into the lane slot when the round resolves, so settle_recurrent has
+ * nothing to fold. HazardEvidence::Checkpoint writes the MtpLaneState without its request's
+ * acceptance evidence.
  *
  * All device work is enqueued on the caller's stream in call order; host bookkeeping is immediate
  * and safe because every later use of a returned page is enqueued after its release on the same
@@ -79,17 +106,21 @@ public:
     // pool) at least 1, rounded up to whole pages, and at most ops::kDsaMaximumPages pages. Throws
     // std::invalid_argument for invalid arguments and propagates allocation failures; synchronizes
     // the device while initializing.
-    State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_tokens);
+    State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_tokens,
+          MtpExecution mtp = MtpExecution::Disabled);
 
     // The device bytes of the one allocation a State of these arguments makes, before it exists;
     // validates and throws as the constructor does. Monotone in pool_tokens.
     [[nodiscard]] static std::size_t device_bytes(std::int32_t lanes, std::int32_t context_tokens,
-                                                  std::int64_t pool_tokens);
+                                                  std::int64_t pool_tokens,
+                                                  MtpExecution mtp = MtpExecution::Disabled);
 
     State(const State&)            = delete;
     State& operator=(const State&) = delete;
 
     [[nodiscard]] std::int32_t lanes() const noexcept { return lanes_; }
+
+    [[nodiscard]] MtpExecution mtp() const noexcept { return mtp_; }
 
     // One lane's longest context (its logical DSA capacity), a page multiple.
     [[nodiscard]] std::int32_t lane_capacity() const noexcept { return lane_capacity_; }
@@ -124,8 +155,13 @@ public:
     void reset_sampling(std::int32_t lane, cudaStream_t stream);
 
     // Exact continuation image (see the class comment). Host buffers must be pinned, hold
-    // continuation_bytes(), and live through stream completion.
-    [[nodiscard]] static std::size_t continuation_bytes() noexcept;
+    // continuation_bytes(mtp()), and live through stream completion.
+    [[nodiscard]] static std::size_t continuation_bytes(MtpExecution mtp) noexcept;
+
+    [[nodiscard]] std::size_t continuation_bytes() const noexcept {
+        return continuation_bytes(mtp_);
+    }
+
     void pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream,
                            HazardEvidence hazards = HazardEvidence::Preserve) const;
     void unpack_continuation(std::int32_t lane, const void* source, cudaStream_t stream);
@@ -135,8 +171,14 @@ public:
     // exact checkpoint before executing. The source remains unchanged.
     void copy_prefix(std::int32_t destination, std::int32_t source, std::int32_t frontier,
                      cudaStream_t stream);
-    // A no-op that validates its lanes: GDP state is always settled in the slots.
+    // A no-op that validates its lanes: GDP state is settled in the lane slots at every boundary.
     void settle_recurrent(std::span<const std::int32_t> lanes, cudaStream_t stream) const;
+
+    // The GDP pool slot that receives an open lane's state after verification column `column`, in
+    // [0, kVerifyWidth). Requires the drafter; throws std::logic_error without it.
+    [[nodiscard]] std::int32_t snapshot_slot(std::int32_t lane, std::int32_t column) const;
+    // Copies that snapshot of every GDP block into the lane's slot.
+    void settle_snapshot(std::int32_t lane, std::int32_t column, cudaStream_t stream);
 
     [[nodiscard]] Tensor tail_logits(std::int32_t lane) const;
     // Raw transfer access for the shared host tiers; the allocation remains lane-owned.
@@ -150,6 +192,11 @@ public:
     [[nodiscard]] Tensor gdp_convolution(std::int32_t gdp_block, std::int32_t lane) const;
     [[nodiscard]] Tensor gdp_recurrent(std::int32_t gdp_block, std::int32_t lane) const;
     [[nodiscard]] ops::DsaPagedState& dsa(std::int32_t attention_block);
+    // The MTP head's DSA planes and an open lane's pending MTP hidden column (BF16 [H,1]) and
+    // drafting evidence; require the drafter and throw std::logic_error without it.
+    [[nodiscard]] ops::DsaPagedState& mtp_dsa();
+    [[nodiscard]] Tensor mtp_hidden(std::int32_t lane) const;
+    [[nodiscard]] MtpLaneState& mtp_lane(std::int32_t lane);
 
     // I32 [1] holding `lane`, 16-byte aligned.
     [[nodiscard]] Tensor lane_id(std::int32_t lane) const;
@@ -166,22 +213,28 @@ private:
         std::int32_t committed       = 0;
         std::int64_t reserved_tokens = 0;
         PagedKVAllocation pages;
+        MtpLaneState mtp;
     };
 
     [[nodiscard]] const LaneState& open_lane(std::int32_t lane) const;
+    // Throws std::logic_error unless the State carries the drafter.
+    void require_mtp() const;
     // Zeroes lane slot `lane` of the sampling token counts on the stream.
     void reset_sampling_counts(std::int32_t lane, cudaStream_t stream) const;
 
     std::int32_t lanes_         = 0;
     std::int32_t lane_capacity_ = 0;
+    MtpExecution mtp_           = MtpExecution::Disabled;
     DeviceBuffer backing_;
     LinearAttentionStatePool gdp_;
     std::unique_ptr<PagedKVPool> pool_;
-    std::array<ops::DsaPagedState, Geometry::attention_blocks.size()> dsa_{};
+    // The attention blocks' DSA planes, then the MTP head's when the drafter is enabled.
+    std::array<ops::DsaPagedState, Geometry::attention_blocks.size() + 1> dsa_{};
     Tensor lane_ids_;
     Tensor token_counts_;
     Tensor allowed_;
     Tensor tail_logits_;
+    Tensor mtp_hidden_; // null without the drafter
     // Declared after pool_ so that every allocation is released before the pool is destroyed.
     std::vector<LaneState> lane_states_;
 };

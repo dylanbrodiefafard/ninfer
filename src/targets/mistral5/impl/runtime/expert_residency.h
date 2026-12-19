@@ -51,20 +51,25 @@ struct PreparedExperts {
     }
 };
 
+// What an MoE call is: decode traffic (decode, verification and draft rounds, at most
+// kMaxLanes * kVerifyWidth tokens), whose routed host records are promoted into spare VRAM slots
+// and whose lookups update recency and the lookup counts; or prefill traffic (prompt chunks and
+// scoring), which reads host records in place and leaves both untouched, since it touches most of
+// a layer's experts once and would flush the decode working set.
+enum class ExpertTraffic : std::uint8_t { Decode, Prefill };
+
 class ExpertResidency {
 public:
     static constexpr std::int32_t kExperts = Geometry::moe.experts;
-    static constexpr std::int64_t kRecords = std::int64_t{Geometry::moe_blocks} * kExperts;
+    static constexpr std::int64_t kRecords = std::int64_t{Geometry::routed_layers} * kExperts;
     static constexpr std::size_t kRecordBytes =
         Geometry::moe.record_bytes(Geometry::moe.base_codec());
-    // VRAM slots kept free as promotion destinations: one decode call promotes at most this many.
+    // VRAM slots kept free as promotion destinations: one decode call promotes at most this many,
+    // and reads any further routed host records through their mapped addresses.
     static constexpr std::int32_t kSpareSlots = 2 * Geometry::moe.top_k;
-    // Calls of more tokens (prefill) neither promote records nor update recency: they touch most
-    // of a block's experts once, which would flush the decode working set.
-    static constexpr std::int32_t kPromotionMaxTokens = 16;
 
     /**
-     * Places the records by `prior` (decode lookup counts per record, MoE-block-major; empty
+     * Places the records by `prior` (decode lookup counts per record, layer-major; empty
      * means ascending record order): the vram_slots - kSpareSlots most frequent records in VRAM
      * slots, the next host_slots in the host pool, the rest in the file only. Requires
      * kSpareSlots < vram_slots, kExperts <= host_slots (so a call's routed records outside VRAM
@@ -82,8 +87,10 @@ public:
     ExpertResidency& operator=(const ExpertResidency&) = delete;
 
     /**
-     * Makes every expert in `expert_ids` (one MoE call of `tokens` columns: k * tokens ids in
-     * [0,E), any order) readable for MoE block `moe_block` and returns its moe_experts operands.
+     * Makes every expert in `expert_ids` (the routed ids of one MoE call, k per column, in [0,E),
+     * any order) readable for routed layer `layer` (a trunk MoE block, or
+     * Geometry::mtp_routed_layer for the MTP head) and returns its moe_experts operands; `traffic`
+     * says whether the call promotes records and updates recency (ExpertTraffic).
      * Records read from the file land in the host pool before this returns; promotions and the
      * evictions they cause are enqueued on the copy stream. The expert table and deferral slots
      * are copied on `upload_stream`, so the copy engine's latency stays out of `stream`, which
@@ -94,12 +101,12 @@ public:
      * calling this after synchronizing on the call's routed ids, which `upload_stream` copies
      * after the previous upload and after `stream` has routed the call, which follows every
      * earlier moe_experts. The returned operands are passed to the one moe_experts call enqueued
-     * on `stream` before the next prepare. Throws std::invalid_argument for an id, block or token
-     * count out of range and propagates read and CUDA failures.
+     * on `stream` before the next prepare. Throws std::invalid_argument for an id or layer out of
+     * range and propagates read and CUDA failures.
      */
-    [[nodiscard]] PreparedExperts prepare(std::int32_t moe_block,
+    [[nodiscard]] PreparedExperts prepare(std::int32_t layer,
                                           std::span<const std::int32_t> expert_ids,
-                                          std::int32_t tokens, cudaStream_t stream,
+                                          ExpertTraffic traffic, cudaStream_t stream,
                                           cudaStream_t upload_stream);
 
     [[nodiscard]] std::int32_t vram_slots() const noexcept { return vram_slots_; }
@@ -108,7 +115,7 @@ public:
 
     [[nodiscard]] const ExpertResidencyStats& stats() const noexcept { return stats_; }
 
-    // Decode-width lookups per record since construction, MoE-block-major [moe_blocks, E]: the
+    // Decode-width lookups per record since construction, layer-major [routed_layers, E]: the
     // source of a compiled placement prior.
     [[nodiscard]] std::span<const std::uint64_t> lookup_counts() const noexcept {
         return lookup_counts_;
@@ -151,7 +158,7 @@ private:
     // Moves `record` from the file into a host slot, dropping the host pool's least recently used
     // record that the current call does not route.
     void load_from_file(std::int64_t record, std::span<const bool> routed_in_call,
-                        std::int32_t moe_block);
+                        std::int32_t layer);
 
     artifact::Reader reader_;
     artifact::FileRange records_;

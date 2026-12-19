@@ -318,6 +318,10 @@ void validate_draft_ids(const artifact::Binder& binder, artifact::ObjectHandle h
 std::vector<artifact::TensorContentSelection>
 cache_tensor_selections(const artifact::Reader& reader, qwen3_6::StartupFeatures features) {
     validate_speculative_backend(features.speculative);
+    if (features.speculative == SpeculativeBackend::Mtp) {
+        throw std::invalid_argument("qwen3.8-27b MTP execution is disabled; use DFlash or "
+                                    "ordinary decoding");
+    }
     std::vector<artifact::TensorContentSelection> selections;
     for (const auto& object : reader.objects()) {
         const auto* tensor = std::get_if<artifact::TensorDescriptor>(&object);

@@ -17,16 +17,19 @@ and binding. Model mathematics and the reference behaviour are in
 | source | `mistralai/NemoChonk-Nano-95B-A7B-Preview`, revision `8b1fcd46`, consolidated safetensors |
 | converter | `tools/convert/mistral5_nano` |
 
-The artifact holds the text model. The MTP head's objects are added with the drafter (plan stage
-S7); vision is not in scope.
+The artifact holds the text model and its MTP head (spec Section 6), the identity's only drafter;
+vision is not in scope.
 
 ## 2. Fixed target facts
 
 D = 3072; 40 blocks (spec Section 0): GDP mixers in 32 blocks, sparse-MQA attention in blocks 3, 7,
 12, 17, 22, 27, 32 and 36; dense FFNs in blocks 0, 1, 38 and 39; no FFN in blocks 2, 6, 11, 16, 21,
 26, 31 and 35; a MoE FFN in the other 28 blocks. MoE ordinal `m` numbers the MoE blocks in block
-order (`m = 0` is block 3, `m = 27` is block 37). Vocabulary 262,144. 512 routed experts per MoE
-block, top 10, latent width 768, expert intermediate 4096.
+order (`m = 0` is block 3, `m = 27` is block 37), and `m = 28` is the MTP head's MoE layer.
+Vocabulary 262,144. 512 routed experts per MoE layer, top 10, latent width 768, expert
+intermediate 4096. The MTP head is one layer: a sparse-MQA attention with its own indexer and a
+MoE FFN with a shortcut router, without a wide residual; it shares the token embedding and the
+output head.
 
 Checkpoint tensors are named by sublayer index (spec Section 0); the converter maps them to blocks:
 a dense FFN's tensors are under its own sublayer, every MoE tensor under its mixer's sublayer.
@@ -45,7 +48,7 @@ range, `src/ops/linear/fp8/fp8_format.h`). K is a multiple of 256. Codes are fin
 (NaN codes 0x7f and 0xff are forbidden).
 
 - Matrices with a stored `qscale_weight` (attention q/k/v/o, indexer `wq_b`, shared experts, dense
-  FFNs): `s = 127 + log2(qscale)`, which the converter checks is an exact power of two equal to
+  FFNs, the MTP input projection): `s = 127 + log2(qscale)`, which the converter checks is an exact power of two equal to
   the ceil-power-of-two rule below; codes `c = e4m3_rne(clamp(W / 2^(s-127), +-448))` from the BF16
   weight.
 - Matrices without one (GDP projections and the latent projections, S2's adoption): the same rule
@@ -92,7 +95,8 @@ record is 768 up and 768 down chunks, 3,342,336 bytes, the checkpoint's bytes re
 3. blocks `0..39` (Section 5);
 4. `text/final_read/{logits,norm}`;
 5. `text/output_head`;
-6. `text/routed_experts/records`.
+6. the MTP head (Section 5, **MTP head**);
+7. `text/routed_experts/records`.
 
 ## 5. Inventory
 
@@ -179,13 +183,31 @@ its channels contiguously per token.
 | `text/final_read/norm` | `[3072]` | BF16 | `norm.weight` |
 | `text/output_head` | `[262144,3072]` | BF16 | `output.weight` |
 
+**MTP head.** Prefix `mtp/`. `input/projection` takes `[embedding half 3072 | hidden half 3072]`
+columns, the checkpoint's order (spec Section 6). The attention and indexer objects have the
+attention blocks' shapes, formats and row orders, from `mtp_layers.0.attention.`; the MoE objects
+have the MoE blocks' (without the shortcut read's logits), from `mtp_layers.0.`; its routed experts
+are records of MoE ordinal 28 (Section 6).
+
+| Object | Shape | Format | Source |
+|---|---|---|---|
+| `input/embedding_norm` | `[3072]` | BF16 | `mtp_norm_e.weight` |
+| `input/hidden_norm` | `[3072]` | BF16 | `mtp_norm_h.weight` |
+| `input/projection` | `[3072,6144]` | MXFP8 | `mtp_linear` |
+| `attention_norm` | `[3072]` | BF16 | `mtp_layers.0.attention_norm.weight` |
+| `attention/{query,key_value,output}`, `indexer/*` | as attention blocks | | `mtp_layers.0.attention.` |
+| `ffn_norm` | `[3072]` | BF16 | `mtp_layers.0.ffn_norm.weight` |
+| `moe/shortcut_norm` | `[3072]` | BF16 | `mtp_layers.0.shortcut_moe_pre_norm.weight` |
+| `moe/{router,router_bias,latent_down,latent_norm,latent_up,shared_up,shared_down}` | as MoE blocks | | `mtp_layers.0.` |
+| `output_norm` | `[3072]` | BF16 | `mtp_norm.weight` |
+
 ## 6. Routed experts
 
 | Object | Shape | Format |
 |---|---|---|
-| `text/routed_experts/records` | `[14336,768,4096]` | `E2M1G32_UE8M0` / `moe-expert-tiles-ungated-v1` |
+| `text/routed_experts/records` | `[14848,768,4096]` | `E2M1G32_UE8M0` / `moe-expert-tiles-ungated-v1` |
 
-Record `512 m + e` is expert `e` of MoE ordinal `m`: up from `experts.{e}.w1.{weight,weight_scale}`,
+Record `512 m + e` is expert `e` of MoE ordinal `m` (ordinal 28 under `mtp_layers.0.`): up from `experts.{e}.w1.{weight,weight_scale}`,
 down from `experts.{e}.w2.{weight,weight_scale}` (spec Section 5.3: byte `j` of a row holds K
 `2j` in its low nibble). There are no matrix multipliers; `moe_experts`' `matrix_scales` input is
 all ones, which the binder supplies.

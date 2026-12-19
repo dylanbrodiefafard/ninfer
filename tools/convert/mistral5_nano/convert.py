@@ -62,11 +62,11 @@ from .inventory import (
     build_inventory,
     checked_blocks,
     expert_tensor_names,
-    moe_prefixes,
+    routed_prefixes,
 )
 from .validate import validate_artifact
 
-RECIPE_ID = "mistral5_nano_mxfp4_mxfp8-v1"
+RECIPE_ID = "mistral5_nano_mxfp4_mxfp8-v2"
 ENCODERS = {
     "mxfp8": "UE8M0 ceil-power-of-two scale per 1x32 block (stored qscale_weight checked equal), "
     "E4M3FN round-to-nearest-even codes from the BF16 weight",
@@ -92,13 +92,23 @@ _MOE_PARAMS = {
     "num_shared_experts": 1,
     "experts_fake_quant": "mxfp4",
 }
-# Top-level checkpoint tensors of the text model; every other top-level group belongs to the MTP
-# head or vision, which this artifact does not hold.
+# Top-level checkpoint tensors of the text model and its MTP head outside `mtp_layers.`; every
+# other top-level group belongs to vision, which this artifact does not hold.
 _TEXT_TOP_LEVEL = frozenset(
-    ("tok_embeddings.weight", "norm.weight", "output.weight", "wide_residual_readout.read_logit")
+    (
+        "tok_embeddings.weight",
+        "norm.weight",
+        "output.weight",
+        "wide_residual_readout.read_logit",
+        "mtp_linear.weight",
+        "mtp_linear.qscale_weight",
+        "mtp_norm.weight",
+        "mtp_norm_e.weight",
+        "mtp_norm_h.weight",
+    )
 )
+_TEXT_PREFIXES = ("layers.", "mtp_layers.")
 _NON_TEXT_PREFIXES = (
-    "mtp_",
     "vision_encoder.",
     "vision_language_adapter.",
     "patch_merger.",
@@ -154,7 +164,7 @@ def _expected_sources(
 def preflight(plans: tuple[ObjectPlan, ...], blocks: list[Block], reader: ShardReader) -> None:
     """Require every source with its dtype and shape, and that every text tensor is consumed."""
 
-    expected = _expected_sources(plans, moe_prefixes(blocks))
+    expected = _expected_sources(plans, routed_prefixes(blocks))
     missing = sorted(name for name in expected if not reader.has(name))
     if missing:
         raise ValueError(
@@ -163,12 +173,13 @@ def preflight(plans: tuple[ObjectPlan, ...], blocks: list[Block], reader: ShardR
     unused = sorted(
         name
         for name in reader.names
-        if name not in expected and (name.startswith("layers.") or name in _TEXT_TOP_LEVEL)
+        if name not in expected and (name.startswith(_TEXT_PREFIXES) or name in _TEXT_TOP_LEVEL)
     )
     unknown = sorted(
         name
         for name in reader.names
-        if not name.startswith(("layers.", *_NON_TEXT_PREFIXES)) and name not in _TEXT_TOP_LEVEL
+        if not name.startswith((*_TEXT_PREFIXES, *_NON_TEXT_PREFIXES))
+        and name not in _TEXT_TOP_LEVEL
     )
     if unused or unknown:
         raise ValueError(
@@ -292,7 +303,7 @@ def convert(model_dir: Path, output: Path) -> Path:
     blocks, params = load_blocks(model_dir)
     tokenizer_bytes = (model_dir / TOKENIZER_FILE).stat().st_size
     plans = build_inventory(blocks, tokenizer_bytes)
-    prefixes = moe_prefixes(blocks)
+    prefixes = routed_prefixes(blocks)
     with ShardReader(model_dir, INDEX_FILENAME) as reader:
         preflight(plans, blocks, reader)
         # Create-only: claim the path before the writer truncates it.

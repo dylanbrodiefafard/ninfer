@@ -46,6 +46,9 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 
 void validate_speculative_options(const SpeculativeOptions& options) {
     validate_speculative_backend(options.backend);
+    if (options.backend == SpeculativeBackend::Mtp) {
+        throw std::invalid_argument("qwen4 MTP execution is disabled; use --spec dflash or none");
+    }
     if (options.backend == SpeculativeBackend::None) {
         if (options.draft_tokens != 0 || options.adaptive_draft ||
             options.proposal_head != ProposalHead::Full || options.dflash_verify_width != 0 ||

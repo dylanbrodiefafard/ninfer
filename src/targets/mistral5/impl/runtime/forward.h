@@ -7,6 +7,14 @@
 // and whose DSA Ops read each lane's block-table row. The routed experts are made readable per MoE
 // block by the caller's ExpertResidency. Each attention block's lightning indexer selects the top
 // Geometry::index_topk positions of every query's causal prefix over the lane's paged FP8 state.
+//
+// With the MTP drafter (State::mtp()), every forward also writes the MTP head's history rows
+// (plans/mistral5-nano.md, Section 8): the row at position s is M(h[s], embed(token[s + 1])), whose
+// key, value and indexer key depend only on the head's input x0, so a history row runs the stem and
+// those projections alone. A forward over tokens at positions [p, p + T) writes the rows at
+// p - 1 .. p + T - 2 from the lane's pending hidden column and its own final normed hidden states,
+// and leaves h[p + T - 1] pending. A speculative round drafts from the pending row, verifies the
+// anchor and its drafts in one pass, and defers its commit to settle_round.
 
 #include "targets/mistral5/impl/config.h"
 #include "targets/mistral5/impl/model_view.h"
@@ -34,6 +42,23 @@ inline constexpr std::int32_t kTopLogprobs = runtime::paged_program::kTopLogprob
 
 // Whether a prefill chunk computes the head of its last column into the lane's tail logits.
 enum class ChunkTail : std::uint8_t { Skip, Capture };
+
+/**
+ * One speculative round's packet, valid until the next Forward call: per row, `width` licensed
+ * tokens (row-major, the first counts[i] valid: the accepted drafts, then the correction or bonus
+ * token), the accepted draft count, and for reported rows each licensed column's log probability
+ * and kTopLogprobs ranked alternatives (row-major by row, then column) under the unmodified
+ * distribution.
+ */
+struct SpeculativeRows {
+    std::int32_t width = 1;
+    std::span<const std::int32_t> tokens;
+    std::span<const std::int32_t> counts;
+    std::span<const std::int32_t> accepted;
+    std::span<const float> logprobs;
+    std::span<const std::int32_t> top_ids;
+    std::span<const float> top_logprobs;
+};
 
 /**
  * One sampled token per row of a sampling call, valid until the next Forward call: the token, its
@@ -92,10 +117,39 @@ public:
     /**
      * One decode round: lanes[i] (distinct open lanes, 1 <= B <= state.lanes()) appends tokens[i]
      * at its committed position and advances by one; the head of every row replaces the row's lane
-     * tail logits and stays in the logits buffer for sample().
+     * tail logits and stays in the logits buffer for sample(). Requires a State without the
+     * drafter, whose rounds go through speculate().
      */
     void decode(std::span<const std::int32_t> lanes, std::span<const std::int32_t> tokens,
                 ExpertResidency& experts);
+
+    /**
+     * One speculative round over rows lanes[i] (distinct open lanes with committed >= 1, 1 <= B <=
+     * state.lanes()), each appending anchors[i] at its committed position n_i. With k in [1,
+     * kMaxDrafts] the MTP head first drafts k tokens per row greedily from the row's pending hidden
+     * column and anchor (positions n_i - 1 .. n_i + k - 2); row i verifies the anchor and its first
+     * extents[i] drafts (extents[i] in [0,k], and n_i + extents[i] < its reservation) as columns of
+     * one pass of width k + 1, whose GDP states go to the row's snapshot slots. Acceptance
+     * (ops::speculative_accept_greedy_drafts, one-hot drafts) or, with k = 0, sampling uses
+     * configs[i] (device count and eligibility pointers, the mask applying to the first column
+     * only), the RNG keyed by n_i. The MTP history rows of the verified columns follow. Requires
+     * the drafter. Synchronizes the stream and returns the packet; the lanes do not advance until
+     * settle_round, and no other forward call may run before it.
+     */
+    [[nodiscard]] SpeculativeRows speculate(std::span<const std::int32_t> lanes,
+                                            std::span<const std::int32_t> anchors,
+                                            std::span<const ops::SamplingConfig> configs,
+                                            std::int32_t k, std::span<const std::int32_t> extents,
+                                            std::span<const std::int32_t> report,
+                                            ExpertResidency& experts);
+
+    /**
+     * Commits the pending speculative round: row i with counts[i] >= 1 (at most its packet count)
+     * keeps the effects of its first counts[i] columns: its GDP state, tail logits and pending
+     * hidden column become those after column counts[i] - 1, and it advances by counts[i]. A row
+     * with count 0 keeps its state from before the round. Enqueued on the stream.
+     */
+    void settle_round(std::span<const std::int32_t> counts);
 
     /**
      * Samples one token per row of the logits buffer's first configs.size() columns (the last
@@ -127,6 +181,9 @@ public:
     [[nodiscard]] std::size_t workspace_bytes() const noexcept { return workspace_.capacity(); }
 
 private:
+    // Whether a forward over a lane's tokens writes the MTP head's history rows.
+    enum class MtpRows : std::uint8_t { Write, Skip };
+
     struct Activations {
         Tensor token_ids;    // I32 [T]
         Tensor slots;        // I32 [T]: the tokens' positions, their DSA state slots
@@ -185,27 +242,49 @@ private:
         Tensor slots;
         // A host bound on every column's visible prefix (its position + 1).
         std::int32_t max_visible = 0;
+        // Device I32 [B]: each row's first GDP snapshot slot, where the state after column w goes
+        // to slot + w; null keeps the state in the lane slots (a one-row pass in place, or a
+        // width-1 round whose initial and snapshot slot is the lane's).
+        Tensor snapshot_bases;
+        // Device I32 [B]: each row's valid columns in [1,W]; null when all W are valid. Invalid
+        // columns leave the convolution windows unchanged.
+        Tensor valid_columns;
+        ExpertTraffic traffic = ExpertTraffic::Decode;
 
         [[nodiscard]] std::int32_t columns() const noexcept { return width * rows; }
     };
 
     // Pinned host image of a call's uploaded inputs, each field 16-byte aligned as the Ops'
-    // selector operands require: a decode round's row lanes and DSA slots, and the sampling rows'
-    // RNG positions, report flags and configurations.
+    // selector operands require: a decode round's row lanes and DSA slots, the sampling rows' RNG
+    // positions, report flags and configurations, and a speculative round's anchors, draft
+    // extents, valid columns, snapshot bases and the DSA slots of its verification columns
+    // ([W,B]), its MTP history rows ([W,B]) and its draft steps (step i's B rows at
+    // kMaxLanes * i).
     struct Ingress {
         alignas(16) std::array<std::int32_t, kMaxLanes> lanes;
         alignas(16) std::array<std::int32_t, kMaxLanes> slots;
         alignas(16) std::array<std::int32_t, kMaxLanes> positions;
         alignas(16) std::array<std::int32_t, kMaxLanes> report;
         alignas(16) std::array<ops::SamplingConfig, kMaxLanes> sampling;
+        alignas(16) std::array<std::int32_t, kMaxLanes> anchors;
+        alignas(16) std::array<std::int32_t, kMaxLanes> extents;
+        alignas(16) std::array<std::int32_t, kMaxLanes> valid_columns;
+        alignas(16) std::array<std::int32_t, kMaxLanes> snapshot_bases;
+        alignas(16) std::array<std::int32_t, kVerifyWidth * kMaxLanes> verify_slots;
+        alignas(16) std::array<std::int32_t, kVerifyWidth * kMaxLanes> history_slots;
+        alignas(16) std::array<std::int32_t, kMaxDrafts * kMaxLanes> draft_slots;
     };
 
-    // Pinned host image of a sampling call's results.
+    // Pinned host image of a sampling call's or a speculative round's results: per row and
+    // column the token and its log probability, kTopLogprobs ranked alternatives per column, and
+    // a round's licensed counts and accepted draft counts per row.
     struct Egress {
-        alignas(16) std::array<std::int32_t, kMaxLanes> tokens;
-        alignas(16) std::array<float, kMaxLanes> logprobs;
-        alignas(16) std::array<std::int32_t, kTopLogprobs * kMaxLanes> top_ids;
-        alignas(16) std::array<float, kTopLogprobs * kMaxLanes> top_logprobs;
+        alignas(16) std::array<std::int32_t, kVerifyWidth * kMaxLanes> tokens;
+        alignas(16) std::array<float, kVerifyWidth * kMaxLanes> logprobs;
+        alignas(16) std::array<std::int32_t, kTopLogprobs * kVerifyWidth * kMaxLanes> top_ids;
+        alignas(16) std::array<float, kTopLogprobs * kVerifyWidth * kMaxLanes> top_logprobs;
+        alignas(16) std::array<std::int32_t, kMaxLanes> counts;
+        alignas(16) std::array<std::int32_t, kMaxLanes> accepted;
     };
 
     // The first `count` columns of every activation.
@@ -224,19 +303,40 @@ private:
     // Checks that every id is in the vocabulary.
     static void check_tokens(std::span<const std::int32_t> tokens);
 
+    // Throws std::logic_error while a speculative round awaits settle_round.
+    void require_resolved() const;
+    // prefill() with the choice of writing the MTP history rows (score() skips them).
+    Tensor prefill_chunk(std::int32_t lane, std::span<const std::int32_t> tokens,
+                         ExpertResidency& experts, ChunkTail tail, MtpRows mtp_rows);
+
     // Embeds the pass's uploaded token ids and runs the block sequence and the final read, leaving
     // the final normed hidden states in a.hidden.
     void run_blocks(const Pass& pass, Activations& a, ExpertResidency& experts);
     void gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass& pass, Activations& a);
-    void attention_mixer(const AttentionWeights& w, std::int32_t attention_index, const Pass& pass,
-                         Activations& a);
+    // A sparse-MQA mixer over `state` reading a.x_mix: attention_append writes the pass's key,
+    // value and indexer-key rows at its slots; attention_read selects and attends, leaving the
+    // output projection in a.mixer_update.
+    void attention_append(const AttentionWeights& w, ops::DsaPagedState& state, const Pass& pass,
+                          Activations& a);
+    void attention_read(const AttentionWeights& w, const ops::DsaPagedState& state,
+                        const Pass& pass, Activations& a);
+    // The MTP head's stem for the pass's columns, hidden BF16 [H,T] and token ids I32 [T]:
+    // x0 = projection([norm_e(embed(token)); norm_h(hidden)]) into the first [H,T] of a.streams'
+    // storage, a.x_mix = attention_norm(x0), and the history rows appended at the pass's slots.
+    // Reads `hidden` before writing anything but a.embedded; leaves a.hidden and a.x_ffn untouched
+    // when they are not the inputs.
+    void mtp_stem(const Tensor& hidden, const Tensor& token_ids, const Pass& pass, Activations& a);
+    // One draft step after mtp_stem: attention, MoE and the output norm, writing the normed output
+    // BF16 [H,B] to `out` (which may be the stem's hidden input).
+    void mtp_finish(const Pass& pass, Activations& a, ExpertResidency& experts, Tensor& out);
     void relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden, Tensor& update);
     // Routes the block from the shortcut read and copies the ids to the host on the control
     // stream (ids_ready_).
     void route(const MoeWeights& w, Activations& a);
-    // Waits for the routed ids, prepares the residency and computes the routed update.
-    void routed_experts(const MoeWeights& w, std::int32_t moe_index, Activations& a,
-                        ExpertResidency& experts);
+    // Waits for the routed ids, prepares the residency for routed layer `layer` and computes the
+    // routed update.
+    void routed_experts(const MoeWeights& w, std::int32_t layer, ExpertTraffic traffic,
+                        Activations& a, ExpertResidency& experts);
     // Samples the logits buffer's first `rows` columns with the configurations, positions and
     // report flags of the uploaded Ingress, copies the results to the Egress and synchronizes.
     [[nodiscard]] SampledRows sample_uploaded(std::int32_t rows, std::int32_t purpose);
@@ -258,6 +358,19 @@ private:
     Tensor score_top_ids_;      // I32 [1, kScoreColumns]: the unused rank-1 alternatives
     Tensor score_top_logprobs_; // FP32 [1, kScoreColumns]
     Tensor row_enabled_;        // I32 [1] holding 1
+    // A speculative round's device scratch: drafts I32 [kMaxDrafts, lanes] (step i's B rows at
+    // i * B), greedy targets I32 [kVerifyWidth * lanes], the accept Op's lengths and anchors I32
+    // [lanes], and the draft steps' hidden columns BF16 [H, lanes]. Null without the drafter.
+    Tensor drafts_;
+    Tensor targets_;
+    Tensor lengths_;
+    Tensor next_anchors_;
+    Tensor mtp_in_;
+    // The pending speculative round: its width, rows and lanes, until settle_round.
+    bool round_pending_       = false;
+    std::int32_t round_width_ = 0;
+    std::array<std::int32_t, kMaxLanes> round_lanes_{};
+    std::int32_t round_rows_ = 0;
     WorkspaceArena workspace_;
     PinnedHostBuffer ingress_;
     PinnedHostBuffer egress_;

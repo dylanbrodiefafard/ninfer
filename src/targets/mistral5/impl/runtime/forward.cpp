@@ -11,8 +11,12 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/moe_route.h"
+#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/position.h"
+#include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rmsnorm.h"
+#include "ninfer/ops/sampling.h"
+#include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/token_logprobs.h"
 #include "ninfer/ops/wide_residual.h"
 
@@ -40,9 +44,11 @@ static_assert(Geometry::gdp_query_rows == kGdpKeyDim * kGdpHeads &&
 static_assert(kGdpUpdates == ops::kGdpUpdates && kGdpValueDim == ops::kGdpValueDim);
 static_assert(Geometry::dense_intermediate >= Geometry::shared_intermediate);
 static_assert(kH == ops::kDsaIndexInputDim);
-static_assert(kMaxLanes <= ops::kGdpSnapshotMaxBatch);
-static_assert(ExpertResidency::kPromotionMaxTokens >= kMaxLanes,
-              "a decode round of every lane promotes its routed records");
+static_assert(kMaxLanes <= ops::kGdpSnapshotMaxBatch && kVerifyWidth <= ops::kGdpSnapshotMaxWidth);
+static_assert(Geometry::dense_intermediate >= 2 * kH,
+              "the MTP stem stages its joined input in the dense FFN's hidden buffer");
+
+bool mtp_enabled(const State& state) noexcept { return state.mtp() == MtpExecution::Enabled; }
 
 std::int32_t checked_chunk_tokens(std::int32_t max_chunk_tokens) {
     if (max_chunk_tokens < 1 || max_chunk_tokens > Forward::kMaxChunkTokens) {
@@ -67,13 +73,15 @@ Forward::Forward(const ModelView& model, State& state, std::int32_t max_chunk_to
                  cudaStream_t stream)
     : model_(model), state_(state), stream_(stream),
       max_chunk_tokens_(checked_chunk_tokens(max_chunk_tokens)),
-      max_columns_(std::max(max_chunk_tokens_, state.lanes())),
+      max_columns_(std::max(max_chunk_tokens_, state.lanes() * kVerifyWidth)),
       workspace_(
           std::max({ops::moe_experts_workspace_capacity_bytes(kMoe, max_columns_,
                                                               ops::MoeActivationProfile::A16),
                     ops::dsa_index_select_workspace_bytes(max_columns_, state.lane_capacity()),
                     ops::dsa_selected_attention_workspace_bytes(max_columns_, Geometry::index_topk),
-                    ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, state.lanes())})),
+                    ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, state.lanes()),
+                    ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
+                        kTokenDomain, 1, kMaxDrafts, 1, state.lanes())})),
       ingress_(sizeof(Ingress)), egress_(sizeof(Egress)),
       tokens_(sizeof(std::int32_t) * static_cast<std::size_t>(max_columns_)),
       host_expert_ids_(sizeof(std::int32_t) * static_cast<std::size_t>(kMoe.top_k) *
@@ -114,16 +122,24 @@ Forward::Forward(const ModelView& model, State& state, std::int32_t max_chunk_to
     full_.latent          = allocate(DType::BF16, {kMoe.hidden, t});
     full_.latent_mixed    = allocate(DType::BF16, {kMoe.hidden, t});
     full_.latent_normed   = allocate(DType::BF16, {kMoe.hidden, t});
-    logits_         = allocate(DType::BF16, {kVocabRows, std::max(kScoreColumns, state.lanes())});
-    ingress_device_ = allocate(DType::U8, {static_cast<std::int32_t>(sizeof(Ingress))});
-    egress_device_  = allocate(DType::U8, {static_cast<std::int32_t>(sizeof(Egress))});
-    score_targets_  = allocate(DType::I32, {max_chunk_tokens_});
-    score_logprobs_ = allocate(DType::FP32, {max_chunk_tokens_});
-    score_top_ids_  = allocate(DType::I32, {1, kScoreColumns});
-    score_top_logprobs_             = allocate(DType::FP32, {1, kScoreColumns});
-    row_enabled_                    = allocate(DType::I32, {1});
+    logits_ =
+        allocate(DType::BF16, {kVocabRows, std::max(kScoreColumns, state.lanes() * kVerifyWidth)});
+    ingress_device_     = allocate(DType::U8, {static_cast<std::int32_t>(sizeof(Ingress))});
+    egress_device_      = allocate(DType::U8, {static_cast<std::int32_t>(sizeof(Egress))});
+    score_targets_      = allocate(DType::I32, {max_chunk_tokens_});
+    score_logprobs_     = allocate(DType::FP32, {max_chunk_tokens_});
+    score_top_ids_      = allocate(DType::I32, {1, kScoreColumns});
+    score_top_logprobs_ = allocate(DType::FP32, {1, kScoreColumns});
+    row_enabled_        = allocate(DType::I32, {1});
     constexpr std::int32_t kEnabled = 1;
     CUDA_CHECK(cudaMemcpy(row_enabled_.data, &kEnabled, sizeof(kEnabled), cudaMemcpyHostToDevice));
+    if (mtp_enabled(state)) {
+        drafts_       = allocate(DType::I32, {kMaxDrafts * state.lanes()});
+        targets_      = allocate(DType::I32, {kVerifyWidth * state.lanes()});
+        lengths_      = allocate(DType::I32, {state.lanes()});
+        next_anchors_ = allocate(DType::I32, {state.lanes()});
+        mtp_in_       = allocate(DType::BF16, {kH, state.lanes()});
+    }
     // The first wait_staging finds the event recorded.
     CUDA_CHECK(cudaEventRecord(uploaded_.get(), stream_));
 }
@@ -224,16 +240,17 @@ void Forward::gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass&
         ops::gated_delta_product(query, key, value, a.gdp_decay, a.gdp_beta, recurrent, a.gdp_out,
                                  stream_);
     } else {
-        // A round: every row reads and rewrites its own lane's slot (initial slot = snapshot slot
-        // = lane, W = 1).
+        // A round: every row starts from its lane's slot and writes the state after column w to
+        // its snapshot base + w (the lane's slot itself in a width-1 round without snapshots).
+        const Tensor& bases =
+            pass.snapshot_bases.data != nullptr ? pass.snapshot_bases : pass.lanes;
         Tensor conv_pool = state_.gdp_convolution_pool(gdp_index);
         const Tensor x(a.gdp_qkv.data, DType::BF16, {Geometry::gdp_conv_channels, width, rows});
         Tensor query(a.gdp_query.data, DType::BF16, {Geometry::gdp_query_rows, width, rows});
         Tensor key(a.gdp_key.data, DType::BF16, {Geometry::gdp_key_rows, width, rows});
         Tensor value(a.gdp_value.data, DType::BF16, {Geometry::gdp_value_rows, width, rows});
-        const Tensor every_column;
-        ops::causal_conv1d_silu_snapshot_split(x, w.convolution, conv_pool, every_column,
-                                               pass.lanes, pass.lanes, query, key, value, stream_);
+        ops::causal_conv1d_silu_snapshot_split(x, w.convolution, conv_pool, pass.valid_columns,
+                                               pass.lanes, bases, query, key, value, stream_);
         const std::int32_t columns = pass.columns();
         Tensor recurrent_pool      = state_.gdp_recurrent_pool(gdp_index);
         Tensor out(a.gdp_out.data, DType::BF16, {kGdpValueDim, kGdpHeads, width, rows});
@@ -243,28 +260,39 @@ void Forward::gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass&
             Tensor(a.gdp_value.data, DType::BF16, {kGdpValueDim, kGdpUpdates, kGdpHeads, columns}),
             Tensor(a.gdp_decay.data, DType::FP32, {kGdpHeads, width, rows}),
             Tensor(a.gdp_beta.data, DType::FP32, {kGdpUpdates, kGdpHeads, columns}), recurrent_pool,
-            pass.lanes, pass.lanes, out, stream_);
+            pass.lanes, bases, out, stream_);
     }
     ops::gdp_gated_norm(a.gdp_out, a.gdp_projection, w.output_norm, a.gdp_normed, stream_);
     ops::linear(a.gdp_normed, w.output, a.mixer_update, stream_);
 }
 
-void Forward::attention_mixer(const AttentionWeights& w, std::int32_t attention_index,
-                              const Pass& pass, Activations& a) {
-    ops::DsaPagedState& state     = state_.dsa(attention_index);
+void Forward::attention_append(const AttentionWeights& w, ops::DsaPagedState& state,
+                               const Pass& pass, Activations& a) {
+    const IndexerWeights& indexer = w.indexer;
+    ops::linear(a.x_mix, w.key_value, a.attention_kv, stream_);
+    // key_weights holds the indexer key rows, then the head-weight rows dsa_index_select applies.
+    const Tensor key_rows(indexer.key_weights.data, DType::BF16, {kH, Geometry::indexer_key_dim});
+    ops::bf16_projection(a.x_mix, key_rows, a.index_key, stream_);
+    // The DSA Ops take W columns of B rows.
+    const std::int32_t width = pass.width;
+    const std::int32_t rows  = pass.rows;
+    ops::dsa_state_append(
+        Tensor(a.attention_kv.data, DType::BF16, {Geometry::attention_kv_rows, width, rows}),
+        Tensor(a.index_key.data, DType::BF16, {ops::kDsaIndexHeadDim, width, rows}),
+        indexer.key_norm, indexer.key_norm_bias, pass.slots, pass.lanes, state, stream_);
+}
+
+void Forward::attention_read(const AttentionWeights& w, const ops::DsaPagedState& state,
+                             const Pass& pass, Activations& a) {
     const IndexerWeights& indexer = w.indexer;
     const std::int32_t t          = pass.columns();
     const std::int32_t width      = pass.width;
     const std::int32_t rows       = pass.rows;
     Tensor query(a.attention_query.data, DType::BF16, {Geometry::attention_query_rows, t});
     ops::linear(a.x_mix, w.query, query, stream_);
-    ops::linear(a.x_mix, w.key_value, a.attention_kv, stream_);
-    // key_weights holds the indexer key rows, then the head-weight rows dsa_index_select applies.
-    const Tensor key_rows(indexer.key_weights.data, DType::BF16, {kH, Geometry::indexer_key_dim});
     const Tensor head_rows(static_cast<std::uint16_t*>(indexer.key_weights.data) +
                                static_cast<std::size_t>(Geometry::indexer_key_dim) * kH,
                            DType::BF16, {kH, ops::kDsaIndexHeads});
-    ops::bf16_projection(a.x_mix, key_rows, a.index_key, stream_);
     // Selection reads the indexer query only once some prefix exceeds the top-k.
     if (pass.max_visible > Geometry::index_topk) {
         ops::layer_norm(a.x_mix, indexer.query_norm, indexer.query_norm_bias, kIndexNormEps,
@@ -272,21 +300,15 @@ void Forward::attention_mixer(const AttentionWeights& w, std::int32_t attention_
         Tensor index_query(a.index_query.data, DType::BF16, {Geometry::indexer_query_rows, t});
         ops::linear(a.index_normed, indexer.query, index_query, stream_);
     }
-    // The DSA Ops take W columns of B rows.
-    const auto packed = [width, rows](const Tensor& full, std::int32_t lead) {
-        return Tensor(full.data, full.dtype, {lead, width, rows});
-    };
-    ops::dsa_state_append(packed(a.attention_kv, Geometry::attention_kv_rows),
-                          packed(a.index_key, ops::kDsaIndexHeadDim), indexer.key_norm,
-                          indexer.key_norm_bias, pass.slots, pass.lanes, state, stream_);
-    Tensor selected_ids = packed(a.selected_ids, Geometry::index_topk);
+    Tensor selected_ids(a.selected_ids.data, DType::I32, {Geometry::index_topk, width, rows});
     Tensor selected_count(a.selected_count.data, DType::I32, {width, rows});
     {
         const WorkspaceArena::Scope scope = workspace_.scope();
         ops::dsa_index_select(Tensor(a.index_query.data, DType::BF16,
                                      {ops::kDsaIndexHeadDim, ops::kDsaIndexHeads, width, rows}),
-                              packed(a.x_mix, kH), head_rows, state, pass.slots, pass.lanes,
-                              pass.max_visible, selected_ids, selected_count, workspace_, stream_);
+                              Tensor(a.x_mix.data, DType::BF16, {kH, width, rows}), head_rows,
+                              state, pass.slots, pass.lanes, pass.max_visible, selected_ids,
+                              selected_count, workspace_, stream_);
     }
     Tensor heads(a.attention_out.data, DType::BF16,
                  {ops::kDsaHeadDim, ops::kDsaQueryHeads, width, rows});
@@ -323,14 +345,14 @@ void Forward::route(const MoeWeights& w, Activations& a) {
     ops::linear(a.x_shortcut, w.latent_down, a.latent, stream_);
 }
 
-void Forward::routed_experts(const MoeWeights& w, std::int32_t moe_index, Activations& a,
-                             ExpertResidency& experts) {
+void Forward::routed_experts(const MoeWeights& w, std::int32_t layer, ExpertTraffic traffic,
+                             Activations& a, ExpertResidency& experts) {
     const std::int32_t t = a.latent.ne[1];
     CUDA_CHECK(cudaEventSynchronize(ids_ready_.get()));
     const std::span<const std::int32_t> ids(
         static_cast<const std::int32_t*>(host_expert_ids_.data()),
         static_cast<std::size_t>(kMoe.top_k) * static_cast<std::size_t>(t));
-    const PreparedExperts prepared = experts.prepare(moe_index, ids, t, stream_, control_.get());
+    const PreparedExperts prepared = experts.prepare(layer, ids, traffic, stream_, control_.get());
     const ops::MoeExpertBank bank{
         .expert_table         = prepared.table,
         .matrix_scales        = w.matrix_scales,
@@ -348,6 +370,51 @@ void Forward::routed_experts(const MoeWeights& w, std::int32_t moe_index, Activa
     ops::rmsnorm(a.latent_mixed, w.latent_norm, Geometry::norm_eps, false, a.latent_normed,
                  stream_);
     ops::linear(a.latent_normed, w.latent_up, a.routed, stream_);
+}
+
+void Forward::mtp_stem(const Tensor& hidden, const Tensor& token_ids, const Pass& pass,
+                       Activations& a) {
+    const MtpWeights& w  = model_.mtp;
+    const std::int32_t t = pass.columns();
+    // norm_h reads the hidden input first: the draft steps feed their output back through it.
+    ops::rmsnorm(hidden, w.hidden_norm, Geometry::norm_eps, false, a.ffn_update, stream_);
+    ops::embedding(token_ids, model_.embedding, a.embedded, stream_);
+    ops::rmsnorm(a.embedded, w.embedding_norm, Geometry::norm_eps, false, a.mixer_update, stream_);
+    // The projection reads [norm_e(e) ; norm_h(h)] per column: two pitched copies interleave the
+    // halves into the dense FFN hidden buffer, free outside an FFN.
+    const std::size_t half = static_cast<std::size_t>(kH) * sizeof(std::uint16_t);
+    Tensor joined(a.dense_hidden.data, DType::BF16, {2 * kH, t});
+    auto* rows = static_cast<std::byte*>(joined.data);
+    CUDA_CHECK(cudaMemcpy2DAsync(rows, 2 * half, a.mixer_update.data, half, half,
+                                 static_cast<std::size_t>(t), cudaMemcpyDeviceToDevice, stream_));
+    CUDA_CHECK(cudaMemcpy2DAsync(rows + half, 2 * half, a.ffn_update.data, half, half,
+                                 static_cast<std::size_t>(t), cudaMemcpyDeviceToDevice, stream_));
+    // x0 lives in the stream buffer, unused outside the trunk's blocks.
+    Tensor x0(a.streams.data, DType::BF16, {kH, t});
+    ops::linear(joined, w.projection, x0, stream_);
+    ops::rmsnorm(x0, w.attention_norm, Geometry::norm_eps, false, a.x_mix, stream_);
+    attention_append(w.attention, state_.mtp_dsa(), pass, a);
+}
+
+void Forward::mtp_finish(const Pass& pass, Activations& a, ExpertResidency& experts, Tensor& out) {
+    const MtpWeights& w  = model_.mtp;
+    const std::int32_t t = pass.columns();
+    const Tensor x0(a.streams.data, DType::BF16, {kH, t});
+    // The routed experts read the pre-attention residual x0 (the shortcut, spec Section 6), so
+    // routing runs first and the routed ids' transfer overlaps the attention.
+    ops::rmsnorm(x0, w.shortcut_norm, Geometry::norm_eps, false, a.x_shortcut, stream_);
+    route(w.moe, a);
+    attention_read(w.attention, state_.mtp_dsa(), pass, a);
+    Tensor r1(static_cast<std::uint16_t*>(a.streams.data) + static_cast<std::size_t>(kH) * t,
+              DType::BF16, {kH, t});
+    CUDA_CHECK(cudaMemcpyAsync(r1.data, x0.data, x0.bytes(), cudaMemcpyDeviceToDevice, stream_));
+    ops::residual_add(a.mixer_update, r1, stream_);
+    ops::rmsnorm(r1, w.ffn_norm, Geometry::norm_eps, false, a.x_ffn, stream_);
+    relu_ffn(w.moe.shared, a.x_ffn, a.dense_hidden, a.ffn_update);
+    routed_experts(w.moe, Geometry::mtp_routed_layer, ExpertTraffic::Decode, a, experts);
+    ops::residual_add(a.routed, r1, stream_);
+    ops::residual_add(a.ffn_update, r1, stream_);
+    ops::rmsnorm(r1, w.output_norm, Geometry::norm_eps, false, out, stream_);
 }
 
 void Forward::run_blocks(const Pass& pass, Activations& a, ExpertResidency& experts) {
@@ -369,7 +436,9 @@ void Forward::run_blocks(const Pass& pass, Activations& a, ExpertResidency& expe
             route(w.moe, a);
         }
         if (Geometry::is_attention(block)) {
-            attention_mixer(w.attention, attention_index++, pass, a);
+            ops::DsaPagedState& dsa = state_.dsa(attention_index++);
+            attention_append(w.attention, dsa, pass, a);
+            attention_read(w.attention, dsa, pass, a);
         } else {
             gdp_mixer(w.gdp, gdp_index++, pass, a);
         }
@@ -383,7 +452,7 @@ void Forward::run_blocks(const Pass& pass, Activations& a, ExpertResidency& expe
                                      w.ffn_write.retention_logits, a.streams, stream_);
         } else {
             relu_ffn(w.moe.shared, a.x_ffn, a.dense_hidden, a.ffn_update);
-            routed_experts(w.moe, moe_index++, a, experts);
+            routed_experts(w.moe, moe_index++, pass.traffic, a, experts);
             ops::wide_residual_write(a.streams, a.routed, a.ffn_update, w.ffn_write.write_logits,
                                      w.ffn_write.retention_logits, a.streams, stream_);
         }
@@ -392,8 +461,20 @@ void Forward::run_blocks(const Pass& pass, Activations& a, ExpertResidency& expe
                             stream_);
 }
 
+void Forward::require_resolved() const {
+    if (round_pending_) {
+        throw std::logic_error("mistral5 forward: a speculative round awaits settle_round");
+    }
+}
+
 Tensor Forward::prefill(std::int32_t lane, std::span<const std::int32_t> tokens,
                         ExpertResidency& experts, ChunkTail tail) {
+    return prefill_chunk(lane, tokens, experts, tail, MtpRows::Write);
+}
+
+Tensor Forward::prefill_chunk(std::int32_t lane, std::span<const std::int32_t> tokens,
+                              ExpertResidency& experts, ChunkTail tail, MtpRows mtp_rows) {
+    require_resolved();
     const auto t = static_cast<std::int64_t>(tokens.size());
     if (t < 1 || t > max_chunk_tokens_) {
         throw std::invalid_argument("mistral5 forward: a prefill chunk of " + std::to_string(t) +
@@ -411,23 +492,67 @@ Tensor Forward::prefill(std::int32_t lane, std::span<const std::int32_t> tokens,
     upload(columns_count);
     Activations a = columns(columns_count);
     ops::fill_i32_positions(a.slots, first, stream_);
-    const Pass pass{.width       = columns_count,
-                    .rows        = 1,
-                    .lane        = lane,
-                    .lanes       = state_.lane_id(lane),
-                    .slots       = a.slots,
-                    .max_visible = first + columns_count};
+    const Pass pass{.width          = columns_count,
+                    .rows           = 1,
+                    .lane           = lane,
+                    .lanes          = state_.lane_id(lane),
+                    .slots          = a.slots,
+                    .max_visible    = first + columns_count,
+                    .snapshot_bases = {},
+                    .valid_columns  = {},
+                    .traffic        = ExpertTraffic::Prefill};
     run_blocks(pass, a, experts);
     state_.advance(lane, columns_count);
     if (tail == ChunkTail::Capture) {
         Tensor logits = state_.tail_logits(lane);
         ops::bf16_projection(a.hidden.slice(1, columns_count - 1, 1), model_.head, logits, stream_);
     }
+    if (mtp_enabled(state_) && mtp_rows == MtpRows::Write) {
+        // History rows at first - 1 .. first + T - 2: column j pairs token j with the hidden
+        // state of the position before it, the lane's pending column for j = 0 (none at first =
+        // 0, whose column is padding).
+        const Tensor pending           = state_.mtp_hidden(lane);
+        const std::size_t column_bytes = pending.bytes();
+        auto* inputs                   = static_cast<std::byte*>(a.x_ffn.data);
+        if (first > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(inputs, pending.data, column_bytes, cudaMemcpyDeviceToDevice,
+                                       stream_));
+            ops::fill_i32_positions(a.slots, first - 1, stream_);
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(a.slots.data, 0xff, sizeof(std::int32_t), stream_));
+            if (columns_count > 1) {
+                Tensor rest = a.slots.slice(0, 1, columns_count - 1);
+                ops::fill_i32_positions(rest, 0, stream_);
+            }
+        }
+        if (columns_count > 1) {
+            CUDA_CHECK(cudaMemcpyAsync(inputs + column_bytes, a.hidden.data,
+                                       column_bytes * static_cast<std::size_t>(columns_count - 1),
+                                       cudaMemcpyDeviceToDevice, stream_));
+        }
+        const Pass history{.width          = columns_count,
+                           .rows           = 1,
+                           .lane           = lane,
+                           .lanes          = state_.lane_id(lane),
+                           .slots          = a.slots,
+                           .max_visible    = first + columns_count,
+                           .snapshot_bases = {},
+                           .valid_columns  = {},
+                           .traffic        = ExpertTraffic::Prefill};
+        mtp_stem(a.x_ffn, a.token_ids, history, a);
+        CUDA_CHECK(cudaMemcpyAsync(pending.data, a.hidden.slice(1, columns_count - 1, 1).data,
+                                   column_bytes, cudaMemcpyDeviceToDevice, stream_));
+    }
     return a.hidden;
 }
 
 void Forward::decode(std::span<const std::int32_t> lanes, std::span<const std::int32_t> tokens,
                      ExpertResidency& experts) {
+    require_resolved();
+    if (mtp_enabled(state_)) {
+        throw std::logic_error(
+            "mistral5 forward: rounds with the MTP drafter go through speculate");
+    }
     const auto rows = static_cast<std::int32_t>(lanes.size());
     if (rows < 1 || rows > state_.lanes() || tokens.size() != lanes.size()) {
         throw std::invalid_argument("mistral5 forward: a decode round needs 1 to " +
@@ -458,7 +583,10 @@ void Forward::decode(std::span<const std::int32_t> lanes, std::span<const std::i
                     .lane        = rows == 1 ? lanes.front() : -1,
                     .lanes       = ingress_field(offsetof(Ingress, lanes), DType::I32, {rows}),
                     .slots       = ingress_field(offsetof(Ingress, slots), DType::I32, {1, rows}),
-                    .max_visible = max_visible};
+                    .max_visible = max_visible,
+                    .snapshot_bases = {},
+                    .valid_columns  = {},
+                    .traffic        = ExpertTraffic::Decode};
     run_blocks(pass, a, experts);
     for (const std::int32_t lane : lanes) { state_.advance(lane, 1); }
     Tensor logits = logits_.slice(1, 0, rows);
@@ -468,6 +596,263 @@ void Forward::decode(std::span<const std::int32_t> lanes, std::span<const std::i
         CUDA_CHECK(cudaMemcpyAsync(tail.data, logits.slice(1, row, 1).data, tail.bytes(),
                                    cudaMemcpyDeviceToDevice, stream_));
     }
+}
+
+SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
+                                   std::span<const std::int32_t> anchors,
+                                   std::span<const ops::SamplingConfig> configs, std::int32_t k,
+                                   std::span<const std::int32_t> extents,
+                                   std::span<const std::int32_t> report, ExpertResidency& experts) {
+    require_resolved();
+    const auto rows = static_cast<std::int32_t>(lanes.size());
+    if (!mtp_enabled(state_) || rows < 1 || rows > state_.lanes() || k < 0 || k > kMaxDrafts ||
+        anchors.size() != lanes.size() || configs.size() != lanes.size() ||
+        extents.size() != lanes.size() || report.size() != lanes.size()) {
+        throw std::invalid_argument("mistral5 forward: a speculative round needs the drafter, 1 "
+                                    "to " +
+                                    std::to_string(state_.lanes()) +
+                                    " consistent rows and at most " + std::to_string(kMaxDrafts) +
+                                    " drafts");
+    }
+    check_tokens(anchors);
+    const std::int32_t width = k + 1;
+    wait_staging();
+    Ingress& in                 = ingress();
+    std::int32_t verify_visible = 0;
+    std::int32_t draft_visible  = 0;
+    for (std::int32_t row = 0; row < rows; ++row) {
+        const auto r            = static_cast<std::size_t>(row);
+        const std::int32_t lane = lanes[r];
+        if (std::find(lanes.begin(), lanes.begin() + row, lane) != lanes.begin() + row) {
+            throw std::invalid_argument("mistral5 forward: a speculative round repeats a lane");
+        }
+        const std::int32_t position = state_.committed(lane);
+        const std::int32_t extent   = extents[r];
+        if (position < 1 || extent < 0 || extent > k ||
+            position + extent >= state_.reserved_tokens(lane)) {
+            throw std::invalid_argument("mistral5 forward: a speculative row has no pending MTP "
+                                        "row or exceeds its reservation");
+        }
+        in.lanes.at(r)          = lane;
+        in.anchors.at(r)        = anchors[r];
+        in.extents.at(r)        = extent;
+        in.valid_columns.at(r)  = extent + 1;
+        in.snapshot_bases.at(r) = state_.snapshot_slot(lane, 0);
+        in.positions.at(r)      = position;
+        in.report.at(r)         = report[r];
+        in.sampling.at(r)       = configs[r];
+        for (std::int32_t column = 0; column < width; ++column) {
+            const std::size_t c =
+                r * static_cast<std::size_t>(width) + static_cast<std::size_t>(column);
+            // Verification column j appends token j at n + j; history column j writes the MTP row
+            // at n - 1 + j, column 0 being the draft phase's seed row when there is one.
+            in.verify_slots.at(c) = column <= extent ? position + column : -1;
+            in.history_slots.at(c) =
+                column > extent || (column == 0 && k > 0) ? -1 : position - 1 + column;
+        }
+        // Draft step i writes the MTP row at n - 1 + i; steps past the row's extent are padding,
+        // but the seed row (step 0) is always written.
+        for (std::int32_t step = 0; step < k; ++step) {
+            in.draft_slots.at(static_cast<std::size_t>(step) * kMaxLanes + r) =
+                step == 0 || step < extent ? position - 1 + step : -1;
+        }
+        verify_visible = std::max(verify_visible, position + extent + 1);
+        draft_visible  = std::max(draft_visible, position + k - 1);
+    }
+    upload(0);
+    const Tensor row_lanes   = ingress_field(offsetof(Ingress, lanes), DType::I32, {rows});
+    const Tensor row_anchors = ingress_field(offsetof(Ingress, anchors), DType::I32, {rows});
+    const Tensor row_extents = ingress_field(offsetof(Ingress, extents), DType::I32, {rows});
+    const auto* sampling     = reinterpret_cast<const ops::SamplingConfig*>(
+        static_cast<const std::byte*>(ingress_device_.data) + offsetof(Ingress, sampling));
+    const std::int32_t columns_count = width * rows;
+
+    // Draft phase: step 0 runs the pending row with the anchor (the seed row), step i the previous
+    // step's normed output with its draft; each draft is the argmax of the BF16 head.
+    Tensor drafts(drafts_.data, DType::I32, {std::max(k, 1), rows});
+    if (k > 0) {
+        Activations d = columns(rows);
+        Tensor inputs = mtp_in_.slice(1, 0, rows);
+        for (std::int32_t row = 0; row < rows; ++row) {
+            const Tensor pending = state_.mtp_hidden(lanes[static_cast<std::size_t>(row)]);
+            CUDA_CHECK(cudaMemcpyAsync(inputs.slice(1, row, 1).data, pending.data, pending.bytes(),
+                                       cudaMemcpyDeviceToDevice, stream_));
+        }
+        for (std::int32_t step = 0; step < k; ++step) {
+            const Pass pass{
+                .width          = 1,
+                .rows           = rows,
+                .lane           = -1,
+                .lanes          = row_lanes,
+                .slots          = ingress_field(offsetof(Ingress, draft_slots) +
+                                                    sizeof(std::int32_t) *
+                                                        static_cast<std::size_t>(step * kMaxLanes),
+                                                DType::I32, {1, rows}),
+                .max_visible    = draft_visible,
+                .snapshot_bases = {},
+                .valid_columns  = {},
+                .traffic        = ExpertTraffic::Decode,
+            };
+            const Tensor tokens = step == 0
+                                      ? row_anchors
+                                      : Tensor(static_cast<std::int32_t*>(drafts.data) +
+                                                   static_cast<std::ptrdiff_t>(step - 1) * rows,
+                                               DType::I32, {rows});
+            mtp_stem(inputs, tokens, pass, d);
+            mtp_finish(pass, d, experts, inputs);
+            Tensor logits = logits_.slice(1, 0, rows);
+            ops::bf16_projection(inputs, model_.head, logits, stream_);
+            Tensor out(static_cast<std::int32_t*>(drafts.data) +
+                           static_cast<std::ptrdiff_t>(step) * rows,
+                       DType::I32, {rows});
+            ops::argmax(logits, out, kTokenDomain, stream_);
+        }
+    }
+
+    // Verification: the anchor and its drafts as `width` columns per row.
+    Activations a = columns(columns_count);
+    Tensor ids    = a.token_ids.view({width, rows});
+    if (k > 0) {
+        ops::speculative_prepare_verify_ids(row_anchors, drafts, row_extents, ids, stream_);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(ids.data, row_anchors.data, row_anchors.bytes(),
+                                   cudaMemcpyDeviceToDevice, stream_));
+    }
+    const Pass verify{
+        .width          = width,
+        .rows           = rows,
+        .lane           = -1,
+        .lanes          = row_lanes,
+        .slots          = ingress_field(offsetof(Ingress, verify_slots), DType::I32, {width, rows}),
+        .max_visible    = verify_visible,
+        .snapshot_bases = ingress_field(offsetof(Ingress, snapshot_bases), DType::I32, {rows}),
+        .valid_columns  = ingress_field(offsetof(Ingress, valid_columns), DType::I32, {rows}),
+        .traffic        = ExpertTraffic::Decode,
+    };
+    run_blocks(verify, a, experts);
+    Tensor logits = logits_.slice(1, 0, columns_count);
+    ops::bf16_projection(a.hidden, model_.head, logits, stream_);
+
+    Tensor licensed        = egress_field(offsetof(Egress, tokens), DType::I32, {width, rows});
+    Tensor counts          = egress_field(offsetof(Egress, counts), DType::I32, {rows});
+    Tensor accepted        = egress_field(offsetof(Egress, accepted), DType::I32, {rows});
+    const Tensor positions = ingress_field(offsetof(Ingress, positions), DType::I32, {rows});
+    if (k > 0) {
+        Tensor targets(targets_.data, DType::I32, {columns_count});
+        ops::argmax(logits, targets, kTokenDomain, sampling, width, stream_);
+        Tensor lengths(lengths_.data, DType::I32, {rows});
+        Tensor next_anchors(next_anchors_.data, DType::I32, {rows});
+        CUDA_CHECK(cudaMemcpyAsync(lengths.data, positions.data, positions.bytes(),
+                                   cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(next_anchors.data, row_anchors.data, row_anchors.bytes(),
+                                   cudaMemcpyDeviceToDevice, stream_));
+        const WorkspaceArena::Scope scope = workspace_.scope();
+        ops::speculative_accept_greedy_drafts(
+            targets.view({width, rows}), logits.view({kVocabRows, width, rows}), drafts,
+            row_extents, lengths, next_anchors, licensed, counts, accepted, kTokenDomain, sampling,
+            workspace_, stream_);
+    } else {
+        Tensor sampled = licensed.view({rows});
+        {
+            const WorkspaceArena::Scope scope = workspace_.scope();
+            ops::sample(logits, sampled, kTokenDomain, sampling, positions,
+                        ops::kSamplePurposeDecode, workspace_, stream_);
+        }
+        const Tensor one = ingress_field(offsetof(Ingress, valid_columns), DType::I32, {rows});
+        CUDA_CHECK(
+            cudaMemcpyAsync(counts.data, one.data, one.bytes(), cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemsetAsync(accepted.data, 0, accepted.bytes(), stream_));
+    }
+    // The log probabilities of the unmodified distribution: no temperature, penalty or mask.
+    const Tensor enabled = ingress_field(offsetof(Ingress, report), DType::I32, {rows});
+    Tensor logprobs      = egress_field(offsetof(Egress, logprobs), DType::FP32, {width, rows});
+    Tensor top_ids =
+        egress_field(offsetof(Egress, top_ids), DType::I32, {kTopLogprobs, width, rows});
+    Tensor top_logprobs =
+        egress_field(offsetof(Egress, top_logprobs), DType::FP32, {kTopLogprobs, width, rows});
+    ops::token_logprobs(logits.view({kVocabRows, width, rows}), licensed, enabled, &counts, nullptr,
+                        kTokenDomain, logprobs, top_ids, top_logprobs, stream_);
+
+    // History rows of the verified columns: column j of row b pairs token j with the hidden state
+    // of the column before it, the lane's pending column for j = 0. Rows past the accepted length
+    // lie beyond the frontier and are rewritten before they become visible.
+    auto* inputs                   = static_cast<std::byte*>(a.x_ffn.data);
+    const std::size_t column_bytes = static_cast<std::size_t>(kH) * sizeof(std::uint16_t);
+    for (std::int32_t row = 0; row < rows; ++row) {
+        const std::size_t first = static_cast<std::size_t>(row) * static_cast<std::size_t>(width);
+        const Tensor pending    = state_.mtp_hidden(lanes[static_cast<std::size_t>(row)]);
+        CUDA_CHECK(cudaMemcpyAsync(inputs + first * column_bytes, pending.data, column_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+        if (width > 1) {
+            CUDA_CHECK(
+                cudaMemcpyAsync(inputs + (first + 1) * column_bytes,
+                                static_cast<const std::byte*>(a.hidden.data) + first * column_bytes,
+                                column_bytes * static_cast<std::size_t>(width - 1),
+                                cudaMemcpyDeviceToDevice, stream_));
+        }
+    }
+    const Pass history{
+        .width       = width,
+        .rows        = rows,
+        .lane        = -1,
+        .lanes       = row_lanes,
+        .slots       = ingress_field(offsetof(Ingress, history_slots), DType::I32, {width, rows}),
+        .max_visible = verify_visible,
+        .snapshot_bases = {},
+        .valid_columns  = {},
+        .traffic        = ExpertTraffic::Decode,
+    };
+    mtp_stem(a.x_ffn, a.token_ids, history, a);
+
+    CUDA_CHECK(cudaMemcpyAsync(egress_.data(), egress_device_.data, sizeof(Egress),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    round_pending_ = true;
+    round_width_   = width;
+    round_rows_    = rows;
+    std::copy(lanes.begin(), lanes.end(), round_lanes_.begin());
+    const auto& out          = *static_cast<const Egress*>(egress_.data());
+    const auto count         = static_cast<std::size_t>(rows);
+    const auto licensed_size = count * static_cast<std::size_t>(width);
+    const auto ranked        = licensed_size * static_cast<std::size_t>(kTopLogprobs);
+    return SpeculativeRows{
+        .width        = width,
+        .tokens       = std::span<const std::int32_t>(out.tokens.data(), licensed_size),
+        .counts       = std::span<const std::int32_t>(out.counts.data(), count),
+        .accepted     = std::span<const std::int32_t>(out.accepted.data(), count),
+        .logprobs     = std::span<const float>(out.logprobs.data(), licensed_size),
+        .top_ids      = std::span<const std::int32_t>(out.top_ids.data(), ranked),
+        .top_logprobs = std::span<const float>(out.top_logprobs.data(), ranked),
+    };
+}
+
+void Forward::settle_round(std::span<const std::int32_t> counts) {
+    if (!round_pending_ || counts.size() != static_cast<std::size_t>(round_rows_)) {
+        throw std::logic_error("mistral5 forward: the settlement does not match a pending round");
+    }
+    const auto& packet = *static_cast<const Egress*>(egress_.data());
+    for (std::size_t row = 0; row < counts.size(); ++row) {
+        if (counts[row] < 0 || counts[row] > packet.counts.at(row)) {
+            throw std::invalid_argument("mistral5 forward: a settlement exceeds its packet");
+        }
+    }
+    const std::size_t column_bytes = static_cast<std::size_t>(kH) * sizeof(std::uint16_t);
+    for (std::int32_t row = 0; row < round_rows_; ++row) {
+        const std::int32_t count = counts[static_cast<std::size_t>(row)];
+        if (count == 0) { continue; }
+        const std::int32_t lane   = round_lanes_.at(static_cast<std::size_t>(row));
+        const std::int32_t column = row * round_width_ + count - 1;
+        state_.settle_snapshot(lane, count - 1, stream_);
+        const Tensor tail = state_.tail_logits(lane);
+        CUDA_CHECK(cudaMemcpyAsync(tail.data, logits_.slice(1, column, 1).data, tail.bytes(),
+                                   cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(state_.mtp_hidden(lane).data,
+                                   static_cast<const std::byte*>(full_.hidden.data) +
+                                       static_cast<std::size_t>(column) * column_bytes,
+                                   column_bytes, cudaMemcpyDeviceToDevice, stream_));
+        state_.advance(lane, count);
+    }
+    round_pending_ = false;
 }
 
 SampledRows Forward::sample_uploaded(std::int32_t rows, std::int32_t purpose) {
@@ -506,6 +891,7 @@ SampledRows Forward::sample_uploaded(std::int32_t rows, std::int32_t purpose) {
 SampledRows Forward::sample(std::span<const ops::SamplingConfig> configs,
                             std::span<const std::int32_t> positions,
                             std::span<const std::int32_t> report, std::int32_t purpose) {
+    require_resolved();
     const auto rows = static_cast<std::int32_t>(configs.size());
     if (rows < 1 || rows > state_.lanes() || positions.size() != configs.size() ||
         report.size() != configs.size()) {
@@ -547,7 +933,8 @@ std::vector<float> Forward::score(std::int32_t lane, std::span<const std::int32_
          begin += static_cast<std::size_t>(max_chunk_tokens_)) {
         const std::size_t count =
             std::min(inputs.size() - begin, static_cast<std::size_t>(max_chunk_tokens_));
-        const Tensor hidden = prefill(lane, inputs.subspan(begin, count), experts, ChunkTail::Skip);
+        const Tensor hidden = prefill_chunk(lane, inputs.subspan(begin, count), experts,
+                                            ChunkTail::Skip, MtpRows::Skip);
         // A pageable source: the copy has read it when the call returns.
         CUDA_CHECK(cudaMemcpyAsync(score_targets_.data, tokens.data() + begin + 1,
                                    count * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream_));

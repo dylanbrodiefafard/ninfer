@@ -7,6 +7,8 @@
 //                 anchors restored from the RAM tier;
 //   --disk-tiers  the same restored from the SSD tier;
 //   --live-tiers  live RAM suspension of a sampled request resumed on another lane.
+// A second argument, --mtp, runs the mode with the MTP drafter (adaptive K0-3, the CLI default;
+// the live-tier mode drafts a fixed K3 so its two runs draft alike).
 // Each Engine places about 23 GiB of routed experts in VRAM and pins kExpertRamBytes of host
 // memory; the rest is read from the artifact.
 
@@ -15,6 +17,7 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "targets/mistral5_nano/impl/load/binder.h"
+#include "targets/startup_options.h"
 #include <ninfer/targets/mistral5_nano/package.h>
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 
@@ -40,6 +43,9 @@ using Tokens = std::vector<ninfer::TokenId>;
 using Clock  = std::chrono::steady_clock;
 
 constexpr std::uint64_t kExpertRamBytes = std::uint64_t{8} << 30;
+
+// Whether the run's Engines draft with the MTP head (the --mtp argument).
+bool g_mtp = false;
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -75,6 +81,12 @@ ninfer::EngineOptions engine_options(const std::filesystem::path& artifact, std:
     options.max_concurrency           = lanes;
     options.max_context               = context;
     options.kv_capacity               = ninfer::KvCapacityPolicy::explicit_capacity(kv_tokens);
+    if (g_mtp) {
+        options.speculative.backend = ninfer::SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens =
+            static_cast<std::uint32_t>(ninfer::targets::kMistral5NanoDraftCeiling);
+        options.speculative.adaptive_draft = true;
+    }
     return options;
 }
 
@@ -403,15 +415,19 @@ void tier_suite(const std::filesystem::path& artifact, bool disk) {
 
 // --live-tiers ------------------------------------------------------------------------------
 
-// A sampled request suspended to RAM after 8 of 16 tokens and resumed on another lane produces
-// the same 16 tokens as an uninterrupted run with the same windows.
+// A sampled request suspended to RAM after 8 of 16 tokens (at the first round boundary past them,
+// with the drafter) and resumed on another lane produces the same 16 tokens as an uninterrupted
+// run with the same windows. The drafter drafts a fixed count, since the adaptive picker's
+// Engine-wide evidence differs between the runs and the tokens a sampled round draws depend on
+// its draft count.
 void live_tier_suite(const std::filesystem::path& artifact) {
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(artifact);
     const nano::LoadedModel model(reader, device);
-    const auto frontend           = nano::Package::make_frontend(model);
-    auto options                  = engine_options(artifact, 2, 1024, 2048);
-    options.kv_ram_capacity_bytes = std::size_t{1024} << 20;
+    const auto frontend                = nano::Package::make_frontend(model);
+    auto options                       = engine_options(artifact, 2, 1024, 2048);
+    options.kv_ram_capacity_bytes      = std::size_t{1024} << 20;
+    options.speculative.adaptive_draft = false;
     nano::EngineProgram program(model, options, device,
                                 nano::EngineProgram::start_host_arenas(options, device));
     constexpr std::uint64_t owner = 71;
@@ -435,16 +451,22 @@ void live_tier_suite(const std::filesystem::path& artifact) {
         Tokens result{first.round.tokens.front()};
         program.resolve_prefill_lane(0, false);
         std::uint32_t lane = 0;
-        for (std::uint32_t produced = 1; produced < 16; ++produced) {
-            if (produced == 4) {
+        bool grown         = false;
+        bool suspended     = false;
+        auto produced      = static_cast<std::uint32_t>(result.size());
+        while (produced < 16) {
+            if (!grown && produced >= 4) {
                 require(program.grant_window(lane, program.plan_window(lane, 12)),
                         "window growth failed");
+                grown = true;
             }
-            if (produced == 8 && !suspend) {
+            if (!suspended && produced >= 8 && !suspend) {
                 require(program.grant_window(lane, program.plan_window(lane, 16)),
                         "matched live window growth failed");
+                suspended = true;
             }
-            if (produced == 8 && suspend) {
+            if (!suspended && produced >= 8 && suspend) {
+                suspended         = true;
                 const auto window = program.plan_window(lane, 16);
                 require(program.reserve_suspension_credit(owner, window.suspension_bytes),
                         "live RAM credit failed");
@@ -477,9 +499,11 @@ void live_tier_suite(const std::filesystem::path& artifact) {
             const std::array<std::uint32_t, 1> lanes{lane};
             const std::array<ninfer::runtime::RoundBudget, 1> budget{{{16U - produced}}};
             const auto round = program.decode_batch(lanes, budget);
-            result.push_back(round.tokens.front());
-            const std::array<std::uint32_t, 1> accepted{1};
-            const std::array<std::uint8_t, 1> terminal{static_cast<std::uint8_t>(produced == 15)};
+            const auto count = static_cast<std::uint32_t>(round.row_counts.front());
+            result.insert(result.end(), round.tokens.begin(), round.tokens.begin() + count);
+            produced += count;
+            const std::array<std::uint32_t, 1> accepted{count};
+            const std::array<std::uint8_t, 1> terminal{static_cast<std::uint8_t>(produced == 16)};
             const std::array<std::uint8_t, 1> flags{0};
             program.resolve_pending_batch(lanes, accepted, terminal, flags);
         }
@@ -505,11 +529,12 @@ int main(int argc, char** argv) {
         std::cout << "SKIP: NINFER_MISTRAL5_NANO_WEIGHTS is unset\n";
         return 77;
     }
-    if (argc != 2) {
+    if (argc < 2 || argc > 3 || (argc == 3 && std::string_view(argv[2]) != "--mtp")) {
         std::cerr << "usage: " << argv[0]
-                  << " --engine|--retained|--ram-tiers|--disk-tiers|--live-tiers\n";
+                  << " --engine|--retained|--ram-tiers|--disk-tiers|--live-tiers [--mtp]\n";
         return 2;
     }
+    g_mtp = argc == 3;
     const std::filesystem::path artifact(weights);
     const std::string_view mode(argv[1]);
     try {
@@ -526,7 +551,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     } catch (const std::exception& error) {
-        std::cerr << "FAIL " << mode << ": " << error.what() << '\n';
+        std::cerr << "FAIL " << mode << (g_mtp ? " --mtp" : "") << ": " << error.what() << '\n';
         return 1;
     }
     return 0;

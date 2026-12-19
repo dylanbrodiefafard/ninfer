@@ -29,6 +29,9 @@ constexpr SamplingPreset kNanoPreset{.temperature       = 1.0F,
                                      .frequency_penalty = 0.0F};
 constexpr ModelSamplingDefaults kNanoDefaults{.thinking = kNanoPreset, .non_thinking = kNanoPreset};
 
+static_assert(kMistral5NanoDraftCeiling == kMaxDrafts,
+              "the startup default drafts the MTP head's full depth");
+
 void reject(bool unsupported, const char* what) {
     if (unsupported) {
         throw std::invalid_argument(std::string("mistral5-nano does not support ") + what);
@@ -60,12 +63,21 @@ void Package::validate_options(const EngineOptions& options) {
     if (options.kv_disk_capacity_bytes == 0 && !options.kv_disk_location.empty()) {
         throw std::invalid_argument("a disk KV location requires disk capacity");
     }
+    // The MTP head is the only drafter: --spec mtp with at most kMaxDrafts drafts (0 selects
+    // kMaxDrafts), fixed or adaptive.
     const SpeculativeOptions& speculative = options.speculative;
-    reject(speculative.backend != SpeculativeBackend::None || speculative.draft_tokens != 0 ||
-               speculative.adaptive_draft || speculative.proposal_head != ProposalHead::Full ||
+    reject(speculative.backend == SpeculativeBackend::DFlash, "DFlash (--spec dflash)");
+    reject(speculative.proposal_head != ProposalHead::Full ||
                speculative.dflash_verify_width != 0 ||
                speculative.dflash_p_less_draft_temperature.has_value(),
-           "speculative decoding (--spec, --draft-tokens, --dflash-*)");
+           "DFlash options (--lm-head-draft, --dflash-*)");
+    reject(speculative.backend == SpeculativeBackend::None &&
+               (speculative.draft_tokens != 0 || speculative.adaptive_draft),
+           "--draft-tokens or --adaptive-draft without --spec mtp");
+    if (speculative.draft_tokens > static_cast<std::uint32_t>(kMaxDrafts)) {
+        throw std::invalid_argument("mistral5-nano --draft-tokens must be in [0, " +
+                                    std::to_string(kMaxDrafts) + "]");
+    }
     reject(!options.context_checkpoint_marks.empty(),
            "context checkpoints (--context-checkpoints)");
     reject(options.enable_vision, "Vision (--vision)");

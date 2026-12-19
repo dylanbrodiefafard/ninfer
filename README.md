@@ -23,7 +23,8 @@ requests.
 
 Use **NVFP4 KV cache**, the default. W4A4 is used for prefill and some generation shapes;
 generation also uses A16 and W4A8, with W4A8 used for most DFlash2 verification.
-**MTP execution is disabled.** Existing MTP tensors may remain in artifacts.
+**MTP execution is disabled** on the Qwen models; existing MTP tensors may remain in their
+artifacts. Mistral 5 Nano drafts with its own MTP head.
 
 Multi-GPU execution, active-context offload and preemptive scheduling are not supported.
 
@@ -417,8 +418,9 @@ Flash-Next ([details](plans/qwen4-35b-a3b.md#916-portable-conversion-qualificati
 NInfer also serves **Mistral 5 Nano** (`mistral5-nano/mxfp4-mxfp8`,
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)),
 a text-only mixture-of-experts model with 6.7B active parameters and a 1M-token context, while its
-bring-up continues ([plan](plans/mistral5-nano.md)). Its 14,336 routed experts keep their native
-MXFP4 records (44.7 GiB): the VRAM left after the weights and KV pool (about 23 GiB) caches the
+bring-up continues ([plan](plans/mistral5-nano.md)). Its 14,848 routed experts (its MTP head's
+included) keep their native MXFP4 records (46.2 GiB): the VRAM left after the weights and KV pool
+(about 23 GiB) caches the
 recently used ones, the rest stay in pinned host memory (`--expert-ram-capacity`, all of them by
 default), and any the host pool cannot hold are read from the artifact. The
 KV pool holds the FP8 state of its sparse-attention blocks (`--kv-dtype fp8`, its only format
@@ -432,8 +434,10 @@ build/apps/ninfer-serve models/mistral5-nano-mxfp4-mxfp8.ninfer \
 
 One to twelve requests share the KV pool with the same retention, RAM/SSD tiers and suspension as
 the other models; prompts are processed in `--prefill-chunk` steps. Reasoning effort is `low`,
-`high` (the default) or `max`, and reasoning cannot be disabled. Tools, output constraints,
-Vision, speculative decoding (its MTP drafter is planned) and CUDA Graphs are not supported yet.
+`high` (the default) or `max`, and reasoning cannot be disabled. Its MTP head drafts up to three
+tokens per round (`--spec mtp`, on by default with an adaptive draft count); on the measured C1
+prose and code prompt it does not yet beat plain decoding, so the picker settles at no drafts
+there. Tools, output constraints, Vision and CUDA Graphs are not supported yet.
 First greedy output matches llama.cpp token for token; with a 10 GiB host pool, one short-prompt
 request decodes at about 70–125 tokens per second and four at about 290 in total (2026-12-19,
 not yet tuned).

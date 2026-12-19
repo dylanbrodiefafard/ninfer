@@ -86,6 +86,13 @@ struct Geometry {
         blocks - static_cast<std::int32_t>(dense_blocks.size() + no_ffn_blocks.size());
     static constexpr std::int32_t gdp_blocks =
         blocks - static_cast<std::int32_t>(attention_blocks.size());
+    // MoE layers with routed records: the trunk's MoE blocks, then the MTP head's MoE layer, whose
+    // records follow theirs in the bank (artifact doc, Section 6).
+    static constexpr std::int32_t routed_layers    = moe_blocks + 1;
+    static constexpr std::int32_t mtp_routed_layer = moe_blocks;
+    // Draft tokens the MTP head proposes per round at most: its trained depth (params.json
+    // mtp.depth), applied as one shared layer step after step.
+    static constexpr std::int32_t mtp_depth = 3;
 };
 
 static_assert(Geometry::moe_blocks == 28 && Geometry::gdp_blocks == 32);

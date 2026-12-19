@@ -57,7 +57,7 @@ from .inventory import (
     Transform,
     build_inventory,
     expert_tensor_names,
-    moe_prefixes,
+    routed_prefixes,
 )
 
 _ROW_CHUNK = 2048
@@ -294,7 +294,7 @@ def validate_artifact(
                     elif plan.transform is Transform.ROUTED_RECORDS:
                         assert isinstance(obj, TensorObject)
                         report.routed_experts = _check_routed(
-                            obj, payloads, reader, moe_prefixes(blocks), log
+                            obj, payloads, reader, routed_prefixes(blocks), log
                         )
                     else:
                         assert isinstance(obj, TensorObject)

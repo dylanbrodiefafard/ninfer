@@ -21,7 +21,9 @@ the S1 panels (Section 9.4); DSA sparse attention replaces its dense attention a
 2048-position bound (Section 9.5); its chunked-prefill and long-context retrieval gates of S6
 pass on the eager forward (Section 9.6). Engine registration (Section 7.1, 2026-12-19): the
 identity is registered and served through the CLI and server with 1-12 lanes, retention, RAM/SSD
-tiers and live suspension; MTP (S7), tools and constraints (S9) and KV-extent lending remain.
+tiers and live suspension. S7 (2026-12-19): the MTP drafter runs through the Engine, fixed or
+adaptive K0-3, and drafts what the harness drafts (Section 9.7); the NVFP4 draft head, tools and
+constraints (S9) and KV-extent lending remain.
 Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
@@ -504,7 +506,7 @@ commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6
 | S4 | Extract the routed-expert residency from `src/targets/qwen4` into a shared module; add single-copy placement without a helper and the block-start fill window | Qwen4 greedy output and continuation tests bitwise identical; Flash-Next likewise on a machine with its artifact (none here); Nano residency unit tests |
 | S5 | Artifact contract, converter (exact MXFP4 repack, MXFP8 quantization from the stored scales), binder, identity registration, frontend (Section 7) | exact codec oracle on every converted tensor class; binder contract tests; the real artifact binds; tokenizer and template goldens from the fork. Contract (`docs/maintainer/mistral5-nano-artifact.md`), converter and both formats in the Python and C++ readers done: `mistral5-nano-mxfp4-mxfp8.ninfer` (54.7 GB, 850 objects) validated against its sources (every MXFP8 code against an FP64 oracle, every expert byte exactly); binder, registration and frontend open |
 | S6 | Text path | teacher-forced parity against the harness on the same weights; chunked prefill against single steps; retrieval at 32K, 128K, 260K, 600K and 1M |
-| S7 | MTP drafter (Section 8) and the contract change; NVFP4 draft head | fixed-K output identical to adaptive at the same width; rejected rounds leave state byte-identical; retained, RAM and SSD continuation round trips; MTP acceptance against the harness |
+| S7 | MTP drafter (Section 8) and the contract change; NVFP4 draft head | done except the NVFP4 draft head (Section 9.7): greedy speculative output equals solo greedy output, fixed and adaptive, alone and batched; a discarded round leaves the continuation image byte-identical; retained, RAM, SSD and live-suspension suites pass with the drafter; teacher-forced acceptance 2.689 tokens per round against the harness's 2.700 |
 | S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | Section 5 table replaced by measurement; p-less decode speed at C1–C4 and prefill at 4K–128K |
 | S9 | Serving: reasoning effort, tool calls | fork parser goldens; OpenAI and Anthropic schema tests |
 
@@ -759,6 +761,67 @@ workspace (32 MiB) holds 8 queries at 1M, so `stream_score_kernel` rereads every
 chunk). At decode the DSA Ops cost about 0.4 ms per token at 32K and 3.4 ms at 1M; the drop from
 99 tok/s at short context to 58 / 66 tok/s at 32K / 128K is expert file reads (1,046 and 2,356
 during decode, 0.66 of 1.22 s and 1.48 of 3.02 s), not attention.
+
+### 9.7 S7 MTP drafter (2026-12-19)
+
+**Artifact.** The converter keeps `mtp_layers.0.*` (recipe `-v2`): the input projection
+`[3072,6144]` as MXFP8, the attention, indexer, router, latent and shared-expert objects as their
+trunk counterparts, and the 512 MTP experts as routed layer 28 of the same record bank
+(`[14848,768,4096]`, 56.5 GB in all; `docs/maintainer/mistral5-nano-artifact.md`). The residency
+caches them like the trunk's.
+
+**State.** With the drafter the GDP pool holds `kVerifyWidth` = 4 snapshot slots per lane after the
+lane slots (28.4 MB each). The shared DSA pool gets a ninth plane set: the MTP head's FP8 K/V and
+indexer-key rows. The harness measured FP8 MTP KV at 2.700 tokens per round against 2.694 for BF16
+(oracle A, both chains, 1,432 tokens). Each lane also holds its pending hidden column BF16 `[3072]`. The continuation
+image appends that column and the lane's adaptive evidence; a Checkpoint image drops the evidence.
+
+**Round.** `Forward::speculate` runs, for B rows and K drafts:
+
+1. Draft phase (K > 0): the seed row, the stem over (pending hidden, anchor) at `n - 1`, through
+   attention, MoE, the output norm and an argmax of the BF16 head; then depth steps at `n .. n + K
+   - 2`, each feeding back the normed output with the previous draft.
+2. Verification: K + 1 columns per row (ids from `speculative_prepare_verify_ids`, slots `n + j`
+   for valid columns, padding past the row's extent), GDP and convolution states written to the
+   snapshot slots, so the lane slot keeps its pre-round state.
+3. Acceptance: `speculative_accept_greedy_drafts` with one-hot drafts (or `sample` at K0), then
+   `token_logprobs` over the licensed columns.
+4. History rows: the stem and K/V/indexer-key projections only, for the verified columns, paired
+   with the previous column's hidden state (the pending column for column 0, which the seed row
+   already wrote when K > 0).
+
+`settle_round(counts)` copies snapshot `c - 1` into the lane slot (two row-copy launches for every
+GDP block: `LinearAttentionStatePool::copy_slot_2d`), and the column's tail logits and hidden
+column into the lane. A count of 0 changes nothing. Prompt chunks write the history rows for
+their columns the same way; scoring skips them. The MoE call is typed `ExpertTraffic::Decode`
+(decode, verification and draft) or `Prefill`; only decode traffic promotes records.
+
+**Picker.** The shared online picker with Program-wide hop hazards and one probe round in 32 (the
+Qwen4 primary's mode). The per-request pooled Beta model without probes stalled at K0 once a
+batch size's modelled K3 time exceeded its prior expectation: a K0 round yields no trial, so no
+evidence ever moved it.
+
+**Numerics.** Teacher-forced on the harness's greedy chains (the S1 prose and code prompts,
+1,430 rounds drafting from every generated position, fixed K3): 2.689 tokens per round, depth
+acceptance 75.9 / 72.6 / 68.7%, against the harness's 2.700 and 76.6 / 72.3 / 68.6% (oracle A,
+FP8 MTP KV). Greedy speculative decoding reproduces the solo greedy tokens alone and at C3.
+
+**Speed (C1, 512 tokens, prose and code prompt at reasoning effort low, 8 GiB host pool: 7,248 of
+14,848 records in VRAM).**
+
+| configuration | greedy tok/s | sampled tok/s | tokens per round |
+|---|---|---|---|
+| `--spec none` | 89.2 | 89.6 | 1 |
+| fixed K3 | 85.3 | 83.7 | 2.42 (greedy) |
+| adaptive K0-3 | 86.6 | 86.3 | K0 after 8 bootstrap rounds |
+
+A K3 round costs about 2.5 plain steps: its four verified tokens route to about four times the
+distinct experts of one token, and about half the records sit in host memory behind mapped reads.
+The picker therefore settles at K0, about 3% below `--spec none`, mostly the bootstrap rounds.
+Drafting pays only once a verification round's expert traffic grows much more slowly than its
+width (S8: prefetch of the routed set known one block ahead, wider promotion, or more records in
+VRAM). Until then the NVFP4 draft head, which speeds up only the draft steps, has no measurable
+effect at C1.
 
 ## 10. Risks
 

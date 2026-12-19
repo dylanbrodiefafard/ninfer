@@ -31,13 +31,15 @@ def main() -> None:
     parser.add_argument("--pair", nargs=2, action="append", type=Path, required=True,
                         metavar=("PROMPT", "SEQUENCE"), help="prompt and prompt+continuation token files")  # fmt: skip
     parser.add_argument("--profile", choices=sorted(_PROFILES), default="oracle-a")
+    parser.add_argument("--mtp-kv", choices=("bf16", "fp8"), default="bf16",
+                        help="MTP KV rows: BF16 (the served function) or FP8 G128 (NInfer's drafter)")  # fmt: skip
     parser.add_argument("--out", type=Path, required=True, help="JSON result file")
     args = parser.parse_args()
 
     device = torch.device("cuda")
     torch.backends.cuda.matmul.allow_tf32 = False
     trunk = Trunk(Checkpoint(args.checkpoint), _PROFILES[args.profile], device)
-    drafters = {name: MtpDrafter(trunk, name) for name in ("x0", "r1")}
+    drafters = {name: MtpDrafter(trunk, name, kv_fp8=args.mtp_kv == "fp8") for name in ("x0", "r1")}
     agree = steps = 0
     accepted = {name: [] for name in drafters}
     with torch.no_grad():
@@ -69,7 +71,12 @@ def main() -> None:
                             break
                         length += 1
                     accepted[name].append(length)
-    result = {"profile": args.profile, "generated_tokens": steps, "greedy_agreement": agree / steps}
+    result = {
+        "profile": args.profile,
+        "mtp_kv": args.mtp_kv,
+        "generated_tokens": steps,
+        "greedy_agreement": agree / steps,
+    }
     for name, recorded in accepted.items():
         lengths = np.array(recorded)
         result[f"mtp_{name}"] = {

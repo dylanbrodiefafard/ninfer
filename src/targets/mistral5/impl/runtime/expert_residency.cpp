@@ -197,7 +197,7 @@ void ExpertResidency::read_records(std::span<const std::int64_t> records,
 }
 
 void ExpertResidency::load_from_file(std::int64_t record, std::span<const bool> routed_in_call,
-                                     std::int32_t moe_block) {
+                                     std::int32_t layer) {
     std::int32_t slot = -1;
     if (!free_host_slots_.empty()) {
         slot = free_host_slots_.back();
@@ -205,7 +205,7 @@ void ExpertResidency::load_from_file(std::int64_t record, std::span<const bool> 
     } else {
         slot = host_order_.oldest([&](std::int32_t candidate) {
             const std::int64_t owner = host_owner_[static_cast<std::size_t>(candidate)];
-            return owner / kExperts == moe_block &&
+            return owner / kExperts == layer &&
                    routed_in_call[static_cast<std::size_t>(owner % kExperts)];
         });
         if (slot < 0) {
@@ -232,13 +232,13 @@ void ExpertResidency::load_from_file(std::int64_t record, std::span<const bool> 
     host_order_.push_newest(slot);
 }
 
-PreparedExperts ExpertResidency::prepare(std::int32_t moe_block,
+PreparedExperts ExpertResidency::prepare(std::int32_t layer,
                                          std::span<const std::int32_t> expert_ids,
-                                         std::int32_t tokens, cudaStream_t stream,
+                                         ExpertTraffic traffic, cudaStream_t stream,
                                          cudaStream_t upload_stream) {
-    if (moe_block < 0 || moe_block >= Geometry::moe_blocks || tokens < 1) {
-        throw std::invalid_argument("expert residency: MoE block " + std::to_string(moe_block) +
-                                    " or token count " + std::to_string(tokens) + " out of range");
+    if (layer < 0 || layer >= Geometry::routed_layers) {
+        throw std::invalid_argument("expert residency: routed layer " + std::to_string(layer) +
+                                    " out of range");
     }
     std::array<bool, kExperts> routed{};
     for (const std::int32_t id : expert_ids) {
@@ -251,7 +251,7 @@ PreparedExperts ExpertResidency::prepare(std::int32_t moe_block,
     // Mapped reads below may name host slots the previous call's evictions write.
     if (eviction_pending_) { CUDA_CHECK(cudaStreamWaitEvent(stream, evicted_.get(), 0)); }
 
-    const bool decode_width = tokens <= kPromotionMaxTokens;
+    const bool decode_width = traffic == ExpertTraffic::Decode;
     auto* const table       = static_cast<std::int64_t*>(staging_.data());
     auto* const slots       = table + kExperts;
 
@@ -263,7 +263,7 @@ PreparedExperts ExpertResidency::prepare(std::int32_t moe_block,
 
     std::array<Promotion, kSpareSlots> promotions{};
     std::int32_t promoted           = 0;
-    const std::int64_t first_record = std::int64_t{moe_block} * kExperts;
+    const std::int64_t first_record = std::int64_t{layer} * kExperts;
     for (std::int32_t expert = 0; expert < kExperts; ++expert) {
         const auto e = static_cast<std::size_t>(expert);
         table[e]     = 0;
@@ -272,7 +272,7 @@ PreparedExperts ExpertResidency::prepare(std::int32_t moe_block,
         const std::int64_t record = first_record + expert;
         if (decode_width) { ++lookup_counts_[static_cast<std::size_t>(record)]; }
         Location& where = location_[static_cast<std::size_t>(record)];
-        if (where.tier == Tier::File) { load_from_file(record, routed, moe_block); }
+        if (where.tier == Tier::File) { load_from_file(record, routed, layer); }
         if (where.tier == Tier::Vram) {
             table[e] = static_cast<std::int64_t>(
                 reinterpret_cast<std::uintptr_t>(vram_address(where.slot)));
@@ -308,7 +308,7 @@ PreparedExperts ExpertResidency::prepare(std::int32_t moe_block,
             const Promotion& p        = promotions[static_cast<std::size_t>(i)];
             const std::int32_t victim = vram_order_.oldest([&](std::int32_t candidate) {
                 const std::int64_t owner = vram_owner_[static_cast<std::size_t>(candidate)];
-                return owner / kExperts == moe_block &&
+                return owner / kExperts == layer &&
                        routed[static_cast<std::size_t>(owner % kExperts)];
             });
             if (victim < 0) { throw std::logic_error("expert residency: no VRAM record to evict"); }
