@@ -56,6 +56,7 @@ Runtime and Op references:
 - [Code-quality gates: warnings, clang-tidy, formatters, linters, sanitizers](maintainer/code-quality.md)
 - [Merging into master: the full gate set and how to record it](maintainer/merging-to-master.md)
 - [Upstream (Neroued/ninfer) sync log and review watermark](maintainer/upstream-sync.md)
+- [Finding and repairing quantization damage in pruned low-bit MoE models](maintainer/quantization-damage.md)
 
 Artifact and model references:
 
