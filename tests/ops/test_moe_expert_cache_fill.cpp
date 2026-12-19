@@ -40,7 +40,7 @@ constexpr std::uint8_t kCanary = 0xa5;
 
 // The F3G32 codec where the geometry has F3 records, else NVFP4G16 (Qwen4 records are NVFP4 only).
 MoeExpertCodec f3_or_nvfp4(const MoeGeometry& geometry) {
-    return geometry.f3_records ? MoeExpertCodec::F3G32 : MoeExpertCodec::Nvfp4G16;
+    return geometry.f3_records() ? MoeExpertCodec::F3G32 : MoeExpertCodec::Nvfp4G16;
 }
 
 // One pending fill: expert e of kLayer, its codec, and the slot index in the slot buffer.

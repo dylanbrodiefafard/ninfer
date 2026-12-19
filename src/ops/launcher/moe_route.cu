@@ -228,11 +228,12 @@ __global__ void __launch_bounds__(Geometry::kValue.experts)
 
 void moe_route_count_launch(const MoeGeometry& geometry, const std::int32_t* expert_ids,
                             std::int32_t tokens, std::uint64_t* layer_counts, cudaStream_t stream) {
-    dispatch_moe_geometry(geometry, "moe_route_count", [&]<class Geometry>() {
-        static_assert(Geometry::kValue.experts % 32 == 0 && Geometry::kValue.experts <= 1024);
-        moe_route_count_kernel<Geometry><<<1, Geometry::kValue.experts, 0, stream>>>(
-            expert_ids, Geometry::kValue.top_k * tokens, layer_counts);
-    });
+    dispatch_moe_geometry(
+        kMoeRoutingGeometries, geometry, "moe_route_count", [&]<class Geometry>() {
+            static_assert(Geometry::kValue.experts % 32 == 0 && Geometry::kValue.experts <= 1024);
+            moe_route_count_kernel<Geometry><<<1, Geometry::kValue.experts, 0, stream>>>(
+                expert_ids, Geometry::kValue.top_k * tokens, layer_counts);
+        });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -241,7 +242,7 @@ void moe_route_launch(const MoeGeometry& geometry, const float* logits, std::int
                       const std::int32_t* valid_columns, std::int32_t packed_width,
                       cudaStream_t stream) {
     const int blocks = (tokens - 1) / kWarpsPerCta + 1;
-    dispatch_moe_geometry(geometry, "moe_route", [&]<class Geometry>() {
+    dispatch_moe_geometry(kMoeRoutingGeometries, geometry, "moe_route", [&]<class Geometry>() {
         if (valid_columns != nullptr) {
             moe_route_kernel<Geometry, true><<<blocks, kWarpsPerCta * kWarpSize, 0, stream>>>(
                 logits, expert_ids, route_weights, shared_scale, tokens, valid_columns,

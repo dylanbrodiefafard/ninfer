@@ -737,7 +737,7 @@ ExpertResidency::~ExpertResidency() {
 void ExpertResidency::request_refill() {
     // Flex refill copies F3 tail records into returned flex slots; a leaf whose geometry has no F3
     // records never refills (its refill Ops are registered for the Flash-Next geometry only).
-    if constexpr (!kMoe.f3_records) { return; }
+    if constexpr (!kMoe.f3_records()) { return; }
     if (!refill_enabled_ || flex_slots_ == 0) { return; }
     refill_requested_ = true;
     ++refill_generation_;

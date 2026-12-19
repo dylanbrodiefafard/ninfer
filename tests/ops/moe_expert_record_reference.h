@@ -1,7 +1,7 @@
 #pragma once
 
 // Test-side reference of the routed-expert record ("Routed-expert record" in
-// ninfer/ops/moe_experts.h): canonical codes and E4M3 scales, a packer that walks the physical
+// ninfer/ops/moe_experts.h): canonical codes and block scales, a packer that walks the physical
 // layout, an independent reader that locates every (matrix, row, K) value from the header's byte
 // formulas, and the exact decoded values, at a registered MoeGeometry. The geometry parameters
 // default to Flash-Next, the only geometry of the R9700 helper's tests. Pure host code, shared by
@@ -35,33 +35,54 @@ inline double e2m1_value(std::uint8_t nibble) {
     return (nibble & 8) != 0 ? -magnitude : magnitude;
 }
 
+// 2^(s - 127), the value of a UE8M0 scale byte s in [1, 254].
+inline double ue8m0_value(std::uint8_t bits) { return std::ldexp(1.0, bits - 127); }
+
 struct MatrixDims {
     int rows;
     int k;
 };
 
-// Gate and up [I,H], down [H,I] (Flash-Next I = 640, H = 2560; Qwen4 I = 512, H = 2048).
+// Gate and up [I,H], down [H,I] (Flash-Next I = 640, H = 2560; Qwen4 I = 512, H = 2048; Nano
+// I = 4096, H = 768, whose gate has no rows).
 inline constexpr std::array<MatrixDims, 3> matrix_dims(const MoeGeometry& geometry) {
-    return {{{geometry.intermediate, geometry.hidden},
+    return {{{geometry.gated() ? geometry.intermediate : 0, geometry.hidden},
              {geometry.intermediate, geometry.hidden},
              {geometry.hidden, geometry.intermediate}}};
 }
 
-// Canonical expert: per matrix m, codes [rows][K] (F3: 3-bit book index; NVFP4: E2M1 nibble) and
-// E4M3 scales [rows][K / group].
+// Canonical expert: per matrix m, codes [rows][K] (F3: 3-bit book index; NVFP4 and MXFP4: E2M1
+// nibble) and block scales [rows][K / group] (E4M3, MXFP4 UE8M0).
 struct Canonical {
     MoeGeometry geometry;
     MoeExpertCodec codec;
     std::array<std::vector<std::uint8_t>, 3> codes;
     std::array<std::vector<std::uint8_t>, 3> scales;
 
-    [[nodiscard]] int group() const { return codec == MoeExpertCodec::F3G32 ? 32 : 16; }
+    [[nodiscard]] int group() const { return codec == MoeExpertCodec::Nvfp4G16 ? 16 : 32; }
 };
 
-// Block-scale distributions. Wide: E4M3 0.5..448 with occasional zero, subnormal and negative
-// scales. Subnormal: only subnormal scales (2^-9 .. 7 * 2^-9), so a wrong subnormal decode changes
-// every value. Narrow: 2..4, a single binade step.
+// Block-scale distributions. E4M3 scales: Wide: 0.5..448 with occasional zero, subnormal and
+// negative scales. Subnormal: only subnormal scales (2^-9 .. 7 * 2^-9), so a wrong subnormal
+// decode changes every value. Narrow: 2..4, a single binade step. UE8M0 scales: Wide: 2^-15 ..
+// 2^15. Subnormal: the checkpoint's lowest binades, 2^-63 .. 2^-56. Narrow: 2^-1 .. 2^1.
 enum class ScaleMode : std::uint8_t { Wide, Subnormal, Narrow };
+
+// A UE8M0 scale byte of `mode`.
+inline std::uint8_t ue8m0_scale(ScaleMode mode, std::mt19937& rng) {
+    std::uniform_int_distribution<int> wide(112, 142);
+    std::uniform_int_distribution<int> low(64, 71);
+    std::uniform_int_distribution<int> narrow(126, 128);
+    switch (mode) {
+    case ScaleMode::Subnormal:
+        return static_cast<std::uint8_t>(low(rng));
+    case ScaleMode::Narrow:
+        return static_cast<std::uint8_t>(narrow(rng));
+    case ScaleMode::Wide:
+        break;
+    }
+    return static_cast<std::uint8_t>(wide(rng));
+}
 
 inline Canonical make_canonical(MoeExpertCodec codec, ScaleMode mode, std::uint32_t seed,
                                 const MoeGeometry& geometry = ops::kFlashNextMoe) {
@@ -79,6 +100,10 @@ inline Canonical make_canonical(MoeExpertCodec codec, ScaleMode mode, std::uint3
         for (auto& value : expert.codes[m]) { value = static_cast<std::uint8_t>(code(rng)); }
         expert.scales[m].resize(elements / static_cast<std::size_t>(expert.group()));
         for (auto& value : expert.scales[m]) {
+            if (codec == MoeExpertCodec::Mxfp4G32) {
+                value = ue8m0_scale(mode, rng);
+                continue;
+            }
             int bits = 0;
             if (mode == ScaleMode::Subnormal) {
                 bits = subnormal_scale(rng);
@@ -103,8 +128,9 @@ struct RowRef {
     int row;
 };
 
-inline RowRef plane_row(bool down_plane, int tile, int rho) {
+inline RowRef plane_row(bool down_plane, int tile, int rho, bool gated) {
     if (down_plane) { return {2, 32 * tile + rho}; }
+    if (!gated) { return {1, 32 * tile + rho}; }
     return rho < 16 ? RowRef{0, 16 * tile + rho} : RowRef{1, 16 * tile + rho - 16};
 }
 
@@ -125,21 +151,23 @@ inline std::vector<std::uint8_t> pack_record(const Canonical& expert) {
     const MoeGeometry& geometry          = expert.geometry;
     const std::array<MatrixDims, 3> dims = matrix_dims(geometry);
     const bool f3                        = expert.codec == MoeExpertCodec::F3G32;
+    const bool mxfp4                     = expert.codec == MoeExpertCodec::Mxfp4G32;
     const std::size_t unit = static_cast<std::size_t>(ops::moe_expert_chunk_bytes(expert.codec));
     std::vector<std::uint8_t> record(static_cast<std::size_t>(geometry.record_bytes(expert.codec)),
                                      0);
+    const int gate_up_tiles = (geometry.gated() ? 2 : 1) * geometry.intermediate / 32;
     for (int plane = 0; plane < 2; ++plane) {
         const bool down  = plane == 1;
-        const int tiles  = down ? geometry.hidden / 32 : 2 * geometry.intermediate / 32;
+        const int tiles  = down ? geometry.hidden / 32 : gate_up_tiles;
         const int chunks = down ? geometry.intermediate / 128 : geometry.hidden / 128;
-        const int first  = down ? (2 * geometry.intermediate / 32) * (geometry.hidden / 128) : 0;
+        const int first  = down ? gate_up_tiles * (geometry.hidden / 128) : 0;
         for (int tile = 0; tile < tiles; ++tile) {
             for (int q = 0; q < chunks; ++q) {
                 const std::size_t base = static_cast<std::size_t>(first + tile * chunks + q) * unit;
                 for (int lane = 0; lane < 32; ++lane) {
                     const int g = lane / 4, c = lane % 4;
                     for (int k = 0; k < 4; ++k) {
-                        const RowRef ref   = plane_row(down, tile, g + 8 * k);
+                        const RowRef ref   = plane_row(down, tile, g + 8 * k, geometry.gated());
                         const int width    = dims[ref.matrix].k;
                         const int k_base   = 128 * q + 32 * c;
                         const auto& codes  = expert.codes[ref.matrix];
@@ -169,16 +197,26 @@ inline std::vector<std::uint8_t> pack_record(const Canonical& expert) {
                                           words[j]);
                             }
                         } else {
-                            for (int h = 0; h < 2; ++h) {
-                                record[base + static_cast<std::size_t>(8 * lane + 2 * k + h)] =
-                                    scales[static_cast<std::size_t>(ref.row) * (width / 16) +
-                                           (k_base + 16 * h) / 16];
+                            // NVFP4G16 and MXFP4G32 store the codes alike, after 256 or 128
+                            // scale bytes.
+                            if (mxfp4) {
+                                record[base + static_cast<std::size_t>(4 * lane + k)] =
+                                    scales[static_cast<std::size_t>(ref.row) * (width / 32) +
+                                           k_base / 32];
+                            } else {
+                                for (int h = 0; h < 2; ++h) {
+                                    record[base + static_cast<std::size_t>(8 * lane + 2 * k + h)] =
+                                        scales[static_cast<std::size_t>(ref.row) * (width / 16) +
+                                               (k_base + 16 * h) / 16];
+                                }
                             }
+                            const int code_offset = mxfp4 ? 128 : 256;
                             for (int j = 0; j < 4; ++j) {
                                 for (int b = 0; b < 4; ++b) {
                                     const int kk = k_base + 8 * j + 2 * b;
-                                    record[base + static_cast<std::size_t>(
-                                                      256 + 16 * (32 * j + lane) + 4 * k + b)] =
+                                    record[base + static_cast<std::size_t>(code_offset +
+                                                                           16 * (32 * j + lane) +
+                                                                           4 * k + b)] =
                                         static_cast<std::uint8_t>(code_at(kk) |
                                                                   (code_at(kk + 1) << 4));
                                 }
@@ -198,16 +236,18 @@ struct CodeAndScale {
 };
 
 // Independent reader: locates the code and scale of (matrix, row, K) from the header formulas
-// (QH = H / 128, QI = I / 128, P = (2I / 32) QH).
+// (R = 2I / 32 with a gate, I / 32 without; QH = H / 128, QI = I / 128, P = R QH).
 inline CodeAndScale read_record(const std::vector<std::uint8_t>& record, MoeExpertCodec codec,
                                 int matrix, int row, int k,
                                 const MoeGeometry& geometry = ops::kFlashNextMoe) {
     const int qh     = geometry.hidden / 128;
     const int qi     = geometry.intermediate / 128;
-    const int planes = (2 * geometry.intermediate / 32) * qh;
+    const bool gated = geometry.gated();
+    const int planes = (gated ? 2 : 1) * (geometry.intermediate / 32) * qh;
     const bool down  = matrix == 2;
-    const int tile   = down ? row / 32 : row / 16;
-    const int rho    = down ? row % 32 : row % 16 + (matrix == 1 ? 16 : 0);
+    const bool by_32 = down || !gated;
+    const int tile   = by_32 ? row / 32 : row / 16;
+    const int rho    = by_32 ? row % 32 : row % 16 + (matrix == 1 ? 16 : 0);
     const int chunks = down ? qi : qh;
     const int q = k / 128, kappa = k % 128, c = kappa / 32, i = kappa % 32;
     const int lane = 4 * (rho % 8) + c, unit = rho / 8;
@@ -226,15 +266,19 @@ inline CodeAndScale read_record(const std::vector<std::uint8_t>& record, MoeExpe
         for (int j = 0; j < 3; ++j) { code |= ((word(j) >> (4 * (i - 24) + 3)) & 1U) << j; }
         return {static_cast<std::uint8_t>(code), scale};
     }
+    const bool mxfp4 = codec == MoeExpertCodec::Mxfp4G32;
     const std::uint8_t scale =
-        record[base + static_cast<std::size_t>(8 * lane + 2 * unit + i / 16)];
+        mxfp4 ? record[base + static_cast<std::size_t>(4 * lane + unit)]
+              : record[base + static_cast<std::size_t>(8 * lane + 2 * unit + i / 16)];
+    const int code_offset = mxfp4 ? 128 : 256;
     const std::uint8_t byte =
-        record[base +
-               static_cast<std::size_t>(256 + 16 * (32 * (i / 8) + lane) + 4 * unit + (i % 8) / 2)];
+        record[base + static_cast<std::size_t>(code_offset + 16 * (32 * (i / 8) + lane) + 4 * unit +
+                                               (i % 8) / 2)];
     return {static_cast<std::uint8_t>((i % 2) != 0 ? byte >> 4 : byte & 0xF), scale};
 }
 
-// One test expert: its record bytes and its decoded values code * E4M3 scale (exact in FP32),
+// One test expert: its record bytes and its decoded values code * block scale (exact in FP32 for
+// E4M3 scales; exact in FP64 and held as the nearest FP32, itself exact, for UE8M0 scales),
 // matrices [rows][K] in matrix_dims order.
 struct Expert {
     MoeExpertCodec codec;
@@ -265,7 +309,9 @@ inline Expert make_expert(MoeExpertCodec codec, ScaleMode mode, std::uint32_t se
                     codec == MoeExpertCodec::F3G32
                         ? e2m1_value(static_cast<std::uint8_t>((books[m] >> (4 * code)) & 0xFU))
                         : e2m1_value(code);
-                expert.values[m][index] = static_cast<float>(element * e4m3_value(scale));
+                const double block =
+                    codec == MoeExpertCodec::Mxfp4G32 ? ue8m0_value(scale) : e4m3_value(scale);
+                expert.values[m][index] = static_cast<float>(element * block);
             }
         }
     }

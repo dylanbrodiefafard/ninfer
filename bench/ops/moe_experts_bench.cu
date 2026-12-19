@@ -110,8 +110,8 @@ double flops_per_assignment(const ops::MoeGeometry& geometry) {
 }
 
 ops::MoeExpertCodec codec_of(const ops::MoeGeometry& geometry, int expert) {
-    return !geometry.f3_records || expert % 16 == 0 ? ops::MoeExpertCodec::Nvfp4G16
-                                                    : ops::MoeExpertCodec::F3G32;
+    return !geometry.f3_records() || expert % 16 == 0 ? geometry.base_codec()
+                                                      : ops::MoeExpertCodec::F3G32;
 }
 
 class PinnedHost {

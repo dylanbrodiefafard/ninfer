@@ -18,18 +18,30 @@ struct Qwen4MoeGeometry {
     static constexpr MoeGeometry kValue = kQwen4Moe;
 };
 
-// Calls body.template operator()<Geometry>() with the type of the registered geometry equal to
+struct NanoMoeGeometry {
+    static constexpr MoeGeometry kValue = kNanoMoe;
+};
+
+// The geometries one family of Ops is instantiated for.
+template <class... Geometries>
+struct MoeGeometryList {};
+
+// moe_experts, moe_experts_local_partial and moe_activation_quantize.
+inline constexpr MoeGeometryList<FlashNextMoeGeometry, Qwen4MoeGeometry, NanoMoeGeometry>
+    kMoeExpertsGeometries{};
+
+// moe_route, moe_route_count and the expert-cache Ops.
+inline constexpr MoeGeometryList<FlashNextMoeGeometry, Qwen4MoeGeometry> kMoeRoutingGeometries{};
+
+// Calls body.template operator()<Geometry>() with the type of the geometry of `list` equal to
 // `geometry`; any other geometry throws std::logic_error naming `op` (the wrappers reject it
 // first, so reaching the throw is a wrapper defect).
-template <class Body>
-void dispatch_moe_geometry(const MoeGeometry& geometry, const char* op, Body&& body) {
-    if (geometry == kFlashNextMoe) {
-        body.template operator()<FlashNextMoeGeometry>();
-    } else if (geometry == kQwen4Moe) {
-        body.template operator()<Qwen4MoeGeometry>();
-    } else {
-        throw std::logic_error(std::string(op) + ": unregistered geometry");
-    }
+template <class... Geometries, class Body>
+void dispatch_moe_geometry(MoeGeometryList<Geometries...> /*list*/, const MoeGeometry& geometry,
+                           const char* op, Body&& body) {
+    const bool dispatched =
+        ((geometry == Geometries::kValue && (body.template operator()<Geometries>(), true)) || ...);
+    if (!dispatched) { throw std::logic_error(std::string(op) + ": unregistered geometry"); }
 }
 
 } // namespace ninfer::ops::detail

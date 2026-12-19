@@ -432,7 +432,7 @@ formats every linear needs, then the expert, routing and residual Ops, then spar
 | GDP chunked prefill route | open: the sequential route costs 0.9 to 1.4 us per token (about 190 ms per 4K chunk over 32 layers); a chunked route over the interleaved 3T sequence with dv 64 stripes (Section 3.1) replaces it from a measured token threshold |
 | `FP8_E4M3FN_G32_UE8M0` format and its A16 Linear routes | done: the eight plain projections at every T (small-T MMA through T 96, A16 GEMM beyond), the FP8 small-T and GEMM kernels taking a row or group scale policy; FP64 oracle over the exact decode at every tile tier and GEMM boundary, a fixture whose scales differ per row and group (three scale-misapplication mutations each caught); FP8 row-scaled tests unchanged; sanitizers clean |
 | MXFP8 A8 prefill route | open: the A16 GEMM reaches about 170 TFLOP/s (BF16 MMA), the block-scaled MMA 883 |
-| MXFP4 expert codec, non-GLU clamped-ReLU² profile, Nano MoE geometry | open |
+| MXFP4 expert codec, non-GLU clamped-ReLU² profile, Nano MoE geometry | done in `moe_experts` (A16 and A8, deferral, graphs): record codec `Mxfp4G32`, activation `ClampedRelu2`, no shared expert, registered as `kNanoMoe`; FP64 oracle at T 1 to 16384 over three UE8M0 scale ranges and pre-activations reaching the tanh clamp, worst A16 0.64 and A8 0.44 of their criteria; three codec/activation mutations each caught; sanitizers clean. The expert-cache and routing Ops stay Flash-Next/Qwen4 until S4 and the sigmoid rule |
 | sigmoid routing rule in `moe_route` | open |
 | gate-then-norm output (`gated_rmsnorm` order) | open |
 | wide-residual read/write pair | open |
@@ -467,6 +467,13 @@ Measured MXFP8 A16 Linear times (RTX 5090, 2026-12-18, cold L2, launch included)
 at [768,3072] and [3072,768] (48 and 192 CTAs, latency-bound), 16 to 21 us at the 4096- and
 6144-column problems, 33 to 37 us at the dense FFN (1.0 to 1.2 TB/s of weight); T 4096 at
 [12288,3072] takes 1.82 ms (170 TFLOP/s).
+
+Measured Nano `moe_experts` times (RTX 5090, 2026-12-18, 512 device-resident records, distinct
+top-10 routing, cold L2, launch included): A16 T 1 40 us (the two matmuls 19 us each, 0.88 TB/s
+of the 33.4 MB touched; group and merge about 7 us), T 16 330 us, T 256 1.13 ms, T 4096 3.4 ms
+(150 TFLOP/s); A8 T 4096 2.4 ms (213 TFLOP/s). Qwen4's recorded decode step reads at 0.76 TB/s, so
+the route matches the family; the C = 16 schedules were swept (the comment at the Nano
+schedules in `moe_experts.cu`).
 
 Measured `gated_delta_product` times (RTX 5090, H 24, 2026-12-18): decode snapshot 2.3 us at B 1
 (96 CTAs, latency-bound) and 6.3 us at B 12; verification B 12 x W 4 18 us; sequential prefill

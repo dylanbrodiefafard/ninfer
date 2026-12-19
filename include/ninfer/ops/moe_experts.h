@@ -13,7 +13,7 @@
 
 namespace ninfer::ops {
 
-// The token extent one moe_experts call admits at either registered geometry (MoeGeometry and the
+// The token extent one moe_experts call admits at every registered geometry (MoeGeometry and the
 // record sizes are in ninfer/ops/moe_expert_record.h): a whole 16,384-token prefill super-chunk.
 inline constexpr std::int32_t kMoeMaxTokens = 16384;
 
@@ -25,10 +25,10 @@ inline constexpr std::int32_t kMoeMaxTokens = 16384;
  *   A16  BF16 activations: the decode and verification profile, also selectable for prefill.
  *   A8   E4M3 activations with one FP32 scale per row (moe_activation_quantize's codec).
  *        The R9700 expert helper applies the same codec, so an expert's products agree across
- *        the two cards up to FP32 accumulation order. It doubles
- *        the tensor-core rate of F3G32 experts (one E4M3 block scale per 32 K fits one m16n8k32
- *        step) and keeps that of NVFP4G16 experts (a scale per 16 K needs m16n8k16 steps). Valid
- *        for every T; its single 64-token tile is sized for prefill sub-chunks.
+ *        the two cards up to FP32 accumulation order. It doubles the tensor-core rate of F3G32
+ *        and MXFP4G32 experts (one block scale per 32 K fits one m16n8k32 step) and keeps that of
+ *        NVFP4G16 experts (a scale per 16 K needs m16n8k16 steps). Valid for every T; its single
+ *        64-token tile is sized for prefill sub-chunks.
  */
 enum class MoeActivationProfile : std::uint8_t { A16, A8 };
 
@@ -36,20 +36,24 @@ enum class MoeActivationProfile : std::uint8_t { A16, A8 };
  * Routed-expert record
  *
  * For a MoeGeometry with hidden width H and intermediate width I (Flash-Next H = 2560, I = 640;
- * Qwen4 H = 2048, I = 512), one routed expert e holds three matrices: gate G and up U, each [I,H]
- * (row = intermediate index, K = hidden index), and down D [H,I] (row = hidden index, K =
- * intermediate index). Its record is a 256-byte aligned byte string of geometry.record_bytes(codec)
- * bytes (Flash-Next F3G32 1,996,800 and NVFP4G16 2,764,800; Qwen4 NVFP4G16 1,769,472) made of chunk
- * records of B = moe_expert_chunk_bytes(codec) bytes (F3G32 1664, NVFP4G16 2304). With QH = H / 128
- * and QI = I / 128 K chunks and P = (2I / 32) QH gate|up chunks (Flash-Next 20, 5 and 800; Qwen4
- * 16, 4 and 512), offsets are bytes from the record address; multi-byte words are little-endian.
+ * Qwen4 H = 2048, I = 512; Nano H = 768, I = 4096), one routed expert e holds up to three matrices:
+ * gate G (SwiGlu geometries only) and up U, each [I,H] (row = intermediate index, K = hidden
+ * index), and down D [H,I] (row = hidden index, K = intermediate index). Its record is a 256-byte
+ * aligned byte string of geometry.record_bytes(codec) bytes (Flash-Next F3G32 1,996,800 and
+ * NVFP4G16 2,764,800; Qwen4 NVFP4G16 1,769,472; Nano MXFP4G32 3,342,336) made of chunk records of
+ * B = moe_expert_chunk_bytes(codec) bytes (F3G32 1664, NVFP4G16 2304, MXFP4G32 2176). With R =
+ * geometry.gate_up_tiles() gate|up row tiles (2I / 32 with a gate, I / 32 without), QH = H / 128
+ * and QI = I / 128 K chunks and P = R QH gate|up chunks (Flash-Next 40, 20, 5 and 800; Qwen4 32,
+ * 16, 4 and 512; Nano 128, 6, 32 and 768), offsets are bytes from the record address; multi-byte
+ * words are little-endian.
  *
- *   gate|up plane  chunk (r, q) at (QH r + q) B,         r in [0,2I/32), q in [0,QH)
+ *   gate|up plane  chunk (r, q) at (QH r + q) B,         r in [0,R), q in [0,QH)
  *   down plane     chunk (r, q) at (P + QI r + q) B,     r in [0,H/32), q in [0,QI)
  *
  * Chunk (r, q) covers 32 local rows rho in [0,32) and K = 128 q + kappa, kappa in [0,128). In the
- * gate|up plane local row rho < 16 is gate row 16 r + rho and rho >= 16 is up row 16 r + rho - 16;
- * in the down plane local row rho is down row 32 r + rho. Within a chunk, lane L in [0,32), with
+ * gate|up plane of a SwiGlu geometry local row rho < 16 is gate row 16 r + rho and rho >= 16 is up
+ * row 16 r + rho - 16; without a gate (ClampedRelu2) local row rho is up row 32 r + rho. In the
+ * down plane local row rho is down row 32 r + rho. Within a chunk, lane L in [0,32), with
  * g = L / 4 and c = L % 4, owns the four local rows rho_k = g + 8 k (k in [0,4)) and the 32
  * consecutive K offsets kappa = 32 c + i (i in [0,32)).
  *
@@ -71,6 +75,15 @@ enum class MoeActivationProfile : std::uint8_t { A16, A8 };
  *                                nibble) and 32 c + 8 j + 2 b + 1 (high nibble)
  * The value is the E2M1 code times its E4M3 scale.
  *
+ * MXFP4G32 chunk. Each (rho_k, c) is one unit of 32 K sharing one UE8M0 scale byte s.
+ *   byte 4 L + k                 the unit's scale byte s (bytes [0,128))
+ *   byte 128 + 16 (32 j + L) + 4 k + b, j in [0,4), b in [0,4)
+ *                                E2M1 codes of row rho_k at K offset 32 c + 8 j + 2 b (low
+ *                                nibble) and 32 c + 8 j + 2 b + 1 (high nibble)
+ * The value is the E2M1 code times 2^(s - 127). s is in [2, 252], so every value is a normal BF16
+ * (zero included); a record with another scale byte is a precondition violation whose values are
+ * unspecified.
+ *
  * Every decoded matrix value is multiplied by the expert's FP32 matrix scale for that matrix.
  */
 
@@ -79,18 +92,21 @@ enum class MoeActivationProfile : std::uint8_t { A16, A8 };
  * through a device table. The shared expert (intermediate width I, always in device memory) has
  * the geometry's MoeSharedCodec: at Flash-Next one NVFP4G16 record in the routed record layout
  * (shared_record), at Qwen4 three FP8_E4M3FN_ROW_BF16S RowScale weights (shared_gate, shared_up,
- * shared_down); the fields of the other codec are empty (null data).
+ * shared_down); the fields of the other codec, and at Nano (MoeSharedCodec::None) every shared
+ * field, are empty (null data).
  *
- *   expert_table    I64 [E] on the device, the U64 bit pattern addr | codec: the 256-byte
- *                   aligned address of expert e's record (device memory or device-mapped pinned
- *                   host memory, read the same way) with its MoeExpertCodec in bit 0. Entries of
- *                   experts no token routes to are not read. Without geometry.f3_records (Qwen4)
- *                   every entry's codec is Nvfp4G16.
+ *   expert_table    I64 [E] on the device, the U64 bit pattern addr | tag: the 256-byte aligned
+ *                   address of expert e's record (device memory or device-mapped pinned host
+ *                   memory, read the same way) with bit 0 its codec at a mixed geometry
+ *                   (MoeExpertCodec), clear at every other geometry, whose records all have the
+ *                   geometry's base codec (Qwen4 NVFP4G16, Nano MXFP4G32). Entries of experts no
+ *                   token routes to are not read.
  *   matrix_scales   FP32 [E,3] (Tensor ne {3,E}): element 3 e + m is expert e's scale of
- *                   matrix m (0 gate, 1 up, 2 down).
+ *                   matrix m (0 gate, 1 up, 2 down); element 3 e is not read at a geometry
+ *                   without a gate.
  *   f3_books        the layer's F3G32 codebooks of gate, up and down: eight E2M1 nibbles each,
  *                   passed by value (a captured CUDA Graph keeps the books of its capture); not
- *                   read without geometry.f3_records.
+ *                   read without geometry.f3_records().
  *   shared_record   Nvfp4Record: U8 [2764800] (kMoeNvfp4RecordBytes), 256-byte aligned device
  *                   memory: the shared expert's NVFP4G16 record, laid out exactly as a routed
  *                   NVFP4G16 record.
@@ -121,7 +137,7 @@ struct MoeExpertBank {
  *
  *   slots  I64 [E] on the device: for expert e, 0 when its record is read through the expert
  *          table, else the untagged 256-byte aligned VRAM address its record is copied to. The
- *          record keeps the codec of expert_table[e] (bit 0), and slots[e] is disjoint from every
+ *          record keeps the codec expert_table[e] names, and slots[e] is disjoint from every
  *          input, output and workspace of the call.
  *   ready  an event the caller records after every nonzero slot holds its complete record.
  *
@@ -139,8 +155,8 @@ struct MoeExpertsDeferral {
 
 /**
  * Workspace bytes of moe_experts and moe_experts_local_partial at `geometry` under `profile` for
- * every T in [1, max_tokens]; geometry is kFlashNextMoe or kQwen4Moe and max_tokens in [1,16384],
- * else std::invalid_argument.
+ * every T in [1, max_tokens]; geometry is kFlashNextMoe, kQwen4Moe or kNanoMoe and max_tokens in
+ * [1,16384], else std::invalid_argument.
  */
 [[nodiscard]] std::size_t moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry,
                                                                std::int32_t max_tokens,
@@ -151,8 +167,8 @@ struct MoeExpertsDeferral {
  *
  * The A8 activation codec of moe_experts (MoeActivationProfile::A8) and of the R9700 expert
  * helper's prefill, one row at a time. For each token t with the represented BF16 row x[:,t] of
- * K = H values, H the hidden width of a registered MoeGeometry (2560 or 2048), all in FP32 with
- * IEEE round-to-nearest-even:
+ * K = H values, H the hidden width of a registered MoeGeometry (2560, 2048 or 768), all in FP32
+ * with IEEE round-to-nearest-even:
  *
  *   scale[t]   = max_k |x[k,t]| / 448                  (a single FP32 division)
  *   codes[k,t] = E4M3FN_satfinite_rn(x[k,t] / scale[t]) (FP32 division, then round to nearest
@@ -179,64 +195,66 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
  * At a registered MoeGeometry (E experts, k per token, hidden width H, intermediate width I), for
  * each token t with x_t = x[:,t] and e_j = expert_ids[j,t]:
  *
- *   E(x)    = D (SiLU(G x) * U x)                     (SiLU(z) = z / (1 + exp(-z)), * elementwise)
  *   y[:,t]  = sum_{j<k} route_weights[j,t] E_{e_j}(x_t) + shared_scale[t] E_shared(x_t)
  *
- * where E_e uses routed expert e's decoded matrices as "Routed-expert record" describes and
- * E_shared the shared expert's (MoeExpertBank), each with its matrix scales.
+ * where E is the geometry's expert function (MoeExpertActivation: SwiGLU at Flash-Next and Qwen4,
+ * clamped ReLU² without a gate at Nano), E_e uses routed expert e's decoded matrices as
+ * "Routed-expert record" describes and E_shared the shared expert's (MoeExpertBank), each with its
+ * matrix scales. At a geometry without a shared expert (Nano) the shared term is absent.
  *
  * Logical shapes: x BF16 [H,T]; expert_ids I32 [k,T] and route_weights FP32 [k,T] (moe_route's
- * outputs); shared_scale FP32 [T]; y BF16 [H,T]; 1 <= T <= 16384. The geometry is selected by
- * x.ne[0] (H) and every other operand must match it; any other shape throws. All are contiguous,
- * 16-byte aligned, and y is disjoint from every input. The k ids of a token are distinct and in
- * [0,E), as moe_route produces them; violating this is a precondition violation whose result is
- * unspecified (an id outside [0,E) is clamped, so the Op still touches only its documented
- * buffers).
+ * outputs at Flash-Next and Qwen4); shared_scale FP32 [T], or empty (null data) without a shared
+ * expert; y BF16 [H,T]; 1 <= T <= 16384. The geometry is selected by x.ne[0] (H) and every other
+ * operand must match it; any other shape throws. All are contiguous, 16-byte aligned, and y is
+ * disjoint from every input. The k ids of a token are distinct and in [0,E), as moe_route
+ * produces them; violating this is a precondition violation whose result is unspecified (an id
+ * outside [0,E) is clamped, so the Op still touches only its documented buffers).
  *
  * Numeric: the oracle evaluates the formula in FP64 from the represented BF16 x, the decoded
- * weights (codes through the book or E2M1 code, exact E4M3 and FP32 scales; an FP8 shared
+ * weights (codes through the book or E2M1 code, exact E4M3, UE8M0 and FP32 scales; an FP8 shared
  * expert's E4M3 code times its BF16 row multiplier) and the FP32 route weights and shared scale.
  * The two implementation profiles (`profile`) share every step except how activations enter the
  * products:
  *
- *   A16  decoded code times E4M3 scale is exact in BF16 and feeds BF16 tensor-core products of BF16
- *        activations with FP32 accumulation.
- *   A8   every gate|up input row x[:,t] and every down input row (the BF16 gate/up product of one
- *        assignment, shared expert included) is encoded by moe_activation_quantize's codec (FP32
- *        row scale, E4M3 codes). Weight codes expand exactly to E4M3 (every E2M1 value is one) and
- *        multiply the activation codes in E4M3 tensor-core products with FP32 accumulation, one
- *        product per weight block (an m16n8k32 step per F3G32 unit of 32 K, an m16n8k16 step per
- *        NVFP4G16 group of 16 K); each block's FP32 partial times its E4M3 block scale is added
- *        to the FP32 accumulator in one fused multiply-add, in ascending K order, and the
- *        activation row scale multiplies the accumulated sum. Block scales are never folded into
- *        codes.
+ *   A16  decoded code times block scale is exact in BF16 and feeds BF16 tensor-core products of
+ *        BF16 activations with FP32 accumulation.
+ *   A8   every gate|up input row x[:,t] and every down input row (the BF16 activation result of
+ *        one assignment, shared expert included) is encoded by moe_activation_quantize's codec
+ *        (FP32 row scale, E4M3 codes). Weight codes expand exactly to E4M3 (every E2M1 value is
+ *        one) and multiply the activation codes in E4M3 tensor-core products with FP32
+ *        accumulation, one product per weight block (an m16n8k32 step per F3G32 or MXFP4G32 unit of
+ *        32 K, an m16n8k16 step per NVFP4G16 group of 16 K); each block's FP32 partial times its
+ *        block scale (E4M3, or UE8M0 as the FP32 power of two) is added to the FP32 accumulator in
+ *        one fused multiply-add, in ascending K order, and the activation row scale multiplies the
+ *        accumulated sum. Block scales are never folded into codes.
  *
  * An Fp8RowScale shared expert's E4M3 codes enter the products unchanged (widened exactly to BF16
  * for A16; as m16n8k32 steps of 32 K with unit block scale for A8), and its BF16 row multiplier
  * multiplies each row's FP32 sum before the matrix scale.
  *
- * In both, the matrix scales, SiLU and the gate/up product are FP32; that product enters the down
- * projection rounded once to BF16; each per-route contribution (the scaled down output times its
+ * In both, the matrix scales and the activation (SiLU and the gate/up product, or the clamped ReLU²
+ * with tanhf) are FP32; its result enters the down projection rounded once to BF16; each
+ * per-route contribution (the scaled down output times its
  * route weight or shared scale) is computed in FP32 and stored by the shared contribution storage
  * profile (ninfer/ops/moe_expert_record.h): FP32 for T <= 48 (decode and narrow verification
  * rounds), rounded once to BF16 for larger T (verification rounds of 49 to 96 columns and
- * prefill). The k + 1 per-token contributions are summed in FP32 in slot order (j = 0..k-1, then
- * the shared expert) and the sum is rounded once to BF16. No float atomics: y is bit-identical
- * for identical inputs, profile and T, and a token's column depends only on its own inputs, so
- * permuting the tokens permutes y; the accumulation association and the contribution storage may
- * differ between extents.
+ * prefill). A token's contributions (k, plus the shared expert's) are summed in FP32 in slot order
+ * (j = 0..k-1, then the shared expert) and the sum is rounded once to BF16. No float atomics: y is
+ * bit-identical for identical inputs, profile and T, and a token's column depends only on its own
+ * inputs, so permuting the tokens permutes y; the accumulation association and the contribution
+ * storage may differ between extents.
  *
  * Records are immutable while enqueued work may read them; the Op writes only y and its workspace.
  *
  * Deferral (optional): with a deferral, every routed expert e with slots[e] != 0 that a token
  * routes to is read from slots[e] instead of expert_table[e], and only after `ready`: the shared
  * and the other routed experts are computed first on `stream`, which then waits for `ready` and
- * computes the deferred experts. At a geometry with F3 records (Flash-Next, whose expert cache
- * defers its admitted misses) y is bit-identical to the call without a deferral on the same record
- * bytes, since every assignment's contribution and the merge order are unchanged, so a layer's
- * output does not depend on the cache's state. At the Qwen4 geometry a call of at most four tokens
- * without a deferral runs dedicated decode kernels whose accumulation association differs, so the
- * two agree only to the Op's numerical criterion there.
+ * computes the deferred experts. At Flash-Next (whose expert cache defers its admitted misses) and
+ * Nano y is bit-identical to the call without a deferral on the same record bytes, since every
+ * assignment's contribution and the merge order are unchanged, so a layer's output does not depend
+ * on the cache's state. At the Qwen4 geometry a call of at most four tokens without a deferral
+ * runs dedicated decode kernels whose accumulation association differs, so the two agree only to
+ * the Op's numerical criterion there.
  *
  * Workspace: moe_experts_workspace_capacity_bytes(geometry, T, profile) bytes from a 256-byte
  * aligned arena cursor; the allocations are released on return.

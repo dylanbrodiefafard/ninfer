@@ -57,7 +57,7 @@ std::uint64_t record_bytes(const MoeGeometry& geometry, std::uint64_t host_entry
 // The smallest record a table of the geometry names (Flash-Next F3G32, Qwen4 NVFP4G16).
 std::uint64_t smallest_record(const MoeGeometry& geometry) {
     return static_cast<std::uint64_t>(geometry.record_bytes(
-        geometry.f3_records ? ops::MoeExpertCodec::F3G32 : ops::MoeExpertCodec::Nvfp4G16));
+        geometry.f3_records() ? ops::MoeExpertCodec::F3G32 : ops::MoeExpertCodec::Nvfp4G16));
 }
 
 struct Staged {
@@ -186,8 +186,8 @@ int placement_cases(const MoeGeometry& geometry, const std::string& name, cudaSt
     const std::int32_t token_counts[] = {1, 4, 20, 96, ops::kMoeStageMaxTokens};
     const std::int32_t ks[]           = {1, 4, top_k};
     for (const auto& mix : mixes) {
-        const Tables t =
-            random_tables(geometry, geometry.f3_records ? mix.nvfp4_share : 1.0, mix.resident, rng);
+        const Tables t = random_tables(geometry, geometry.f3_records() ? mix.nvfp4_share : 1.0,
+                                       mix.resident, rng);
         GuardedDeviceBuffer expert(t.expert.size() * sizeof(std::uint64_t));
         GuardedDeviceBuffer host(t.host.size() * sizeof(std::uint64_t));
         GuardedDeviceBuffer stage(static_cast<std::size_t>(experts) * sizeof(std::uint64_t));
@@ -338,8 +338,8 @@ public:
         }
         std::size_t host_bytes = 0;
         for (int i = 0; i < kRecords; ++i) {
-            codecs_.push_back(i % 2 == 0 && geometry.f3_records ? ops::MoeExpertCodec::F3G32
-                                                                : ops::MoeExpertCodec::Nvfp4G16);
+            codecs_.push_back(i % 2 == 0 && geometry.f3_records() ? ops::MoeExpertCodec::F3G32
+                                                                  : ops::MoeExpertCodec::Nvfp4G16);
             offsets_.push_back(host_bytes);
             host_bytes += size(i);
         }
@@ -362,7 +362,7 @@ public:
         host_.assign(static_cast<std::size_t>(experts_count_) * kLayers, 0);
         expert_.assign(host_.size(), 0);
         // Decoy entries carry the geometry's smallest codec tag.
-        const std::uint64_t tag = geometry.f3_records ? 1U : 0U;
+        const std::uint64_t tag = geometry.f3_records() ? 1U : 0U;
         for (std::size_t entry = 0; entry < host_.size(); ++entry) {
             host_[entry]   = (kHostBase + entry * 4096) | tag;
             expert_[entry] = (kSlotBase + entry * 4096) | tag;

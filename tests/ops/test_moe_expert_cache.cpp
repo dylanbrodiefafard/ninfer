@@ -708,7 +708,7 @@ int run_eager(const ops::MoeGeometry& geometry, const Scenario& scenario, std::u
     model.reference_limit = scenario.reference_limit;
     model.halving_lookups = scenario.halving_lookups;
     DeviceCache device(model, scenario.pools, rng);
-    randomize_state(model, geometry.f3_records ? scenario.nvfp4_share : 1.0, scenario.occupancy,
+    randomize_state(model, geometry.f3_records() ? scenario.nvfp4_share : 1.0, scenario.occupancy,
                     scenario.referenced, rng);
     device.upload(model);
     int failures = check_consistency(model, name + " initial");
@@ -788,7 +788,7 @@ int run_graph(const ops::MoeGeometry& geometry, std::uint32_t seed, cudaStream_t
     constexpr std::int32_t kExtent = 36;
     constexpr auto kFlex           = ops::MoeCacheSlotRegion::Flex;
     // The lent pool: pool 1 at Flash-Next; pool 0 at Qwen4, which holds every (NVFP4G16) record.
-    const std::int32_t pool       = geometry.f3_records ? 1 : 0;
+    const std::int32_t pool       = geometry.f3_records() ? 1 : 0;
     const PoolConfig lent_config  = {1500, 256, 3 * kExtent, kExtent};
     const PoolConfig other_config = {96, 512, 24, 12};
     std::array<PoolConfig, kPools> pools{};
@@ -804,7 +804,7 @@ int run_graph(const ops::MoeGeometry& geometry, std::uint32_t seed, cudaStream_t
     model.reference_limit = scenario.reference_limit;
     model.halving_lookups = scenario.halving_lookups;
     DeviceCache device(model, scenario.pools, rng);
-    randomize_state(model, geometry.f3_records ? scenario.nvfp4_share : 1.0, scenario.occupancy,
+    randomize_state(model, geometry.f3_records() ? scenario.nvfp4_share : 1.0, scenario.occupancy,
                     scenario.referenced, rng);
     // The lent pool's hand starts just before its flex slots, so the replays admit into them.
     PoolModel& lent_pool                        = model.pools[static_cast<std::size_t>(pool)];
@@ -876,7 +876,7 @@ int run_region_checks(const ops::MoeGeometry& geometry, std::uint32_t seed, cuda
     model.top_k   = geometry.top_k;
     model.layers  = 1;
     DeviceCache device(model, {{{4, 256}, {8, 256, 6, 3}}}, rng);
-    randomize_state(model, geometry.f3_records ? 0.5 : 1.0, 0.5, 0.5, rng);
+    randomize_state(model, geometry.f3_records() ? 0.5 : 1.0, 0.5, 0.5, rng);
     device.upload(model);
     int failures       = 0;
     const auto refused = [&](const char* label, std::int32_t pool, ops::MoeCacheSlotRegion region,

@@ -58,10 +58,19 @@ void require_fp8_matrix(const Weight& weight, std::int32_t rows, std::int32_t in
     static_cast<void>(detail::validate_fp8_weight(weight, kOp));
 }
 
-// The shared expert in the geometry's MoeSharedCodec; the other codec's fields must be empty.
+// The shared expert in the geometry's MoeSharedCodec; the other codec's fields, and every shared
+// field without a shared expert, must be empty.
 void require_shared_expert(const MoeGeometry& geometry, const MoeExpertBank& bank) {
     const bool fp8_empty = bank.shared_gate.payload == nullptr &&
                            bank.shared_up.payload == nullptr && bank.shared_down.payload == nullptr;
+    if (geometry.shared_codec == MoeSharedCodec::None) {
+        require(fp8_empty && bank.shared_record.data == nullptr &&
+                    bank.shared_matrix_scales.data == nullptr,
+                "the Nano geometry has no shared expert; every shared field must be empty");
+        return;
+    }
+    require_tensor(bank.shared_matrix_scales, DType::FP32, 3, 1,
+                   "shared_matrix_scales must be aligned contiguous FP32 [3]");
     if (geometry.shared_codec == MoeSharedCodec::Nvfp4Record) {
         require(fp8_empty, "the Flash-Next shared expert is shared_record; shared_gate, shared_up "
                            "and shared_down must be empty");
@@ -93,6 +102,7 @@ constexpr std::size_t align_up(std::size_t bytes) {
 const MoeGeometry* geometry_of_hidden(std::int32_t hidden) {
     if (hidden == kFlashNextMoe.hidden) { return &kFlashNextMoe; }
     if (hidden == kQwen4Moe.hidden) { return &kQwen4Moe; }
+    if (hidden == kNanoMoe.hidden) { return &kNanoMoe; }
     return nullptr;
 }
 
@@ -148,9 +158,9 @@ constexpr std::size_t workspace_total(const MoeGeometry& geometry, std::int32_t 
 std::size_t moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry,
                                                  std::int32_t max_tokens,
                                                  MoeActivationProfile profile) {
-    if (geometry != kFlashNextMoe && geometry != kQwen4Moe) {
-        throw std::invalid_argument(
-            "moe_experts_workspace_capacity_bytes: geometry must be kFlashNextMoe or kQwen4Moe");
+    if (geometry != kFlashNextMoe && geometry != kQwen4Moe && geometry != kNanoMoe) {
+        throw std::invalid_argument("moe_experts_workspace_capacity_bytes: geometry must be "
+                                    "kFlashNextMoe, kQwen4Moe or kNanoMoe");
     }
     if (max_tokens < 1 || max_tokens > kMoeMaxTokens) {
         throw std::invalid_argument(
@@ -175,7 +185,8 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
          const MoeExpertsDeferral* deferral) {
     const std::int32_t tokens     = x.ne[1];
     const MoeGeometry* registered = geometry_of_hidden(x.ne[0]);
-    require(registered != nullptr, "x must be BF16 [2560,T] (Flash-Next) or [2048,T] (Qwen4)");
+    require(registered != nullptr,
+            "x must be BF16 [2560,T] (Flash-Next), [2048,T] (Qwen4) or [768,T] (Nano)");
     const MoeGeometry& geometry = *registered;
     require(tokens >= 1 && tokens <= kMoeMaxTokens, "T must be in [1,16384]");
     require(profile == MoeActivationProfile::A16 || profile == MoeActivationProfile::A8,
@@ -186,8 +197,13 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
                    "expert_ids must be aligned contiguous I32 [k,T]");
     require_tensor(route_weights, DType::FP32, geometry.top_k, tokens,
                    "route_weights must be aligned contiguous FP32 [k,T]");
-    require_tensor(shared_scale, DType::FP32, tokens, 1,
-                   "shared_scale must be aligned contiguous FP32 [T]");
+    if (geometry.has_shared_expert()) {
+        require_tensor(shared_scale, DType::FP32, tokens, 1,
+                       "shared_scale must be aligned contiguous FP32 [T]");
+    } else {
+        require(shared_scale.data == nullptr,
+                "shared_scale must be empty at a geometry without a shared expert");
+    }
     if (local_experts == nullptr) {
         require_tensor(y, DType::BF16, geometry.hidden, tokens,
                        "y must be aligned contiguous BF16 [H,T]");
@@ -205,8 +221,6 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
     require_tensor(bank.matrix_scales, DType::FP32, 3, geometry.experts,
                    "matrix_scales must be aligned contiguous FP32 [E,3]");
     require_shared_expert(geometry, bank);
-    require_tensor(bank.shared_matrix_scales, DType::FP32, 3, 1,
-                   "shared_matrix_scales must be aligned contiguous FP32 [3]");
     const bool partial = local_experts != nullptr;
     for (const Tensor* input :
          {&x, &expert_ids, &route_weights, &shared_scale, &bank.expert_table, &bank.matrix_scales,
@@ -313,7 +327,8 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
     };
     const MoeGeometry* geometry = geometry_of_hidden(x.ne[0]);
     if (geometry == nullptr || !valid(x, DType::BF16, geometry->hidden, tokens)) {
-        fail("x must be aligned contiguous BF16 [H,T], H = 2560 (Flash-Next) or 2048 (Qwen4)");
+        fail("x must be aligned contiguous BF16 [H,T], H = 2560 (Flash-Next), 2048 (Qwen4) or 768 "
+             "(Nano)");
     }
     if (!valid(codes, DType::FP8_E4M3FN, geometry->hidden, tokens)) {
         fail("codes must be aligned contiguous FP8_E4M3FN [H,T]");

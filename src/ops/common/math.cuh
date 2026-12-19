@@ -16,6 +16,12 @@ __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-
 
 __device__ __forceinline__ float softplus(float x) { return (x > 20.0f) ? x : log1pf(expf(x)); }
 
+// Mistral 5's clamped squared ReLU, max(0, 16 tanh(x / 16))^2 (range [0, 256)); x / 16 is exact.
+__device__ __forceinline__ float clamped_relu2(float x) {
+    const float clamped = fmaxf(0.0f, 16.0f * tanhf(x * 0.0625f));
+    return clamped * clamped;
+}
+
 __device__ __forceinline__ float exp2_approx(float x) {
     float y;
     asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));

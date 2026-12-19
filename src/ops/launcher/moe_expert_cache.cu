@@ -29,15 +29,17 @@ struct CacheShape {
         static_cast<std::uint64_t>(G.record_bytes(MoeExpertCodec::Nvfp4G16));
     static constexpr std::uint64_t kF3RecordBytes =
         static_cast<std::uint64_t>(G.record_bytes(MoeExpertCodec::F3G32));
+    static constexpr bool kF3Records = G.f3_records();
     static constexpr std::uint64_t kSmallestRecord =
-        G.f3_records ? kF3RecordBytes : kNvfp4RecordBytes;
+        kF3Records ? kF3RecordBytes : kNvfp4RecordBytes;
     static_assert(G.experts % kWarpSize == 0 && G.experts <= kAdmitThreads);
+    static_assert(G.base_codec() == MoeExpertCodec::Nvfp4G16);
     static_assert(kNvfp4RecordBytes % 16 == 0 && kF3RecordBytes % 16 == 0);
 
     // Record bytes of the codec tag in bit 0 of a table entry; without F3 records every entry's
     // tag is Nvfp4G16 (the Ops' precondition).
     __device__ static std::uint64_t record_bytes(std::uint64_t entry) {
-        return G.f3_records && (entry & 1U) != 0 ? kF3RecordBytes : kNvfp4RecordBytes;
+        return kF3Records && (entry & 1U) != 0 ? kF3RecordBytes : kNvfp4RecordBytes;
     }
 };
 
@@ -566,8 +568,9 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
         const std::uint64_t address = expert_ptr[entry];
         const std::uint64_t host    = host_ptr[entry];
         // Without F3 records every record is NVFP4G16 in pool 0, whatever the entry's tag bit.
-        const int tag = Geometry::kValue.f3_records ? static_cast<int>(host & kCodecTagMask) : 0;
-        lookup[tag]   = true;
+        const int tag =
+            CacheShape<Geometry>::kF3Records ? static_cast<int>(host & kCodecTagMask) : 0;
+        lookup[tag] = true;
         if (address == host) {
             miss[tag] = true;
         } else {
@@ -956,10 +959,11 @@ void moe_expert_cache_window_launch(const MoeGeometry& geometry, const std::uint
                                     const std::uint64_t* host_ptr, std::uint64_t window_base,
                                     std::uint64_t window_bytes, std::uint64_t* window_ptr,
                                     cudaStream_t stream) {
-    dispatch_moe_geometry(geometry, "moe_expert_cache_window", [&]<class Geometry>() {
-        moe_expert_cache_window_kernel<Geometry><<<1, Geometry::kValue.experts, 0, stream>>>(
-            expert_ptr, host_ptr, window_base, window_bytes, window_ptr);
-    });
+    dispatch_moe_geometry(
+        kMoeRoutingGeometries, geometry, "moe_expert_cache_window", [&]<class Geometry>() {
+            moe_expert_cache_window_kernel<Geometry><<<1, Geometry::kValue.experts, 0, stream>>>(
+                expert_ptr, host_ptr, window_base, window_bytes, window_ptr);
+        });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -969,21 +973,23 @@ void moe_expert_cache_stage_launch(const MoeGeometry& geometry, const std::int32
                                    std::uint64_t staging_base, std::uint64_t budget_bytes,
                                    std::uint64_t* stage_ptr, std::uint64_t* source,
                                    const std::uint32_t* eligible, cudaStream_t stream) {
-    dispatch_moe_geometry(geometry, "moe_expert_cache_stage", [&]<class Geometry>() {
-        moe_expert_cache_stage_kernel<Geometry><<<1, Geometry::kValue.experts, 0, stream>>>(
-            predicted, tokens, candidates, expert_ptr, host_ptr, staging_base, budget_bytes,
-            stage_ptr, source, eligible);
-    });
+    dispatch_moe_geometry(
+        kMoeRoutingGeometries, geometry, "moe_expert_cache_stage", [&]<class Geometry>() {
+            moe_expert_cache_stage_kernel<Geometry><<<1, Geometry::kValue.experts, 0, stream>>>(
+                predicted, tokens, candidates, expert_ptr, host_ptr, staging_base, budget_bytes,
+                stage_ptr, source, eligible);
+        });
     CUDA_CHECK(cudaGetLastError());
 }
 
 void moe_expert_cache_fill_launch(const MoeGeometry& geometry, const std::uint64_t* source_ptr,
                                   const std::uint64_t* fill_ptr, std::int32_t layer,
                                   std::int32_t blocks, cudaStream_t stream) {
-    dispatch_moe_geometry(geometry, "moe_expert_cache_fill", [&]<class Geometry>() {
-        moe_expert_cache_fill_kernel<Geometry>
-            <<<blocks, kFillThreads, 0, stream>>>(source_ptr, fill_ptr, layer);
-    });
+    dispatch_moe_geometry(
+        kMoeRoutingGeometries, geometry, "moe_expert_cache_fill", [&]<class Geometry>() {
+            moe_expert_cache_fill_kernel<Geometry>
+                <<<blocks, kFillThreads, 0, stream>>>(source_ptr, fill_ptr, layer);
+        });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -996,11 +1002,12 @@ void moe_expert_cache_admit_launch(const MoeGeometry& geometry, const std::int32
                                    std::uint64_t* counters, const std::uint32_t* eligible,
                                    std::uint64_t* route_counts, MoeAdmitMirrorArgs mirrors,
                                    cudaStream_t stream) {
-    dispatch_moe_geometry(geometry, "moe_expert_cache_admit", [&]<class Geometry>() {
-        moe_expert_cache_admit_kernel<Geometry><<<1, kAdmitThreads, 0, stream>>>(
-            ids, id_count, expert_ptr, host_ptr, fill_ptr, slot_index, pool0, pool1, clock_hands,
-            layer, policy, counters, eligible, route_counts, mirrors);
-    });
+    dispatch_moe_geometry(
+        kMoeRoutingGeometries, geometry, "moe_expert_cache_admit", [&]<class Geometry>() {
+            moe_expert_cache_admit_kernel<Geometry><<<1, kAdmitThreads, 0, stream>>>(
+                ids, id_count, expert_ptr, host_ptr, fill_ptr, slot_index, pool0, pool1,
+                clock_hands, layer, policy, counters, eligible, route_counts, mirrors);
+        });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1048,20 +1055,22 @@ void moe_expert_cache_lend_launch(MoeExpertSlotPoolArgs pool, std::uint64_t* exp
 void moe_expert_cache_defer_launch(const MoeGeometry& geometry, const std::uint64_t* fill_ptr,
                                    const std::uint64_t* stage_ptr, std::uint64_t* deferred,
                                    cudaStream_t stream) {
-    dispatch_moe_geometry(geometry, "moe_expert_cache_defer", [&]<class Geometry>() {
-        moe_expert_cache_defer_kernel<Geometry>
-            <<<1, Geometry::kValue.experts, 0, stream>>>(fill_ptr, stage_ptr, deferred);
-    });
+    dispatch_moe_geometry(
+        kMoeRoutingGeometries, geometry, "moe_expert_cache_defer", [&]<class Geometry>() {
+            moe_expert_cache_defer_kernel<Geometry>
+                <<<1, Geometry::kValue.experts, 0, stream>>>(fill_ptr, stage_ptr, deferred);
+        });
     CUDA_CHECK(cudaGetLastError());
 }
 
 void moe_expert_cache_commit_launch(const MoeGeometry& geometry, std::uint64_t* expert_ptr,
                                     std::uint64_t* fill_ptr, std::int32_t layer,
                                     cudaStream_t stream) {
-    dispatch_moe_geometry(geometry, "moe_expert_cache_commit", [&]<class Geometry>() {
-        moe_expert_cache_commit_kernel<Geometry>
-            <<<1, Geometry::kValue.experts, 0, stream>>>(expert_ptr, fill_ptr, layer);
-    });
+    dispatch_moe_geometry(
+        kMoeRoutingGeometries, geometry, "moe_expert_cache_commit", [&]<class Geometry>() {
+            moe_expert_cache_commit_kernel<Geometry>
+                <<<1, Geometry::kValue.experts, 0, stream>>>(expert_ptr, fill_ptr, layer);
+        });
     CUDA_CHECK(cudaGetLastError());
 }
 

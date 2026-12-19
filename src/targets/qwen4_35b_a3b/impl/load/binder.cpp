@@ -40,7 +40,7 @@ constexpr std::int32_t kRoutedExpertsTotal = kLayers * kMoeExperts;
 
 constexpr NumericFormat kFp8 = NumericFormat::FP8_E4M3FN_ROW_BF16S;
 
-static_assert(!kMoe.f3_records && kMoe.shared_codec == ops::MoeSharedCodec::Fp8RowScale,
+static_assert(!kMoe.f3_records() && kMoe.shared_codec == ops::MoeSharedCodec::Fp8RowScale,
               "qwen4-35b-a3b stores NVFP4G16 routed records and an FP8 row-scaled shared expert");
 
 std::uint64_t u64(std::int32_t value) { return static_cast<std::uint64_t>(value); }
