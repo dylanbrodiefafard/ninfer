@@ -62,9 +62,13 @@ out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" --image local/ninf
 # out/tmp-vw/4-max-qualify.sh --speed-only --execute-reviewed --keep "$keep" "$id"
 ```
 
-Run serially and check the required verdicts. Both 4b and 4a require the sealed step 3 PASS;
-4b does not wait for 4a. Required 4a refuses until 4b has completed against the same selected
-step 3 receipt. Use `--leak-attempt N` to select a later 4b attempt (default 1) or
+Run serially and check the required verdicts. Both 4b and 4a require the published step 3 PASS;
+4b does not wait for 4a. Required 4a also needs a published 4b completion against the same
+selected step 3 receipt. The launchers flush `verdict.record` and its directory entry before
+linking it to `verdict`. Admission requires both names to identify the same file and refuses
+while publication is in progress. An interrupted or failed publication cannot authorize the
+next stage; a fully published 4b incident FAIL still completes the screen but blocks release.
+Use `--leak-attempt N` to select a later 4b attempt (default 1) or
 `--allow-before-leak` to explicitly override order. Even with that override, 4a verifies the
 step 3 superset SHA-256, server SHA-256 and image ID. It hashes the superset once, checks the
 snapshot in both reference workers, and seals PASS against the step 3 receipt and, unless order

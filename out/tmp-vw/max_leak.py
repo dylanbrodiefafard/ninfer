@@ -225,7 +225,11 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
 
 
 def write_seal(path, data):
-    """Atomically publish a complete receipt and flush its directory entry."""
+    """Replace a receipt atomically, then flush its directory entry.
+
+    The name is visible before the directory flush succeeds. Admission verdicts must
+    use this for a private record and publish the public link only after it returns.
+    """
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
         staged = stream.name
         json.dump(data, stream, allow_nan=False, separators=(",", ":"))

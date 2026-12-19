@@ -187,7 +187,7 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
             with pytest.raises(RuntimeError, match=r"cancelled \(signal 15\)"):
                 max_profile.main()
         assert verdict.read_bytes() == b"FAIL\n"
-        with pytest.raises(RuntimeError, match="sealed PASS receipt"):
+        with pytest.raises(RuntimeError, match="no complete launcher publication record"):
             predecessor(numerics, args)
     else:
         assert max_profile.main() == 0
@@ -215,10 +215,11 @@ def test_c2_rejects_incomplete_publication_but_c1_accepts_plain_pass(tmp_path):
     with pytest.raises(RuntimeError, match="no complete launcher publication record"):
         predecessor(c2 / "step3", args)
     c1 = tmp_path / "max-candidate-1"
-    verdict = c1 / "step2/verdict"
-    verdict.parent.mkdir(parents=True)
-    verdict.write_bytes(b"PASS\n")
-    assert predecessor(c1 / "step3", args)
+    for step in (2, 3):
+        verdict = c1 / f"step{step - 1}/verdict"
+        verdict.parent.mkdir(parents=True)
+        verdict.write_bytes(b"PASS\n")
+        assert predecessor(c1 / f"step{step}", Namespace(**(vars(args) | dict(step=step))))
 
 
 def test_confirmation_requires_collapse_only_in_the_minus_arm():
@@ -291,12 +292,11 @@ def test_leak_requires_selected_numerics_attempt_independent_of_quality(tmp_path
     numerics = tmp_path / "step3-attempt-2"
     numerics.mkdir()
     verdict = numerics / "verdict"
-    verdict.write_text("FAIL\n")
-    with pytest.raises(RuntimeError, match="sealed PASS receipt"):
-        predecessor(work, args)
-    verdict.write_text("PASS\n")
-    with pytest.raises(RuntimeError, match="sealed PASS receipt"):
-        predecessor(work, args)
+    for raw in (b"FAIL\n", b"PASS\n"):
+        verdict.write_bytes(raw)
+        with pytest.raises(RuntimeError, match="no complete launcher publication record"):
+            predecessor(work, args)
+    verdict.unlink()
     seal_numerics(verdict)
     (quality / "verdict").write_text("FAIL\n")
     assert predecessor(work, args)
@@ -348,8 +348,12 @@ def test_cpu_freeze_does_not_authorize_pack_or_allow_a_different_collection(tmp_
     assert not (step1 / "verdict").exists()
 
 
+def publish(verdict, receipt):
+    max_profile.publish_verdict(verdict.parent, receipt, SimpleNamespace(check=lambda: None))
+
+
 def seal_numerics(verdict):
-    max_leak.write_seal(
+    publish(
         verdict,
         dict(
             status="PASS",
@@ -361,6 +365,173 @@ def seal_numerics(verdict):
             ),
         ),
     )
+
+
+@pytest.mark.parametrize("step", [3, 5])
+@pytest.mark.parametrize(
+    "fault", [None, "file-fsync", "directory-fsync", "rename-eio", "rename-signal", "link"]
+)
+def test_admission_requires_completed_verdict_publication(
+    tmp_path, monkeypatch, request, step, fault
+):
+    campaign = tmp_path / "runs" / max_profile.C2_CAMPAIGN
+    work = campaign / max_profile.MODE[step]
+    verdict = work / "verdict"
+    record = work / max_profile.VERDICT_RECORD
+    args = Namespace(step=5, previous_attempt=1, dry_run=False)
+    artifact = campaign / "step2/superset.ninfer"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_bytes(b"candidate")
+    executable = dict(
+        image_id="sha256:" + "a" * 64,
+        server_sha256="b" * 64,
+        build_dir=max_profile.C2_BUILD,
+    )
+    tested = dict(executable=executable, artifact=max_profile.artifact_identity(artifact))
+    keep = tmp_path / "keep.json"
+    keep.touch()
+    cli = ["max_profile.py", str(step), "--execute-reviewed", "--keep", str(keep)]
+    if step == 5:
+        args.step, args.allow_before_leak, args.leak_attempt = 4, False, 1
+        numerics = campaign / "step3/verdict"
+        numerics.parent.mkdir()
+        publish(numerics, dict(tested, status="PASS"))
+        cli += [
+            "--request",
+            str(keep),
+            "--loop-panel",
+            str(keep),
+            "--request-sha256",
+            "c" * 64,
+            "--loop-panel-sha256",
+            "d" * 64,
+        ]
+        # Supply fixture files for the real replay binding; the four visits are stubbed.
+        for name in (
+            "max_profile.py",
+            "max_leak.py",
+            "max_gpu.py",
+            "max_inputs.py",
+            "stage1.py",
+            "stage1_gpu.py",
+            "stage1_container.py",
+            "tokenizer.json",
+            "tools/reference/deepseek_v4_1_flash/leak_gate_1214.py",
+            "tools/reference/deepseek_v4_1_flash/post_answer_deliberation.py",
+        ):
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        monkeypatch.setattr(max_profile, "runner_executable", lambda *_: executable)
+        monkeypatch.setattr(max_leak, "read_prefix", lambda *_: max_leak.BLOCKS)
+        monkeypatch.setattr(max_leak, "report", lambda _: {"status": "pass"})
+    cli.append(max_profile.C2_CAMPAIGN.removeprefix("max-"))
+    monkeypatch.setattr(sys, "argv", cli)
+    for key, value in dict(
+        HERE=tmp_path, PRIVATE=tmp_path, SOURCE=tmp_path, TURNCTL=tmp_path, ENGRAM=keep
+    ).items():
+        monkeypatch.setattr(max_profile, key, value)
+    monkeypatch.setattr(max_profile, "preflight", lambda *_: None)
+    monkeypatch.setattr(max_profile, "require_proposal", lambda *_: None)
+    monkeypatch.setattr(max_profile, "check_idle", lambda *_: None)
+    monkeypatch.setattr(max_profile, "runner_image", lambda *_: executable["image_id"])
+    monkeypatch.setattr(max_profile, "container", lambda *_args, **_kwargs: ["numerics"])
+    monkeypatch.setattr(max_profile.Supervisor, "locks", lambda *_: [])
+
+    def run(_guard, command, *_args, **_kwargs):
+        if command[0] == "numerics":
+            max_leak.write_seal(work / "tested-inputs.json", tested)
+
+    monkeypatch.setattr(max_profile.Supervisor, "run", run)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        handler = signal.getsignal(sig)
+        request.addfinalizer(lambda sig=sig, handler=handler: signal.signal(sig, handler))
+
+    def admit():
+        if step == 3:
+            return predecessor(campaign / "step4-leak", args)
+        return max_profile.require_leak_completion(campaign / "step4", args)
+
+    injected = False
+
+    def inject(*, cancel=False):
+        nonlocal injected
+        injected = True
+        if cancel:
+            signal.raise_signal(signal.SIGTERM)
+        with pytest.raises(
+            RuntimeError, match=r"verdict is required|needs completed|publication is in progress"
+        ):
+            admit()
+        if not cancel:
+            raise OSError(errno.EIO, "injected publication failure")
+
+    fsync, replace, link, write_seal = os.fsync, os.replace, os.link, max_leak.write_seal
+
+    def during_fsync(fd):
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if fault == "directory-fsync" and directory:
+            inject()
+        if fault == "file-fsync" and not directory:
+            inject(cancel=True)
+        fsync(fd)
+
+    def during_replace(source, target):
+        if target in (record, verdict) and fault == "rename-eio":
+            inject()
+        replace(source, target)
+        if target in (record, verdict) and fault == "rename-signal":
+            inject(cancel=True)
+
+    def during_link(source, target):
+        link(source, target)
+        if target == verdict and fault == "link":
+            inject(cancel=True)
+
+    def seal(path, data):
+        if path in (record, verdict):
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "fsync", during_fsync)
+                write_seal(path, data)
+        else:
+            write_seal(path, data)
+
+    monkeypatch.setattr(max_leak, "write_seal", seal)
+    monkeypatch.setattr(os, "replace", during_replace)
+    monkeypatch.setattr(
+        max_profile,
+        "os",
+        SimpleNamespace(
+            **(
+                vars(os)
+                | dict(
+                    umask=lambda _: None,
+                    dup2=lambda *_: None,
+                    environ={},
+                    link=during_link,
+                )
+            )
+        ),
+    )
+    if fault is None:
+        assert max_profile.main() == 0
+        assert verdict.samefile(record)
+        assert admit()
+        verdict.unlink()
+        verdict.write_bytes(record.read_bytes())
+    else:
+        if fault in ("directory-fsync", "rename-eio"):
+            with pytest.raises(OSError, match="injected publication failure") as error:
+                max_profile.main()
+            assert error.value.errno == errno.EIO
+        else:
+            with pytest.raises(RuntimeError, match=r"cancelled \(signal 15\)"):
+                max_profile.main()
+        assert injected
+        assert verdict.read_bytes() == b"FAIL\n"
+        assert not record.exists()
+    with pytest.raises(RuntimeError, match="no complete launcher publication record"):
+        admit()
 
 
 def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
@@ -375,7 +546,7 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
     complete = dict(
         status="PASS", incident_status="pass", numerics=reference, binding_sha256="d" * 64
     )
-    max_leak.write_seal(first, complete)
+    publish(first, complete)
     with pytest.raises(RuntimeError, match="completed step4-leak-attempt-2 first"):
         max_profile.require_leak_completion(work, args)
     args.allow_before_leak = True
@@ -384,14 +555,16 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
     selected = tmp_path / "step4-leak-attempt-2/verdict"
     selected.parent.mkdir()
     selected.write_text("FAIL\n")
-    with pytest.raises(RuntimeError, match="did not complete its incident screen"):
+    with pytest.raises(RuntimeError, match="no complete launcher publication record"):
         max_profile.require_leak_completion(work, args)
-    max_leak.write_seal(selected, dict(complete, numerics=dict(reference, sha256="old")))
+    selected.unlink()
+    publish(selected, dict(complete, numerics=dict(reference, sha256="old")))
     with pytest.raises(RuntimeError, match="different step 3 receipt"):
         max_profile.require_leak_completion(work, args)
     for receipt in (complete, dict(complete, status="FAIL", incident_status="inconclusive")):
-        max_leak.write_seal(selected, receipt)
-        max_profile.require_leak_completion(work, args)
+        selected.unlink()
+        publish(selected, receipt)
+        assert max_profile.require_leak_completion(work, args) == complete["binding_sha256"]
 
 
 @pytest.mark.parametrize(
@@ -421,12 +594,12 @@ def test_required_quality_seals_only_the_tested_inputs(tmp_path, monkeypatch, ch
     )
     step3 = tmp_path / "step3/verdict"
     step3.parent.mkdir()
-    max_leak.write_seal(step3, dict(status="PASS", executable=executable, artifact=artifact))
+    publish(step3, dict(status="PASS", executable=executable, artifact=artifact))
     numerics, _ = max_profile.numerics_receipt(work, args)
     step4b = tmp_path / "step4-leak/verdict"
     step4b.parent.mkdir()
     binding_sha256 = "c" * 64
-    max_leak.write_seal(
+    publish(
         step4b,
         dict(
             status="PASS", incident_status="pass", numerics=numerics, binding_sha256=binding_sha256
@@ -562,7 +735,8 @@ def test_attribution_failure_does_not_revoke_numerics_pass(tmp_path, monkeypatch
             assert json.loads((work / "verdict").read_bytes()) == dict(status="PASS", **tested)
             raise OSError("diagnostic write error")
 
-    max_profile.run_numerics(Namespace(attribute_speed=True), work, SimpleNamespace(run=run), [])
+    guard = SimpleNamespace(run=run, check=lambda: None)
+    max_profile.run_numerics(Namespace(attribute_speed=True), work, guard, [])
     assert json.loads((work / "verdict").read_bytes()) == dict(status="PASS", **tested)
     assert "Diagnostic speed attribution failed: diagnostic write error" in capsys.readouterr().out
 

@@ -73,11 +73,12 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     artifact.write_bytes(b"passed pack")
     for attempt in ("step3", "step3-attempt-2"):
         (campaign / attempt).mkdir()
-        leak.write_seal(
-            campaign / attempt / "verdict",
+        profile.publish_verdict(
+            campaign / attempt,
             dict(
                 status="PASS", artifact=profile.artifact_identity(artifact), executable=EXECUTABLE
             ),
+            SimpleNamespace(check=lambda: None),
         )
     (tmp_path / "tokenizer.json").touch()
     engram = tmp_path / "engram"

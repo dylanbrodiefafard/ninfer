@@ -56,6 +56,7 @@ HYBRID_ENV = f"{WT}:{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
 COLLECTOR = "calibrate_1214_max.py"
 FROZEN_FILES = ("proposal.json", "protected.json", "keep.json", "native.json", "freeze.json")
 PACK_VERDICT_RECORD = "verdict.pack-record"
+VERDICT_RECORD = "verdict.record"
 
 
 def env(path, *, gpu=False):
@@ -116,7 +117,7 @@ def pass_receipt(raw):
 
 def numerics_receipt(work, args):
     path = predecessor_verdict(work, args)
-    raw = path.read_bytes()
+    raw = read_published_verdict(path)
     receipt = pass_receipt(raw)
     artifact = receipt["artifact"]
     executable = receipt["executable"]
@@ -137,9 +138,7 @@ def require_leak_completion(work, args, numerics=None):
         return
     verdict = work.parent / step_name(5, args.leak_attempt) / "verdict"
     require(verdict.is_file(), f"required 4a needs completed {verdict.parent.name} first")
-    raw = verdict.read_bytes()
-    require(raw not in (b"PASS\n", b"FAIL\n"), "selected 4b did not complete its incident screen")
-    completion = json.loads(raw)
+    completion = json.loads(read_published_verdict(verdict))
     incident = completion["incident_status"]
     require(
         incident in ("pass", "fail", "inconclusive")
@@ -155,26 +154,26 @@ def require_leak_completion(work, args, numerics=None):
 
 
 @contextmanager
-def pack_publication_lock(work, mode):
+def verdict_publication_lock(work, mode):
     fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
             fcntl.flock(fd, mode | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise RuntimeError("pack verdict publication is in progress") from error
+            raise RuntimeError("verdict publication is in progress") from error
         yield
     finally:
         os.close(fd)
 
 
-def publish_pack_verdict(work, result, guard):
+def publish_verdict(work, receipt, guard, *, record_name=VERDICT_RECORD):
     verdict = work / "verdict"
-    record = work / PACK_VERDICT_RECORD
-    with pack_publication_lock(work, fcntl.LOCK_EX):
+    record = work / record_name
+    with verdict_publication_lock(work, fcntl.LOCK_EX):
         try:
             guard.check()
             # The receipt's rename and directory fsync must finish before the verdict is visible.
-            leak.write_seal(record, dict(result, status="PASS", supervised=True))
+            leak.write_seal(record, receipt)
             guard.check()
             # Losing the admission link on a crash leaves the durable receipt inadmissible.
             os.link(record, verdict)
@@ -188,14 +187,19 @@ def publish_pack_verdict(work, result, guard):
             raise
 
 
-def require_published_pack(verdict):
-    with pack_publication_lock(verdict.parent, fcntl.LOCK_SH):
-        receipt = pass_receipt(verdict.read_bytes())
-        record = verdict.with_name(PACK_VERDICT_RECORD)
+def read_published_verdict(verdict, *, record_name=VERDICT_RECORD):
+    with verdict_publication_lock(verdict.parent, fcntl.LOCK_SH):
+        record = verdict.with_name(record_name)
         require(
-            receipt.get("supervised") is True and record.is_file() and verdict.samefile(record),
-            "pack PASS has no complete launcher publication record",
+            record.is_file() and verdict.samefile(record),
+            f"{verdict.parent.name} verdict has no complete launcher publication record",
         )
+        return verdict.read_bytes()
+
+
+def require_published_pack(verdict):
+    receipt = pass_receipt(read_published_verdict(verdict, record_name=PACK_VERDICT_RECORD))
+    require(receipt.get("supervised") is True, "pack PASS was not supervised")
 
 
 def predecessor(work, args):
@@ -475,7 +479,7 @@ def run_numerics(args, work, guard, fds):
         file_stamp(work.parent / "step2/superset.ninfer") == tested["artifact"]["snapshot"],
         "packed artifact changed after numerics",
     )
-    leak.write_seal(work / "verdict", dict(status="PASS", **tested))
+    publish_verdict(work, dict(status="PASS", **tested), guard)
     if args.attribute_speed:
         # The keeper still fences probe teardown under the GPU locks, even after PASS is public.
         try:
@@ -586,14 +590,15 @@ def leak_campaign(args, work, guard, watch, fds):
     leak.write_seal(root / "summary.json", result)
     print(json.dumps(result, sort_keys=True), flush=True)
     incident = result["status"]
-    leak.write_seal(
-        work / "verdict",
+    publish_verdict(
+        work,
         dict(
             status="PASS" if incident == "pass" else "FAIL",
             incident_status=incident,
             numerics=numerics,
             binding_sha256=binding_sha256,
         ),
+        guard,
     )
     require(incident == "pass", f"leak gate {incident}")
 
@@ -679,7 +684,12 @@ def execute(args, work):
                 result = load(result_path)
                 require(result.keys() == {"freeze_sha256", "embedding"}, "invalid pack result")
                 result_path.unlink()
-                publish_pack_verdict(work, result, guard)
+                publish_verdict(
+                    work,
+                    dict(result, status="PASS", supervised=True),
+                    guard,
+                    record_name=PACK_VERDICT_RECORD,
+                )
             return
         guard.run(
             [*supplied, "--check-packed", work.parent / "step2/superset.ninfer"],
