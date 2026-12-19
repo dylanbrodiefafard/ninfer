@@ -302,6 +302,56 @@ Two reference behaviours matter for the Engine:
   sampling with a grammar (optional think block, then content or tool calls). Whether NInfer
   adopts that is an S9 decision; plain text requests are unconstrained either way.
 
+### 7.1 Engine registration (design, 2026-12-19)
+
+Registration carries the full Qwen4-family contract (user decision, 2026-12-19): 1-12 lanes,
+exact-prefix retention, RAM/SSD continuation tiers, funded output windows and live suspension.
+
+**Why it is expensive today.** The Engine's contract lives in each family's adapter rather than in
+shared code, and the frontend vocabulary is one family's:
+
+- `targets/qwen4/impl/engine` (the EngineProgram surface, 2,661 lines with the tier and window
+  parts) implements request bookkeeping, admission, retention, the RAM/SSD tiers, windows,
+  suspension and recovery over the Qwen4 Program. About 150 of those lines concern Qwen4 features
+  (DFlash, the n-gram table, expert flex demand and refill, the helper); the rest is Engine
+  semantics over three things any paged recurrent Program has: a `PagedKVPool`, a fixed-size
+  per-lane continuation image (`pack/unpack_continuation`, `copy_prefix`), and a lane API of about
+  25 calls (`open/close/reuse/restore/resize_lane`, `prefill_step`, `finish_prompt`,
+  `decode_round`, `resolve_round`, `set_sampling`, `set_allowed_tokens`, `score`, `memory`, ...).
+  The tier stores themselves (`qwen3_6/impl/runtime/kv_{ram,disk}_cache`) already work on any
+  `PagedKVPool` plus continuation images.
+- The executor and the Engine use the Qwen3.6 frontend's types directly (`PreparedPrompt`,
+  `OutputSession`, `PublishedOutput`, generation recovery; about 40 sites). Those types are
+  model-neutral in shape; what is Qwen-specific is inside them: the tokenizer, the chat template
+  renderer, and the output parser's framing strings (`<think>`, `<tool_call>`).
+
+A third family would copy the adapter, and a second frontend would have to fork the executor.
+
+**Refactor, in order (each step is a commit with its own checks):**
+
+1. Lift the adapter out of `targets/qwen4/impl/engine` into shared runtime code templated on the
+   Program type, with the Qwen4-only parts (expert flex demand and refill, helper reporting, DFlash
+   metadata, the n-gram fingerprint) as Program-provided hooks that a Program without them
+   answers trivially. The per-leaf macro instantiation stays where a leaf needs it. Check: the
+   Qwen4-35B Engine tests and greedy output unchanged (Flash-Next builds; no artifact here).
+2. Make the frontend vocabulary model-neutral: the shared frontend module keeps `PreparedPrompt`,
+   `OutputSession`, `PublishedOutput` and recovery, and its tokenizer, renderer and output framing
+   become one of two closed dialects chosen when the frontend is built (Qwen: the existing BPE,
+   template and `<think>`/`<tool_call>` framing; Mistral: Tekken). The executor is unchanged
+   apart from names. Check: the frontend and serving tests unchanged for Qwen.
+3. Mistral dialect: Tekken `v15` tokenizer (special ids, then BPE ranks, its pre-tokenizer
+   pattern), the prompt layout with `[MODEL_SETTINGS]` reasoning effort, and `[THINK]` framing;
+   goldens from `mistral_common`. Tool calls (`[TOOL_CALLS]...[ARGS]`) follow in S9.
+4. `mistral5` Program and State over the lift's Program contract: one shared `PagedKVPool` with
+   the DSA planes, per-lane GDP recurrent and convolution slots and tail logits as the
+   continuation image, lane-batched decode (the DSA and GDP Ops are already lane-batched),
+   super-chunk prefill, score, and KV-extent lending to the VRAM expert tier. Check: the S6
+   panels through the Engine, lane-batched decode against single-lane decode, and continuation
+   round trips (retained, RAM, SSD) byte-identical.
+5. Registration: package, binder hook-up, registry entry, CLI/serve validation, `README.md`,
+   `docs/cli.md`, `AGENTS.md` contract and ownership table. Check: Engine tests with the Nano
+   artifact; OpenAI/Anthropic schema tests.
+
 ## 8. Drafter
 
 No DFlash2 companion exists for Nano, so its built-in MTP head is the drafter (user decision,
