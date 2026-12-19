@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <chrono>
 #include <limits>
 #include <optional>
@@ -354,16 +353,24 @@ public:
         return false;
     }
 
+    static void publish_text(State& s, runtime::PublishedOutput& out, OutputChannel channel,
+                             std::string text) {
+        if (channel == OutputChannel::Content && !s.has_content) {
+            s.has_content = fi::has_non_whitespace(text);
+        }
+        publish(out, channel, std::move(text));
+    }
+
     bool feed_text(State& s, OutputChannel channel, const std::string& text,
                    runtime::PublishedOutput& out) const {
         if (text.empty()) { return false; }
         // A channel change ends the previous channel's held text: no stop spans channels.
         const std::size_t other = 1 - channel_index(channel);
         if (!s.held[other].empty()) {
-            publish(out,
-                    channel == OutputChannel::Content ? OutputChannel::Reasoning
-                                                      : OutputChannel::Content,
-                    std::exchange(s.held[other], {}));
+            publish_text(s, out,
+                         channel == OutputChannel::Content ? OutputChannel::Reasoning
+                                                           : OutputChannel::Content,
+                         std::exchange(s.held[other], {}));
         }
         std::string& held = s.held[channel_index(channel)];
         held += text;
@@ -382,15 +389,10 @@ public:
             std::string kept = held.substr(0, best);
             if (match->include_in_output) { kept += match->text; }
             held.clear();
-            publish(out, channel, std::move(kept));
+            publish_text(s, out, channel, std::move(kept));
             return true;
         }
-        if (channel == OutputChannel::Content &&
-            std::any_of(held.begin(), held.end(),
-                        [](unsigned char c) { return std::isspace(c) == 0; })) {
-            s.has_content = true;
-        }
-        publish(out, channel, held.substr(0, held.size() - hold));
+        publish_text(s, out, channel, held.substr(0, held.size() - hold));
         held.erase(0, held.size() - hold);
         return false;
     }
@@ -427,7 +429,8 @@ public:
             if (!matched) {
                 for (const OutputChannel channel :
                      {OutputChannel::Reasoning, OutputChannel::Content}) {
-                    publish(out, channel, std::exchange(s.held[channel_index(channel)], {}));
+                    publish_text(s, out, channel,
+                                 std::exchange(s.held[channel_index(channel)], {}));
                 }
             }
         }
@@ -506,7 +509,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                 canonical.back() = *grammar_stop;
                 prefix           = canonical;
             }
-            if (!grammar_stop && reason != FinishReason::None && m.preview_tool_issue) {
+            if (reason != FinishReason::None && m.preview_tool_issue) {
                 m.preview_tool_issue->mask_admitted = m.grammar_state->admits_prefix(prefix);
                 m.grammar_state->preview(
                     *m.preview_tool_issue->mask_admitted ? prefix : std::span<const TokenId>{});
@@ -528,7 +531,8 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                                     std::to_string(token));
         }
         const bool content_close = !m.raw && !s.in_reasoning && token == fi::kThinkCloseToken;
-        const bool stop          = content_close ? m.content_close_is_stop() : m.stop_token(token);
+        const bool stop =
+            content_close ? s.has_content && m.content_close_is_stop() : m.stop_token(token);
         if (token == fi::kEosToken && s.in_reasoning && !m.raw) {
             // The sampler excludes model stops in reasoning; a round sampled before that exclusion
             // (speculation) is rejected.
@@ -751,7 +755,9 @@ bool OutputSession::has_token_grammar() const noexcept {
 
 bool OutputSession::has_token_masks() const noexcept {
     return impl_ != nullptr && !impl_->state.terminal &&
-           (impl_->grammar_state || Impl::at_limit(impl_->state));
+           (impl_->grammar_state || Impl::at_limit(impl_->state) ||
+            (!impl_->raw && !impl_->state.in_reasoning && !impl_->state.has_content &&
+             impl_->content_close_is_stop()));
 }
 
 void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
@@ -770,39 +776,84 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
         std::fill(words.begin(), words.end(), ~std::uint32_t{0});
     }
 
-    // Before the phase transition the close is a grammar token and can be forced by the budget.
-    // In content it is a stop, so copy EOS eligibility rather than matching the close's bytes.
-    // A draft below a content close cannot commit; preview stops at the close itself.
+    // Replay only the free-text prefix whose visibility is not yet known. Raw token bytes may
+    // be held by UTF-8, DSML framing or a stop string. The tool grammar permits no further
+    // free text once the parser enters the tool block.
     struct Node {
         bool in_reasoning  = false;
+        bool has_content   = false;
         std::uint32_t used = 0;
+        std::optional<Impl::State> unpublished;
     };
 
-    std::vector<Node> nodes(tokens.size());
-    nodes[0] = Node{.in_reasoning = m.state.in_reasoning, .used = m.state.limit.used_tokens};
-    const auto close         = static_cast<std::size_t>(fi::kThinkCloseToken);
-    const std::uint32_t c    = std::uint32_t{1} << (close % 32);
-    constexpr auto eos       = static_cast<std::size_t>(fi::kEosToken);
     const bool stop_on_close = m.content_close_is_stop();
+    std::vector<Node> nodes(tokens.size());
+    nodes[0] = Node{.in_reasoning = m.state.in_reasoning,
+                    .has_content  = m.state.has_content,
+                    .used         = m.state.limit.used_tokens,
+                    .unpublished  = {}};
+    if (stop_on_close && !m.state.has_content && tokens.size() > 1 &&
+        m.state.parser.channel() == OutputChannel::Content && m.state.calls.empty()) {
+        nodes[0].unpublished = m.state;
+    }
+    constexpr auto close = static_cast<std::size_t>(fi::kThinkCloseToken);
+    constexpr auto eos   = static_cast<std::size_t>(fi::kEosToken);
+    constexpr auto c     = std::uint32_t{1} << (close % 32);
     for (std::size_t node = 0; node < tokens.size(); ++node) {
         if (node != 0) {
             const std::int32_t parent = parents[node];
             if (parent < 0 || static_cast<std::size_t>(parent) >= node) {
                 throw std::invalid_argument("token mask parent must precede its child");
             }
-            nodes[node] = nodes[static_cast<std::size_t>(parent)];
-            if (nodes[node].in_reasoning) {
-                if (tokens[node] == fi::kThinkCloseToken) {
-                    nodes[node].in_reasoning = false;
+            const auto previous = static_cast<std::size_t>(parent);
+            const TokenId token = tokens[node];
+            Node& n             = nodes[node];
+            n                   = nodes[previous];
+            if (n.in_reasoning) {
+                if (token == fi::kThinkCloseToken) {
+                    n.in_reasoning = false;
+                    if (stop_on_close) {
+                        // The reasoning close resets the parser's pending text. Hypothesized
+                        // reasoning before it cannot contribute content or span a content stop.
+                        n.unpublished = m.state;
+                        fi::OutputPublication ignored;
+                        n.unpublished->parser.push(std::span(&token, 1), ignored);
+                    }
                 } else {
-                    ++nodes[node].used;
+                    ++n.used;
+                }
+            } else if (n.unpublished) {
+                const auto id         = static_cast<std::size_t>(token);
+                const auto parent_row = words.subspan(previous * kMaskWords, kMaskWords);
+                if (id >= kFrontendTokenDomain ||
+                    (parent_row[id / 32] & (std::uint32_t{1} << (id % 32))) == 0 ||
+                    m.stop_token(token) || token == fi::kThinkCloseToken) {
+                    n.unpublished.reset();
+                } else if (token != fi::kEosToken) {
+                    fi::OutputPublication publication;
+                    n.unpublished->parser.push(std::span(&token, 1), publication);
+                    runtime::PublishedOutput ignored;
+                    if (publication.tool_issue ||
+                        m.feed(*n.unpublished, std::move(publication), ignored)) {
+                        n.unpublished.reset();
+                    } else {
+                        n.has_content = n.unpublished->has_content;
+                        if (n.has_content ||
+                            n.unpublished->parser.channel() != OutputChannel::Content ||
+                            !n.unpublished->calls.empty()) {
+                            n.unpublished.reset();
+                        }
+                    }
                 }
             }
         }
         const std::span<std::uint32_t> row = words.subspan(node * kMaskWords, kMaskWords);
         const Node& n                      = nodes[node];
         if (!n.in_reasoning) {
-            if (stop_on_close && (row[eos / 32] & (std::uint32_t{1} << (eos % 32))) != 0) {
+            // The content close aliases EOS only after visible text. Descendants of either
+            // terminator cannot commit.
+            if (stop_on_close && n.has_content &&
+                (row[eos / 32] & (std::uint32_t{1} << (eos % 32))) != 0) {
                 row[close / 32] |= c;
             } else {
                 row[close / 32] &= ~c;

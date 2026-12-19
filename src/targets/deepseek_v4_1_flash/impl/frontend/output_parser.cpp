@@ -214,6 +214,10 @@ std::string json_string(std::string text) {
 
 } // namespace
 
+bool has_non_whitespace(std::string_view text) noexcept {
+    return python_space_prefix(text) != text.size();
+}
+
 std::size_t complete_utf8_prefix(std::string_view text) noexcept {
     const std::size_t size = text.size();
     for (std::size_t back = 1; back <= std::min<std::size_t>(4, size); ++back) {

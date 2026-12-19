@@ -162,7 +162,8 @@ public:
     [[nodiscard]] bool has_token_grammar() const noexcept;
 
     // Whether the next sampled token of a non-terminal session is restricted by
-    // fill_token_masks: under a token grammar, and at the reasoning budget.
+    // fill_token_masks: under a token grammar, at the reasoning budget, or before visible
+    // answer text when the dedicated close can act as a content stop.
     [[nodiscard]] bool has_token_masks() const noexcept;
     /**
      * Eligibility bitsets (bit v % 32 of word v / 32, ceil(129280 / 32) words per node) of a
@@ -170,8 +171,8 @@ public:
      * committed root (its token and parent are ignored); every other node consumes tokens[i]
      * after its parent parents[i] < i, and its row is the eligibility of the token after it. The
      * grammar's mask is intersected with the session's policy along each path: a node at the
-     * reasoning budget admits only the close, and a node after reasoning never the close. A node
-     * the grammar cannot reach has an unrestricted row (its parent forbids its acceptance). The
+     * reasoning budget admits only the close. In content, the close requires visible non-whitespace
+     * answer text and EOS eligibility. Rows the grammar cannot reach cannot commit. The
      * walk advances and restores the committed grammar matcher, so it must not overlap a preview,
      * commit or another fill of this session. Throws std::logic_error unless has_token_masks() or
      * while a preview is pending, std::invalid_argument for a malformed shape, and

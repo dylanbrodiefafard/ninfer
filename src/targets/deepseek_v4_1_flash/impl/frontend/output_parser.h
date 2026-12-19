@@ -18,6 +18,9 @@ namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal {
 // The length of the longest prefix of `text` that does not end inside a UTF-8 sequence.
 [[nodiscard]] std::size_t complete_utf8_prefix(std::string_view text) noexcept;
 
+// Whether valid UTF-8 contains a character outside Python's str.isspace() set.
+[[nodiscard]] bool has_non_whitespace(std::string_view text) noexcept;
+
 // Appends `bytes` with each invalid UTF-8 sequence (a stray byte, or a lead byte with the
 // continuation bytes it gathered) replaced by one U+FFFD, so published text is valid UTF-8 even
 // when the model emits stray byte tokens.
@@ -32,7 +35,7 @@ struct OutputPublication {
 
 // Incremental output semantics of `encoding.py`'s parse_message_from_completion_text, over
 // committed tokens. A thinking-mode turn starts in reasoning, which the dedicated close token
-// (128822) ends; the content that follows ends at EOS or another dedicated close.
+// (128822) ends. The session decides where a dedicated close can end the subsequent content.
 // With declared tools, "\n\n<｜DSML｜ calls" opens a DSML block. The parser follows
 // `parse_tool_calls`: complete, well-formed calls of declared tools with JSON-valid non-string
 // arguments publish as ToolCall values. Text publishes as soon as it is unambiguous: the parser

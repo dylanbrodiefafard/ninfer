@@ -111,8 +111,8 @@ LaneSampling lane_sampling(const ResolvedSamplingParameters& sampling,
     return out;
 }
 
-// The next token's eligibility under the output session's policy (its grammar and reasoning
-// budget), with the sampler's suppressed tokens removed: an empty domain fails the request.
+// The next token's eligibility under the output session's mask policy, with the sampler's
+// suppressed tokens removed: an empty domain fails the request.
 void fill_root_mask(const OutputSession& output, std::span<const TokenId> suppressed,
                     std::span<std::uint32_t> words) {
     constexpr std::array<TokenId, 1> kRoot{0};

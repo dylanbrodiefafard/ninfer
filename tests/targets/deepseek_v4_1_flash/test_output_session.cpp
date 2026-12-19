@@ -868,8 +868,8 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
             "<｜DSML｜ parameter name=\"path\" string=\"true\">src/main.cpp</｜DSML｜ parameter>\n"
             "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
         const auto opener = root_mask(session);
-        check(admits(opener, fi::kThinkCloseToken) && admits(opener, fi::kEosToken),
-              "either terminator is eligible before a tool block starts");
+        check(!admits(opener, fi::kThinkCloseToken) && admits(opener, fi::kEosToken),
+              "before answer text, a tool grammar admits EOS but not the content close");
         const Tokens block = tokenizer.encode_trusted("Reading." + call);
         const auto marker  = std::ranges::find(block, fi::kDsmlToken);
         if (marker == block.end()) { throw std::logic_error("test DSML opener lacks its marker"); }
@@ -1432,6 +1432,7 @@ int main() {
         ninfer::StopPolicy stop;
         stop.publish_stop_token = true;
         stop.strings.push_back(ninfer::StopString{.text = "</think>"});
+        stop.strings.push_back(ninfer::StopString{.text = "Hello there"});
         auto session = frontend.make_output_session(
             frontend.prepare_tokens(thinking ? thinking_prompt : chat_prompt), stop, {});
         if (thinking) {
@@ -1440,8 +1441,26 @@ int main() {
                       framing.content.empty() && !session.in_reasoning() && !session.terminal(),
                   "the reasoning close changes channels without ending the turn");
         }
-        check(session.model_stop_tokens_allowed() && !session.suppressed_reasoning_end_token(),
-              "the dedicated close is eligible in content with model stops on");
+        const auto first = root_mask(session);
+        check(admits(first, fi::kEosToken) && !admits(first, fi::kThinkCloseToken),
+              thinking ? "a second close immediately after reasoning is masked"
+                       : "a thinking-disabled turn masks the close as its first token");
+        const Published whitespace = run_masked(session, tokenizer->encode_trusted(" \t\n\u3000"));
+        check(whitespace.content == " \t\n\u3000" &&
+                  !admits(root_mask(session), fi::kThinkCloseToken),
+              "whitespace alone does not admit the close");
+
+        const Tokens draft = concat({Tokens{0}, content});
+        std::vector<std::int32_t> parents(draft.size());
+        std::iota(parents.begin(), parents.end(), -1);
+        std::vector<std::uint32_t> draft_masks(draft.size() * first.size());
+        session.fill_token_masks(draft, parents, draft_masks);
+        const std::span<const std::uint32_t> masks(draft_masks);
+        check(tokenizer->token_bytes(content.front()) == "Hello" &&
+                  !admits(masks.subspan(first.size(), first.size()), fi::kThinkCloseToken) &&
+                  admits(masks.last(first.size()), fi::kThinkCloseToken),
+              "a held stop-string prefix does not admit the close until its text is visible");
+
         const Tokens round  = concat({content, close, content});
         const auto decision = session.preview(round, 1000, ninfer::FinishReason::OutputLimit);
         const auto channels = session.preview_token_channels();
@@ -1489,8 +1508,8 @@ int main() {
         static_cast<void>(run(session, close));
         const ninfer::ReasoningLimitStats stats = session.reasoning_limit_stats();
         check(stats.forced_closes == 1 && stats.used_tokens == 2 && stats.limit_reached &&
-                  !session.has_token_masks() && !session.in_reasoning(),
-              "the forced close ends reasoning and is counted");
+                  !session.in_reasoning() && !admits(root_mask(session), fi::kThinkCloseToken),
+              "the forced close ends reasoning and is counted, but does not admit another");
     }
     {
         // With model stops disabled, EOS is an ordinary generated token: it publishes no text and

@@ -388,10 +388,11 @@ The DSpark formats are in §3.2.
   `max` selects 100 (S34).
 - **Output semantics.** The dedicated `</think>` ID (128822) leaves reasoning without ending the
   turn, including when forced by a reasoning budget. In parsed content, even if thinking was
-  disabled, that ID ends the turn like EOS. It is hidden from answer text and logprobs but counts
-  as a generated token. The output session maps its grammar eligibility and matcher settlement to
-  EOS, without changing the committed ID. An incomplete response document or DSML block admits
-  neither terminator. Completed DSML calls still publish as `OutputDelta` tool-call values.
+  disabled, that ID ends the turn like EOS once the answer contains a visible non-whitespace
+  character. It is hidden from answer text and logprobs but counts as a generated token. The
+  output session maps its grammar eligibility and matcher settlement to EOS, without changing
+  the committed ID. An incomplete response document or DSML block admits neither terminator.
+  Completed DSML calls still publish as `OutputDelta` tool-call values.
   This does not change prompt encoding, raw output, or reasoning cycle escape. DeepSeek does not
   run the Qwen frontend's framing replay repair.
 - **BPE engine.** The merge engine is shared with `qwen3_6` only if the merge loop is identical: it

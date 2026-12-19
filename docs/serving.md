@@ -194,13 +194,14 @@ directly after the reasoning close, with no framing line feeds, as `encoding.py`
 model answers unconstrained. Reasoning ends only at the
 dedicated `</think>` token, in the grammar as in the output parser: text that spells `</think>`
 with ordinary tokens stays reasoning. In parsed answer content, including when thinking is
-disabled, the dedicated `</think>` token ends the turn like EOS. It is eligible only where the
-output grammar admits EOS: never inside an unfinished DSML block or before a response document
-is complete. A text completion reports `finish_reason: "stop"`; a completed DSML batch still
-reports `tool_calls` in Chat Completions. The terminator is not streamed or listed in
-`logprobs.content`. Like EOS, it uses one completion token but no reasoning token. It is not
-matched as a caller stop string; a stop string matched in preceding text keeps its usual
-behavior. A reasoning-budget close still only transitions to the answer phase.
+disabled, the dedicated `</think>` token ends the turn like EOS. It is eligible only after at least
+one visible non-whitespace answer character and where the output grammar admits EOS: never inside
+an unfinished DSML block or before a response document is complete. A text completion reports
+`finish_reason: "stop"`; a completed DSML batch still reports `tool_calls` in Chat Completions.
+The terminator is not streamed or listed in `logprobs.content`. Like EOS, it uses one completion
+token but no reasoning token. It is not matched as a caller stop string; a stop string matched
+in preceding text keeps its usual behavior. A reasoning-budget close still only transitions to
+the answer phase.
 
 Declared tools always constrain the answer to free text followed by at most one DSML block
 (`\n\n<｜DSML｜ calls>`, one or more `invoke` elements,
@@ -253,9 +254,9 @@ Exhaustion is `generation_recovery_exhausted`; a grammar/parser framing mismatch
 with `tool_grammar_mismatch` and never retries. Neither becomes answer text. A caller limit or
 stop withholds an unfinished block from the complete `\n\n<｜DSML｜` trigger onward, including
 when it cuts the opener itself, and preserves its finish reason. Free text outside the block
-cannot contain `<｜DSML｜`, `</｜DSML｜` or `</think>`, and reasoning cannot use the DSML token.
-Masks of decode and the last prefill step are filled on the host while the forward runs; rounds
-without constrained rows skip the exchange.
+cannot contain `<｜DSML｜`, `</｜DSML｜` or `</think>` as prose, and reasoning cannot use the DSML
+token. Masks of decode and the last prefill step are filled on the host while the forward runs;
+rounds without active masks skip the exchange.
 
 Tool grammar failures and truncations emit one `tool_grammar` console and request JSONL record
 with the cause, tool and parameter (each at most 256 bytes), a bounded reason and block byte
@@ -273,13 +274,14 @@ advertised alias is the artifact `identity.model_id` by default, or the explicit
 override. Reasoning is returned separately as `reasoning_content`; answer
 text remains in `content`.
 
-Chat output allows one structural reasoning close. Requests with thinking disabled already start
-in the content phase and cannot generate the dedicated closing token as prose. Plain requests
-exclude that token through sampling; a speculative round commits through the reasoning close before
-resampling its continuation. Tool grammars reject closing-think markup in free prose, including
-byte-split forms, while preserving literal tags inside schema-constrained arguments. Response JSON
-constraints and raw completion output retain their literal contents. This is a framing guard, not
-text replacement: ordinary-token literal examples are retained in unconstrained text.
+Chat output on Qwen3.8-27B and Qwen3.8-Flash-Next allows one structural reasoning close. Requests
+with thinking disabled already start in the content phase and cannot generate the dedicated
+closing token as prose. Plain requests exclude that token through sampling; a speculative round
+commits through the reasoning close before resampling its continuation. Tool grammars reject
+closing-think markup in free prose, including byte-split forms, while preserving literal tags
+inside schema-constrained arguments. Response JSON constraints and raw completion output retain
+their literal contents. This is a framing guard, not text replacement: ordinary-token literal
+examples are retained in unconstrained text.
 
 For structured Qwen output, registered model stop tokens are excluded from selection while reasoning
 is open and after `</think>` until non-whitespace answer content begins. Tools-enabled output also
