@@ -516,14 +516,18 @@ def smoke(model, *, temperature):
     print(f"served code/tool/identical-result polling smoke passed ({seen} polls)", flush=True)
 
 
-def speed_bands(engram, repeats, *, candidate, serve_arm):
+def exact_placement(visits):
+    return len(set(visits)) == 1
+
+
+def speed_bands(engram, repeats, *, candidate, serve_arm, placement_matches=exact_placement):
     bands_ok = True
     cells = [(c, False) for c in (1, 8, 12, 16)] + [(8, True)]
     with (WORK / "speed.jsonl").open("x", buffering=1) as out:
         for c, long in cells:
             cell = f"c{c}-{'long' if long else 'short'}"
             rows = {arm: {} for arm in ("cal1", candidate)}
-            digests = {arm: [] for arm in rows}
+            placements = {arm: [] for arm in rows}
             for first in range(1, repeats + 1, 2):
                 for arm, repeat in (
                     ("cal1", first),
@@ -531,8 +535,8 @@ def speed_bands(engram, repeats, *, candidate, serve_arm):
                     (candidate, first + 1),
                     ("cal1", first + 1),
                 ):
-                    with serve_arm(arm, engram, f"{cell}-{repeat}-{arm}") as (model, digest):
-                        digests[arm].append(digest)
+                    with serve_arm(arm, engram, f"{cell}-{repeat}-{arm}") as (model, placement):
+                        placements[arm].append(placement)
                         for trial in (0, repeat):
                             sample = wave(model, c, trial, long)
                             print(
@@ -546,9 +550,9 @@ def speed_bands(engram, repeats, *, candidate, serve_arm):
                 for key in ("completion_tok_s", "p95_sse_ms")
             }
             # A straddling observed range is inconclusive, not evidence for promotion.
-            matched = all(len(set(ids)) == 1 for ids in digests.values())
+            matched = all(placement_matches(visits) for visits in placements.values())
             if candidate == "code":
-                matched &= digests[candidate][0] == digests["cal1"][0]
+                matched &= placements[candidate][0] == placements["cal1"][0]
             passes = (
                 matched
                 and min(paired["completion_tok_s"]) >= 0.97
@@ -560,7 +564,7 @@ def speed_bands(engram, repeats, *, candidate, serve_arm):
                         "cell": cell,
                         "passed": passes,
                         "ratios": paired,
-                        "placements": digests,
+                        "placements": placements,
                         "median": {key: statistics.median(vals) for key, vals in paired.items()},
                     }
                 ),

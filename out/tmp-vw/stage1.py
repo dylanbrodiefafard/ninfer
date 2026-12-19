@@ -132,39 +132,72 @@ def check_ram(host_floor, group_floor=GROUP_MARGIN):
     )
 
 
-def check_idle(watchdog, floor, group_floor=None):
+def check_idle(watchdog, floor, group_floor=GROUP_MARGIN, *, check):
     # Use the watchdog's complete NVIDIA process list; AMD sysfs checks both named helpers.
+    check()
+    deadline = time.monotonic() + 120
     require(watchdog.select_device() == UUID, "unexpected 5090")
-    start = time.monotonic()
-    while True:
-        sample = time.monotonic()
-        used, _, pids = watchdog.gpu_sample(UUID)
-        require(not pids and used < 1024, "5090 is not idle")
-        util = int(
-            sp.check_output(
-                [
-                    "nvidia-smi",
-                    "-i",
-                    UUID,
-                    "--query-gpu=utilization.gpu",
-                    "--format=csv,noheader,nounits",
-                ],
-                timeout=3,
-            )
+    start = previous = None
+    observed = "no sample"
+    rejected = None
+    while (sample := time.monotonic()) < deadline:
+        check()
+        used = util = processes = None
+        helpers = []
+        try:
+            used, _, pids = watchdog.gpu_sample(UUID, timeout=min(5, deadline - sample))
+            processes = len(pids)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                util = int(
+                    sp.check_output(
+                        [
+                            "nvidia-smi",
+                            "-i",
+                            UUID,
+                            "--query-gpu=utilization.gpu",
+                            "--format=csv,noheader,nounits",
+                        ],
+                        timeout=min(3, remaining),
+                    )
+                )
+                for pci in PCIS:
+                    device = Path("/sys/bus/pci/devices") / pci
+                    busy = int((device / "gpu_busy_percent").read_text())
+                    vram = int((device / "mem_info_vram_used").read_text())
+                    helpers.append((pci, busy, vram))
+        except sp.TimeoutExpired:
+            pass  # An incomplete sample cannot extend the quiet window.
+        check()
+        now = time.monotonic()
+        elapsed = now - sample
+        gap = 0 if previous is None else sample - previous
+        observed = (
+            f"primary (MiB={used}, busy%={util}, processes={processes}), "
+            f"helpers (PCI, busy%, bytes)={helpers}, sample={elapsed:.2f}s, gap={gap:.2f}s"
         )
-        require(0 <= util <= 5, "5090 is not idle")
-        for pci in PCIS:
-            device = Path("/sys/bus/pci/devices") / pci
-            require(
-                0 <= int((device / "gpu_busy_percent").read_text()) <= 5
-                and 0 <= int((device / "mem_info_vram_used").read_text()) < GIB,
-                f"helper {pci} is not idle",
-            )
-        require(time.monotonic() - sample < 1.5, "GPU idle telemetry is too slow")
-        check_ram(floor, GROUP_MARGIN if group_floor is None else group_floor)
-        if sample - start >= 5:
-            return
-        time.sleep(max(0, sample + 1 - time.monotonic()))
+        if (
+            elapsed < 1.5
+            and processes == 0
+            and used < 1024
+            and util is not None
+            and 0 <= util <= 5
+            and all(0 <= busy <= 5 and 0 <= vram < GIB for _, busy, vram in helpers)
+        ):
+            check_ram(floor, group_floor)
+            if gap >= 1.5:
+                rejected = observed
+            if start is None or gap >= 1.5:
+                start = sample
+            if sample - start >= 5 and time.monotonic() < deadline:
+                return
+        else:
+            start = None
+            rejected = observed
+        previous = sample
+        time.sleep(max(0, min(deadline, sample + 1) - time.monotonic()))
+    check()
+    raise RuntimeError(f"no uninterrupted 5s GPU idle window within 120s: {rejected or observed}")
 
 
 def docker_command(
@@ -361,7 +394,7 @@ class Supervisor:
             plan.seek(0)
             peak = int(plan.read())
         require(peak >= 0, "negative sweep backing")
-        check_idle(watch, peak + 25 * GIB, peak + GROUP_MARGIN)
+        check_idle(watch, peak + 25 * GIB, peak + GROUP_MARGIN, check=self.check)
         self.check()
 
         class CalibrationWatchdog(watch.Watchdog):
@@ -489,7 +522,7 @@ def execute(args, work):
                 fds,
             )
             return
-        check_idle(watch, (61 if args.step == 4 else 25) * GIB)
+        check_idle(watch, (61 if args.step == 4 else 25) * GIB, check=guard.check)
         if args.step == 2:
             guard.run(
                 [PPY, HERE / "stage1_pack.py", args.audit, args.cal, work],
@@ -514,7 +547,7 @@ def execute(args, work):
                 guard.check()
                 # The KL replay is a host child in this cgroup: its largest panel spool is
                 # 31.3 GiB plus the 4 GiB Engram cache, staging and runtime.
-                check_idle(watch, 61 * GIB, KL_GROUP_FLOOR)
+                check_idle(watch, 61 * GIB, KL_GROUP_FLOOR, check=guard.check)
                 guard.run(
                     [MPY, HERE / "stage1_kl.py", work],
                     fds,

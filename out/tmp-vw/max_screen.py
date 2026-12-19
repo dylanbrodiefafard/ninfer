@@ -177,24 +177,30 @@ def iq2_bank(path, layer, ids):
     import gguf
 
     tensors = {t.name: t for t in gguf.GGUFReader(path).tensors}
-    projections = [tensors[f"blk.{layer}.{part}"] for part in base.EXPERTS]
-    if any(
-        t.tensor_type != gguf.GGMLQuantizationType.IQ2_XS or len(t.data) != len(ids)
-        for t in projections
-    ):
-        raise ValueError("IQ2 counterfactual does not cover the frozen native IDs")
+    codec = gguf.GGMLQuantizationType.IQ2_XS
+    block, block_bytes = gguf.GGML_QUANT_SIZES[codec]
+    gate_up = (base.ref.DIM, base.ref.INTER)
+    down = (base.ref.INTER, base.ref.DIM)
+    projections = []
+    for part, (k, n) in zip(base.EXPERTS, (gate_up, gate_up, down), strict=True):
+        t = tensors[f"blk.{layer}.{part}"]
+        if (
+            t.tensor_type != codec
+            or tuple(t.shape) != (k, n, len(ids), 1)
+            or t.data.shape != (1, len(ids), n, k // block * block_bytes)
+        ):
+            raise ValueError("IQ2 counterfactual does not cover the frozen native IDs")
+        # GGUF reverses the dimension order for byte storage; axis 1 is the expert slot.
+        projections.append((t.data[0], SimpleNamespace(ne=(k, n), type_name="IQ2_XS")))
     positions = {e: i for i, e in enumerate(ids)}
 
     def gather(expert, bank):
         slot = positions[expert]
         return tuple(
-            bank.decode.gguf(
-                torch.from_numpy(t.data[slot].copy()).to(bank.device),
-                SimpleNamespace(ne=t.shape, type_name="IQ2_XS"),
-            )
+            bank.decode.gguf(torch.from_numpy(view[slot].copy()).to(bank.device), matrix)
             .bfloat16()
             .transpose(1, 2)
-            for t in projections
+            for view, matrix in projections
         )
 
     return gather

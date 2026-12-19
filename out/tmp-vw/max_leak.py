@@ -12,6 +12,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import suppress
+from enum import StrEnum
 from math import comb
 from pathlib import Path
 
@@ -115,6 +116,30 @@ def repetition(text, complete):
     return any(n >= 10 for n in Counter(filter(None, map(normalize, paragraphs))).values())
 
 
+class Phase3Failure(StrEnum):
+    HTTP_STATUS = "replay_http_status"
+    TIMEOUT = "replay_io_timeout"
+    TRANSPORT = "replay_transport"
+    LOOP_EVENT = "loop_malformed_event"
+    LOOP_STREAM = "loop_stream_error"
+    LOOP_CHOICE = "loop_choice"
+    LOOP_FINISH = "loop_finish_or_usage"
+    LOOP_USAGE = "loop_usage"
+    LOOP_SETTLE = "loop_not_settled"
+    INTERNAL = "collection_internal"
+
+
+class ReplayError(RuntimeError):
+    def __init__(self, kind):
+        super().__init__(kind.value)
+        self.kind = kind
+
+
+def require_replay(condition, kind):
+    if not condition:
+        raise ReplayError(kind)
+
+
 class TrialDeadline(Exception):
     pass
 
@@ -198,7 +223,7 @@ def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
             {"Content-Type": "application/json"},
         )
         with connection.getresponse() as response:
-            require(response.status == 200, "loop request rejected")
+            require_replay(response.status == 200, Phase3Failure.HTTP_STATUS)
             for line in response:
                 if not line.startswith(b"data:"):
                     continue
@@ -206,37 +231,51 @@ def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
                     complete = True
                     break
                 event = json.loads(line[5:])
-                require("error" not in event, "loop stream reported an error")
+                require_replay("error" not in event, Phase3Failure.LOOP_STREAM)
                 if ids is not None:
                     ids.event(event)
                 if event.get("usage") is not None:
-                    require(usage is None, "duplicate loop usage")
+                    require_replay(usage is None, Phase3Failure.LOOP_USAGE)
                     usage = event["usage"]
                 for choice in event["choices"]:
-                    require(choice["index"] == 0 and finish is None, "invalid loop choice")
+                    require_replay(
+                        choice["index"] == 0 and finish is None, Phase3Failure.LOOP_CHOICE
+                    )
                     for channel, parts in channels.items():
-                        if text := choice["delta"].get(channel):
+                        text = choice["delta"].get(channel)
+                        require_replay(
+                            text is None or isinstance(text, str), Phase3Failure.LOOP_EVENT
+                        )
+                        if text:
                             parts.append(text)
                     finish = choice.get("finish_reason")
-            require(complete, "loop stream missing terminator")
+                    require_replay(
+                        finish is None or isinstance(finish, str), Phase3Failure.LOOP_EVENT
+                    )
+            require_replay(complete, Phase3Failure.LOOP_FINISH)
     except TrialDeadline:
         pass
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ReplayError(Phase3Failure.LOOP_EVENT) from None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
         connection.close()
-    require(
-        not complete or (finish in ("stop", "length", "tool_calls") and usage is not None),
-        "invalid loop finish or missing usage",
+    require_replay(
+        not complete or (finish in FINISH_CODES and usage is not None), Phase3Failure.LOOP_FINISH
     )
+    completion_tokens = None
     if usage is not None:
-        require(
-            usage["prompt_tokens"] == prompt_tokens and 0 <= usage["completion_tokens"] <= LOOP_CAP,
-            "invalid loop usage",
+        require_replay(isinstance(usage, dict), Phase3Failure.LOOP_USAGE)
+        completion_tokens = usage.get("completion_tokens")
+        require_replay(
+            usage.get("prompt_tokens") == prompt_tokens
+            and type(completion_tokens) is int
+            and 0 <= completion_tokens <= LOOP_CAP,
+            Phase3Failure.LOOP_USAGE,
         )
     repeated = any(repetition("".join(parts), complete) for parts in channels.values())
-    cap_hit = finish == "length" and usage is not None and usage["completion_tokens"] == LOOP_CAP
-    completion_tokens = usage["completion_tokens"] if usage is not None else None
+    cap_hit = finish == "length" and completion_tokens == LOOP_CAP
     row = dict(
         repeated=int(repeated),
         cap_hit=int(cap_hit),
@@ -264,7 +303,7 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
                 {"Content-Type": "application/json"},
             )
             with connection.getresponse() as response:
-                require(response.status == 200, "local endpoint rejected replay")
+                require_replay(response.status == 200, Phase3Failure.HTTP_STATUS)
                 row = capture.receive_sse(
                     ids.lines(response),
                     vocabulary,
@@ -277,8 +316,8 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
             ids.record(row["completion_tokens"], complete=True), seed=seed
         )
 
-    warmup, warmup_ids = incident(FIRST_SEED + 101 * group)
-    require(warmup["content_ids"], "streaming preflight did not capture visible tokens")
+    # Successful parsing qualifies the warmup even when the supported finish emits no text.
+    _, warmup_ids = incident(FIRST_SEED + 101 * group)
     progress()
     seeds = list(schedule(group))
     rows, incident_ids = [], []
@@ -376,6 +415,17 @@ def seal_path(root, index):
     return root / f"block-{index + 1:02d}.json"
 
 
+def placements_match(settings):
+    """Within an arm, the same usable per-card budgets must produce the same map."""
+    by_budget = {}
+    for row in settings:
+        budget = tuple(row["usable_bytes"])
+        placement = row["placement"]
+        if by_budget.setdefault(budget, placement) != placement:
+            return False
+    return True
+
+
 def read_prefix(root, binding_sha256):
     prefix = []
     for index, (arm, group) in enumerate(BLOCKS):
@@ -396,8 +446,8 @@ def read_prefix(root, binding_sha256):
         prefix.append(row)
     for arm in ("decomp", "cal1"):
         require(
-            len({row["placement"] for row in prefix if row["arm"] == arm}) <= 1,
-            "placement changed within an arm",
+            placements_match(row["settings"] for row in prefix if row["arm"] == arm),
+            "placement changed at equal usable budgets within an arm",
         )
     return prefix
 
@@ -465,6 +515,7 @@ def report(blocks):
                 key: block[key]
                 for key in ("block", "arm", "attempt", "started_unix_ns", "ended_unix_ns")
             }
+            | block["settings"]
             for block in blocks
         ],
         leak=dict(

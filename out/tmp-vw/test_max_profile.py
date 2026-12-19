@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import stat
+import subprocess
 import sys
 from argparse import Namespace
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ import max_leak
 import max_profile
 import numpy as np
 import pytest
+import stage1
 from max_confirmation import check_bos, confirms_massive_activation
 from max_gpu import admission, sentinel_comparison
 from max_inputs import open_packed_snapshot
@@ -27,6 +29,44 @@ from tools.artifact.container import (
     TensorSpec,
     write_artifact,
 )
+
+
+@pytest.mark.parametrize("scenario", ["recovery", "busy", "cancelled"])
+def test_idle_wait_requires_a_fresh_window(monkeypatch, scenario):
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def gpu_sample(_uuid, *, timeout):
+        if scenario == "recovery" and now == 3:
+            sleep(2)
+            raise subprocess.TimeoutExpired("telemetry", timeout)
+        return 24, 1000, set()
+
+    def check():
+        if scenario == "cancelled" and now >= 2:
+            raise RuntimeError("cancelled")
+
+    def sysfs(path):
+        if path.name == "mem_info_vram_used":
+            return "4096"
+        return "17" if scenario == "busy" or now == 1 else "0"
+
+    monkeypatch.setattr(stage1, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(stage1.sp, "check_output", lambda *_, **__: b"0")
+    monkeypatch.setattr(stage1.Path, "read_text", sysfs)
+    monkeypatch.setattr(stage1, "ram_headroom", lambda: (62 * stage1.GIB, 41 * stage1.GIB))
+    watchdog = SimpleNamespace(select_device=lambda: stage1.UUID, gpu_sample=gpu_sample)
+    if scenario == "recovery":
+        stage1.check_idle(watchdog, 61 * stage1.GIB, stage1.KL_GROUP_FLOOR, check=check)
+        assert now == 10
+    else:
+        message = "17, 4096" if scenario == "busy" else "cancelled"
+        with pytest.raises(RuntimeError, match=message):
+            stage1.check_idle(watchdog, 61 * stage1.GIB, stage1.KL_GROUP_FLOOR, check=check)
+        assert now == (120 if scenario == "busy" else 2)
 
 
 def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
@@ -433,7 +473,7 @@ def test_admission_requires_completed_verdict_publication(
         monkeypatch.setattr(max_profile, key, value)
     monkeypatch.setattr(max_profile, "preflight", lambda *_: None)
     monkeypatch.setattr(max_profile, "require_proposal", lambda *_: None)
-    monkeypatch.setattr(max_profile, "check_idle", lambda *_: None)
+    monkeypatch.setattr(max_profile, "check_idle", lambda *_, **__: None)
     monkeypatch.setattr(max_profile, "runner_image", lambda *_: executable["image_id"])
     monkeypatch.setattr(max_profile, "container", lambda *_args, **_kwargs: ["numerics"])
     monkeypatch.setattr(max_profile.Supervisor, "locks", lambda *_: [])

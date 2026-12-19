@@ -26,7 +26,7 @@ def block(index, *, attempt=1, binding_sha256=None):
         block=index,
         arm=arm,
         binding_sha256=binding_sha256,
-        placement=arm,
+        settings=dict(placement=arm, usable_bytes=[4, 5, 6]),
         attempt=attempt,
         started_unix_ns=index * 10,
         ended_unix_ns=index * 10 + 9,
@@ -94,7 +94,7 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         PRIVATE=tmp_path, SOURCE=tmp_path, ENGRAM=engram, TURNCTL=tmp_path
     ).items():
         monkeypatch.setattr(profile, key, value)
-    monkeypatch.setattr(profile, "check_idle", lambda *_: None)
+    monkeypatch.setattr(profile, "check_idle", lambda *_, **__: None)
     monkeypatch.setattr(profile, "container", lambda *_, image_id: ["test-container", image_id])
     environment = dict(EXECUTABLE)
     monkeypatch.setattr(profile, "runner_executable", lambda *_: dict(environment))
@@ -124,6 +124,8 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         binding_sha256 = command[command.index("--binding-sha256") + 1]
         assert binding_sha256 == hashlib.sha256((root / "inputs.json").read_bytes()).hexdigest()
         inputs = block(index, attempt=args.attempt, binding_sha256=binding_sha256)
+        if index == 2:
+            inputs["settings"] = dict(placement="drifted", usable_bytes=[3, 5, 6])
         leak.write_seal(leak.seal_path(root, index), inputs)
         if index != 2:  # An unavailable diagnostic does not affect completion or the gate.
             leak.save_completion_ids(
@@ -170,6 +172,16 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     result = json.loads((root / "summary.json").read_bytes())
     assert result["status"] == "pass"
     assert [visit["attempt"] for visit in result["visits"]] == [1, 2, 2, 2]
+    assert result["visits"][2]["placement"] == "drifted"
+    assert result["visits"][2]["usable_bytes"] == [3, 5, 6]
+    changed = leak.seal_path(root, 2)
+    original = changed.read_bytes()
+    row = json.loads(original)
+    row["settings"]["usable_bytes"] = [4, 5, 6]
+    leak.write_seal(changed, row)
+    with pytest.raises(RuntimeError, match="placement changed at equal usable budgets"):
+        leak.read_prefix(root, completion["binding_sha256"])
+    changed.write_bytes(original)
     for key in EXECUTABLE:
         environment[key] = "changed"
         with pytest.raises(RuntimeError, match="environment changed"):
@@ -222,7 +234,7 @@ def test_leak_worker_seals_before_optional_capture(tmp_path, monkeypatch, change
     monkeypatch.setattr(leak, "inputs", lambda *_: (None, None))
     rows = block(0)
     monkeypatch.setattr(leak, "collect", lambda *_: (rows["leak"], rows["loop"], dict(warmup=[])))
-    monkeypatch.setattr(gpu, "leak_settings", lambda *_: dict(placement="matched"))
+    monkeypatch.setattr(gpu, "leak_settings", lambda *_: rows["settings"])
 
     @contextmanager
     def server(*_):

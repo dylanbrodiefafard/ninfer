@@ -15,6 +15,7 @@ import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, "/repo/out/tmp-vw")
@@ -89,13 +90,17 @@ def unique_match(pattern, log):
     return values[0]
 
 
-def admission(log, placement, frozen):
-    budgets = tuple(
+def usable_bytes(log):
+    return list(
         map(
             int,
             unique_match(r"deepseek expert usable bytes primary=(\d+) hot=(\d+) cold=(\d+)", log),
         )
     )
+
+
+def admission(log, placement, frozen):
+    budgets = usable_bytes(log)
     primary, hot, cold, hot_copy, cold_copy = map(
         int,
         unique_match(
@@ -154,7 +159,7 @@ def speed_command(profile, engram):
 
 
 @contextmanager
-def speed_server(profile, engram, tag, *, frozen=None, stamps=False):
+def speed_server(profile, engram, tag, *, frozen=None, stamps=False, with_budgets=False):
     timing_env = os.environ | {"NINFER_DEEPSEEK_ROUND_TIMING": "20"} if stamps else None
     with serve(
         speed_command(profile, engram), tag, priority=gpu.SERVER_NICE, env=timing_env
@@ -169,7 +174,10 @@ def speed_server(profile, engram, tag, *, frozen=None, stamps=False):
             receipt = admission(log, placement, frozen)
             with (gpu.WORK / f"{tag}.admission.json").open("x") as out:
                 json.dump(receipt, out)
-        yield "deepseek", placement
+        snapshot = (
+            dict(placement=placement, usable_bytes=usable_bytes(log)) if with_budgets else placement
+        )
+        yield "deepseek", snapshot
 
 
 def sentinel_comparison(data):
@@ -523,7 +531,7 @@ def settle_loop():
         if scheduler["running"] == scheduler["waiting"] == 0:
             return
         time.sleep(0.25)
-    raise RuntimeError("loop trial did not settle")
+    raise leak.ReplayError(leak.Phase3Failure.LOOP_SETTLE)
 
 
 class LeakServerExit(RuntimeError):
@@ -624,6 +632,7 @@ def leak_settings(arm, log):
         lanes=lanes,
         profile=arm,
         placement=placement,
+        usable_bytes=usable_bytes(log),
         placement_bytes=list(map(int, inventory)),
     )
 
@@ -642,6 +651,20 @@ def verify_visit_inputs(binding, engram, executable):
         "mounted artifact changed",
     )
     gpu.need(file_stamp(Path(engram)) == binding["engram"], "mounted Engram changed")
+
+
+def phase3_diagnostic(error, capture):
+    if isinstance(error, capture.CaptureError):
+        return dict(reason=error.kind.value, **error.counts)
+    if isinstance(error, leak.ReplayError):
+        kind = error.kind
+    elif isinstance(error, TimeoutError):
+        kind = leak.Phase3Failure.TIMEOUT
+    elif isinstance(error, (http.client.HTTPException, OSError)):
+        kind = leak.Phase3Failure.TRANSPORT
+    else:
+        kind = leak.Phase3Failure.INTERNAL
+    return dict(reason=kind.value)
 
 
 def leak_block(args):
@@ -672,12 +695,12 @@ def leak_block(args):
             probe.bind(("127.0.0.1", gpu.PORT))
         with leak_server(arm, args.engram, f"leak-{index}") as log:
             settings = leak_settings(arm, log)
-            placement = settings["placement"]
-            gpu.need(
-                all(row["placement"] == placement for row in prefix if row["arm"] == arm),
-                "placement changed within an arm",
-            )
             leak.write_seal(receipt.with_suffix(".settings.json"), settings)
+            previous = [row["settings"] for row in prefix if row["arm"] == arm]
+            gpu.need(
+                leak.placements_match([*previous, settings]),
+                "placement changed at equal usable budgets within an arm",
+            )
             phase = 3
             leak_rows, loop_rows, captures = leak.collect(
                 index, gpu.PORT, request, loops, capture, vocabulary, gpu.note, settle_loop
@@ -690,7 +713,6 @@ def leak_block(args):
             dict(
                 block=index,
                 arm=arm,
-                placement=placement,
                 binding_sha256=args.binding_sha256,
                 settings=settings,
                 attempt=args.attempt,
@@ -701,14 +723,14 @@ def leak_block(args):
             ),
         )
     except Exception as error:
-        # HTTP/JSON exceptions may contain private payload bytes. Publish only phase and status.
-        status = None
+        # Publish only fixed reasons, process status and typed numeric counters, never payloads.
+        failure = dict(status=None)
         if isinstance(error, LeakServerExit):
-            phase, status = error.phase, error.status
-        leak.write_seal(receipt.with_suffix(".failure.json"), dict(phase=phase, status=status))
-        raise RuntimeError(
-            f"private leak/loop block failed (phase={phase}, status={status})"
-        ) from None
+            phase, failure["status"] = error.phase, error.status
+        elif phase == 3:
+            failure.update(phase3_diagnostic(error, capture))
+        leak.write_seal(receipt.with_suffix(".failure.json"), dict(phase=phase, **failure))
+        raise RuntimeError(f"private leak/loop block failed (phase={phase}, {failure})") from None
     leak.save_completion_ids(args.leak_out, index, args.binding_sha256, captures)
 
 
@@ -762,7 +784,13 @@ def main():
     elif args.step == 3:
         qualify_numerics(args, json.loads(Path("/input/freeze.json").read_bytes()))
     elif args.step == 4:
-        if gpu.speed_bands(args.engram, args.repeats, candidate="decomp", serve_arm=speed_server):
+        if gpu.speed_bands(
+            args.engram,
+            args.repeats,
+            candidate="decomp",
+            serve_arm=partial(speed_server, with_budgets=True),
+            placement_matches=leak.placements_match,
+        ):
             (gpu.WORK / "speed.pass").touch()
     else:
         leak_block(args)
