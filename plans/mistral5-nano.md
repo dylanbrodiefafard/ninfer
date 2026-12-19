@@ -602,10 +602,13 @@ the indexer's share below that:
 | select, W=4096 | 7.0 ms | 33.5 ms | 284 ms (15.5 TFLOP/s) |
 | attention, W=4096 | 1.4 ms | 1.4 ms | 2.1 ms |
 
-The prefill score pass runs on FP32 CUDA cores at about 16 TFLOP/s, so a 1M prefill spends about
-290 s in it across the eight attention blocks. At decode the DSA Ops cost about 0.4 ms per token at
-32K and 3.4 ms at 1M; the drop from 99 tok/s at short context to 54-66 tok/s at 32K-128K is
-therefore mostly expert misses after a long prefill, not attention.
+A 1M prefill spends about 290 s in selection across the eight attention blocks; at 128K it is about
+4 s of 160 s, and expert file reads take 27 of 37 s at 32K and 118 of 160 s at 128K. The score row
+workspace (32 MiB) holds 8 queries at 1M, so `stream_score_kernel` rereads every index key once per
+8 queries (397 us a chunk, two thirds of the time) and `select_kernel` runs 64 CTAs (201 us a
+chunk). At decode the DSA Ops cost about 0.4 ms per token at 32K and 3.4 ms at 1M; the drop from
+99 tok/s at short context to 58 / 66 tok/s at 32K / 128K is expert file reads (1,046 and 2,356
+during decode, 0.66 of 1.22 s and 1.48 of 3.02 s), not attention.
 
 ## 10. Risks
 
