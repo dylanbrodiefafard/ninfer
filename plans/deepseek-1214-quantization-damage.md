@@ -312,10 +312,18 @@ Monday:
 - item 8: the multi-context incident screen, built and dry-run tonight and run on candidate 3
   on Sunday, with a hosted full-model arm.
 
-Still deferred:
-- P1-5, the turn-control importance-weighting A/B: it needs two extra quantizer packs (about
-  10 CPU h, disk-heavy, conflicting with the reference forwards' streaming);
-- full backward-pass attribution: greedy add-back stands in for it.
+- P1-5, the turn-control importance-weighting A/B (user, 2026-12-19): built overnight on the
+  CPU from the HDD media-pool source copy
+  (/mnt/mediapool/jared_things/local_llm/models/deepseek_v4.1_flash_1214), so it does not
+  contend with the NVMe streaming. Packs go to the media pool.
+  - W0 is the sealed provisional candidate 3, `max-1214-protected-03`: c2 + 14:199, 16:3,
+    18:350, with the current importance matrix.
+  - W1 is the same keep with turn-control anchors at about 15% of the importance mass instead
+    of 0.24%.
+  - If the census or add-back adds experts, W0 is rebuilt with the final list. The weighting
+    comparison stays valid.
+
+Still deferred: full backward-pass attribution; greedy add-back stands in for it.
 
 Ordering constraint: the candidate 3 re-pack is disk-heavy and cannot overlap the reference
 forwards, which stream the 476 GB source from the same pool. It starts once the census and the
