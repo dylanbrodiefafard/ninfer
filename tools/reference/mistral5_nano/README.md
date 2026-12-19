@@ -20,11 +20,16 @@ Requirements: the Mistral-format checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Pr
   from every base position at once.
 - `parity.py`: runs a profile on the tokens of a `llama-perplexity --kl-divergence-base` file and
   reports KL(llama || reference), top-1 agreement and both perplexities over the scored positions.
-- `encode_prompt.py`: encodes a user message as a chat prompt with mistral_common.
+- `encode_prompt.py`: encodes a user message as a chat prompt, or documents as plain text after
+  BOS, with mistral_common.
 - `llama_greedy.cpp`: greedy continuation of a token prompt with llama.cpp.
 - `acceptance.py`: on prompt and greedy-continuation pairs, the reference's greedy agreement with
   the continuation and the MTP drafter's teacher-forced acceptance, for both MTP shortcut inputs
   (`x0`, the spec; `r1`, the fork's possible aliasing).
+- `format_study.py`: the S2 format study. Every candidate format of the plan's Section 4 runs
+  teacher-forced against oracle A, scored by KL(oracle A || variant), top-1 agreement and NLL
+  change, with oracle B as the scale of the served quantization; oracle A's routed-expert counts
+  give static-placement hit rates at chosen VRAM slot counts.
 
 ## Commands
 
@@ -63,7 +68,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -Werror tools/reference/mistral5_nano/llama_gre
   -I$LLAMA/include -I$LLAMA/ggml/include -L$LLAMA/build/bin -lllama -lggml -lggml-base \
   -Wl,--allow-shlib-undefined -Wl,-rpath,$LLAMA/build/bin -o $S1/llama_greedy
 python3.11 -m tools.reference.mistral5_nano.encode_prompt --checkpoint $MODEL \
-  --out $S1/prompt-code.i32 "Write a Python function that merges overlapping intervals in a list \
+  --out $S1/prompt-code.i32 --message "Write a Python function that merges overlapping intervals in a list \
 of [start, end] pairs, explain its complexity, and give two test cases."
 $S1/llama_greedy $S1/nano-bf16-mxfp4.gguf $S1/prompt-code.i32 900 $S1/gen-code.i32
 python3.11 -m tools.reference.mistral5_nano.acceptance --checkpoint $MODEL --profile oracle-a \
@@ -71,3 +76,21 @@ python3.11 -m tools.reference.mistral5_nano.acceptance --checkpoint $MODEL --pro
 ```
 
 The S1 results are recorded in the plan's Section 9.1.
+
+Format study on held-out panels (`S2` an output directory; the `S1` files give the chat panels
+and the placement prior):
+
+```bash
+E="python3.11 -m tools.reference.mistral5_nano.encode_prompt --checkpoint $MODEL"
+$E --out $S2/text-opdev.i32 --document docs/maintainer/op-development.md
+$E --out $S2/text-kiter.i32 --document docs/maintainer/kernel-iteration.md
+$E --out $S2/text-code.i32 --document src/ops/launcher/gqa_attention_decode.cu --max-tokens 2048
+$E --out $S2/long-qwen4plan.i32 --document plans/qwen4-35b-a3b.md --max-tokens 6144
+python3.11 -m tools.reference.mistral5_nano.format_study --checkpoint $MODEL \
+  --text $S2/text-opdev.i32 $S2/text-kiter.i32 $S2/text-code.i32 --long $S2/long-qwen4plan.i32 \
+  --chat $S1/prompt-code.i32 $S1/gen-code.i32 --chat $S1/prompt-prose.i32 $S1/gen-prose.i32 \
+  --prior $S1/parity-1k/oracle-a.pt $S1/parity-4k/oracle-a.pt \
+  --slots 4000 5000 6058 6668 6813 8000 10000 --out $S2
+```
+
+The S2 results are recorded in the plan's Section 9.2.

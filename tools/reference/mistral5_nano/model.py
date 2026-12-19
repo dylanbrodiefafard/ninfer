@@ -13,19 +13,32 @@ only the casts a profile selects. The two profiles of spec Section 5.4 are:
   oracle A  `Profile.served()`: the reference's served function: MXFP8 W8A8 for the linears that
             carry a `qscale_weight`, FP8 KV and FP8 indexer rows.
 
+The remaining fields describe the product formats the S2 format study weighs against oracle A
+(plan Section 4): MXFP8 for linears the reference serves in BF16, NVFP4 KV, and BF16 activations
+for the MXFP8 linears.
+
 Routed-expert activations stay exact in both (the reference's SM90 W4A16 route); the residual
 streams are FP32, where the reference rounds them to BF16 (spec Section 8, item 1).
 """
 
 from __future__ import annotations
 
+import enum
 import math
 from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
 
-from .checkpoint import Block, Checkpoint, decode_mxfp4, mx_group_quantize, mxfp8_weight
+from .checkpoint import (
+    Block,
+    Checkpoint,
+    ceil_pow2_scale,
+    decode_mxfp4,
+    mx_group_quantize,
+    mxfp8_weight,
+    nvfp4_g16_quantize,
+)
 
 _RMS_EPS = 1e-5
 _L2_EPS = 1e-6
@@ -36,17 +49,35 @@ _KV_GROUP = 128
 _INDEXER_GROUP = 128
 
 
+class KvFormat(enum.Enum):
+    """Stored format of the sparse-MQA K and V rows (the MTP's KV is BF16 in every profile)."""
+
+    EXACT = "exact"
+    FP8_G128 = "fp8-g128"  # the trained format: E4M3 with a ceil-power-of-two scale per 128
+    NVFP4_G16 = "nvfp4-g16"  # NInfer's QSA format: E2M1 with an E4M3 amax/6 scale per 16
+
+
+class Mxfp8Class(enum.Enum):
+    """Linears the reference serves in BF16 that a profile may store as MXFP8, with power-of-two
+    scales computed by the served linears' own rule (plan Section 4)."""
+
+    GDP = "gdp"  # wq, wk, wv, wo_gate, w_decay, w_beta and wo of the 32 GDP mixers
+    LATENT = "latent"  # routed_expert_down_proj and routed_expert_up_proj of every MoE
+
+
 @dataclass(frozen=True)
 class Profile:
     """Which semantic casts the forward applies (see the module docstring)."""
 
-    mxfp8_linears: bool = False
-    fp8_kv: bool = False
+    mxfp8_linears: bool = False  # the linears that carry a stored qscale_weight
+    mxfp8_extra: frozenset[Mxfp8Class] = frozenset()
+    mxfp8_activations: bool = True  # quantize an MXFP8 linear's input (W8A8); False is W8A16
+    kv: KvFormat = KvFormat.EXACT
     fp8_indexer: bool = False
 
     @staticmethod
     def served() -> Profile:
-        return Profile(mxfp8_linears=True, fp8_kv=True, fp8_indexer=True)
+        return Profile(mxfp8_linears=True, kv=KvFormat.FP8_G128, fp8_indexer=True)
 
 
 @dataclass
@@ -111,19 +142,22 @@ class Trunk:
     def _w(self, name: str) -> torch.Tensor:
         return self.ckpt.float32(name, self.device)
 
-    def _linear_weight(self, name: str) -> torch.Tensor:
-        """FP32 weight of a linear, MXFP8-quantized when the profile serves it as MXFP8."""
+    def _linear(self, x: torch.Tensor, name: str, extra: Mxfp8Class | None = None) -> torch.Tensor:
+        """y = W x, with W MXFP8 when the profile stores this linear so: a linear with a stored
+        qscale_weight under `mxfp8_linears`, or one of class `extra` in `mxfp8_extra`, whose
+        scales follow the same ceil-power-of-two rule from the BF16 weight. An MXFP8 linear's
+        input is the dynamically quantized BF16 activation unless `mxfp8_activations` is off
+        (spec Section 5.2)."""
         weight = self._w(name + ".weight")
         scale_name = name + ".qscale_weight"
         if self.profile.mxfp8_linears and self.ckpt.has(scale_name):
             weight = mxfp8_weight(weight, self._w(scale_name))
-        return weight
-
-    def _linear(self, x: torch.Tensor, name: str) -> torch.Tensor:
-        """y = W x. Under oracle A, an MXFP8 linear's input is the dynamically quantized BF16
-        activation (spec Section 5.2)."""
-        weight = self._linear_weight(name)
-        if self.profile.mxfp8_linears and self.ckpt.has(name + ".qscale_weight"):
+        elif extra is not None and extra in self.profile.mxfp8_extra:
+            amax = weight.reshape(weight.shape[0], -1, 32).abs().amax(dim=-1)
+            weight = mxfp8_weight(weight, ceil_pow2_scale(amax))
+        else:
+            return x @ weight.T
+        if self.profile.mxfp8_activations:
             x = mx_group_quantize(x.to(torch.bfloat16), 32)
         return x @ weight.T
 
@@ -148,12 +182,12 @@ class Trunk:
         n, t, _ = x.shape
         h, dk, dv = self.gdp_heads, self.gdp_dk, self.gdp_dv
         u = _GDP_UPDATES
-        q_raw = self._linear(x, p + "attention.wq")
-        k_raw = self._linear(x, p + "attention.wk")
-        v_raw = self._linear(x, p + "attention.wv")
-        z = self._linear(x, p + "attention.wo_gate")
-        a = self._linear(x, p + "attention.w_decay")
-        b = self._linear(x, p + "attention.w_beta")
+        q_raw = self._linear(x, p + "attention.wq", Mxfp8Class.GDP)
+        k_raw = self._linear(x, p + "attention.wk", Mxfp8Class.GDP)
+        v_raw = self._linear(x, p + "attention.wv", Mxfp8Class.GDP)
+        z = self._linear(x, p + "attention.wo_gate", Mxfp8Class.GDP)
+        a = self._linear(x, p + "attention.w_decay", Mxfp8Class.GDP)
+        b = self._linear(x, p + "attention.w_beta", Mxfp8Class.GDP)
 
         qkv = torch.cat((q_raw, k_raw, v_raw), dim=-1)  # [n, t, 16896]
         conv_w = torch.cat(
@@ -190,7 +224,7 @@ class Trunk:
         y = y.reshape(n, t, h, dv)
         y = y * torch.rsqrt(y.pow(2).mean(dim=-1, keepdim=True) + _RMS_EPS)
         y = y.reshape(n, t, h * dv) * self._w(p + "attention.o_norm.weight")
-        return self._linear(y, p + "attention.wo")
+        return self._linear(y, p + "attention.wo", Mxfp8Class.GDP)
 
     # -- sparse MQA (spec Section 3) -------------------------------------------------------------
 
@@ -229,9 +263,10 @@ class Trunk:
         q = self._linear(x, p + "attention.wq").reshape(n, t, self.heads, self.head_dim)
         k = self._linear(x, p + "attention.wk")  # [n, t, 256], one KV head
         v = self._linear(x, p + "attention.wv")
-        if self.profile.fp8_kv:
-            k = mx_group_quantize(k, _KV_GROUP)
-            v = mx_group_quantize(v, _KV_GROUP)
+        if self.profile.kv is KvFormat.FP8_G128:
+            k, v = mx_group_quantize(k, _KV_GROUP), mx_group_quantize(v, _KV_GROUP)
+        elif self.profile.kv is KvFormat.NVFP4_G16:
+            k, v = nvfp4_g16_quantize(k), nvfp4_g16_quantize(v)
         mask = self._selection(x, p)
         if mask is None:
             mask = torch.ones(t, t, dtype=torch.bool, device=self.device).tril().expand(n, t, t)
@@ -256,7 +291,9 @@ class Trunk:
         gates = chosen / chosen.sum(dim=-1, keepdim=True) * self.routed_scale
         counts += torch.bincount(top.reshape(-1), minlength=self.experts).to(counts.dtype)
 
-        latent = flat @ self._w(p + "routed_expert_down_proj.weight").T  # [tokens, 768]
+        latent = self._linear(
+            flat, p + "routed_expert_down_proj", Mxfp8Class.LATENT
+        )  # [tokens, 768]
         mixed = torch.zeros_like(latent)
         for expert in torch.unique(top).tolist():
             rows, slot = (top == expert).nonzero(as_tuple=True)
@@ -268,7 +305,7 @@ class Trunk:
             y = clamped_relu2(latent[rows] @ w1.T) @ w2.T
             mixed.index_add_(0, rows, gates[rows, slot, None] * y)
         normed = rms_norm(mixed, self._w(p + "routed_expert_norm.weight"))
-        routed = normed @ self._w(p + "routed_expert_up_proj.weight").T
+        routed = self._linear(normed, p + "routed_expert_up_proj", Mxfp8Class.LATENT)
         return routed.reshape(shape)
 
     # -- forward ---------------------------------------------------------------------------------

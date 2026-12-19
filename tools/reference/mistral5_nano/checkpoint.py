@@ -148,3 +148,33 @@ def mx_group_quantize(x: torch.Tensor, group: int) -> torch.Tensor:
     grouped = x.float().reshape(*shape[:-1], shape[-1] // group, group)
     scale = ceil_pow2_scale(grouped.abs().amax(dim=-1, keepdim=True))
     return quantize_e4m3(grouped, scale).reshape(shape)
+
+
+def _round_e2m1(x: torch.Tensor) -> torch.Tensor:
+    """E2M1 value of x (|x| <= 6 after saturation), rounding to nearest with ties to the even
+    code. The representable magnitudes are 0, 0.5, 1, 1.5, 2, 3, 4, 6 with codes 0..7."""
+    grid = torch.tensor(_E2M1_VALUES[:8], dtype=torch.float32, device=x.device)
+    magnitude = x.abs().clamp(max=6.0)
+    distance = (magnitude.unsqueeze(-1) - grid).abs()
+    nearest = distance.min(dim=-1, keepdim=True).values
+    # among equidistant codes keep the even one; distances are exact in FP32 for these values
+    candidates = (distance == nearest) & (torch.arange(8, device=x.device) % 2 == 0)
+    candidates |= (distance == nearest) & ~candidates.any(dim=-1, keepdim=True)
+    code = candidates.int().argmax(dim=-1)
+    return torch.copysign(grid[code], x)
+
+
+def nvfp4_g16_quantize(x: torch.Tensor) -> torch.Tensor:
+    """NInfer's NVFP4-G16 KV codec (include/ninfer/ops/qsa.h, QsaKvFormat::NVFP4G16) applied to
+    the last axis: per 16 values, scale = E4M3_rn_satfinite(amax/6) and code =
+    E2M1_rn_satfinite(x/scale), every code zero where the scale encodes zero. Returns the
+    dequantized FP32 values."""
+    shape = x.shape
+    if shape[-1] % 16:
+        raise ValueError(f"last axis {shape[-1]} is not a multiple of 16")
+    grouped = x.float().reshape(*shape[:-1], shape[-1] // 16, 16)
+    amax = grouped.abs().amax(dim=-1, keepdim=True)
+    scale = (amax / 6.0).clamp(max=_E4M3_MAX).to(torch.float8_e4m3fn).float()
+    safe = torch.where(scale > 0, scale, torch.ones_like(scale))
+    values = torch.where(scale > 0, _round_e2m1(grouped / safe) * scale, torch.zeros_like(grouped))
+    return values.reshape(shape)

@@ -14,14 +14,15 @@ other engines surveyed (Sections 2, 3.1, 4.1). The checkpoint is in
 matching the revision's published SHA-256. Revision
 `8b1fcd46` is the newest; every commit after the weights' upload (`9cd610c3`) changes only the
 model card. S1 (2026-12-18): the reference harness `tools/reference/mistral5_nano/` agrees with
-llama.cpp within llama.cpp's own numerical noise (Section 9.1). No product code or artifact
-exists yet. Settled so far:
+llama.cpp within llama.cpp's own numerical noise (Section 9.1). S2 (2026-12-18): formats settled
+(Section 9.2). No product code or artifact exists yet. Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
 - Routed experts stay in their native MXFP4 format; nothing in the expert bank is re-quantized
   (Section 4).
 - The MTP shortcut reads `x0`, the spec's reading: it drafts 2.69 tokens per round against 2.55
   for the aliased `r1` (Section 9.1).
+- GDP and latent projections are stored MXFP8; the sparse-MQA KV stays FP8-G128 (Section 9.2).
 
 ## 1. Model facts
 
@@ -122,16 +123,21 @@ BF16.
 |---|---|---|
 | routed experts (main and MTP) | MXFP4 record, exact repack of the checkpoint bytes | trained with MXFP4 fake-quant; conversion to NVFP4 is inexact (sampled w1 scale exponents span 2^-63..2^-5, about 2% of blocks outside one tensor's E4M3 window) |
 | attention q/k/v/o, indexer `wq_b`, shared experts, dense FFNs, `mtp_linear` and MTP attention/shared expert | `FP8_E4M3FN_G32_UE8M0`, quantized from the BF16 master weights with the stored power-of-two scales (round to nearest even) | the reference serves exactly this (MXFP8 W8A8) and Mistral states MXFP8 training; the BF16 values are not on the FP8 grid (6% exact), so this is the served function, not a lossless copy |
-| GDP projections, latent down/up, router, indexer `wk`/`weights_proj` | BF16 to start; S2 may choose FP8 row-scaled GPTQ for the GDP projections | served BF16 by the reference, no trained FP8 grid |
+| GDP projections (`wq`, `wk`, `wv`, `wo_gate`, `w_decay`, `w_beta`, `wo`), latent down/up | `FP8_E4M3FN_G32_UE8M0`, quantized from BF16 by the served linears' own ceil-power-of-two rule | served BF16 by the reference; S2 adopted MXFP8 (Section 9.2): NLL +0.0026 +- 0.0015, 1.90 GiB freed |
+| router, indexer `wk`/`weights_proj` | BF16 | served BF16; small |
 | output head | BF16, FP32 accumulation; never quantized for verification | served in FP32; quantizing it broke tool-call JSON (fork issue #20) |
 | token embedding | BF16, mapped host memory | as Qwen4 |
-| sparse-MQA KV | FP8 with power-of-two scale per 128 values, the trained format, stored with one-byte UE8M0 scales (about 5,160 B per token with indexer keys; the reference stores FP32 scales, 5,280 B) | NVFP4 KV (3,360 B per token) is the product default elsewhere; S2 A/Bs it, and it is adopted only if quality holds |
+| sparse-MQA KV | FP8 with power-of-two scale per 128 values, the trained format, stored with one-byte UE8M0 scales (about 5,160 B per token with indexer keys; the reference stores FP32 scales, 5,280 B) | NVFP4 KV (3,360 B per token), the product default elsewhere, was rejected in S2 (Section 9.2): the largest NLL cost measured, +0.0036 +- 0.0015, for 0.45 GiB at 256K |
 | MTP KV | BF16, as the reference | 1,156 B per token |
 
 Expert activations: the reference uses MXFP8 activations on SM100 and BF16 on SM90. Decode and
 verification use the A16 profile (MXFP4 code x 2^e is exact in BF16; the scale is applied as an
 exponent add, since an FP16 conversion cannot hold scales down to 2^-63); prefill may use A8
 through `kind::mxf8f6f4` with both scale vectors UE8M0.
+
+MXFP8 linear activations: A8 (dynamic per-32 MXFP8, the served function) and A16 (BF16
+activations against dequantized MXFP8 weights) are both qualified; S2 measured A16 closer to the
+BF16 model than the served A8 function is (Section 9.2), so each route chooses by speed alone.
 
 ### 4.1 Block-scaled FP8 MMA rate
 
@@ -152,26 +158,27 @@ at the same rate. Every Nano A8 route uses the block-scaled form. The existing F
 use the plain form (`src/ops/common/mma.cuh`, `mma_fp8_e4m3`); switching them is a separate change
 outside this plan.
 
-The quantization study (S2) therefore covers only: MXFP8 (round to nearest from BF16 with
+The quantization study (S2, results in Section 9.2) covered: MXFP8 (round to nearest from BF16 with
 per-32 power-of-two scales, the served linears' own rule) for the GDP and latent projections
 (3.67 -> 1.89 GiB for GDP), NVFP4 against FP8 KV, and the activation profile of the MXFP8 linears.
 Each saved GiB holds about 320 more expert records in VRAM, so S2 weighs KL against the measured
 hit-rate gain, not against bytes alone. Evidence so far: on B200, MXFP8 GDP and latent
 projections cost NLL +0.008 and gave +12% batch-1 decode on SM120 (fork issue #20); SGLang
-measured equal GSM8K with FP8 and BF16 KV (#59290), which says nothing yet about NVFP4.
+measured equal GSM8K with FP8 and BF16 KV (#59290), which says nothing about NVFP4.
 
 The target head stays BF16 with FP32 accumulation: quantizing it tripled the NLL cost and broke
-tool-call JSON (fork issue #20).
+tool-call JSON (fork issue #20). Rounding its input hidden state to BF16 costs KL 3e-6 against
+the reference's FP32 head (S2), so the head reads the BF16 hidden.
 
 ## 5. VRAM budget (estimate): C4, 256K shared context, FP8 KV, MTP on
 
 | Item | GiB |
 |---|---:|
 | CUDA context and driver [est] | 0.60 |
-| GDP projections, BF16 | 3.67 |
+| GDP projections, MXFP8 | 1.89 |
 | attention and indexer, MXFP8 | 0.22 |
 | shared experts and dense FFNs, MXFP8 | 0.97 |
-| latent projections and router, BF16 | 0.33 |
+| latent projections (MXFP8) and router (BF16) | 0.21 |
 | output head, BF16 | 1.50 |
 | MTP dense weights | 0.08 |
 | sparse-MQA KV, 256K x 5,280 B | 1.29 |
@@ -179,13 +186,13 @@ tool-call JSON (fork issue #20).
 | 4 lanes: GDP state and convolution 28.4 MB each, verification snapshots [est] | 0.50 |
 | workspace [est] | 1.60 |
 | CUDA graphs [est] | 0.35 |
-| **allocated before experts** | **11.39** |
-| **expert slots (fixed and flex)** | **20.45** |
+| **allocated before experts** | **9.49** |
+| **expert slots (fixed and flex)** | **22.35** |
 | **total** | **31.84** |
 
-20.45 GiB holds about 6,570 of the 14,848 records (43%: 28 x 512 main plus 512 MTP, 3,342,336 B
-each, 46.2 GiB in all). MXFP8 GDP and latent projections (S2) would add about 610 records; an
-NVFP4 draft head (Section 8) costs 0.42 GiB, about 135 records.
+22.35 GiB holds about 7,180 of the 14,848 records (48%: 28 x 512 main plus 512 MTP, 3,342,336 B
+each, 46.2 GiB in all), including the about 610 records that MXFP8 GDP and latent projections
+free (S2); an NVFP4 draft head (Section 8) costs 0.42 GiB, about 135 records.
 Every value marked [est] is replaced by S8's measured layout, as on Qwen4 (§9.15 there).
 
 ## 6. Expert residency
@@ -303,7 +310,7 @@ commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6
 |---|---|---|
 | S0 | Download the checkpoint (63.3 GB) to `/srv/bulk/ai-models/mistral5`; read the fork's MTP proposer and tokenizer/template code; read `qsa` and decide the sparse-attention Op split; survey upstream NInfer and other engines | done: spec Sections 6.1 and 9, Sections 2, 3.1, 4.1, 7 and 8 here; checkpoint SHA-256 verified |
 | S1 | Layer-streamed PyTorch reference harness from the spec (served-function oracle A: MXFP8 linears, exact MXFP4 experts; and BF16 oracle B): teacher logits, residual dumps, route counts, MTP acceptance | done (Section 9.1): oracle B within llama.cpp's self-noise; no fork golden run, so oracle A's MXFP8 function is checked only through its exact scale rule (the limitation) |
-| S2 | Format study (Section 4): FP8 GDP projections and head, NVFP4 against FP8 KV, MXFP8 activation profile | paired KL, top-1 and perplexity against oracle A on held-out panels; hit-rate effect from S1 route traces |
+| S2 | Format study (Section 4): FP8 GDP projections and head, NVFP4 against FP8 KV, MXFP8 activation profile | done (Section 9.2): MXFP8 GDP and latent projections adopted, FP8 KV kept, A8 and A16 both qualified, BF16 head input |
 | S3 | Ops of Section 3.1 at Nano shapes | independent FP64 oracle per Op, exact codec oracle for MXFP4/MXFP8, compute-sanitizer memcheck and racecheck on new kernels, `tools.kdev` speed sanity |
 | S4 | Extract the routed-expert residency from `src/targets/qwen4` into a shared module; add single-copy placement without a helper and the block-start fill window | Qwen4 greedy output and continuation tests bitwise identical; Flash-Next likewise on a machine with its artifact (none here); Nano residency unit tests |
 | S5 | Artifact contract, converter (exact MXFP4 repack, MXFP8 quantization from the stored scales), binder, identity registration, frontend (Section 7) | exact codec oracle on every converted tensor class; binder contract tests; the real artifact binds; tokenizer and template goldens from the fork |
@@ -362,6 +369,54 @@ second half of each chunk:
 - **Limitation.** No fork golden run exists, so oracle A's MXFP8 function is verified only
   through its parts: the ceil-power-of-two rule reproduces the stored `qscale_weight` exactly on
   every block of the tensors checked, and oracle A lands where its casts predict.
+
+### 9.2 S2 results (2026-12-18)
+
+Same setup as Section 9.1. Held-out panels, none used in S1 except the two chat continuations:
+four 2048-token text windows (two maintainer documents and a CUDA source), one 6144-token
+document (the indexer selecting), and the two chat continuations scored over their generated
+tokens; 15,763 scored positions. Every variant is oracle A with one change, scored against oracle
+A; the NLL change is a paired mean with its standard error (positions within a sequence are
+correlated, so the true uncertainty is somewhat larger).
+
+| Variant | KL mean | KL p99 | Top-1 | NLL change |
+|---|---|---|---|---|
+| oracle B (all BF16, exact KV), for scale | 0.0086 | 0.058 | 95.4% | -0.0007 +- 0.0012 |
+| A16 activations for the MXFP8 linears | 0.0056 | 0.039 | 96.4% | -0.0018 +- 0.0010 |
+| MXFP8 latent projections | 0.0097 | 0.066 | 95.4% | +0.0015 +- 0.0013 |
+| MXFP8 GDP projections | 0.0112 | 0.073 | 94.6% | +0.0015 +- 0.0014 |
+| MXFP8 GDP and latent projections | 0.0132 | 0.090 | 94.4% | +0.0026 +- 0.0015 |
+| NVFP4-G16 KV in place of FP8-G128 | 0.0121 | 0.085 | 95.0% | +0.0036 +- 0.0015 |
+| GDP and latent MXFP8, NVFP4 KV, A16 | 0.0126 | 0.082 | 94.6% | +0.0032 +- 0.0015 |
+
+- **KL does not rank these variants.** Every perturbation, even oracle B, lands at KL
+  0.006-0.013 from oracle A, the model's sensitivity floor seen in S1, so the NLL change is the
+  quality signal. All the changes are small: the largest is +0.36% perplexity.
+- **MXFP8 GDP and latent projections are adopted.** Their cost, +0.0026 +- 0.0015, is below the
+  fork's own +0.008 on B200 (issue #20); they free 1.90 GiB (about 610 expert records) and cut
+  the dense bytes a decode step reads by about 30%.
+- **FP8 KV is kept.** NVFP4 KV is the costliest single change and saves only 0.45 GiB at 256K
+  (about 145 records); its error compounds with context beyond these panels.
+- **A16 is free.** BF16 activations against MXFP8 weights are closer to the BF16 model than the
+  served A8 function, so each MXFP8 route chooses A8 or A16 by speed.
+- **The head reads the BF16 hidden.** BF16 rounding of the head input costs KL 3e-6 and top-1
+  99.8-99.95% against the FP32 head (S1 oracle A hidden states, 1K and 4K panels).
+
+Static placement of the N most frequent main-bank records by the S1 panels' counts (oracle A),
+evaluated on these panels' lookups (share of lookups served from VRAM):
+
+| Main-bank slots | 4,000 | 5,000 | 6,058 | 6,668 | 6,813 | 8,000 | 10,000 |
+|---|---|---|---|---|---|---|---|
+| text (4 x 2048) | 68.5% | 75.6% | 82.0% | 85.2% | 85.9% | 91.1% | 96.9% |
+| long document (6144) | 66.7% | 74.4% | 81.2% | 84.7% | 85.4% | 90.7% | 96.7% |
+| chat, code answer | 38.9% | 47.7% | 55.8% | 61.0% | 62.2% | 71.3% | 84.5% |
+| chat, prose answer | 44.5% | 52.3% | 59.9% | 63.9% | 65.0% | 72.0% | 83.5% |
+
+6,058 is the estimated slot count before S2 (Section 5, less the 512 MTP records), 6,668 adds the
+MXFP8 projections' 610, and 6,813 would have added NVFP4 KV's 145. A prior from documents serves
+reasoning-heavy chat traffic far worse than documents, so the compiled placement prior (S8) must
+come from chat and agent traces, and the dynamic flex cache carries most of the decode hit rate;
+these static figures are a lower bound on it.
 
 ## 10. Risks
 
