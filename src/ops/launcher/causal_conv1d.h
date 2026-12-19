@@ -33,5 +33,10 @@ void causal_conv1d_snapshot_launch(const Tensor& x, const Tensor& weight, Tensor
                                    const Tensor& valid_columns, const Tensor& initial_state_slots,
                                    const Tensor& snapshot_base_slots, Tensor& out,
                                    cudaStream_t stream);
+void causal_conv1d_snapshot_split_launch(const Tensor& x, const Tensor& weight, Tensor& conv_states,
+                                         const Tensor& valid_columns,
+                                         const Tensor& initial_state_slots,
+                                         const Tensor& snapshot_base_slots, Tensor& query,
+                                         Tensor& key, Tensor& value, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

@@ -42,9 +42,11 @@ bool bf16_projection_admits(std::int32_t output_rows, std::int32_t input_rows) {
 
 DType bf16_projection_output_dtype(std::int32_t output_rows, std::int32_t input_rows) {
     // The indexer key projections [128] (QSA and DSA) and the QSA indexer query [512] feed BF16
-    // sparse-attention inputs; the K = 3072 router [512] and head are FP32.
-    return output_rows == 128 || (input_rows != 3072 && output_rows == 512) ? DType::BF16
-                                                                            : DType::FP32;
+    // sparse-attention inputs, and the K = 3072 head's logits are BF16, the model's own rounding of
+    // its BF16 vocabulary projection and the dtype the samplers read; the K = 3072 router [512] is
+    // FP32.
+    if (input_rows == 3072) { return output_rows == 512 ? DType::FP32 : DType::BF16; }
+    return output_rows == 128 || output_rows == 512 ? DType::BF16 : DType::FP32;
 }
 
 void bf16_projection(const Tensor& x, const Tensor& weight, Tensor& y, cudaStream_t stream) {

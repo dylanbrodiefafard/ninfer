@@ -495,14 +495,48 @@ causal_conv1d_sequence_snapshot_kernel(const __nv_bfloat16* x, const __nv_bfloat
     }
 }
 
+// Output sinks of the batched serial-column kernel. Packed column `column` (= b*W + j) of channel
+// c lands at element column*C + c of the dense [C,W,B] output, or, for the split form, in the
+// query, key or value plane ([Cq,W,B], [Ck,W,B], [Cv,W,B]) that owns channel c, at element
+// column*C_plane + (c - plane offset).
+struct ConvDenseOutput {
+    __nv_bfloat16* out;
+    std::int32_t channels;
+
+    __device__ __forceinline__ void store(std::int64_t column, std::int32_t c,
+                                          __nv_bfloat16 value) const {
+        out[column * channels + c] = value;
+    }
+};
+
+struct ConvSplitOutput {
+    __nv_bfloat16* query;
+    __nv_bfloat16* key;
+    __nv_bfloat16* value;
+    std::int32_t query_channels;
+    std::int32_t key_channels;
+    std::int32_t value_channels;
+
+    __device__ __forceinline__ void store(std::int64_t column, std::int32_t c,
+                                          __nv_bfloat16 result) const {
+        if (c < query_channels) {
+            query[column * query_channels + c] = result;
+        } else if (c < query_channels + key_channels) {
+            key[column * key_channels + (c - query_channels)] = result;
+        } else {
+            value[column * value_channels + (c - query_channels - key_channels)] = result;
+        }
+    }
+};
+
 // Batched serial-column form. One block row owns one request and one thread owns a channel, so
-// request-local state is loaded before that row publishes any snapshot. It is used for W=1 and
-// for masked B=1 widths outside the parallel small-W domain.
-template <bool Masked>
+// request-local state is loaded before that row publishes any snapshot. It is used for W=1, for
+// masked B=1 widths outside the parallel small-W domain, and for every split-output call.
+template <bool Masked, class Output>
 __global__ void causal_conv1d_batched_sequence_snapshot_kernel(
     const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* conv_states,
     const std::int32_t* valid_columns, const std::int32_t* initial_state_slots,
-    const std::int32_t* snapshot_base_slots, __nv_bfloat16* out, std::int32_t C, std::int32_t width,
+    const std::int32_t* snapshot_base_slots, Output out, std::int32_t C, std::int32_t width,
     std::int64_t slot_stride) {
     const std::int32_t batch = static_cast<std::int32_t>(blockIdx.y);
     const std::int64_t c64   = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
@@ -512,32 +546,33 @@ __global__ void causal_conv1d_batched_sequence_snapshot_kernel(
     const std::int32_t valid = Masked ? valid_columns[batch] : width;
     const __nv_bfloat16* init =
         conv_states + static_cast<std::int64_t>(initial_state_slots[batch]) * slot_stride;
-    __nv_bfloat16 s0            = init[c64];
-    __nv_bfloat16 s1            = init[C64 + c64];
-    __nv_bfloat16 s2            = init[2 * C64 + c64];
-    const float w0              = __bfloat162float(weight[c64]);
-    const float w1              = __bfloat162float(weight[C64 + c64]);
-    const float w2              = __bfloat162float(weight[2 * C64 + c64]);
-    const float w3              = __bfloat162float(weight[3 * C64 + c64]);
-    const std::int64_t row_base = static_cast<std::int64_t>(batch) * width * C64;
+    __nv_bfloat16 s0              = init[c64];
+    __nv_bfloat16 s1              = init[C64 + c64];
+    __nv_bfloat16 s2              = init[2 * C64 + c64];
+    const float w0                = __bfloat162float(weight[c64]);
+    const float w1                = __bfloat162float(weight[C64 + c64]);
+    const float w2                = __bfloat162float(weight[2 * C64 + c64]);
+    const float w3                = __bfloat162float(weight[3 * C64 + c64]);
+    const std::int64_t row_column = static_cast<std::int64_t>(batch) * width;
+    const auto c                  = static_cast<std::int32_t>(c64);
 
     for (std::int32_t column = 0; column < width; ++column) {
-        const std::int64_t out_idx = row_base + static_cast<std::int64_t>(column) * C64 + c64;
+        const std::int64_t packed = row_column + column;
         if (column >= valid) {
-            out[out_idx] = __float2bfloat16(0.0f);
+            out.store(packed, c, __float2bfloat16(0.0f));
             continue;
         }
 
-        const __nv_bfloat16 x0 = x[out_idx];
+        const __nv_bfloat16 x0 = x[packed * C64 + c64];
         float acc              = 0.0f;
         acc += w0 * __bfloat162float(s0);
         acc += w1 * __bfloat162float(s1);
         acc += w2 * __bfloat162float(s2);
         acc += w3 * __bfloat162float(x0);
-        out[out_idx] = __float2bfloat16_rn(silu(acc));
-        s0           = s1;
-        s1           = s2;
-        s2           = x0;
+        out.store(packed, c, __float2bfloat16_rn(silu(acc)));
+        s0 = s1;
+        s1 = s2;
+        s2 = x0;
 
         __nv_bfloat16* snapshot =
             conv_states +

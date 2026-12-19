@@ -28,9 +28,9 @@ namespace ninfer::ops {
  * key [8192,2048] and value [2048,2048] (FP32), and the QSA indexer query [512,2048] and key
  * [128,2048] (BF16). Mistral 5 Nano has three at K = 3072: the DSA indexer key [128,3072] (BF16),
  * the raw key dsa_state_append normalizes, the MoE router [512,3072], whose FP32 logits feed
- * moe_route, and the untied output head [262144,3072], whose FP32 logits are the model's
- * vocabulary scores. Only these exact shapes, each with its fixed output dtype
- * (bf16_projection_output_dtype), are admitted.
+ * moe_route, and the untied output head [262144,3072], whose BF16 logits are the model's
+ * vocabulary scores (the reference's BF16 projection rounds them once). Only these exact shapes,
+ * each with its fixed output dtype (bf16_projection_output_dtype), are admitted.
  *
  * x is BF16 [K,T]; weight is BF16 [N,K] stored row-major (Tensor ne {K, N}); y is [N,T]. All three
  * are contiguous and 16-byte aligned, y is disjoint from x and weight, and T >= 1; x and weight are

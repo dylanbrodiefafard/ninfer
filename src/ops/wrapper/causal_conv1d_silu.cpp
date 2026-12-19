@@ -88,6 +88,14 @@ void require_split_output_shape(const Tensor& out, std::int32_t T, const char* l
     }
 }
 
+void require_snapshot_split_output_shape(const Tensor& out, std::int32_t width, std::int32_t batch,
+                                         const char* label) {
+    if (out.ne[0] <= 0 || out.ne[1] != width || out.ne[2] != batch || out.ne[3] != 1) {
+        throw std::invalid_argument(std::string("causal_conv1d: ") + label +
+                                    " must have shape [positive_channels,W,B]");
+    }
+}
+
 void require_split_nonoverlap(const Tensor& x, const Tensor& weight, const Tensor& conv_state,
                               const Tensor& query, const Tensor& key, const Tensor& value) {
     struct Range {
@@ -298,6 +306,54 @@ void causal_conv1d_silu_snapshot(const Tensor& x, const Tensor& weight, Tensor& 
     require_metadata_accessible(snapshot_base_slots, "snapshot_base_slots");
     detail::causal_conv1d_snapshot_launch(x, weight, conv_states, valid_columns,
                                           initial_state_slots, snapshot_base_slots, out, stream);
+}
+
+void causal_conv1d_silu_snapshot_split(const Tensor& x, const Tensor& weight, Tensor& conv_states,
+                                       const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots,
+                                       const Tensor& snapshot_base_slots, Tensor& query,
+                                       Tensor& key, Tensor& value, cudaStream_t stream) {
+    constexpr std::int32_t kMaximumWidth = 16;
+    const bool masked                    = valid_columns.data != nullptr;
+    if (x.dtype != DType::BF16 || weight.dtype != DType::BF16 || conv_states.dtype != DType::BF16 ||
+        query.dtype != DType::BF16 || key.dtype != DType::BF16 || value.dtype != DType::BF16) {
+        throw std::invalid_argument("causal_conv1d: split snapshot tensors must be BF16");
+    }
+    if (initial_state_slots.dtype != DType::I32 || snapshot_base_slots.dtype != DType::I32 ||
+        (masked && valid_columns.dtype != DType::I32)) {
+        throw std::invalid_argument("causal_conv1d: snapshot selectors must be I32");
+    }
+    require_snapshot_x_shape(x);
+    const std::int32_t width = x.ne[1];
+    const std::int32_t batch = x.ne[2];
+    if (width > kMaximumWidth) {
+        throw std::invalid_argument("causal_conv1d: split snapshot W must be in [1,16]");
+    }
+    require_weight_shape(weight, x.ne[0]);
+    require_snapshot_state_shape(conv_states, x.ne[0], width, batch);
+    if (masked) { require_selector_shape(valid_columns, batch, "valid_columns"); }
+    require_selector_shape(initial_state_slots, batch, "initial_state_slots");
+    require_selector_shape(snapshot_base_slots, batch, "snapshot_base_slots");
+    require_snapshot_split_output_shape(query, width, batch, "query");
+    require_snapshot_split_output_shape(key, width, batch, "key");
+    require_snapshot_split_output_shape(value, width, batch, "value");
+    if (static_cast<std::int64_t>(query.ne[0]) + key.ne[0] + value.ne[0] != x.ne[0]) {
+        throw std::invalid_argument("causal_conv1d: split output channels must sum to C");
+    }
+    const std::array<const Tensor*, 6> tensors{{&x, &weight, &conv_states, &query, &key, &value}};
+    for (const Tensor* tensor : tensors) {
+        if (!tensor->is_contiguous() || tensor->data == nullptr) {
+            throw std::invalid_argument(
+                "causal_conv1d: split snapshot tensors must be contiguous and non-null");
+        }
+    }
+    if (masked) { require_metadata_accessible(valid_columns, "valid_columns"); }
+    require_metadata_accessible(initial_state_slots, "initial_state_slots");
+    require_metadata_accessible(snapshot_base_slots, "snapshot_base_slots");
+    require_split_nonoverlap(x, weight, conv_states, query, key, value);
+    detail::causal_conv1d_snapshot_split_launch(x, weight, conv_states, valid_columns,
+                                                initial_state_slots, snapshot_base_slots, query,
+                                                key, value, stream);
 }
 
 } // namespace ninfer::ops

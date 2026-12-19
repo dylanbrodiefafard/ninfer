@@ -104,8 +104,10 @@ void gated_delta_product_snapshot(const Tensor& q, const Tensor& k, const Tensor
     }
     require(initial_state_slots, DType::I32, batch, 1, 1, 1, "initial_state_slots");
     require(snapshot_base_slots, DType::I32, batch, 1, 1, 1, "snapshot_base_slots");
-    require_disjoint(
-        {&q, &k, &v, &g, &beta, &states, &initial_state_slots, &snapshot_base_slots, &out});
+    // The two selectors are read-only and may be one tensor (a lane snapshotting into its own
+    // initial slot); every other pair is disjoint.
+    require_disjoint({&q, &k, &v, &g, &beta, &states, &initial_state_slots, &out});
+    require_disjoint({&q, &k, &v, &g, &beta, &states, &snapshot_base_slots, &out});
     detail::gated_delta_product::launch_recurrent_snapshot(
         q, k, v, g, beta, states, initial_state_slots, snapshot_base_slots, out, stream);
 }

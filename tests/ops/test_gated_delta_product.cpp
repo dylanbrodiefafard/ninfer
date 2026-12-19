@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <iostream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -231,11 +232,19 @@ int sequence_case(const std::string& name, int heads, const std::vector<int>& ch
     return failures;
 }
 
+// Whether a snapshot case passes its two slot selectors as separate tensors or as one tensor (a
+// decode round in which every lane advances its own slot in place).
+enum class Selectors : std::uint8_t { Separate, Shared };
+
 // The snapshot form: lane b runs its own `width`-token sequence from slot initial[b] and writes
 // the state after column w to slot base[b] + w. Slots no lane writes must keep their contents.
 int snapshot_case(const std::string& name, int heads, int width, const std::vector<int>& initial,
-                  const std::vector<int>& base, int slots, std::uint32_t seed) {
+                  const std::vector<int>& base, int slots, std::uint32_t seed,
+                  Selectors selectors = Selectors::Separate) {
     const int batch = static_cast<int>(initial.size());
+    if (selectors == Selectors::Shared && base != initial) {
+        throw std::logic_error(name + ": shared selectors need base == initial");
+    }
     // The lanes' sequences are one packed sequence of width * batch columns.
     const Sequence s                = make_sequence(heads, width * batch, seed);
     const std::vector<float> start  = make_states(heads, slots, seed + 9);
@@ -266,7 +275,8 @@ int snapshot_case(const std::string& name, int heads, int width, const std::vect
     const Tensor initial_tensor(initial_device.p, DType::I32, {batch});
     const Tensor base_tensor(base_device.p, DType::I32, {batch});
     ops::gated_delta_product_snapshot(q, x.k, x.v, g, x.beta, states_tensor, initial_tensor,
-                                      base_tensor, out_tensor, nullptr);
+                                      selectors == Selectors::Shared ? initial_tensor : base_tensor,
+                                      out_tensor, nullptr);
     cuda_synchronize();
 
     int failures = 0;
@@ -365,6 +375,8 @@ int main(int argc, char** argv) {
                                   {0, 1, 2, 3}, 8, 102u);
         failures +=
             snapshot_case("sanitizer nano own slot", kNanoHeads, 4, {0, 4}, {0, 4}, 8, 103u);
+        failures += snapshot_case("sanitizer nano decode in place", kNanoHeads, 1, {5, 2, 7, 0},
+                                  {5, 2, 7, 0}, 8, 104u, Selectors::Shared);
     } else {
         failures += rejection_cases();
         failures += sequence_case("nano T=1", kNanoHeads, {1}, false, 1u);
@@ -386,6 +398,10 @@ int main(int argc, char** argv) {
             snapshot_case("nano widest B=2 W=16", kNanoHeads, 16, {32, 33}, {0, 16}, 34, 11u);
         // Lane 0 starts from the slot it writes first; lane 1 starts from its last.
         failures += snapshot_case("nano own slots", kNanoHeads, 4, {0, 7}, {0, 4}, 8, 12u);
+        // A Program decode round: every lane advances its own slot, one selector tensor for both.
+        const std::vector<int> lanes{11, 3, 0, 7, 9, 1, 4, 10, 2, 8, 6, 5};
+        failures += snapshot_case("nano decode in place B=12", kNanoHeads, 1, lanes, lanes, 12, 13u,
+                                  Selectors::Shared);
     }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_product\n";
     return failures == 0 ? 0 : 1;

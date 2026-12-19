@@ -202,13 +202,15 @@ void launch_batched_sequence_snapshot(const Tensor& x, const Tensor& weight, Ten
     const int block          = width == 1 ? 256 : 32;
     const dim3 grid(grid_for(C, block, "batched sequence snapshot"),
                     static_cast<unsigned int>(batch));
-    causal_conv1d_batched_sequence_snapshot_kernel<Masked><<<grid, block, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
-        static_cast<__nv_bfloat16*>(conv_states.data),
-        Masked ? static_cast<const std::int32_t*>(valid_columns.data) : nullptr,
-        static_cast<const std::int32_t*>(initial_state_slots.data),
-        static_cast<const std::int32_t*>(snapshot_base_slots.data),
-        static_cast<__nv_bfloat16*>(out.data), C, width, slot_stride);
+    causal_conv1d_batched_sequence_snapshot_kernel<Masked, ConvDenseOutput>
+        <<<grid, block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(weight.data),
+            static_cast<__nv_bfloat16*>(conv_states.data),
+            Masked ? static_cast<const std::int32_t*>(valid_columns.data) : nullptr,
+            static_cast<const std::int32_t*>(initial_state_slots.data),
+            static_cast<const std::int32_t*>(snapshot_base_slots.data),
+            ConvDenseOutput{static_cast<__nv_bfloat16*>(out.data), C}, C, width, slot_stride);
 }
 
 template <bool Masked>
@@ -299,6 +301,44 @@ void causal_conv1d_snapshot_launch(const Tensor& x, const Tensor& weight, Tensor
         launch_batched_sequence_snapshot<true>(x, weight, conv_states, valid_columns,
                                                initial_state_slots, snapshot_base_slots, out,
                                                slot_stride, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void causal_conv1d_snapshot_split_launch(const Tensor& x, const Tensor& weight, Tensor& conv_states,
+                                         const Tensor& valid_columns,
+                                         const Tensor& initial_state_slots,
+                                         const Tensor& snapshot_base_slots, Tensor& query,
+                                         Tensor& key, Tensor& value, cudaStream_t stream) {
+    const std::int32_t C     = x.ne[0];
+    const std::int32_t width = x.ne[1];
+    const std::int32_t batch = x.ne[2];
+    const std::int64_t slot_stride =
+        static_cast<std::int64_t>(conv_states.ne[0]) * static_cast<std::int64_t>(conv_states.ne[1]);
+    const ConvSplitOutput out{static_cast<__nv_bfloat16*>(query.data),
+                              static_cast<__nv_bfloat16*>(key.data),
+                              static_cast<__nv_bfloat16*>(value.data),
+                              query.ne[0],
+                              key.ne[0],
+                              value.ne[0]};
+    // The decode shape (W = 1) has one column per thread, so a wide block fills the SMs; wider
+    // calls keep the serial kernel's 32-thread blocks, as the dense form does.
+    const int block = width == 1 ? 256 : 32;
+    const dim3 grid(grid_for(C, block, "split snapshot"), static_cast<unsigned int>(batch));
+    const auto* valid   = static_cast<const std::int32_t*>(valid_columns.data);
+    const auto* x_in    = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* w_in    = static_cast<const __nv_bfloat16*>(weight.data);
+    auto* states        = static_cast<__nv_bfloat16*>(conv_states.data);
+    const auto* initial = static_cast<const std::int32_t*>(initial_state_slots.data);
+    const auto* bases   = static_cast<const std::int32_t*>(snapshot_base_slots.data);
+    if (valid == nullptr) {
+        causal_conv1d_batched_sequence_snapshot_kernel<false, ConvSplitOutput>
+            <<<grid, block, 0, stream>>>(x_in, w_in, states, nullptr, initial, bases, out, C, width,
+                                         slot_stride);
+    } else {
+        causal_conv1d_batched_sequence_snapshot_kernel<true, ConvSplitOutput>
+            <<<grid, block, 0, stream>>>(x_in, w_in, states, valid, initial, bases, out, C, width,
+                                         slot_stride);
     }
     CUDA_CHECK(cudaGetLastError());
 }

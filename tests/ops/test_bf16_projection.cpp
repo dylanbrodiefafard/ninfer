@@ -39,8 +39,9 @@ constexpr ReductionCriterion mma_criterion(std::int32_t input_rows) {
 // (at the bottom of a binade), and an accumulator within its FP32 error of a rounding midpoint may
 // round to the other neighbour; the absolute term covers that accumulation error. It is a
 // statistical bound for these fixtures, not a worst case: with x uniform in [-2,2] and w in
-// [-0.05,0.05], every partial sum is a random walk of standard deviation at most about 1.7, so
-// partial sums stay below 8 and 160 accumulation steps of 2^-24 * 8 total under 1e-4.
+// [-0.05,0.05], every partial sum is a random walk of standard deviation at most about 2, so
+// partial sums stay below 8 and the 192 accumulation steps of K = 3072 at 2^-24 * 8 total under
+// 1e-4.
 constexpr PointwiseCriterion bf16_output_criterion() {
     return {/*absolute*/ 1.0e-4, /*relative*/ 3.91e-3};
 }
@@ -109,8 +110,8 @@ int run_case(std::int32_t output_rows, std::int32_t tokens, std::uint32_t seed,
     } else {
         const auto y_words = from_device<float>(device_y.data(), expected.size());
         const std::vector<double> got(y_words.begin(), y_words.end());
-        // The GEMV serves T = 1 at the value and key shapes: 2560/10240 rows (K = 2560) and
-        // 2048/8192 rows (K = 2048), and at the 262144-row head (K = 3072).
+        // The GEMV serves T = 1 at the FP32 value and key shapes: 2560/10240 rows (K = 2560) and
+        // 2048/8192 rows (K = 2048).
         const bool gemv = tokens == 1 && output_rows >= 2048;
         failures += verify_reduction(label, got, expected,
                                      gemv ? gemv_criterion() : mma_criterion(input_rows));
@@ -173,7 +174,7 @@ int main() {
                                  OperandPlacement::Aligned256, 2048);
         }
         // Mistral 5 Nano (K = 3072): the FP32 router [512] on its small-T routes and the GEMM,
-        // and the output head [262144] on the GEMV (T = 1) and a partial GEMM tile.
+        // and the BF16 output head [262144] on the GEMV (T = 1) and a partial GEMM tile.
         for (const std::int32_t tokens : {1, 2, 16, 17, 33, 48, 300, 385}) {
             failures += run_case(512, tokens, 61U + static_cast<std::uint32_t>(tokens),
                                  OperandPlacement::Aligned256, 3072);

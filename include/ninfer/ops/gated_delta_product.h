@@ -64,7 +64,7 @@ void gated_delta_product(const Tensor& q, const Tensor& k, const Tensor& v, cons
  * gated_delta_product for B independent lanes over a state pool, keeping the state after every
  * column. q BF16 [128,H,W,B]; k BF16 [128,3,H,W,B] given as [128,3,H,W*B]; v BF16 [64,3,H,W*B];
  * g FP32 [H,W,B]; beta FP32 [3,H,W*B]; out BF16 [64,H,W,B]; states FP32 [128,64,H,Slots];
- * initial_state_slots and snapshot_base_slots I32 [B] on the device. B is in
+ * initial_state_slots and snapshot_base_slots I32 [B] on the device (possibly one tensor). B is in
  * [1, kGdpSnapshotMaxBatch]; W is any positive value for B = 1 and in [1, kGdpSnapshotMaxWidth]
  * otherwise. Column w of lane b is token w of that lane's sequence (input column w + W b).
  *

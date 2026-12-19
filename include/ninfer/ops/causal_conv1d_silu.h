@@ -60,4 +60,18 @@ void causal_conv1d_silu_snapshot(const Tensor& x, const Tensor& weight, Tensor& 
                                  const Tensor& snapshot_base_slots, Tensor& out,
                                  cudaStream_t stream);
 
+/**
+ * Split-output snapshot form: the snapshot form's convolution, SiLU, state transitions and
+ * invalid-tail zeros, with the output channel ranges written to `query`, `key` and `value`
+ * (contiguous BF16 [Cq,W,B], [Ck,W,B] and [Cv,W,B], C = Cq + Ck + Cv) instead of one [C,W,B]
+ * output, so a lane-batched recurrence reads its q, k and v operands without a copy. B is in
+ * [1,12] and W in [1,16] for every B. The outputs are disjoint from every input, the state pool
+ * and one another. The numerical oracle and output criterion are the snapshot form's.
+ */
+void causal_conv1d_silu_snapshot_split(const Tensor& x, const Tensor& weight, Tensor& conv_states,
+                                       const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots,
+                                       const Tensor& snapshot_base_slots, Tensor& query,
+                                       Tensor& key, Tensor& value, cudaStream_t stream);
+
 } // namespace ninfer::ops

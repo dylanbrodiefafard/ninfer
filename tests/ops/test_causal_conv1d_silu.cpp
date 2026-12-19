@@ -532,6 +532,120 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
     return failures;
 }
 
+// The split-output snapshot form against the same oracle: the dense expectation of every packed
+// column, cut at the query/key boundaries of the Mistral 5 Nano GDP partition.
+int batched_split_snapshot_case(std::int32_t width, const std::vector<std::int32_t>& initial_slots,
+                                const std::vector<std::int32_t>& snapshot_bases,
+                                const std::vector<std::int32_t>& valid_columns, std::int32_t slots,
+                                std::uint32_t seed) {
+    constexpr std::int32_t Cq       = 3072;
+    constexpr std::int32_t Ck       = 9216;
+    constexpr std::int32_t Cv       = 4608;
+    constexpr std::int32_t C        = Cq + Ck + Cv;
+    const auto batch                = static_cast<std::int32_t>(initial_slots.size());
+    const bool masked               = !valid_columns.empty();
+    const std::int32_t columns      = width * batch;
+    const LogicalInput input        = make_input(C, columns, seed);
+    const std::size_t slot_elements = static_cast<std::size_t>(C) * 3U;
+    const std::size_t row_elements  = static_cast<std::size_t>(C) * width;
+
+    std::vector<float> states(slot_elements * static_cast<std::size_t>(slots));
+    for (std::int32_t slot = 0; slot < slots; ++slot) {
+        std::vector<float> one = make_state(C, seed + 10U + static_cast<std::uint32_t>(slot));
+        std::copy(one.begin(), one.end(),
+                  states.begin() + static_cast<std::size_t>(slot) * slot_elements);
+    }
+    std::vector<double> dense(row_elements * static_cast<std::size_t>(batch), 0.0);
+    std::vector<float> expected_states = states;
+    for (std::int32_t row = 0; row < batch; ++row) {
+        const std::int32_t valid = masked ? valid_columns[static_cast<std::size_t>(row)] : width;
+        const std::size_t input_begin = static_cast<std::size_t>(row) * row_elements;
+        const std::vector<float> row_input(input.x.begin() + input_begin,
+                                           input.x.begin() + input_begin +
+                                               static_cast<std::size_t>(valid) * C);
+        const std::size_t initial_begin =
+            static_cast<std::size_t>(initial_slots[static_cast<std::size_t>(row)]) * slot_elements;
+        const std::vector<float> initial_state(states.begin() + initial_begin,
+                                               states.begin() + initial_begin + slot_elements);
+        const OracleResult oracle =
+            causal_conv_oracle(row_input, input.weight, initial_state, C, valid, true);
+        std::copy(oracle.output.begin(), oracle.output.end(), dense.begin() + input_begin);
+        std::copy(oracle.snapshots.begin(), oracle.snapshots.end(),
+                  expected_states.begin() +
+                      static_cast<std::size_t>(snapshot_bases[static_cast<std::size_t>(row)]) *
+                          slot_elements);
+    }
+    std::vector<double> expected_q(static_cast<std::size_t>(Cq) * columns);
+    std::vector<double> expected_k(static_cast<std::size_t>(Ck) * columns);
+    std::vector<double> expected_v(static_cast<std::size_t>(Cv) * columns);
+    for (std::int32_t column = 0; column < columns; ++column) {
+        const double* source = dense.data() + static_cast<std::size_t>(column) * C;
+        std::copy_n(source, Cq, expected_q.data() + static_cast<std::size_t>(column) * Cq);
+        std::copy_n(source + Cq, Ck, expected_k.data() + static_cast<std::size_t>(column) * Ck);
+        std::copy_n(source + Cq + Ck, Cv,
+                    expected_v.data() + static_cast<std::size_t>(column) * Cv);
+    }
+
+    const std::vector<std::uint16_t> x_bits        = bf16_bits(input.x);
+    const std::vector<std::uint16_t> weight_bits   = bf16_bits(input.weight);
+    const std::vector<std::uint16_t> state_bits    = bf16_bits(states);
+    const std::vector<std::uint16_t> expected_bits = bf16_bits(expected_states);
+    GuardedDeviceBuffer x(x_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer weight(weight_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer state(state_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer initial(initial_slots.size() * sizeof(std::int32_t));
+    GuardedDeviceBuffer bases(snapshot_bases.size() * sizeof(std::int32_t));
+    std::unique_ptr<GuardedDeviceBuffer> valid;
+    if (masked) {
+        valid = std::make_unique<GuardedDeviceBuffer>(valid_columns.size() * sizeof(std::int32_t));
+        valid->copy_from_host(valid_columns.data(), valid->bytes());
+    }
+    GuardedDeviceBuffer query(expected_q.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer key(expected_k.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer value(expected_v.size() * sizeof(std::uint16_t));
+    x.copy_from_host(x_bits.data(), x.bytes());
+    weight.copy_from_host(weight_bits.data(), weight.bytes());
+    state.copy_from_host(state_bits.data(), state.bytes());
+    initial.copy_from_host(initial_slots.data(), initial.bytes());
+    bases.copy_from_host(snapshot_bases.data(), bases.bytes());
+    query.fill(kOutputPoison);
+    key.fill(kOutputPoison);
+    value.fill(kOutputPoison);
+
+    Tensor tx(x.data(), DType::BF16, {C, width, batch});
+    Tensor tw(weight.data(), DType::BF16, {C, 4});
+    Tensor tstate(state.data(), DType::BF16, {C, 3, slots});
+    Tensor tvalid;
+    if (masked) { tvalid = Tensor(valid->data(), DType::I32, {batch}); }
+    Tensor tinitial(initial.data(), DType::I32, {batch});
+    Tensor tbases(bases.data(), DType::I32, {batch});
+    Tensor tq(query.data(), DType::BF16, {Cq, width, batch});
+    Tensor tk(key.data(), DType::BF16, {Ck, width, batch});
+    Tensor tv(value.data(), DType::BF16, {Cv, width, batch});
+    ops::causal_conv1d_silu_snapshot_split(tx, tw, tstate, tvalid, tinitial, tbases, tq, tk, tv,
+                                           nullptr);
+    cuda_synchronize();
+
+    const std::string tag = "causal_conv1d_silu split snapshot W=" + std::to_string(width) +
+                            " B=" + std::to_string(batch) + (masked ? " masked" : " dense");
+    int failures          = 0;
+    failures += verify_output(tag + " query", from_device_bf16(query.data(), expected_q.size()),
+                              expected_q);
+    failures +=
+        verify_output(tag + " key", from_device_bf16(key.data(), expected_k.size()), expected_k);
+    failures += verify_output(tag + " value", from_device_bf16(value.data(), expected_v.size()),
+                              expected_v);
+    failures += verify_bits(tag + " all state slots", state.data(), expected_bits);
+    failures += verify_bits(tag + " x preserved", x.data(), x_bits);
+    failures += verify_buffer_guards(tag + " x", x);
+    failures += verify_buffer_guards(tag + " states", state);
+    failures += verify_buffer_guards(tag + " query", query);
+    failures += verify_buffer_guards(tag + " key", key);
+    failures += verify_buffer_guards(tag + " value", value);
+    if (masked) { failures += verify_buffer_guards(tag + " valid columns", *valid); }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -584,6 +698,15 @@ int main() {
     // Row 0 reads slot 15 and overwrites it only after the final valid column. This is the
     // production same-row alias pattern; row 1 remains fully disjoint.
     failures += batched_snapshot_case(kQwen27Channels, 16, {15, 33}, {0, 16}, {16, 7}, 34, 5016U);
+
+    // Lane-batched decode in place (each row reads and rewrites its own lane's slot, as the
+    // Mistral 5 Nano Program does), a partial batch over a larger pool, a masked verification
+    // shape and the widest single row.
+    failures += batched_split_snapshot_case(1, {3, 0, 7, 1, 2, 4, 5, 6, 8, 9, 11, 10},
+                                            {3, 0, 7, 1, 2, 4, 5, 6, 8, 9, 11, 10}, {}, 12, 6001U);
+    failures += batched_split_snapshot_case(1, {5, 2}, {5, 2}, {}, 8, 6002U);
+    failures += batched_split_snapshot_case(4, {12, 13, 14}, {0, 4, 8}, {4, 2, 1}, 15, 6004U);
+    failures += batched_split_snapshot_case(16, {16}, {0}, {}, 17, 6016U);
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " causal_conv1d_silu\n";
     return failures == 0 ? 0 : 1;

@@ -499,9 +499,6 @@ void bf16_projection_launch(const std::uint16_t* x, const std::uint16_t* weight,
         case 512:
             launch_problem<Bf16GemvGeometry<512, 3072>>(activation, matrix, y, tokens, stream);
             return;
-        case 262144:
-            launch_problem<Bf16GemvGeometry<262144, 3072>>(activation, matrix, y, tokens, stream);
-            return;
         default:
             throw std::logic_error(
                 "bf16_projection: unadmitted FP32-output height reached the launcher");
@@ -549,12 +546,17 @@ void bf16_projection_launch(const std::uint16_t* x, const std::uint16_t* weight,
         }
     }
     if (input_rows == 3072) {
-        if (output_rows != 128) {
+        switch (output_rows) {
+        case 128:
+            launch_problem<Bf16GemvGeometry<128, 3072>>(activation, matrix, out, tokens, stream);
+            return;
+        case 262144:
+            launch_problem<Bf16GemvGeometry<262144, 3072>>(activation, matrix, out, tokens, stream);
+            return;
+        default:
             throw std::logic_error(
                 "bf16_projection: unadmitted BF16-output height reached the launcher");
         }
-        launch_problem<Bf16GemvGeometry<128, 3072>>(activation, matrix, out, tokens, stream);
-        return;
     }
     if (input_rows != 2560) {
         throw std::logic_error("bf16_projection: unadmitted input width reached the launcher");
