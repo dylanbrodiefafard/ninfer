@@ -1,0 +1,20 @@
+#pragma once
+
+// Private launchers of gated_delta_product. The wrapper validates every operand first.
+
+#include "core/tensor.h"
+
+#include <cuda_runtime.h>
+
+namespace ninfer::ops::detail::gated_delta_product {
+
+void launch_recurrent(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                      const Tensor& beta, const Tensor& state_in, Tensor& state_out, Tensor& out,
+                      cudaStream_t stream);
+
+void launch_recurrent_snapshot(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                               const Tensor& beta, Tensor& states,
+                               const Tensor& initial_state_slots, const Tensor& snapshot_base_slots,
+                               Tensor& out, cudaStream_t stream);
+
+} // namespace ninfer::ops::detail::gated_delta_product

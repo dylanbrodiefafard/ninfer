@@ -129,6 +129,9 @@ add_library(ninfer_ops STATIC
   ops/linear_attention/gated_delta_net/chunked/prepare_wy_wu.cu
   ops/linear_attention/gated_delta_net/chunked/state_passing.cu
   ops/linear_attention/gated_delta_net/chunked/output.cu
+  # Gated DeltaProduct recurrence.
+  ops/linear_attention/gated_delta_product/gated_delta_product.cpp
+  ops/linear_attention/gated_delta_product/recurrent.cu
   ops/attn_input_proj/bf16/bf16_attn_input_decode.cu
   ops/attn_input_proj/bf16/bf16_attn_input_gemm_mma.cu
   ops/attn_input_proj/bf16/bf16_attn_input_plan.cpp

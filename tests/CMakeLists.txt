@@ -601,6 +601,7 @@ set(ninfer_op_tests
   gated_rmsnorm
   l2norm
   gated_delta_net
+  gated_delta_product
   causal_conv1d_silu
   layer_norm
   embedding

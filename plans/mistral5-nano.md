@@ -15,7 +15,8 @@ matching the revision's published SHA-256. Revision
 `8b1fcd46` is the newest; every commit after the weights' upload (`9cd610c3`) changes only the
 model card. S1 (2026-12-18): the reference harness `tools/reference/mistral5_nano/` agrees with
 llama.cpp within llama.cpp's own numerical noise (Section 9.1). S2 (2026-12-18): formats settled
-(Section 9.2). No product code or artifact exists yet. Settled so far:
+(Section 9.2). S3 (in progress): Op status in Section 9.3. No artifact or target code exists yet.
+Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
 - Routed experts stay in their native MXFP4 format; nothing in the expert bank is re-quantized
@@ -311,7 +312,7 @@ commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6
 | S0 | Download the checkpoint (63.3 GB) to `/srv/bulk/ai-models/mistral5`; read the fork's MTP proposer and tokenizer/template code; read `qsa` and decide the sparse-attention Op split; survey upstream NInfer and other engines | done: spec Sections 6.1 and 9, Sections 2, 3.1, 4.1, 7 and 8 here; checkpoint SHA-256 verified |
 | S1 | Layer-streamed PyTorch reference harness from the spec (served-function oracle A: MXFP8 linears, exact MXFP4 experts; and BF16 oracle B): teacher logits, residual dumps, route counts, MTP acceptance | done (Section 9.1): oracle B within llama.cpp's self-noise; no fork golden run, so oracle A's MXFP8 function is checked only through its exact scale rule (the limitation) |
 | S2 | Format study (Section 4): FP8 GDP projections and head, NVFP4 against FP8 KV, MXFP8 activation profile | done (Section 9.2): MXFP8 GDP and latent projections adopted, FP8 KV kept, A8 and A16 both qualified, BF16 head input |
-| S3 | Ops of Section 3.1 at Nano shapes | independent FP64 oracle per Op, exact codec oracle for MXFP4/MXFP8, compute-sanitizer memcheck and racecheck on new kernels, `tools.kdev` speed sanity |
+| S3 | Ops of Section 3.1 at Nano shapes (Section 9.3) | independent FP64 oracle per Op, exact codec oracle for MXFP4/MXFP8, compute-sanitizer memcheck and racecheck on new kernels, `tools.kdev` speed sanity |
 | S4 | Extract the routed-expert residency from `src/targets/qwen4` into a shared module; add single-copy placement without a helper and the block-start fill window | Qwen4 greedy output and continuation tests bitwise identical; Flash-Next likewise on a machine with its artifact (none here); Nano residency unit tests |
 | S5 | Artifact contract, converter (exact MXFP4 repack, MXFP8 quantization from the stored scales), binder, identity registration, frontend (Section 7) | exact codec oracle on every converted tensor class; binder contract tests; the real artifact binds; tokenizer and template goldens from the fork |
 | S6 | Text path | teacher-forced parity against the harness on the same weights; chunked prefill against single steps; retrieval at 32K, 128K, 260K, 600K and 1M |
@@ -417,6 +418,29 @@ MXFP8 projections' 610, and 6,813 would have added NVFP4 KV's 145. A prior from 
 reasoning-heavy chat traffic far worse than documents, so the compiled placement prior (S8) must
 come from chat and agent traces, and the dynamic flex cache carries most of the decode hit rate;
 these static figures are a lower bound on it.
+
+### 9.3 S3 Op status
+
+Each Op lands with its contract in `include/ninfer/ops/`, an independent FP64 (or exact) oracle
+test under `tests/ops/` at Nano shapes, and compute-sanitizer memcheck, racecheck and synccheck on
+its `--sanitizer` cases. Order: the GDP recurrence first (no existing Op covers it), then the
+formats every linear needs, then the expert, routing and residual Ops, then sparse attention.
+
+| Op | Status |
+|---|---|
+| `gated_delta_product` (in-place, distinct-state) and `gated_delta_product_snapshot` (B <= 12, W <= 16) | done: sequential route, sharing GDN's register-tile transition; FP64 oracle at H 24, T 1 to 300, partitions, B 1 to 12 snapshots and own-slot writes; worst output 75% and state 8% of their criteria; sanitizers clean |
+| GDP chunked prefill route | open: the sequential route costs 0.9 to 1.4 us per token (about 190 ms per 4K chunk over 32 layers); a chunked route over the interleaved 3T sequence with dv 64 stripes (Section 3.1) replaces it from a measured token threshold |
+| `FP8_E4M3FN_G32_UE8M0` format and its linear routes (A8 block-scaled MMA, A16 decode) | open |
+| MXFP4 expert codec, non-GLU clamped-ReLU² profile, Nano MoE geometry | open |
+| sigmoid routing rule in `moe_route` | open |
+| gate-then-norm output (`gated_rmsnorm` order) | open |
+| wide-residual read/write pair | open |
+| `qsa_selected_attention` at 1 KV head and FP8-G128 KV | open |
+| `dsa_state_append` and `dsa_index_select` | open |
+
+Measured `gated_delta_product` times (RTX 5090, H 24, 2026-12-18): decode snapshot 2.3 us at B 1
+(96 CTAs, latency-bound) and 6.3 us at B 12; verification B 12 x W 4 18 us; sequential prefill
+0.9 us per token while operands stay in L2, 1.4 us at T 4096.
 
 ## 10. Risks
 
