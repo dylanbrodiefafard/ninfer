@@ -17,6 +17,8 @@ The initial storage registry contains exactly these identities:
 | `raw-bytes-v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 | `row-scale-v1` | tensor layout | `FP8_E4M3FN_ROW_BF16S` | positive rank 2 `[N,K]` | 256 bytes |
 | `moe-expert-tiles-v1` | tensor layout | `F3G32_E4M3FN`, `E2M1G16_E4M3FN` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 256 bytes |
+| `row-group-scale-v1` | tensor layout | `FP8_E4M3FN_G32_UE8M0` | rank 2 `[N,K]`, `K % 256 == 0` | 256 bytes |
+| `moe-expert-tiles-ungated-v1` | tensor layout | `E2M1G32_UE8M0` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 256 bytes |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
 unsupported. In particular, a direct format cannot use a quantized layout, grouped
@@ -357,7 +359,58 @@ down chunks: 1,996,800 bytes for F3G32 and 2,764,800 for E2M1G16, both multiples
 record of a 256-byte aligned payload is 256-byte aligned. Layout decoding recovers the natural
 `[rows,K]` code and `[rows,K/G]` scale words of each matrix exactly.
 
-## 7. `raw-bytes-v1`
+## 7. `row-group-scale-v1`
+
+For logical `[N,K]`, the first `N*K` bytes are the finite E4M3FN codes in row-major order. The
+UE8M0 scale bytes `[N,K/32]` follow in row-major order at `align_up(N*K,256)`; scale column `g` of
+a row scales its codes `32 g .. 32 g + 31`. Encoded size is exactly `align_up(N*K,256) + N*K/32`.
+Because `K` is a multiple of 256, `N*K` is too, so the scale plane follows the codes without a gap,
+every row's scales start 8-byte aligned, and there is no per-row or trailing padding. Codes
+(including signed zeros) and scale bytes are preserved exactly. This layout accepts only
+`FP8_E4M3FN_G32_UE8M0` and is bound without a transpose or repack. Layout decoding recovers the
+natural `[N,K]` code and `[N,K/32]` scale words and rejects NaN codes and scale bytes outside
+`[10,246]`.
+
+## 8. `moe-expert-tiles-ungated-v1`
+
+The logical shape `[E,H,I]` is `E` routed experts without a gate, of hidden width `H` and
+intermediate width `I`. Expert `e` holds up `U` `[I,H]` (row = intermediate index, K = hidden
+index) and down `D` `[H,I]` (row = hidden index, K = intermediate index), with the code and scale
+words of Section 3.7 of [`tensor-formats.md`](tensor-formats.md). `include/ninfer/ops/moe_experts.h`
+(the `Mxfp4G32` record) is the consumer of this byte order.
+
+The payload is `E` records, record `e` at `e * record_bytes`. A record is a sequence of chunks of
+`B` bytes, each covering 32 local rows and 128 consecutive K:
+
+```text
+B = 4096/32 + 4096/2 = 2176
+
+up chunk   (r, q) at (r * H/128 + q) * B,                      r in [0, I/32), q in [0, H/128)
+down chunk (r, q) at ((I/32) * (H/128) + r * I/128 + q) * B,   r in [0, H/32), q in [0, I/128)
+record_bytes = align_up(((I/32) * (H/128) + (H/32) * (I/128)) * B, 256)
+payload_bytes = E * record_bytes
+```
+
+Bytes between the last chunk and `record_bytes` are zero. Chunk `(r, q)` covers K `128 q + kappa`,
+`kappa` in `[0,128)`; local row `rho` of an up chunk is up row `32 r + rho`, of a down chunk down
+row `32 r + rho`. Lane `L = 4 g + c` (`L` in `[0,32)`) owns local rows `rho_k = g + 8 k` (`k` in
+`[0,4)`) and K offsets `kappa = 32 c + i` (`i` in `[0,32)`); each `(rho_k, c)` is one unit of 32 K
+sharing one scale byte:
+
+```text
+byte 4 L + k                                           UE8M0 scale of row rho_k, K offsets
+                                                       32 c .. 32 c + 31        (bytes [0,128))
+byte 128 + 16 (32 j + L) + 4 k + b, j, b in [0,4)      codes of row rho_k at K offset 32 c + 8 j + 2 b
+                                                       (low nibble) and the next K (high nibble)
+```
+
+For `H = 768`, `I = 4096` (Mistral 5 Nano) a record has 768 up and 768 down chunks, 3,342,336
+bytes, a multiple of 256, so every record of a 256-byte aligned payload is 256-byte aligned.
+Layout decoding recovers the natural `[rows,K/2]` packed codes (K `2 j` in the low nibble of byte
+`j`, `2 j + 1` in its high nibble) and `[rows,K/32]` scale bytes of each matrix exactly, and
+rejects nonzero padding and scale bytes outside `[2,252]`.
+
+## 9. `raw-bytes-v1`
 
 `raw-bytes-v1` is a required-resource encoding, not a tensor layout. Its enclosing object payload is
 the resource byte string itself:
@@ -372,7 +425,7 @@ trailing padding. The resource object's JSON `bytes` is its exact nonzero length
 returns the complete span unchanged. A model contract assigns a resource name and interprets those
 bytes; the common encoding does not infer that meaning from the name.
 
-## 8. Decode boundary
+## 10. Decode boundary
 
 Layout decoding yields only persistent logical words:
 
@@ -384,6 +437,9 @@ Layout decoding yields only persistent logical words:
 - `raw-bytes-v1` yields the enclosing resource bytes.
 - `row-scale-v1` yields signed E4M3FN code words and exact BF16 row multipliers.
 - `moe-expert-tiles-v1` yields each expert's natural-order gate, up, and down code and E4M3FN
+  scale words.
+- `row-group-scale-v1` yields signed E4M3FN code words and UE8M0 group scale bytes.
+- `moe-expert-tiles-ungated-v1` yields each expert's natural-order up and down E2M1 code and UE8M0
   scale words.
 
 Dequantized values follow the reconstruction rule in `tensor-formats.md`. This document does

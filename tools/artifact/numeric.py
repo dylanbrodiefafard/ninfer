@@ -56,8 +56,40 @@ class ExpertCodeFormat:
     group_size: int
 
 
+@dataclass(frozen=True, slots=True)
+class Mxfp8Format:
+    """E4M3FN weights with one UE8M0 scale byte per K-axis group (OCP MXFP8).
+
+    A scale byte ``s`` is the multiplier ``2^(s - 127)``; only ``scale_min..scale_max`` is admitted.
+    """
+
+    name: str
+    group_size: int
+    scale_min: int
+    scale_max: int
+
+
+@dataclass(frozen=True, slots=True)
+class Mxfp4ExpertFormat:
+    """E2M1 routed-expert codes with one UE8M0 scale byte per K group and no matrix multiplier.
+
+    A scale byte ``s`` is the multiplier ``2^(s - 127)``; only ``scale_min..scale_max`` is admitted.
+    """
+
+    name: str
+    group_size: int
+    scale_min: int
+    scale_max: int
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | ExpertCodeFormat
+    DirectFormat
+    | QuantFormat
+    | Nvfp4Format
+    | Fp8RowFormat
+    | ExpertCodeFormat
+    | Mxfp8Format
+    | Mxfp4ExpertFormat
 )
 
 
@@ -73,6 +105,10 @@ NVFP4 = Nvfp4Format("NVFP4", 16)
 FP8_E4M3FN_ROW_BF16S = Fp8RowFormat("FP8_E4M3FN_ROW_BF16S")
 F3G32_E4M3FN = ExpertCodeFormat("F3G32_E4M3FN", 3, 32)
 E2M1G16_E4M3FN = ExpertCodeFormat("E2M1G16_E4M3FN", 4, 16)
+# [10, 246] is the scale range in which the A16 MXFP8 routes are exact; in [2, 252] every MXFP4
+# value code * 2^(s - 127) is a normal BF16 (or zero).
+FP8_E4M3FN_G32_UE8M0 = Mxfp8Format("FP8_E4M3FN_G32_UE8M0", 32, 10, 246)
+E2M1G32_UE8M0 = Mxfp4ExpertFormat("E2M1G32_UE8M0", 32, 2, 252)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, I32)})
@@ -82,6 +118,8 @@ QUANT_FORMATS = MappingProxyType(
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
 FP8_ROW_FORMATS = MappingProxyType({FP8_E4M3FN_ROW_BF16S.name: FP8_E4M3FN_ROW_BF16S})
 EXPERT_CODE_FORMATS = MappingProxyType({item.name: item for item in (F3G32_E4M3FN, E2M1G16_E4M3FN)})
+MXFP8_FORMATS = MappingProxyType({FP8_E4M3FN_G32_UE8M0.name: FP8_E4M3FN_G32_UE8M0})
+MXFP4_EXPERT_FORMATS = MappingProxyType({E2M1G32_UE8M0.name: E2M1G32_UE8M0})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -89,6 +127,8 @@ NUMERIC_FORMATS = MappingProxyType(
         **NVFP4_FORMATS,
         **FP8_ROW_FORMATS,
         **EXPERT_CODE_FORMATS,
+        **MXFP8_FORMATS,
+        **MXFP4_EXPERT_FORMATS,
     }
 )
 
@@ -165,12 +205,16 @@ __all__ = [
     "BF16",
     "DIRECT_FORMATS",
     "E2M1G16_E4M3FN",
+    "E2M1G32_UE8M0",
     "EXPERT_CODE_FORMATS",
     "F3G32_E4M3FN",
+    "FP8_E4M3FN_G32_UE8M0",
     "FP8_E4M3FN_ROW_BF16S",
     "FP8_ROW_FORMATS",
     "FP32",
     "I32",
+    "MXFP4_EXPERT_FORMATS",
+    "MXFP8_FORMATS",
     "NUMERIC_FORMATS",
     "NVFP4",
     "NVFP4_FORMATS",
@@ -182,6 +226,8 @@ __all__ = [
     "DirectFormat",
     "ExpertCodeFormat",
     "Fp8RowFormat",
+    "Mxfp4ExpertFormat",
+    "Mxfp8Format",
     "NumericFormat",
     "Nvfp4Format",
     "QuantFormat",

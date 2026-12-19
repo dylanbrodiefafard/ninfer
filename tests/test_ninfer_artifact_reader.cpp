@@ -222,6 +222,61 @@ void test_expert_tiles_layout() {
         "expert tiles require 128-multiple widths");
 }
 
+// The Mistral 5 Nano layouts: MXFP8 row-group scales and gate-less MXFP4 expert records, at the
+// target's shapes (docs/maintainer/mistral5-nano-artifact.md).
+void test_mxfp_layouts() {
+    const std::array<std::uint64_t, 2> gdp_output{3072, 1536};
+    const auto mxfp8 =
+        ninfer::artifact::row_group_scale_geometry(NumericFormat::FP8_E4M3FN_G32_UE8M0, gdp_output);
+    if (mxfp8.code_plane_bytes != 3072ULL * 1536ULL ||
+        mxfp8.scale_plane_offset != 3072ULL * 1536ULL ||
+        mxfp8.scale_plane_bytes != 3072ULL * 48ULL ||
+        ninfer::artifact::tensor_encoded_size(StorageLayout::RowGroupScaleV1,
+                                              NumericFormat::FP8_E4M3FN_G32_UE8M0,
+                                              gdp_output) != 3072ULL * 1536ULL + 3072ULL * 48ULL) {
+        throw std::runtime_error("row-group-scale-v1 geometry mismatch");
+    }
+    const std::array<std::uint64_t, 2> gate_decay_beta{1632, 3072};
+    if (ninfer::artifact::row_group_scale_geometry(NumericFormat::FP8_E4M3FN_G32_UE8M0,
+                                                   gate_decay_beta)
+            .scale_plane_bytes != 1632ULL * 96ULL) {
+        throw std::runtime_error("row-group-scale-v1 scale plane mismatch");
+    }
+    const std::array<std::uint64_t, 3> nano{14336, 768, 4096};
+    const auto records =
+        ninfer::artifact::ungated_expert_tiles_geometry(NumericFormat::E2M1G32_UE8M0, nano);
+    if (records.chunk_bytes != 2176 || records.gate_up_chunks != 768 ||
+        records.down_chunks != 768 || records.record_bytes != 3342336 ||
+        records.encoded_bytes != 14336ULL * 3342336ULL) {
+        throw std::runtime_error("moe-expert-tiles-ungated-v1 geometry mismatch");
+    }
+    const std::array<std::uint64_t, 2> ragged{3072, 1056};
+    expect_artifact_error(
+        [&] {
+            (void)ninfer::artifact::tensor_encoded_size(
+                StorageLayout::RowGroupScaleV1, NumericFormat::FP8_E4M3FN_G32_UE8M0, ragged);
+        },
+        "row-group scales require K divisible by 256");
+    expect_artifact_error(
+        [&] {
+            (void)ninfer::artifact::tensor_encoded_size(
+                StorageLayout::RowGroupScaleV1, NumericFormat::FP8_E4M3FN_ROW_BF16S, gdp_output);
+        },
+        "row-scaled FP8 cannot use row-group scales");
+    expect_artifact_error(
+        [&] {
+            (void)ninfer::artifact::tensor_encoded_size(StorageLayout::MoeExpertTilesUngatedV1,
+                                                        NumericFormat::E2M1G16_E4M3FN, nano);
+        },
+        "E2M1G16 cannot use ungated expert tiles");
+    expect_artifact_error(
+        [&] {
+            (void)ninfer::artifact::tensor_encoded_size(StorageLayout::MoeExpertTilesV1,
+                                                        NumericFormat::E2M1G32_UE8M0, nano);
+        },
+        "MXFP4 cannot use gated expert tiles");
+}
+
 void test_normative_fixture() {
     auto fixture = write_fixture(normative_directory(), "valid");
     Reader reader(fixture.path);
@@ -740,6 +795,7 @@ int main() {
         test_registered_sizes();
         test_fp8_row_layout();
         test_expert_tiles_layout();
+        test_mxfp_layouts();
         test_normative_fixture();
         test_common_validation();
         test_selected_row_identity();

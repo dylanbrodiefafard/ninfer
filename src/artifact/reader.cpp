@@ -112,6 +112,8 @@ NumericFormat parse_format(std::string_view name) {
     if (name == "FP8_E4M3FN_ROW_BF16S") { return NumericFormat::FP8_E4M3FN_ROW_BF16S; }
     if (name == "F3G32_E4M3FN") { return NumericFormat::F3G32_E4M3FN; }
     if (name == "E2M1G16_E4M3FN") { return NumericFormat::E2M1G16_E4M3FN; }
+    if (name == "FP8_E4M3FN_G32_UE8M0") { return NumericFormat::FP8_E4M3FN_G32_UE8M0; }
+    if (name == "E2M1G32_UE8M0") { return NumericFormat::E2M1G32_UE8M0; }
     throw ArtifactError("unknown tensor format: " + std::string(name));
 }
 
@@ -121,6 +123,8 @@ StorageLayout parse_layout(std::string_view name) {
     if (name == "blockscale-k16-m128x4-v1") { return StorageLayout::BlockScaleK16M128x4V1; }
     if (name == "row-scale-v1") { return StorageLayout::RowScaleV1; }
     if (name == "moe-expert-tiles-v1") { return StorageLayout::MoeExpertTilesV1; }
+    if (name == "row-group-scale-v1") { return StorageLayout::RowGroupScaleV1; }
+    if (name == "moe-expert-tiles-ungated-v1") { return StorageLayout::MoeExpertTilesUngatedV1; }
     throw ArtifactError("unknown tensor layout: " + std::string(name));
 }
 
@@ -485,7 +489,15 @@ Reader::tensor_content_identity(std::span<const TensorContentSelection> selectio
             ranges.push_back({geometry.scale_plane_offset + first * 2, rows * 2});
             break;
         }
+        case StorageLayout::RowGroupScaleV1: {
+            const auto geometry = row_group_scale_geometry(tensor->format, tensor->shape);
+            ranges.push_back({first * columns, rows * columns});
+            ranges.push_back(
+                {geometry.scale_plane_offset + first * (columns / 32), rows * (columns / 32)});
+            break;
+        }
         case StorageLayout::MoeExpertTilesV1:
+        case StorageLayout::MoeExpertTilesUngatedV1:
             // Rank three; the rank-two row check above already rejected it.
             throw ArtifactError("expert records have no row selection: " + tensor->name);
         }

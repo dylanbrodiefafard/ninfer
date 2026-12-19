@@ -33,6 +33,10 @@ StorageLayout storage_layout_for(NumericFormat format) {
     case NumericFormat::F3G32_E4M3FN:
     case NumericFormat::E2M1G16_E4M3FN:
         return StorageLayout::MoeExpertTilesV1;
+    case NumericFormat::FP8_E4M3FN_G32_UE8M0:
+        return StorageLayout::RowGroupScaleV1;
+    case NumericFormat::E2M1G32_UE8M0:
+        return StorageLayout::MoeExpertTilesUngatedV1;
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -57,8 +61,11 @@ QType qtype_for(NumericFormat format) {
         return QType::NVFP4;
     case NumericFormat::FP8_E4M3FN_ROW_BF16S:
         return QType::FP8_E4M3FN_ROW_BF16S;
+    case NumericFormat::FP8_E4M3FN_G32_UE8M0:
+        return QType::FP8_E4M3FN_G32_UE8M0;
     case NumericFormat::F3G32_E4M3FN:
     case NumericFormat::E2M1G16_E4M3FN:
+    case NumericFormat::E2M1G32_UE8M0:
         throw std::invalid_argument("routed-expert records are not Weight matrices");
     }
     throw std::logic_error("unhandled numeric format");
@@ -156,6 +163,41 @@ Weight row_scale_weight(const MaterializedArtifact& materialized, ObjectHandle h
     return out;
 }
 
+Weight row_group_scale_weight(const MaterializedArtifact& materialized, ObjectHandle handle,
+                              NumericFormat format, std::int32_t rows, std::int32_t columns) {
+    constexpr std::int32_t kGroup            = 32;
+    const std::array<std::uint64_t, 2> shape = {static_cast<std::uint64_t>(rows),
+                                                static_cast<std::uint64_t>(columns)};
+    const RowGroupScaleGeometry geometry     = row_group_scale_geometry(format, shape);
+    const auto* bytes         = static_cast<const std::byte*>(materialized.device_data(handle));
+    const std::int32_t groups = columns / kGroup;
+
+    Weight out{};
+    out.payload         = bytes;
+    out.payload_bytes   = geometry.encoded_bytes;
+    out.qtype           = qtype_for(format);
+    out.layout          = QuantLayout::RowGroupScale;
+    out.group_size      = kGroup;
+    out.qdata           = bytes;
+    out.scales          = bytes + geometry.scale_plane_offset;
+    out.n               = rows;
+    out.k               = columns;
+    out.group           = kGroup;
+    out.scale_dtype     = DType::U8;
+    out.ndim            = 2;
+    out.shape[0]        = rows;
+    out.shape[1]        = columns;
+    out.padded_shape[0] = rows;
+    out.padded_shape[1] = columns;
+    out.scale_ne[0]     = groups;
+    out.scale_ne[1]     = rows;
+    out.scale_nb[0]     = 1;
+    out.scale_nb[1]     = groups;
+    out.scale_nb[2]     = static_cast<std::int64_t>(rows) * groups;
+    out.scale_nb[3]     = out.scale_nb[2];
+    return out;
+}
+
 } // namespace
 
 ObjectHandle bind_tensor(Binder& binder, std::string_view name, NumericFormat format,
@@ -196,7 +238,8 @@ Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandl
         throw std::invalid_argument(
             "materialized_weight: NVFP4 requires target-validated weight and input divisors");
     }
-    if (storage_layout_for(format) == StorageLayout::MoeExpertTilesV1) {
+    if (storage_layout_for(format) == StorageLayout::MoeExpertTilesV1 ||
+        storage_layout_for(format) == StorageLayout::MoeExpertTilesUngatedV1) {
         throw std::invalid_argument("materialized_weight: routed-expert records are not matrices");
     }
     if (storage_layout_for(format) == StorageLayout::ContiguousLeV1) {
@@ -204,6 +247,9 @@ Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandl
     }
     if (storage_layout_for(format) == StorageLayout::RowScaleV1) {
         return row_scale_weight(materialized, handle, format, rows, columns);
+    }
+    if (storage_layout_for(format) == StorageLayout::RowGroupScaleV1) {
+        return row_group_scale_weight(materialized, handle, format, rows, columns);
     }
     return row_split_weight(materialized, handle, format, rows, columns);
 }

@@ -23,6 +23,8 @@ from .numeric import (
     DirectFormat,
     ExpertCodeFormat,
     Fp8RowFormat,
+    Mxfp4ExpertFormat,
+    Mxfp8Format,
     NumericFormat,
     Nvfp4Format,
     QuantFormat,
@@ -103,6 +105,35 @@ class RowScaleGeometry:
     payload_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class RowGroupScaleGeometry:
+    """Byte geometry of ``row-group-scale-v1`` for ``[n, k]``."""
+
+    n: int
+    k: int
+    groups_per_row: int
+    code_plane_bytes: int
+    scale_plane_offset: int
+    scale_plane_bytes: int
+    payload_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class UngatedExpertTilesGeometry:
+    """Byte geometry of ``moe-expert-tiles-ungated-v1`` for ``[experts, hidden, intermediate]``."""
+
+    experts: int
+    hidden: int
+    intermediate: int
+    up_tiles: int
+    up_k_chunks: int
+    down_tiles: int
+    down_k_chunks: int
+    chunk_bytes: int
+    record_bytes: int
+    payload_bytes: int
+
+
 Plane: TypeAlias = bytes | bytearray | memoryview | torch.Tensor
 Payload: TypeAlias = bytes | bytearray | memoryview | torch.Tensor
 
@@ -138,6 +169,16 @@ MOE_EXPERT_TILES_V1 = Layout(
     256,
     frozenset(("F3G32_E4M3FN", "E2M1G16_E4M3FN")),
 )
+ROW_GROUP_SCALE_V1 = Layout(
+    "row-group-scale-v1",
+    256,
+    frozenset(("FP8_E4M3FN_G32_UE8M0",)),
+)
+MOE_EXPERT_TILES_UNGATED_V1 = Layout(
+    "moe-expert-tiles-ungated-v1",
+    256,
+    frozenset(("E2M1G32_UE8M0",)),
+)
 
 LAYOUTS = MappingProxyType(
     {
@@ -148,6 +189,8 @@ LAYOUTS = MappingProxyType(
             BLOCKSCALE_K16_M128X4_V1,
             ROW_SCALE_V1,
             MOE_EXPERT_TILES_V1,
+            ROW_GROUP_SCALE_V1,
+            MOE_EXPERT_TILES_UNGATED_V1,
         )
     }
 )
@@ -283,6 +326,37 @@ def row_scale_geometry(format: str | Fp8RowFormat, shape: Sequence[int]) -> RowS
     )
 
 
+# row-group-scale-v1 requires K to be a multiple of 256, so every row's scale bytes start 8-byte
+# aligned within the scale plane, and the code plane's N*K bytes end on a 256-byte boundary: the
+# scale plane at align_up(N*K, 256) follows the codes without a gap.
+ROW_GROUP_SCALE_K_ALIGNMENT = 256
+
+
+def row_group_scale_geometry(
+    format: str | Mxfp8Format, shape: Sequence[int]
+) -> RowGroupScaleGeometry:
+    spec = _format(format)
+    if not isinstance(spec, Mxfp8Format):
+        raise ValueError("row-group-scale-v1 requires an MXFP8 format")
+    n, k = _shape(shape, rank=2)
+    if k % ROW_GROUP_SCALE_K_ALIGNMENT:
+        raise ValueError(
+            f"row-group-scale-v1 requires K divisible by {ROW_GROUP_SCALE_K_ALIGNMENT}"
+        )
+    code_plane_bytes = n * k
+    scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
+    scale_plane_bytes = n * (k // spec.group_size)
+    return RowGroupScaleGeometry(
+        n=n,
+        k=k,
+        groups_per_row=k // spec.group_size,
+        code_plane_bytes=code_plane_bytes,
+        scale_plane_offset=scale_plane_offset,
+        scale_plane_bytes=scale_plane_bytes,
+        payload_bytes=scale_plane_offset + scale_plane_bytes,
+    )
+
+
 # moe-expert-tiles-v1 chunk geometry. A chunk covers 32 matrix rows and 128 consecutive K; lane
 # L = 4 g + c of a chunk owns rows g + 8 k (k in [0,4)) and K offsets 32 c .. 32 c + 31. A gate|up
 # chunk holds 16 gate rows then the 16 up rows of the same intermediate indices.
@@ -332,6 +406,45 @@ def expert_tiles_geometry(
     )
 
 
+# moe-expert-tiles-ungated-v1 chunk: 128 UE8M0 scale bytes (one per local row and 32 K), then
+# 32 x 128 E2M1 codes, two per byte.
+UNGATED_EXPERT_CHUNK_BYTES = EXPERT_CHUNK_ROWS * EXPERT_CHUNK_K // 32 + (
+    EXPERT_CHUNK_ROWS * EXPERT_CHUNK_K // 2
+)
+_UNGATED_CODE_OFFSET = EXPERT_CHUNK_ROWS * EXPERT_CHUNK_K // 32
+
+
+def ungated_expert_tiles_geometry(
+    format: str | Mxfp4ExpertFormat, shape: Sequence[int]
+) -> UngatedExpertTilesGeometry:
+    spec = _format(format)
+    if not isinstance(spec, Mxfp4ExpertFormat):
+        raise ValueError("moe-expert-tiles-ungated-v1 requires E2M1G32_UE8M0")
+    experts, hidden, intermediate = _shape(shape, rank=3)
+    if hidden % EXPERT_CHUNK_K or intermediate % EXPERT_CHUNK_K:
+        raise ValueError(
+            "moe-expert-tiles-ungated-v1 requires hidden and intermediate divisible by 128"
+        )
+    up_tiles = intermediate // EXPERT_CHUNK_ROWS
+    up_k_chunks = hidden // EXPERT_CHUNK_K
+    down_tiles = hidden // EXPERT_CHUNK_ROWS
+    down_k_chunks = intermediate // EXPERT_CHUNK_K
+    chunks = up_tiles * up_k_chunks + down_tiles * down_k_chunks
+    record_bytes = align_up(chunks * UNGATED_EXPERT_CHUNK_BYTES, PLANE_ALIGNMENT)
+    return UngatedExpertTilesGeometry(
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        up_tiles=up_tiles,
+        up_k_chunks=up_k_chunks,
+        down_tiles=down_tiles,
+        down_k_chunks=down_k_chunks,
+        chunk_bytes=UNGATED_EXPERT_CHUNK_BYTES,
+        record_bytes=record_bytes,
+        payload_bytes=experts * record_bytes,
+    )
+
+
 def encoded_size(
     layout: str | Layout,
     format: str | NumericFormat,
@@ -366,6 +479,14 @@ def encoded_size(
         if not isinstance(numeric_spec, ExpertCodeFormat):
             raise ValueError("moe-expert-tiles-v1 requires an expert code format")
         return expert_tiles_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is ROW_GROUP_SCALE_V1:
+        if not isinstance(numeric_spec, Mxfp8Format):
+            raise ValueError("row-group-scale-v1 requires an MXFP8 format")
+        return row_group_scale_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is MOE_EXPERT_TILES_UNGATED_V1:
+        if not isinstance(numeric_spec, Mxfp4ExpertFormat):
+            raise ValueError("moe-expert-tiles-ungated-v1 requires an MXFP4 expert format")
+        return ungated_expert_tiles_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")
 
 
@@ -520,6 +641,62 @@ def dequantize_fp8_row_scaled(
 
     codes, scales = decode_fp8_row_scaled_words(payload, shape)
     return (codes.view(torch.float8_e4m3fn).float() * scales.float().unsqueeze(1)).to(dtype)
+
+
+def _validate_mxfp8_words(codes: torch.Tensor, scales: torch.Tensor, spec: Mxfp8Format) -> None:
+    if bool(((codes & 0x7F) == 0x7F).any()):
+        raise ValueError("MXFP8 codes must be finite E4M3FN words")
+    if bool(((scales < spec.scale_min) | (scales > spec.scale_max)).any()):
+        raise ValueError(f"MXFP8 scale bytes must lie in [{spec.scale_min}, {spec.scale_max}]")
+
+
+def encode_fp8_row_group_scaled(
+    code_words: torch.Tensor,
+    scale_words: torch.Tensor,
+    shape: Sequence[int],
+) -> bytes:
+    """Encode exact E4M3FN code words and UE8M0 group scale bytes as ``row-group-scale-v1``.
+
+    ``code_words`` is uint8 ``[N, K]``. ``scale_words`` is uint8 ``[N, K / 32]``; column ``g`` of
+    a row scales its codes ``32 g .. 32 g + 31`` by ``2^(s - 127)``. Raises ``ValueError`` on a
+    NaN code or a scale byte outside the format's range.
+    """
+
+    spec = get_format("FP8_E4M3FN_G32_UE8M0")
+    assert isinstance(spec, Mxfp8Format)
+    geometry = row_group_scale_geometry(spec, shape)
+    codes = _exact_uint8_matrix(code_words, (geometry.n, geometry.k), "MXFP8 codes")
+    scales = _exact_uint8_matrix(
+        scale_words, (geometry.n, geometry.groups_per_row), "MXFP8 scale bytes"
+    )
+    _validate_mxfp8_words(codes, scales, spec)
+    payload = bytearray(geometry.payload_bytes)
+    payload[: geometry.code_plane_bytes] = codes.numpy().tobytes()
+    payload[geometry.scale_plane_offset :] = scales.numpy().tobytes()
+    return bytes(payload)
+
+
+def decode_fp8_row_group_scaled_words(
+    payload: Payload,
+    shape: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode exact E4M3FN code words ``[N, K]`` and UE8M0 scale bytes ``[N, K / 32]``.
+
+    Rejects NaN codes and scale bytes outside the format's range.
+    """
+
+    spec = get_format("FP8_E4M3FN_G32_UE8M0")
+    assert isinstance(spec, Mxfp8Format)
+    geometry = row_group_scale_geometry(spec, shape)
+    if _payload_length(payload) != geometry.payload_bytes:
+        raise ValueError(
+            f"MXFP8 payload has {_payload_length(payload)} bytes, expected {geometry.payload_bytes}"
+        )
+    raw = _payload_tensor(payload, torch.device("cpu"))
+    codes = raw[: geometry.code_plane_bytes].clone().reshape(geometry.n, geometry.k)
+    scales = raw[geometry.scale_plane_offset :].clone().reshape(geometry.n, geometry.groups_per_row)
+    _validate_mxfp8_words(codes, scales, spec)
+    return codes, scales
 
 
 def swizzle_nvfp4_scales(natural_scales: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
@@ -1372,45 +1549,214 @@ def decode_expert_tiles_record(
     return words
 
 
+@dataclass(frozen=True, slots=True)
+class Mxfp4MatrixWords:
+    """Natural-order stored words of one MXFP4 routed-expert matrix ``[rows, K]``.
+
+    ``codes`` is uint8 ``[rows, K / 2]``: byte ``j`` of a row holds the E2M1 code of K ``2 j`` in
+    its low nibble and that of K ``2 j + 1`` in its high nibble. ``scales`` is uint8
+    ``[rows, K / 32]`` UE8M0 bytes.
+    """
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class UngatedExpertWords:
+    """One ungated routed expert: up ``[intermediate, hidden]``, down ``[hidden, intermediate]``."""
+
+    up: Mxfp4MatrixWords
+    down: Mxfp4MatrixWords
+
+
+_MXFP4_EXPERT_FORMAT = "E2M1G32_UE8M0"
+
+
+def _check_mxfp4_words(words: Mxfp4MatrixWords, rows: int, columns: int, label: str) -> None:
+    spec = get_format(_MXFP4_EXPERT_FORMAT)
+    assert isinstance(spec, Mxfp4ExpertFormat)
+    code_shape = (rows, columns // 2)
+    if words.codes.dtype != torch.uint8 or tuple(words.codes.shape) != code_shape:
+        raise TypeError(f"{label} codes must be uint8 with shape {code_shape}")
+    scale_shape = (rows, columns // spec.group_size)
+    if words.scales.dtype != torch.uint8 or tuple(words.scales.shape) != scale_shape:
+        raise TypeError(f"{label} scales must be uint8 with shape {scale_shape}")
+    if bool(((words.scales < spec.scale_min) | (words.scales > spec.scale_max)).any()):
+        raise ValueError(
+            f"{label} UE8M0 scale bytes must lie in [{spec.scale_min}, {spec.scale_max}]"
+        )
+
+
+def _ungated_chunks(words: Mxfp4MatrixWords, tiles: int, k_chunks: int) -> torch.Tensor:
+    """The ``[tiles * k_chunks, 2176]`` chunk bytes of one matrix; chunk ``(r, q)`` is row
+    ``r * k_chunks + q``.
+
+    Local row ``rho = g + 8 k`` of tile ``r`` is matrix row ``32 r + rho``, and packed byte
+    ``16 c + 4 j + b`` of chunk ``q`` holds K offsets ``32 c + 8 j + 2 b`` and the next one, so
+    the natural ``(r, k, g, q, c, j, b)`` code order becomes the chunk's ``(r, q, j, g, c, k, b)``
+    and the natural ``(r, k, g, q, c)`` scale order becomes ``(r, q, g, c, k)``: byte ``4 L + k``
+    with lane ``L = 4 g + c`` for a scale, ``128 + 16 (32 j + L) + 4 k + b`` for a code byte.
+    """
+
+    chunks = tiles * k_chunks
+    codes = words.codes.reshape(tiles, 4, 8, k_chunks, 4, 4, 4).permute(0, 3, 5, 2, 4, 1, 6)
+    scales = words.scales.reshape(tiles, 4, 8, k_chunks, 4).permute(0, 3, 2, 4, 1)
+    return torch.cat(
+        (scales.reshape(chunks, _UNGATED_CODE_OFFSET), codes.reshape(chunks, -1)), dim=1
+    )
+
+
+def encode_ungated_expert_tiles_record(
+    words: UngatedExpertWords, hidden: int, intermediate: int
+) -> torch.Tensor:
+    """Encode one ungated routed expert's exact words as a ``moe-expert-tiles-ungated-v1`` record.
+
+    Up chunk ``(r, q)`` is chunk ``r * hidden / 128 + q``; down chunk ``(r, q)`` follows every up
+    chunk at ``r * intermediate / 128 + q``. Returns a contiguous uint8 tensor of
+    ``record_bytes``; record padding is zero. Raises ``ValueError`` on a scale byte outside
+    ``[2, 252]``.
+    """
+
+    geometry = ungated_expert_tiles_geometry(_MXFP4_EXPERT_FORMAT, (1, hidden, intermediate))
+    _check_mxfp4_words(words.up, intermediate, hidden, "up")
+    _check_mxfp4_words(words.down, hidden, intermediate, "down")
+    body = torch.cat(
+        (
+            _ungated_chunks(words.up, geometry.up_tiles, geometry.up_k_chunks),
+            _ungated_chunks(words.down, geometry.down_tiles, geometry.down_k_chunks),
+        )
+    ).reshape(-1)
+    if body.numel() == geometry.record_bytes:
+        return body
+    record = torch.zeros(geometry.record_bytes, dtype=torch.uint8)
+    record[: body.numel()] = body
+    return record
+
+
+@dataclass(frozen=True, slots=True)
+class _UngatedMatrixIndex:
+    code_byte: torch.Tensor  # int64 [rows, K]: the record byte holding each code
+    code_shift: torch.Tensor  # int64 [1, K]: 0 for the low nibble, 4 for the high one
+    scale_byte: torch.Tensor  # int64 [rows, K / 32]: the record byte of each scale
+
+
+def _ungated_matrix_index(first_chunk: int, rows: int, columns: int) -> _UngatedMatrixIndex:
+    """Record byte addresses of every element of a ``[rows, columns]`` matrix, from the layout."""
+
+    row = torch.arange(rows, dtype=torch.int64).reshape(-1, 1)
+    column = torch.arange(columns, dtype=torch.int64).reshape(1, -1)
+    base = (
+        first_chunk
+        + (row // EXPERT_CHUNK_ROWS) * (columns // EXPERT_CHUNK_K)
+        + column // EXPERT_CHUNK_K
+    ) * UNGATED_EXPERT_CHUNK_BYTES
+    rho, kappa = row % EXPERT_CHUNK_ROWS, column % EXPERT_CHUNK_K
+    g, k = rho % 8, rho // 8
+    c, i = kappa // 32, kappa % 32
+    lane = 4 * g + c
+    code_byte = base + _UNGATED_CODE_OFFSET + 16 * (32 * (i // 8) + lane) + 4 * k + (i % 8) // 2
+    scale_byte = base + 4 * lane + k
+    return _UngatedMatrixIndex(code_byte, 4 * (i % 2), scale_byte[:, ::32].contiguous())
+
+
+@lru_cache(maxsize=2)
+def _ungated_record_index(
+    hidden: int, intermediate: int
+) -> tuple[_UngatedMatrixIndex, _UngatedMatrixIndex]:
+    geometry = ungated_expert_tiles_geometry(_MXFP4_EXPERT_FORMAT, (1, hidden, intermediate))
+    down_first = geometry.up_tiles * geometry.up_k_chunks
+    return (
+        _ungated_matrix_index(0, intermediate, hidden),
+        _ungated_matrix_index(down_first, hidden, intermediate),
+    )
+
+
+def _decode_mxfp4_matrix(record: torch.Tensor, index: _UngatedMatrixIndex) -> Mxfp4MatrixWords:
+    nibbles = (record[index.code_byte] >> index.code_shift.to(torch.uint8)) & 0xF
+    return Mxfp4MatrixWords(nibbles[:, 0::2] | (nibbles[:, 1::2] << 4), record[index.scale_byte])
+
+
+def decode_ungated_expert_tiles_record(
+    record: Payload, hidden: int, intermediate: int
+) -> UngatedExpertWords:
+    """Recover the natural-order words of one ``moe-expert-tiles-ungated-v1`` record.
+
+    The decoder addresses every code and scale from the layout formulas, independently of the
+    encoder's tensor reshapes. It rejects nonzero record padding and scale bytes outside
+    ``[2, 252]``.
+    """
+
+    geometry = ungated_expert_tiles_geometry(_MXFP4_EXPERT_FORMAT, (1, hidden, intermediate))
+    if _payload_length(record) != geometry.record_bytes:
+        raise ValueError(
+            f"expert record has {_payload_length(record)} bytes, expected {geometry.record_bytes}"
+        )
+    raw = _payload_tensor(record, torch.device("cpu"))
+    used = (
+        geometry.up_tiles * geometry.up_k_chunks + geometry.down_tiles * geometry.down_k_chunks
+    ) * geometry.chunk_bytes
+    if bool(raw[used:].any()):
+        raise ValueError("expert record padding must be zero")
+    up, down = _ungated_record_index(hidden, intermediate)
+    words = UngatedExpertWords(_decode_mxfp4_matrix(raw, up), _decode_mxfp4_matrix(raw, down))
+    _check_mxfp4_words(words.up, intermediate, hidden, "up")
+    _check_mxfp4_words(words.down, hidden, intermediate, "down")
+    return words
+
+
 __all__ = [
     "BLOCKSCALE_K16_M128X4_V1",
     "CONTIGUOUS_LE_V1",
     "K_ALIGNMENT",
     "LAYOUTS",
+    "MOE_EXPERT_TILES_UNGATED_V1",
     "MOE_EXPERT_TILES_V1",
     "PLANE_ALIGNMENT",
+    "ROW_GROUP_SCALE_V1",
     "ROW_SCALE_V1",
     "ROW_SPLIT_K128_V1",
+    "UNGATED_EXPERT_CHUNK_BYTES",
     "BlockScaleGeometry",
     "ExpertMatrixWords",
     "ExpertRecordWords",
     "ExpertTilesGeometry",
     "Layout",
+    "Mxfp4MatrixWords",
+    "RowGroupScaleGeometry",
     "RowPlanes",
     "RowScaleGeometry",
     "RowSplitGeometry",
+    "UngatedExpertTilesGeometry",
+    "UngatedExpertWords",
     "align_up",
     "assemble_row_planes",
     "block_scale_geometry",
     "decode_direct",
     "decode_expert_tiles_record",
+    "decode_fp8_row_group_scaled_words",
     "decode_fp8_row_scaled_words",
     "decode_nvfp4_words",
     "decode_row_split_codes",
+    "decode_ungated_expert_tiles_record",
     "dequantize_fp8_row_scaled",
     "dequantize_row_split",
     "encode_direct",
     "encode_expert_tiles_record",
+    "encode_fp8_row_group_scaled",
     "encode_fp8_row_scaled",
     "encode_nvfp4",
     "encode_row_split",
+    "encode_ungated_expert_tiles_record",
     "encoded_size",
     "expert_tiles_geometry",
     "gather_row_planes",
     "get_layout",
+    "row_group_scale_geometry",
     "row_scale_geometry",
     "row_split_geometry",
     "split_row_planes",
     "swizzle_nvfp4_scales",
+    "ungated_expert_tiles_geometry",
     "unswizzle_nvfp4_scales",
 ]

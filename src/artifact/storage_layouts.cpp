@@ -86,6 +86,10 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "F3G32_E4M3FN";
     case NumericFormat::E2M1G16_E4M3FN:
         return "E2M1G16_E4M3FN";
+    case NumericFormat::FP8_E4M3FN_G32_UE8M0:
+        return "FP8_E4M3FN_G32_UE8M0";
+    case NumericFormat::E2M1G32_UE8M0:
+        return "E2M1G32_UE8M0";
     }
     return {};
 }
@@ -102,6 +106,10 @@ std::string_view layout_name(StorageLayout layout) noexcept {
         return "row-scale-v1";
     case StorageLayout::MoeExpertTilesV1:
         return "moe-expert-tiles-v1";
+    case StorageLayout::RowGroupScaleV1:
+        return "row-group-scale-v1";
+    case StorageLayout::MoeExpertTilesUngatedV1:
+        return "moe-expert-tiles-ungated-v1";
     }
     return {};
 }
@@ -146,6 +154,12 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
     }
     if (layout == StorageLayout::MoeExpertTilesV1) {
         return expert_tiles_geometry(format, shape).encoded_bytes;
+    }
+    if (layout == StorageLayout::RowGroupScaleV1) {
+        return row_group_scale_geometry(format, shape).encoded_bytes;
+    }
+    if (layout == StorageLayout::MoeExpertTilesUngatedV1) {
+        return ungated_expert_tiles_geometry(format, shape).encoded_bytes;
     }
     throw ArtifactError("unknown tensor layout");
 }
@@ -225,6 +239,32 @@ RowScaleGeometry row_scale_geometry(NumericFormat format, std::span<const std::u
     return out;
 }
 
+RowGroupScaleGeometry row_group_scale_geometry(NumericFormat format,
+                                               std::span<const std::uint64_t> shape) {
+    constexpr std::uint64_t kGroup          = 32;
+    constexpr std::uint64_t kColumnMultiple = 256;
+    if (format != NumericFormat::FP8_E4M3FN_G32_UE8M0) {
+        throw ArtifactError("row-group-scale-v1 requires FP8_E4M3FN_G32_UE8M0");
+    }
+    if (shape.size() != 2 || shape[0] == 0 || shape[1] == 0) {
+        throw ArtifactError("row-group-scale-v1 requires a positive rank-two shape");
+    }
+    if (shape[1] % kColumnMultiple != 0) {
+        throw ArtifactError("row-group-scale-v1 requires K divisible by 256");
+    }
+
+    RowGroupScaleGeometry out;
+    out.rows             = shape[0];
+    out.columns          = shape[1];
+    out.code_plane_bytes = checked_mul(out.rows, out.columns, "MXFP8 element count");
+    out.scale_plane_offset =
+        align_up(out.code_plane_bytes, kTensorAlignment, "MXFP8 scale plane offset");
+    out.scale_plane_bytes = out.code_plane_bytes / kGroup;
+    out.encoded_bytes =
+        checked_add(out.scale_plane_offset, out.scale_plane_bytes, "MXFP8 tensor encoded size");
+    return out;
+}
+
 ExpertTilesGeometry expert_tiles_geometry(NumericFormat format,
                                           std::span<const std::uint64_t> shape) {
     // A chunk covers 32 rows by 128 K: one E4M3FN scale per group, then the codes.
@@ -258,6 +298,39 @@ ExpertTilesGeometry expert_tiles_geometry(NumericFormat format,
     out.chunk_bytes    = chunk_elements / group + chunk_elements * code_bits / 8;
     out.gate_up_chunks = checked_mul(out.intermediate / kGateUpTileRows, out.hidden / kChunkK,
                                      "expert gate|up chunks");
+    out.down_chunks =
+        checked_mul(out.hidden / kChunkRows, out.intermediate / kChunkK, "expert down chunks");
+    const auto chunks = checked_add(out.gate_up_chunks, out.down_chunks, "expert chunks");
+    out.record_bytes  = align_up(checked_mul(chunks, out.chunk_bytes, "expert record bytes"),
+                                 kTensorAlignment, "expert record bytes");
+    out.encoded_bytes = checked_mul(out.experts, out.record_bytes, "expert tensor encoded size");
+    return out;
+}
+
+ExpertTilesGeometry ungated_expert_tiles_geometry(NumericFormat format,
+                                                  std::span<const std::uint64_t> shape) {
+    // A chunk covers 32 rows by 128 K: one UE8M0 scale per row and 32 K, then the E2M1 codes.
+    constexpr std::uint64_t kChunkRows     = 32;
+    constexpr std::uint64_t kChunkK        = 128;
+    constexpr std::uint64_t kChunkElements = kChunkRows * kChunkK;
+    if (format != NumericFormat::E2M1G32_UE8M0) {
+        throw ArtifactError("moe-expert-tiles-ungated-v1 requires E2M1G32_UE8M0");
+    }
+    if (shape.size() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] == 0) {
+        throw ArtifactError("moe-expert-tiles-ungated-v1 requires a positive rank-three shape");
+    }
+    if (shape[1] % kChunkK != 0 || shape[2] % kChunkK != 0) {
+        throw ArtifactError(
+            "moe-expert-tiles-ungated-v1 requires hidden and intermediate divisible by 128");
+    }
+
+    ExpertTilesGeometry out;
+    out.experts      = shape[0];
+    out.hidden       = shape[1];
+    out.intermediate = shape[2];
+    out.chunk_bytes  = kChunkElements / 32 + kChunkElements / 2;
+    out.gate_up_chunks =
+        checked_mul(out.intermediate / kChunkRows, out.hidden / kChunkK, "expert up chunks");
     out.down_chunks =
         checked_mul(out.hidden / kChunkRows, out.intermediate / kChunkK, "expert down chunks");
     const auto chunks = checked_add(out.gate_up_chunks, out.down_chunks, "expert chunks");

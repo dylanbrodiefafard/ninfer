@@ -1,4 +1,5 @@
-"""`moe-expert-tiles-v1` against a scalar encoder written from the layout definition."""
+"""`moe-expert-tiles-v1` and `moe-expert-tiles-ungated-v1` against scalar encoders written from
+the layout definitions."""
 
 from __future__ import annotations
 
@@ -8,10 +9,15 @@ import torch
 from tools.artifact.layouts import (
     ExpertMatrixWords,
     ExpertRecordWords,
+    Mxfp4MatrixWords,
+    UngatedExpertWords,
     decode_expert_tiles_record,
+    decode_ungated_expert_tiles_record,
     encode_expert_tiles_record,
+    encode_ungated_expert_tiles_record,
     encoded_size,
     expert_tiles_geometry,
+    ungated_expert_tiles_geometry,
 )
 
 FORMATS = (("F3G32_E4M3FN", 3, 32), ("E2M1G16_E4M3FN", 4, 16))
@@ -174,3 +180,99 @@ def test_geometry_rejects_untileable_shapes():
         expert_tiles_geometry("E2M1G16_E4M3FN", (1, 2560, 640 + 32))
     with pytest.raises(ValueError):
         expert_tiles_geometry("NVFP4", (1, 2560, 640))
+
+
+# moe-expert-tiles-ungated-v1 (E2M1G32_UE8M0): up [I,H] then down [H,I], 2176-byte chunks.
+
+
+def _random_ungated_words(hidden: int, intermediate: int, seed: int) -> UngatedExpertWords:
+    generator = torch.Generator().manual_seed(seed)
+
+    def matrix(rows: int, columns: int) -> Mxfp4MatrixWords:
+        codes = torch.randint(0, 256, (rows, columns // 2), generator=generator, dtype=torch.uint8)
+        scales = torch.randint(
+            2, 253, (rows, columns // 32), generator=generator, dtype=torch.uint8
+        )
+        return Mxfp4MatrixWords(codes, scales)
+
+    return UngatedExpertWords(matrix(intermediate, hidden), matrix(hidden, intermediate))
+
+
+def _scalar_ungated_record(words: UngatedExpertWords, hidden: int, intermediate: int) -> bytes:
+    """The record built byte by byte from the layout definition, from natural nibble codes."""
+
+    record = bytearray()
+    for matrix, rows, columns in (
+        (words.up, intermediate, hidden),
+        (words.down, hidden, intermediate),
+    ):
+        packed, scales = matrix.codes.tolist(), matrix.scales.tolist()
+
+        def code(row: int, k: int, packed: list[list[int]] = packed) -> int:
+            return (packed[row][k // 2] >> (4 * (k % 2))) & 0xF
+
+        for r in range(rows // 32):
+            for q in range(columns // 128):
+                chunk = bytearray(2176)
+                for lane in range(32):
+                    g, c = lane // 4, lane % 4
+                    for k in range(4):
+                        row = 32 * r + g + 8 * k
+                        chunk[4 * lane + k] = scales[row][4 * q + c]
+                        for j in range(4):
+                            for b in range(4):
+                                kk = 128 * q + 32 * c + 8 * j + 2 * b
+                                chunk[128 + 16 * (32 * j + lane) + 4 * k + b] = code(row, kk) | (
+                                    code(row, kk + 1) << 4
+                                )
+                record += chunk
+    record += bytes(-len(record) % 256)
+    return bytes(record)
+
+
+def test_nano_ungated_geometry():
+    geometry = ungated_expert_tiles_geometry("E2M1G32_UE8M0", (14336, 768, 4096))
+    assert geometry.chunk_bytes == 2176
+    assert (geometry.up_tiles, geometry.up_k_chunks) == (128, 6)
+    assert (geometry.down_tiles, geometry.down_k_chunks) == (24, 32)
+    assert geometry.record_bytes == 3_342_336
+    assert (
+        encoded_size("moe-expert-tiles-ungated-v1", "E2M1G32_UE8M0", (14336, 768, 4096))
+        == 14336 * 3_342_336
+    )
+
+
+def test_ungated_record_matches_scalar_encoder():
+    words = _random_ungated_words(256, 128, seed=11)
+    record = encode_ungated_expert_tiles_record(words, 256, 128)
+    assert bytes(record.tolist()) == _scalar_ungated_record(words, 256, 128)
+
+
+def test_ungated_real_shape_round_trip():
+    words = _random_ungated_words(768, 4096, seed=12)
+    record = encode_ungated_expert_tiles_record(words, 768, 4096)
+    decoded = decode_ungated_expert_tiles_record(memoryview(record.numpy()), 768, 4096)
+    for name in ("up", "down"):
+        assert torch.equal(getattr(decoded, name).codes, getattr(words, name).codes)
+        assert torch.equal(getattr(decoded, name).scales, getattr(words, name).scales)
+
+
+@pytest.mark.parametrize("word", [0, 1, 253, 255])
+def test_ungated_out_of_range_scales_are_rejected(word):
+    words = _random_ungated_words(256, 128, seed=13)
+    words.up.scales[3, 1] = word
+    with pytest.raises(ValueError, match="UE8M0"):
+        encode_ungated_expert_tiles_record(words, 256, 128)
+    record = encode_ungated_expert_tiles_record(_random_ungated_words(256, 128, seed=13), 256, 128)
+    record[4 * 5 + 2] = word  # a scale byte of the first up chunk
+    with pytest.raises(ValueError, match="UE8M0"):
+        decode_ungated_expert_tiles_record(record, 256, 128)
+
+
+def test_ungated_layout_rejects_other_formats_and_shapes():
+    with pytest.raises(ValueError):
+        ungated_expert_tiles_geometry("E2M1G32_UE8M0", (1, 768 + 32, 4096))
+    with pytest.raises(ValueError, match="does not accept"):
+        encoded_size("moe-expert-tiles-ungated-v1", "E2M1G16_E4M3FN", (1, 768, 4096))
+    with pytest.raises(ValueError, match="does not accept"):
+        encoded_size("moe-expert-tiles-v1", "E2M1G32_UE8M0", (1, 768, 4096))

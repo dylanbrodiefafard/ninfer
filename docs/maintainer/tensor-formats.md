@@ -1,13 +1,13 @@
 # NInfer Persistent Tensor Numeric Formats
 
-This reference defines the eleven persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the thirteen persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. Container framing, physical byte layouts, checkpoint
 assignment, kernels, and runtime-state codecs are defined separately.
 
 ## 1. Registered formats
 
-NInfer has exactly eleven persistent numeric tensor formats in five categories.
+NInfer has exactly thirteen persistent numeric tensor formats in five categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -26,22 +26,25 @@ Grouped quantized-wnine formats preserve signed codes plus one scale per logical
 | `Q6G64_F16S` | 6 | 64 | `[-32, 31]` | one binary16 scale/group | 6.25 |
 | `W8G32_F16S` | 8 | 32 | `[-127, 127]` | one binary16 scale/group | 8.50 |
 
-The block-scaled floating-point weight format is:
+The block-scaled floating-point weight formats are:
 
 | Canonical name | Code | K group | Block scale | Global field |
 |---|---|---:|---|---|
 | `NVFP4` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one positive FP32 weight divisor |
+| `FP8_E4M3FN_G32_UE8M0` | E4M3FN, 8 bits/weight | 32 | one UE8M0 byte/group | none (Section 3.6) |
 
 The row-scaled floating-point weight format is `FP8_E4M3FN_ROW_BF16S`: one finite
 signed E4M3FN code per weight and one BF16 multiplier per row (Section 3.4).
 
 The routed-expert FP4 formats store the experts of the Qwen3.8-Flash-Next study store
-(Section 3.5); their per-matrix multiplier and F3 book are separate model-role tensors:
+(Section 3.5), whose per-matrix multiplier and F3 book are separate model-role tensors, and the
+MXFP4 experts of Mistral 5 Nano (Section 3.7):
 
 | Canonical name | Code | K group | Block scale | Matrix field |
 |---|---|---:|---|---|
 | `F3G32_E4M3FN` | 3-bit index into an eight-entry E2M1 book | 32 | one E4M3FN word/group | one FP32 multiplier, one book |
 | `E2M1G16_E4M3FN` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one FP32 multiplier |
+| `E2M1G32_UE8M0` | E2M1, 4 bits/weight | 32 | one UE8M0 byte/group | none |
 
 This is a closed registry, not a template from which arbitrary scalar types, bit widths, and group
 sizes may be constructed. In particular, `FP16`, `I64`, `Q4G32_F16S`, `Q6G128_F16S`, and
@@ -153,8 +156,10 @@ among other things:
 One format may have more than one deliberately supported layout, but every layout must decode to
 exactly the same direct words or logical codes and scales. The currently registered layouts are
 `contiguous-le-v1` for direct words, `row-split-k128-v1` for grouped signed-integer formats, and
-`blockscale-k16-m128x4-v1` for `NVFP4`. Their byte order, plane packing, padding, swizzle, divisor
-placement, and alignment rules belong to the layout registry, not to these eleven numeric formats.
+`blockscale-k16-m128x4-v1` for `NVFP4`, `row-scale-v1` and `row-group-scale-v1` for the FP8
+formats, and `moe-expert-tiles-v1` and `moe-expert-tiles-ungated-v1` for the routed-expert
+formats. Their byte order, plane packing, padding, swizzle, divisor placement, and alignment rules
+belong to the layout registry, not to these thirteen numeric formats.
 
 ### 2.7 Compute profile and kernel support
 
@@ -380,6 +385,43 @@ direct tensors and assigns them to each matrix. The only registered layout is
 The producer copies codes, scales, multipliers, and books from the selected source quantization
 without requantizing or canonicalizing them. The independent decode oracle is the formula above;
 an operator oracle starts from it and the represented public activation.
+
+### 3.6 `FP8_E4M3FN_G32_UE8M0`
+
+The OCP MXFP8 weight format. For a logical matrix `[N,K]` with `K` a multiple of 32, every 1x32
+K-axis group of a row has one UE8M0 scale byte `s[n,g]`, `g = floor(k/32)`, and each element one
+E4M3FN code `c[n,k]` decoded as in Section 3.3:
+
+```text
+W[n,k] = decode_e4m3fn(c[n,k]) * 2^(s[n,g] - 127)
+```
+
+All 254 finite code words are admitted, including both signs of zero; both NaN codes (`0x7f`,
+`0xff`) are forbidden. A UE8M0 byte is an unsigned biased exponent with no sign or fraction.
+Scale bytes are admitted only in `[10, 246]`, the range in which NInfer's A16 MXFP8 routes are
+exact; a producer fails rather than store another. There is no matrix multiplier, activation
+scale, or zero point. The only registered layout is `row-group-scale-v1`.
+
+The checkpoint recipe owns the encoder. The Mistral 5 Nano recipe
+([`mistral5-nano-artifact.md`](mistral5-nano-artifact.md), Section 3) takes the ceil-power-of-two
+scale `s = 127 + ceil(log2(amax / 448))` of each group (`s = 127` for an all-zero group) and the
+round-to-nearest-even code of `clamp(W / 2^(s - 127), +-448)`; where the source checkpoint stores
+a scale, it must equal that rule's. The independent decode oracle is the formula above.
+
+### 3.7 `E2M1G32_UE8M0`
+
+The OCP MXFP4 routed-expert format. For a matrix `[N,K]` with E2M1 code `c[n,k]` (Section 3.3, all
+16 words valid) and UE8M0 scale byte `s[n,g]`, `g = floor(k/32)`:
+
+```text
+W[n,k] = decode_e2m1(c[n,k]) * 2^(s[n,g] - 127)
+```
+
+Scale bytes are admitted only in `[2, 252]`, where every represented value is a normal BF16 value
+or zero. There is no matrix multiplier: an Op that takes per-matrix multipliers receives ones. The
+only registered layout is `moe-expert-tiles-ungated-v1`, in which one tensor holds whole ungated
+experts (up and down matrices). The producer copies codes and scales from the source checkpoint
+without requantizing them.
 
 ## 4. Grouped signed-integer tensor model
 
@@ -731,7 +773,7 @@ meanings defined here.
 
 ## 9. Checkpoint and model boundary
 
-This registry does not say where any of the eleven formats are used. A checkpoint numeric-format
+This registry does not say where any of the thirteen formats are used. A checkpoint numeric-format
 document must separately define, for every persisted source tensor or derived tensor:
 
 - its source checkpoint identity and source tensor or derivation;
