@@ -2135,8 +2135,11 @@ packets, and all per-column absent-add decisions. Address and eligibility tables
 sides can serve a record, not which side did. Durable-only prefill uses durable-owner masks. A
 helper gets only its assigned routes (sentinel/zero for others),
 its own compact map, request/response panels and layer slots, and its own SKIP word when no
-column routes to it. Start both mailbox sequences/watchdogs, launch the hot HIP graph, enqueue
-the primary graph, then launch the cold graph before waiting. Use the qualified one-helper
+column routes to it. Start both mailbox sequences and watchdogs before launching either HIP
+graph. For graph replay, launch Hot, enqueue the primary graph, then launch Cold so its launch
+overlaps the primary's pre-layer work. For eager decode and verification, launch both helpers
+before primary submission: an already submitted Cold acquire can otherwise stall further kernel
+enqueues before the host reaches the Cold launch. Use the qualified one-helper
 import on hot; on cold qualify a compact mapped import at all widths, reusing the approach of
 Flash-Next commit `90488e6a5` if needed to avoid full-width traffic at 48+ columns and multiple
 chipset pollers. The WIP `be0d8cb92` and its device-code changes are not part of S10a. No direct
@@ -2156,8 +2159,8 @@ sub-chunks. Use per-column route masks to omit an absent addition. Column-compac
 it is not part of the baseline. Prefill does not use mirrors. S11a host-tail movement does not
 apply to the pair.
 
-**Failure and settlement.** Before the primary enqueue, a partial start or hot launch failure
-cancels every started round before draining. A cold launch failing after enqueue immediately
+**Failure and settlement.** Before primary submission, a partial start or either helper launch
+failure cancels every started round before draining. A Cold launch failing after enqueue immediately
 aborts its mailbox so outstanding primary acquires do not time out; the caller drains the set.
 Each helper's watchdog covers only its own sequence: finishing one does not disarm the other.
 The host joins both HIP paths before joining the shared CUDA stream; an observed join fault

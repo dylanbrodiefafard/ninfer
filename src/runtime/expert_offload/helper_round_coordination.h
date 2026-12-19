@@ -83,8 +83,8 @@ void prefill(std::span<Helper> helpers, std::span<const std::uint32_t> requests,
     if (!active.empty()) { finish(active, std::span<const std::size_t>(roles).first(count)); }
 }
 
-// The hot graph launches before shared primary work; the cold graph launches after its enqueue.
-// A cold launch failure must abort the missing response before the caller drains the round.
+// Before primary submission there are no primary acquires to release. After submission, abort
+// the helper that failed to launch so its outstanding acquires can drain.
 enum class LaunchBoundary { BeforePrimary, AfterPrimary };
 
 template <class Helper, class Launch>

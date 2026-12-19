@@ -405,7 +405,8 @@ void ExpertHelperSet::qualify_aliases(const HipSharedHostRegistration& registrat
     hot().bind_device();
 }
 
-void ExpertHelperSet::begin_round(std::int32_t rows, std::int32_t width, HelperRoundSplit split) {
+void ExpertHelperSet::begin_round(std::int32_t rows, std::int32_t width, HelperRoundSplit split,
+                                  ColdLaunch cold) {
     const auto helpers = std::span(helpers_).first(count_);
     helper_round::start_all(helpers, [&](std::size_t index) {
         check_start_fault(index);
@@ -413,6 +414,12 @@ void ExpertHelperSet::begin_round(std::int32_t rows, std::int32_t width, HelperR
     });
     helper_round::launch(helpers, kHot, helper_round::LaunchBoundary::BeforePrimary,
                          [&] { launch_checked(kHot); });
+    if (cold == ColdLaunch::BeforePrimary && count_ == kMaxExpertHelpers) {
+        helper_round::launch(helpers, kCold, helper_round::LaunchBoundary::BeforePrimary, [&] {
+            launch_checked(kCold);
+            hot().bind_device();
+        });
+    }
 }
 
 void ExpertHelperSet::launch_cold_round() {

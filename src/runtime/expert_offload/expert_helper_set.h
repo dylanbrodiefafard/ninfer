@@ -193,18 +193,17 @@ public:
     // published or at its own join, so neither helper's completion ends the other's deadline.
     // Only the set acts across helpers, through the failure rules below.
     //
-    // begin_round, before the 5090's first round graph (graph A): starts every helper's decode or
-    // verification round in role order (ExpertHelper::start_round), then launches the hot
-    // helper's HIP graph. If a start throws (a poisoned mailbox, the sequence limit) or the hot
-    // launch throws, every started round is cancelled and drained before the exception
-    // propagates, so the round fails before the 5090 has enqueued any of its work.
-    void begin_round(std::int32_t rows, std::int32_t width, HelperRoundSplit split);
-    // After graph A: launches the cold helper's HIP graph, whose first request graph A publishes
-    // after its pre-layer work, so the launch leaves the host's critical path; a no-op with one
-    // helper. If the launch throws, the cold round is aborted at once (ExpertHostAbort::Runtime),
-    // so graph A's cold acquires drain instead of waiting out their layer deadline, and the
-    // exception propagates; the caller then drains the set (cancel_and_drain), which leaves the
-    // cold helper poisoned.
+    enum class ColdLaunch : std::uint8_t { BeforePrimary, AfterPrimary };
+    // Before primary round submission: starts every mailbox in role order, then launches Hot
+    // and, with BeforePrimary, Cold. A start or launch failure cancels and drains every started
+    // round before propagating. A successful start leaves Hot's device current.
+    void begin_round(std::int32_t rows, std::int32_t width, HelperRoundSplit split,
+                     ColdLaunch cold = ColdLaunch::AfterPrimary);
+    // Only for AfterPrimary: launches Cold once after primary submission; a no-op with one
+    // helper. A primary graph can overlap the launch with work before it publishes its first
+    // request. If the launch throws, Cold's mailbox is aborted immediately so outstanding
+    // primary acquires can drain. The caller then cancels and drains the set. Success leaves
+    // Hot's device current.
     void launch_cold_round();
     // Starts, enqueues and settles a DMA prefill round. Zero requests excludes that role; the
     // enqueue still runs when neither participates. Exceptions after start abort every active

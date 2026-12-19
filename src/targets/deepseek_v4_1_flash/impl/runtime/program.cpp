@@ -1129,7 +1129,12 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
         helpers_->check_failure();
         try {
             namespace eo = runtime::expert_offload;
-            helpers_->begin_round(rows, width, eo::HelperRoundSplit::Whole);
+            // Eager submission can stall behind an already enqueued Cold acquire. A primary
+            // graph needs only one launch, so its pre-layer work can overlap the Cold launch.
+            using ColdLaunch = eo::ExpertHelperSet::ColdLaunch;
+            const bool eager = options_.execution == DecodeExecution::Eager;
+            helpers_->begin_round(rows, width, eo::HelperRoundSplit::Whole,
+                                  eager ? ColdLaunch::BeforePrimary : ColdLaunch::AfterPrimary);
             const bool measure     = round_timing_ && round_timing_->begin();
             const bool pair_sample = pair_copy_ && pair_copy_->sample_round();
             forward();
@@ -1137,7 +1142,7 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
             if (measure) {
                 round_timing_->enqueue_readback(*forward_, rows * width, device_.stream);
             }
-            helpers_->launch_cold_round();
+            if (!eager) { helpers_->launch_cold_round(); }
             helpers_->finish_round();
             if (pair_copy_) { pair_copy_->note_round({.rows = rows, .width = width}, pair_sample); }
             if (measure) {
