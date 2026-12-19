@@ -16,7 +16,91 @@ from max_gpu import admission, sentinel_comparison
 from max_inputs import open_packed_snapshot
 from max_profile import predecessor, predecessor_verdict
 
-from tools.artifact.container import ArtifactIdentity, ResourceSpec, write_artifact
+from tools.artifact.container import (
+    Artifact,
+    ArtifactIdentity,
+    ResourceSpec,
+    TensorSpec,
+    write_artifact,
+)
+
+
+def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
+    pytest.importorskip("conversion")
+    import max_pack
+    from stage1_kl_weights import PackedWeights
+
+    from tools.convert.deepseek_v4_1_flash import pack_1214_delta as delta
+
+    name = delta.EMBEDDING_NAME
+    shape = (3, 256)
+    q5 = TensorSpec(name, shape, "GGML_Q5_K", "ggml-block-rows-v1")
+    bf16 = TensorSpec(name, shape, "BF16", "contiguous-le-v1")
+    other = TensorSpec("text/output_norm", (256,), "FP32", "contiguous-le-v1")
+    vocab = ResourceSpec("frontend/bpe_vocabulary.json", "raw-bytes-v1", 2)
+    identity = ArtifactIdentity("deepseek-v4.1-flash", "gsq-rco-coder")
+    q5_bytes = bytes(3 * 176)
+    other_bytes = bytes(range(256)) * 4
+    source_words = np.arange(768, dtype="<u2").reshape(shape) + 0x8000
+    source_desc = SimpleNamespace(dtype="BF16", shape=shape, mmap_bytes=lambda: source_words)
+    source = SimpleNamespace(descriptor=lambda key: {"embed.weight": source_desc}[key])
+    base_path, output, freeze, verdict = (tmp_path / s for s in ("base", "c2", "freeze", "verdict"))
+    write_artifact(base_path, identity, [(vocab, b"{}"), (q5, q5_bytes), (other, other_bytes)])
+    freeze.write_bytes(b"sealed collection inputs")
+    monkeypatch.setattr(delta, "BF16_EMBEDDING", bf16)
+    monkeypatch.setattr(max_pack, "BF16_EMBEDDING", bf16)
+    monkeypatch.setattr(max_pack, "Q5K_EMBEDDING", q5)
+    monkeypatch.setattr(delta, "core_keep", lambda _: [])
+    monkeypatch.setattr(delta, "base_specs", lambda _: [vocab, q5, other])
+    with Artifact.open(base_path) as base:
+        delta.assemble(
+            Namespace(source_bf16_embedding=True, hot_mirror_min_bytes=0),
+            base,
+            source,
+            None,
+            [],
+            output,
+            delta.DECOMP,
+            None,
+            [],
+        )
+        max_pack.check_packed_embedding(base, freeze, verdict, source_bf16=False)
+        verdict.write_bytes(b"{}")
+        with pytest.raises(RuntimeError, match="expected packed source BF16"):
+            max_pack.check_packed_embedding(base, freeze, verdict, source_bf16=True)
+    source_raw = source_words.tobytes()
+    max_leak.write_seal(
+        verdict,
+        dict(
+            status="PASS",
+            freeze_sha256=hashlib.sha256(freeze.read_bytes()).hexdigest(),
+            embedding=dict(
+                format="BF16", bytes=len(source_raw), sha256=hashlib.sha256(source_raw).hexdigest()
+            ),
+        ),
+    )
+    with Artifact.open(output) as candidate:
+        assert bytes(candidate.payload(name)) == source_raw
+        assert bytes(candidate.payload(other.name)) == other_bytes
+        # The qualification bridge reads these same packed rows, not source or Q5_K rows.
+        ids = np.array([2, 0, 2, 1])
+        actual = PackedWeights(candidate, None, [], delta.DECOMP).rows(
+            "token_embd.weight", ids, "cpu"
+        )
+        np.testing.assert_array_equal(
+            actual.numpy().view("<u4"), source_words[ids].astype("<u4") << 16
+        )
+        max_pack.check_packed_embedding(candidate, freeze, verdict, source_bf16=True)
+        with pytest.raises(RuntimeError, match="expected inherited Q5_K"):
+            max_pack.check_packed_embedding(candidate, freeze, verdict, source_bf16=False)
+        with pytest.raises(RuntimeError, match="differs from the pack seal"):
+            altered = tmp_path / "altered"
+            write_artifact(altered, identity, [(bf16, source_raw[::-1])])
+            with Artifact.open(altered) as tampered:
+                max_pack.check_packed_embedding(tampered, freeze, verdict, source_bf16=True)
+        freeze.write_bytes(b"altered collection inputs")
+        with pytest.raises(RuntimeError, match="differs from the pack seal"):
+            max_pack.check_packed_embedding(candidate, freeze, verdict, source_bf16=True)
 
 
 def test_confirmation_requires_collapse_only_in_the_minus_arm():
@@ -317,7 +401,13 @@ def test_numerics_worker_seals_only_the_tested_artifact(tmp_path, monkeypatch, r
             artifact.with_suffix(".replacement").replace(artifact)
 
     monkeypatch.setattr(max_gpu, "numeric", numeric)
-    args = Namespace(image_id="sha256:" + "b" * 64, engram="engram", prod_kv=1, cal1_kv=1)
+    args = Namespace(
+        image_id="sha256:" + "b" * 64,
+        engram="engram",
+        prod_kv=1,
+        cal1_kv=1,
+        source_bf16_embedding=False,
+    )
     receipt = tmp_path / "tested-inputs.json"
     if replace:
         with pytest.raises(RuntimeError, match="artifact changed during numerics"):

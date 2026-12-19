@@ -3,8 +3,8 @@
 #include "ops/common/ggml_q5k.cuh"
 #include "ops/common/math.h"
 
-// ninfer::ops - embedding kernels. Dense copies BF16 rows; quantized variants decode only the
-// selected rows into contiguous BF16 output columns.
+// ninfer::ops - embedding kernels. Only the selected rows are copied, widened or decoded into
+// contiguous output columns.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -70,6 +70,27 @@ __global__ void embed_gather_dense_kernel(const std::int32_t* ids, const __nv_bf
         const std::int32_t t = static_cast<std::int32_t>(i / d);
         const std::int32_t k = static_cast<std::int32_t>(i - static_cast<std::int64_t>(t) * d);
         out[i]               = table[static_cast<std::int64_t>(ids[t]) * d + k];
+    }
+}
+
+// One block per token and eight consecutive BF16 words per thread. The 16-byte loads coalesce
+// reads from mapped host memory. Widening by zero extension of the significand is exact for
+// every bit pattern, including signed zero and NaN payloads. No shared memory or barriers.
+// Both planes must be 16-byte aligned, and D must be a multiple of eight.
+template <int D>
+__global__ void embed_gather_dense_f32_kernel(const std::int32_t* ids, const std::uint16_t* table,
+                                              float* out) {
+    static_assert(D % 8 == 0);
+    const auto token = static_cast<std::int32_t>(blockIdx.x);
+    const auto* row =
+        reinterpret_cast<const uint4*>(table + static_cast<std::int64_t>(ids[token]) * D);
+    auto* column = reinterpret_cast<uint4*>(out + static_cast<std::int64_t>(token) * D);
+    for (unsigned int i = threadIdx.x; i < D / 8; i += blockDim.x) {
+        const uint4 packed = row[i];
+        column[2 * i]      = make_uint4(packed.x << 16U, packed.x & 0xffff0000U, packed.y << 16U,
+                                        packed.y & 0xffff0000U);
+        column[2 * i + 1]  = make_uint4(packed.z << 16U, packed.z & 0xffff0000U, packed.w << 16U,
+                                        packed.w & 0xffff0000U);
     }
 }
 

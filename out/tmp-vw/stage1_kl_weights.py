@@ -37,6 +37,11 @@ class PackedWeights:
     def rows(self, name, rows, device):
         obj = self.artifact.find(self.names[name])
         with self.artifact.payload(obj) as raw:
+            if obj.format == "BF16":
+                selected = np.frombuffer(raw, "<i2").reshape(obj.shape)[rows].copy()
+                return torch.from_numpy(selected).view(torch.bfloat16).to(device, torch.float32)
+            if obj.format != "GGML_Q5_K":
+                raise ValueError(f"unhandled KL row encoding: {obj.name}")
             encoded = np.frombuffer(raw, np.uint8).reshape(obj.shape[0], -1)[rows].copy()
         return torch.from_numpy(codecs.decode("Q5_K", encoded).reshape(-1, obj.shape[-1])).to(
             device

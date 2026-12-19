@@ -25,7 +25,7 @@ from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import (
 
 from .append_dspark import inventory as dspark_inventory
 from .convert import check_block_scales, gate_up_lane_plane
-from .inventory import EXPERTS, HIDDEN, INTERMEDIATE
+from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, VOCAB
 from .pack_1214 import LLAMA, PIN, Q, Source, convert_layer, layer_spec, write
 from .profiles import (
     CODE,
@@ -46,6 +46,17 @@ from .profiles import (
 from .profiles import (
     native_ids as packed_native_ids,
 )
+
+EMBEDDING_NAME = "text/token_embedding"
+SOURCE_EMBEDDING = "embed.weight"
+BF16_EMBEDDING = TensorSpec(EMBEDDING_NAME, (VOCAB, HIDDEN), "BF16", CONTIGUOUS)
+
+
+def source_embedding_descriptor(source):
+    desc = source.descriptor(SOURCE_EMBEDDING)
+    if desc.dtype != "BF16" or tuple(desc.shape) != BF16_EMBEDDING.shape:
+        raise ValueError(f"{SOURCE_EMBEDDING}: expected source BF16 {BF16_EMBEDDING.shape}")
+    return desc
 
 
 def audited_row_count(args, keep, imatrix, *, native_path=None):
@@ -313,6 +324,10 @@ def assemble(args, base, native, reader, keep, output, profile, recipe, native_k
     work = output.parent
     core = core_keep(base)
     existing = base_specs(base)
+    embedding = None
+    if args.source_bf16_embedding:
+        embedding = source_embedding_descriptor(native)
+        existing = [BF16_EMBEDDING if s.name == EMBEDDING_NAME else s for s in existing]
     existing_names = {spec.name for spec in existing}
     new = []
     if profile == DECOMP:
@@ -335,8 +350,11 @@ def assemble(args, base, native, reader, keep, output, profile, recipe, native_k
         selections.append((extra, iq, native_ids, rows, layer_specs, importance))
     with ArtifactWriter(output, base.identity, existing + new) as writer:
         for spec in existing:
-            with base.payload(spec.name) as payload:
-                writer.write(spec.name, chunks(payload))
+            if embedding is not None and spec.name == EMBEDDING_NAME:
+                writer.write(spec.name, chunks(memoryview(embedding.mmap_bytes()).cast("B")))
+            else:
+                with base.payload(spec.name) as payload:
+                    writer.write(spec.name, chunks(payload))
         if profile == DECOMP:
             writer.write(DECOMP_MIRROR_FLOOR, args.hot_mirror_min_bytes.to_bytes(8, "little"))
         for layer, (ids, (extra, iq, native_ids, rows, layer_specs, importance)) in enumerate(
@@ -414,6 +432,9 @@ def main():
     parser.add_argument("--native-keep", type=Path, help="40-row selected source MXFP4 overlay")
     parser.add_argument("--freeze", type=Path, help="sealed decomp campaign inputs")
     parser.add_argument(
+        "--source-bf16-embedding", action="store_true", help="replace the shared token embedding"
+    )
+    parser.add_argument(
         "--iq2-control", type=Path, help="diagnostic-only IQ2_XS copies of the overlay"
     )
     parser.add_argument("--quantizer", type=Path, default=LLAMA / "build-cpu/bin/llama-quantize")
@@ -425,8 +446,9 @@ def main():
             or args.native_keep is not None
             or args.iq2_control
             or args.freeze
+            or args.source_bf16_embedding
         ):
-            parser.error("code does not select a Hot mirror floor or native overlay")
+            parser.error("code does not select a Hot mirror floor or source-precision tensors")
     elif (
         not (args.freeze and args.native_keep)
         or args.hot_mirror_min_bytes is None

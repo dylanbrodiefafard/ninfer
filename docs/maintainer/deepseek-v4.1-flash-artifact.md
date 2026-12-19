@@ -128,7 +128,7 @@ are frontend code.
 
 | Name | Shape | Format | Source |
 |---|---|---|---|
-| `text/token_embedding` | `[129280, 5120]` | `GGML_Q5_K` | `token_embd.weight` |
+| `text/token_embedding` | `[129280, 5120]` | `GGML_Q5_K` or `BF16` | GGUF `token_embd.weight` or checkpoint `embed.weight`, respectively |
 | `text/output_norm` | `[5120]` | `FP32` | `output_norm.weight` |
 | `text/head` | `[129280, 5120]` | `GGML_Q5_K` | `output.weight` |
 | `text/engram/token_map` | `[129280]` | `I32` | `deepseek41.engram.token_map` |
@@ -136,6 +136,13 @@ are frontend code.
 | `text/engram/head_sizes` | `[2, 24, 2]` | `I32` | `deepseek41.ple.head_vocab_sizes` (layer, column `(n - 2) * 8 + h`, int64 word) |
 | `text/engram/head_offsets` | `[2, 24, 2]` | `I32` | `deepseek41.ple.head_offsets`, absolute rows of the concatenated table |
 | `text/routed_experts/kept_experts` | `[40, 192]` | `I32` | the kept-experts JSON: base expert id of GGUF expert `j` in layer `L` |
+
+The GGUF and production cal1 artifacts store Q5_K embedding rows. The 1214 max pack can use
+`--source-bf16-embedding` to store exact checkpoint BF16 words in `contiguous-le-v1`, in place of
+only the embedding. All profiles in that artifact share the table; neither the output head nor
+any DSpark object changes. In either format the embedding resides in device-mapped pinned host
+memory and the gather produces FP32 columns. BF16 widening is exact and costs 868,761,600 bytes
+of additional pinned host memory, not VRAM.
 
 The converter checks that the multipliers are odd and at most `(2^63 - 1) / 99,092` (so every hash
 product fits int64), that the head offsets are the prefix sums of the head sizes, that the two

@@ -419,11 +419,17 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
     }
     artifact::Binder binder(reader);
     BoundModel bound;
-    bound.vocabulary = artifact::bind_raw_resource(binder, kVocabulary);
-    bound.embedding  = WeightPlan{
-        artifact::bind_tensor(binder, "text/token_embedding", NumericFormat::GGML_Q5_K,
-                              {u64(kVocab), u64(kHidden)}, artifact::TensorPlacement::MappedHost),
-        NumericFormat::GGML_Q5_K, kVocab, kHidden};
+    bound.vocabulary                          = artifact::bind_raw_resource(binder, kVocabulary);
+    constexpr std::string_view embedding_name = "text/token_embedding";
+    const auto* embedding = std::get_if<artifact::TensorDescriptor>(binder.find(embedding_name));
+    if (embedding == nullptr || (embedding->format != NumericFormat::BF16 &&
+                                 embedding->format != NumericFormat::GGML_Q5_K)) {
+        throw artifact::ArtifactError("text/token_embedding: expected BF16 or GGML_Q5_K tensor");
+    }
+    bound.embedding   = WeightPlan{artifact::bind_tensor(binder, embedding_name, embedding->format,
+                                                         {u64(kVocab), u64(kHidden)},
+                                                         artifact::TensorPlacement::MappedHost),
+                                   embedding->format, kVocab, kHidden};
     bound.output_norm = bind_vector(binder, "text/output_norm", NumericFormat::FP32, kHidden);
     bound.head        = bind_weight(binder, "text/head", NumericFormat::GGML_Q5_K, kVocab, kHidden);
 

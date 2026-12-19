@@ -104,7 +104,7 @@ struct DsparkWeights {
 };
 
 struct ModelView {
-    Weight embedding;   // GGML_Q5_K [129280, 5120], mapped host
+    Weight embedding;   // GGML_Q5_K or BF16 [129280, 5120], mapped host
     Tensor output_norm; // FP32 [5120]
     Weight head;        // GGML_Q5_K [129280, 5120]
     std::array<LayerWeights, kLayers> layers;

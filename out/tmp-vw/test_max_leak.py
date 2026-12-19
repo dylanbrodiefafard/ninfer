@@ -192,6 +192,7 @@ def test_leak_worker_checks_mounted_artifact_at_visit_boundaries(tmp_path, monke
         image_id=EXECUTABLE["image_id"],
         binding_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
     )
+    monkeypatch.setattr(gpu.gpu, "BUILD", Path(EXECUTABLE["build_dir"]))
     monkeypatch.setattr(gpu.gpu, "SUPER", str(artifact))
     monkeypatch.setattr(gpu.gpu, "PORT", 0)
     monkeypatch.setattr(gpu, "server_sha256", lambda: EXECUTABLE["server_sha256"])

@@ -88,7 +88,7 @@ quantizer threads. For a CPU-only preflight, use `--dry-run`, pass the unprotect
 inputs and ablation options. For a standalone required 4a dry run without campaign receipts,
 pass `--allow-before-leak`. This tests prerequisites, not protection or hardware admission.
 
-## Candidate 2: protect the four precursor records
+## Candidate 2: protect the four precursor records and the token embedding
 
 `max-1214-protected-02` keeps all 207 candidate-1 native records and promotes L8/E237,
 L10/E102, L10/E278 and L39/E182 from the IQ core. The channel-2455 evidence in
@@ -98,13 +98,18 @@ The four promotions add 75,202,560 B of native payload and cost 38,522,880 B net
 replaced active IQ records. The same fit drops four low-ranked discretionary IQ extras:
 L10/E200, L13/E239, L17/E342 and L37/E107. The result has 211 native records, 1,698 extras
 relative to cal1, 21 wide layers and 82,386,708,480 B of durable routed weights, leaving
-2,488,320 B below the ceiling. The Hot mirror floor remains zero.
+2,488,320 B below the ceiling. The Hot mirror floor remains zero. Step 2 selects
+`--source-bf16-embedding` automatically for this campaign. The entire 129,280 × 5,120 table
+is copied from the source checkpoint without conversion. It replaces only `text/token_embedding`, adding 868,761,600 B of mapped pinned host
+storage and no VRAM. The step 2 PASS receipt binds the BF16 bytes to the frozen inputs, and
+steps 3, 4b and 4a verify that binding. Candidate 1 keeps its Q5_K table and verdict format.
 
 Reuse the completed step 0 screen only. Candidate 1 had 6,082,560 B of routed slack, so keeping
 its ordered router is not affordable. The four drops had 8,198 / 5,611 / 7,201 / 6,130 counted
 route hits, respectively, in candidate 1's sealed collection. They affect the native forward
 that generated the imatrix; remapping archived rows would not reconstruct it. Candidate 2
-requires its own GPU collection. The existing exact-keep and overlay seals are unchanged.
+requires its own GPU collection. The embedding choice is made after collection and does not
+invalidate a completed candidate-2 step 1. The exact-keep and overlay seals are unchanged.
 
 The CPU freeze is staged in this worktree, with no step 1 verdict. The following sets the launch
 variables and shows how to recreate the inputs from the approved step 0 screen and verdict:
@@ -116,7 +121,7 @@ export CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES=
 p=$HOME/ai/deepseek-1214-calib/private
 id=max-1214-protected-02
 keep=$p/turnctl-keeps/s-fill-protected.json
-image=local/ninfer-maxprofile:gdb
+image=local/ninfer-maxprofile-c2:gdb
 parent=../deepseek-1214-maxprofile/out/tmp-vw/runs/max-max-1214-protected-01
 run=out/tmp-vw/runs/max-$id
 inputs=$p/max-profile-inputs-$id
@@ -145,7 +150,12 @@ present but defer unavailable predecessor evidence. For an offline 4a dry run on
 `--allow-before-leak`.
 
 Run the following in order when the corresponding slot is approved. Start pack only after
-candidate 2's own step 1 PASS. No build is required for the Python-only freeze change.
+candidate 2's own step 1 PASS; do not rerun a completed collection for this storage choice.
+The c2 GDB image uses `Dockerfile.maxprofile` and mounts the c2 binaries from
+`ninfer-dylan-varwidth-build` at `/build/deepseek-1214-max-c2`. Step 3 compares the two binaries
+on the same production Q5_K artifact for bit identity, and tests the BF16 gather separately.
+The other packed-artifact checks, including both live expert-profile arms, use the shared BF16
+table in the c2 superset.
 
 ```bash
 nice -n 19 out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" --native-keep "$native" "$id"
@@ -196,7 +206,9 @@ reused. Independent sessions with no release score are skipped, but scored sessi
 whole causal prefixes.
 
 **Production identity scope:** Compare incumbent `2502f9a8b` plus cal1 DSpark against this build
-explicitly selecting cal1, full and replay, greedy fixed K4. Capture the exact live 7,680-byte
+in full and replay, greedy fixed K4. For the Q5_K superset, explicitly select cal1. For c2,
+use the unprofiled production Q5_K artifact on both binaries to hold the embedding fixed.
+Capture the exact live 7,680-byte
 owner map and both 960-byte mirror maps; require both stocked placement and live DSpark verify
 rounds on both requests, and byte-identical published IDs and serialized log probabilities. This
 proves served identity under matching stocked maps, **not** that a particular verification packet

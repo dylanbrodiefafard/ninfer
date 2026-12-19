@@ -11,10 +11,12 @@ namespace ninfer::ops {
  *
  *   ideal[d,t] = dequantize(table)[ids[t],d].
  *
- * `ids` is contiguous I32 [T], `out` is contiguous BF16 [D,T] (FP32 for a GGML_Q5_K table), and
- * every id is in [0,vocab). `table` has logical shape [vocab,D] and is contiguous BF16_CTRL,
- * W8G32_F16S RowSplit, FP8_E4M3FN_ROW_BF16S RowScale, or GGML_Q5_K Contiguous. Dense BF16 values
- * are copied bit-exactly. A GGML_Q5_K table is `[129280,5120]` with a 16-byte-aligned plane in
+ * `ids` is contiguous I32 [T], `out` is contiguous [D,T], and every id is in [0,vocab). `table`
+ * has logical shape [vocab,D] and is contiguous BF16_CTRL, W8G32_F16S RowSplit,
+ * FP8_E4M3FN_ROW_BF16S RowScale, or GGML_Q5_K Contiguous. Dense BF16 values are copied bit-exactly
+ * to BF16 output, or widened exactly to FP32 for D=5120 with 16-byte-aligned input and output
+ * rows. The BF16 table may live in device or mapped pinned host memory. W8 and FP8 output is BF16.
+ * A GGML_Q5_K table is `[129280,5120]` with a 16-byte-aligned plane in
  * device memory or mapped pinned host memory (each row is read once, as whole 16-byte words); its
  * FP32 output is the normative weight value, the FP32 rounding of (d sc) q - (dmin m), and compares
  * exactly. For quantized tables, the oracle independently decodes each code and multiplies it

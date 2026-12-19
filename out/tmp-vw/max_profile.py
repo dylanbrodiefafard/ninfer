@@ -42,6 +42,9 @@ from stage1 import (
 )
 
 BUILD = "/build/deepseek-1214-maxprofile"
+C2_BUILD = "/build/deepseek-1214-max-c2"
+C2_CAMPAIGN = "max-max-1214-protected-02"
+C2_IMAGE = "local/ninfer-maxprofile-c2:gdb"
 TURNCTL = WT.with_name("deepseek-1214-turnctl")
 PROD = ROOT / "models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-cal1-dspark.ninfer"
 ESTIMATES = (1800, 10_800, 21_600, 10_800, 21_600, leak.CAMPAIGN_ESTIMATE)
@@ -84,6 +87,14 @@ def pack_options(work, keep, protected):
     ]
 
 
+def source_bf16_embedding(work):
+    return work.parent.name == C2_CAMPAIGN
+
+
+def build_dir(work):
+    return C2_BUILD if source_bf16_embedding(work) else BUILD
+
+
 def step_name(step, attempt, *, speed_only=False):
     name = "step4-speed" if speed_only else MODE[step]
     return name if attempt == 1 else f"{name}-attempt-{attempt}"
@@ -111,7 +122,7 @@ def numerics_receipt(work, args):
         re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"])
         and re.fullmatch(r"[0-9a-f]{64}", executable["server_sha256"])
         and re.fullmatch(r"sha256:[0-9a-f]{64}", executable["image_id"])
-        and executable["build_dir"] == BUILD,
+        and executable["build_dir"] == build_dir(work),
         "invalid step 3 input identity",
     )
     return dict(
@@ -148,6 +159,8 @@ def predecessor(work, args):
     if previous.is_file():
         if args.step >= 4:
             numerics_receipt(work, args)
+        elif args.step == 3 and source_bf16_embedding(work):
+            pass_receipt(previous.read_bytes())
         else:
             require(previous.read_bytes() == b"PASS\n", "predecessor did not PASS")
         print(f"Predecessor PASS: {previous.parent.name}")
@@ -190,20 +203,24 @@ def container(args, work, live, *, image_id=None, timing=False):
                 "-v",
                 f"{args.leak_out}:{args.leak_out}:rw",
             ]
+    build = build_dir(work)
     command = docker_command(
         work,
         args.step,
         live,
-        build=BUILD,
+        build=build,
         worker="max_gpu.py",
         mounts=mounts,
         image=image_id if image_id is not None else args.image,
-        volume_subpath=Path(BUILD).name,
+        volume_subpath=Path(build).name,
         speed_priority=True,
     )
     return [
         *command,
         str(args.step),
+        "--build-dir",
+        build,
+        *(["--source-bf16-embedding"] if source_bf16_embedding(work) else []),
         "--engram",
         str(ENGRAM),
         "--repeats",
@@ -229,6 +246,8 @@ def preflight(args, work):
         if args.step >= 2 and (step1 / "freeze.json").is_file():
             require_proposal(args, step1)
             options = frozen_pack_options(work, step1)
+            if source_bf16_embedding(work):
+                options.append("--source-bf16-embedding")
         sp.run(
             [*options, "--dry-run", *(["--before-fit"] if args.step == 0 else [])],
             check=True,
@@ -392,7 +411,7 @@ def runner_executable(args, work):
         .rpartition("\n")[2]
     )  # The image entrypoint may print a startup banner.
     require(re.fullmatch(r"[0-9a-f]{64}", server_sha), "invalid server binary SHA-256")
-    return dict(image_id=image_id, build_dir=BUILD, server_sha256=server_sha)
+    return dict(image_id=image_id, build_dir=build_dir(work), server_sha256=server_sha)
 
 
 def run_numerics(args, work, guard, fds):
@@ -600,6 +619,7 @@ def execute(args, work):
         require_proposal(args, step1)
         supplied = (
             *frozen_pack_options(work, step1),
+            *(["--source-bf16-embedding"] if source_bf16_embedding(work) else []),
             "--audit-receipt",
             args.audit,
             "--collection",
@@ -678,7 +698,7 @@ def main():
     parser.add_argument("--ablation-watchdog", type=Path)
     parser.add_argument("--ablation-output", type=Path, default=PRIVATE / "turnctl-confirmation")
     parser.add_argument("--audit", type=Path, default=V4_RECEIPT)
-    parser.add_argument("--image", default=IMAGE)
+    parser.add_argument("--image")
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
     parser.add_argument("--prod-kv", type=int, default=2_970_000)
     parser.add_argument("--cal1-kv", type=int, default=2_970_000)
@@ -770,6 +790,8 @@ def main():
     campaign = HERE / "runs" / f"max-{args.id}"
     args.leak_out = PRIVATE / f"max-leak-{args.id}-abba"
     work = campaign / step_name(args.step, args.attempt, speed_only=args.speed_only)
+    if args.image is None:
+        args.image = C2_IMAGE if source_bf16_embedding(work) else IMAGE
     if args.attempt != 1:
         prior = campaign / step_name(args.step, args.attempt - 1, speed_only=args.speed_only)
         earlier = prior / "verdict"

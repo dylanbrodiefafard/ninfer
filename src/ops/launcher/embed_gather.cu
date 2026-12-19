@@ -46,10 +46,17 @@ void embed_gather_dense_launch(const Tensor& ids, const Tensor& table, Tensor& o
                                cudaStream_t stream) {
     const std::int32_t d = out.ne[0];
     const std::int32_t T = ids.ne[0];
-    const std::int64_t n = static_cast<std::int64_t>(d) * T;
-    embed_gather_dense_kernel<<<grid_for(n), kBlock, 0, stream>>>(
-        static_cast<const std::int32_t*>(ids.data), static_cast<const __nv_bfloat16*>(table.data),
-        static_cast<__nv_bfloat16*>(out.data), d, T);
+    if (out.dtype == DType::FP32) {
+        embed_gather_dense_f32_kernel<kEmbedDenseF32Width><<<T, 256, 0, stream>>>(
+            static_cast<const std::int32_t*>(ids.data),
+            static_cast<const std::uint16_t*>(table.data), static_cast<float*>(out.data));
+    } else {
+        const std::int64_t n = static_cast<std::int64_t>(d) * T;
+        embed_gather_dense_kernel<<<grid_for(n), kBlock, 0, stream>>>(
+            static_cast<const std::int32_t*>(ids.data),
+            static_cast<const __nv_bfloat16*>(table.data), static_cast<__nv_bfloat16*>(out.data), d,
+            T);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

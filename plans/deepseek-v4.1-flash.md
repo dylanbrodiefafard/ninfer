@@ -500,7 +500,7 @@ in every candidate. The append converter `tools/convert/deepseek_v4_1_flash/appe
 `dspark/` namespace to the artifact, following the 27B and Flash-Next companion convention. A
 partial companion is rejected.
 
-- **Shared tensors.** The drafter shares the target's embedding (Q5_K rows) and head (Q5_K) as
+- **Shared tensors.** The drafter shares the target's embedding (Q5_K or BF16 rows) and head (Q5_K) as
   [MODEL] §8 specifies. It reads the GGUF head, not the base FP32 head. That is the head the target
   verifies with, and the difference only moves acceptance.
 - **Placement.** All of DSpark sits on the 5090, so drafting needs no helper exchange. In the
@@ -1006,7 +1006,7 @@ and an A16 route is added only where P3 attribution shows A8 failing for a tenso
 | `linear` codec `GGML_Q5_K` (A8) | y = W·x with Q5_K weights, K ∈ {1280, 2304, 4096, 5120, 6144, 8192}, all model N; FP32 or BF16 out; the activation quantizer fused into the producer's epilogue | FP64 decode-and-matmul from the stored codes with FP64 activations; relative error bound for the A8 profile |
 | `linear` codec `W8G32_F16S` A8 at K = 5120, N ∈ {512, 1280} | existing format; the A8 route is added if missing | same |
 | `grouped_linear` | 8 independent [1024 × 4096] Q5_K blocks over 8 contiguous 4096-slices | FP64 per group |
-| `embedding` codec `GGML_Q5_K` | row gather from mapped host rows | exact FP32 decode |
+| `embedding` (`GGML_Q5_K` or `BF16`) | row gather from mapped host rows | exact FP32 decode or widening |
 | `engram_project` | `[k_0..3, v] = engram_kv · e` with Q5_K weights and the IQ4_NL row codes as exact int8 activations, FP16 d per 32 as activation scale | FP64 from the decoded rows |
 | `engram_gate_inject` | the per-copy gate update ([MODEL] §6 item 33) | FP64 |
 | `iq_clamped_experts` (CUDA) and `iq_clamped_experts_helper` (HIP, partial) | y_t = Σ_s W2_{e_s}(w_s·SiLU(min(G x, 10)) ⊙ clamp(U x, ±10)); d = 5120, i = 2304; codecs IQ1_M/IQ2_XXS/IQ2_XS per matrix; geometry (192 experts, top-6) and, for DSpark, (128, top-3) in its §3.2 format. Each block is decoded once and reused for every column routed to the expert | FP64 from the decoded codes; A8 criterion; helper partial against the same oracle after its BF16 rounding |

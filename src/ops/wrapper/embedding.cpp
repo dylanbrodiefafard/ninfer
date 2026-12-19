@@ -80,6 +80,11 @@ void require_dense_metadata(const Weight& table, const Tensor& out) {
     if (table.shape[1] != out.ne[0]) {
         throw std::invalid_argument("embedding: dense table d must match out.ne[0]");
     }
+    if (out.dtype == DType::FP32 && (out.ne[0] != detail::kEmbedDenseF32Width ||
+                                     (reinterpret_cast<std::uintptr_t>(out.data) & 15U) != 0 ||
+                                     (reinterpret_cast<std::uintptr_t>(table.qdata) & 15U) != 0)) {
+        throw std::invalid_argument("embedding: BF16 to FP32 requires aligned 5120-wide rows");
+    }
     if (table.qhigh != nullptr || table.high_plane_bytes != 0) {
         throw std::invalid_argument("embedding: dense table high plane must be null");
     }
@@ -179,7 +184,8 @@ void require_non_empty_tensors(const Tensor& ids, const Tensor& out) {
 
 void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
     if (ids.dtype != DType::I32) { throw std::invalid_argument("embedding: ids must be I32"); }
-    if (table.qtype != QType::GGML_Q5_K && out.dtype != DType::BF16) {
+    if (table.qtype != QType::GGML_Q5_K && out.dtype != DType::BF16 &&
+        !(table.qtype == QType::BF16_CTRL && out.dtype == DType::FP32)) {
         throw std::invalid_argument("embedding: out must be BF16");
     }
 

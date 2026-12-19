@@ -508,6 +508,58 @@ int test_dense() {
     return failures;
 }
 
+// Use the production row width and mapped placement, with every possible BF16 word represented.
+int test_dense_f32() {
+    constexpr std::int32_t kRows        = 13;
+    constexpr std::int32_t kWidth       = 5120;
+    const std::vector<std::int32_t> ids = {12, 4, 0, 5, 1, 6, 2, 7, 3, 8, 9, 10, 11, 12};
+    constexpr auto kElems               = static_cast<std::size_t>(kRows) * kWidth;
+    void* host_allocation               = nullptr;
+    cuda_check(cudaHostAlloc(&host_allocation, kElems * sizeof(std::uint16_t), cudaHostAllocMapped),
+               "cudaHostAlloc");
+    const std::unique_ptr<void, cudaError_t (*)(void*)> host_table(host_allocation, cudaFreeHost);
+    auto* words = static_cast<std::uint16_t*>(host_table.get());
+    for (std::size_t i = 0; i < kElems; ++i) { words[i] = static_cast<std::uint16_t>(i); }
+    void* mapped_table = nullptr;
+    cuda_check(cudaHostGetDevicePointer(&mapped_table, host_table.get(), 0),
+               "cudaHostGetDevicePointer");
+
+    Weight weight{};
+    weight.qtype           = QType::BF16_CTRL;
+    weight.layout          = QuantLayout::Contiguous;
+    weight.payload         = mapped_table;
+    weight.payload_bytes   = kElems * sizeof(std::uint16_t);
+    weight.qdata           = mapped_table;
+    weight.ndim            = 2;
+    weight.shape[0]        = kRows;
+    weight.shape[1]        = kWidth;
+    weight.padded_shape[0] = kRows;
+    weight.padded_shape[1] = kWidth;
+    weight.n               = kRows;
+    weight.k               = kWidth;
+
+    std::vector<std::uint32_t> expected(ids.size() * kWidth);
+    for (std::size_t t = 0; t < ids.size(); ++t) {
+        for (std::size_t d = 0; d < kWidth; ++d) {
+            const auto word          = words[static_cast<std::size_t>(ids[t]) * kWidth + d];
+            expected[t * kWidth + d] = static_cast<std::uint32_t>(word) * 65536U;
+        }
+    }
+    GuardedDeviceBuffer device_ids(ids.size() * sizeof(std::int32_t));
+    device_ids.copy_from_host(ids.data(), ids.size() * sizeof(std::int32_t));
+    GuardedDeviceBuffer output(expected.size() * sizeof(std::uint32_t));
+    output.fill(0x7d);
+    const auto tokens = static_cast<std::int32_t>(ids.size());
+    Tensor input(device_ids.data(), DType::I32, {tokens});
+    Tensor result(output.data(), DType::FP32, {kWidth, tokens});
+    ops::embedding(input, weight, result, nullptr);
+    cuda_synchronize();
+
+    return verify_exact("embedding mapped BF16 to FP32",
+                        guarded_to_host<std::uint32_t>(output, expected.size()), expected) +
+           output.verify_guards("embedding FP32 output");
+}
+
 // GGML_Q5_K [129280,5120] rows into FP32: every output word equals the normative weight value of
 // the reference decoder. The table is read from device memory and from mapped pinned host memory
 // (the production placement).
@@ -602,6 +654,7 @@ int main() {
     int failures = 0;
     try {
         failures += test_dense();
+        failures += test_dense_f32();
         failures += test_fp8(5120);
         failures += test_fp8(2560);
         failures += test_w8();

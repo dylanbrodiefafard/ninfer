@@ -266,6 +266,7 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
         source=tmp_path,
         collection=tmp_path / "collection",
         threads=1,
+        source_bf16_embedding=False,
         keep=tmp_path / "keep",
         quantizer=delta.LLAMA / "build-cpu/bin/llama-quantize",
     )

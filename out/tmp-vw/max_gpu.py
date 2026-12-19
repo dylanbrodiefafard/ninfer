@@ -23,7 +23,7 @@ import stage1_gpu as gpu
 import stage2_served as served
 from max_inputs import artifact_identity, file_stamp
 
-BUILD = Path("/build/deepseek-1214-maxprofile")
+DEFAULT_BUILD = Path("/build/deepseek-1214-maxprofile")
 PROD = "/input/prod.ninfer"
 KV = 2_970_000
 
@@ -295,15 +295,20 @@ def check_rounds(path):
     gpu.need(len(requests) == 2 and requests == verified, "both requests must verify live DSpark")
 
 
-def identity(engram, prod_kv, cal1_kv):
+def identity(engram, prod_kv, cal1_kv, *, source_bf16):
     vocab = served.vocabulary(PROD)
     gpu.need(vocab == served.vocabulary(gpu.SUPER), "artifact vocabularies differ")
     ids = served.ids_by_bytes(vocab)
+    # An artifact-wide embedding replacement changes cal1 too. Hold the Q5_K artifact fixed
+    # across binaries for the production-identity check; the other gates exercise the BF16 pack.
+    cal1_weights, cal1_profile = (
+        (PROD, []) if source_bf16 else (gpu.SUPER, ["--expert-profile", "cal1"])
+    )
     for mode in ("full", "replay"):
         reference_maps = reference_outputs = None
         for arm, bin_dir, weights, kv, profile in (
             ("prod", gpu.INCUMBENT, PROD, prod_kv, []),
-            ("cal1", BUILD, gpu.SUPER, cal1_kv, ["--expert-profile", "cal1"]),
+            ("cal1", gpu.BUILD, cal1_weights, cal1_kv, cal1_profile),
         ):
             tag = f"{mode}-{arm}"
             spec = gpu.WORK / f"{tag}.spec.jsonl"
@@ -362,7 +367,7 @@ def identity(engram, prod_kv, cal1_kv):
             check_rounds(spec)
 
 
-def numeric(engram, prod_kv, cal1_kv):
+def numeric(engram, prod_kv, cal1_kv, source_bf16):
     env = os.environ | {
         f"NINFER_DEEPSEEK_V4_1_FLASH_{key}": value
         for key, value in (
@@ -372,6 +377,8 @@ def numeric(engram, prod_kv, cal1_kv):
             ("HELPER_COLD_PCI", gpu.COLD),
         )
     }
+    if source_bf16:
+        gpu.run(gpu.test("embedding"))
     for name in gpu.TESTS:
         gpu.run(gpu.test(name))
     for sanitizer in ("memcheck", "racecheck"):
@@ -403,7 +410,7 @@ def numeric(engram, prod_kv, cal1_kv):
         ("--dspark-logprobs",),
     ):
         gpu.run(gpu.test(gpu.ENGINE), *args, env=env)
-    identity(engram, prod_kv, cal1_kv)
+    identity(engram, prod_kv, cal1_kv, source_bf16=source_bf16)
     panels = []
     for lane in range(12):
         path = gpu.WORK / f"lane{lane}.json"
@@ -415,7 +422,7 @@ def numeric(engram, prod_kv, cal1_kv):
         ("decomp", ["--prompt", "256", "--steps", "8"]),
     ):
         gpu.run(
-            BUILD / (gpu.TARGET + "p5"),
+            gpu.BUILD / (gpu.TARGET + "p5"),
             "--weights",
             gpu.SUPER,
             "--engram-tier",
@@ -436,16 +443,17 @@ def numeric(engram, prod_kv, cal1_kv):
         )
 
 
-def dry_run(step, require_gdb):
+def dry_run(step, require_gdb, *, source_bf16):
     gpu.need(
         not any(Path(device).exists() for device in ("/dev/kfd", "/dev/nvidiactl")),
         "dry run exposes GPU devices",
     )
     if step == 3:
-        for name in (*gpu.TESTS, gpu.ENGINE, "iq_clamped_experts_helper"):
+        tests = (*gpu.TESTS, gpu.ENGINE, "iq_clamped_experts_helper")
+        for name in (*tests, "embedding") if source_bf16 else tests:
             gpu.need(os.access(gpu.test(name), os.X_OK), f"missing {gpu.test(name)}")
-        gpu.need(os.access(BUILD / (gpu.TARGET + "p5"), os.X_OK), "missing P5")
-        for directory in (gpu.INCUMBENT, BUILD):
+        gpu.need(os.access(gpu.BUILD / (gpu.TARGET + "p5"), os.X_OK), "missing P5")
+        for directory in (gpu.INCUMBENT, gpu.BUILD):
             planner_symbol(directory / "apps/ninfer-serve")
         sp.run(["compute-sanitizer", "--version"], check=True)
         if require_gdb:
@@ -581,7 +589,7 @@ def leak_settings(arm, log):
 
 
 def server_sha256():
-    with (BUILD / "apps/ninfer-serve").open("rb") as binary:
+    with (gpu.BUILD / "apps/ninfer-serve").open("rb") as binary:
         return hashlib.file_digest(binary, "sha256").hexdigest()
 
 
@@ -610,7 +618,7 @@ def leak_block(args):
         )
         vocabulary = capture.token_ids(Path("/input/tokenizer.json"))
         executable = dict(
-            image_id=args.image_id, build_dir=str(BUILD), server_sha256=server_sha256()
+            image_id=args.image_id, build_dir=str(gpu.BUILD), server_sha256=server_sha256()
         )
         binding_path = args.leak_out / "inputs.json"
         raw = binding_path.read_bytes()
@@ -667,9 +675,11 @@ def qualify_numerics(args, frozen):
     gpu.note()
     path = Path(gpu.SUPER)
     artifact = artifact_identity(path)
-    executable = dict(image_id=args.image_id, build_dir=str(BUILD), server_sha256=server_sha256())
+    executable = dict(
+        image_id=args.image_id, build_dir=str(gpu.BUILD), server_sha256=server_sha256()
+    )
     sentinel(args.engram, frozen)
-    numeric(args.engram, args.prod_kv, args.cal1_kv)
+    numeric(args.engram, args.prod_kv, args.cal1_kv, args.source_bf16_embedding)
     gpu.need(file_stamp(path) == artifact["snapshot"], "artifact changed during numerics")
     gpu.need(server_sha256() == executable["server_sha256"], "server changed during numerics")
     leak.write_seal(gpu.WORK / "tested-inputs.json", dict(artifact=artifact, executable=executable))
@@ -677,9 +687,10 @@ def qualify_numerics(args, frozen):
 
 def main():
     os.umask(0o077)
-    gpu.BUILD = BUILD
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step", type=int, choices=(3, 4, 5))
+    parser.add_argument("--build-dir", type=Path, default=DEFAULT_BUILD)
+    parser.add_argument("--source-bf16-embedding", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--require-gdb", action="store_true")
     parser.add_argument("--timing-probe", action="store_true")
@@ -699,11 +710,12 @@ def main():
     parser.add_argument("--loop-panel-sha256")
     parser.add_argument("--leak-out", type=Path)
     args = parser.parse_args()
+    gpu.BUILD = args.build_dir
     gpu.PORT = args.port
     if args.server_sha256:
         print(server_sha256())
     elif args.dry_run:
-        dry_run(args.step, args.require_gdb)
+        dry_run(args.step, args.require_gdb, source_bf16=args.source_bf16_embedding)
     elif args.timing_probe:
         timing_probe(args.engram)
     elif args.step == 3:

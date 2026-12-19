@@ -10,17 +10,22 @@ from pathlib import Path
 
 import numpy as np
 from max_confirmation import digest
+from max_leak import write_seal
 from stage1 import BASE, GIB, MANIFEST, SOURCE, V4, require
 
-from tools.artifact.container import Artifact
+from tools.artifact.container import Artifact, TensorSpec
 from tools.artifact.layouts import encoded_size
 from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
+    BF16_EMBEDDING,
+    EMBEDDING_NAME,
     IMATRIX,
     LLAMA,
     PIN,
+    Source,
     audited_row_count,
     base_specs,
     check_decomp_selection,
+    source_embedding_descriptor,
 )
 from tools.convert.deepseek_v4_1_flash.profiles import (
     DECOMP,
@@ -35,6 +40,7 @@ from tools.convert.deepseek_v4_1_flash.profiles import (
 
 EXTRA_CAP = 16_352_501_760
 NATIVE_BYTES = 3 * 5120 * 2304 * 17 // 32
+Q5K_EMBEDDING = TensorSpec(EMBEDDING_NAME, BF16_EMBEDDING.shape, "GGML_Q5_K", "ggml-block-rows-v1")
 
 
 def size(spec):
@@ -142,10 +148,13 @@ def fit_keep(args):
     )
 
 
-def inventory(rows, protected, work, *, fitting=False, native_keep=None):
+def inventory(rows, protected, work, *, fitting=False, native_keep=None, source_bf16=False):
     with Artifact.open(BASE) as base:
         base_specs(base)
         core = core_keep(base)
+        embedding_delta = (
+            size(BF16_EMBEDDING) - base.find(EMBEDDING_NAME).bytes if source_bf16 else 0
+        )
         require(
             not validate_profile_directory(base), "max pack requires the plain cal1 + DSpark base"
         )
@@ -173,10 +182,34 @@ def inventory(rows, protected, work, *, fitting=False, native_keep=None):
         0 < extras <= EXTRA_CAP or (fitting and extras > 0),
         f"routed extra bytes {extras} exceed the approved S-fill envelope or are zero",
     )
-    need = BASE.stat().st_size + added + 12 * GIB
+    need = BASE.stat().st_size + added + embedding_delta + 12 * GIB
     filesystem = next(path for path in (work, *work.parents) if path.is_dir())
     require(shutil.disk_usage(filesystem).free >= need, f"pack needs {need} free bytes")
     return rows, extras, layers
+
+
+def embedding_binding(artifact):
+    obj = artifact.find(EMBEDDING_NAME)
+    require(object_spec(obj) == BF16_EMBEDDING, "expected packed source BF16 embedding")
+    with artifact.payload(obj) as payload:
+        return dict(format=obj.format, bytes=obj.bytes, sha256=hashlib.sha256(payload).hexdigest())
+
+
+def check_packed_embedding(artifact, freeze, verdict, *, source_bf16):
+    if source_bf16:
+        receipt = json.loads(verdict.read_bytes())
+        require(
+            receipt
+            == dict(
+                status="PASS", freeze_sha256=digest(freeze), embedding=embedding_binding(artifact)
+            ),
+            "packed BF16 embedding differs from the pack seal",
+        )
+    else:
+        require(
+            object_spec(artifact.find(EMBEDDING_NAME)) == Q5K_EMBEDDING,
+            "expected inherited Q5_K embedding",
+        )
 
 
 def main():
@@ -194,13 +227,17 @@ def main():
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--before-fit", action="store_true")
+    parser.add_argument("--source-bf16-embedding", action="store_true")
     args = parser.parse_args()
+    if args.source_bf16_embedding and (args.selector_report or not args.freeze):
+        parser.error("--source-bf16-embedding selects storage after step 1 is frozen")
     if args.selector_report:
         fit_keep(args)
         return
     keep = read_keep(args.keep, DECOMP)
     if args.freeze:
-        frozen = json.loads(args.freeze.read_bytes())
+        freeze_bytes = args.freeze.read_bytes()
+        frozen = json.loads(freeze_bytes)
         args.hot_mirror_min_bytes = frozen["hot_mirror_min_bytes"]
         require(digest(args.native_keep) == frozen["native_sha256"], "native overlay changed")
         require(digest(args.confirmation) == frozen["screen_sha256"], "confirmation screen changed")
@@ -212,10 +249,23 @@ def main():
             check_decomp_selection(
                 artifact, keep, read_native_keep(args.native_keep), args.hot_mirror_min_bytes
             )
+            check_packed_embedding(
+                artifact,
+                args.freeze,
+                args.check_packed.with_name("verdict"),
+                source_bf16=args.source_bf16_embedding,
+            )
         return
     rows, extras, layers = inventory(
-        keep, args.protected, args.work, fitting=args.before_fit, native_keep=args.native_keep
+        keep,
+        args.protected,
+        args.work,
+        fitting=args.before_fit,
+        native_keep=args.native_keep,
+        source_bf16=args.source_bf16_embedding,
     )
+    if args.source_bf16_embedding:
+        source_embedding_descriptor(Source(SOURCE))
     print(
         json.dumps(
             {
@@ -269,6 +319,7 @@ def main():
                 if args.native_keep
                 else []
             ),
+            *(["--source-bf16-embedding"] if args.source_bf16_embedding else []),
         ],
         check=True,
     )
@@ -278,7 +329,11 @@ def main():
             len(candidate.objects) == len(base.objects) + 1 + sum(map(len, layers)),
             "unexpected max-profile inventory",
         )
+        inherited = 0
         for obj in base.objects:
+            if args.source_bf16_embedding and obj.name == EMBEDDING_NAME:
+                continue
+            inherited += 1
             retained = candidate.find(obj.name)
             require(
                 object_spec(retained) == object_spec(obj) and retained.bytes == obj.bytes,
@@ -289,8 +344,23 @@ def main():
                     chunk = slice(start, start + (16 << 20))
                     require(left[chunk] == right[chunk], f"retained payload differs: {obj.name}")
                     (args.work / "heartbeat").touch()
-        print(
-            f"{len(base.objects)} retained payloads exact; {extras} added routed bytes", flush=True
+        if args.source_bf16_embedding:
+            embedding = embedding_binding(candidate)
+            desc = source_embedding_descriptor(Source(SOURCE))
+            require(
+                embedding["sha256"] == hashlib.sha256(desc.mmap_bytes()).hexdigest(),
+                "packed embedding differs from source BF16 bytes",
+            )
+    print(f"{inherited} retained payloads exact; {extras} added routed bytes", flush=True)
+    if args.source_bf16_embedding:
+        require(args.freeze.read_bytes() == freeze_bytes, "collection freeze changed during pack")
+        write_seal(
+            args.work / "verdict",
+            dict(
+                status="PASS",
+                freeze_sha256=hashlib.sha256(freeze_bytes).hexdigest(),
+                embedding=embedding,
+            ),
         )
 
 
