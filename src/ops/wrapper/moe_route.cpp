@@ -23,30 +23,42 @@ bool overlaps(const Tensor& a, const Tensor& b) {
     return a_begin < b_begin + b.bytes() && b_begin < a_begin + a.bytes();
 }
 
+// The registered geometry whose control projection has `rows` rows, or null.
+const MoeGeometry* geometry_of_control_rows(std::int32_t rows) {
+    for (const MoeGeometry* geometry : {&kFlashNextMoe, &kQwen4Moe, &kNanoMoe}) {
+        if (geometry->control_rows == rows) { return geometry; }
+    }
+    return nullptr;
+}
+
 } // namespace
 
-void moe_route(const Tensor& logits, Tensor& expert_ids, Tensor& route_weights,
-               Tensor& shared_scale, const Tensor& valid_columns, std::int32_t packed_width,
-               cudaStream_t stream) {
-    const std::int32_t tokens = logits.ne[1];
-    const MoeGeometry& geometry =
-        logits.ne[0] == kQwen4Moe.control_rows ? kQwen4Moe : kFlashNextMoe;
-    if (tokens < 1 || !valid(logits, DType::FP32, geometry.control_rows, tokens)) {
+void moe_route(const Tensor& logits, const Tensor& router_bias, Tensor& expert_ids,
+               Tensor& route_weights, Tensor& shared_scale, const Tensor& valid_columns,
+               std::int32_t packed_width, cudaStream_t stream) {
+    const std::int32_t tokens     = logits.ne[1];
+    const MoeGeometry* const rule = geometry_of_control_rows(logits.ne[0]);
+    if (rule == nullptr || tokens < 1 || !valid(logits, DType::FP32, rule->control_rows, tokens)) {
         throw std::invalid_argument(
-            "moe_route: logits must be aligned contiguous FP32 [544,T] (Flash-Next) or [288,T] "
-            "(Qwen4), T>0");
+            "moe_route: logits must be aligned contiguous FP32 [544,T] (Flash-Next), [288,T] "
+            "(Qwen4) or [512,T] (Nano), T>0");
     }
+    const MoeGeometry& geometry = *rule;
+    const bool biased           = geometry.routing == MoeRoutingRule::BiasedSigmoid;
+    if (biased ? !valid(router_bias, DType::FP32, geometry.experts, 1)
+               : router_bias.data != nullptr) {
+        throw std::invalid_argument(
+            "moe_route: router_bias must be aligned contiguous FP32 [E] under biased-sigmoid "
+            "routing (Nano) and empty under softmax routing");
+    }
+    const bool shared = geometry.has_shared_expert();
     if (!valid(expert_ids, DType::I32, geometry.top_k, tokens) ||
         !valid(route_weights, DType::FP32, geometry.top_k, tokens) ||
-        !valid(shared_scale, DType::FP32, tokens, 1)) {
+        (shared ? !valid(shared_scale, DType::FP32, tokens, 1) : shared_scale.data != nullptr)) {
         throw std::invalid_argument(
-            "moe_route: outputs must be aligned contiguous I32 [k,T], FP32 [k,T], FP32 [T] with "
-            "k = 10 (Flash-Next) or 8 (Qwen4)");
-    }
-    if (overlaps(expert_ids, logits) || overlaps(route_weights, logits) ||
-        overlaps(shared_scale, logits) || overlaps(expert_ids, route_weights) ||
-        overlaps(expert_ids, shared_scale) || overlaps(route_weights, shared_scale)) {
-        throw std::invalid_argument("moe_route: tensors must be pairwise disjoint");
+            "moe_route: outputs must be aligned contiguous I32 [k,T], FP32 [k,T] and, with a "
+            "shared expert, FP32 [T] (empty without one) with k = 10 (Flash-Next, Nano) or 8 "
+            "(Qwen4)");
     }
     const bool packed = valid_columns.data != nullptr;
     if (packed_width < 1 || tokens % packed_width != 0 || (!packed && packed_width != 1) ||
@@ -55,15 +67,20 @@ void moe_route(const Tensor& logits, Tensor& expert_ids, Tensor& route_weights,
             "moe_route: valid_columns must be aligned contiguous I32 [T/packed_width], "
             "or empty with packed_width=1; packed_width must divide T");
     }
-    if (packed &&
-        (overlaps(valid_columns, logits) || overlaps(valid_columns, expert_ids) ||
-         overlaps(valid_columns, route_weights) || overlaps(valid_columns, shared_scale))) {
-        throw std::invalid_argument("moe_route: valid_columns must be disjoint from other tensors");
+    const Tensor* const tensors[] = {&logits,        &router_bias,  &expert_ids,
+                                     &route_weights, &shared_scale, &valid_columns};
+    for (std::size_t i = 0; i < std::size(tensors); ++i) {
+        for (std::size_t j = i + 1; j < std::size(tensors); ++j) {
+            if (tensors[i]->data != nullptr && tensors[j]->data != nullptr &&
+                overlaps(*tensors[i], *tensors[j])) {
+                throw std::invalid_argument("moe_route: tensors must be pairwise disjoint");
+            }
+        }
     }
     detail::moe_route_launch(
         geometry, static_cast<const float*>(logits.data),
-        static_cast<std::int32_t*>(expert_ids.data), static_cast<float*>(route_weights.data),
-        static_cast<float*>(shared_scale.data), tokens,
+        static_cast<const float*>(router_bias.data), static_cast<std::int32_t*>(expert_ids.data),
+        static_cast<float*>(route_weights.data), static_cast<float*>(shared_scale.data), tokens,
         static_cast<const std::int32_t*>(valid_columns.data), packed_width, stream);
 }
 

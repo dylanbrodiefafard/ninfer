@@ -70,6 +70,16 @@ enum class MoeSharedCodec : std::uint8_t {
     None = 2,
 };
 
+// The rule moe_route applies to a geometry's router logits ("Op: moe_route" in
+// ninfer/ops/moe_route.h).
+enum class MoeRoutingRule : std::uint8_t {
+    // Softmax over the E logits; the k most probable, renormalized to sum 1 (Flash-Next, Qwen4).
+    Softmax = 0,
+    // Sigmoid scores; the k of largest score plus a per-expert load-balancing bias, their unbiased
+    // scores renormalized and multiplied by routed_scale (Mistral 5 Nano).
+    BiasedSigmoid = 1,
+};
+
 /**
  * Routed-expert geometry of one registered target: the MoE layer shape every MoE Op (moe_route,
  * moe_experts and the expert-cache Ops) is instantiated for at compile time. Each Op selects its
@@ -82,6 +92,8 @@ enum class MoeSharedCodec : std::uint8_t {
  *   control_rows   rows of the packed control projection moe_route reads: the E router rows,
  *                  with a shared expert its gate row E, and zero rows padding the matrix to a
  *                  32-row multiple
+ *   routing        moe_route's rule (MoeRoutingRule)
+ *   routed_scale   the BiasedSigmoid rule's weight multiplier; 1 under Softmax
  *   record_codecs  the routed records' codecs (MoeRecordCodecs); the decode paths of other codecs
  *                  are not instantiated
  *   activation     the expert function (MoeExpertActivation)
@@ -100,6 +112,8 @@ struct MoeGeometry {
     MoeRecordCodecs record_codecs;
     MoeExpertActivation activation;
     MoeSharedCodec shared_codec;
+    MoeRoutingRule routing;
+    float routed_scale;
 
     [[nodiscard]] constexpr bool f3_records() const {
         return record_codecs == MoeRecordCodecs::Nvfp4G16OrF3G32;
@@ -151,16 +165,18 @@ struct MoeGeometry {
            g.top_k <= g.experts && g.hidden > 0 && g.hidden % kMoeChunkK == 0 &&
            g.intermediate > 0 && g.intermediate % kMoeChunkK == 0 &&
            g.control_rows >= g.experts + (g.has_shared_expert() ? 1 : 0) &&
-           g.control_rows % 32 == 0;
+           g.control_rows % 32 == 0 &&
+           (g.routing == MoeRoutingRule::Softmax ? g.routed_scale == 1.0F : g.routed_scale > 0.0F);
 }
 
 // The three registered geometries. Qwen3.8-Flash-Next: 512 experts, ten per token, H 2560, I 640,
-// F3G32 and NVFP4G16 SwiGLU records (1,996,800 and 2,764,800 bytes), an NVFP4G16 shared record.
-// Qwen4-35B-A3B: 256 experts, eight per token, H 2048, I 512, NVFP4G16 SwiGLU records only
-// (1,769,472 bytes), an FP8 row-scaled shared expert. Mistral 5 Nano: 512 experts, ten per token
-// over the 768-wide latent (H 768, I 4096), MXFP4G32 clamped-ReLU² records (3,342,336 bytes, the
-// checkpoint's bytes rearranged), no shared expert; its 512 control rows are the router's, which
-// reads the 3072-wide residual and is not served by moe_route.
+// F3G32 and NVFP4G16 SwiGLU records (1,996,800 and 2,764,800 bytes), an NVFP4G16 shared record,
+// softmax routing. Qwen4-35B-A3B: 256 experts, eight per token, H 2048, I 512, NVFP4G16 SwiGLU
+// records only (1,769,472 bytes), an FP8 row-scaled shared expert, softmax routing. Mistral 5
+// Nano: 512 experts, ten per token over the 768-wide latent (H 768, I 4096), MXFP4G32
+// clamped-ReLU² records (3,342,336 bytes, the checkpoint's bytes rearranged), no shared expert;
+// its 512 control rows are the router's (logits of the 3072-wide residual), routed by biased
+// sigmoid with routed_scale 3.16.
 inline constexpr MoeGeometry kFlashNextMoe{512,
                                            10,
                                            2560,
@@ -168,7 +184,9 @@ inline constexpr MoeGeometry kFlashNextMoe{512,
                                            544,
                                            MoeRecordCodecs::Nvfp4G16OrF3G32,
                                            MoeExpertActivation::SwiGlu,
-                                           MoeSharedCodec::Nvfp4Record};
+                                           MoeSharedCodec::Nvfp4Record,
+                                           MoeRoutingRule::Softmax,
+                                           1.0F};
 inline constexpr MoeGeometry kQwen4Moe{256,
                                        8,
                                        2048,
@@ -176,7 +194,9 @@ inline constexpr MoeGeometry kQwen4Moe{256,
                                        288,
                                        MoeRecordCodecs::Nvfp4G16,
                                        MoeExpertActivation::SwiGlu,
-                                       MoeSharedCodec::Fp8RowScale};
+                                       MoeSharedCodec::Fp8RowScale,
+                                       MoeRoutingRule::Softmax,
+                                       1.0F};
 inline constexpr MoeGeometry kNanoMoe{512,
                                       10,
                                       768,
@@ -184,7 +204,9 @@ inline constexpr MoeGeometry kNanoMoe{512,
                                       512,
                                       MoeRecordCodecs::Mxfp4G32,
                                       MoeExpertActivation::ClampedRelu2,
-                                      MoeSharedCodec::None};
+                                      MoeSharedCodec::None,
+                                      MoeRoutingRule::BiasedSigmoid,
+                                      3.16F};
 static_assert(moe_geometry_valid(kFlashNextMoe) && moe_geometry_valid(kQwen4Moe) &&
               moe_geometry_valid(kNanoMoe));
 static_assert(kFlashNextMoe.record_bytes(MoeExpertCodec::F3G32) == 1996800 &&

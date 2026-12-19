@@ -1624,7 +1624,9 @@ int invalid_argument_cases(const Fixture& fixture) {
                                                 288,
                                                 ops::MoeRecordCodecs::Nvfp4G16,
                                                 ops::MoeExpertActivation::SwiGlu,
-                                                ops::MoeSharedCodec::Fp8RowScale};
+                                                ops::MoeSharedCodec::Fp8RowScale,
+                                                ops::MoeRoutingRule::Softmax,
+                                                1.0F};
             (void)ops::moe_experts_workspace_capacity_bytes(kUnregistered, 1,
                                                             MoeActivationProfile::A16);
         },

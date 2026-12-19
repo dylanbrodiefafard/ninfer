@@ -26,12 +26,15 @@ struct NanoMoeGeometry {
 template <class... Geometries>
 struct MoeGeometryList {};
 
-// moe_experts, moe_experts_local_partial and moe_activation_quantize.
+// Every registered geometry: moe_route, moe_experts, moe_experts_local_partial and
+// moe_activation_quantize.
 inline constexpr MoeGeometryList<FlashNextMoeGeometry, Qwen4MoeGeometry, NanoMoeGeometry>
-    kMoeExpertsGeometries{};
+    kMoeGeometries{};
 
-// moe_route, moe_route_count and the expert-cache Ops.
-inline constexpr MoeGeometryList<FlashNextMoeGeometry, Qwen4MoeGeometry> kMoeRoutingGeometries{};
+// The expert-cache Ops and moe_route_count (which depends on E and k alone; Nano's 512 and 10 are
+// Flash-Next's, so its calls take the Flash-Next instantiation).
+inline constexpr MoeGeometryList<FlashNextMoeGeometry, Qwen4MoeGeometry>
+    kMoeExpertCacheGeometries{};
 
 // Calls body.template operator()<Geometry>() with the type of the geometry of `list` equal to
 // `geometry`; any other geometry throws std::logic_error naming `op` (the wrappers reject it

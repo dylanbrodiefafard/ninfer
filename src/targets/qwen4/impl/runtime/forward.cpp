@@ -1890,7 +1890,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         Tensor shared        = Tensor(staging_.shared.data, DType::FP32, {tokens});
         ops::bf16_projection(x, model_.layers.at(static_cast<std::size_t>(following)).moe_control,
                              control, fs);
-        ops::moe_route(control, ids, route_weights, shared, valid_columns, route_width, fs);
+        ops::moe_route(control, {}, ids, route_weights, shared, valid_columns, route_width, fs);
     }
 
     auto scope   = work_.scope();
@@ -1912,7 +1912,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     }
 #endif
     ops::bf16_projection(x, weights.moe_control, s.control, stream_);
-    ops::moe_route(s.control, s.expert_ids, s.route_weights, s.shared_scale, valid_columns,
+    ops::moe_route(s.control, {}, s.expert_ids, s.route_weights, s.shared_scale, valid_columns,
                    route_width, stream_);
     if (options_.trace_verify_routes && chunk.state_mode == StateMode::Record) {
         auto* destination = static_cast<std::byte*>(verify_.expert_routes.data) +

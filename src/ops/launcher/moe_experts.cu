@@ -2314,16 +2314,16 @@ void moe_activation_quantize_launch(const MoeGeometry& geometry, const std::uint
                                     std::uint8_t* codes, float* scales, std::int32_t tokens,
                                     cudaStream_t stream) {
     dispatch_moe_geometry(
-        kMoeExpertsGeometries, geometry, "moe_activation_quantize", [&]<class Geometry>() {
+        kMoeGeometries, geometry, "moe_activation_quantize", [&]<class Geometry>() {
             launch_activation_quantize<Geometry::kValue.hidden>(x, codes, scales, tokens, stream);
         });
 }
 
 void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWorkspace& workspace,
                         cudaStream_t stream) {
-    dispatch_moe_geometry(
-        kMoeExpertsGeometries, operands.geometry, "moe_experts",
-        [&]<class Geometry>() { launch_experts<Geometry>(operands, workspace, stream); });
+    dispatch_moe_geometry(kMoeGeometries, operands.geometry, "moe_experts", [&]<class Geometry>() {
+        launch_experts<Geometry>(operands, workspace, stream);
+    });
 }
 
 } // namespace ninfer::ops::detail

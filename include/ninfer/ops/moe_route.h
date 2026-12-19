@@ -21,9 +21,11 @@ inline constexpr std::int32_t kMoeControlRows   = kFlashNextMoe.control_rows;
 /**
  * Op: moe_route
  *
- * For a registered MoeGeometry with E experts, k per token and R control rows (Flash-Next: E =
- * 512, k = 10, R = 544; Qwen4: E = 256, k = 8, R = 288), and for each token t with r =
- * logits[0..E-1, t] (router logits) and s = logits[E, t] (the shared-expert gate logit):
+ * For a registered MoeGeometry with E experts, k per token and R control rows, and for each token
+ * t with r = logits[0..E-1, t] (router logits), the geometry's MoeRoutingRule:
+ *
+ * Softmax (Flash-Next: E = 512, k = 10, R = 544; Qwen4: E = 256, k = 8, R = 288), with s =
+ * logits[E, t] the shared-expert gate logit:
  *
  *   p             = softmax(r)                                   over all E experts
  *   expert_ids    = the k experts of largest p in descending order; equal FP32 logits keep
@@ -31,13 +33,28 @@ inline constexpr std::int32_t kMoeControlRows   = kFlashNextMoe.control_rows;
  *   route_weights = p[expert_ids] / sum(p[expert_ids])           (renormalized over the k)
  *   shared_scale  = sigmoid(s)
  *
- * logits is FP32 [R,T] (rows E+1..R-1 are ignored); expert_ids is I32 [k,T]; route_weights is
- * FP32 [k,T]; shared_scale is FP32 [T]. The geometry is selected by logits.ne[0] (R) and must
- * agree with the outputs' k; any other shape throws. All are contiguous, 16-byte aligned and
- * pairwise disjoint; T >= 1; logits are finite. The oracle evaluates p in FP64 from the
- * represented FP32 logits. Ids are exact. The implementation evaluates the weights as
- * exp(r_i - r_max) normalized over the selected k in FP32, which equals the renormalized full
- * softmax mathematically. No workspace.
+ * BiasedSigmoid (Nano: E = 512, k = 10, R = 512, routed_scale = 3.16F), with b = router_bias:
+ *
+ *   q             = sigmoid(r)                                   elementwise
+ *   key           = q + b
+ *   expert_ids    = the k experts of largest key in descending order; equal keys keep the
+ *                   lower expert id first
+ *   route_weights = routed_scale * q[expert_ids] / sum(q[expert_ids])
+ *
+ * The bias selects only: the weights use the unbiased scores. There is no shared scale.
+ *
+ * logits is FP32 [R,T] (rows past the router's and any shared gate row are ignored); expert_ids
+ * is I32 [k,T]; route_weights is FP32 [k,T]; shared_scale is FP32 [T] with a shared expert and
+ * empty (null data) without one; router_bias is FP32 [E] under BiasedSigmoid and empty under
+ * Softmax. The geometry is selected by logits.ne[0] (R) and must agree with the outputs' k; any
+ * other shape throws. All are contiguous, 16-byte aligned and pairwise disjoint; T >= 1; logits
+ * and biases are finite. The oracle evaluates p, q and key in FP64 from the represented FP32
+ * inputs. Softmax ids are exact. The implementation evaluates the softmax weights as exp(r_i -
+ * r_max) normalized over the selected k in FP32, which equals the renormalized full softmax
+ * mathematically. BiasedSigmoid ranks the FP32 keys fl(fl(sigmoid(r)) + b), sigmoid evaluated as
+ * 1 / (1 + exp(-r)) within a few ulp, so two experts whose keys are within about 1e-6 of each other
+ * (|key| < 2) may rank in either order; equal (r, b) pairs give equal keys and the lower id. No
+ * workspace.
  *
  * With nonempty valid_columns, tokens are packed as t = b * packed_width + c, T = B *
  * packed_width. valid_columns is device I32 [B], contiguous, 16-byte aligned, disjoint from
@@ -49,9 +66,9 @@ inline constexpr std::int32_t kMoeControlRows   = kFlashNextMoe.control_rows;
  * Invalid host-visible arguments throw std::invalid_argument. Asynchronous on stream and
  * graph-capturable for fixed T and packed_width, with device counts allowed to vary on replay.
  */
-void moe_route(const Tensor& logits, Tensor& expert_ids, Tensor& route_weights,
-               Tensor& shared_scale, const Tensor& valid_columns, std::int32_t packed_width,
-               cudaStream_t stream);
+void moe_route(const Tensor& logits, const Tensor& router_bias, Tensor& expert_ids,
+               Tensor& route_weights, Tensor& shared_scale, const Tensor& valid_columns,
+               std::int32_t packed_width, cudaStream_t stream);
 
 /**
  * Op: moe_route_count
@@ -65,8 +82,8 @@ void moe_route(const Tensor& logits, Tensor& expert_ids, Tensor& route_weights,
  * padding columns of moe_route repeat their row's last valid column, so they leave R unchanged.
  *
  * expert_ids is I32 [k,T] as moe_route writes it, every id in [0,E); route_counts is I64 [E,L],
- * contiguous, with E and k those of one registered MoeGeometry (Flash-Next: E = 512, k = 10;
- * Qwen4: E = 256, k = 8), L >= 1 and 0 <= layer < L; T >= 1 with k T < 2^31. Both are 16-byte
+ * contiguous, with E and k those of one registered MoeGeometry (Flash-Next and Nano: E = 512, k =
+ * 10; Qwen4: E = 256, k = 8), L >= 1 and 0 <= layer < L; T >= 1 with k T < 2^31. Both are 16-byte
  * aligned and disjoint. Ids outside [0,E) are undefined behavior. Calls sharing route_counts run
  * in stream order. Exact integer arithmetic; no workspace. Asynchronous on stream and
  * graph-capturable for fixed T and layer. Invalid host-visible arguments throw

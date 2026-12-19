@@ -13,11 +13,18 @@ namespace {
 
 constexpr int kWarpsPerCta = 4;
 
-// The shared-gate row as a class constant, which device code can read (it cannot call the
-// geometry's host constexpr functions).
+// Facts of the geometry as class constants, which device code can read (it cannot call the
+// geometry's host constexpr functions). SharedGateRow is instantiated only with a shared expert.
 template <class Geometry>
 struct RouteShape {
-    static constexpr int kSharedGateRow = Geometry::kValue.shared_gate_row();
+    static constexpr bool kShared = Geometry::kValue.has_shared_expert();
+    static constexpr bool kBiasedSigmoid =
+        Geometry::kValue.routing == MoeRoutingRule::BiasedSigmoid;
+};
+
+template <class Geometry>
+struct SharedGateRow {
+    static constexpr int kValue = Geometry::kValue.shared_gate_row();
 };
 
 // One router logit and its expert id.
@@ -110,14 +117,19 @@ __device__ __forceinline__ void warp_top(T (&c)[N]) {
 }
 
 // Grid (ceil(T/4)), block 128: warp w routes token 4*blockIdx.x + w. Lane l holds the N = E/32
-// logits l + 32 j (16 for Flash-Next, 8 for Qwen4; coalesced loads), and warp_top over the values
-// alone gives every lane the k largest logits v_0 >= ... >= v_{k-1} exactly. A single warp is
+// ranking values of experts l + 32 j (16 for Flash-Next and Nano, 8 for Qwen4; coalesced loads):
+// the logits under Softmax, the keys sigmoid(r) + b under BiasedSigmoid. warp_top over the values
+// alone gives every lane the k largest values v_0 >= ... >= v_{k-1} exactly. A single warp is
 // issue-latency bound here, and a value compare-exchange is two instructions against about six
 // for a (value, id) pair. When no other logit equals one of v_0 .. v_{k-1} (they are distinct and
 // exactly one logit equals v_{k-1}), each of them names one expert, and the lane holding logit
 // v_j writes rank j's id. Otherwise a tie decides the ids, and warp_top over (value, id)
-// candidates ranks them exactly; it orders the same values. The weights are exp(v_j - v_0) over
-// their sum, lane j < k holding rank j; lane 0 publishes the shared-expert scale. Packed columns
+// candidates ranks them exactly; it orders the same values. Softmax weights are exp(v_j - v_0)
+// over their sum, lane j < k holding rank j. BiasedSigmoid weights need the unbiased scores, which
+// the keys do not determine: after the ids are stored, __syncwarp orders those stores before lane
+// j < k reads rank j's id back and recomputes its score from the logit (the same FP32 function
+// that formed the key); the scores' sum scales them. With a shared expert lane 0 publishes its
+// scale. Packed columns
 // read their own logits when valid, otherwise the row's last valid logits. Each warp recomputes its
 // source route, avoiding inter-warp communication or a second launch; output tokens remain
 // disjoint. No shared memory or block barriers. All lanes in a warp share the source and active
@@ -125,9 +137,11 @@ __device__ __forceinline__ void warp_top(T (&c)[N]) {
 // T.
 template <class Geometry, bool Packed>
 __global__ void __launch_bounds__(kWarpsPerCta* kWarpSize)
-    moe_route_kernel(const float* __restrict__ logits, std::int32_t* __restrict__ expert_ids,
-                     float* __restrict__ route_weights, float* __restrict__ shared_scale,
-                     int tokens, const std::int32_t* __restrict__ valid_columns, int packed_width) {
+    moe_route_kernel(const float* __restrict__ logits, const float* __restrict__ router_bias,
+                     std::int32_t* __restrict__ expert_ids, float* __restrict__ route_weights,
+                     float* __restrict__ shared_scale, int tokens,
+                     const std::int32_t* __restrict__ valid_columns, int packed_width) {
+    using Shape                  = RouteShape<Geometry>;
     constexpr MoeGeometry G      = Geometry::kValue;
     constexpr int kLogitsPerLane = G.experts / kWarpSize;
     static_assert(G.experts % kWarpSize == 0 && G.top_k <= kWarpSize);
@@ -151,6 +165,12 @@ __global__ void __launch_bounds__(kWarpsPerCta* kWarpSize)
     float values[kLogitsPerLane]{};
 #pragma unroll
     for (int j = 0; j < kLogitsPerLane; ++j) { values[j] = row[j * kWarpSize + lane]; }
+    if constexpr (Shape::kBiasedSigmoid) {
+#pragma unroll
+        for (int j = 0; j < kLogitsPerLane; ++j) {
+            values[j] = sigmoid(values[j]) + router_bias[j * kWarpSize + lane];
+        }
+    }
     float top[kLogitsPerLane]{};
 #pragma unroll
     for (int j = 0; j < kLogitsPerLane; ++j) { top[j] = values[j]; }
@@ -193,12 +213,20 @@ __global__ void __launch_bounds__(kWarpsPerCta* kWarpSize)
         }
     }
 
-    const float exponent = lane < G.top_k ? expf(selected_value - maximum) : 0.0F;
-    const float total    = warp_sum(exponent);
-    if (lane < G.top_k) {
-        route_weights[static_cast<std::int64_t>(token) * G.top_k + lane] = exponent / total;
+    float* const weights = route_weights + static_cast<std::int64_t>(token) * G.top_k;
+    if constexpr (Shape::kBiasedSigmoid) {
+        __syncwarp();
+        const float score = lane < G.top_k ? sigmoid(row[ids[lane]]) : 0.0F;
+        const float total = warp_sum(score);
+        if (lane < G.top_k) { weights[lane] = G.routed_scale * (score / total); }
+    } else {
+        const float exponent = lane < G.top_k ? expf(selected_value - maximum) : 0.0F;
+        const float total    = warp_sum(exponent);
+        if (lane < G.top_k) { weights[lane] = exponent / total; }
     }
-    if (lane == 0) { shared_scale[token] = sigmoid(row[RouteShape<Geometry>::kSharedGateRow]); }
+    if constexpr (Shape::kShared) {
+        if (lane == 0) { shared_scale[token] = sigmoid(row[SharedGateRow<Geometry>::kValue]); }
+    }
 }
 
 // Grid (1), block E (one thread per expert, E = 256 or 512). Phase 1: threads clear the E/32-word
@@ -229,7 +257,7 @@ __global__ void __launch_bounds__(Geometry::kValue.experts)
 void moe_route_count_launch(const MoeGeometry& geometry, const std::int32_t* expert_ids,
                             std::int32_t tokens, std::uint64_t* layer_counts, cudaStream_t stream) {
     dispatch_moe_geometry(
-        kMoeRoutingGeometries, geometry, "moe_route_count", [&]<class Geometry>() {
+        kMoeExpertCacheGeometries, geometry, "moe_route_count", [&]<class Geometry>() {
             static_assert(Geometry::kValue.experts % 32 == 0 && Geometry::kValue.experts <= 1024);
             moe_route_count_kernel<Geometry><<<1, Geometry::kValue.experts, 0, stream>>>(
                 expert_ids, Geometry::kValue.top_k * tokens, layer_counts);
@@ -237,19 +265,19 @@ void moe_route_count_launch(const MoeGeometry& geometry, const std::int32_t* exp
     CUDA_CHECK(cudaGetLastError());
 }
 
-void moe_route_launch(const MoeGeometry& geometry, const float* logits, std::int32_t* expert_ids,
-                      float* route_weights, float* shared_scale, std::int32_t tokens,
-                      const std::int32_t* valid_columns, std::int32_t packed_width,
-                      cudaStream_t stream) {
+void moe_route_launch(const MoeGeometry& geometry, const float* logits, const float* router_bias,
+                      std::int32_t* expert_ids, float* route_weights, float* shared_scale,
+                      std::int32_t tokens, const std::int32_t* valid_columns,
+                      std::int32_t packed_width, cudaStream_t stream) {
     const int blocks = (tokens - 1) / kWarpsPerCta + 1;
-    dispatch_moe_geometry(kMoeRoutingGeometries, geometry, "moe_route", [&]<class Geometry>() {
+    dispatch_moe_geometry(kMoeGeometries, geometry, "moe_route", [&]<class Geometry>() {
         if (valid_columns != nullptr) {
             moe_route_kernel<Geometry, true><<<blocks, kWarpsPerCta * kWarpSize, 0, stream>>>(
-                logits, expert_ids, route_weights, shared_scale, tokens, valid_columns,
+                logits, router_bias, expert_ids, route_weights, shared_scale, tokens, valid_columns,
                 packed_width);
         } else {
             moe_route_kernel<Geometry, false><<<blocks, kWarpsPerCta * kWarpSize, 0, stream>>>(
-                logits, expert_ids, route_weights, shared_scale, tokens, nullptr, 1);
+                logits, router_bias, expert_ids, route_weights, shared_scale, tokens, nullptr, 1);
         }
     });
     CUDA_CHECK(cudaGetLastError());
