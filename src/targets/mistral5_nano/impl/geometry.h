@@ -7,7 +7,7 @@
 
 #include "ninfer/ops/gdp_control.h"
 #include "ninfer/ops/moe_expert_record.h"
-#include "ninfer/ops/mqa_attention.h"
+#include "ninfer/ops/dsa.h"
 #include "ninfer/ops/wide_residual.h"
 
 #include <array>
@@ -49,16 +49,16 @@ struct Geometry {
         ops::kGdpControlHeads * ops::kGdpControlValueDim;
 
     // Attention: 16 query heads of 256, one K|V head (key rows 0..255, value rows 256..511).
-    static constexpr std::int32_t attention_query_rows = ops::kMqaHeads * ops::kMqaHeadDim;
-    static constexpr std::int32_t attention_kv_rows    = 2 * ops::kMqaHeadDim;
+    static constexpr std::int32_t attention_query_rows = ops::kDsaQueryHeads * ops::kDsaHeadDim;
+    static constexpr std::int32_t attention_kv_rows    = 2 * ops::kDsaHeadDim;
     // The DSA indexer: 4 heads of 128 queries, one 128-wide key, 4 head weights (key_weights rows
     // 128..131).
-    static constexpr std::int32_t indexer_query_rows = 512;
-    static constexpr std::int32_t indexer_key_dim    = 128;
-    static constexpr std::int32_t indexer_key_rows   = indexer_key_dim + 4;
-    // The indexer's top-k: dense attention is the model's attention exactly while every query sees
-    // at most this many positions.
-    static constexpr std::int32_t index_topk = 2048;
+    static constexpr std::int32_t indexer_query_rows = ops::kDsaIndexHeads * ops::kDsaIndexHeadDim;
+    static constexpr std::int32_t indexer_key_dim    = ops::kDsaIndexHeadDim;
+    static constexpr std::int32_t indexer_key_rows   = indexer_key_dim + ops::kDsaIndexHeads;
+    // The positions each query attends: all of a prefix of at most this many, else the indexer's
+    // top scores.
+    static constexpr std::int32_t index_topk = ops::kDsaTopK;
 
     static constexpr std::int32_t dense_intermediate  = 12288;
     static constexpr std::int32_t shared_intermediate = 4096;

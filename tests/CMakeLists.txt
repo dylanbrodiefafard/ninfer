@@ -605,7 +605,6 @@ set(ninfer_op_tests
   wide_residual
   gdp_control
   clamped_relu2
-  mqa_attention
   causal_conv1d_silu
   layer_norm
   embedding

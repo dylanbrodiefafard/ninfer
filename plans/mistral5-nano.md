@@ -17,7 +17,8 @@ model card. S1 (2026-12-18): the reference harness `tools/reference/mistral5_nan
 llama.cpp within llama.cpp's own numerical noise (Section 9.1). S2 (2026-12-18): formats settled
 (Section 9.2). S3 (in progress): Op status in Section 9.3. S5: the artifact and converter exist
 (2026-12-19). M1 (2026-12-19): an eager single-sequence forward pass over the artifact matches
-the S1 panels (Section 9.4); the identity is not registered with the Engine yet.
+the S1 panels (Section 9.4); DSA sparse attention replaces its dense attention and lifts the
+2048-position bound (Section 9.5); the identity is not registered with the Engine yet.
 Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
@@ -472,9 +473,7 @@ formats every linear needs, then the expert, routing and residual Ops, then spar
 | sigmoid routing rule in `moe_route` | done: the geometry's `MoeRoutingRule::BiasedSigmoid` with routed scale 3.16 (keys sigmoid(r) + bias in FP32, weights from the unbiased scores), `router_bias` FP32 [512], no shared scale; FP64 oracle with a 1e-6 key-rank tolerance and exact (logit, bias) ties, packed graph replay, rejection of missing or misplaced operands; three rule mutations each caught; sanitizers clean. `moe_route_count` serves Nano through Flash-Next's identical E and k. The router's own [512,3072] BF16 projection with FP32 output is the S6 layer's |
 | gate-then-norm output and GDP gating | done as `gdp_gating` (g and beta from the fused z\|a\|b projection's a and b rows, beta already in `gated_delta_product`'s order) and `gdp_gated_norm` (SiLU gate, RMSNorm per 64-value head, plain [1536] weight): FP64 oracles at T 1 to 300 including softplus's linear range and saturated sigmoids, worst norm 0.99 of one BF16 rounding, gating 0.17 of its FP32 bound; beta-order and gate-function mutations each caught; sanitizers clean. The a and b rows reach it through the MXFP8 projection's BF16 output, where Flash-Next keeps its gate inputs FP32; S6 parity judges the cost |
 | wide-residual read/write pair | done as `wide_residual_{broadcast,read,write}` over BF16 [3072,3,T] streams: read = RMSNorm(BF16(sum sigmoid(a_i) S_i)), write = BF16(rho_i S_i + omega_i (u1 + u2)) with the routed and shared MoE updates summed in FP32, in place or distinct; FP64 oracles (the read allows the one-ulp flip of the mix's semantic BF16 cast), saturated gates; retention-sign and read-gate mutations each caught; sanitizers clean. Not yet fused with the following MXFP8 activation quantization |
-| dense FP8-KV MQA (contexts within the top-k) | done as `mqa_fp8_kv_append` (the trained FP8-G128 UE8M0 KV codec, exact oracle, exponent clamped at -127) and `mqa_fp8_attention` (causal over one contiguous per-layer cache, one CTA per query, FP32 online softmax): FP64 oracle over the decoded cache to context 2048, sharp softmaxes; a value-scale mutation caught; sanitizers clean. It is the model's attention exactly while every query sees at most 2048 positions, the M1 scope; it is replaced by the paged sparse route below and removed then |
-| `qsa_selected_attention` at 1 KV head and FP8-G128 KV | open |
-| `dsa_state_append` and `dsa_index_select` | open |
+| DSA sparse attention | done as the `dsa` family (`include/ninfer/ops/dsa.h`) over a paged PageMajor state (64-token pages: E4M3 K/V codes with a UE8M0 byte per 128 values, E4M3 indexer key with one byte per token, lane-batched columns): `dsa_state_append` (the trained FP8-G128 KV codec with the exponent clamped at -127, and the key LayerNorm fused: FP32, rounded to BF16, then one FP8 group), `dsa_index_select` (BF16 head weights from x_mix with exact FP32 rounding, per-head FP8 queries, a streaming FP32 scorer of four queries per CTA over the code rows, and the radix top-2048 with ties to the lower slot, the whole prefix listed while it holds at most 2048 tokens) and `dsa_selected_attention` (the shared selected-attention kernel of `qsa_selected_attention` with a one-KV-head FP8 policy). The radix select and the attention kernel moved verbatim from `qsa.cu` into `src/ops/kernel/sparse_topk.cuh` and `sparse_selected_attention.cuh`, behind a KV policy; `ninfer_qsa_test` passes unchanged. Exact codec oracle with ambiguous-LayerNorm rounding accounted for, FP64 selection oracle (tie window 1e-5 of the largest per-slot term; exact tie groups must take the lowest slots) to 131,072 tokens over two score chunks and both select routes, FP64 attention oracle at S 64 to 2048 with split and unsplit launches; lane-batched selection equals per-row calls bit for bit; five codec, scale and head-weight mutations each caught; memcheck, racecheck, synccheck and initcheck clean on DSA and QSA. `bf16_projection` admits the indexer key [128,3072] (BF16 output) |
 | dense FFN and shared-expert activation, BF16 router and head | done: in-place `clamped_relu2` (FP64 oracle at 4096 and 12288 rows); `bf16_projection` admits the router [512,3072] and the head [262144,3072], both FP32 output (the head on the GEMV at T 1 and the GEMM beyond), with the output dtype a function of (N, K) |
 
 **MXFP8 linear design.** The format stores E4M3 codes `[N,K]` and one UE8M0 byte per row and 32
@@ -541,9 +540,33 @@ spread, which it matches; the tail is routing sensitivity to quantization, not a
 Speeds are M1 diagnostics, not targets: a 1024-token chunk takes 2.5-3 s, of which 2.5 s is
 reading about 5,000 missed records; greedy decode runs at 11 tok/s with about 145 misses per token.
 
-Open for S6: register the identity (package, Engine program, frontend), paged sparse attention
-beyond 2048 positions, CUDA Graph decode, chunked GDP prefill, MXFP8 A8 prefill, and the S4
-residency.
+Open for S6: register the identity (package, Engine program, frontend), CUDA Graph decode,
+chunked GDP prefill, MXFP8 A8 prefill, and the S4 residency.
+
+### 9.5 Sparse attention in the forward pass (2026-12-19)
+
+Each attention block runs its indexer and DSA attention over a one-lane paged state (identity
+block table) sized for the sequence, to 1,048,576 positions: the BF16 key projection, the query
+LayerNorm and MXFP8 projection (skipped while no prefix exceeds 2048 tokens, since selection
+does not read them), `dsa_state_append`, `dsa_index_select` and `dsa_selected_attention`. The
+dense `mqa_fp8_*` Ops are removed. RTX 5090, 10 GiB host pool (7,304 VRAM records):
+
+| check | result |
+|---|---|
+| greedy, prose / code prompts, 300 tokens | agrees with llama.cpp's greedy continuation for 52 / 84 tokens, then diverges at llama.cpp's noise level (Section 9.1) |
+| teacher-forced 4,096-token panel, positions 2049-4095 (selection active), KL(llama ‖ NInfer), top-1 | mean 0.0233 (p99 0.208), 93.6%; oracle A scores 0.0226, 92.7% |
+| same, KL(oracle A ‖ NInfer), top-1 | mean 0.0070 (p99 0.053), 95.4% |
+| selections against llama.cpp's indexer scores of blocks 3, 32, 36, ranked rows | top-2048 overlap 99.2% / 97.1% / 97.0%; recall of llama.cpp's top 256 100% / 99.87% / 99.88% |
+
+In blocks 32 and 36 the 2048th score lies deep in the negative bulk (95-99% of a row's scores
+are at most zero), so the selection boundary falls among slots the indexer rates irrelevant and
+moves with small input differences; the rows with the lowest top-256 recall (75-91%, 40 of 2048)
+recur in both blocks and are hidden-state outliers (89th-97th percentile relative error against
+oracle A), not selection errors; block 3, whose input is nearly llama.cpp's, recalls all of
+llama.cpp's top 1024. Greedy decode runs at 99 tok/s (prose) and 87 tok/s (code), against 105 and
+93 with dense attention: the DSA kernels cost about 0.16 ms per token (attention 12 us per block,
+which splits over the 2048-slot list at short context as well), against about 0.06 ms dense,
+and the eager forward adds 24 launches per token.
 
 ## 10. Risks
 

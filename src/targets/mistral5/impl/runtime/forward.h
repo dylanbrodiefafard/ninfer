@@ -1,10 +1,10 @@
 #pragma once
 
-// The M1 forward pass of the Mistral 5 family (plans/mistral5-nano.md, Section 9.4): eager
-// execution of one sequence over the wide residual, GDP and dense FP8-KV attention mixers, dense
-// and MoE FFNs, with the routed experts made readable per call by the ExpertResidency. Attention is
-// dense, which equals the model's sparse attention exactly while every query sees at most
-// Geometry::index_topk positions, so the context is bounded by that.
+// The forward pass of the Mistral 5 family (plans/mistral5-nano.md, Section 9.4): eager execution
+// of one sequence over the wide residual, GDP and DSA sparse-attention mixers, dense and MoE FFNs,
+// with the routed experts made readable per call by the ExpertResidency. Each attention block's
+// lightning indexer selects the top Geometry::index_topk positions of the causal prefix over its
+// paged FP8 state (one lane).
 
 #include "targets/mistral5/impl/model_view.h"
 #include "targets/mistral5/impl/runtime/cuda_event.h"
@@ -12,7 +12,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
-#include "ninfer/ops/mqa_attention.h"
+#include "ninfer/ops/dsa.h"
 
 #include <cuda_runtime.h>
 
@@ -26,9 +26,9 @@ class Forward {
 public:
     /**
      * Allocates the activations of calls of up to `max_tokens` tokens, the recurrent state and
-     * the FP8 KV caches of a `max_context`-position sequence, and the routed-expert and attention
+     * the paged DSA state of a `max_context`-position sequence, and the routed-expert and attention
      * workspace.
-     * Requires 1 <= max_tokens <= 16384 and 1 <= max_context <= Geometry::index_topk; throws
+     * Requires 1 <= max_tokens <= 16384 and 1 <= max_context <= ops::kDsaMaximumCapacity; throws
      * std::invalid_argument otherwise. `model` and `experts` must outlive the object. The state
      * starts empty (reset()).
      */
@@ -55,8 +55,9 @@ public:
      */
     void logits(const Tensor& hidden, Tensor& logits, cudaStream_t stream) const;
 
-    // Clears the GDP and convolution states and the frontier; the KV caches need no clearing,
-    // since attention reads only positions below the frontier. Asynchronous on `stream`.
+    // Clears the GDP and convolution states and the frontier; the DSA state needs no clearing,
+    // since selection and attention read only positions below the frontier. Asynchronous on
+    // `stream`.
     void reset(cudaStream_t stream);
 
     [[nodiscard]] std::int32_t position() const noexcept { return position_; }
@@ -66,6 +67,7 @@ public:
 private:
     struct Activations {
         Tensor token_ids;    // I32 [T]
+        Tensor slots;        // I32 [T]: the tokens' positions, their DSA state slots
         Tensor embedded;     // BF16 [H,T]
         Tensor streams;      // BF16 [H,3,T]
         Tensor x_mix;        // BF16 [H,T]
@@ -89,6 +91,11 @@ private:
         Tensor attention_query; // BF16 [256,16,T]
         Tensor attention_kv;    // BF16 [512,T]
         Tensor attention_out;   // BF16 [4096,T]
+        Tensor index_normed;    // BF16 [H,T]: the indexer query's LayerNorm of x_mix
+        Tensor index_query;     // BF16 [128,4,T]
+        Tensor index_key;       // BF16 [128,T]: the raw key, normalized by dsa_state_append
+        Tensor selected_ids;    // I32 [index_topk,T]
+        Tensor selected_count;  // I32 [T]
         // FFN
         Tensor dense_hidden;  // BF16 [dense_intermediate,T]; the shared expert uses its prefix
         Tensor router_logits; // FP32 [E,T]
@@ -123,9 +130,10 @@ private:
     std::int32_t position_    = 0;
     std::vector<DeviceBuffer> buffers_;
     Activations full_{};
-    std::vector<Tensor> gdp_state_;  // FP32 [128,64,24] per GDP block
-    std::vector<Tensor> conv_state_; // BF16 [gdp_conv_channels,3] per GDP block
-    std::vector<ops::MqaFp8Cache> kv_cache_;
+    std::vector<Tensor> gdp_state_;             // FP32 [128,64,24] per GDP block
+    std::vector<Tensor> conv_state_;            // BF16 [gdp_conv_channels,3] per GDP block
+    std::vector<ops::DsaPagedState> dsa_state_; // per attention block, sharing block_tables
+    Tensor lanes_;                              // I32 [1] = {0}: the sequence's block-table row
     WorkspaceArena workspace_;
     PinnedHostBuffer host_expert_ids_; // I32 [k,max_tokens]
     // Carries the small per-call transfers (routed ids down, expert tables up) so that the copy

@@ -108,7 +108,6 @@ add_library(ninfer_ops STATIC
   ops/launcher/wide_residual.cu
   ops/launcher/gdp_control.cu
   ops/launcher/clamped_relu2.cu
-  ops/launcher/mqa_attention.cu
   ops/launcher/stream_mean.cu
   ops/launcher/qsa.cu
   ops/launcher/dsa.cu
@@ -259,7 +258,6 @@ add_library(ninfer_ops STATIC
   ops/wrapper/wide_residual.cpp
   ops/wrapper/gdp_control.cpp
   ops/wrapper/clamped_relu2.cpp
-  ops/wrapper/mqa_attention.cpp
   ops/wrapper/stream_mean.cpp
   ops/wrapper/qsa.cpp
   ops/wrapper/dsa.cpp

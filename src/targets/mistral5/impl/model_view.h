@@ -45,8 +45,7 @@ struct GdpWeights {
     Weight output;
 };
 
-// The DSA indexer of one attention block. Bound and resident; the dense attention route of
-// contexts within Geometry::index_topk does not read it.
+// The DSA lightning indexer of one attention block.
 struct IndexerWeights {
     Tensor query_norm;      // BF16 [H] LayerNorm weight
     Tensor query_norm_bias; // BF16 [H]

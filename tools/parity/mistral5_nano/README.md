@@ -3,8 +3,9 @@
 `ninfer_mistral5_nano_parity` runs the eager forward pass of the Mistral 5 family runtime
 (`src/targets/mistral5/impl/runtime/forward.h`) on a `mistral5-nano/mxfp4-mxfp8` artifact, and
 `compare.py` scores its teacher-forced hidden states against the S1 panels
-(`tools/reference/mistral5_nano/README.md`). Contexts are limited to the indexer's top-k (2048), where
-dense attention is the model's attention exactly.
+(`tools/reference/mistral5_nano/README.md`). Attention is the model's DSA sparse attention, so
+contexts reach 1,048,576 positions; the 1 x 4096-token panel (`$M/s1/panel4k.i32`, scored against
+`$M/s1/llama-4k.kld` and `$M/s1/parity-4k/oracle-a.pt`) exercises selection.
 
 The model directory is not mounted in `ninfer-builder`; run the driver from the build volume in a
 container that mounts it:

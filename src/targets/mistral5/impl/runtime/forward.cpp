@@ -7,13 +7,16 @@
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/gated_delta_product.h"
 #include "ninfer/ops/gdp_control.h"
+#include "ninfer/ops/layer_norm.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/moe_route.h"
+#include "ninfer/ops/position.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/wide_residual.h"
 
 #include <algorithm>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -28,11 +31,14 @@ constexpr std::int32_t kGdpHeads    = ops::kGdpControlHeads;
 constexpr std::int32_t kGdpUpdates  = ops::kGdpControlUpdates;
 constexpr std::int32_t kGdpValueDim = ops::kGdpControlValueDim;
 constexpr std::int32_t kConvHistory = Geometry::gdp_conv_kernel - 1;
+// The indexer's LayerNorm epsilon (the key's is fixed inside dsa_state_append).
+constexpr float kIndexNormEps = 1.0e-6F;
 
 static_assert(Geometry::gdp_query_rows == kGdpKeyDim * kGdpHeads &&
               Geometry::gdp_key_rows == kGdpKeyDim * kGdpUpdates * kGdpHeads &&
               Geometry::gdp_value_rows == kGdpValueDim * kGdpUpdates * kGdpHeads);
 static_assert(Geometry::dense_intermediate >= Geometry::shared_intermediate);
+static_assert(kH == ops::kDsaIndexInputDim);
 
 std::int32_t checked_max_tokens(std::int32_t max_tokens) {
     if (max_tokens < 1 || max_tokens > 16384) {
@@ -43,10 +49,10 @@ std::int32_t checked_max_tokens(std::int32_t max_tokens) {
 }
 
 std::int32_t checked_max_context(std::int32_t max_context) {
-    if (max_context < 1 || max_context > Geometry::index_topk) {
+    if (max_context < 1 || max_context > ops::kDsaMaximumCapacity) {
         throw std::invalid_argument("mistral5 forward: max_context " + std::to_string(max_context) +
-                                    " outside [1, " + std::to_string(Geometry::index_topk) +
-                                    "], the dense attention route's exact range");
+                                    " outside [1, " + std::to_string(ops::kDsaMaximumCapacity) +
+                                    "]");
     }
     return max_context;
 }
@@ -64,13 +70,16 @@ Forward::Forward(const ModelView& model, ExpertResidency& experts, std::int32_t 
                  std::int32_t max_context)
     : model_(model), experts_(experts), max_tokens_(checked_max_tokens(max_tokens)),
       max_context_(checked_max_context(max_context)),
-      workspace_(std::max(ops::moe_experts_workspace_capacity_bytes(kMoe, max_tokens_,
-                                                                    ops::MoeActivationProfile::A16),
-                          ops::mqa_fp8_attention_workspace_bytes())),
+      workspace_(std::max(
+          {ops::moe_experts_workspace_capacity_bytes(kMoe, max_tokens_,
+                                                     ops::MoeActivationProfile::A16),
+           ops::dsa_index_select_workspace_bytes(max_tokens_, max_context_),
+           ops::dsa_selected_attention_workspace_bytes(max_tokens_, Geometry::index_topk)})),
       host_expert_ids_(sizeof(std::int32_t) * static_cast<std::size_t>(kMoe.top_k) *
                        static_cast<std::size_t>(max_tokens_)) {
     const std::int32_t t  = max_tokens_;
     full_.token_ids       = allocate(DType::I32, {t});
+    full_.slots           = allocate(DType::I32, {t});
     full_.embedded        = allocate(DType::BF16, {kH, t});
     full_.streams         = allocate(DType::BF16, {kH, kStreams, t});
     full_.x_mix           = allocate(DType::BF16, {kH, t});
@@ -89,9 +98,14 @@ Forward::Forward(const ModelView& model, ExpertResidency& experts, std::int32_t 
     full_.gdp_beta        = allocate(DType::FP32, {kGdpUpdates, kGdpHeads, t});
     full_.gdp_out         = allocate(DType::BF16, {kGdpValueDim, kGdpHeads, t});
     full_.gdp_normed      = allocate(DType::BF16, {Geometry::gdp_output_rows, t});
-    full_.attention_query = allocate(DType::BF16, {ops::kMqaHeadDim, ops::kMqaHeads, t});
+    full_.attention_query = allocate(DType::BF16, {ops::kDsaHeadDim, ops::kDsaQueryHeads, t});
     full_.attention_kv    = allocate(DType::BF16, {Geometry::attention_kv_rows, t});
     full_.attention_out   = allocate(DType::BF16, {Geometry::attention_query_rows, t});
+    full_.index_normed    = allocate(DType::BF16, {kH, t});
+    full_.index_query     = allocate(DType::BF16, {ops::kDsaIndexHeadDim, ops::kDsaIndexHeads, t});
+    full_.index_key       = allocate(DType::BF16, {ops::kDsaIndexHeadDim, t});
+    full_.selected_ids    = allocate(DType::I32, {Geometry::index_topk, t});
+    full_.selected_count  = allocate(DType::I32, {t});
     full_.dense_hidden    = allocate(DType::BF16, {Geometry::dense_intermediate, t});
     full_.router_logits   = allocate(DType::FP32, {kMoe.experts, t});
     full_.expert_ids      = allocate(DType::I32, {kMoe.top_k, t});
@@ -100,14 +114,28 @@ Forward::Forward(const ModelView& model, ExpertResidency& experts, std::int32_t 
     full_.latent_mixed    = allocate(DType::BF16, {kMoe.hidden, t});
     full_.latent_normed   = allocate(DType::BF16, {kMoe.hidden, t});
 
+    // One lane whose logical page p is physical page p of every attention block's planes.
+    const std::int32_t pages = (max_context_ + ops::kDsaPageTokens - 1) / ops::kDsaPageTokens;
+    std::vector<std::int32_t> identity(static_cast<std::size_t>(pages));
+    std::iota(identity.begin(), identity.end(), 0);
+    const Tensor block_tables = allocate(DType::I32, {pages, 1});
+    CUDA_CHECK(cudaMemcpy(block_tables.data, identity.data(), block_tables.bytes(),
+                          cudaMemcpyHostToDevice));
+    lanes_ = allocate(DType::I32, {1});
+    CUDA_CHECK(cudaMemset(lanes_.data, 0, lanes_.bytes()));
+    const auto plane = [&](std::int32_t lead) {
+        return allocate(DType::U8, {lead, ops::kDsaPageTokens, pages});
+    };
     for (std::int32_t block = 0; block < Geometry::blocks; ++block) {
         if (Geometry::is_attention(block)) {
-            const std::int32_t c = max_context;
-            kv_cache_.push_back(ops::MqaFp8Cache{
-                .k_codes  = allocate(DType::U8, {ops::kMqaHeadDim, c}),
-                .v_codes  = allocate(DType::U8, {ops::kMqaHeadDim, c}),
-                .k_scales = allocate(DType::U8, {ops::kMqaKvGroups, c}),
-                .v_scales = allocate(DType::U8, {ops::kMqaKvGroups, c}),
+            dsa_state_.push_back(ops::DsaPagedState{
+                .k_codes      = plane(ops::kDsaHeadDim),
+                .v_codes      = plane(ops::kDsaHeadDim),
+                .k_scales     = plane(ops::kDsaKvGroups),
+                .v_scales     = plane(ops::kDsaKvGroups),
+                .index_codes  = plane(ops::kDsaIndexHeadDim),
+                .index_scales = plane(1),
+                .block_tables = block_tables,
             });
         } else {
             gdp_state_.push_back(allocate(DType::FP32, {kGdpKeyDim, kGdpValueDim, kGdpHeads}));
@@ -134,6 +162,7 @@ Forward::Activations Forward::columns(std::int32_t tokens) const {
     // Each activation's token column is its last dimension.
     const auto cut   = [tokens](const Tensor& full, int dim) { return full.slice(dim, 0, tokens); };
     a.token_ids      = cut(full_.token_ids, 0);
+    a.slots          = cut(full_.slots, 0);
     a.embedded       = cut(full_.embedded, 1);
     a.streams        = cut(full_.streams, 2);
     a.x_mix          = cut(full_.x_mix, 1);
@@ -155,6 +184,11 @@ Forward::Activations Forward::columns(std::int32_t tokens) const {
     a.attention_query = cut(full_.attention_query, 2);
     a.attention_kv    = cut(full_.attention_kv, 1);
     a.attention_out   = cut(full_.attention_out, 1);
+    a.index_normed    = cut(full_.index_normed, 1);
+    a.index_query     = cut(full_.index_query, 2);
+    a.index_key       = cut(full_.index_key, 1);
+    a.selected_ids    = cut(full_.selected_ids, 1);
+    a.selected_count  = cut(full_.selected_count, 0);
     a.dense_hidden    = cut(full_.dense_hidden, 1);
     a.router_logits   = cut(full_.router_logits, 1);
     a.expert_ids      = cut(full_.expert_ids, 1);
@@ -185,14 +219,39 @@ void Forward::gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, Activations
 
 void Forward::attention_mixer(const AttentionWeights& w, std::int32_t attention_index,
                               std::int32_t first_position, Activations& a, cudaStream_t stream) {
-    ops::MqaFp8Cache& cache = kv_cache_.at(static_cast<std::size_t>(attention_index));
-    const std::int32_t t    = a.x_mix.ne[1];
+    ops::DsaPagedState& state     = dsa_state_.at(static_cast<std::size_t>(attention_index));
+    const IndexerWeights& indexer = w.indexer;
+    const std::int32_t t          = a.x_mix.ne[1];
     Tensor query(a.attention_query.data, DType::BF16, {Geometry::attention_query_rows, t});
     ops::linear(a.x_mix, w.query, query, stream);
     ops::linear(a.x_mix, w.key_value, a.attention_kv, stream);
-    ops::mqa_fp8_kv_append(a.attention_kv, first_position, cache, stream);
-    Tensor heads(a.attention_out.data, DType::BF16, {ops::kMqaHeadDim, ops::kMqaHeads, t});
-    ops::mqa_fp8_attention(a.attention_query, cache, first_position, heads, workspace_, stream);
+    // key_weights holds the indexer key rows, then the head-weight rows dsa_index_select applies.
+    const Tensor key_rows(indexer.key_weights.data, DType::BF16, {kH, Geometry::indexer_key_dim});
+    const Tensor head_rows(static_cast<std::uint16_t*>(indexer.key_weights.data) +
+                               static_cast<std::size_t>(Geometry::indexer_key_dim) * kH,
+                           DType::BF16, {kH, ops::kDsaIndexHeads});
+    ops::bf16_projection(a.x_mix, key_rows, a.index_key, stream);
+    // Selection reads the indexer query only once a prefix exceeds the top-k.
+    const std::int32_t visible = first_position + t;
+    if (visible > Geometry::index_topk) {
+        ops::layer_norm(a.x_mix, indexer.query_norm, indexer.query_norm_bias, kIndexNormEps,
+                        a.index_normed, stream);
+        Tensor index_query(a.index_query.data, DType::BF16, {Geometry::indexer_query_rows, t});
+        ops::linear(a.index_normed, indexer.query, index_query, stream);
+    }
+    ops::dsa_state_append(a.attention_kv, a.index_key, indexer.key_norm, indexer.key_norm_bias,
+                          a.slots, lanes_, state, stream);
+    {
+        const WorkspaceArena::Scope scope = workspace_.scope();
+        ops::dsa_index_select(a.index_query, a.x_mix, head_rows, state, a.slots, lanes_, visible,
+                              a.selected_ids, a.selected_count, workspace_, stream);
+    }
+    Tensor heads(a.attention_out.data, DType::BF16, {ops::kDsaHeadDim, ops::kDsaQueryHeads, t});
+    {
+        const WorkspaceArena::Scope scope = workspace_.scope();
+        ops::dsa_selected_attention(a.attention_query, a.selected_ids, a.selected_count, lanes_,
+                                    state, heads, workspace_, stream);
+    }
     ops::linear(a.attention_out, w.output, a.mixer_update, stream);
 }
 
@@ -267,6 +326,7 @@ Tensor Forward::run(std::span<const std::int32_t> tokens, cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpyAsync(a.token_ids.data, tokens.data(), tokens.size_bytes(),
                                cudaMemcpyHostToDevice, stream));
     ops::embedding(a.token_ids, model_.embedding, a.embedded, stream);
+    ops::fill_i32_positions(a.slots, position_, stream);
     ops::wide_residual_broadcast(a.embedded, a.streams, stream);
 
     std::int32_t gdp_index       = 0;
