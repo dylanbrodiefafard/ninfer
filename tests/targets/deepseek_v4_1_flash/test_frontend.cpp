@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -174,6 +175,24 @@ Parsed parse(const std::shared_ptr<const fi::Tokenizer>& tokenizer, fi::Thinking
               "streamed call equals whole call: " + what);
     }
     return whole;
+}
+
+void turn_terminator(const std::shared_ptr<const fi::Tokenizer>& tokenizer) {
+    fi::OutputParser parser(tokenizer, fi::ThinkingMode::Thinking, {});
+    fi::OutputPublication publication;
+    const auto thought = tokenizer->encode_trusted("Compare the results.");
+    const auto answer  = tokenizer->encode_trusted("They match.");
+    const std::array<TokenId, 1> close{fi::kThinkCloseToken};
+    parser.push(thought, publication);
+    parser.push(close, publication);
+    check(parser.channel() == OutputChannel::Content, "the first close enters the answer phase");
+    parser.push(answer, publication);
+    parser.push(close, publication);
+    Parsed out;
+    collect(publication, out);
+    check(!parser.channel() && out.reasoning == "Compare the results." &&
+              out.content == "They match.",
+          "the second close ends parsing without adding text to either channel");
 }
 
 void chat_cases(const std::shared_ptr<const fi::Tokenizer>& tokenizer) {
@@ -494,6 +513,7 @@ int main(int argc, char** argv) {
     tokenizer_cases(*tokenizer);
     literal_client_text(*tokenizer);
     chat_cases(tokenizer);
+    turn_terminator(tokenizer);
     malformed_calls(tokenizer);
     std::cout << "deepseek frontend failures=" << failures << '\n';
     return failures == 0 ? 0 : 1;

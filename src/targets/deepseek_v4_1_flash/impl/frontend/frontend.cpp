@@ -443,6 +443,10 @@ public:
                policy.token_ids.end();
     }
 
+    [[nodiscard]] bool content_close_is_stop() const {
+        return policy.include_model_defaults || stop_token(fi::kThinkCloseToken);
+    }
+
     [[nodiscard]] static bool at_limit(const State& s) noexcept {
         return s.in_reasoning && s.limit.budget_tokens != 0 &&
                s.limit.used_tokens >= s.limit.budget_tokens;
@@ -489,13 +493,20 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
     m.preview_channels.clear();
     Impl::State& s = m.preview_state;
 
-    const auto complete = [&](std::uint32_t count, FinishReason reason, bool reject = false) {
+    const auto complete = [&](std::uint32_t count, FinishReason reason,
+                              std::optional<TokenId> grammar_stop = {}) {
         m.preview_channels.resize(count);
         // Every accepted token was sampled under the grammar's mask; a violation is a broken
         // invariant (std::logic_error).
         if (m.grammar_state) {
-            const auto prefix = tokens.first(count);
-            if (reason != FinishReason::None && m.preview_tool_issue) {
+            auto prefix = tokens.first(count);
+            std::vector<TokenId> canonical;
+            if (grammar_stop) {
+                canonical.assign(prefix.begin(), prefix.end());
+                canonical.back() = *grammar_stop;
+                prefix           = canonical;
+            }
+            if (!grammar_stop && reason != FinishReason::None && m.preview_tool_issue) {
                 m.preview_tool_issue->mask_admitted = m.grammar_state->admits_prefix(prefix);
                 m.grammar_state->preview(
                     *m.preview_tool_issue->mask_admitted ? prefix : std::span<const TokenId>{});
@@ -504,8 +515,9 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             }
         }
         m.preview_ready = true;
-        return runtime::OutputDecision{
-            .accepted_tokens = count, .finish_reason = reason, .reject_generated_round = reject};
+        return runtime::OutputDecision{.accepted_tokens        = count,
+                                       .finish_reason          = reason,
+                                       .reject_generated_round = count == 0};
     };
 
     for (std::size_t index = 0; index < tokens.size(); ++index) {
@@ -515,33 +527,37 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             throw std::out_of_range("generated token is outside the vocabulary: " +
                                     std::to_string(token));
         }
-        const bool stop = m.stop_token(token);
+        const bool content_close = !m.raw && !s.in_reasoning && token == fi::kThinkCloseToken;
+        const bool stop          = content_close ? m.content_close_is_stop() : m.stop_token(token);
         if (token == fi::kEosToken && s.in_reasoning && !m.raw) {
             // The sampler excludes model stops in reasoning; a round sampled before that exclusion
             // (speculation) is rejected.
             m.preview_state = m.state;
             m.preview_output.clear();
-            return complete(0, FinishReason::None, true);
+            return complete(0, FinishReason::None);
         }
         if (Impl::at_limit(s) && token != fi::kThinkCloseToken && !stop) {
             throw std::logic_error("sampler crossed the reasoning-token budget without a close");
         }
         if (stop) {
-            // The text before the stop token publishes first; raw output and publish_stop_token
-            // then add the token's own text as content.
-            const auto stopped_bytes =
-                token == fi::kEosToken ? std::string_view{} : m.tokenizer->token_bytes(token);
+            // The parsed content close uses EOS framing but is never published, even when
+            // caller stops are publishable. Only the matcher sees EOS in place of the sampled ID.
+            const auto grammar_stop  = content_close ? std::optional(fi::kEosToken) : std::nullopt;
+            const auto stopped_bytes = token == fi::kEosToken || content_close
+                                           ? std::string_view{}
+                                           : m.tokenizer->token_bytes(token);
             const bool matched_stop = m.close(s, m.preview_output, Impl::Flush::Yes, stopped_bytes);
-            const bool published = (m.policy.publish_stop_token || m.raw) && !m.preview_tool_issue;
+            const bool published =
+                !content_close && (m.policy.publish_stop_token || m.raw) && !m.preview_tool_issue;
             m.preview_channels.push_back(published ? std::optional(OutputChannel::Content)
                                                    : std::nullopt);
-            if (matched_stop) { return complete(count, FinishReason::StopString); }
+            if (matched_stop) { return complete(count, FinishReason::StopString, grammar_stop); }
             if (published) {
                 std::string text;
                 fi::append_valid_utf8(text, m.tokenizer->token_bytes(token));
                 publish(m.preview_output, OutputChannel::Content, std::move(text));
             }
-            return complete(count, FinishReason::StopToken);
+            return complete(count, FinishReason::StopToken, grammar_stop);
         }
         bool matched = false;
         if (m.raw) {
@@ -550,10 +566,10 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             matched = m.feed_text(s, OutputChannel::Content, Impl::take_raw_text(s, false),
                                   m.preview_output);
         } else if (token == fi::kEosToken) {
-            // An EOS that is not a stop token (model stops disabled, EOS not listed) is an ordinary
-            // generated token: it has no text and the turn continues, so it never reaches the
-            // parser, whose EOS ends the turn. In reasoning it was rejected above.
+            // Disabled EOS has no text and does not end the turn. In reasoning it was rejected.
             m.preview_channels.push_back(std::nullopt);
+        } else if (content_close) {
+            throw std::logic_error("sampler selected a disabled DeepSeek turn terminator");
         } else {
             const bool closes = s.in_reasoning && token == fi::kThinkCloseToken;
             m.preview_channels.push_back(closes ? std::nullopt : s.parser.channel());
@@ -611,7 +627,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             return complete(count, FinishReason::None);
         }
         // The next token's eligible domain changes: the budget forces the close, or the close
-        // ended reasoning (model stops become eligible and the close is suppressed).
+        // ended reasoning and model stops become eligible.
         const bool left_reasoning = m.state.in_reasoning && !s.in_reasoning;
         if ((Impl::at_limit(s) || left_reasoning) && index + 1 < tokens.size()) {
             return complete(count, FinishReason::None);
@@ -716,7 +732,10 @@ bool OutputSession::model_stop_tokens_allowed() const noexcept {
 }
 
 std::optional<TokenId> OutputSession::suppressed_reasoning_end_token() const noexcept {
-    if (impl_ == nullptr || impl_->raw || impl_->state.in_reasoning) { return std::nullopt; }
+    if (impl_ == nullptr || impl_->raw || impl_->state.in_reasoning ||
+        impl_->content_close_is_stop()) {
+        return std::nullopt;
+    }
     return fi::kThinkCloseToken;
 }
 
@@ -751,9 +770,9 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
         std::fill(words.begin(), words.end(), ~std::uint32_t{0});
     }
 
-    // The session's own policy along each node's path: reasoning ends at the close token, each
-    // other reasoning token counts against the budget, and a node at the budget admits only the
-    // close. After reasoning the close token never publishes as content.
+    // Before the phase transition the close is a grammar token and can be forced by the budget.
+    // In content it is a stop, so copy EOS eligibility rather than matching the close's bytes.
+    // A draft below a content close cannot commit; preview stops at the close itself.
     struct Node {
         bool in_reasoning  = false;
         std::uint32_t used = 0;
@@ -761,8 +780,10 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
 
     std::vector<Node> nodes(tokens.size());
     nodes[0] = Node{.in_reasoning = m.state.in_reasoning, .used = m.state.limit.used_tokens};
-    const auto close      = static_cast<std::size_t>(fi::kThinkCloseToken);
-    const std::uint32_t c = std::uint32_t{1} << (close % 32);
+    const auto close         = static_cast<std::size_t>(fi::kThinkCloseToken);
+    const std::uint32_t c    = std::uint32_t{1} << (close % 32);
+    constexpr auto eos       = static_cast<std::size_t>(fi::kEosToken);
+    const bool stop_on_close = m.content_close_is_stop();
     for (std::size_t node = 0; node < tokens.size(); ++node) {
         if (node != 0) {
             const std::int32_t parent = parents[node];
@@ -781,7 +802,11 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
         const std::span<std::uint32_t> row = words.subspan(node * kMaskWords, kMaskWords);
         const Node& n                      = nodes[node];
         if (!n.in_reasoning) {
-            if (!m.raw) { row[close / 32] &= ~c; }
+            if (stop_on_close && (row[eos / 32] & (std::uint32_t{1} << (eos % 32))) != 0) {
+                row[close / 32] |= c;
+            } else {
+                row[close / 32] &= ~c;
+            }
             continue;
         }
         if (m.state.limit.budget_tokens == 0 || n.used < m.state.limit.budget_tokens) { continue; }

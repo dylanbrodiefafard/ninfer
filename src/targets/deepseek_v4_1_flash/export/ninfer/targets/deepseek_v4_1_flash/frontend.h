@@ -93,11 +93,11 @@ struct ReasoningReplayPublication {
  * eligible). Calls come from one thread.
  *
  * Eligibility the sampler applies: while in reasoning (not raw), model stops are not eligible
- * (model_stop_tokens_allowed false); after reasoning the dedicated close token is suppressed
- * (suppressed_reasoning_end_token); once the budget's reasoning tokens are used, the next token
- * is the close. A request with declared tools or an output constraint has a token grammar
- * (frontend_internal::TokenGrammarCompiler) that masks every sampled token; its committed matcher
- * advances with commit_preview only.
+ * (model_stop_tokens_allowed false); at the reasoning budget, the next token is the close.
+ * In parsed content, the same token is a hidden turn terminator wherever EOS is grammatically
+ * eligible. It is suppressed if model defaults are disabled and the caller did not list the
+ * close as a stop. A request with declared tools or an output constraint has a token grammar that
+ * masks every sampled token; its committed matcher advances with commit_preview only.
  *
  * Under ReasoningLimitAction::Retry the token that uses up the budget ends its round (finish None)
  * with reasoning_limit_retry_required set, once per request: the executor retries without

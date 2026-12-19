@@ -193,8 +193,17 @@ in the client's member order (an EBNF grammar is not rendered). The constrained 
 directly after the reasoning close, with no framing line feeds, as `encoding.py` renders it and the
 model answers unconstrained. Reasoning ends only at the
 dedicated `</think>` token, in the grammar as in the output parser: text that spells `</think>`
-with ordinary tokens stays reasoning. Declared tools always constrain the answer to free text
-followed by at most one DSML block (`\n\n<｜DSML｜ calls>`, one or more `invoke` elements,
+with ordinary tokens stays reasoning. In parsed answer content, including when thinking is
+disabled, the dedicated `</think>` token ends the turn like EOS. It is eligible only where the
+output grammar admits EOS: never inside an unfinished DSML block or before a response document
+is complete. A text completion reports `finish_reason: "stop"`; a completed DSML batch still
+reports `tool_calls` in Chat Completions. The terminator is not streamed or listed in
+`logprobs.content`. Like EOS, it uses one completion token but no reasoning token. It is not
+matched as a caller stop string; a stop string matched in preceding text keeps its usual
+behavior. A reasoning-budget close still only transitions to the answer phase.
+
+Declared tools always constrain the answer to free text followed by at most one DSML block
+(`\n\n<｜DSML｜ calls>`, one or more `invoke` elements,
 `</｜DSML｜ calls>`) and then the end of the turn; each invoke names a declared tool, its
 parameters appear in any order with every required one present and only keys the schema permits.
 String parameters are raw text after `string="true"`, including when constrained; other values

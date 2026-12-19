@@ -32,14 +32,14 @@ struct OutputPublication {
 
 // Incremental output semantics of `encoding.py`'s parse_message_from_completion_text, over
 // committed tokens. A thinking-mode turn starts in reasoning, which the dedicated close token
-// (128822) ends; the content that follows ends at EOS. With declared tools, the content text
-// "\n\n<｜DSML｜ calls" opens a DSML block, parsed as `parse_tool_calls` parses it, whose
-// complete, well-formed calls of declared tools with JSON-valid non-string values publish as
-// ToolCall values. Text publishes as soon as it is unambiguous: an incomplete UTF-8 sequence
-// and a possible block opener are held back. Call names keep their "namespace::name"
-// qualification and arguments are `decode_dsml_to_arguments`'s JSON object text. A malformed
-// block or invalid argument fails the turn, and a truncated block is withheld. With a tool
-// grammar the completed arguments must also satisfy the declared schema.
+// (128822) ends; the content that follows ends at EOS or another dedicated close.
+// With declared tools, "\n\n<｜DSML｜ calls" opens a DSML block. The parser follows
+// `parse_tool_calls`: complete, well-formed calls of declared tools with JSON-valid non-string
+// arguments publish as ToolCall values. Text publishes as soon as it is unambiguous: the parser
+// holds back incomplete UTF-8 sequences and possible block openers. Call names keep their
+// "namespace::name" qualification and arguments are `decode_dsml_to_arguments`'s JSON object
+// text. A malformed block or invalid argument fails the turn, and a truncated block is
+// withheld. With a tool grammar, completed arguments must satisfy the declared schema.
 class OutputParser {
 public:
     // `tools` are the request's OpenAI tool declarations; without any, DSML text is content.
@@ -48,10 +48,11 @@ public:
                  std::span<const std::string> tools,
                  std::shared_ptr<const TokenGrammarData> grammar = nullptr);
 
-    // Consumes committed tokens. Tokens after EOS are a logic error.
+    // Consumes committed tokens. Tokens after a turn terminator are a logic error.
     void push(std::span<const TokenId> tokens, OutputPublication& out);
-    // Ends the turn (EOS, a stop or a limit): an unfinished constrained block is discarded,
-    // not converted to answer text. A caller stop may itself complete the reserved trigger.
+    // Ends the turn (a turn terminator, a caller stop or a limit): an unfinished block is
+    // discarded, not converted to answer text. A caller stop may itself complete the reserved
+    // trigger.
     void finish(OutputPublication& out, std::string_view stopped_bytes = {});
 
     // The channel the next token's text enters: reasoning or content, or none inside a DSML

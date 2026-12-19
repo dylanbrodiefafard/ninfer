@@ -40,7 +40,10 @@ inline constexpr std::uint32_t kResponseFramingLineFeeds = 0;
 // up to the close token 128822, the event at which the output parser leaves reasoning. Text that
 // spells `</think>` with other tokens stays reasoning in both.
 //
-// Tools: free content text, then at most one DSML block, then only EOS. The block opens with
+// In content the output session admits the close ID as a turn terminator wherever the grammar
+// admits EOS. This keeps it out of incomplete response documents and DSML blocks.
+//
+// Tools: free content text, then at most one DSML block, then only a turn terminator. It opens with
 // "\n\n<｜DSML｜ calls>\n" (the parser's block opener), holds one or more invokes of declared tools
 // separated by "\n", and closes with "\n</｜DSML｜ calls>". An invoke is `<｜DSML｜ invoke
 // name="NAME">\n`, its parameters in any order (each `<｜DSML｜ parameter name="KEY"

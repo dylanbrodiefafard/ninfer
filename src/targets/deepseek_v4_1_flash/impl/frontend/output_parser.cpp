@@ -285,9 +285,9 @@ void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out)
     for (const TokenId token : tokens) {
         if (out.tool_issue) { return; }
         if (phase_ == Phase::Terminal) {
-            throw std::logic_error("DeepSeek output continued after EOS");
+            throw std::logic_error("DeepSeek output continued after the turn ended");
         }
-        if (token == kEosToken) {
+        if (token == kEosToken || (phase_ != Phase::Reasoning && token == kThinkCloseToken)) {
             finish(out);
             continue;
         }

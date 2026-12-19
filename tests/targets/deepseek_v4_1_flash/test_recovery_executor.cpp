@@ -1628,8 +1628,10 @@ void cycle_at_reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer&
               result.error);
     require_retry(program, retry, "cycle at the reasoning cap");
 
+    Tokens content_close = first;
+    content_close.back() = fi::kThinkCloseToken;
     ScriptProgram unfunded;
-    unfunded.attempts      = {first};
+    unfunded.attempts      = {content_close};
     unfunded.exclusions    = {{2}};
     unfunded.paged_context = true;
     // Two body tokens reach the cap; the proposed close and first answer token must be
@@ -1645,7 +1647,8 @@ void cycle_at_reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer&
               closed.result.reasoning_limit.forced_closes == 1 &&
               closed.result.reasoning_limit.used_tokens == cap &&
               closed.widest_decode_round_tokens == 4 &&
-              closed.result.generated_token_ids == first &&
+              closed.result.finish_reason == ninfer::FinishReason::StopToken &&
+              closed.result.generated_token_ids == content_close &&
               closed.result.reasoning_limit.forced_tokens.size() == 1 &&
               closed.result.reasoning_limit.forced_tokens.front().generated_token_index == cap,
           "verification across an unfunded cap must trim its suffix and sample the close next: " +
