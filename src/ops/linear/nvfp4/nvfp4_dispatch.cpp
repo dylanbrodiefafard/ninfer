@@ -24,6 +24,8 @@ enum class Nvfp4LinearRoute : std::uint8_t {
 // BF16 activations on tensor cores for T>=2; T=1 keeps the GEMV decode kernel. The [640,2560] conv
 // projection takes the MMA because it ties SmallT at T<=4 and is 2x faster from T=16 on the RTX
 // 5090 (cold L2: T=16 8.2 us against 18.4 us); the Qwen4 [512,2048] conv projection follows it.
+// The Mistral 5 draft head streams 384 MiB of codes, so it takes the MMA, which reads them once
+// for every column, from T=2.
 bool a16_uses_mma(Nvfp4Problem problem, std::int32_t tokens) {
     if (tokens < 2) { return false; }
     switch (problem) {
@@ -43,6 +45,7 @@ bool a16_uses_mma(Nvfp4Problem problem, std::int32_t tokens) {
     case Nvfp4Problem::Qwen4DflashGateUp:
     case Nvfp4Problem::Qwen4DflashDown:
     case Nvfp4Problem::Qwen4DflashConvProj:
+    case Nvfp4Problem::Mistral5DraftHead:
         return true;
     case Nvfp4Problem::AttnInput:
     case Nvfp4Problem::GdnInput:
@@ -95,6 +98,7 @@ std::int32_t first_w4a4_tokens(Nvfp4Problem problem) {
     case Nvfp4Problem::Qwen4DflashDown:
     case Nvfp4Problem::Qwen4DflashConvProj:
     case Nvfp4Problem::Qwen4DflashSelector:
+    case Nvfp4Problem::Mistral5DraftHead:
         return std::numeric_limits<std::int32_t>::max();
     }
     throw std::logic_error("unreachable NVFP4 linear problem");

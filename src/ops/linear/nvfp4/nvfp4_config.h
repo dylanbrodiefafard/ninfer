@@ -159,6 +159,9 @@ using Nvfp4Qwen4DflashGateUpGeometry   = Nvfp4GemvGeometry<12288, 2048>;
 using Nvfp4Qwen4DflashDownGeometry     = Nvfp4GemvGeometry<2048, 6144>;
 using Nvfp4Qwen4DflashConvProjGeometry = Nvfp4GemvGeometry<512, 2048>;
 using Nvfp4Qwen4DflashSelectorGeometry = Nvfp4GemvGeometry<256, 2048>;
+// The Mistral 5 Nano MTP draft head: an NVFP4 copy of the BF16 output head [262144, 3072] that
+// only the greedy draft steps read, at one column per drafting lane.
+using Nvfp4Mistral5DraftHeadGeometry = Nvfp4GemvGeometry<262144, 3072>;
 
 inline constexpr std::int32_t kNvfp4A16KSplitLastTokens = 16;
 
@@ -211,6 +214,7 @@ enum class Nvfp4Problem : std::uint8_t {
     Qwen4DflashDown,
     Qwen4DflashConvProj,
     Qwen4DflashSelector,
+    Mistral5DraftHead,
 };
 
 inline constexpr bool is_nvfp4_linear_problem(std::int32_t output_rows, std::int32_t input_rows) {
@@ -265,7 +269,9 @@ inline constexpr bool is_nvfp4_linear_problem(std::int32_t output_rows, std::int
            (output_rows == Nvfp4Qwen4DflashConvProjGeometry::kOutputRows &&
             input_rows == Nvfp4Qwen4DflashConvProjGeometry::kInputRows) ||
            (output_rows == Nvfp4Qwen4DflashSelectorGeometry::kOutputRows &&
-            input_rows == Nvfp4Qwen4DflashSelectorGeometry::kInputRows);
+            input_rows == Nvfp4Qwen4DflashSelectorGeometry::kInputRows) ||
+           (output_rows == Nvfp4Mistral5DraftHeadGeometry::kOutputRows &&
+            input_rows == Nvfp4Mistral5DraftHeadGeometry::kInputRows);
 }
 
 inline Nvfp4Problem resolve_nvfp4_problem(std::int32_t output_rows, std::int32_t input_rows) {
@@ -373,6 +379,10 @@ inline Nvfp4Problem resolve_nvfp4_problem(std::int32_t output_rows, std::int32_t
         input_rows == Nvfp4Qwen4DflashSelectorGeometry::kInputRows) {
         return Nvfp4Problem::Qwen4DflashSelector;
     }
+    if (output_rows == Nvfp4Mistral5DraftHeadGeometry::kOutputRows &&
+        input_rows == Nvfp4Mistral5DraftHeadGeometry::kInputRows) {
+        return Nvfp4Problem::Mistral5DraftHead;
+    }
     throw std::invalid_argument("unsupported NVFP4 problem");
 }
 
@@ -458,9 +468,11 @@ enum class Nvfp4W4a4Route : std::uint8_t {
     case Nvfp4Problem::Qwen4DflashDown:
     case Nvfp4Problem::Qwen4DflashConvProj:
     case Nvfp4Problem::Qwen4DflashSelector:
+    case Nvfp4Problem::Mistral5DraftHead:
         break;
     }
-    throw std::invalid_argument("nvfp4 W4A4: DFlash2, Flash-Next and Qwen4 problems are A16-only");
+    throw std::invalid_argument(
+        "nvfp4 W4A4: the DFlash2, Flash-Next, Qwen4 and Mistral 5 problems are A16-only");
 }
 
 // Every W4A4 table routes all widths above this one to the TMA kernel.
@@ -639,6 +651,7 @@ inline constexpr std::int32_t kNvfp4DflashConvProjPassTokens = kNvfp4LastSmallT;
     case Nvfp4Problem::Qwen4DflashGateUp:
     case Nvfp4Problem::Qwen4DflashDown:
     case Nvfp4Problem::Qwen4DflashConvProj:
+    case Nvfp4Problem::Mistral5DraftHead:
         return false;
     }
     return false;
@@ -677,6 +690,7 @@ inline constexpr std::int32_t kNvfp4DflashConvProjPassTokens = kNvfp4LastSmallT;
     case Nvfp4Problem::Qwen4DflashDown:
     case Nvfp4Problem::Qwen4DflashConvProj:
     case Nvfp4Problem::Qwen4DflashSelector:
+    case Nvfp4Problem::Mistral5DraftHead:
         return false;
     }
     return false;

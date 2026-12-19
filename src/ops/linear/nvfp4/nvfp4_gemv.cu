@@ -115,6 +115,9 @@ void launch_nvfp4_decode(const Tensor& x, const Weight& weight, Tensor& out, cud
     case Nvfp4Problem::Qwen4DflashSelector:
         launch_exact<Nvfp4Qwen4DflashSelectorGeometry>(x, weight, out, stream);
         return;
+    case Nvfp4Problem::Mistral5DraftHead:
+        launch_exact<Nvfp4Mistral5DraftHeadGeometry>(x, weight, out, stream);
+        return;
     }
 }
 

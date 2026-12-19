@@ -71,6 +71,9 @@ void launch_nvfp4_a16_mma(const Tensor& x, const Weight& weight, Tensor& out, cu
     case Nvfp4Problem::Qwen4DflashConvProj:
         run.template operator()<Nvfp4Qwen4DflashConvProjGeometry>();
         return;
+    case Nvfp4Problem::Mistral5DraftHead:
+        run.template operator()<Nvfp4Mistral5DraftHeadGeometry>();
+        return;
     default:
         throw std::invalid_argument("NVFP4 A16 MMA: unsupported problem");
     }

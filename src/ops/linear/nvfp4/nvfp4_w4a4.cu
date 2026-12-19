@@ -133,6 +133,7 @@ void launch_nvfp4_w4a4(const Tensor& x, const Weight& weight, Tensor& out,
     case Nvfp4Problem::Qwen4DflashDown:
     case Nvfp4Problem::Qwen4DflashConvProj:
     case Nvfp4Problem::Qwen4DflashSelector:
+    case Nvfp4Problem::Mistral5DraftHead:
         break;
     }
     throw std::logic_error("nvfp4 W4A4 linear: admitted problem without a launcher");

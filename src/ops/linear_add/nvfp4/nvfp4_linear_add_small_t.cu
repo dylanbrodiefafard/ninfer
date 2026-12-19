@@ -89,6 +89,7 @@ void nvfp4_linear_add_small_t_launch(const Tensor& x, const Weight& weight, Tens
     case Nvfp4Problem::Qwen4DflashDown:
     case Nvfp4Problem::Qwen4DflashConvProj:
     case Nvfp4Problem::Qwen4DflashSelector:
+    case Nvfp4Problem::Mistral5DraftHead:
         break;
     }
     throw std::invalid_argument("nvfp4 linear_add: unsupported problem");

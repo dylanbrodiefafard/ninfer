@@ -111,6 +111,7 @@ void launch_nvfp4_small_t(const Tensor& x, const Weight& weight, Tensor& out, cu
     case Nvfp4Problem::Qwen4DflashGateUp:
     case Nvfp4Problem::Qwen4DflashDown:
     case Nvfp4Problem::Qwen4DflashConvProj:
+    case Nvfp4Problem::Mistral5DraftHead:
         break;
     }
     throw std::invalid_argument("nvfp4 linear SmallT: the problem has no SmallT route");
