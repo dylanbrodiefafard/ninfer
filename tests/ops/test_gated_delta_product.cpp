@@ -370,7 +370,7 @@ int main(int argc, char** argv) {
     }
     int failures = 0;
     if (sanitizer_scope(argc, argv)) {
-        failures += sequence_case("sanitizer nano prefill", kNanoHeads, {3}, false, 101u);
+        failures += sequence_case("sanitizer nano prefill", kNanoHeads, {17}, false, 101u);
         failures += snapshot_case("sanitizer nano decode", kNanoHeads, 1, {4, 5, 6, 7},
                                   {0, 1, 2, 3}, 8, 102u);
         failures +=
@@ -387,7 +387,7 @@ int main(int argc, char** argv) {
         // A partition carries the state between calls exactly as one call does.
         failures += sequence_case("nano partition 13+1+26", kNanoHeads, {13, 1, 26}, true, 6u);
         // Keys and queries near zero exercise the epsilon inside the normalization.
-        failures += sequence_case("nano near-zero q/k", kNanoHeads, {4}, false, 7u, 1.0e-4f);
+        failures += sequence_case("nano near-zero q/k", kNanoHeads, {17}, false, 7u, 1.0e-4f);
         failures += snapshot_case("nano single lane W=20", kNanoHeads, 20, {3}, {5}, 26, 8u);
         failures +=
             snapshot_case("nano decode B=4", kNanoHeads, 1, {9, 2, 7, 0}, {1, 3, 5, 8}, 10, 9u);

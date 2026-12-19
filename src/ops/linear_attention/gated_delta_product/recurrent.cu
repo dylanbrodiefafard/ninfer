@@ -5,14 +5,13 @@
 // GDN transition, with the token's log-decay on its first update and log-decay 0 (alpha = 1,
 // exact) on the other two.
 //
-// Mapping: blockIdx.x is the head h, blockIdx.y the lane b (0 for the single-sequence form) and
-// blockIdx.z the state tile of 16 value rows (four tiles cover the 64 rows). The block is 4 warps
-// of 32 threads; warp w owns value rows 16 z + 4 w .. +3 and lane L the key columns 4L .. 4L+3 of
-// each, so a CTA holds its 16 x 128 FP32 tile in registers for the whole sequence. Each token
-// issues its gate, its three keys and values and its query before the first transition, and the
-// warps of a CTA never exchange data, so the kernel needs no shared memory or block barrier.
-// Every tile of a head reads only its own rows of the initial state before writing any row, so a
-// lane may write its own initial slot.
+// Short sequences and snapshots map each 16-row state tile to four warps. A warp holds four
+// value rows, with each lane owning four adjacent key columns. The prefill schedule maps each
+// four-row tile to one warp. Each half warp owns two value rows and each lane holds one
+// four-column vector from each half of the key dimension. The smaller groups shorten the FP32
+// dot-product reductions and distribute Nano's 24 heads across more SMs. The schedules keep the
+// state in registers and use no shared memory. Each tile reads only its own rows before writing,
+// so the single-sequence operation may update its initial state in place.
 
 #include "ops/linear_attention/gated_delta_product/launch.h"
 
@@ -46,6 +45,7 @@ using gated_delta_net::store_qk_lane;
 static_assert(gated_delta_net::kStateDim == kGdpKeyDim);
 static_assert(kGdpValueDim % kBlockDv == 0);
 
+constexpr std::int32_t kPrefillMinTokens  = 16;
 constexpr int kStateTiles                 = kGdpValueDim / kBlockDv;
 constexpr std::int64_t kHeadStateElements = std::int64_t{kGdpKeyDim} * kGdpValueDim;
 
@@ -152,6 +152,105 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     if constexpr (!kSnapshot) { store_tile(state, access.write + head_offset, dv_base, dqk_base); }
 }
 
+__global__ void __launch_bounds__(kWarpSize, 2)
+    gated_delta_product_prefill_kernel(Operands op, SingleState access) {
+    constexpr int kGroup    = kWarpSize / 2;
+    constexpr int kRows     = kDvPerWarp / 2;
+    constexpr int kColumns  = kGdpKeyDim / kGroup;
+    constexpr int kVectors  = kColumns / kQkPerLane;
+    const int lane          = static_cast<int>(threadIdx.x) % kGroup;
+    const int group         = static_cast<int>(threadIdx.x) / kGroup;
+    const std::int32_t head = static_cast<std::int32_t>(blockIdx.x);
+    const int first_value   = static_cast<int>(blockIdx.z) * kDvPerWarp + group * kRows;
+    const auto head_offset  = static_cast<std::int64_t>(head) * kHeadStateElements;
+    const auto key_offset   = [lane](int vector) {
+        return static_cast<std::uint32_t>((vector * kGroup + lane) * kQkPerLane);
+    };
+    using Vector = float[kVectors][kQkPerLane];
+    __align__(16) Vector state[kRows];
+#pragma unroll
+    for (int row = 0; row < kRows; ++row) {
+#pragma unroll
+        for (int vec = 0; vec < kVectors; ++vec) {
+            load_qk_lane(state[row][vec],
+                         access.read + head_offset + (first_value + row) * kGdpKeyDim,
+                         key_offset(vec));
+        }
+    }
+    const auto normalize = [&](const __nv_bfloat16* source, Vector& normalized) {
+        float norm = 0.0f;
+#pragma unroll
+        for (int vec = 0; vec < kVectors; ++vec) {
+            const auto raw = load_raw_qk_lane(source, key_offset(vec));
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) {
+                normalized[vec][c] = raw.value[c];
+                norm += raw.value[c] * raw.value[c];
+            }
+        }
+        const float inv_norm = rsqrtf(warp_sum<kGroup>(norm) + gated_delta_net::kQkL2NormEps);
+#pragma unroll
+        for (int vec = 0; vec < kVectors; ++vec) {
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) { normalized[vec][c] *= inv_norm; }
+        }
+    };
+    const auto dot = [](const Vector& left, const Vector& right) {
+        float partial = 0.0f;
+#pragma unroll
+        for (int vec = 0; vec < kVectors; ++vec) {
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) { partial += left[vec][c] * right[vec][c]; }
+        }
+        return warp_sum<kGroup>(partial);
+    };
+    for (std::int32_t token = 0; token < op.width; ++token) {
+        const std::int64_t head_row = static_cast<std::int64_t>(token) * op.heads + head;
+#pragma unroll
+        for (int step = 0; step < kGdpUpdates; ++step) {
+            const auto update = head_row * kGdpUpdates + step;
+            const float alpha = step == 0 ? expf(op.g[head_row]) : 1.0f;
+            const float beta  = op.beta[update];
+            const float v_local =
+                lane < kRows ? __bfloat162float(op.v[update * kGdpValueDim + first_value + lane])
+                             : 0.0f;
+            Vector key;
+            normalize(op.k + update * kGdpKeyDim, key);
+#pragma unroll
+            for (int row = 0; row < kRows; ++row) {
+                const float v     = __shfl_sync(kFullWarpMask, v_local, row, kGroup);
+                const float delta = beta * (v - alpha * dot(state[row], key));
+#pragma unroll
+                for (int vec = 0; vec < kVectors; ++vec) {
+#pragma unroll
+                    for (int c = 0; c < kQkPerLane; ++c) {
+                        state[row][vec][c] = alpha * state[row][vec][c] + delta * key[vec][c];
+                    }
+                }
+            }
+        }
+        Vector query;
+        normalize(op.q + head_row * kGdpKeyDim, query);
+#pragma unroll
+        for (int row = 0; row < kRows; ++row) {
+            const float value = dot(state[row], query);
+            if (lane == row) {
+                op.out[head_row * kGdpValueDim + first_value + row] =
+                    __float2bfloat16(value * op.scale);
+            }
+        }
+    }
+#pragma unroll
+    for (int row = 0; row < kRows; ++row) {
+#pragma unroll
+        for (int vec = 0; vec < kVectors; ++vec) {
+            store_qk_lane(state[row][vec],
+                          access.write + head_offset + (first_value + row) * kGdpKeyDim,
+                          key_offset(vec));
+        }
+    }
+}
+
 Operands operands(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                   const Tensor& beta, Tensor& out, std::int32_t width) {
     return {static_cast<const __nv_bfloat16*>(q.data),
@@ -170,12 +269,17 @@ Operands operands(const Tensor& q, const Tensor& k, const Tensor& v, const Tenso
 void launch_recurrent(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                       const Tensor& beta, const Tensor& state_in, Tensor& state_out, Tensor& out,
                       cudaStream_t stream) {
-    const dim3 grid(static_cast<unsigned>(q.ne[1]), 1, kStateTiles);
-    const dim3 block(kWarpSize, kNumWarps, 1);
     const SingleState access{static_cast<const float*>(state_in.data),
                              static_cast<float*>(state_out.data)};
-    gated_delta_product_recurrent_kernel<<<grid, block, 0, stream>>>(
-        operands(q, k, v, g, beta, out, q.ne[2]), access);
+    const auto input = operands(q, k, v, g, beta, out, q.ne[2]);
+    if (q.ne[2] >= kPrefillMinTokens) {
+        const dim3 grid(static_cast<unsigned>(q.ne[1]), 1, kGdpValueDim / kDvPerWarp);
+        gated_delta_product_prefill_kernel<<<grid, kWarpSize, 0, stream>>>(input, access);
+    } else {
+        const dim3 grid(static_cast<unsigned>(q.ne[1]), 1, kStateTiles);
+        const dim3 block(kWarpSize, kNumWarps, 1);
+        gated_delta_product_recurrent_kernel<<<grid, block, 0, stream>>>(input, access);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
