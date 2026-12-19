@@ -430,13 +430,37 @@ formats every linear needs, then the expert, routing and residual Ops, then spar
 |---|---|
 | `gated_delta_product` (in-place, distinct-state) and `gated_delta_product_snapshot` (B <= 12, W <= 16) | done: sequential route, sharing GDN's register-tile transition; FP64 oracle at H 24, T 1 to 300, partitions, B 1 to 12 snapshots and own-slot writes; worst output 75% and state 8% of their criteria; sanitizers clean |
 | GDP chunked prefill route | open: the sequential route costs 0.9 to 1.4 us per token (about 190 ms per 4K chunk over 32 layers); a chunked route over the interleaved 3T sequence with dv 64 stripes (Section 3.1) replaces it from a measured token threshold |
-| `FP8_E4M3FN_G32_UE8M0` format and its linear routes (A8 block-scaled MMA, A16 decode) | open |
+| `FP8_E4M3FN_G32_UE8M0` format and its linear routes (A8 block-scaled MMA, A16 decode) | open; design below |
 | MXFP4 expert codec, non-GLU clamped-ReLU² profile, Nano MoE geometry | open |
 | sigmoid routing rule in `moe_route` | open |
 | gate-then-norm output (`gated_rmsnorm` order) | open |
 | wide-residual read/write pair | open |
 | `qsa_selected_attention` at 1 KV head and FP8-G128 KV | open |
 | `dsa_state_append` and `dsa_index_select` | open |
+
+**MXFP8 linear design.** The format stores E4M3 codes `[N,K]` and one UE8M0 byte per row and 32
+columns, `[N,K/32]` row-major, behind the codes at a 256-byte boundary; the converter writes the
+checkpoint's stored scales (and, for GDP and latent, the same ceil-power-of-two rule) as bytes.
+Row-major scales serve both route kinds: an A16 tile reads its rows' bytes per 32 columns, and an
+A8 tile of 128 columns reads 4 contiguous bytes per row. The family is `src/ops/linear/mxfp8/`,
+built from NInfer's own qualified kernels rather than a port of upstream's: upstream's MXFP8
+stack (master `src/ops/linear/kernels/mxfp8/`, about 4.7K lines with its dependencies) brings a
+parallel set of CUDA helpers (MMA, pipeline, conversion) that NInfer already has, and upstream's
+code is the reference for the format's quantizer and scale semantics only.
+
+- A16 (decode and verification widths): the FP8 small-T and GEMM MMA kernels with the scale moved
+  from the row epilogue into the code widening. An E4M3 value times a power of two is exactly
+  a normal BF16 for scale bytes 10 to 246 (2^-117 to 2^119: below, the smallest subnormal code,
+  2^-9, times the scale is BF16-subnormal, which the MMA path need not preserve; above, 448 times
+  the scale overflows), a range the converter enforces; the widened operand is then the exact
+  weight, and the route has the A16 profile of the row-scaled family.
+- A8 (prefill): a sibling of the NVFP4 W4A4 TMA kernel on `mma.sync ... kind::mxf8f6f4
+  .block_scale.scale_vec::1X` with both operands' UE8M0 bytes fed to the MMA (no epilogue
+  rescale), 883 TFLOP/s measured (Section 4.1), and a per-32 activation quantizer computing
+  `2^ceil(log2(amax/448))`, upstream's `src/ops/common/quant/fp8.cuh` rule.
+- Problems are registered per Nano shape, as the FP8 family registers its own; the fused Ops
+  (GDP input with convolution, attention input, FFN) take the same format through their own
+  parents when S3 reaches them.
 
 Measured `gated_delta_product` times (RTX 5090, H 24, 2026-12-18): decode snapshot 2.3 us at B 1
 (96 CTAs, latency-bound) and 6.3 us at B 12; verification B 12 x W 4 18 us; sequential prefill
