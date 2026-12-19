@@ -274,6 +274,7 @@ def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries():
                 server.server_port, {"closed": False, "cap_hit": True}, 1, 0.2, ids=ids
             )
             assert row["capture"]["finish"] == 1 and not row["capture"]["full_count_match"]
+            assert row["capture"]["stop_token_id"] is None
             assert row["deadline"] == row["cap_hit"] == row["outcome"] == 1
             assert row["repeated"] == 0
         finally:
@@ -300,13 +301,23 @@ def test_completion_ids_capture_stream_order_without_guessing_unpublished_tokens
         event(reasoning_content=[b"a"]),
         event(content=[b"b", b"?"]),
         event(reasoning_content=[b"c"]),
+        {"choices": [{"finish_reason": "tool_calls"}]},
     ]
     lines = [b"data: " + json.dumps(value).encode() for value in events] + [b"data: [DONE]"]
     assert list(ids.lines(lines)) == lines
-    row = ids.record(2, 8, complete=True)
+    row = ids.record(8, complete=True)
     assert row["token_ids"] == [1, 2, None, 3]
     assert row["channel_spans"] == [[0, 0], [1, 1], [3, 0]]
     assert row["known_ids"] == 3 and row["finish"] == 2 and not row["full_count_match"]
+    assert row["stop_token_id"] is None
+
+    # A diagnostic decoding error does not discard a subsequently reported finish.
+    ids = leak.CompletionIds({})
+    ids.event({"choices": [{"logprobs": {"content": [{}]}}]})
+    assert ids.record(None, complete=False)["finish"] is None
+    ids.event({"choices": [{"finish_reason": "stop"}]})
+    row = ids.record(1, complete=True)
+    assert row["read_error"] == 1 and row["finish"] == 0 and row["stop_token_id"] is None
 
 
 @pytest.mark.parametrize(

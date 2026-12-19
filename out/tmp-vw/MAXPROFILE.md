@@ -207,11 +207,19 @@ limit per observed turn-control family; this comparison alone does not prove imp
 **4a diagnostics.** `temperature-grid-{work,decomp}.json` uses the existing paired head's
 full-vocabulary FP32 distributions, with full held at temperature 1. For candidate and cal1
 separately, it reports row count, mean forward KL in nats and the ratio of mean arm entropy to
-mean full entropy at 0.6, 0.7, 0.8, 0.9, 1.0 and 1.1. Splits are all assistant scores, EOT,
-think-close, DSML block start and top-1 flips against full (the flip subset is arm-specific).
-The row classes use the next target, and empty classes have null metrics. The current score mask
-excludes the EOT and think-close framing targets; those bins have zero support. No rows are added
-or reprojected. `residual-peaks-{work,decomp}.json` uses those sweeps' already computed BF16
+mean full entropy at 0.6, 0.7, 0.8, 0.9, 1.0 and 1.1. All-assistant and arm-specific top-1 flip
+splits still use the original release scores. The other splits use the collector's audited, owned
+next-target anchors within the prefixes the release KL already replays: EOT (including after visible
+text or tools), think-close, after-close transitions (answer, tool or EOT), DSML start and final
+period. Literal delimiters and replay-only overlap are not anchors. The `turn_control` split counts
+each anchor once; the named splits can overlap. Empty splits have null metrics.
+
+The release head runs with its exact score mask, projection shapes and metrics. For anchors absent
+from that mask, the diagnostic projects only the missing rows through the same three heads, from
+the same live final-layer spools and with the same loaded weights. `supplemental_head_rows` counts
+these rows before multiplying by the three arms. This costs extra selected output-head work and
+spool reads, not another model forward, sweep, or weight load. `residual-peaks-{work,decomp}.json`
+uses those sweeps' already computed BF16
 post-MoE residuals for full, candidate and cal1. It reports absolute per-layer maxima across
 lanes and sessions at BOS and at the first occurrence of each audited template delimiter kind
 per session; it shows the all-channel peak and channels 2455 and 529 at each delimiter. It also
@@ -281,7 +289,8 @@ verdict and the superset/server, checks the image ID and both workers' superset 
 carries the selected 4b binding digest; it does not hash its Python workers or require diagnostic
 sidecars. The diagnostic rollout precedes c2 step 3 and does not change the step 1 freeze or
 collection bindings. Already published candidate-1 verdicts remain admissible; an in-progress
-4b sealed prefix still requires the exact input binding it started with.
+4b sealed prefix still requires the exact input binding it started with. The c2 step 1 launcher
+runs `calibrate_1214_max.py`, not the paired-KL worker; the diagnostics attach only in `max_kl.py`.
 
 Before warmup, an attempt/block settings receipt records the live
 sampler/DSpark and geometry readbacks, inferred profile from the startup inventory, and actual
@@ -354,15 +363,26 @@ SHA-256 digests, not hashes taken from an arbitrary new launch input:
   `5fce8d527c09236e365398b965c0e24fa797be2c8f8506ff5decad518f005920`.
 
 **4b completion diagnostic.** Each sealed visit saves `block-NN-completion-ids.json` under its
-private ABBA directory, mode `0600`, with ordered published sampled IDs and finish codes for
-warmup, incident responses and S37 trials on both arms. Codes are 0 (stop), 1 (length), 2 (tool
-calls), or null if no finish arrived. A null in the ID list marks ambiguous or unmapped sampled
-bytes. `channel_spans` entries are zero-based ID offsets and channel codes (0 reasoning, 1 visible).
-The capture records observed counts and stream completeness, including partial S37 evidence
-at deadline. The chat endpoint suppresses hidden framing, stops and native tool-call tokens from
-the published logprobs. The capture does not guess them or re-tokenize text: it is not the raw
-Engine token vector, and a count match does not establish replayability across recovery attempts.
-A later exact on-policy replay of omitted tokens needs a raw Engine capture. The block and 4b
+private ABBA directory, mode `0600`, with ordered published sampled IDs and the exact SSE
+`finish_reason` encoded as 0 (`stop`), 1 (`length`), 2 (`tool_calls`), or null if no finish arrived.
+This covers warmup, incident responses and S37 trials, including partial S37 captures at deadline.
+A null ID marks ambiguous or unmapped sampled bytes. `channel_spans` entries are zero-based ID
+offsets and channel codes (0 reasoning, 1 visible).
+
+`ninfer-serve` has no return-token-IDs request option. Chat logprobs serialize token bytes and
+probabilities, not IDs; `GenerationResult::generated_token_ids` reaches the server handoff but
+only its count is exported. The exact Engine stop cause is not on the chat wire (`stop` also
+covers stop strings; `tool_calls` reports the parsed result). Neither the chat response nor the
+request log reports the final stop ID, so `stop_token_id` is null, not an inferred EOT.
+
+For replay, unambiguous published IDs recover the captured visible text and reasoning bytes in
+their original visible tokenization. Given the original prompt and 1214 template, a replay can
+rebuild template framing and append EOT (ID 1) when modeling a normally closed turn. Those are
+reconstructed boundaries, not evidence that those IDs were sampled; a length cutoff or partial
+stream must not be treated as a completed turn. The capture cannot recover withheld think-close
+or other control tokens, exact native DSML tool-call tokens (parsed tool calls are not captured),
+a suppressed stop-string suffix, or discarded tokens and prompt edits from retries. Matching the
+usage count does not make this an exact on-policy trace; that needs raw Engine capture. The block and 4b
 completion receipts record sidecar SHA-256 values in ABBA order; null means unavailable and is
 not a gate failure. Neither transcript text nor generated IDs are printed or logged. The worker
 reads startup output into memory before warmup and discards server output thereafter.

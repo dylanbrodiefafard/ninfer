@@ -15,10 +15,15 @@ def distribution(logits):
 
 def test_temperature_grid_against_independent_full_vocab_formula(tmp_path):
     path = tmp_path / "prompt.u32"
-    tokens = np.array([0, 1, 128822, *diag.TOOL_START, 3], dtype="<u4")
-    session = SimpleNamespace(path=path, offset=0, length=len(tokens) - 1)
-    roles = np.array([0, 0, 0, 3, 3, 3, 3, 2], dtype=np.uint8)
-    grid = diag.TemperatureGrid([session], np.array([0, 1, 2, 6]), {path: tokens}, {path: roles})
+    session = SimpleNamespace(path=path, offset=0, length=7)
+    labels = {
+        name: np.isin(np.arange(session.length), rows)
+        for name, rows in dict(
+            turn_control=[0, 1, 2], eot=[0], think_close=[1], tool_start=[2]
+        ).items()
+    }
+    grid = diag.TemperatureGrid([session], np.array([2, 6]), {path: labels})
+    np.testing.assert_array_equal(grid.extra, [0, 1])
     logits = np.array(
         [
             [[2, 1, -1], [1, -1, 0], [1, 0, -1], [5, 1, 0]],
@@ -27,7 +32,7 @@ def test_temperature_grid_against_independent_full_vocab_formula(tmp_path):
         ],
         dtype=np.float64,
     )
-    grid.tile(0, *(distribution(torch.tensor(x, dtype=torch.float32)) for x in logits))
+    grid.tile(grid.indices, *(distribution(torch.tensor(x, dtype=torch.float32)) for x in logits))
     report = grid.report()
 
     def softmax(x):
@@ -35,10 +40,11 @@ def test_temperature_grid_against_independent_full_vocab_formula(tmp_path):
         return weight / weight.sum(axis=-1, keepdims=True)
 
     p = softmax(logits[0])
-    for i, (arm, flip) in enumerate((("cal1", 0), ("candidate", 1)), start=1):
+    for i, arm in enumerate(("cal1", "candidate"), start=1):
         splits = report["arms"][arm]
+        assert splits["top1_flip"]["rows"] == 0  # Supplemental rows are not release-score flips.
         for group, rows in dict(
-            all_assistant=[0, 1, 2, 3], eot=[0], think_close=[1], tool_start=[2], top1_flip=[flip]
+            all_assistant=[2, 3], turn_control=[0, 1, 2], eot=[0], think_close=[1], tool_start=[2]
         ).items():
             expected = []
             for tau in report["temperatures"]:
@@ -56,15 +62,14 @@ def test_temperature_grid_against_independent_full_vocab_formula(tmp_path):
                 rtol=0,
                 atol=2e-7,
             )
-    assert not diag.row_classes(tokens, roles, np.array([3, 4, 5])).any()
 
 
-@pytest.mark.parametrize("write_fails", [False, True])
-def test_observer_reuses_the_reference_head_and_residuals(tmp_path, monkeypatch, write_fails):
+@pytest.mark.parametrize("failure", [None, "write", "extra"])
+def test_observer_adds_only_missing_head_rows_without_changing_gate(tmp_path, monkeypatch, failure):
     role_dir = tmp_path / "evaluation/roles"
     role_dir.mkdir(parents=True)
     monkeypatch.setattr(diag, "V4", tmp_path)
-    if write_fails:
+    if failure == "write":
 
         def fail(*_):
             raise OSError("diagnostic disk error")
@@ -73,32 +78,62 @@ def test_observer_reuses_the_reference_head_and_residuals(tmp_path, monkeypatch,
     path = tmp_path / "prompt.u32"
     np.array([0, diag.DELIMITERS["user"], diag.DELIMITERS["user"], 3], dtype="<u4").tofile(path)
     np.array([0, 1, 0, 1], dtype=np.uint8).tofile(role_dir / "prompt.u8")
-    session = SimpleNamespace(path=path, offset=0, length=3)
-    indices = np.array([0, 2])
+    session = SimpleNamespace(path=path, offset=3, length=3)
+    indices = np.array([3, 5])
+    mask = np.array([False, True, False])
+    monkeypatch.setattr(
+        diag, "turn_control_labels", lambda *_: {path: dict(turn_control=mask, eot=mask)}
+    )
     ref = SimpleNamespace(distribution=distribution, ref=SimpleNamespace(N_LAYERS=1))
-    logits_calls = []
+    projected = []
+    weight_loads = []
     written = []
 
     class Spool:
         def write(self, name, row, value):
             written.append((name, row, value))
 
-    def head(states, _sweep):
-        return [ref.distribution(logits) for logits in states.values()]
+    def weight(name):
+        weight_loads.append(name)
+        return torch.eye(2)
 
-    def dist(logits):
-        logits_calls.append(logits)
-        return distribution(logits)
+    def head(states, sweep, source, quant, _args, _device, pairs, metrics, _stats, *, score_rows):
+        dense, packed = source.weight("full"), quant.dense("packed")
+        projected.append((score_rows.tolist(), pairs))
+        if failure == "extra" and not pairs:
+            raise RuntimeError("supplemental head failed")
+        laws = [
+            ref.distribution(state[score_rows - sweep.offset] @ (dense if i == 0 else packed))
+            for i, state in enumerate(states.values())
+        ]
+        if pairs:
+            logp, p, _, _ = laws[0]
+            metrics[:] = torch.stack(
+                [(p * (logp - law[0])).sum(-1) for law in laws[1:]], dim=1
+            ).numpy()
+        return laws
 
     def publish(state, windows, tile, _finite):
         for win in windows:
             state.write("residual", win.lo, tile.residual[win.lo : win.hi])
             state.write("pre", win.lo, tile.residual[win.lo : win.hi, 0, 0])
 
-    ref.distribution, ref.output_head, ref.publish_tile = dist, head, publish
-    sweep = SimpleNamespace(offset=0, tokens=session.length)
-    states = {v: torch.tensor([[4.0, 1.0], [1.0, 2.0]]) for v in diag.ARMS}
+    ref.output_head, ref.publish_tile = head, publish
+    sweep = SimpleNamespace(offset=3, tokens=session.length)
+    states = {
+        v: torch.tensor([[4.0, 1.0], [1.0, i + 2.0], [2.0, i + 1.0]])
+        for i, v in enumerate(diag.ARMS)
+    }
     windows = [SimpleNamespace(lo=lo, hi=hi, session=session) for lo, hi in ((0, 2), (2, 3))]
+    source, quant = SimpleNamespace(weight=weight), SimpleNamespace(dense=weight)
+    pairs = (("full", "quantized"), ("full", "promoted"))
+    expected = np.empty((2, 2), np.float32)
+    gate = np.empty_like(expected)
+    baseline = head(
+        states, sweep, source, quant, None, None, pairs, expected, None, score_rows=indices
+    )
+    projected.clear()
+    weight_loads.clear()
     with diag.observe(ref, tmp_path, "work", [session], indices):
         for i, variant in enumerate(states, start=1):
             residual = torch.zeros(3, 4, 5120, dtype=torch.bfloat16)
@@ -109,15 +144,20 @@ def test_observer_reuses_the_reference_head_and_residuals(tmp_path, monkeypatch,
             block = SimpleNamespace(L=0, variant=variant)
             tile = SimpleNamespace(residual=residual, routes=SimpleNamespace(block=block))
             ref.publish_tile(Spool(), windows, tile, None)
-        observed = ref.output_head(states, sweep)
-    assert len(logits_calls) == len(states)
+        observed = ref.output_head(
+            states, sweep, source, quant, None, None, pairs, gate, None, score_rows=indices
+        )
+    assert projected == [([3, 5], pairs), ([4], ())]
+    assert weight_loads == ["full", "packed"]
     assert len(written) == len(states) * len(windows) * 2
     assert torch.equal(written[-2][2], residual[2:])
-    for law, logits in zip(observed, states.values(), strict=True):
-        assert all(torch.equal(a, b) for a, b in zip(law, distribution(logits), strict=True))
-    assert (ref.output_head, ref.publish_tile, ref.distribution) == (head, publish, dist)
-    if write_fails:
-        assert not (tmp_path / "temperature-grid-work.json").exists()
+    np.testing.assert_array_equal(gate, expected)
+    for law, original in zip(observed, baseline, strict=True):
+        assert all(torch.equal(a, b) for a, b in zip(law, original, strict=True))
+    assert (ref.output_head, ref.publish_tile, ref.distribution) == (head, publish, distribution)
+    report_path = tmp_path / "temperature-grid-work.json"
+    if failure == "write":
+        assert not report_path.exists()
         assert not (tmp_path / "residual-peaks-work.json").exists()
         return
     report = json.loads((tmp_path / "residual-peaks-work.json").read_bytes())
@@ -127,6 +167,12 @@ def test_observer_reuses_the_reference_head_and_residuals(tmp_path, monkeypatch,
         assert peaks["bos"] == [100 * i]
         assert peaks["non_bos_channel_529"] == [9 * i]
         assert peaks["first_delimiter"]["user"] == [[7 * i, 7 * i, 5 * i]]
-    report = json.loads((tmp_path / "temperature-grid-work.json").read_bytes())
-    assert report["arms"]["candidate"]["eot"] == dict(rows=0, kl_nats=None, entropy_ratio=None)
-    assert report["arms"]["candidate"]["all_assistant"]["kl_nats"][4] == 0.0
+    if failure == "extra":
+        assert not report_path.exists()
+        return
+    report = json.loads(report_path.read_bytes())
+    assert report["supplemental_head_rows"] == 1
+    candidate = report["arms"]["candidate"]
+    assert candidate["eot"]["rows"] == 1 and candidate["eot"]["kl_nats"][4] > 0
+    assert candidate["all_assistant"]["rows"] == 2
+    assert candidate["all_assistant"]["kl_nats"][4] == pytest.approx(float(gate[:, 1].mean()))

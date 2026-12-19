@@ -128,13 +128,16 @@ class CompletionIds:
         self.vocabulary = vocabulary
         self.ids = []
         self.spans = []
+        self.finish = None
         self.read_error = False
 
     def event(self, event):
-        if self.read_error:
-            return
         try:
             for choice in event["choices"]:
+                if (finish := choice.get("finish_reason")) is not None:
+                    self.finish = FINISH_CODES[finish]
+                if self.read_error:
+                    continue
                 logprobs = choice.get("logprobs") or {}
                 for code, channel in enumerate(("reasoning_content", "content")):
                     tokens = logprobs.get(channel)
@@ -151,17 +154,20 @@ class CompletionIds:
     def lines(self, response):
         # Keep the existing incident parser and its verdict inputs independent of this observer.
         for line in response:
-            if not self.read_error and line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
+            if line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
                 try:
                     self.event(json.loads(line[5:]))
+                except TrialDeadline:
+                    raise
                 except Exception:
                     self.read_error = True
             yield line
 
-    def record(self, finish, completion_tokens, *, complete):
+    def record(self, completion_tokens, *, complete):
         known = sum(token is not None for token in self.ids)
         return dict(
-            finish=finish,
+            finish=self.finish,
+            stop_token_id=None,  # Chat SSE does not report a stop ID, even on a normal EOT.
             stream_complete=int(complete),
             completion_tokens=completion_tokens,
             token_ids=self.ids,
@@ -237,7 +243,7 @@ def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
         completion_tokens=completion_tokens,
     )
     if ids is not None:
-        row["capture"] = ids.record(FINISH_CODES.get(finish), completion_tokens, complete=complete)
+        row["capture"] = ids.record(completion_tokens, complete=complete)
     return row
 
 
@@ -266,7 +272,7 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
         finally:
             connection.close()
         return dict(row, seed=seed), dict(
-            ids.record(row["finish"], row["completion_tokens"], complete=True), seed=seed
+            ids.record(row["completion_tokens"], complete=True), seed=seed
         )
 
     warmup, warmup_ids = incident(FIRST_SEED + 101 * group)
